@@ -6,7 +6,9 @@ import hashlib
 import hmac
 import http.client
 import json
+import logging
 import os
+import platform
 import re
 import secrets
 import shutil
@@ -33,6 +35,7 @@ from simbox.errors import (
 from simbox.paths import (
     SimboxPaths,
     atomic_write_json,
+    atomic_write_text,
     find_engine_tool,
     find_qemu_binary,
     find_reims_ctl,
@@ -60,6 +63,8 @@ _ALLOWED_DOWNLOAD_HOSTS: frozenset[str] = frozenset(
     }
 )
 
+logger = logging.getLogger(__name__)
+
 _SHA256_CHUNK_SIZE = 1024 * 1024  # 1 MiB
 _DOWNLOAD_CHUNK_SIZE = 256 * 1024  # 256 KiB
 _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -67,6 +72,34 @@ _SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _GIT_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
 _FULL_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$")
 _LDD_MISSING_RE = re.compile(r"^\s*([^\s=>]+)\s*=>\s*not found\b")
+_LDCONFIG_LEFT_RE = re.compile(r"^\s*([^\s(]+)\s*\(([^)]*)\)\s*$")
+_MACHINE_ABI_QUALIFIER: dict[str, str] = {
+    "x86_64": "x86-64",
+    "amd64": "x86-64",
+    "aarch64": "aarch64",
+    "arm64": "aarch64",
+}
+_LDCONFIG_FALLBACK_PATHS: tuple[Path, ...] = (
+    Path("/sbin/ldconfig"),
+    Path("/usr/sbin/ldconfig"),
+)
+_SPICE_LIB_CANDIDATES: tuple[Path, ...] = (
+    Path("/usr/lib64/libspice-server.so"),
+    Path("/usr/lib64/libspice-server.so.1"),
+    Path("/usr/lib/x86_64-linux-gnu/libspice-server.so.1"),
+    Path("/usr/lib/x86_64-linux-gnu/libspice-server.so"),
+    Path("/usr/lib/aarch64-linux-gnu/libspice-server.so.1"),
+    Path("/usr/lib/aarch64-linux-gnu/libspice-server.so"),
+    Path("/usr/lib/libspice-server.so"),
+    Path("/usr/lib/libspice-server.so.1"),
+)
+_LINUX_X64_CASE_RE = re.compile(
+    r"(Linux/x86_64\)(?:(?!;;).)*?^[ \t]*QEMU_CONFIGURE=)(\([^)]*\))",
+    flags=re.DOTALL | re.MULTILINE,
+)
+_ENABLE_SPICE_FLAG_RE = re.compile(r"(?<=[\s(])--enable-spice(?=\s|\)|$)")
+_DISABLE_SPICE_FLAG_RE = re.compile(r"(?<=[\s(])--disable-spice(?=\s|\)|$)")
+_ENABLE_SPICE_PROTOCOL_FLAG_RE = re.compile(r"(?<=[\s(])--enable-spice-protocol(?=\s|\)|$)")
 _COMPANION_TOOLS: tuple[str, ...] = ("reims-vgpu-compile", "reims-restore", "reims-util")
 _BIN_COMPANION_TOOLS: tuple[str, ...] = ("reims-restore", "reims-util")
 
@@ -637,6 +670,137 @@ def parse_ldd_missing(output: str) -> list[str]:
                 seen.add(lib)
                 missing.append(lib)
     return missing
+
+
+def detect_spice_openssl_mismatch(ldd_output: str) -> bool:
+    """Return True if `ldd` output for libspice-server reports missing OpenSSL/transitive libs."""
+    if not isinstance(ldd_output, str) or not ldd_output:
+        return False
+    missing = parse_ldd_missing(ldd_output)
+    return bool(missing)
+
+
+def _parse_ldconfig_spice_path(output: str, *, machine: str | None = None) -> Path | None:
+    """Resolve native 64-bit libspice-server.so path from `ldconfig -p` output."""
+    arch = (machine if machine is not None else platform.machine()).strip().lower()
+    required_abi = _MACHINE_ABI_QUALIFIER.get(arch)
+
+    for line in output.splitlines():
+        if "=>" not in line:
+            continue
+        left, right = line.split("=>", 1)
+        lib_path = right.strip()
+        if not lib_path or "/lib32/" in lib_path or "/i386-linux-gnu/" in lib_path:
+            continue
+
+        match = _LDCONFIG_LEFT_RE.match(left)
+        if not match:
+            continue
+        soname = match.group(1)
+        if soname != "libspice-server.so" and not soname.startswith("libspice-server.so."):
+            continue
+        abi_tokens = {token.strip().lower() for token in match.group(2).split(",")}
+        if required_abi is not None and required_abi not in abi_tokens:
+            continue
+        return Path(lib_path)
+    return None
+
+
+def _find_spice_library() -> Path | None:
+    ldconfig_bin = shutil.which("ldconfig")
+    if ldconfig_bin is None:
+        for fallback in _LDCONFIG_FALLBACK_PATHS:
+            try:
+                if fallback.is_file():
+                    ldconfig_bin = str(fallback)
+                    break
+            except OSError:
+                continue
+
+    if ldconfig_bin is not None:
+        try:
+            proc = subprocess.run(
+                [ldconfig_bin, "-p"],
+                capture_output=True,
+                text=True,
+                env={**os.environ, "LC_ALL": "C"},
+                timeout=15,
+                check=False,
+            )
+            if proc.returncode == 0:
+                resolved = _parse_ldconfig_spice_path(proc.stdout)
+                if resolved is not None:
+                    try:
+                        if resolved.is_file():
+                            return resolved
+                    except OSError:
+                        pass
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    for candidate in _SPICE_LIB_CANDIDATES:
+        try:
+            if candidate.is_file():
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
+def should_disable_spice_for_source_build() -> bool:
+    """Probe host libspice-server.so with `LC_ALL=C ldd` for missing transitive libraries."""
+    ldd_bin = shutil.which("ldd")
+    if ldd_bin is None:
+        return False
+
+    target = _find_spice_library()
+    if target is None:
+        return False
+
+    try:
+        proc = subprocess.run(
+            [ldd_bin, "--", str(target)],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "LC_ALL": "C"},
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+    if proc.returncode != 0:
+        return False
+    return detect_spice_openssl_mismatch(f"{proc.stdout}\n{proc.stderr}")
+
+
+def _patch_install_ctl_disable_spice(script_text: str) -> tuple[str, bool]:
+    """Patch Linux/x86_64 QEMU_CONFIGURE in scripts/install-ctl.sh to disable SPICE server."""
+    match = _LINUX_X64_CASE_RE.search(script_text)
+    if match is None:
+        raise EngineInstallError(
+            "Could not locate Linux/x86_64 QEMU_CONFIGURE=(...) block in scripts/install-ctl.sh",
+            hint="Upstream reims-vgpu scripts/install-ctl.sh format may have changed.",
+        )
+
+    prefix = match.group(1)
+    configure_block = match.group(2)
+    has_enable = bool(_ENABLE_SPICE_FLAG_RE.search(configure_block))
+    has_disable = bool(_DISABLE_SPICE_FLAG_RE.search(configure_block))
+    if not has_enable and not has_disable:
+        raise EngineInstallError(
+            "Linux/x86_64 QEMU_CONFIGURE=(...) block in scripts/install-ctl.sh contains "
+            "neither --enable-spice nor --disable-spice",
+            hint="Upstream reims-vgpu scripts/install-ctl.sh format may have changed.",
+        )
+    if not has_enable:
+        return script_text, False
+
+    has_protocol = bool(_ENABLE_SPICE_PROTOCOL_FLAG_RE.search(configure_block))
+    replacement = "--disable-spice" if has_protocol else "--disable-spice --enable-spice-protocol"
+    new_block = _ENABLE_SPICE_FLAG_RE.sub(replacement, configure_block)
+    patched = script_text[: match.start()] + prefix + new_block + script_text[match.end() :]
+    return patched, patched != script_text
 
 
 def _load_manifest_file(manifest_path: Path) -> tuple[Path | None, dict[str, Any]]:
@@ -1226,9 +1390,17 @@ def _run_checked(
     return proc
 
 
-def install_engine_from_source(paths: SimboxPaths, ref: str = "master") -> EngineStatus:
+def install_engine_from_source(
+    paths: SimboxPaths,
+    ref: str = "master",
+    disable_spice: bool | None = None,
+) -> EngineStatus:
     """Shallow-clone reims-vgpu (no --recursive) and run scripts/install-ctl.sh --yes."""
     validated_ref = _validate_git_ref(ref)
+    if disable_spice is not None and not isinstance(disable_spice, bool):
+        raise EngineInstallError(
+            f"disable_spice must be True, False, or None, got {disable_spice!r}"
+        )
     _ensure_free_disk_space(paths.home, MIN_INSTALL_FREE_BYTES)
     try:
         paths.ensure_dirs()
@@ -1303,14 +1475,41 @@ def install_engine_from_source(paths: SimboxPaths, ref: str = "master") -> Engin
             hint="Verify the selected git ref contains scripts/install-ctl.sh.",
         )
 
+    effective_disable_spice = (
+        should_disable_spice_for_source_build() if disable_spice is None else disable_spice
+    )
+    original_script: str | None = None
+    script_patched = False
+    if effective_disable_spice:
+        try:
+            original_script = install_script.read_text(encoding="utf-8")
+            patched_script, changed = _patch_install_ctl_disable_spice(original_script)
+            if changed:
+                atomic_write_text(install_script, patched_script)
+                script_patched = True
+        except EngineInstallError:
+            raise
+        except (OSError, UnicodeDecodeError) as exc:
+            raise EngineInstallError(
+                f"Failed to patch {install_script} to disable SPICE: {exc}",
+                hint="Check write permissions on the cloned reims-vgpu source directory.",
+            ) from exc
+
     env = dict(os.environ)
     env["REIMS_INSTALL_SKIP_HOST_CHECKS"] = "1"
-    _run_checked(
-        [bash_bin, str(install_script), "--yes"],
-        cwd=src_dir,
-        env=env,
-        timeout=1800.0,
-    )
+    try:
+        _run_checked(
+            [bash_bin, str(install_script), "--yes"],
+            cwd=src_dir,
+            env=env,
+            timeout=1800.0,
+        )
+    finally:
+        if script_patched and original_script is not None:
+            try:
+                atomic_write_text(install_script, original_script)
+            except OSError as exc:
+                logger.warning("Failed to restore original %s after build: %s", install_script, exc)
 
     # Remove stale prebuilt symlink so find_reims_ctl() resolves the freshly built source binary.
     if os.path.lexists(paths.engine_current_link):
@@ -1322,6 +1521,7 @@ def install_engine_from_source(paths: SimboxPaths, ref: str = "master") -> Engin
             "source": "source",
             "tag": validated_ref,
             "version": None,
+            "spice_disabled": effective_disable_spice,
             "installed_at": datetime.now(UTC).isoformat(),
         },
     )

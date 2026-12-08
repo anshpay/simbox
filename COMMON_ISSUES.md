@@ -32,17 +32,23 @@ This file records every recurring or notable finding caught by **Gemini 4 Neon (
 - **Prefer stable releases over prereleases by default** (explicit `--prerelease` opt-in), sort defensively with `(published_at or "")`, and fetch `/releases/tags/<quoted_tag>` directly when a tag is pinned.
 
 ## 5. Atomic Filesystem Operations & Rollback Safety
-- **Use `os.path.lexists(path)` instead of `path.exists()`** whenever dangling symlinks matter.
-- **Preserve existing backups on rollback failure:** If restoring a backup fails during an activation/upgrade rollback, NEVER let the outer `finally` delete the backup (or its staging parent); keep it intact and report its exact preserved path in the error message.
+- **Use `os.path.lexists(path)` instead of `path.exists()`** whenever dangling symlinks matter (including before creating `.bak` backups — never overwrite an existing pristine `.bak` on subsequent upgrades).
+- **Preserve existing backups on rollback failure:** If restoring a backup fails during an activation/upgrade rollback, NEVER let the outer `finally` delete the backup (or its staging parent), AND always suppress `OSError` when cleaning up the broken target before renaming the backup back so the restore always runs; keep the backup intact and report its exact preserved path in the error message.
+- **Validate target configs BEFORE mutating live EFI/system directories:** Parse and validate `config.plist` and build `updated_bytes` before installing/swapping kexts in `EFI/OC/Kexts/`, and copy the original file's `stat.S_IMODE` onto `.bak` backups too.
+- **Never mutate target directories or live EFI kexts in-place:** Reject both `out_dir.is_relative_to(src_dir)` AND `src_dir.is_relative_to(out_dir)`, stage everything into a sibling temp directory (`tempfile.mkdtemp(prefix=".simbox-stage-", dir=dest.parent)`), verify hashes inside staging, and swap atomically (`renameat2(RENAME_EXCHANGE)` or backup+rename with rollback).
+- **Avoid FD leaks and double-closes with `os.fdopen`:** Open `try:` immediately after `os.open`, wrap `os.fdopen(fd, ...)` in its own `with` block setting `fd = -1` on the first line *before* opening any second file (never pair `os.fdopen(fd)` and `dst.open()` in a single `with` statement).
 - **Avoid downtime windows on atomic directory replacement:** Prefer Linux `renameat2(RENAME_EXCHANGE)` when replacing an existing directory, and `os.fsync()` parent directories after `os.replace` for crash durability.
-- **Preserve file permissions and disallow `NaN`/`Infinity` (`allow_nan=False`)** in atomic JSON writers.
-- **Clean up stale activation links** when switching install sources (e.g., remove `engine/current` when activating a `--from-source` build so path discovery doesn't stick to an older prebuilt binary).
+- **Preserve file permissions and disallow `NaN`/`Infinity` (`allow_nan=False`)** in atomic JSON/file writers (`stat.S_IMODE`).
+- **Clean up stale activation links and temporary patches:** Remove `engine/current` when switching to `--from-source`, and always restore patched upstream scripts (e.g., `scripts/install-ctl.sh`) in a `finally:` block so `reims-ctl update` never sees a dirty checkout.
 
-## 6. Numeric, Input & Parser Edge Cases
-- **Reject `bool` wherever `int`/`float` is expected** (`isinstance(x, bool)` is `True` for `int` in Python!), and reject `math.isnan()` / `math.isinf()` / `<= 0` before integer casts or division.
+## 6. Numeric, Input, Image & Parser Edge Cases
+- **Reject `bool` wherever `int`/`float` is expected** (`isinstance(x, bool)` is `True` for `int` in Python!), and reject `math.isnan()` / `math.isinf()` / `<= 0` before integer casts, comparisons (`NaN > X` is `False`!), or division.
+- **Cap user-supplied loop/sample counts** (e.g., `--samples <= 100`) and unlink temp artifacts per iteration so disk never grows unbounded.
 - **Guard against missing system probes (`/proc/meminfo`, `shutil.disk_usage`, `vulkaninfo`):** Never pass fallback `0.0` values into validators that raise on `<= 0`; surface explicit `Severity.FAIL` checks instead.
-- **Stop section-based CLI parsers at the next section header** (`vulkaninfo --summary`), validate parsed entries have required fields, and anchor version regexes with trailing boundary lookaheads so `7.2abc` never matches `7.2.0`.
-- **Filter `ldconfig -p` by native 64-bit ABI qualifier** (`x86-64` / `aarch64`), not only `/lib32/` paths (Fedora/RHEL place 32-bit libs in `/usr/lib/`).
+- **Stop section-based CLI parsers at the next section header** (`vulkaninfo --summary`), validate parsed entries have required fields, anchor version regexes with trailing boundary lookaheads so `7.2abc` never matches `7.2.0`, and never let broad regexes (like `\bdriver\s+` or case-insensitive `\bFATAL\b`) match command headers or routine info logs.
+- **Filter `ldconfig -p` by native 64-bit ABI qualifier** (`x86-64` / `aarch64`), not only `/lib32/` paths (Fedora/RHEL place 32-bit libs in `/usr/lib/`), and include Debian/Ubuntu multiarch `/usr/lib/x86_64-linux-gnu/` paths when probing shared libs.
+- **Validate PNG images strictly per RFC 2083:** Check valid `(color_type, bit_depth)` pairs, `IEND` length `== 0`, consecutive `IDAT` chunks, `S_ISREG` bounded read, `PLTE` palette decoding (`color_type == 3`), exact `expected_raw_bytes` upfront (including all 7 Adam7 passes for `interlace == 1`), cap decompression at `min(max_bytes, expected_raw_bytes) + 1`, require `decomp.eof` and exact byte count, and unfilter all bit depths (`1/2/4/8/16`) instead of using raw-byte heuristics.
+- **Verify regex patches actually match:** When patching an upstream script (e.g., `QEMU_CONFIGURE=(...)`), capture the exact target block separately from surrounding comments, allow `(` boundary before flags (`(?<=[\s(])--enable-spice(?=\s|\)|$)`), and raise an error if the expected block is missing rather than silently returning no-op.
 
 ## 7. Upstream Tool Alignment (`reims-vgpu` & macOS Guests)
 - **Verify real upstream layouts against `steelbrain/reims-vgpu`:**
@@ -53,12 +59,15 @@ This file records every recurring or notable finding caught by **Gemini 4 Neon (
   - **QEMU HID clicks:** Never combine button `down: True` and `down: False` in one `input-send-event` call (QEMU cancels them before sync) — always send press and release as two separate QMP commands.
   - **`reims-ctl create` & `reims-restore finish-eacs`:** ARM64 VMs on x86-64 hosts require `--ipsw` and forbid `--disk`; `--disk-size` conflicts with `--disk`; `--extra-args` only exists on `reims-ctl set`, NOT `reims-ctl create`; `reims-restore finish-eacs` exits with **code 1** on recoverable retry (`"boot it once more"` / `"then finish again"` on stderr).
   - **`reims-ctl snapshot list` format:** Empty message is `<name> has no snapshots: ...`, external disk footer is `not in snapshots: ...`, and header is `name  taken  space` — parse timestamps (`YYYY-MM-DD HH:MM:SS`) from the right so multi-space snapshot names survive intact.
+  - **Stale `qemu.pid`, log rotation, and `KeyboardInterrupt` cleanup:** `reims-ctl` leaves `qemu.pid` on disk after QEMU exits and verifies liveness via `/proc/{pid}/cmdline` containing the VM's `pidfile` (never return `True` on `PermissionError` or missing `/proc/{pid}/stat`). Snapshot pre-start `(st_ino, st_size, first_line)` of `serial.log`/`qemu.log` before `start_vm` so stale logs never false-trigger, read both head (64 KiB) and tail (8 MiB) of `qemu.log` so startup GPU info isn't lost on long runs, and wrap VM monitoring loops in `try ... except BaseException:` to stop orphaned QEMU processes on `KeyboardInterrupt`.
+  - **Version-agnostic boot/trace regexes:** Match Ambrosia early console across version bumps (`Ambrosia\s+[^:\r\n]+:\s*early console`) and match `qemu_system_shutdown_request\s+reason=` with or without `-msg timestamp=on`.
 - **macOS Guest Shell & `simctl` Rules:**
   - macOS ships `/bin/bash` **3.2** (never use Bash 4+ features, and remember double-quoted `"${s//\\/\\\\}"` fails in Bash 3.2 — test scripts with `shopt -s compat32`!).
   - macOS always ships `/usr/bin/python3` as an `xcselect` stub that exits 1 without Xcode/CLT — ALWAYS probe `python3 -c 'import sys' >/dev/null 2>&1`, never `command -v python3`!
   - Apple Xcode/CLT's `/usr/bin/python3` is **Python 3.9.6** — any inline Python inside guest scripts MUST start with `from __future__ import annotations` (or avoid PEP 604 `X | Y` and `list[str]` runtime annotations).
   - Never wrap `yield` inside a setup `try ... except OSError` block in `@contextlib.contextmanager` (or body `OSError`s will be misreported as lock/setup failures).
   - Never pass large `simctl --json` payloads through environment variables (`ARG_MAX` risk); run `xcrun simctl` directly inside Python and filter device types against the selected runtime's `supportedDeviceTypes`.
+  - Always run `xcrun simctl bootstatus <udid> -b` after booting a simulator before screenshotting so SpringBoard finishes initializing, and never override explicit `--app`/`--bundle-id` launches with a default `--url`.
   - `xcrun simctl install` requires an unpacked `.app` bundle (not raw `.ipa`), and symlinked `.app` paths must be resolved or uploaded under a fixed safe basename (`app.app`).
   - Package guest scripts as Python package data (`src/simbox/guest/*.sh` via `importlib.resources`) so wheel installs work outside a git checkout.
 

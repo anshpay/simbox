@@ -27,3 +27,5 @@ def _isolate_host_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.delenv("REIMS_CTL_CONFIG_DIR", raising=False)
     monkeypatch.setattr("simbox.paths._OPT_REIMS_DIR", fake_opt)
     monkeypatch.setattr("simbox.paths.shutil.which", lambda _name: None)
+    monkeypatch.setattr("simbox.engine._SPICE_LIB_CANDIDATES", ())
+    monkeypatch.setattr("simbox.engine._LDCONFIG_FALLBACK_PATHS", ())

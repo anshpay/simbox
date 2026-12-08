@@ -22,9 +22,12 @@ from simbox.engine import (
     _download_to_file,
     _fetch_releases,
     _normalize_extracted_release,
+    _parse_ldconfig_spice_path,
+    _patch_install_ctl_disable_spice,
     _validate_git_ref,
     _validate_https_url,
     check_engine_libs,
+    detect_spice_openssl_mismatch,
     get_engine_status,
     install_engine_from_source,
     install_prebuilt_engine,
@@ -32,12 +35,14 @@ from simbox.engine import (
     parse_sha256sums,
     safe_extract_tar_gz,
     select_linux_x86_64_release,
+    should_disable_spice_for_source_build,
     verify_sha256,
 )
 from simbox.errors import (
     ChecksumMismatchError,
     DiskSpaceError,
     EngineInstallError,
+    SubprocessError,
     UnsafeArchiveError,
 )
 from simbox.paths import (
@@ -1175,3 +1180,211 @@ class TestEngineInstallLifecycle:
             assert len(backups) == 1
             assert str(backups[0]) in str(exc_info.value)
             assert "old\n" in (backups[0] / "bin" / "reims-ctl").read_text(encoding="utf-8")
+
+
+class TestSpiceOpensslCompatibility:
+    def test_detect_spice_openssl_mismatch(self) -> None:
+        arch_ldd = (
+            "\tlinux-vdso.so.1 (0x00007fff0000)\n"
+            "\tlibssl.so.4 => not found\n"
+            "\tlibcrypto.so.4 => not found\n"
+            "\tlibc.so.6 => /usr/lib/libc.so.6 (0x00007f000001)\n"
+        )
+        assert detect_spice_openssl_mismatch(arch_ldd) is True
+        assert detect_spice_openssl_mismatch("\tlibfoo.so.1 => not found\n") is True
+        assert (
+            detect_spice_openssl_mismatch("\tlibssl.so.3 => /usr/lib/libssl.so.3 (0x0)\n") is False
+        )
+        assert detect_spice_openssl_mismatch("") is False
+
+    def test_should_disable_spice_probes_libspice_with_c_locale_and_ldconfig_abi(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Multiarch ldconfig -p parsing filters by native 64-bit ABI qualifier
+        ldconfig_out = (
+            "\tlibspice-server.so.1 (libc6) => /usr/lib/libspice-server.so.1\n"
+            "\tlibspice-server.so.1 (libc6,x86-64) => "
+            "/usr/lib/x86_64-linux-gnu/libspice-server.so.1\n"
+            "\tlibspice-server.so.1 (libc6,AArch64) => "
+            "/usr/lib/aarch64-linux-gnu/libspice-server.so.1\n"
+        )
+        assert _parse_ldconfig_spice_path(ldconfig_out, machine="x86_64") == Path(
+            "/usr/lib/x86_64-linux-gnu/libspice-server.so.1"
+        )
+        assert _parse_ldconfig_spice_path(ldconfig_out, machine="aarch64") == Path(
+            "/usr/lib/aarch64-linux-gnu/libspice-server.so.1"
+        )
+
+        # End-to-end probe via ldconfig -p -> ldd
+        fake_multiarch = tmp_path / "x86_64-linux-gnu" / "libspice-server.so.1"
+        fake_multiarch.parent.mkdir(parents=True)
+        fake_multiarch.write_bytes(b"ELF")
+        monkeypatch.setattr(
+            "simbox.engine.shutil.which",
+            lambda name: f"/usr/bin/{name}" if name in ("ldd", "ldconfig") else None,
+        )
+
+        def fake_subproc(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            env = kwargs.get("env")
+            assert isinstance(env, dict) and env.get("LC_ALL") == "C"
+            if cmd[0].endswith("ldconfig"):
+                return subprocess.CompletedProcess(
+                    args=cmd,
+                    returncode=0,
+                    stdout=f"\tlibspice-server.so.1 (libc6,x86-64) => {fake_multiarch}\n",
+                    stderr="",
+                )
+            assert cmd == ["/usr/bin/ldd", "--", str(fake_multiarch)]
+            return subprocess.CompletedProcess(
+                args=cmd,
+                returncode=0,
+                stdout="\tlibssl.so.4 => not found\n",
+                stderr="",
+            )
+
+        with (
+            patch("simbox.engine.platform.machine", return_value="x86_64"),
+            patch("simbox.engine.subprocess.run", side_effect=fake_subproc),
+        ):
+            assert should_disable_spice_for_source_build() is True
+
+        # Fallback static candidate path + non-zero ldd return code -> False
+        fake_lib = tmp_path / "libspice-server.so.1"
+        fake_lib.write_bytes(b"ELF")
+        monkeypatch.setattr("simbox.engine._SPICE_LIB_CANDIDATES", (fake_lib,))
+        monkeypatch.setattr(
+            "simbox.engine.shutil.which",
+            lambda name: "/usr/bin/ldd" if name == "ldd" else None,
+        )
+        fail_proc = subprocess.CompletedProcess(
+            args=["/usr/bin/ldd", "--", str(fake_lib)],
+            returncode=1,
+            stdout="\tlibssl.so.4 => not found\n",
+            stderr="error",
+        )
+        with patch("simbox.engine.subprocess.run", return_value=fail_proc):
+            assert should_disable_spice_for_source_build() is False
+
+    def test_patch_install_ctl_disable_spice_multiline_boundaries_comments_and_drift(self) -> None:
+        sample_script = """\
+case "$OS/$ARCH" in
+  Linux/x86_64)
+    # Note: upstream uses --enable-spice here
+    PLATFORM=linux-x86_64
+    QEMU_TARGETS=(x86_64-softmmu aarch64-softmmu)
+    QEMU_CONFIGURE=(--enable-spice --enable-kvm --disable-sdl --enable-gtk
+      --enable-slirp --enable-libusb --enable-gnutls)
+    ;;
+  Darwin/arm64)
+    QEMU_CONFIGURE=(--enable-hvf --enable-spice)
+    ;;
+esac
+"""
+        patched, changed = _patch_install_ctl_disable_spice(sample_script)
+        assert changed is True
+        # Comment outside QEMU_CONFIGURE=(...) must remain untouched
+        assert "# Note: upstream uses --enable-spice here" in patched
+        # Flag immediately after '(' must be patched cleanly
+        assert "QEMU_CONFIGURE=(--disable-spice --enable-spice-protocol --enable-kvm" in patched
+        # Non-Linux/x86_64 block remains untouched
+        assert "QEMU_CONFIGURE=(--enable-hvf --enable-spice)" in patched
+
+        # Re-running patch is idempotent
+        patched2, changed2 = _patch_install_ctl_disable_spice(patched)
+        assert changed2 is False
+        assert patched2 == patched
+
+        # Upstream drift: missing Linux/x86_64 QEMU_CONFIGURE block must raise EngineInstallError
+        with pytest.raises(EngineInstallError, match="Could not locate"):
+            _patch_install_ctl_disable_spice("#!/bin/bash\necho changed\n")
+
+        # Upstream drift: block with neither --enable-spice nor --disable-spice must raise
+        no_spice = (
+            'case "$OS/$ARCH" in\n'
+            "  Linux/x86_64)\n"
+            "    QEMU_CONFIGURE=(--enable-kvm --enable-spice-protocol)\n"
+            "    ;;\n"
+            "esac\n"
+        )
+        with pytest.raises(EngineInstallError, match="neither --enable-spice nor --disable-spice"):
+            _patch_install_ctl_disable_spice(no_spice)
+
+    def test_install_from_source_patches_during_build_and_restores_on_success_and_failure(
+        self, tmp_path: Path
+    ) -> None:
+        paths = SimboxPaths(home=tmp_path / "simbox")
+        install_script_text = (
+            '#!/bin/bash\ncase "$OS/$ARCH" in\n'
+            "  Linux/x86_64)\n"
+            "    QEMU_CONFIGURE=(--enable-kvm --enable-spice --enable-gnutls)\n"
+            "    ;;\n"
+            "esac\n"
+        )
+        observed_during_build: list[str] = []
+
+        def fake_run(
+            cmd: list[str],
+            *,
+            cwd: Path | None = None,
+            env: dict[str, str] | None = None,
+            timeout: float = 300.0,
+        ) -> subprocess.CompletedProcess[str]:
+            if len(cmd) > 1 and cmd[1] == "clone":
+                script = paths.engine_source_dir / "scripts" / "install-ctl.sh"
+                script.parent.mkdir(parents=True, exist_ok=True)
+                script.write_text(install_script_text, encoding="utf-8")
+                script.chmod(0o755)
+            elif cmd[0].endswith("bash"):
+                observed_during_build.append(Path(cmd[1]).read_text(encoding="utf-8"))
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        with (
+            patch("simbox.engine._ensure_free_disk_space"),
+            patch(
+                "simbox.engine.shutil.which",
+                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
+            ),
+            patch("simbox.engine._run_checked", side_effect=fake_run),
+            patch("simbox.engine.should_disable_spice_for_source_build", return_value=True),
+        ):
+            install_engine_from_source(paths, ref="master")
+
+        # Script WAS patched while install-ctl.sh ran...
+        assert len(observed_during_build) == 1
+        assert "--disable-spice --enable-spice-protocol" in observed_during_build[0]
+        assert "--enable-spice " not in observed_during_build[0]
+        # ...and RESTORED afterward so git checkout stays clean!
+        script_path = paths.engine_source_dir / "scripts" / "install-ctl.sh"
+        assert script_path.read_text(encoding="utf-8") == install_script_text
+        manifest_text = (paths.engine_dir / "source-manifest.json").read_text(encoding="utf-8")
+        manifest = json.loads(manifest_text)
+        assert manifest["spice_disabled"] is True
+
+        # Also restored when build fails!
+        (paths.engine_source_dir / ".git").mkdir(exist_ok=True)
+
+        def fake_run_fail(
+            cmd: list[str],
+            *,
+            cwd: Path | None = None,
+            env: dict[str, str] | None = None,
+            timeout: float = 300.0,
+        ) -> subprocess.CompletedProcess[str]:
+            if cmd[0].endswith("bash"):
+                assert "--disable-spice" in Path(cmd[1]).read_text(encoding="utf-8")
+                raise SubprocessError("build failed", cmd=cmd, returncode=1)
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        with (
+            patch("simbox.engine._ensure_free_disk_space"),
+            patch(
+                "simbox.engine.shutil.which",
+                side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
+            ),
+            patch("simbox.engine._run_checked", side_effect=fake_run_fail),
+            patch("simbox.engine.should_disable_spice_for_source_build", return_value=True),
+            pytest.raises(SubprocessError, match="build failed"),
+        ):
+            install_engine_from_source(paths, ref="master")
+
+        assert script_path.read_text(encoding="utf-8") == install_script_text

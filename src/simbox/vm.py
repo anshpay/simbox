@@ -792,6 +792,20 @@ class VmManager:
         )
         return proc.stdout
 
+    def set_logs(self, name: str, enabled: bool = True) -> str:
+        """Enable or disable VM serial/QEMU logs via `reims-ctl set <name> --logs true|false`."""
+        clean_name = validate_vm_name(name)
+        if not isinstance(enabled, bool):
+            raise VmError(f"enabled must be a boolean, got {enabled!r}")
+        reims_ctl = self._require_reims_ctl()
+        flag_val = "true" if enabled else "false"
+        proc = self._run_cmd(
+            [str(reims_ctl), "set", clean_name, "--logs", flag_val],
+            timeout=60.0,
+            action=f"reims-ctl set {clean_name} --logs {flag_val}",
+        )
+        return proc.stdout
+
     def start_vm(self, name: str, *, headless: bool = False) -> str:
         """Start a VM (optionally headless)."""
         clean_name = validate_vm_name(name)

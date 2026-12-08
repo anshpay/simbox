@@ -7,10 +7,14 @@ from unittest.mock import patch
 import pytest
 
 from simbox import __version__
+from simbox.benchmark import BenchmarkReport, GpuTelemetry
 from simbox.cli import main
 from simbox.doctor import CheckResult, DoctorReport, HostInfo, Severity
+from simbox.drivers import DriverArtifact, DriverBundleManifest
 from simbox.engine import EngineStatus, LibCheckResult
 from simbox.iphone import GuestEnvironmentInfo, SimulatorDevice
+from simbox.macos27 import EacsMonitorResult
+from simbox.smoke import SmokeTestResult
 from simbox.vm import EacsResult, VmRecord
 
 
@@ -193,6 +197,7 @@ class TestCliCommands:
         "argv",
         [
             ["engine", "install", "--ref", "main", "--json"],
+            ["engine", "install", "--disable-spice", "--json"],
             ["engine", "install", "--from-source", "--tag", "v1.0.0", "--json"],
             ["engine", "install", "--from-source", "--force", "--json"],
             ["engine", "install", "--from-source", "--prerelease", "--json"],
@@ -463,3 +468,224 @@ class TestIphoneCliCommands:
         assert "Host simbox-ios27" in stanza
         assert "Port 2225" in stanza
         assert "User admin" in stanza
+
+
+class TestMilestone3CliCommands:
+    def test_engine_install_disable_spice_flag(self) -> None:
+        fake_status = EngineStatus(
+            installed=True,
+            version=None,
+            tag="master",
+            source="source",
+            engine_root=Path("/tmp/src"),
+            reims_ctl=Path("/tmp/bin/reims-ctl"),
+            qemu_x86_64=None,
+            qemu_aarch64=None,
+            tools={},
+            manifest_path=None,
+        )
+        with patch("simbox.cli.install_engine_from_source", return_value=fake_status) as mock_src:
+            assert main(["engine", "install", "--from-source", "--disable-spice"]) == 0
+            _, kwargs = mock_src.call_args
+            assert kwargs == {"ref": "master", "disable_spice": True}
+
+    def test_vm_wait_eacs_and_benchmark_cli(self, capsys: pytest.CaptureFixture[str]) -> None:
+        mon_ok = EacsMonitorResult(
+            vm_name="macos27",
+            attempts=1,
+            completed=True,
+            snapshot_taken=True,
+            elapsed_seconds=45.2,
+            serial_tail="done",
+            message="EACS finished",
+        )
+        with patch("simbox.cli.orchestrate_eacs_first_boot", return_value=mon_ok) as mock_eacs:
+            assert (
+                main(
+                    [
+                        "vm",
+                        "wait-eacs",
+                        "macos27",
+                        "--max-attempts",
+                        "4",
+                        "--timeout",
+                        "600",
+                        "--no-snapshots",
+                        "--json",
+                    ]
+                )
+                == 0
+            )
+            payload = json.loads(capsys.readouterr().out)
+            assert payload["completed"] is True
+            _, kwargs = mock_eacs.call_args
+            assert kwargs == {
+                "max_attempts": 4,
+                "timeout_seconds": 600.0,
+                "take_snapshots": False,
+            }
+
+        bench = BenchmarkReport(
+            vm_name="macos26",
+            profile="macos26-x64",
+            arch="x86_64",
+            qmp_screendump_ms=38.4,
+            screendump_bytes=80000,
+            ssh_rtt_ms=52.1,
+            simctl_list_ms=190.0,
+            gpu_telemetry=GpuTelemetry(gpu_name="AMD Radeon", driver="radv Mesa"),
+            smooth_verdict="smooth",
+            notes=["KVM smooth"],
+        )
+        with patch("simbox.cli.run_vm_benchmark", return_value=bench) as mock_bench:
+            assert (
+                main(["vm", "benchmark", "macos26", "--samples", "5", "--port", "2223", "--json"])
+                == 0
+            )
+            data = json.loads(capsys.readouterr().out)
+            assert data["smooth_verdict"] == "smooth"
+            assert mock_bench.call_args.kwargs["samples"] == 5
+
+            assert main(["vm", "benchmark", "macos26"]) == 0
+            assert "Benchmark Report for VM 'macos26'" in capsys.readouterr().out
+
+    def test_drivers_inspect_and_stage_cli(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        src_dir = tmp_path / "reims-src"
+        src_dir.mkdir()
+        art = DriverArtifact(
+            name="Graft.kext",
+            arch="x86_64",
+            path=src_dir / "Graft.kext",
+            sha256="a" * 64,
+            size_bytes=1234,
+        )
+        manifest = DriverBundleManifest(
+            profile="macos27-x64-hybrid",
+            arch="x86_64",
+            reims_commit="8935e14",
+            artifacts=[art],
+            opencore_kext_entries=[{"BundlePath": "Graft.kext"}],
+            created_at="2026-12-08T19:00:00+00:00",
+        )
+        out_dir = tmp_path / "staged"
+
+        with (
+            patch("simbox.cli.resolve_reims_source_dir", return_value=src_dir),
+            patch("simbox.cli.inspect_reims_guest_drivers", return_value=[art]),
+        ):
+            assert main(["drivers", "inspect", "--reims-src", str(src_dir), "--json"]) == 0
+            payload = json.loads(capsys.readouterr().out)
+            assert payload["artifacts"][0]["name"] == "Graft.kext"
+
+            assert main(["drivers", "inspect"]) == 0
+            assert "Graft.kext" in capsys.readouterr().out
+
+        with patch("simbox.cli.stage_hybrid_driver_overlay", return_value=manifest):
+            argv = [
+                "drivers",
+                "stage",
+                "--out",
+                str(out_dir),
+                "--reims-src",
+                str(src_dir),
+                "--json",
+            ]
+            assert main(argv) == 0
+            data = json.loads(capsys.readouterr().out)
+            assert data["profile"] == "macos27-x64-hybrid"
+
+            assert main(["drivers", "stage", "--out", str(out_dir)]) == 0
+            assert "install-reims-overlay.sh" in capsys.readouterr().out
+
+    def test_iphone_smoke_test_cli(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        passed_res = SmokeTestResult(
+            vm_name="ios27",
+            device_udid="12345678-1234-1234-1234-1234567890AB",
+            device_name="iPhone 17 Pro",
+            runtime="iOS 27.2",
+            url_opened="exp://127.0.0.1:8081",
+            screenshot_path=tmp_path / "smoke.png",
+            screenshot_bytes=4096,
+            non_blank=True,
+            elapsed_seconds=3.4,
+            steps=[{"step": "verify_png", "ok": True, "detail": "ok"}],
+            passed=True,
+            error=None,
+        )
+        failed_res = SmokeTestResult(
+            vm_name="ios27",
+            device_udid=None,
+            device_name=None,
+            runtime=None,
+            url_opened=None,
+            screenshot_path=None,
+            screenshot_bytes=0,
+            non_blank=False,
+            elapsed_seconds=1.1,
+            steps=[],
+            passed=False,
+            error="blank frame",
+        )
+
+        with patch("simbox.cli.run_iphone_smoke_test", return_value=passed_res) as mock_smoke:
+            assert (
+                main(
+                    [
+                        "iphone",
+                        "smoke-test",
+                        "ios27",
+                        "--device",
+                        "iPhone 17 Pro",
+                        "--url",
+                        "exp://127.0.0.1:8081",
+                        "--out",
+                        str(tmp_path / "smoke.png"),
+                        "--json",
+                    ]
+                )
+                == 0
+            )
+            payload = json.loads(capsys.readouterr().out)
+            assert payload["ok"] is True
+            assert payload["passed"] is True
+            assert mock_smoke.call_args.kwargs["test_url"] == "exp://127.0.0.1:8081"
+
+            # Without --url, CLI passes test_url=None so run_iphone_smoke_test can decide default
+            rc_no_url = main(
+                ["iphone", "smoke-test", "ios27", "--bundle-id", "com.x10x.app", "--json"]
+            )
+            assert rc_no_url == 0
+            capsys.readouterr()
+            assert mock_smoke.call_args.kwargs["test_url"] is None
+
+        with patch("simbox.cli.run_iphone_smoke_test", return_value=failed_res):
+            assert main(["iphone", "smoke-test", "ios27"]) == 1
+            assert "FAIL" in capsys.readouterr().out
+            assert main(["iphone", "smoke-test", "ios27", "--json"]) == 1
+            fail_payload = json.loads(capsys.readouterr().out)
+            assert fail_payload["ok"] is False
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["drivers", "inspect", "--reims-src", "", "--json"],
+            ["drivers", "stage", "--out", "", "--json"],
+            ["drivers", "stage", "--out", "/tmp/stage", "--reims-src", "", "--json"],
+            ["iphone", "smoke-test", "ios27", "--device", "", "--json"],
+            ["iphone", "smoke-test", "ios27", "--url", "", "--json"],
+            ["iphone", "smoke-test", "ios27", "--app", "", "--json"],
+            ["iphone", "smoke-test", "ios27", "--bundle-id", "", "--json"],
+            ["iphone", "smoke-test", "ios27", "--out", "", "--json"],
+        ],
+    )
+    def test_m3_cli_rejects_empty_string_flags(
+        self, argv: list[str], capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        rc = main(argv)
+        assert rc == 1
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["ok"] is False

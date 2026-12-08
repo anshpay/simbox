@@ -10,7 +10,15 @@ from pathlib import Path
 from typing import Any
 
 from simbox import __version__
+from simbox.benchmark import BenchmarkReport, run_vm_benchmark
 from simbox.doctor import format_doctor_report, run_doctor
+from simbox.drivers import (
+    DriverArtifact,
+    DriverBundleManifest,
+    inspect_reims_guest_drivers,
+    resolve_reims_source_dir,
+    stage_hybrid_driver_overlay,
+)
 from simbox.engine import (
     EngineStatus,
     LibCheckResult,
@@ -19,7 +27,7 @@ from simbox.engine import (
     install_engine_from_source,
     install_prebuilt_engine,
 )
-from simbox.errors import SimboxError, SshError, VmError
+from simbox.errors import DriverError, IphoneBridgeError, SimboxError, SshError, VmError
 from simbox.iphone import (
     GuestEnvironmentInfo,
     GuestSshClient,
@@ -28,8 +36,10 @@ from simbox.iphone import (
     SshConfig,
     render_ssh_config_entry,
 )
+from simbox.macos27 import EacsMonitorResult, orchestrate_eacs_first_boot
 from simbox.paths import SimboxPaths
 from simbox.profiles import VmProfile, get_profile, list_profiles
+from simbox.smoke import SmokeTestResult, run_iphone_smoke_test
 from simbox.vm import VmManager, get_vm_record, parse_snapshot_list, validate_vm_name
 
 
@@ -175,6 +185,96 @@ def _format_simulator_list(devices: Sequence[SimulatorDevice]) -> str:
     for dev in devices:
         avail = "yes" if dev.is_available else "no"
         lines.append(f"{dev.name:<24} {dev.state:<10} {avail:<6} {dev.udid:<38} {dev.runtime}")
+    return "\n".join(lines)
+
+
+def _format_eacs_monitor(result: EacsMonitorResult) -> str:
+    status = "COMPLETED" if result.completed else "INCOMPLETE"
+    lines = [
+        f"EACS first-boot [{status}] for VM '{result.vm_name}'",
+        f"  Attempts:  {result.attempts}",
+        f"  Elapsed:   {result.elapsed_seconds:.1f}s",
+        f"  Snapshot:  {'post-eacs ready' if result.snapshot_taken else 'skipped'}",
+        f"  Detail:    {result.message}",
+    ]
+    return "\n".join(lines)
+
+
+def _format_benchmark_report(report: BenchmarkReport) -> str:
+    gpu = report.gpu_telemetry
+    qmp_str = f"{report.qmp_screendump_ms:.2f} ms" if report.qmp_screendump_ms is not None else "-"
+    ssh_str = f"{report.ssh_rtt_ms:.2f} ms" if report.ssh_rtt_ms is not None else "-"
+    sim_str = f"{report.simctl_list_ms:.2f} ms" if report.simctl_list_ms is not None else "-"
+    lines = [
+        f"Benchmark Report for VM '{report.vm_name}' ({report.profile} / {report.arch})",
+        f"  Verdict:          {report.smooth_verdict}",
+        f"  QMP Screendump:   {qmp_str} ({report.screendump_bytes} bytes)",
+        f"  SSH RTT:          {ssh_str}",
+        f"  simctl list RTT:  {sim_str}",
+        f"  Vulkan GPU:       {gpu.gpu_name or 'none detected'}",
+        f"  GPU Driver:       {gpu.driver or '-'}",
+        (
+            f"  Metal Pipelines:  created={gpu.metal_pipelines_created}, "
+            f"finished={gpu.metal_pipelines_finished}, "
+            f"direct_dispatches={gpu.direct_dispatches}"
+        ),
+        (
+            f"  Surface / Swap:   command_buffers={gpu.command_buffers}, "
+            f"over_copies={gpu.over_copies}, "
+            f"scanout_imports={gpu.scanout_imports}, "
+            f"swap_errors={gpu.swap_errors}"
+        ),
+    ]
+    if report.notes:
+        lines.append("  Notes:")
+        for note in report.notes:
+            lines.append(f"    - {note}")
+    return "\n".join(lines)
+
+
+def _format_driver_artifacts(src_dir: Path, artifacts: Sequence[DriverArtifact]) -> str:
+    if not artifacts:
+        return f"No reims-vgpu guest driver artifacts found under {src_dir}."
+    lines = [
+        f"reims-vgpu guest drivers under {src_dir}:",
+        f"{'NAME':<24} {'ARCH':<8} {'BYTES':>10}  SHA-256",
+        "-" * 96,
+    ]
+    for art in artifacts:
+        lines.append(f"{art.name:<24} {art.arch:<8} {art.size_bytes:>10}  {art.sha256}")
+    return "\n".join(lines)
+
+
+def _format_driver_manifest(out_dir: Path, manifest: DriverBundleManifest) -> str:
+    kext_names = ", ".join(e["BundlePath"] for e in manifest.opencore_kext_entries)
+    lines = [
+        f"Staged {manifest.profile} ({manifest.arch}) driver overlay in {out_dir}",
+        f"  reims-vgpu commit: {manifest.reims_commit or 'unknown'}",
+        f"  Artifacts staged:  {len(manifest.artifacts)}",
+        f"  OpenCore kexts:    {kext_names}",
+        f"  Installer script:  {out_dir / 'install-reims-overlay.sh'}",
+    ]
+    return "\n".join(lines)
+
+
+def _format_smoke_result(result: SmokeTestResult) -> str:
+    verdict = "PASS" if result.passed else "FAIL"
+    lines = [
+        f"Virtual iPhone Smoke Test [{verdict}] for VM '{result.vm_name}'",
+        f"  Device:      {result.device_name or '-'} ({result.device_udid or '-'})",
+        f"  Runtime:     {result.runtime or '-'}",
+        f"  URL Opened:  {result.url_opened or '-'}",
+        (
+            f"  Screenshot:  {result.screenshot_path or '-'} "
+            f"({result.screenshot_bytes} bytes, non_blank={result.non_blank})"
+        ),
+        f"  Elapsed:     {result.elapsed_seconds:.2f}s",
+    ]
+    if result.error:
+        lines.append(f"  Error:       {result.error}")
+    for step in result.steps:
+        mark = "OK" if step.get("ok") else "FAIL"
+        lines.append(f"  [{mark:<4}] {step.get('step')}: {step.get('detail')}")
     return "\n".join(lines)
 
 
@@ -340,6 +440,44 @@ def _register_vm_parsers(subparsers: argparse._SubParsersAction[argparse.Argumen
     vm_finish_eacs.add_argument("name", help="VM name.")
     vm_finish_eacs.add_argument("--json", action="store_true", help="Output JSON.")
 
+    vm_wait_eacs = vm_sub.add_parser(
+        "wait-eacs",
+        help="Automate ARM64 macOS 27 EACS first-boot monitoring, reset detection, and finish.",
+    )
+    vm_wait_eacs.add_argument("name", help="VM name.")
+    vm_wait_eacs.add_argument(
+        "--max-attempts",
+        type=int,
+        default=3,
+        help="Maximum EACS boot attempts (default: 3).",
+    )
+    vm_wait_eacs.add_argument(
+        "--timeout",
+        type=float,
+        default=1800.0,
+        help="Total timeout in seconds (default: 1800).",
+    )
+    vm_wait_eacs.add_argument(
+        "--no-snapshots",
+        action="store_true",
+        help="Skip automatic post-restore and post-eacs snapshots.",
+    )
+    vm_wait_eacs.add_argument("--json", action="store_true", help="Output JSON.")
+
+    vm_benchmark = vm_sub.add_parser(
+        "benchmark",
+        help="Measure QMP framebuffer latency, GPU telemetry, and guest SSH/simctl RTT.",
+    )
+    vm_benchmark.add_argument("name", help="VM name.")
+    vm_benchmark.add_argument(
+        "--samples",
+        type=int,
+        default=3,
+        help="Number of QMP screendump samples for median latency (default: 3).",
+    )
+    _add_ssh_options(vm_benchmark)
+    vm_benchmark.add_argument("--json", action="store_true", help="Output JSON.")
+
     vm_debloat = vm_sub.add_parser(
         "debloat",
         help="Run packaged debloat-macos.sh inside the VM over SSH.",
@@ -446,6 +584,75 @@ def _register_iphone_parsers(
     iphone_ssh_config.add_argument("name", help="VM name.")
     _add_ssh_options(iphone_ssh_config)
 
+    iphone_smoke = iphone_sub.add_parser(
+        "smoke-test",
+        help="Run an end-to-end Virtual iPhone Simulator smoke test and verify non-blank PNG.",
+    )
+    iphone_smoke.add_argument("name", help="VM name.")
+    iphone_smoke.add_argument(
+        "--device",
+        default=None,
+        help="Simulator UDID, 'booted', or exact device name (auto-selects if omitted).",
+    )
+    iphone_smoke.add_argument(
+        "--url",
+        default=None,
+        help=(
+            "URL or deep link to open during smoke test "
+            "(defaults to https://example.com unless --app or --bundle-id is given)."
+        ),
+    )
+    iphone_smoke.add_argument(
+        "--app",
+        default=None,
+        help="Optional local simulator-built .app bundle directory to install.",
+    )
+    iphone_smoke.add_argument(
+        "--bundle-id",
+        default=None,
+        help="Optional bundle identifier to launch before opening URL.",
+    )
+    iphone_smoke.add_argument(
+        "--out",
+        default=None,
+        help="Optional local output path for captured simulator PNG.",
+    )
+    _add_ssh_options(iphone_smoke)
+    iphone_smoke.add_argument("--json", action="store_true", help="Output JSON.")
+
+
+def _register_drivers_parsers(
+    subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
+) -> None:
+    drivers_parser = subparsers.add_parser(
+        "drivers",
+        help="Inspect and stage reims-vgpu macOS 27 hybrid guest driver overlays.",
+    )
+    drivers_sub = drivers_parser.add_subparsers(dest="drivers_cmd", required=True)
+
+    drivers_inspect = drivers_sub.add_parser(
+        "inspect",
+        help="Inspect and hash prebuilt reims-vgpu x86_64/arm64e guest drivers and ROM.",
+    )
+    drivers_inspect.add_argument(
+        "--reims-src",
+        default=None,
+        help="Path to local reims-vgpu checkout (defaults to SIMBOX_HOME engine source).",
+    )
+    drivers_inspect.add_argument("--json", action="store_true", help="Output JSON.")
+
+    drivers_stage = drivers_sub.add_parser(
+        "stage",
+        help="Stage validated x86_64 reims-vgpu OpenCore driver overlay and installer script.",
+    )
+    drivers_stage.add_argument("--out", required=True, help="Output directory for staged overlay.")
+    drivers_stage.add_argument(
+        "--reims-src",
+        default=None,
+        help="Path to local reims-vgpu checkout (defaults to SIMBOX_HOME engine source).",
+    )
+    drivers_stage.add_argument("--json", action="store_true", help="Output JSON.")
+
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -500,6 +707,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Git branch/tag/SHA to build when using --from-source (default: master).",
     )
     engine_install.add_argument(
+        "--disable-spice",
+        action="store_true",
+        help="Patch scripts/install-ctl.sh to disable SPICE server (for Arch/OpenSSL-3 hosts).",
+    )
+    engine_install.add_argument(
         "--force",
         action="store_true",
         help="Reinstall even if the target release is already present.",
@@ -520,6 +732,7 @@ def build_parser() -> argparse.ArgumentParser:
     _register_vm_parsers(subparsers)
     _register_snapshot_parsers(subparsers)
     _register_iphone_parsers(subparsers)
+    _register_drivers_parsers(subparsers)
 
     return parser
 
@@ -622,6 +835,34 @@ def _handle_vm_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
             _print_output(result.message)
         return 0
 
+    if args.vm_cmd == "wait-eacs":
+        mon_result = orchestrate_eacs_first_boot(
+            mgr,
+            args.name,
+            max_attempts=args.max_attempts,
+            timeout_seconds=args.timeout,
+            take_snapshots=not args.no_snapshots,
+        )
+        if args.json:
+            _print_json(mon_result.to_dict())
+        else:
+            print(_format_eacs_monitor(mon_result))
+        return 0 if mon_result.completed else 1
+
+    if args.vm_cmd == "benchmark":
+        ssh_cfg = _build_ssh_config(paths, args.name, args)
+        report = run_vm_benchmark(
+            mgr,
+            args.name,
+            ssh_config=ssh_cfg,
+            samples=args.samples,
+        )
+        if args.json:
+            _print_json(report.to_dict())
+        else:
+            print(_format_benchmark_report(report))
+        return 0
+
     if args.vm_cmd == "debloat":
         ssh_cfg = _build_ssh_config(paths, args.name, args)
         bridge = IphoneBridge(GuestSshClient(ssh_cfg))
@@ -719,7 +960,54 @@ def _handle_iphone_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
             print(f"Saved iOS Simulator screenshot to {saved}")
         return 0
 
+    if args.iphone_cmd == "smoke-test":
+        app_path = _optional_cli_path(args.app, "--app", err_cls=IphoneBridgeError)
+        out_path = _optional_cli_path(args.out, "--out", err_cls=IphoneBridgeError)
+        smoke_res = run_iphone_smoke_test(
+            bridge,
+            args.name,
+            device=args.device,
+            test_url=args.url,
+            screenshot_out=out_path,
+            app_bundle=app_path,
+            bundle_id=args.bundle_id,
+        )
+        if args.json:
+            _print_json(smoke_res.to_dict())
+        else:
+            print(_format_smoke_result(smoke_res))
+        return 0 if smoke_res.passed else 1
+
     raise SimboxError(f"Unhandled iphone subcommand: {args.iphone_cmd!r}")
+
+
+def _handle_drivers_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
+    if args.drivers_cmd == "inspect":
+        reims_src = _optional_cli_path(args.reims_src, "--reims-src", err_cls=DriverError)
+        src_dir = resolve_reims_source_dir(paths, reims_src)
+        artifacts = inspect_reims_guest_drivers(src_dir)
+        if args.json:
+            _print_json(
+                {
+                    "reims_src_dir": str(src_dir),
+                    "artifacts": [art.to_dict() for art in artifacts],
+                }
+            )
+        else:
+            print(_format_driver_artifacts(src_dir, artifacts))
+        return 0
+
+    if args.drivers_cmd == "stage":
+        out_dir = _require_cli_path(args.out, "--out", err_cls=DriverError)
+        reims_src = _optional_cli_path(args.reims_src, "--reims-src", err_cls=DriverError)
+        manifest = stage_hybrid_driver_overlay(paths, out_dir, reims_src_dir=reims_src)
+        if args.json:
+            _print_json(manifest.to_dict())
+        else:
+            print(_format_driver_manifest(out_dir.expanduser().resolve(), manifest))
+        return 0
+
+    raise SimboxError(f"Unhandled drivers subcommand: {args.drivers_cmd!r}")
 
 
 def _handle_command(args: argparse.Namespace) -> int:
@@ -779,15 +1067,21 @@ def _handle_command(args: argparse.Namespace) -> int:
                             "--from-source for prebuilt releases."
                         ),
                     )
-                status = install_engine_from_source(
-                    paths, ref="master" if args.ref is None else args.ref
-                )
+                src_kwargs: dict[str, Any] = {"ref": "master" if args.ref is None else args.ref}
+                if args.disable_spice:
+                    src_kwargs["disable_spice"] = True
+                status = install_engine_from_source(paths, **src_kwargs)
             else:
+                src_only: list[str] = []
                 if args.ref is not None:
+                    src_only.append("--ref")
+                if args.disable_spice:
+                    src_only.append("--disable-spice")
+                if src_only:
                     raise SimboxError(
-                        "--ref can only be used with --from-source",
+                        f"{', '.join(src_only)} can only be used with --from-source",
                         hint=(
-                            "Pass --from-source --ref <REF>, or use --tag <TAG> "
+                            "Pass --from-source with --ref / --disable-spice, or use --tag <TAG> "
                             "for a prebuilt release."
                         ),
                     )
@@ -830,6 +1124,9 @@ def _handle_command(args: argparse.Namespace) -> int:
 
     if args.command == "iphone":
         return _handle_iphone_command(paths, args)
+
+    if args.command == "drivers":
+        return _handle_drivers_command(paths, args)
 
     raise SimboxError(f"Unhandled command: {args.command!r}")
 

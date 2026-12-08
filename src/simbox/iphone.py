@@ -869,6 +869,15 @@ class IphoneBridge:
                 return f"Simulator {udid} is already booted"
             raise
 
+    def wait_booted(self, target: str, *, timeout: float = 120.0) -> str:
+        """Wait until an iOS Simulator finishes booting (SpringBoard ready)."""
+        udid = self._resolve_target(target)
+        proc = self.ssh.run(
+            f"xcrun simctl bootstatus {shlex.quote(udid)} -b",
+            timeout=timeout,
+        )
+        return proc.stdout.strip() or f"Simulator {udid} boot completed"
+
     def shutdown(self, target: str) -> str:
         """Shut down an iOS Simulator by UDID, 'booted', or exact device name."""
         udid = self._resolve_target(target)

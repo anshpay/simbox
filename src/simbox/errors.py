@@ -99,3 +99,7 @@ class SshError(SimboxError):
 
 class IphoneBridgeError(SimboxError):
     """Raised when macOS guest iOS Simulator (simctl) bridge operations fail."""
+
+
+class DriverError(SimboxError):
+    """Raised when inspecting, validating, or staging guest driver overlays fails."""
