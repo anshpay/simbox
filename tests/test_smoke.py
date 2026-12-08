@@ -9,6 +9,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+import simbox.smoke as smoke_mod
 from simbox.errors import IphoneBridgeError, SshError, VmError
 from simbox.iphone import (
     GuestEnvironmentInfo,
@@ -600,6 +601,10 @@ class TestPngNonBlankValidator:
 
 
 class TestRunIphoneSmokeTest:
+    @pytest.fixture(autouse=True)
+    def _patch_smoke_sleep(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(smoke_mod, "_sleep", lambda _secs: None)
+
     def _make_mock_bridge(self, *, simctl_ok: bool = True, booted: bool = False) -> MagicMock:
         bridge = MagicMock(spec=IphoneBridge)
         bridge.check_environment.return_value = GuestEnvironmentInfo(
@@ -1136,3 +1141,171 @@ class TestRunIphoneSmokeTest:
             _resolve_app_bundle_id(bad_key_app)
         assert "Info.plist" in key_exc.value.message
         assert "--bundle-id" in (key_exc.value.hint or "")
+
+    def test_booted_device_still_waits_for_bootstatus_before_launch_and_open(
+        self, tmp_path: Path
+    ) -> None:
+        bridge = self._make_mock_bridge(booted=True)
+        out_png = tmp_path / "booted-settle.png"
+        events: list[str] = []
+
+        def fake_wait_booted(udid: str) -> str:
+            events.append(f"wait_booted:{udid}")
+            return "Simulator boot completed"
+
+        def fake_open_url(udid: str, url: str) -> str:
+            events.append(f"open_url:{url}")
+            return f"Opened {url} on {udid}"
+
+        def fake_screenshot(_udid: str, dest: Path) -> Path:
+            events.append("screenshot")
+            grad_rows = [
+                bytes(b for x in range(16) for b in (x * 15, y * 15, 200)) for y in range(16)
+            ]
+            return _write_png(dest, 16, 16, grad_rows, color_type=2)
+
+        bridge.wait_booted.side_effect = fake_wait_booted
+        bridge.open_url.side_effect = fake_open_url
+        bridge.screenshot.side_effect = fake_screenshot
+
+        res = run_iphone_smoke_test(bridge, "ios27", screenshot_out=out_png)
+        assert res.passed is True
+        bridge.boot.assert_not_called()
+        bridge.wait_booted.assert_called_once_with("12345678-1234-1234-1234-1234567890AB")
+        assert [s["step"] for s in res.steps] == [
+            "check_environment",
+            "list_devices",
+            "bootstatus",
+            "open_url",
+            "screenshot",
+            "verify_png",
+        ]
+        assert events == [
+            "wait_booted:12345678-1234-1234-1234-1234567890AB",
+            "open_url:https://example.com",
+            "screenshot",
+        ]
+
+        # If wait_booted fails on an already-Booted simulator, smoke test fails at bootstatus.
+        bridge_fail = self._make_mock_bridge(booted=True)
+        bridge_fail.wait_booted.side_effect = SshError("SpringBoard still starting")
+        res_fail = run_iphone_smoke_test(bridge_fail, "ios27", screenshot_out=tmp_path / "f.png")
+        assert res_fail.passed is False
+        assert res_fail.steps[-1]["step"] == "bootstatus"
+        assert res_fail.steps[-1]["ok"] is False
+        bridge_fail.boot.assert_not_called()
+        bridge_fail.open_url.assert_not_called()
+        bridge_fail.screenshot.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "bad_settle",
+        [
+            True,
+            False,
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            -0.01,
+            -1,
+            60.1,
+            61,
+            "2.0",
+            None,
+        ],
+    )
+    def test_settle_seconds_rejects_invalid_values_before_touching_bridge(
+        self, bad_settle: object
+    ) -> None:
+        bridge = self._make_mock_bridge(booted=True)
+        with pytest.raises(IphoneBridgeError, match="settle_seconds"):
+            run_iphone_smoke_test(
+                bridge,
+                "ios27",
+                settle_seconds=bad_settle,  # type: ignore[arg-type]
+            )
+        bridge.check_environment.assert_not_called()
+        bridge.list_devices.assert_not_called()
+
+    def test_settle_seconds_sleeps_between_open_url_or_launch_app_and_screenshot(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def make_gradient_screenshot(events_log: list[str]) -> object:
+            def fake_screenshot(_udid: str, dest: Path) -> Path:
+                events_log.append("screenshot")
+                grad_rows = [
+                    bytes(b for x in range(16) for b in (x * 15, y * 15, 200)) for y in range(16)
+                ]
+                return _write_png(dest, 16, 16, grad_rows, color_type=2)
+
+            return fake_screenshot
+
+        # 1. open_url -> _sleep(settle_seconds) -> screenshot
+        events_url: list[str] = []
+        monkeypatch.setattr(smoke_mod, "_sleep", lambda dt: events_url.append(f"sleep:{dt}"))
+        bridge_url = self._make_mock_bridge(booted=True)
+        bridge_url.open_url.side_effect = lambda _u, url: (
+            events_url.append(f"open_url:{url}") or "Opened"
+        )
+        bridge_url.screenshot.side_effect = make_gradient_screenshot(events_url)
+
+        res_url = run_iphone_smoke_test(
+            bridge_url,
+            "ios27",
+            test_url="https://example.com",
+            screenshot_out=tmp_path / "url.png",
+            settle_seconds=2.5,
+        )
+        assert res_url.passed is True
+        assert events_url == ["open_url:https://example.com", "sleep:2.5", "screenshot"]
+
+        # 2. launch_app (no URL) -> _sleep(settle_seconds) -> screenshot
+        events_app: list[str] = []
+        monkeypatch.setattr(smoke_mod, "_sleep", lambda dt: events_app.append(f"sleep:{dt}"))
+        bridge_app = self._make_mock_bridge(booted=True)
+        bridge_app.launch_app.side_effect = lambda _u, bid: (
+            events_app.append(f"launch_app:{bid}") or f"{bid}: 1"
+        )
+        bridge_app.screenshot.side_effect = make_gradient_screenshot(events_app)
+
+        res_app = run_iphone_smoke_test(
+            bridge_app,
+            "ios27",
+            bundle_id="com.x10x.app",
+            screenshot_out=tmp_path / "app.png",
+            settle_seconds=60,
+        )
+        assert res_app.passed is True
+        assert events_app == ["launch_app:com.x10x.app", "sleep:60.0", "screenshot"]
+
+        # 3. settle_seconds=0 skips _sleep completely
+        events_zero: list[str] = []
+        monkeypatch.setattr(smoke_mod, "_sleep", lambda dt: events_zero.append(f"sleep:{dt}"))
+        bridge_zero = self._make_mock_bridge(booted=True)
+        bridge_zero.open_url.side_effect = lambda _u, url: (
+            events_zero.append(f"open_url:{url}") or "Opened"
+        )
+        bridge_zero.screenshot.side_effect = make_gradient_screenshot(events_zero)
+
+        res_zero = run_iphone_smoke_test(
+            bridge_zero,
+            "ios27",
+            screenshot_out=tmp_path / "zero.png",
+            settle_seconds=0,
+        )
+        assert res_zero.passed is True
+        assert events_zero == ["open_url:https://example.com", "screenshot"]
+
+        # 4. If open_url fails, _sleep is not called
+        events_fail: list[str] = []
+        monkeypatch.setattr(smoke_mod, "_sleep", lambda dt: events_fail.append(f"sleep:{dt}"))
+        bridge_fail = self._make_mock_bridge(booted=True)
+        bridge_fail.open_url.side_effect = IphoneBridgeError("openurl timed out")
+
+        res_fail = run_iphone_smoke_test(
+            bridge_fail,
+            "ios27",
+            screenshot_out=tmp_path / "fail.png",
+            settle_seconds=2.0,
+        )
+        assert res_fail.passed is False
+        assert events_fail == []

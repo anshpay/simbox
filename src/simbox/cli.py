@@ -620,6 +620,15 @@ def _register_iphone_parsers(
         default=None,
         help="Optional local output path for captured simulator PNG.",
     )
+    iphone_smoke.add_argument(
+        "--settle",
+        type=float,
+        default=2.0,
+        help=(
+            "Seconds to wait after launching app/URL before capturing screenshot "
+            "(0..60, default: 2.0)."
+        ),
+    )
     _add_ssh_options(iphone_smoke)
     iphone_smoke.add_argument("--json", action="store_true", help="Output JSON.")
 
@@ -974,6 +983,7 @@ def _handle_iphone_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
             screenshot_out=out_path,
             app_bundle=app_path,
             bundle_id=args.bundle_id,
+            settle_seconds=args.settle,
         )
         if args.json:
             _print_json(smoke_res.to_dict())

@@ -54,7 +54,7 @@ class TestBuiltinProfiles:
         assert p.macos_build == "26B131"
         assert p.arch is Architecture.ARM64
         assert p.accelerator is Accelerator.TCG
-        assert p.cpus == 6
+        assert p.cpus == 4
         assert p.memory_gb == 8
         assert p.disk_gb == 120
         assert p.resolution == "1280x800"

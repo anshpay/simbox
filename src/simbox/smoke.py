@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import math
 import os
 import plistlib
 import stat
@@ -31,6 +32,8 @@ _MAX_DECOMPRESSED_BYTES = 256 * 1024 * 1024  # 256 MiB cap
 _MAX_UNIQUE_COLOR_WITNESSES = 256
 _MAX_INFO_PLIST_BYTES = 1024 * 1024  # 1 MiB cap for app Info.plist
 _DEFAULT_SMOKE_URL = "https://example.com"
+_DEFAULT_SETTLE_SECONDS = 2.0
+_MAX_SETTLE_SECONDS = 60.0
 
 _COLOR_TYPE_CHANNELS: dict[int, int] = {
     0: 1,  # Grayscale
@@ -901,6 +904,28 @@ def _select_simulator_device(
     )
 
 
+def _sleep(seconds: float) -> None:
+    """Sleep helper isolated for deterministic monkeypatching in tests."""
+    time.sleep(seconds)
+
+
+def _validate_settle_seconds(value: float) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value < 0.0
+        or value > _MAX_SETTLE_SECONDS
+    ):
+        raise IphoneBridgeError(
+            f"settle_seconds must be a finite number between 0 and {_MAX_SETTLE_SECONDS:g}, "
+            f"got {value!r}",
+            hint=f"Pass --settle with a value between 0 and {_MAX_SETTLE_SECONDS:g} seconds.",
+        )
+    result = float(value)
+    return 0.0 if result == 0.0 else result
+
+
 def run_iphone_smoke_test(
     bridge: IphoneBridge,
     vm_name: str,
@@ -910,9 +935,11 @@ def run_iphone_smoke_test(
     screenshot_out: Path | None = None,
     app_bundle: Path | None = None,
     bundle_id: str | None = None,
+    settle_seconds: float = _DEFAULT_SETTLE_SECONDS,
 ) -> SmokeTestResult:
     """Run an end-to-end Virtual iPhone Simulator check: env -> boot -> launch/URL -> PNG verify."""
     clean_vm = validate_vm_name(vm_name)
+    clean_settle = _validate_settle_seconds(settle_seconds)
     if test_url is not None:
         clean_url: str | None = validate_open_url(test_url)
     elif app_bundle is None and bundle_id is None:
@@ -1010,30 +1037,36 @@ def run_iphone_smoke_test(
         )
 
         state_lower = selected.state.lower()
-        if state_lower != "booted":
-            if state_lower != "booting":
-                current_step = "boot"
-                boot_msg = bridge.boot(selected.udid)
-                steps.append({"step": "boot", "ok": True, "detail": boot_msg})
-            current_step = "bootstatus"
-            status_msg = bridge.wait_booted(selected.udid)
-            steps.append({"step": "bootstatus", "ok": True, "detail": status_msg})
+        if state_lower not in ("booted", "booting"):
+            current_step = "boot"
+            boot_msg = bridge.boot(selected.udid)
+            steps.append({"step": "boot", "ok": True, "detail": boot_msg})
+        current_step = "bootstatus"
+        status_msg = bridge.wait_booted(selected.udid)
+        steps.append({"step": "bootstatus", "ok": True, "detail": status_msg})
 
         if validated_app is not None:
             current_step = "install_app"
             install_msg = bridge.install_app(selected.udid, validated_app)
             steps.append({"step": "install_app", "ok": True, "detail": install_msg})
 
+        launched_or_opened = False
         if clean_bundle_id is not None:
             current_step = "launch_app"
             launch_msg = bridge.launch_app(selected.udid, clean_bundle_id)
             steps.append({"step": "launch_app", "ok": True, "detail": launch_msg})
+            launched_or_opened = True
 
         if clean_url is not None:
             current_step = "open_url"
             open_msg = bridge.open_url(selected.udid, clean_url)
             url_opened = clean_url
             steps.append({"step": "open_url", "ok": True, "detail": open_msg})
+            launched_or_opened = True
+
+        if launched_or_opened and clean_settle > 0.0:
+            current_step = "settle"
+            _sleep(clean_settle)
 
         current_step = "screenshot"
         raw_capture_dir = final_out.parent if final_out is not None else SimboxPaths().logs_dir

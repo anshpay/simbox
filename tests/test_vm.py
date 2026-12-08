@@ -88,7 +88,7 @@ class TestBuildCreateArgv:
             "--disk-size",
             "120G",
             "--cpus",
-            "6",
+            "4",
             "--memory",
             "8G",
             "--resolution",
@@ -108,7 +108,7 @@ class TestBuildCreateArgv:
             "ios27-custom",
             profile,
             ipsw="/downloads/macOS27.ipsw",
-            cpus=4,
+            cpus=6,
             memory_gb=12,
             resolution="1920x1080",
             ssh_port=2299,
@@ -123,7 +123,7 @@ class TestBuildCreateArgv:
             "--disk-size",
             "120G",
         ]
-        assert custom[custom.index("--cpus") : custom.index("--cpus") + 2] == ["--cpus", "4"]
+        assert custom[custom.index("--cpus") : custom.index("--cpus") + 2] == ["--cpus", "6"]
         assert custom[custom.index("--memory") : custom.index("--memory") + 2] == [
             "--memory",
             "12G",

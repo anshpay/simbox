@@ -661,14 +661,30 @@ class TestMilestone3CliCommands:
             assert payload["ok"] is True
             assert payload["passed"] is True
             assert mock_smoke.call_args.kwargs["test_url"] == "exp://127.0.0.1:8081"
+            assert mock_smoke.call_args.kwargs["settle_seconds"] == 2.0
 
             # Without --url, CLI passes test_url=None so run_iphone_smoke_test can decide default
             rc_no_url = main(
-                ["iphone", "smoke-test", "ios27", "--bundle-id", "com.x10x.app", "--json"]
+                [
+                    "iphone",
+                    "smoke-test",
+                    "ios27",
+                    "--bundle-id",
+                    "com.x10x.app",
+                    "--settle",
+                    "0",
+                    "--json",
+                ]
             )
             assert rc_no_url == 0
             capsys.readouterr()
             assert mock_smoke.call_args.kwargs["test_url"] is None
+            assert mock_smoke.call_args.kwargs["settle_seconds"] == 0.0
+
+            rc_settle = main(["iphone", "smoke-test", "ios27", "--settle", "3.5", "--json"])
+            assert rc_settle == 0
+            capsys.readouterr()
+            assert mock_smoke.call_args.kwargs["settle_seconds"] == 3.5
 
         with patch("simbox.cli.run_iphone_smoke_test", return_value=failed_res):
             assert main(["iphone", "smoke-test", "ios27"]) == 1
@@ -688,6 +704,10 @@ class TestMilestone3CliCommands:
             ["iphone", "smoke-test", "ios27", "--app", "", "--json"],
             ["iphone", "smoke-test", "ios27", "--bundle-id", "", "--json"],
             ["iphone", "smoke-test", "ios27", "--out", "", "--json"],
+            ["iphone", "smoke-test", "ios27", "--settle", "-1", "--json"],
+            ["iphone", "smoke-test", "ios27", "--settle", "nan", "--json"],
+            ["iphone", "smoke-test", "ios27", "--settle", "inf", "--json"],
+            ["iphone", "smoke-test", "ios27", "--settle", "61", "--json"],
         ],
     )
     def test_m3_cli_rejects_empty_string_flags(

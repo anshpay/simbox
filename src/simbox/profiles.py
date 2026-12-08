@@ -170,7 +170,7 @@ BUILTIN_PROFILES: dict[str, VmProfile] = {
         arch=Architecture.ARM64,
         accelerator=Accelerator.TCG,
         vgpu_driver="reims-vgpu + Ambrosia vmapple",
-        cpus=6,
+        cpus=4,
         memory_gb=8,
         disk_gb=120,
         resolution="1280x800",
@@ -179,8 +179,9 @@ BUILTIN_PROFILES: dict[str, VmProfile] = {
         forwards=_EXPO_METRO_FORWARDS,
         experimental=False,
         notes=(
-            "Genuine ARM64 macOS 27 (Golden Gate) via multi-threaded TCG, "
-            "Ambrosia vmapple firmware, and hardware Vulkan Metal vGPU."
+            "Genuine ARM64 macOS 27 (Golden Gate) via 4-vCPU TCG (sweet spot for "
+            "display handoff), Ambrosia vmapple firmware, and hardware Vulkan Metal vGPU; "
+            "supports native arm64 iOS 27.2 / iPhone Duo Simulator."
         ),
     ),
     "macos26-x64": VmProfile(
