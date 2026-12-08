@@ -19,7 +19,9 @@ from simbox.iphone import (
 )
 from simbox.smoke import (
     _ADAM7_PASSES,
+    _MAX_UNIQUE_COLOR_WITNESSES,
     _paeth_predictor,
+    _resolve_app_bundle_id,
     _select_simulator_device,
     is_png_non_blank,
     run_iphone_smoke_test,
@@ -944,4 +946,193 @@ class TestRunIphoneSmokeTest:
         assert res.passed is True
         assert res.screenshot_path is not None
         assert res.screenshot_path.exists()
+        assert res.screenshot_path.resolve().parent == real_home / "logs"
         assert res.screenshot_bytes > 0
+        shot_step = next(s for s in res.steps if s["step"] == "screenshot")
+        assert shot_step["detail"] == f"Captured {res.screenshot_bytes} bytes"
+        assert str(real_home) not in shot_step["detail"]
+        assert str(link_home) not in shot_step["detail"]
+
+    def test_png_plte_after_trns_trns_bounds_chunk_type_letters_and_unique_color_cap(
+        self, tmp_path: Path
+    ) -> None:
+        # 1. PLTE after tRNS on RGB (color_type=2) rejected; RGB/Gray with tRNS & no PLTE valid
+        ihdr_rgb8 = struct.pack(">IIBBBBB", 4, 2, 8, 2, 0, 0, 0)
+        rgb_raw = b"\x00" + b"\x00\x00\x00\x10\x20\x30\x40\x50\x60\xff\xff\xff"
+        rgb_z = zlib.compress(rgb_raw * 2)
+        plte_after_trns = tmp_path / "plte-after-trns.png"
+        plte_after_trns.write_bytes(
+            b"\x89PNG\r\n\x1a\n"
+            + _make_png_chunk(b"IHDR", ihdr_rgb8)
+            + _make_png_chunk(b"tRNS", struct.pack(">HHH", 0, 0, 0))
+            + _make_png_chunk(b"PLTE", b"\x00\x00\x00\xff\xff\xff")
+            + _make_png_chunk(b"IDAT", rgb_z)
+            + _make_png_chunk(b"IEND", b"")
+        )
+        ok_pat, meta_pat = is_png_non_blank(plte_after_trns)
+        assert ok_pat is False
+        assert meta_pat["reason"] == "invalid_plte_order"
+
+        # Valid RGB with tRNS and no PLTE
+        rgb_trns_ok = _write_png(
+            tmp_path / "rgb-trns-ok.png",
+            4,
+            2,
+            [b"\x00\x00\x00\x10\x20\x30\x40\x50\x60\xff\xff\xff"] * 2,
+            color_type=2,
+            trns=struct.pack(">HHH", 0, 0, 0),
+        )
+        assert is_png_non_blank(rgb_trns_ok)[0] is True
+
+        # 2. tRNS sample values > (1 << bit_depth) - 1 rejected at 8-bit & 1-bit, allowed at 16-bit
+        gray8_bad_trns = _write_png(
+            tmp_path / "gray8-bad-trns.png",
+            4,
+            2,
+            [b"\x00\x40\x80\xff"] * 2,
+            bit_depth=8,
+            color_type=0,
+            trns=struct.pack(">H", 256),
+        )
+        ok_g8, meta_g8 = is_png_non_blank(gray8_bad_trns)
+        assert ok_g8 is False
+        assert meta_g8["reason"] == "invalid_trns_value"
+
+        rgb8_bad_trns = _write_png(
+            tmp_path / "rgb8-bad-trns.png",
+            4,
+            2,
+            [b"\x00\x00\x00\x10\x20\x30\x40\x50\x60\xff\xff\xff"] * 2,
+            bit_depth=8,
+            color_type=2,
+            trns=struct.pack(">HHH", 0, 256, 0),
+        )
+        ok_r8, meta_r8 = is_png_non_blank(rgb8_bad_trns)
+        assert ok_r8 is False
+        assert meta_r8["reason"] == "invalid_trns_value"
+
+        gray1_bad_trns = _write_png(
+            tmp_path / "gray1-bad-trns.png",
+            8,
+            2,
+            [b"\xaa"] * 2,
+            bit_depth=1,
+            color_type=0,
+            trns=struct.pack(">H", 2),
+        )
+        ok_g1, meta_g1 = is_png_non_blank(gray1_bad_trns)
+        assert ok_g1 is False
+        assert meta_g1["reason"] == "invalid_trns_value"
+
+        # 256 IS valid at 16-bit for both grayscale and RGB
+        gray16_trns_ok = _write_png(
+            tmp_path / "gray16-trns-ok.png",
+            4,
+            2,
+            [struct.pack(">HHHH", 256, 512, 1024, 65535)] * 2,
+            bit_depth=16,
+            color_type=0,
+            trns=struct.pack(">H", 256),
+        )
+        assert is_png_non_blank(gray16_trns_ok)[0] is True
+
+        rgb16_trns_ok = _write_png(
+            tmp_path / "rgb16-trns-ok.png",
+            2,
+            2,
+            [struct.pack(">HHHHHH", 256, 0, 0, 65535, 32768, 1024)] * 2,
+            bit_depth=16,
+            color_type=2,
+            trns=struct.pack(">HHH", 256, 0, 0),
+        )
+        assert is_png_non_blank(rgb16_trns_ok)[0] is True
+
+        # 3. Non-ASCII-letter chunk name b"f1Ke" rejected; valid ancillary b"fAKe" accepted
+        grad_rows = [bytes(b for x in range(8) for b in (x * 30, 0, 255))] * 4
+        bad_ctype = _write_png(
+            tmp_path / "bad-ctype.png",
+            8,
+            4,
+            grad_rows,
+            extra_chunks_before_idat=[(b"f1Ke", b"abc")],
+        )
+        ok_ct, meta_ct = is_png_non_blank(bad_ctype)
+        assert ok_ct is False
+        assert meta_ct["reason"] == "invalid_chunk_type"
+
+        good_ancillary = _write_png(
+            tmp_path / "good-ancillary.png",
+            8,
+            4,
+            grad_rows,
+            extra_chunks_before_idat=[(b"fAKe", b"abc")],
+        )
+        assert is_png_non_blank(good_ancillary)[0] is True
+
+        # 4. unique_colors witness set caps at _MAX_UNIQUE_COLOR_WITNESSES while min/max
+        #    continues tracking pixels beyond the cap (16-bit subtle ramp across 300 distinct shades
+        #    whose spread stays below 16-bit early_exit_spread = 2056).
+        row_300 = b"".join(struct.pack(">H", i) for i in range(300))
+        capped_png = _write_png(
+            tmp_path / "capped-16bit.png",
+            300,
+            2,
+            [row_300, row_300],
+            bit_depth=16,
+            color_type=0,
+        )
+        ok_cap, meta_cap = is_png_non_blank(capped_png)
+        assert ok_cap is True
+        assert meta_cap["unique_pixels"] == _MAX_UNIQUE_COLOR_WITNESSES
+        assert meta_cap["unique_colors_capped"] is True
+        # Channel spread reflects pixel #299 even though unique_colors capped at 256!
+        assert meta_cap["channel_spread"] == 299
+
+    def test_resolve_app_bundle_id_bad_plist_date_and_screenshot_step_hides_tmp_path(
+        self, tmp_path: Path
+    ) -> None:
+        # 1. Malformed plist <date> tag (AttributeError in plistlib.loads) -> IphoneBridgeError
+        app_dir = tmp_path / "BadDate.app"
+        app_dir.mkdir()
+        (app_dir / "Info.plist").write_bytes(
+            b'<?xml version="1.0" encoding="UTF-8"?>'
+            b'<plist version="1.0"><dict>'
+            b"<key>CFBundleIdentifier</key><string>com.x10x.baddate</string>"
+            b"<key>BuildDate</key><date>not-a-date</date>"
+            b"</dict></plist>"
+        )
+        with pytest.raises(IphoneBridgeError) as exc_info:
+            _resolve_app_bundle_id(app_dir)
+        assert "Info.plist" in exc_info.value.message
+        assert "--bundle-id" in (exc_info.value.hint or "")
+
+        # 2. Explicit screenshot_out does not leak temporary .simbox-smoke-*.png path in step detail
+        bridge = self._make_mock_bridge(booted=True)
+
+        def fake_screenshot(_udid: str, dest: Path) -> Path:
+            grad_rows = [
+                bytes(b for x in range(16) for b in (x * 15, y * 15, 200)) for y in range(16)
+            ]
+            return _write_png(dest, 16, 16, grad_rows, color_type=2)
+
+        bridge.screenshot.side_effect = fake_screenshot
+        out_png = tmp_path / "final-shot.png"
+        res = run_iphone_smoke_test(bridge, "ios27", screenshot_out=out_png)
+        assert res.passed is True
+        assert res.screenshot_path == out_png.resolve()
+        shot_step = next(s for s in res.steps if s["step"] == "screenshot")
+        assert shot_step["detail"] == f"Captured {res.screenshot_bytes} bytes"
+        assert ".simbox-smoke-" not in shot_step["detail"]
+        assert str(tmp_path) not in shot_step["detail"]
+
+        # 3. Malformed top-level <key> Info.plist (CPython IndexError) -> IphoneBridgeError
+        bad_key_app = tmp_path / "BadKey.app"
+        bad_key_app.mkdir()
+        (bad_key_app / "Info.plist").write_bytes(
+            b'<?xml version="1.0" encoding="UTF-8"?>'
+            b'<plist version="1.0"><key>CFBundleIdentifier</key><string>x</string></plist>'
+        )
+        with pytest.raises(IphoneBridgeError) as key_exc:
+            _resolve_app_bundle_id(bad_key_app)
+        assert "Info.plist" in key_exc.value.message
+        assert "--bundle-id" in (key_exc.value.hint or "")

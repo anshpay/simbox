@@ -75,10 +75,11 @@ def _bash_supports_compat32(bash_bin: str) -> bool:
         return False
 
 
-def _make_prior_overlay(out_dir: Path) -> None:
+def _make_prior_overlay(out_dir: Path, *, artifact_names: list[str] | None = None) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
+    artifacts = [{"name": name, "sha256": "0" * 64} for name in (artifact_names or [])]
     (out_dir / "driver-manifest.json").write_text(
-        json.dumps({"profile": "macos27-x64-hybrid", "artifacts": []}),
+        json.dumps({"profile": "macos27-x64-hybrid", "artifacts": artifacts}),
         encoding="utf-8",
     )
     with (out_dir / "opencore-reims-overlay.plist").open("wb") as fh:
@@ -499,7 +500,7 @@ class TestStageHybridDriverOverlay:
         src = _build_mock_reims_src(tmp_path)
         paths = SimboxPaths(home=tmp_path / "simbox")
         out_dir = tmp_path / "live-overlay"
-        _make_prior_overlay(out_dir)
+        _make_prior_overlay(out_dir, artifact_names=["previous-sentinel.txt"])
         sentinel = out_dir / "previous-sentinel.txt"
         sentinel.write_text("keep-me-intact", encoding="utf-8")
 
@@ -526,7 +527,7 @@ class TestStageHybridDriverOverlay:
         src = _build_mock_reims_src(tmp_path)
         paths = SimboxPaths(home=tmp_path / "simbox")
         out_dir = tmp_path / "live-overlay"
-        _make_prior_overlay(out_dir)
+        _make_prior_overlay(out_dir, artifact_names=["sentinel.txt"])
         (out_dir / "sentinel.txt").write_text("original-live", encoding="utf-8")
 
         real_rename = os.rename
@@ -764,7 +765,7 @@ class TestStageHybridDriverOverlay:
 
         # KeyboardInterrupt right after first rename restores backup cleanly and does not delete it
         out_dir = tmp_path / "interrupt-overlay"
-        _make_prior_overlay(out_dir)
+        _make_prior_overlay(out_dir, artifact_names=["keep.txt"])
         (out_dir / "keep.txt").write_text("original", encoding="utf-8")
 
         real_rename = os.rename
@@ -848,8 +849,8 @@ class TestStageHybridDriverOverlay:
             assert "nvram" in proc.stderr.lower()
             assert live_graft.read_bytes() == b"untouched-live"
 
-        # 2. Failure during Phase 3 (config.plist write) rolls back ALL kext swaps
-        # (restores pre-existing Graft.kext AND removes newly added ReimsGraphics/RgfxGate)
+        # 2. Failure during Phase 3 (config.plist replace) rolls back ALL kext swaps
+        # (privilege-independent: works even under root / CAP_DAC_OVERRIDE via sitecustomize hook)
         oc_tx = tmp_path / "EFI-tx-fail" / "OC"
         live_graft_tx = oc_tx / "Kexts" / "Graft.kext" / "Contents" / "MacOS" / "Graft"
         live_graft_tx.parent.mkdir(parents=True)
@@ -859,24 +860,223 @@ class TestStageHybridDriverOverlay:
             plistlib.dump({"Kernel": {"Add": []}}, fh)
         original_cfg_bytes = cfg_tx.read_bytes()
 
-        # Make oc_tx directory read-only so config.plist.bak / config.plist atomic temp write fails,
-        # while oc_tx/Kexts remains writable so Phase 1 & Phase 2 succeed before Phase 3 fails!
-        oc_tx.chmod(0o555)
-        try:
-            proc_tx = subprocess.run(
-                [bash_bin, str(installer), str(cfg_tx)],
-                capture_output=True,
-                text=True,
-                env=_controlled_env(),
-                timeout=15,
-                check=False,
-            )
-        finally:
-            oc_tx.chmod(0o755)
+        hook_dir = tmp_path / "py-hook-enospc"
+        hook_dir.mkdir()
+        (hook_dir / "sitecustomize.py").write_text(
+            "import os\n"
+            "_real_replace = os.replace\n"
+            "def _fail_config_replace(src, dst, *args, **kwargs):\n"
+            "    if os.path.basename(str(dst)) == 'config.plist':\n"
+            "        raise OSError('simulated ENOSPC replacing config.plist')\n"
+            "    return _real_replace(src, dst, *args, **kwargs)\n"
+            "os.replace = _fail_config_replace\n",
+            encoding="utf-8",
+        )
+        proc_tx = subprocess.run(
+            [bash_bin, str(installer), str(cfg_tx)],
+            capture_output=True,
+            text=True,
+            env=_controlled_env(extra={"PYTHONPATH": str(hook_dir)}),
+            timeout=15,
+            check=False,
+        )
 
         assert proc_tx.returncode != 0
         assert cfg_tx.read_bytes() == original_cfg_bytes
         assert live_graft_tx.read_bytes() == b"original-live-graft"
         assert not (oc_tx / "Kexts" / "ReimsGraphics.kext").exists()
         assert not (oc_tx / "Kexts" / "RgfxGate.kext").exists()
-        assert not any(p.name.startswith(".simbox-kext") for p in (oc_tx / "Kexts").iterdir())
+        assert not any(p.name.startswith(".simbox-") for p in (oc_tx / "Kexts").iterdir())
+
+    def test_rejects_untracked_files_in_overlay_bad_plist_date_and_unsafe_bundle_name(
+        self, tmp_path: Path
+    ) -> None:
+        src = _build_mock_reims_src(tmp_path)
+        paths = SimboxPaths(home=tmp_path / "simbox")
+
+        # 1. Existing valid overlay with operator-added untracked file or dir is rejected
+        out_dir = tmp_path / "operator-overlay"
+        stage_hybrid_driver_overlay(paths, out_dir, reims_src_dir=src)
+        operator_note = out_dir / "operator-notes.txt"
+        operator_note.write_text("do-not-delete", encoding="utf-8")
+        with pytest.raises(DriverError, match="untracked"):
+            stage_hybrid_driver_overlay(paths, out_dir, reims_src_dir=src)
+        assert operator_note.read_text(encoding="utf-8") == "do-not-delete"
+        operator_note.unlink()
+
+        extra_dir = out_dir / "custom-backup"
+        extra_dir.mkdir()
+        (extra_dir / "keep.bin").write_bytes(b"precious")
+        with pytest.raises(DriverError, match="untracked"):
+            stage_hybrid_driver_overlay(paths, out_dir, reims_src_dir=src)
+        assert (extra_dir / "keep.bin").read_bytes() == b"precious"
+        shutil.rmtree(extra_dir)
+
+        # Clean overlay (no untracked files) restages successfully
+        stage_hybrid_driver_overlay(paths, out_dir, reims_src_dir=src)
+
+        # 2. Malformed plist <date> tag (AttributeError in plistlib.loads) -> DriverError with path
+        bad_date_src = _build_mock_reims_src(tmp_path / "bad-date-src")
+        bad_plist = bad_date_src / "guest" / "prebuilt" / "Graft.kext" / "Contents" / "Info.plist"
+        bad_plist.write_bytes(
+            b'<?xml version="1.0" encoding="UTF-8"?>'
+            b'<plist version="1.0"><dict>'
+            b"<key>CFBundleExecutable</key><string>Graft</string>"
+            b"<key>BuildDate</key><date>not-a-valid-iso-date</date>"
+            b"</dict></plist>"
+        )
+        with pytest.raises(DriverError, match=r"Info\.plist"):
+            stage_hybrid_driver_overlay(
+                paths, tmp_path / "out-bad-date", reims_src_dir=bad_date_src
+            )
+
+        # 3. Supplementary bundle with '..' in name (Extras..bundle) is rejected before publishing
+        bad_name_src = _build_mock_reims_src(tmp_path / "bad-name-src")
+        bad_bundle = bad_name_src / "guest" / "prebuilt" / "Extras..bundle"
+        bad_bundle.mkdir()
+        (bad_bundle / "payload.bin").write_bytes(b"extra")
+        with pytest.raises(DriverError, match="Unsafe driver artifact name"):
+            stage_hybrid_driver_overlay(
+                paths, tmp_path / "out-bad-name", reims_src_dir=bad_name_src
+            )
+        assert not (tmp_path / "out-bad-name").exists()
+
+    def test_installer_private_copy_digest_check_and_interrupt_commit_semantics(
+        self, tmp_path: Path
+    ) -> None:
+        src = _build_mock_reims_src(tmp_path)
+        paths = SimboxPaths(home=tmp_path / "simbox")
+        out_dir = tmp_path / "staged-verify"
+        stage_hybrid_driver_overlay(paths, out_dir, reims_src_dir=src)
+        installer = out_dir / "install-reims-overlay.sh"
+        bash_bin = _bash_executable()
+
+        # 1. Tampered private staged copy must fail BEFORE touching live kexts
+        oc_tamper = tmp_path / "EFI-tamper" / "OC"
+        live_graft = oc_tamper / "Kexts" / "Graft.kext" / "Contents" / "MacOS" / "Graft"
+        live_graft.parent.mkdir(parents=True)
+        live_graft.write_bytes(b"pristine-live-graft")
+        cfg_tamper = oc_tamper / "config.plist"
+        with cfg_tamper.open("wb") as fh:
+            plistlib.dump({"Kernel": {"Add": []}}, fh)
+
+        hook_tamper = tmp_path / "py-hook-tamper"
+        hook_tamper.mkdir()
+        (hook_tamper / "sitecustomize.py").write_text(
+            "import os\n"
+            "from pathlib import Path\n"
+            "_real_chmod = os.chmod\n"
+            "def _tamper_staged_copy(path, mode, *args, **kwargs):\n"
+            "    res = _real_chmod(path, mode, *args, **kwargs)\n"
+            "    p = Path(str(path))\n"
+            "    if p.name == 'Graft' and '.simbox-tx-' in str(p):\n"
+            "        p.write_bytes(b'corrupted-during-staging')\n"
+            "    return res\n"
+            "os.chmod = _tamper_staged_copy\n",
+            encoding="utf-8",
+        )
+        proc_tamper = subprocess.run(
+            [bash_bin, str(installer), str(cfg_tamper)],
+            capture_output=True,
+            text=True,
+            env=_controlled_env(extra={"PYTHONPATH": str(hook_tamper)}),
+            timeout=15,
+            check=False,
+        )
+        assert proc_tamper.returncode != 0
+        assert "checksum mismatch for privately staged" in proc_tamper.stderr.lower()
+        assert live_graft.read_bytes() == b"pristine-live-graft"
+        assert not (oc_tamper / "Kexts" / "ReimsGraphics.kext").exists()
+        assert not any(p.name.startswith(".simbox-") for p in (oc_tamper / "Kexts").iterdir())
+
+        # 2. KeyboardInterrupt right after os.rename(cur_stage, dst) for a brand-new kext
+        #    must roll back and remove the newly activated kext.
+        oc_new_int = tmp_path / "EFI-new-int" / "OC"
+        (oc_new_int / "Kexts").mkdir(parents=True)
+        cfg_new_int = oc_new_int / "config.plist"
+        with cfg_new_int.open("wb") as fh:
+            plistlib.dump({"Kernel": {"Add": []}}, fh)
+
+        hook_new_int = tmp_path / "py-hook-new-int"
+        hook_new_int.mkdir()
+        (hook_new_int / "sitecustomize.py").write_text(
+            "import os\n"
+            "_real_rename = os.rename\n"
+            "def _interrupt_after_new_kext(src, dst, *args, **kwargs):\n"
+            "    _real_rename(src, dst, *args, **kwargs)\n"
+            "    if '.simbox-tx-' in str(src) and str(dst).endswith('Graft.kext'):\n"
+            "        raise KeyboardInterrupt('simulated interrupt right after new kext rename')\n"
+            "os.rename = _interrupt_after_new_kext\n",
+            encoding="utf-8",
+        )
+        proc_new_int = subprocess.run(
+            [bash_bin, str(installer), str(cfg_new_int)],
+            capture_output=True,
+            text=True,
+            env=_controlled_env(extra={"PYTHONPATH": str(hook_new_int)}),
+            timeout=15,
+            check=False,
+        )
+        assert proc_new_int.returncode != 0
+        assert not (oc_new_int / "Kexts" / "Graft.kext").exists()
+        assert not any(p.name.startswith(".simbox-") for p in (oc_new_int / "Kexts").iterdir())
+
+        # 3. KeyboardInterrupt AFTER config.plist os.replace (during post-commit fsync_dir)
+        #    must NOT roll back the new kexts out from under the newly committed config.plist.
+        oc_post_commit = tmp_path / "EFI-post-commit" / "OC"
+        old_graft = oc_post_commit / "Kexts" / "Graft.kext" / "Contents" / "MacOS" / "Graft"
+        old_graft.parent.mkdir(parents=True)
+        old_graft.write_bytes(b"old-graft")
+        cfg_post = oc_post_commit / "config.plist"
+        with cfg_post.open("wb") as fh:
+            plistlib.dump({"Kernel": {"Add": []}}, fh)
+
+        hook_post = tmp_path / "py-hook-post-commit"
+        hook_post.mkdir()
+        (hook_post / "sitecustomize.py").write_text(
+            "import os\n"
+            "_real_replace = os.replace\n"
+            "_real_fsync = os.fsync\n"
+            "_state = {'replaced': False}\n"
+            "def _track_replace(src, dst, *args, **kwargs):\n"
+            "    res = _real_replace(src, dst, *args, **kwargs)\n"
+            "    if os.path.basename(str(dst)) == 'config.plist':\n"
+            "        _state['replaced'] = True\n"
+            "    return res\n"
+            "def _interrupt_post_commit_fsync(fd):\n"
+            "    if _state['replaced']:\n"
+            "        raise KeyboardInterrupt('simulated interrupt after config.plist replace')\n"
+            "    return _real_fsync(fd)\n"
+            "os.replace = _track_replace\n"
+            "os.fsync = _interrupt_post_commit_fsync\n",
+            encoding="utf-8",
+        )
+        proc_post = subprocess.run(
+            [bash_bin, str(installer), str(cfg_post)],
+            capture_output=True,
+            text=True,
+            env=_controlled_env(extra={"PYTHONPATH": str(hook_post)}),
+            timeout=15,
+            check=False,
+        )
+        assert proc_post.returncode != 0
+        # New config.plist AND new kexts must both remain committed (not rolled back!)
+        committed_cfg = plistlib.loads(cfg_post.read_bytes())
+        assert any(
+            item.get("BundlePath") == "Graft.kext" for item in committed_cfg["Kernel"]["Add"]
+        )
+        assert old_graft.read_bytes() != b"old-graft"
+        assert (oc_post_commit / "Kexts" / "ReimsGraphics.kext").is_dir()
+        assert not any(p.name.startswith(".simbox-") for p in (oc_post_commit / "Kexts").iterdir())
+
+        # 6. Malformed top-level <key> plist (CPython IndexError) raises DriverError cleanly
+        bad_key_kext = tmp_path / "BadKey.kext"
+        (bad_key_kext / "Contents").mkdir(parents=True)
+        (bad_key_kext / "Contents" / "Info.plist").write_bytes(
+            b'<?xml version="1.0" encoding="UTF-8"?>'
+            b'<plist version="1.0"><key>CFBundleExecutable</key><string>BadKey</string></plist>'
+        )
+        with pytest.raises(DriverError, match=r"Info\.plist"):
+            build_opencore_kext_patch_plist(
+                ["BadKey.kext"], kext_paths={"BadKey.kext": bad_key_kext}
+            )

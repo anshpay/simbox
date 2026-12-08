@@ -269,10 +269,16 @@ def classify_smooth_verdict(
         accel is not None and accel.strip().lower() == "tcg"
     )
     if is_tcg:
+        if normalized_arch in ("arm64", "aarch64"):
+            arch_label = "ARM64"
+        elif normalized_arch in ("x86_64", "amd64", "x64"):
+            arch_label = "x86_64"
+        else:
+            arch_label = "Guest"
         if qmp_ms > 200.0 or (ssh_ms is not None and ssh_ms > 500.0):
             notes.append(
-                "ARM64 multi-threaded TCG emulation latency observed; prefer x86_64 KVM for "
-                "fastest interactive throughput."
+                f"{arch_label} multi-threaded TCG emulation latency observed; prefer x86_64 KVM "
+                "for fastest interactive throughput."
             )
             return "slow_tcg", notes
         if qmp_partial_failure:
@@ -285,7 +291,7 @@ def classify_smooth_verdict(
             return "degraded", notes
         if gpu_telemetry.gpu_name is None:
             return "degraded", notes
-        notes.append("ARM64 TCG VM responding smoothly with Vulkan vGPU.")
+        notes.append(f"{arch_label} TCG VM responding smoothly with Vulkan vGPU.")
         return "smooth", notes
 
     if qmp_partial_failure:

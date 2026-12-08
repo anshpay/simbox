@@ -216,8 +216,31 @@ class TestSmoothVerdictClassification:
 
     def test_slow_tcg_for_arm64_elevated_latency(self) -> None:
         tel = GpuTelemetry(gpu_name="AMD Radeon", driver="radv", metal_pipelines_created=50)
-        verdict, _ = classify_smooth_verdict("arm64", 350.0, 620.0, tel)
+        verdict, notes = classify_smooth_verdict("arm64", 350.0, 620.0, tel)
         assert verdict == "slow_tcg"
+        assert any("ARM64 multi-threaded TCG" in n for n in notes)
+
+    def test_tcg_notes_are_architecture_neutral(self) -> None:
+        tel = GpuTelemetry(gpu_name="AMD Radeon", driver="radv", metal_pipelines_created=50)
+        verdict_x64_slow, notes_x64_slow = classify_smooth_verdict(
+            "x86_64", 350.0, 620.0, tel, accel="tcg"
+        )
+        assert verdict_x64_slow == "slow_tcg"
+        assert any("x86_64 multi-threaded TCG" in n for n in notes_x64_slow)
+        assert not any("ARM64" in n for n in notes_x64_slow)
+
+        verdict_x64_smooth, notes_x64_smooth = classify_smooth_verdict(
+            "x86_64", 80.0, 120.0, tel, accel="tcg"
+        )
+        assert verdict_x64_smooth == "smooth"
+        assert any("x86_64 TCG VM responding smoothly" in n for n in notes_x64_smooth)
+        assert not any("ARM64" in n for n in notes_x64_smooth)
+
+        verdict_other, notes_other = classify_smooth_verdict(
+            "riscv64", 80.0, 120.0, tel, accel="tcg"
+        )
+        assert verdict_other == "smooth"
+        assert any("Guest TCG VM responding smoothly" in n for n in notes_other)
 
     def test_degraded_when_swap_errors_present(self) -> None:
         tel = GpuTelemetry(gpu_name="AMD Radeon", driver="radv", swap_errors=1)

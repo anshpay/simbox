@@ -37,6 +37,13 @@ _X64_PREFERRED_NAMES: frozenset[str] = frozenset(
         "reimsmetal.bundle",
     }
 )
+_OVERLAY_GENERATED_FILES: frozenset[str] = frozenset(
+    {
+        "driver-manifest.json",
+        "opencore-reims-overlay.plist",
+        "install-reims-overlay.sh",
+    }
+)
 _HASH_CHUNK_SIZE = 1024 * 1024  # 1 MiB
 _MAX_METADATA_BYTES = 1024 * 1024  # 1 MiB cap for Info.plist / set.toml
 _MAX_SYMLINK_HOPS = 40
@@ -45,6 +52,16 @@ _MIN_KERNEL_RE = re.compile(r"^[0-9]+(?:\.[0-9]+){0,2}\Z")
 
 def _has_control_chars(value: str) -> bool:
     return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
+def _is_safe_artifact_name(name: str) -> bool:
+    if not isinstance(name, str) or not name or name in (".", ".."):
+        return False
+    if name != name.strip():
+        return False
+    if "/" in name or "\\" in name or ".." in name or _has_control_chars(name):
+        return False
+    return Path(name).name == name
 
 
 def _validate_raw_path(path: Path | str, label: str) -> Path:
@@ -542,7 +559,13 @@ def _read_kext_executable_name(kext_path: Path | None, bundle_name: str) -> str:
     raw_bytes = _read_bounded_regular_file(info_plist)
     try:
         parsed = plistlib.loads(raw_bytes)
-    except (plistlib.InvalidFileException, ValueError, xml.parsers.expat.ExpatError) as exc:
+    except (
+        plistlib.InvalidFileException,
+        ValueError,
+        AttributeError,
+        IndexError,
+        xml.parsers.expat.ExpatError,
+    ) as exc:
         raise DriverError(f"Failed to parse kext Info.plist {info_plist}: {exc}") from exc
     if not isinstance(parsed, dict):
         raise DriverError(f"Invalid non-dict kext Info.plist: {info_plist}")
@@ -712,13 +735,7 @@ def build_opencore_kext_patch_plist(
                 f"Unsafe kext bundle name with leading or trailing whitespace: {raw_name!r}"
             )
         name = raw_name
-        if (
-            "/" in name
-            or "\\" in name
-            or ".." in name
-            or _has_control_chars(name)
-            or Path(name).name != name
-        ):
+        if not _is_safe_artifact_name(name):
             raise DriverError(f"Unsafe kext bundle name: {raw_name!r}")
         if not name.lower().endswith(".kext"):
             continue
@@ -1142,7 +1159,12 @@ def hash_artifact(artifact_path: Path, stage_root: Path) -> str:
     return h.hexdigest().lower()
 
 
-def atomic_write_bytes(target: Path, payload: bytes, mode: int | None = None) -> None:
+def atomic_write_bytes(
+    target: Path,
+    payload: bytes,
+    mode: int | None = None,
+    fsync_parent: bool = True,
+) -> None:
     if mode is None:
         try:
             mode = stat.S_IMODE(os.stat(str(target)).st_mode)
@@ -1160,7 +1182,8 @@ def atomic_write_bytes(target: Path, payload: bytes, mode: int | None = None) ->
         os.chmod(str(tmp_path), mode)
         os.replace(str(tmp_path), str(target))
         tmp_path = None
-        fsync_dir(target.parent)
+        if fsync_parent:
+            fsync_dir(target.parent)
     finally:
         if tmp_path is not None:
             try:
@@ -1189,66 +1212,55 @@ def copy_regular_file_safe(src: Path, dst: Path) -> None:
             os.close(fd)
 
 
-def stage_kext_dir(src: Path, kexts_dir: Path) -> Path:
+def stage_kext_dir(src: Path, stage_kext: Path) -> Path:
     src_st = os.lstat(str(src))
     if stat.S_ISLNK(src_st.st_mode) or not stat.S_ISDIR(src_st.st_mode):
         raise RuntimeError("Staged kext must be a real directory: " + str(src))
 
     src_root = src.resolve()
-    kexts_dir.mkdir(parents=True, exist_ok=True)
-    stage_kext: Path | None = Path(
-        tempfile.mkdtemp(prefix=".simbox-kext-", dir=str(kexts_dir))
-    )
+    stage_kext.mkdir(parents=False, exist_ok=False)
+    os.chmod(str(stage_kext), (stat.S_IMODE(src_st.st_mode) & 0o777) | 0o700)
+    for dirpath, dirnames, filenames in os.walk(
+        str(src_root), topdown=True, followlinks=False
+    ):
+        dirnames.sort()
+        filenames.sort()
+        cur_src = Path(dirpath)
+        cur_dst = stage_kext / cur_src.relative_to(src_root)
+        for dname in dirnames:
+            se = cur_src / dname
+            de = cur_dst / dname
+            est = os.lstat(str(se))
+            if stat.S_ISLNK(est.st_mode):
+                raw_t = os.readlink(str(se))
+                validate_symlink(se, raw_t, src_root)
+                os.symlink(raw_t, str(de))
+            elif stat.S_ISDIR(est.st_mode):
+                de.mkdir(parents=True, exist_ok=True)
+                os.chmod(str(de), (stat.S_IMODE(est.st_mode) & 0o777) | 0o700)
+            else:
+                raise RuntimeError("Unsupported special entry in kext: " + str(se))
+        for fname in filenames:
+            se = cur_src / fname
+            de = cur_dst / fname
+            est = os.lstat(str(se))
+            if stat.S_ISLNK(est.st_mode):
+                raw_t = os.readlink(str(se))
+                validate_symlink(se, raw_t, src_root)
+                os.symlink(raw_t, str(de))
+            elif stat.S_ISREG(est.st_mode):
+                copy_regular_file_safe(se, de)
+            else:
+                raise RuntimeError("Unsupported special file in kext: " + str(se))
 
-    try:
-        os.chmod(str(stage_kext), (stat.S_IMODE(src_st.st_mode) & 0o777) | 0o700)
-        for dirpath, dirnames, filenames in os.walk(
-            str(src_root), topdown=True, followlinks=False
-        ):
-            dirnames.sort()
-            filenames.sort()
-            cur_src = Path(dirpath)
-            cur_dst = stage_kext / cur_src.relative_to(src_root)
-            for dname in dirnames:
-                se = cur_src / dname
-                de = cur_dst / dname
-                est = os.lstat(str(se))
-                if stat.S_ISLNK(est.st_mode):
-                    raw_t = os.readlink(str(se))
-                    validate_symlink(se, raw_t, src_root)
-                    os.symlink(raw_t, str(de))
-                elif stat.S_ISDIR(est.st_mode):
-                    de.mkdir(parents=True, exist_ok=True)
-                    os.chmod(str(de), (stat.S_IMODE(est.st_mode) & 0o777) | 0o700)
-                else:
-                    raise RuntimeError("Unsupported special entry in kext: " + str(se))
-            for fname in filenames:
-                se = cur_src / fname
-                de = cur_dst / fname
-                est = os.lstat(str(se))
-                if stat.S_ISLNK(est.st_mode):
-                    raw_t = os.readlink(str(se))
-                    validate_symlink(se, raw_t, src_root)
-                    os.symlink(raw_t, str(de))
-                elif stat.S_ISREG(est.st_mode):
-                    copy_regular_file_safe(se, de)
-                else:
-                    raise RuntimeError("Unsupported special file in kext: " + str(se))
-
-        fsync_dir(stage_kext)
-        result = stage_kext
-        stage_kext = None
-        return result
-    finally:
-        if stage_kext is not None:
-            try:
-                rmtree_writable(stage_kext)
-            except OSError:
-                pass
+    fsync_dir(stage_kext)
+    return stage_kext
 
 
 def is_safe_artifact_name(art_name: str) -> bool:
-    if not art_name or art_name in (".", ".."):
+    if not isinstance(art_name, str) or not art_name or art_name in (".", ".."):
+        return False
+    if art_name != art_name.strip():
         return False
     if "/" in art_name or "\\" in art_name or ".." in art_name:
         return False
@@ -1281,6 +1293,7 @@ def main() -> int:
         print("error: driver-manifest.json contains no artifacts", file=sys.stderr)
         return 1
 
+    expected_hashes: dict[str, str] = {}
     for art in artifacts:
         art_name = str(art["name"])
         if not is_safe_artifact_name(art_name):
@@ -1303,6 +1316,7 @@ def main() -> int:
             )
             print(msg, file=sys.stderr)
             return 1
+        expected_hashes[art_name] = expected
 
     original_bytes = config_plist.read_bytes()
     config_mode = stat.S_IMODE(os.stat(str(config_plist)).st_mode)
@@ -1424,21 +1438,39 @@ def main() -> int:
         if str(art["name"]).lower().endswith(".kext")
     ]
 
+    tx_stage_root: Path | None = None
     staged_pairs: list[tuple[Path, Path]] = []
     swapped: list[tuple[Path, Path | None]] = []
+    config_replaced = False
     committed = False
 
     try:
-        # Phase 1: stage every kext without touching any live kext.
+        tx_stage_root = Path(tempfile.mkdtemp(prefix=".simbox-tx-", dir=str(kexts_dir)))
+
+        # Phase 1: stage private kext copies inside tx_stage_root and re-verify
+        # their SHA-256 digests BEFORE touching any live kext.
         for art_name in kext_names:
             dst = kexts_dir / art_name
-            stage_kext = stage_kext_dir(stage_dir / art_name, kexts_dir)
+            stage_kext = tx_stage_root / art_name
+            stage_kext_dir(stage_dir / art_name, stage_kext)
+            staged_actual = hash_artifact(stage_kext, tx_stage_root)
+            expected = expected_hashes[art_name]
+            if staged_actual != expected:
+                msg = (
+                    "error: checksum mismatch for privately staged "
+                    + art_name
+                    + ": expected "
+                    + expected
+                    + ", got "
+                    + staged_actual
+                )
+                print(msg, file=sys.stderr)
+                return 1
             staged_pairs.append((stage_kext, dst))
 
         # Phase 2 & 3: transactional kext swaps + config.plist commit.
         try:
             while staged_pairs:
-                cur_stage: Path | None
                 cur_stage, dst = staged_pairs.pop(0)
                 backup_kext: Path | None = None
                 moved_to_backup = False
@@ -1449,19 +1481,22 @@ def main() -> int:
                         os.rename(str(dst), str(backup_kext))
                         moved_to_backup = True
                     os.rename(str(cur_stage), str(dst))
-                    cur_stage = None
                     swapped.append((dst, backup_kext))
                     recorded_swap = True
                 except BaseException:
-                    if cur_stage is not None and os.path.lexists(str(cur_stage)):
-                        staged_pairs.insert(0, (cur_stage, dst))
-                    if (
-                        not recorded_swap
-                        and backup_kext is not None
-                        and (moved_to_backup or os.path.lexists(str(backup_kext)))
-                        and os.path.lexists(str(backup_kext))
-                    ):
-                        swapped.append((dst, backup_kext))
+                    if not recorded_swap:
+                        if (
+                            backup_kext is not None
+                            and (moved_to_backup or os.path.lexists(str(backup_kext)))
+                            and os.path.lexists(str(backup_kext))
+                        ):
+                            swapped.append((dst, backup_kext))
+                        elif (
+                            backup_kext is None
+                            and not os.path.lexists(str(cur_stage))
+                            and os.path.lexists(str(dst))
+                        ):
+                            swapped.append((dst, None))
                     raise
                 fsync_dir(dst.parent)
 
@@ -1470,10 +1505,21 @@ def main() -> int:
                 atomic_write_bytes(backup_path, original_bytes, mode=config_mode)
 
             if updated_bytes != original_bytes:
-                atomic_write_bytes(config_plist, updated_bytes, mode=config_mode)
-
+                atomic_write_bytes(
+                    config_plist, updated_bytes, mode=config_mode, fsync_parent=False
+                )
+            config_replaced = True
+            fsync_dir(config_plist.parent)
             committed = True
         except BaseException as tx_exc:
+            if not config_replaced and updated_bytes != original_bytes:
+                try:
+                    if config_plist.read_bytes() == updated_bytes:
+                        config_replaced = True
+                except OSError:
+                    pass
+            if config_replaced:
+                raise
             rollback_errors: list[str] = []
             for dst, backup_kext in reversed(swapped):
                 if backup_kext is None:
@@ -1516,12 +1562,12 @@ def main() -> int:
                 ) from tx_exc
             raise
     finally:
-        for leftover_stage, _ in staged_pairs:
+        if tx_stage_root is not None:
             try:
-                rmtree_writable(leftover_stage)
+                rmtree_writable(tx_stage_root)
             except OSError:
                 pass
-        if committed:
+        if committed or config_replaced:
             for _, backup_kext in swapped:
                 if backup_kext is not None:
                     try:
@@ -1560,10 +1606,10 @@ def _validate_existing_output_dir(out_dir: Path) -> None:
         )
 
     try:
-        has_entries = any(out_dir.iterdir())
+        entries = list(out_dir.iterdir())
     except OSError as exc:
         raise DriverError(f"Failed to inspect contents of {out_dir}: {exc}") from exc
-    if not has_entries:
+    if not entries:
         return
 
     manifest_path = out_dir / "driver-manifest.json"
@@ -1620,6 +1666,37 @@ def _validate_existing_output_dir(out_dir: Path) -> None:
             hint=(
                 "Pass an empty directory, a new path, or a directory previously created "
                 "by 'simbox drivers stage'."
+            ),
+        )
+
+    tracked_names: set[str] = set(_OVERLAY_GENERATED_FILES)
+    for item in parsed_manifest["artifacts"]:
+        if not isinstance(item, dict):
+            raise DriverError(
+                f"Refusing to overwrite directory with invalid artifact entry in "
+                f"driver-manifest.json: {out_dir}",
+                hint="Pass a new directory path or a valid prior simbox overlay directory.",
+            )
+        art_name = item.get("name")
+        if not isinstance(art_name, str) or not _is_safe_artifact_name(art_name):
+            raise DriverError(
+                f"Refusing to overwrite directory with unsafe artifact name in "
+                f"driver-manifest.json: {art_name!r}",
+                hint="Pass a new directory path or a valid prior simbox overlay directory.",
+            )
+        tracked_names.add(art_name)
+
+    untracked = sorted(entry.name for entry in entries if entry.name not in tracked_names)
+    if untracked:
+        preview = ", ".join(untracked[:5])
+        if len(untracked) > 5:
+            preview += f" (+{len(untracked) - 5} more)"
+        raise DriverError(
+            f"Refusing to overwrite simbox overlay directory {out_dir} containing untracked "
+            f"entry/entries: {preview}",
+            hint=(
+                "Move or remove operator-added files from the overlay directory before restaging, "
+                "or choose a different output directory."
             ),
         )
 
@@ -1693,6 +1770,16 @@ def stage_hybrid_driver_overlay(
             f"No x86_64 guest .kext drivers found under {src_dir / 'guest' / 'prebuilt'}",
             hint="Ensure reims-vgpu contains guest/prebuilt/*.kext before staging.",
         )
+
+    for src_art in selected:
+        if not _is_safe_artifact_name(src_art.name):
+            raise DriverError(
+                f"Unsafe driver artifact name: {src_art.name!r}",
+                hint=(
+                    "Artifact filenames must be plain basenames without '..', path separators, "
+                    "control characters, or surrounding whitespace."
+                ),
+            )
 
     try:
         out_dir.parent.mkdir(parents=True, exist_ok=True)

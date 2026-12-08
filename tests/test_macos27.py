@@ -8,7 +8,9 @@ import pytest
 
 from simbox.errors import VmError
 from simbox.macos27 import (
+    _LOG_CHUNK_BYTES,
     EacsMonitorResult,
+    _AttemptLogState,
     detect_eacs_reset,
     is_vm_process_running,
     orchestrate_eacs_first_boot,
@@ -571,7 +573,13 @@ class TestOrchestrateEacsFirstBoot:
             serial_log.write_text("Ambrosia 0.1.4: early ", encoding="utf-8")
             return "started"
 
-        def fake_sleep(_dt: float) -> None:
+        now = {"t": 0.0}
+
+        def fake_clock() -> float:
+            return now["t"]
+
+        def fake_sleep(dt: float) -> None:
+            now["t"] += dt
             poll_step["n"] += 1
             if poll_step["n"] == 1:
                 # Finish the first banner line, then append >4 MiB of filler so the first
@@ -605,11 +613,12 @@ class TestOrchestrateEacsFirstBoot:
                 poll_interval=1.0,
                 take_snapshots=False,
                 sleep_fn=fake_sleep,
-                clock_fn=lambda: 0.0,
+                clock_fn=fake_clock,
             )
 
         assert res.completed is True
         assert poll_step["n"] == 2
+        assert res.elapsed_seconds == 2.0
         assert serial_log.stat().st_size > 4 * 1024 * 1024
         assert "second_ambrosia_boot" in res.message
         assert "Ambrosia 0.1.4: early console" in res.serial_tail
@@ -623,3 +632,182 @@ class TestOrchestrateEacsFirstBoot:
         assert detect_eacs_reset(
             "Ambrosia 0.1.4: early console\n", "", True, ambrosia_early_console_count=1
         ) == (True, "second_ambrosia_boot")
+
+    def test_partial_lines_spanning_over_4kib_spaces_preserve_ambrosia_and_qemu_matches(
+        self, tmp_path: Path
+    ) -> None:
+        serial_log = tmp_path / "serial.log"
+        qemu_log = tmp_path / "qemu.log"
+        state = _AttemptLogState.from_paths(serial_log, qemu_log)
+
+        # 1. Ambrosia prefix separated by >4 KiB spaces across multiple chunk polls
+        serial_log.write_text("Ambrosia " + (" " * 5000), encoding="utf-8")
+        assert state.poll(serial_log, qemu_log) is False
+        assert state.ambrosia_early_console_count == 0
+        assert state.serial_cursor.pending_ambrosia_prefix
+
+        with serial_log.open("a", encoding="utf-8") as fh:
+            fh.write("0.1.4:" + (" " * 5000))
+        assert state.poll(serial_log, qemu_log) is False
+        assert state.ambrosia_early_console_count == 0
+        assert state.serial_cursor.pending_ambrosia_prefix
+
+        with serial_log.open("a", encoding="utf-8") as fh:
+            fh.write("early console\n")
+        assert state.poll(serial_log, qemu_log) is False
+        assert state.ambrosia_early_console_count == 1
+        assert state.serial_cursor.pending_ambrosia_prefix == ""
+
+        # 2. A >4 KiB non-separator line ending in '----' must NOT falsely trigger separator,
+        #    while a real post-separator qemu_system_shutdown_request + >4 KiB spaces + reason=
+        #    MUST be detected cleanly across chunk polls.
+        qemu_log.write_text(
+            "exec qemu-system-aarch64 -trace qemu_system_shutdown_request reason=ignored\n"
+            + ("x" * 5000),
+            encoding="utf-8",
+        )
+        assert state.poll(serial_log, qemu_log) is False
+        with qemu_log.open("a", encoding="utf-8") as fh:
+            fh.write("----\n")
+        assert state.poll(serial_log, qemu_log) is False
+        assert state.qemu_cursor.saw_qemu_separator is False
+
+        with qemu_log.open("a", encoding="utf-8") as fh:
+            fh.write("----\n")
+            fh.write("qemu_system_shutdown_request" + (" " * 5000))
+        assert state.poll(serial_log, qemu_log) is False
+        assert state.qemu_cursor.saw_qemu_separator is True
+        assert state.shutdown_trace_seen is False
+        assert state.qemu_cursor.pending_qemu_shutdown_prefix
+
+        with qemu_log.open("a", encoding="utf-8") as fh:
+            fh.write("reason=guest-reset\n")
+        assert state.poll(serial_log, qemu_log) is False
+        assert state.shutdown_trace_seen is True
+        assert state.qemu_cursor.pending_qemu_shutdown_prefix == ""
+
+    def test_poll_stops_cleanly_on_deadline_between_chunks_and_orchestrator_enforces_deadline(
+        self, tmp_path: Path
+    ) -> None:
+        # 1. Multi-chunk log stops mid-file when deadline expires, preserving cursor offset
+        serial_log = tmp_path / "serial-big.log"
+        qemu_log = tmp_path / "qemu-big.log"
+        state = _AttemptLogState.from_paths(serial_log, qemu_log)
+
+        filler_chunk = ("a" * 1023 + "\n") * ((_LOG_CHUNK_BYTES // 1024) + 1)
+        serial_log.write_text(
+            filler_chunk + filler_chunk + "Ambrosia 0.1.4: early console\n",
+            encoding="utf-8",
+        )
+        total_size = serial_log.stat().st_size
+        assert total_size > 2 * _LOG_CHUNK_BYTES
+
+        ticks = {"n": 0}
+
+        def expiring_clock() -> float:
+            # First two checks (entry + chunk 1) are before deadline; chunk 2 hits deadline!
+            ticks["n"] += 1
+            return 1.0 if ticks["n"] <= 2 else 10.0
+
+        timed_out = state.poll(serial_log, qemu_log, deadline=10.0, clock_fn=expiring_clock)
+        assert timed_out is True
+        assert 0 < state.serial_cursor.offset < total_size
+        assert state.ambrosia_early_console_count == 0
+
+        # Resuming with no deadline finishes from the intact cursor offset and sees the banner
+        assert state.poll(serial_log, qemu_log, deadline=None) is False
+        assert state.serial_cursor.offset == total_size
+        assert state.ambrosia_early_console_count == 1
+
+        # 2. orchestrate_eacs_first_boot must NOT accept a reset once deadline has expired
+        mgr, vm_dir = self._make_vm_dir(tmp_path)
+        vm_serial = vm_dir / "logs" / "serial.log"
+        now = {"t": 0.0}
+
+        def fake_start(_name: str, *, headless: bool = False) -> str:
+            vm_serial.write_text(
+                filler_chunk + filler_chunk + "Ambrosia 0.1.4: early console\n"
+                "Ambrosia 0.1.4: early console\n",
+                encoding="utf-8",
+            )
+            return "started"
+
+        clock_calls = {"n": 0}
+
+        def orch_clock() -> float:
+            clock_calls["n"] += 1
+            # Advance past deadline during chunked polling of the huge serial log
+            if clock_calls["n"] >= 5:
+                now["t"] = 20.0
+            return now["t"]
+
+        mock_stop = MagicMock(return_value="stopped")
+        with (
+            patch.object(mgr, "vm_dir", return_value=vm_dir),
+            patch.object(mgr, "set_logs", return_value=""),
+            patch.object(mgr, "start_vm", side_effect=fake_start),
+            patch.object(mgr, "stop_vm", mock_stop),
+            patch("simbox.macos27.is_vm_process_running", return_value=True),
+            pytest.raises(VmError, match="Timed out after 10s"),
+        ):
+            orchestrate_eacs_first_boot(
+                mgr,
+                "macos27",
+                max_attempts=1,
+                timeout_seconds=10.0,
+                poll_interval=1.0,
+                take_snapshots=False,
+                sleep_fn=lambda dt: now.__setitem__("t", now["t"] + dt),
+                clock_fn=orch_clock,
+            )
+        mock_stop.assert_called_once_with("macos27", force=True)
+
+    def test_ambrosia_poll_stays_linear_on_large_spaces_and_preserves_split_eacs_marker(
+        self, tmp_path: Path
+    ) -> None:
+        import time
+
+        serial_log = tmp_path / "serial.log"
+        qemu_log = tmp_path / "qemu.log"
+        serial_log.write_text("", encoding="utf-8")
+        qemu_log.write_text("", encoding="utf-8")
+        state = _AttemptLogState.from_paths(serial_log, qemu_log)
+
+        # 1. Pathological 30 KiB spaces after "Ambrosia " must stay linear (<250ms, no ReDoS)
+        t0 = time.perf_counter()
+        with serial_log.open("a", encoding="utf-8") as fh:
+            fh.write("Ambrosia " + (" " * 30_000) + "boot failed")
+        state.poll(serial_log, qemu_log)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert elapsed_ms < 250.0, f"Regex stalled for {elapsed_ms:.1f} ms"
+        assert state.ambrosia_early_console_count == 0
+
+        # 2. Completing pending Ambrosia across the boundary must also detect split "boot failed:"
+        with serial_log.open("a", encoding="utf-8") as fh:
+            fh.write(": early console\n")
+        state.poll(serial_log, qemu_log)
+        assert state.ambrosia_early_console_count == 1
+        assert state.eacs_marker_seen is True
+
+        # 3. Repeated "Ambrosia " prefixes (with early console, trailing \r, or ': nope\r')
+        #    must all complete in strictly linear time (<250ms each) through poll().
+        for idx, payload in enumerate(
+            [
+                "Ambrosia " * 10_000 + "early console\n",
+                "Ambrosia " * 10_000 + ": nope early console\n",
+                "Ambrosia " * 5_000 + "0.1\r",
+                "Ambrosia " * 10_000 + ": nope\r",
+                "Ambrosia " * 4_000 + "x\rfoo: early",
+            ]
+        ):
+            s_path = tmp_path / f"rep-serial-{idx}.log"
+            q_path = tmp_path / f"rep-qemu-{idx}.log"
+            s_path.write_text("", encoding="utf-8")
+            q_path.write_text("", encoding="utf-8")
+            rep_state = _AttemptLogState.from_paths(s_path, q_path)
+            s_path.write_text(payload, encoding="utf-8")
+            t_start = time.perf_counter()
+            rep_state.poll(s_path, q_path)
+            dt_ms = (time.perf_counter() - t_start) * 1000.0
+            assert dt_ms < 250.0, f"Repeated Ambrosia case {idx} stalled for {dt_ms:.1f} ms"
+            assert rep_state.ambrosia_early_console_count == 0
