@@ -937,7 +937,7 @@ class IphoneBridge:
             local_tar = local_stage / "app.tar"
             _pack_app_bundle_tar(app_path, local_tar)
             try:
-                self.ssh.run(f"mkdir -p -- {quoted_tmp} && chmod 700 -- {quoted_tmp}", timeout=30.0)
+                self.ssh.run(f"mkdir -p -- {quoted_tmp} && chmod -- 700 {quoted_tmp}", timeout=30.0)
                 self.ssh.copy_to_guest(local_tar, remote_tar, timeout=300.0)
                 self.ssh.run(f"tar -xf {shlex.quote(remote_tar)} -C {quoted_tmp}", timeout=120.0)
                 proc = self.ssh.run(
@@ -948,7 +948,7 @@ class IphoneBridge:
             finally:
                 try:
                     self.ssh.run(
-                        f"chmod -R u+w -- {quoted_tmp} 2>/dev/null || true; rm -rf -- {quoted_tmp}",
+                        f"chmod -R -- u+w {quoted_tmp} 2>/dev/null || true; rm -rf -- {quoted_tmp}",
                         timeout=30.0,
                     )
                 except SshError as exc:
@@ -1048,7 +1048,7 @@ class IphoneBridge:
         remote_script = f"{remote_dir}/run.sh"
         quoted_dir = shlex.quote(remote_dir)
         try:
-            self.ssh.run(f"mkdir -p -- {quoted_dir} && chmod 700 -- {quoted_dir}", timeout=30.0)
+            self.ssh.run(f"mkdir -p -- {quoted_dir} && chmod -- 700 {quoted_dir}", timeout=30.0)
             self.ssh.copy_to_guest(script_path, remote_script, timeout=60.0)
             cmd = " ".join(
                 ["bash", shlex.quote(remote_script), *(shlex.quote(arg) for arg in args)]

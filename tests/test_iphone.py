@@ -489,11 +489,11 @@ class TestIphoneBridge:
 
         remote_tmp = upload_dst.rsplit("/", 1)[0]
         cmds = [call.args[0] for call in ssh.run.call_args_list]
-        assert cmds[0] == f"mkdir -p -- {remote_tmp} && chmod 700 -- {remote_tmp}"
+        assert cmds[0] == f"mkdir -p -- {remote_tmp} && chmod -- 700 {remote_tmp}"
         assert cmds[1] == f"tar -xf {upload_dst} -C {remote_tmp}"
         assert cmds[2] == f"xcrun simctl install {SAMPLE_UDID} {remote_tmp}/app.app"
         assert (
-            cmds[3] == f"chmod -R u+w -- {remote_tmp} 2>/dev/null || true; rm -rf -- {remote_tmp}"
+            cmds[3] == f"chmod -R -- u+w {remote_tmp} 2>/dev/null || true; rm -rf -- {remote_tmp}"
         )
 
     def test_validate_app_bundle_tree_rejects_escaping_symlinks_and_special_files(
@@ -569,7 +569,7 @@ class TestIphoneBridge:
         ssh.copy_to_guest.assert_called_once()
         assert ssh.copy_to_guest.call_args.kwargs.get("recursive", False) is False
         last_cmd = ssh.run.call_args_list[-1].args[0]
-        assert "chmod -R u+w -- /tmp/simbox-app-" in last_cmd
+        assert "chmod -R -- u+w /tmp/simbox-app-" in last_cmd
         assert "rm -rf -- /tmp/simbox-app-" in last_cmd
         assert any(
             "Failed to remove temporary guest path /tmp/simbox-app-" in rec.message
@@ -645,7 +645,7 @@ class TestIphoneBridge:
         ssh.copy_to_guest.side_effect = SshError("scp upload boom")
         with pytest.raises(SshError, match="scp upload boom"):
             bridge.run_guest_script(script)
-        assert "chmod 700 -- /tmp/simbox-script-" in ssh.run.call_args_list[0].args[0]
+        assert "chmod -- 700 /tmp/simbox-script-" in ssh.run.call_args_list[0].args[0]
         assert ssh.run.call_args_list[-1].args[0].startswith("rm -rf -- /tmp/simbox-script-")
 
         # 2. Failure during execution cleans up the private remote temp dir and logs on rm error.
@@ -666,7 +666,7 @@ class TestIphoneBridge:
         ):
             bridge.run_guest_script(script, args=("--boot",))
 
-        assert "chmod 700 -- /tmp/simbox-script-" in ssh.run.call_args_list[0].args[0]
+        assert "chmod -- 700 /tmp/simbox-script-" in ssh.run.call_args_list[0].args[0]
         assert ssh.run.call_args_list[1].args[0].startswith("bash /tmp/simbox-script-")
         assert "--boot" in ssh.run.call_args_list[1].args[0]
         assert ssh.run.call_args_list[-1].args[0].startswith("rm -rf -- /tmp/simbox-script-")
