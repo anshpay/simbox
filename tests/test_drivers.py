@@ -882,6 +882,7 @@ class TestStageHybridDriverOverlay:
         )
 
         assert proc_tx.returncode != 0
+        assert "simulated ENOSPC replacing config.plist" in proc_tx.stderr
         assert cfg_tx.read_bytes() == original_cfg_bytes
         assert live_graft_tx.read_bytes() == b"original-live-graft"
         assert not (oc_tx / "Kexts" / "ReimsGraphics.kext").exists()

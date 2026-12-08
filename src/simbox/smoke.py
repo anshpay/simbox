@@ -177,8 +177,10 @@ def _resolve_app_bundle_id(app_bundle: Path) -> str:
     except (
         plistlib.InvalidFileException,
         ValueError,
+        TypeError,
         AttributeError,
         IndexError,
+        LookupError,
         xml.parsers.expat.ExpatError,
     ) as exc:
         raise IphoneBridgeError(

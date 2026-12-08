@@ -624,7 +624,14 @@ def _poll_log_incremental(
             elif not cursor.rotated and cursor.baseline_inode is not None:
                 first_line = fh.readline(_LOG_FIRST_LINE_CAP)
                 if first_line != cursor.baseline_first_line:
-                    cursor.reset_stream(st.st_ino, first_line)
+                    if (
+                        cursor.baseline_first_line
+                        and not cursor.baseline_first_line.endswith(b"\n")
+                        and first_line.startswith(cursor.baseline_first_line)
+                    ):
+                        cursor.baseline_first_line = first_line
+                    else:
+                        cursor.reset_stream(st.st_ino, first_line)
 
             if size <= cursor.offset:
                 return False
@@ -735,9 +742,12 @@ def orchestrate_eacs_first_boot(
             )
 
         attempt_state = _AttemptLogState.from_paths(serial_log_path, qemu_log_path)
+        was_already_running = is_vm_process_running(vm_dir)
+        start_attempted = False
         vm_started = False
         reset_reason = ""
         try:
+            start_attempted = True
             vm_manager.start_vm(clean_name, headless=True)
             vm_started = True
 
@@ -787,12 +797,19 @@ def orchestrate_eacs_first_boot(
 
                 sleep_fn(min(clean_poll, remaining))
         except BaseException:
-            if vm_started:
+            if vm_started or (start_attempted and not was_already_running):
                 with contextlib.suppress(VmError):
                     vm_manager.stop_vm(clean_name, force=True)
             raise
 
         _stop_after_reset(vm_manager, clean_name, reset_reason, vm_dir)
+
+        if clock_fn() >= deadline:
+            raise VmError(
+                f"Timed out after {clean_timeout:.0f}s before finishing EACS on VM '{clean_name}' "
+                f"(attempt {attempt}/{clean_attempts})",
+                hint="Increase --timeout or run 'simbox vm finish-eacs' manually.",
+            )
 
         eacs_res = vm_manager.finish_eacs(clean_name)
         if eacs_res.completed:

@@ -562,8 +562,10 @@ def _read_kext_executable_name(kext_path: Path | None, bundle_name: str) -> str:
     except (
         plistlib.InvalidFileException,
         ValueError,
+        TypeError,
         AttributeError,
         IndexError,
+        LookupError,
         xml.parsers.expat.ExpatError,
     ) as exc:
         raise DriverError(f"Failed to parse kext Info.plist {info_plist}: {exc}") from exc
@@ -1318,6 +1320,27 @@ def main() -> int:
             return 1
         expected_hashes[art_name] = expected
 
+    manifest_kext_names = {
+        str(art["name"]).lower()
+        for art in artifacts
+        if str(art["name"]).lower().endswith(".kext")
+    }
+    overlay_kext_check = overlay.get("Kernel", {}).get("Add", [])
+    if not isinstance(overlay_kext_check, list):
+        print("error: opencore-reims-overlay.plist Kernel -> Add must be a list", file=sys.stderr)
+        return 1
+    overlay_bundle_names = {
+        str(item.get("BundlePath", "")).lower()
+        for item in overlay_kext_check
+        if isinstance(item, dict)
+    }
+    if overlay_bundle_names != manifest_kext_names:
+        print(
+            "error: opencore-reims-overlay.plist kext entries do not match driver-manifest.json",
+            file=sys.stderr,
+        )
+        return 1
+
     original_bytes = config_plist.read_bytes()
     config_mode = stat.S_IMODE(os.stat(str(config_plist)).st_mode)
     try:
@@ -1670,6 +1693,19 @@ def _validate_existing_output_dir(out_dir: Path) -> None:
         )
 
     tracked_names: set[str] = set(_OVERLAY_GENERATED_FILES)
+    for gen_name in _OVERLAY_GENERATED_FILES:
+        gen_path = out_dir / gen_name
+        if os.path.lexists(gen_path):
+            try:
+                gst = os.lstat(gen_path)
+            except OSError as exc:
+                raise DriverError(f"Failed to inspect {gen_path}: {exc}") from exc
+            if not stat.S_ISREG(gst.st_mode):
+                raise DriverError(
+                    f"Refusing to overwrite directory where generated overlay file {gen_name!r} "
+                    f"is not a regular file: {gen_path}",
+                    hint="Remove the non-regular entry or choose a different output directory.",
+                )
     for item in parsed_manifest["artifacts"]:
         if not isinstance(item, dict):
             raise DriverError(
