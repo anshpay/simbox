@@ -717,3 +717,5 @@ class TestMilestone3CliCommands:
         assert rc == 1
         payload = json.loads(capsys.readouterr().out)
         assert payload["ok"] is False
+        assert payload.get("type") in ("DriverError", "IphoneBridgeError")
+        assert "steps" not in payload

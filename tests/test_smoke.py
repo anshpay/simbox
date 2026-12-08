@@ -1209,6 +1209,8 @@ class TestRunIphoneSmokeTest:
             -1,
             60.1,
             61,
+            10**400,
+            -(10**400),
             "2.0",
             None,
         ],

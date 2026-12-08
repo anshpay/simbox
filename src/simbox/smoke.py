@@ -913,7 +913,7 @@ def _validate_settle_seconds(value: float) -> float:
     if (
         isinstance(value, bool)
         or not isinstance(value, (int, float))
-        or not math.isfinite(value)
+        or (isinstance(value, float) and not math.isfinite(value))
         or value < 0.0
         or value > _MAX_SETTLE_SECONDS
     ):
