@@ -2,14 +2,17 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import json
 import os
 import plistlib
+import re
 import secrets
 import shutil
 import stat
 import subprocess
 import tempfile
 import tomllib
+import xml.parsers.expat
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -37,6 +40,7 @@ _X64_PREFERRED_NAMES: frozenset[str] = frozenset(
 _HASH_CHUNK_SIZE = 1024 * 1024  # 1 MiB
 _MAX_METADATA_BYTES = 1024 * 1024  # 1 MiB cap for Info.plist / set.toml
 _MAX_SYMLINK_HOPS = 40
+_MIN_KERNEL_RE = re.compile(r"^[0-9]+(?:\.[0-9]+){0,2}\Z")
 
 
 def _has_control_chars(value: str) -> bool:
@@ -48,6 +52,14 @@ def _validate_raw_path(path: Path | str, label: str) -> Path:
     if not raw or "\x00" in raw or "\n" in raw or "\r" in raw or _has_control_chars(raw):
         raise DriverError(f"Invalid {label} path: {raw!r}")
     return Path(raw)
+
+
+def _expand_raw_path(path: Path | str, label: str) -> Path:
+    raw = _validate_raw_path(path, label)
+    try:
+        return raw.expanduser()
+    except (RuntimeError, OSError) as exc:
+        raise DriverError(f"Failed to expand {label} path {raw}: {exc}") from exc
 
 
 def _fsync_dir(directory: Path) -> None:
@@ -364,7 +376,7 @@ def hash_driver_artifact(artifact_path: Path, *, allowed_root: Path) -> tuple[st
 def resolve_reims_source_dir(paths: SimboxPaths, reims_src_dir: Path | None = None) -> Path:
     """Resolve and validate the local reims-vgpu source checkout directory."""
     if reims_src_dir is not None:
-        raw = _validate_raw_path(reims_src_dir, "reims_src_dir").expanduser()
+        raw = _expand_raw_path(reims_src_dir, "reims_src_dir")
         try:
             resolved = raw.resolve()
         except OSError as exc:
@@ -455,7 +467,7 @@ def _scan_driver_directory(
 
 def inspect_reims_guest_drivers(reims_src_dir: Path) -> list[DriverArtifact]:
     """Safely inspect reims-vgpu prebuilt x86_64, arm64e, and firmware ROM guest drivers."""
-    raw = _validate_raw_path(reims_src_dir, "reims_src_dir").expanduser()
+    raw = _expand_raw_path(reims_src_dir, "reims_src_dir")
     try:
         resolved_root = raw.resolve()
     except OSError as exc:
@@ -530,9 +542,11 @@ def _read_kext_executable_name(kext_path: Path | None, bundle_name: str) -> str:
     raw_bytes = _read_bounded_regular_file(info_plist)
     try:
         parsed = plistlib.loads(raw_bytes)
-    except (plistlib.InvalidFileException, ValueError):
-        return default_exec
-    if isinstance(parsed, dict) and "CFBundleExecutable" in parsed:
+    except (plistlib.InvalidFileException, ValueError, xml.parsers.expat.ExpatError) as exc:
+        raise DriverError(f"Failed to parse kext Info.plist {info_plist}: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise DriverError(f"Invalid non-dict kext Info.plist: {info_plist}")
+    if "CFBundleExecutable" in parsed:
         exe = parsed.get("CFBundleExecutable")
         if exe is None:
             return default_exec
@@ -553,6 +567,90 @@ def _read_kext_executable_name(kext_path: Path | None, bundle_name: str) -> str:
     return default_exec
 
 
+def _validate_staged_kext_bundle(kext_path: Path, bundle_name: str) -> str:
+    """Verify staged .kext is a real directory with Info.plist and resolved MacOS executable."""
+    try:
+        kst = os.lstat(kext_path)
+    except OSError as exc:
+        raise DriverError(f"Failed to inspect staged kext {kext_path}: {exc}") from exc
+    if stat.S_ISLNK(kst.st_mode) or not stat.S_ISDIR(kst.st_mode):
+        raise DriverError(f"Staged kext {bundle_name!r} must be a real directory: {kext_path}")
+
+    contents_dir = kext_path / "Contents"
+    try:
+        cst = os.lstat(contents_dir)
+    except OSError as exc:
+        raise DriverError(
+            f"Staged kext {bundle_name!r} is missing Contents directory: {contents_dir}"
+        ) from exc
+    if stat.S_ISLNK(cst.st_mode) or not stat.S_ISDIR(cst.st_mode):
+        raise DriverError(
+            f"Staged kext {bundle_name!r} Contents must be a real directory: {contents_dir}"
+        )
+
+    info_plist = contents_dir / "Info.plist"
+    try:
+        ist = os.lstat(info_plist)
+    except OSError as exc:
+        raise DriverError(
+            f"Staged kext {bundle_name!r} is missing Contents/Info.plist: {info_plist}"
+        ) from exc
+    if stat.S_ISLNK(ist.st_mode) or not stat.S_ISREG(ist.st_mode):
+        raise DriverError(
+            f"Staged kext {bundle_name!r} Contents/Info.plist must be a regular file: {info_plist}"
+        )
+
+    exec_name = _read_kext_executable_name(kext_path, bundle_name)
+
+    macos_dir = contents_dir / "MacOS"
+    try:
+        mst = os.lstat(macos_dir)
+    except OSError as exc:
+        raise DriverError(
+            f"Staged kext {bundle_name!r} is missing Contents/MacOS directory: {macos_dir}"
+        ) from exc
+    if stat.S_ISLNK(mst.st_mode) or not stat.S_ISDIR(mst.st_mode):
+        raise DriverError(
+            f"Staged kext {bundle_name!r} Contents/MacOS must be a real directory: {macos_dir}"
+        )
+
+    exec_path = macos_dir / exec_name
+    try:
+        est = os.lstat(exec_path)
+    except OSError as exc:
+        raise DriverError(
+            f"Staged kext {bundle_name!r} is missing executable Contents/MacOS/{exec_name}: "
+            f"{exec_path}"
+        ) from exc
+    if stat.S_ISLNK(est.st_mode) or not stat.S_ISREG(est.st_mode):
+        raise DriverError(
+            f"Staged kext {bundle_name!r} executable Contents/MacOS/{exec_name} must be a "
+            f"regular file: {exec_path}"
+        )
+    try:
+        if not exec_path.resolve().is_relative_to(kext_path.resolve()):
+            raise DriverError(
+                f"Staged kext {bundle_name!r} executable escapes bundle root: {exec_path}"
+            )
+    except OSError as exc:
+        raise DriverError(f"Failed to verify staged kext executable {exec_path}: {exc}") from exc
+    return exec_name
+
+
+def _validate_min_kernel(value: object, *, label: str, set_toml_path: Path) -> str:
+    if not isinstance(value, str) or _has_control_chars(value):
+        raise DriverError(f"Invalid {label} in {set_toml_path}: {value!r}")
+    cleaned = value.strip()
+    if cleaned == "":
+        return ""
+    if not _MIN_KERNEL_RE.fullmatch(cleaned):
+        raise DriverError(
+            f"Invalid {label} {value!r} in {set_toml_path}; "
+            "expected '' or a Darwin kernel version like '20.0.0'"
+        )
+    return cleaned
+
+
 def _read_set_toml_min_kernels(
     set_toml_path: Path | None,
     *,
@@ -571,9 +669,12 @@ def _read_set_toml_min_kernels(
     if not isinstance(parsed, dict):
         return default_min, {}
 
-    top_min = parsed.get("MinKernel")
-    if isinstance(top_min, str) and top_min.strip() and not _has_control_chars(top_min):
-        default_min = top_min.strip()
+    if "MinKernel" in parsed:
+        default_min = _validate_min_kernel(
+            parsed["MinKernel"],
+            label="MinKernel",
+            set_toml_path=set_toml_path,
+        )
 
     per_kext: dict[str, str] = {}
     kext_items = parsed.get("kext")
@@ -582,15 +683,14 @@ def _read_set_toml_min_kernels(
             if not isinstance(item, dict):
                 continue
             bp = item.get("BundlePath")
-            mk = item.get("MinKernel")
-            if (
-                isinstance(bp, str)
-                and bp.strip()
-                and isinstance(mk, str)
-                and mk.strip()
-                and not _has_control_chars(mk)
-            ):
-                per_kext[bp.strip().lower()] = mk.strip()
+            if "MinKernel" in item:
+                mk = _validate_min_kernel(
+                    item["MinKernel"],
+                    label=f"kext MinKernel ({bp!r})",
+                    set_toml_path=set_toml_path,
+                )
+                if isinstance(bp, str) and bp.strip():
+                    per_kext[bp.strip().lower()] = mk
     return default_min, per_kext
 
 
@@ -607,8 +707,18 @@ def build_opencore_kext_patch_plist(
     for raw_name in bundle_names:
         if not isinstance(raw_name, str) or not raw_name.strip():
             raise DriverError(f"Invalid kext bundle name: {raw_name!r}")
-        name = raw_name.strip()
-        if "/" in name or "\\" in name or ".." in name or _has_control_chars(name):
+        if raw_name != raw_name.strip():
+            raise DriverError(
+                f"Unsafe kext bundle name with leading or trailing whitespace: {raw_name!r}"
+            )
+        name = raw_name
+        if (
+            "/" in name
+            or "\\" in name
+            or ".." in name
+            or _has_control_chars(name)
+            or Path(name).name != name
+        ):
             raise DriverError(f"Unsafe kext bundle name: {raw_name!r}")
         if not name.lower().endswith(".kext"):
             continue
@@ -673,7 +783,12 @@ def build_opencore_overlay_plist(
                 OPENCORE_APPLE_BOOT_ARGS_GUID: {
                     "boot-args": HYBRID_OPENCORE_BOOT_ARGS,
                 }
-            }
+            },
+            "Delete": {
+                OPENCORE_APPLE_BOOT_ARGS_GUID: [
+                    "boot-args",
+                ]
+            },
         },
     }
 
@@ -835,7 +950,7 @@ if [ "$#" -ne 1 ]; then
 fi
 
 TARGET_ARG="$1"
-SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" && pwd)"
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" && pwd -P)"
 MANIFEST_PATH="$SCRIPT_DIR/driver-manifest.json"
 OVERLAY_PLIST="$SCRIPT_DIR/opencore-reims-overlay.plist"
 
@@ -1074,17 +1189,16 @@ def copy_regular_file_safe(src: Path, dst: Path) -> None:
             os.close(fd)
 
 
-def copy_kext_dir(src: Path, dst: Path) -> None:
+def stage_kext_dir(src: Path, kexts_dir: Path) -> Path:
     src_st = os.lstat(str(src))
     if stat.S_ISLNK(src_st.st_mode) or not stat.S_ISDIR(src_st.st_mode):
         raise RuntimeError("Staged kext must be a real directory: " + str(src))
 
     src_root = src.resolve()
-    dst.parent.mkdir(parents=True, exist_ok=True)
+    kexts_dir.mkdir(parents=True, exist_ok=True)
     stage_kext: Path | None = Path(
-        tempfile.mkdtemp(prefix=".simbox-kext-", dir=str(dst.parent))
+        tempfile.mkdtemp(prefix=".simbox-kext-", dir=str(kexts_dir))
     )
-    backup_kext: Path | None = None
 
     try:
         os.chmod(str(stage_kext), (stat.S_IMODE(src_st.st_mode) & 0o777) | 0o700)
@@ -1122,48 +1236,13 @@ def copy_kext_dir(src: Path, dst: Path) -> None:
                     raise RuntimeError("Unsupported special file in kext: " + str(se))
 
         fsync_dir(stage_kext)
-
-        if os.path.lexists(str(dst)):
-            backup_kext = dst.parent / (".simbox-kext-bak-" + os.urandom(6).hex())
-            os.rename(str(dst), str(backup_kext))
-
-        try:
-            os.rename(str(stage_kext), str(dst))
-            stage_kext = None
-            fsync_dir(dst.parent)
-        except BaseException as swap_exc:
-            if backup_kext is not None and os.path.lexists(str(backup_kext)):
-                if os.path.lexists(str(dst)):
-                    try:
-                        rmtree_writable(dst)
-                    except OSError:
-                        pass
-                try:
-                    os.rename(str(backup_kext), str(dst))
-                    backup_kext = None
-                except OSError as restore_exc:
-                    preserved = backup_kext
-                    backup_kext = None
-                    raise RuntimeError(
-                        "Failed to swap kext "
-                        + str(dst)
-                        + " ("
-                        + str(swap_exc)
-                        + "); previous kext backup preserved at "
-                        + str(preserved)
-                        + ": "
-                        + str(restore_exc)
-                    ) from restore_exc
-            raise
+        result = stage_kext
+        stage_kext = None
+        return result
     finally:
         if stage_kext is not None:
             try:
                 rmtree_writable(stage_kext)
-            except OSError:
-                pass
-        if backup_kext is not None:
-            try:
-                rmtree_writable(backup_kext)
             except OSError:
                 pass
 
@@ -1265,33 +1344,190 @@ def main() -> int:
         .get("boot-args", "")
     )
     if isinstance(overlay_boot_args, str) and overlay_boot_args.strip():
-        nvram_section = config.setdefault("NVRAM", {})
-        if isinstance(nvram_section, dict):
-            nvram_add = nvram_section.setdefault("Add", {})
-            if isinstance(nvram_add, dict):
-                guid_map = nvram_add.setdefault(APPLE_BOOT_ARGS_GUID, {})
-                if isinstance(guid_map, dict):
-                    cur_args = str(guid_map.get("boot-args", "") or "").split()
-                    for tok in overlay_boot_args.split():
-                        if tok not in cur_args:
-                            cur_args.append(tok)
-                    guid_map["boot-args"] = " ".join(cur_args)
+        if "NVRAM" in config:
+            nvram_section = config["NVRAM"]
+            if not isinstance(nvram_section, dict):
+                print("error: config.plist NVRAM section is not a dict", file=sys.stderr)
+                return 1
+        else:
+            nvram_section = {}
+            config["NVRAM"] = nvram_section
+
+        if "Add" in nvram_section:
+            nvram_add = nvram_section["Add"]
+            if not isinstance(nvram_add, dict):
+                print("error: config.plist NVRAM -> Add is not a dict", file=sys.stderr)
+                return 1
+        else:
+            nvram_add = {}
+            nvram_section["Add"] = nvram_add
+
+        if APPLE_BOOT_ARGS_GUID in nvram_add:
+            guid_map = nvram_add[APPLE_BOOT_ARGS_GUID]
+            if not isinstance(guid_map, dict):
+                print(
+                    "error: config.plist NVRAM -> Add -> "
+                    + APPLE_BOOT_ARGS_GUID
+                    + " is not a dict",
+                    file=sys.stderr,
+                )
+                return 1
+        else:
+            guid_map = {}
+            nvram_add[APPLE_BOOT_ARGS_GUID] = guid_map
+
+        cur_boot_args = guid_map.get("boot-args", "")
+        if cur_boot_args is None:
+            cur_boot_args = ""
+        if not isinstance(cur_boot_args, str):
+            print("error: config.plist NVRAM boot-args is not a string", file=sys.stderr)
+            return 1
+        cur_args = cur_boot_args.split()
+        for tok in overlay_boot_args.split():
+            if tok not in cur_args:
+                cur_args.append(tok)
+        guid_map["boot-args"] = " ".join(cur_args)
+
+        if "Delete" in nvram_section:
+            nvram_delete = nvram_section["Delete"]
+            if not isinstance(nvram_delete, dict):
+                print("error: config.plist NVRAM -> Delete is not a dict", file=sys.stderr)
+                return 1
+        else:
+            nvram_delete = {}
+            nvram_section["Delete"] = nvram_delete
+
+        if APPLE_BOOT_ARGS_GUID in nvram_delete:
+            delete_list = nvram_delete[APPLE_BOOT_ARGS_GUID]
+            if not isinstance(delete_list, list):
+                print(
+                    "error: config.plist NVRAM -> Delete -> "
+                    + APPLE_BOOT_ARGS_GUID
+                    + " is not a list",
+                    file=sys.stderr,
+                )
+                return 1
+        else:
+            delete_list = []
+            nvram_delete[APPLE_BOOT_ARGS_GUID] = delete_list
+
+        if "boot-args" not in delete_list:
+            delete_list.append("boot-args")
 
     updated_bytes = plistlib.dumps(config, fmt=plistlib.FMT_XML, sort_keys=True)
 
     kexts_dir = oc_dir / "Kexts"
     kexts_dir.mkdir(parents=True, exist_ok=True)
-    for art in artifacts:
-        art_name = str(art["name"])
-        if art_name.lower().endswith(".kext"):
-            copy_kext_dir(stage_dir / art_name, kexts_dir / art_name)
+    kext_names = [
+        str(art["name"])
+        for art in artifacts
+        if str(art["name"]).lower().endswith(".kext")
+    ]
 
-    backup_path = config_plist.with_name(config_plist.name + ".bak")
-    if not os.path.lexists(str(backup_path)):
-        atomic_write_bytes(backup_path, original_bytes, mode=config_mode)
+    staged_pairs: list[tuple[Path, Path]] = []
+    swapped: list[tuple[Path, Path | None]] = []
+    committed = False
 
-    if updated_bytes != original_bytes:
-        atomic_write_bytes(config_plist, updated_bytes, mode=config_mode)
+    try:
+        # Phase 1: stage every kext without touching any live kext.
+        for art_name in kext_names:
+            dst = kexts_dir / art_name
+            stage_kext = stage_kext_dir(stage_dir / art_name, kexts_dir)
+            staged_pairs.append((stage_kext, dst))
+
+        # Phase 2 & 3: transactional kext swaps + config.plist commit.
+        try:
+            while staged_pairs:
+                cur_stage: Path | None
+                cur_stage, dst = staged_pairs.pop(0)
+                backup_kext: Path | None = None
+                moved_to_backup = False
+                recorded_swap = False
+                try:
+                    if os.path.lexists(str(dst)):
+                        backup_kext = dst.parent / (".simbox-kext-bak-" + os.urandom(6).hex())
+                        os.rename(str(dst), str(backup_kext))
+                        moved_to_backup = True
+                    os.rename(str(cur_stage), str(dst))
+                    cur_stage = None
+                    swapped.append((dst, backup_kext))
+                    recorded_swap = True
+                except BaseException:
+                    if cur_stage is not None and os.path.lexists(str(cur_stage)):
+                        staged_pairs.insert(0, (cur_stage, dst))
+                    if (
+                        not recorded_swap
+                        and backup_kext is not None
+                        and (moved_to_backup or os.path.lexists(str(backup_kext)))
+                        and os.path.lexists(str(backup_kext))
+                    ):
+                        swapped.append((dst, backup_kext))
+                    raise
+                fsync_dir(dst.parent)
+
+            backup_path = config_plist.with_name(config_plist.name + ".bak")
+            if not os.path.lexists(str(backup_path)):
+                atomic_write_bytes(backup_path, original_bytes, mode=config_mode)
+
+            if updated_bytes != original_bytes:
+                atomic_write_bytes(config_plist, updated_bytes, mode=config_mode)
+
+            committed = True
+        except BaseException as tx_exc:
+            rollback_errors: list[str] = []
+            for dst, backup_kext in reversed(swapped):
+                if backup_kext is None:
+                    if os.path.lexists(str(dst)):
+                        try:
+                            rmtree_writable(dst)
+                        except OSError as rm_exc:
+                            rollback_errors.append(
+                                "failed to remove newly staged kext "
+                                + str(dst)
+                                + ": "
+                                + str(rm_exc)
+                            )
+                else:
+                    if os.path.lexists(str(backup_kext)):
+                        if os.path.lexists(str(dst)):
+                            try:
+                                rmtree_writable(dst)
+                            except OSError:
+                                pass
+                        try:
+                            os.rename(str(backup_kext), str(dst))
+                        except OSError as restore_exc:
+                            rollback_errors.append(
+                                "previous kext backup preserved at "
+                                + str(backup_kext)
+                                + " (restore to "
+                                + str(dst)
+                                + " failed: "
+                                + str(restore_exc)
+                                + ")"
+                            )
+            fsync_dir(kexts_dir)
+            if rollback_errors:
+                raise RuntimeError(
+                    "Overlay install transaction failed ("
+                    + str(tx_exc)
+                    + "); rollback notes: "
+                    + "; ".join(rollback_errors)
+                ) from tx_exc
+            raise
+    finally:
+        for leftover_stage, _ in staged_pairs:
+            try:
+                rmtree_writable(leftover_stage)
+            except OSError:
+                pass
+        if committed:
+            for _, backup_kext in swapped:
+                if backup_kext is not None:
+                    try:
+                        rmtree_writable(backup_kext)
+                    except OSError:
+                        pass
 
     print("Installed reims-vgpu OpenCore overlay into " + str(config_plist))
     return 0
@@ -1304,6 +1540,90 @@ PYEOF
     return template.replace("__APPLE_BOOT_ARGS_GUID__", OPENCORE_APPLE_BOOT_ARGS_GUID)
 
 
+def _validate_existing_output_dir(out_dir: Path) -> None:
+    """Allow only non-existent paths, empty directories, or verified prior simbox overlays."""
+    if not os.path.lexists(out_dir):
+        return
+    try:
+        st = os.lstat(out_dir)
+    except OSError as exc:
+        raise DriverError(f"Failed to inspect output_dir {out_dir}: {exc}") from exc
+    if stat.S_ISLNK(st.st_mode):
+        raise DriverError(
+            f"Refusing to replace symlink output_dir: {out_dir}",
+            hint="Pass a dedicated directory path (not a symlink).",
+        )
+    if not stat.S_ISDIR(st.st_mode):
+        raise DriverError(
+            f"Refusing to replace non-directory output_dir: {out_dir}",
+            hint="Pass a new directory path or an existing simbox overlay directory.",
+        )
+
+    try:
+        has_entries = any(out_dir.iterdir())
+    except OSError as exc:
+        raise DriverError(f"Failed to inspect contents of {out_dir}: {exc}") from exc
+    if not has_entries:
+        return
+
+    manifest_path = out_dir / "driver-manifest.json"
+    overlay_plist = out_dir / "opencore-reims-overlay.plist"
+    for required_file in (manifest_path, overlay_plist):
+        if not os.path.lexists(required_file):
+            raise DriverError(
+                f"Refusing to overwrite non-empty directory that is not a simbox overlay: "
+                f"{out_dir}",
+                hint=(
+                    "Pass an empty directory, a new path, or a directory previously created "
+                    "by 'simbox drivers stage'."
+                ),
+            )
+        try:
+            fst = os.lstat(required_file)
+        except OSError as exc:
+            raise DriverError(
+                f"Failed to inspect existing overlay file {required_file}: {exc}"
+            ) from exc
+        if stat.S_ISLNK(fst.st_mode) or not stat.S_ISREG(fst.st_mode):
+            raise DriverError(
+                f"Refusing to overwrite non-empty directory with invalid overlay file "
+                f"{required_file}: {out_dir}",
+                hint="Pass a new directory path or a valid prior simbox overlay directory.",
+            )
+
+    raw_manifest = _read_bounded_regular_file(manifest_path)
+    try:
+        parsed_manifest = json.loads(raw_manifest.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise DriverError(
+            f"Refusing to overwrite directory with invalid driver-manifest.json: {out_dir} ({exc})",
+            hint="Pass a new directory path or a valid prior simbox overlay directory.",
+        ) from exc
+
+    has_profile = isinstance(parsed_manifest, dict) and (
+        (
+            isinstance(parsed_manifest.get("profile"), str)
+            and bool(parsed_manifest["profile"].strip())
+        )
+        or (
+            isinstance(parsed_manifest.get("reims_src_dir"), str)
+            and bool(parsed_manifest["reims_src_dir"].strip())
+        )
+    )
+    if (
+        not isinstance(parsed_manifest, dict)
+        or not isinstance(parsed_manifest.get("artifacts"), list)
+        or not has_profile
+    ):
+        raise DriverError(
+            f"Refusing to overwrite non-empty directory that is not a simbox overlay: {out_dir}",
+            hint=(
+                "Pass an empty directory, a new path, or a directory previously created "
+                "by 'simbox drivers stage'."
+            ),
+        )
+
+
 def stage_hybrid_driver_overlay(
     paths: SimboxPaths,
     output_dir: Path,
@@ -1312,7 +1632,22 @@ def stage_hybrid_driver_overlay(
 ) -> DriverBundleManifest:
     """Stage validated x86_64 reims-vgpu drivers, OpenCore plist, manifest, and installer."""
     src_dir = resolve_reims_source_dir(paths, reims_src_dir)
-    raw_out = _validate_raw_path(output_dir, "output_dir").expanduser()
+    raw_out = _expand_raw_path(output_dir, "output_dir")
+    if os.path.lexists(raw_out):
+        try:
+            raw_st = os.lstat(raw_out)
+        except OSError as exc:
+            raise DriverError(f"Failed to inspect output_dir {raw_out}: {exc}") from exc
+        if stat.S_ISLNK(raw_st.st_mode):
+            raise DriverError(
+                f"Refusing to replace symlink output_dir: {raw_out}",
+                hint="Pass a dedicated directory path (not a symlink).",
+            )
+        if not stat.S_ISDIR(raw_st.st_mode):
+            raise DriverError(
+                f"Refusing to replace non-directory output_dir: {raw_out}",
+                hint="Pass a new directory path or an existing simbox overlay directory.",
+            )
     try:
         out_dir = raw_out.resolve()
     except OSError as exc:
@@ -1333,6 +1668,8 @@ def stage_hybrid_driver_overlay(
             f"Refusing to stage driver overlay at an ancestor of reims-vgpu source tree: {out_dir}",
             hint="Choose a dedicated output directory that does not contain the source checkout.",
         )
+
+    _validate_existing_output_dir(out_dir)
 
     discovered = inspect_reims_guest_drivers(src_dir)
     x64_candidates = [art for art in discovered if art.arch == "x86_64"]
@@ -1365,6 +1702,7 @@ def stage_hybrid_driver_overlay(
     staging_dir: Path | None = None
     backup_dir: Path | None = None
     failed_dir: Path | None = None
+    committed_backup_swap = False
 
     try:
         try:
@@ -1386,6 +1724,9 @@ def stage_hybrid_driver_overlay(
                     f"Staged artifact {src_art.name!r} hash mismatch after copy "
                     f"(expected {src_art.sha256}, got {staged_sha})"
                 )
+            if src_art.name.lower().endswith(".kext"):
+                _validate_staged_kext_bundle(staged_path, src_art.name)
+                staged_kext_paths[src_art.name] = staged_path
             staged_artifacts.append(
                 DriverArtifact(
                     name=src_art.name,
@@ -1395,8 +1736,6 @@ def stage_hybrid_driver_overlay(
                     size_bytes=staged_size,
                 )
             )
-            if src_art.name.lower().endswith(".kext"):
-                staged_kext_paths[src_art.name] = staged_path
 
         set_toml_candidate = src_dir / "guest" / "prebuilt" / "set.toml"
         _validate_path_ancestors_within_root(set_toml_candidate, src_dir)
@@ -1432,6 +1771,7 @@ def stage_hybrid_driver_overlay(
         _atomic_write_bytes(staging_dir / "install-reims-overlay.sh", installer_script, mode=0o755)
         _fsync_dir(staging_dir)
 
+        _validate_existing_output_dir(out_dir)
         had_existing = os.path.lexists(out_dir)
         if not had_existing:
             try:
@@ -1451,44 +1791,48 @@ def stage_hybrid_driver_overlay(
                 _fsync_dir(out_dir.parent)
             else:
                 backup_dir = out_dir.parent / f".simbox-backup-{secrets.token_hex(6)}"
+                moved_to_backup = False
                 try:
                     os.rename(out_dir, backup_dir)
-                except OSError as exc:
-                    backup_dir = None
-                    raise DriverError(
-                        f"Failed to move existing overlay {out_dir} aside: {exc}"
-                    ) from exc
-                try:
+                    moved_to_backup = True
                     os.rename(staging_dir, out_dir)
                     staging_dir = None
                     _fsync_dir(out_dir.parent)
+                    committed_backup_swap = True
                 except BaseException as swap_exc:
-                    if os.path.lexists(out_dir):
-                        failed_dir = out_dir.parent / f".simbox-failed-{secrets.token_hex(6)}"
+                    if (
+                        backup_dir is not None
+                        and (moved_to_backup or os.path.lexists(backup_dir))
+                        and os.path.lexists(backup_dir)
+                    ):
+                        if os.path.lexists(out_dir):
+                            failed_dir = out_dir.parent / f".simbox-failed-{secrets.token_hex(6)}"
+                            try:
+                                os.rename(out_dir, failed_dir)
+                            except OSError:
+                                failed_dir = None
+                                with contextlib.suppress(OSError):
+                                    _rmtree_writable(out_dir)
                         try:
-                            os.rename(out_dir, failed_dir)
-                        except OSError:
-                            failed_dir = None
-                            with contextlib.suppress(OSError):
-                                _rmtree_writable(out_dir)
-                    try:
-                        os.rename(backup_dir, out_dir)
+                            os.rename(backup_dir, out_dir)
+                            backup_dir = None
+                        except OSError as restore_exc:
+                            preserved = backup_dir
+                            backup_dir = None
+                            raise DriverError(
+                                f"Failed to swap staged driver overlay into {out_dir} ({swap_exc}) "
+                                f"and failed to restore previous directory; it remains preserved "
+                                f"at {preserved}: {restore_exc}"
+                            ) from restore_exc
+                    else:
                         backup_dir = None
-                    except OSError as restore_exc:
-                        preserved = backup_dir
-                        backup_dir = None
-                        raise DriverError(
-                            f"Failed to swap staged driver overlay into {out_dir} ({swap_exc}) "
-                            f"and failed to restore previous directory; it remains preserved at "
-                            f"{preserved}: {restore_exc}"
-                        ) from restore_exc
                     if isinstance(swap_exc, OSError):
                         raise DriverError(
                             f"Failed to swap staged driver overlay into {out_dir}: {swap_exc}"
                         ) from swap_exc
                     raise
     finally:
-        if backup_dir is not None:
+        if committed_backup_swap and backup_dir is not None:
             with contextlib.suppress(OSError):
                 _rmtree_writable(backup_dir)
         if failed_dir is not None:

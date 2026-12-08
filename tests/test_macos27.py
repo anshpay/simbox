@@ -558,3 +558,68 @@ class TestOrchestrateEacsFirstBoot:
             patch.object(Path, "read_bytes", fb),
         ):
             assert is_vm_process_running(vm_dir) is True
+
+    def test_incremental_log_retains_first_ambrosia_past_max_log_cap_and_split_lines(
+        self, tmp_path: Path
+    ) -> None:
+        mgr, vm_dir = self._make_vm_dir(tmp_path)
+        serial_log = vm_dir / "logs" / "serial.log"
+        poll_step = {"n": 0}
+
+        def fake_start(_name: str, *, headless: bool = False) -> str:
+            # Start with a partial first banner (no trailing newline yet)
+            serial_log.write_text("Ambrosia 0.1.4: early ", encoding="utf-8")
+            return "started"
+
+        def fake_sleep(_dt: float) -> None:
+            poll_step["n"] += 1
+            if poll_step["n"] == 1:
+                # Finish the first banner line, then append >4 MiB of filler so the first
+                # banner scrolls completely past _MAX_LOG_READ_BYTES (2 MiB).
+                with serial_log.open("a", encoding="utf-8") as fh:
+                    fh.write("console\n")
+                    fh.write(("filler log line padding 0123456789abcdef\n") * 110_000)
+            elif poll_step["n"] == 2:
+                # Confirm a single banner + >4 MiB filler has NOT false-triggered yet,
+                # then append the second boot banner.
+                with serial_log.open("a", encoding="utf-8") as fh:
+                    fh.write("Ambrosia 0.1.4: early console\n")
+
+        with (
+            patch.object(mgr, "vm_dir", return_value=vm_dir),
+            patch.object(mgr, "set_logs", return_value=""),
+            patch.object(mgr, "start_vm", side_effect=fake_start),
+            patch.object(mgr, "stop_vm", return_value="stopped"),
+            patch.object(
+                mgr,
+                "finish_eacs",
+                return_value=EacsResult("macos27", True, False, "done"),
+            ),
+            patch("simbox.macos27.is_vm_process_running", return_value=True),
+        ):
+            res = orchestrate_eacs_first_boot(
+                mgr,
+                "macos27",
+                max_attempts=1,
+                timeout_seconds=60.0,
+                poll_interval=1.0,
+                take_snapshots=False,
+                sleep_fn=fake_sleep,
+                clock_fn=lambda: 0.0,
+            )
+
+        assert res.completed is True
+        assert poll_step["n"] == 2
+        assert serial_log.stat().st_size > 4 * 1024 * 1024
+        assert "second_ambrosia_boot" in res.message
+        assert "Ambrosia 0.1.4: early console" in res.serial_tail
+        assert len(res.serial_tail) <= 2000
+
+        # Direct pure helper remains backwards-compatible with prior accumulated counts
+        assert detect_eacs_reset("", "", True, ambrosia_early_console_count=2) == (
+            True,
+            "second_ambrosia_boot",
+        )
+        assert detect_eacs_reset(
+            "Ambrosia 0.1.4: early console\n", "", True, ambrosia_early_console_count=1
+        ) == (True, "second_ambrosia_boot")

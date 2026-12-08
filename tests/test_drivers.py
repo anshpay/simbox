@@ -4,8 +4,10 @@ import ast
 import json
 import os
 import plistlib
+import shutil
 import stat
 import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
@@ -20,6 +22,7 @@ from simbox.drivers import (
     hash_driver_artifact,
     inspect_reims_guest_drivers,
     render_install_overlay_script,
+    resolve_reims_source_dir,
     stage_hybrid_driver_overlay,
 )
 from simbox.errors import DriverError
@@ -34,9 +37,52 @@ def _bash_executable() -> str:
     raise AssertionError("unreachable")
 
 
-def _controlled_env() -> dict[str, str]:
-    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LC_ALL": "C"}
+def _controlled_env(*, extra: dict[str, str] | None = None) -> dict[str, str]:
+    dirs: list[str] = []
+
+    def _add_parent(exe: str | None) -> None:
+        if not exe:
+            return
+        parent = str(Path(exe).parent)
+        if parent and parent not in dirs:
+            dirs.append(parent)
+
+    _add_parent(_bash_executable())
+    _add_parent(shutil.which("dirname"))
+    _add_parent(shutil.which("pwd"))
+    _add_parent(sys.executable)
+    _add_parent(shutil.which("python3"))
+    env = {"PATH": os.pathsep.join(dirs), "LC_ALL": "C"}
+    if extra:
+        env.update(extra)
     return env
+
+
+def _bash_supports_compat32(bash_bin: str) -> bool:
+    proc = subprocess.run(
+        [bash_bin, "-c", 'printf "%s" "${BASH_VERSINFO[0]:-0}"'],
+        capture_output=True,
+        text=True,
+        env=_controlled_env(),
+        timeout=15,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return False
+    try:
+        return int(proc.stdout.strip()) >= 4
+    except ValueError:
+        return False
+
+
+def _make_prior_overlay(out_dir: Path) -> None:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "driver-manifest.json").write_text(
+        json.dumps({"profile": "macos27-x64-hybrid", "artifacts": []}),
+        encoding="utf-8",
+    )
+    with (out_dir / "opencore-reims-overlay.plist").open("wb") as fh:
+        plistlib.dump({"Kernel": {"Add": []}}, fh)
 
 
 def _make_kext(root: Path, bundle_name: str, exec_name: str, payload: bytes) -> Path:
@@ -151,10 +197,15 @@ class TestDriverInspectionAndPlist:
         overlay = build_opencore_overlay_plist(entries)
         boot_args = overlay["NVRAM"]["Add"][OPENCORE_APPLE_BOOT_ARGS_GUID]["boot-args"]
         assert boot_args == HYBRID_OPENCORE_BOOT_ARGS
+        assert overlay["NVRAM"]["Delete"][OPENCORE_APPLE_BOOT_ARGS_GUID] == ["boot-args"]
 
     def test_build_opencore_kext_patch_plist_rejects_unsafe_names(self) -> None:
         with pytest.raises(DriverError, match="Unsafe"):
             build_opencore_kext_patch_plist(["../evil.kext"])
+        with pytest.raises(DriverError, match="whitespace"):
+            build_opencore_kext_patch_plist([" Graft.kext"])
+        with pytest.raises(DriverError, match="whitespace"):
+            build_opencore_kext_patch_plist(["Graft.kext "])
 
     def test_build_opencore_kext_patch_plist_reads_set_toml_and_defaults_min_kernel(
         self, tmp_path: Path
@@ -311,11 +362,12 @@ class TestStageHybridDriverOverlay:
             capture_output=True,
             text=True,
             env=_controlled_env(),
+            timeout=15,
             check=False,
         )
         assert syntax_proc.returncode == 0, syntax_proc.stderr
 
-        # Create a mock OpenCore EFI/OC/config.plist with a pre-existing kext & boot-arg
+        # Create a mock OpenCore EFI/OC/config.plist with a pre-existing kext, boot-arg & delete
         oc_dir = tmp_path / "EFI" / "OC"
         oc_dir.mkdir(parents=True)
         config_plist = oc_dir / "config.plist"
@@ -336,26 +388,38 @@ class TestStageHybridDriverOverlay:
                     OPENCORE_APPLE_BOOT_ARGS_GUID: {
                         "boot-args": "debug=0x100",
                     }
-                }
+                },
+                "Delete": {
+                    OPENCORE_APPLE_BOOT_ARGS_GUID: [
+                        "csr-active-config",
+                    ]
+                },
             },
         }
         with config_plist.open("wb") as fh:
             plistlib.dump(initial_config, fh)
         original_bytes = config_plist.read_bytes()
 
-        # Execute sourced directly under Bash 3.2 compat mode (shopt -s compat32)
+        # Execute sourced directly under Bash 3.2 compat mode (shopt -s compat32 on Bash 4+)
+        # with CDPATH set to verify CDPATH hygiene does not pollute SCRIPT_DIR.
+        source_cmd = (
+            'script="$1" && shift && shopt -s compat32 && source "$script"'
+            if _bash_supports_compat32(bash_bin)
+            else 'script="$1" && shift && source "$script"'
+        )
         run1 = subprocess.run(
             [
                 bash_bin,
                 "-c",
-                'script="$1" && shift && shopt -s compat32 && source "$script"',
+                source_cmd,
                 "compat32-test",
                 str(installer),
                 str(config_plist),
             ],
             capture_output=True,
             text=True,
-            env=_controlled_env(),
+            env=_controlled_env(extra={"CDPATH": str(tmp_path)}),
+            timeout=15,
             check=False,
         )
         assert run1.returncode == 0, run1.stderr
@@ -377,6 +441,10 @@ class TestStageHybridDriverOverlay:
         ]
         boot_tokens = patched["NVRAM"]["Add"][OPENCORE_APPLE_BOOT_ARGS_GUID]["boot-args"].split()
         assert boot_tokens == ["debug=0x100", "-v", "keepsyms=1", "amfi_get_out_of_my_way=0x1"]
+        assert patched["NVRAM"]["Delete"][OPENCORE_APPLE_BOOT_ARGS_GUID] == [
+            "csr-active-config",
+            "boot-args",
+        ]
 
         # Second invocation must be 100% idempotent
         run2 = subprocess.run(
@@ -384,6 +452,7 @@ class TestStageHybridDriverOverlay:
             capture_output=True,
             text=True,
             env=_controlled_env(),
+            timeout=15,
             check=False,
         )
         assert run2.returncode == 0, run2.stderr
@@ -398,6 +467,7 @@ class TestStageHybridDriverOverlay:
             capture_output=True,
             text=True,
             env=_controlled_env(),
+            timeout=15,
             check=False,
         )
         assert run3.returncode != 0
@@ -429,7 +499,7 @@ class TestStageHybridDriverOverlay:
         src = _build_mock_reims_src(tmp_path)
         paths = SimboxPaths(home=tmp_path / "simbox")
         out_dir = tmp_path / "live-overlay"
-        out_dir.mkdir()
+        _make_prior_overlay(out_dir)
         sentinel = out_dir / "previous-sentinel.txt"
         sentinel.write_text("keep-me-intact", encoding="utf-8")
 
@@ -456,7 +526,7 @@ class TestStageHybridDriverOverlay:
         src = _build_mock_reims_src(tmp_path)
         paths = SimboxPaths(home=tmp_path / "simbox")
         out_dir = tmp_path / "live-overlay"
-        out_dir.mkdir()
+        _make_prior_overlay(out_dir)
         (out_dir / "sentinel.txt").write_text("original-live", encoding="utf-8")
 
         real_rename = os.rename
@@ -485,7 +555,7 @@ class TestStageHybridDriverOverlay:
     def test_embedded_installer_python39_ast_compat32_and_hardening(self, tmp_path: Path) -> None:
         script_text = render_install_overlay_script()
         assert "import contextlib" not in script_text
-        assert 'cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")"' in script_text
+        assert 'CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" && pwd -P' in script_text
 
         py_body = script_text.split("<<'PYEOF'\n", 1)[1].rsplit("\nPYEOF\n", 1)[0]
         ast.parse(py_body, feature_version=(3, 9))
@@ -497,12 +567,18 @@ class TestStageHybridDriverOverlay:
         installer = out_dir / "install-reims-overlay.sh"
         bash_bin = _bash_executable()
 
-        # Verify bash -O compat32 -n syntax check (compat32 active in the checking shell)
+        # Verify bash -O compat32 -n syntax check (only pass -O compat32 on Bash 4+)
+        syntax_argv = (
+            [bash_bin, "-O", "compat32", "-n", str(installer)]
+            if _bash_supports_compat32(bash_bin)
+            else [bash_bin, "-n", str(installer)]
+        )
         compat_syntax = subprocess.run(
-            [bash_bin, "-O", "compat32", "-n", str(installer)],
+            syntax_argv,
             capture_output=True,
             text=True,
             env=_controlled_env(),
+            timeout=15,
             check=False,
         )
         assert compat_syntax.returncode == 0, compat_syntax.stderr
@@ -521,6 +597,7 @@ class TestStageHybridDriverOverlay:
             capture_output=True,
             text=True,
             env=_controlled_env(),
+            timeout=15,
             check=False,
         )
         assert r1.returncode == 0, r1.stderr
@@ -541,6 +618,7 @@ class TestStageHybridDriverOverlay:
             capture_output=True,
             text=True,
             env=_controlled_env(),
+            timeout=15,
             check=False,
         )
         assert r_bad.returncode != 0
@@ -556,6 +634,7 @@ class TestStageHybridDriverOverlay:
             capture_output=True,
             text=True,
             env=_controlled_env(),
+            timeout=15,
             check=False,
         )
         assert r2.returncode == 0, r2.stderr
@@ -573,6 +652,7 @@ class TestStageHybridDriverOverlay:
                 capture_output=True,
                 text=True,
                 env=_controlled_env(),
+                timeout=15,
                 check=False,
             )
             assert r_dot.returncode != 0
@@ -591,9 +671,212 @@ class TestStageHybridDriverOverlay:
                 capture_output=True,
                 text=True,
                 env=_controlled_env(),
+                timeout=15,
                 check=False,
             )
             assert r_fifo.returncode != 0
             assert live_graft.read_bytes() == b"live-working-kext"
         finally:
             fifo_path.unlink(missing_ok=True)
+
+    def test_refuses_non_overlay_file_or_symlink_out_dir_and_allows_empty(
+        self, tmp_path: Path
+    ) -> None:
+        src = _build_mock_reims_src(tmp_path)
+        paths = SimboxPaths(home=tmp_path / "simbox")
+
+        # Non-empty non-overlay directory rejected
+        unrelated = tmp_path / "Desktop"
+        unrelated.mkdir()
+        (unrelated / "important.txt").write_text("do-not-delete", encoding="utf-8")
+        with pytest.raises(DriverError, match="not a simbox overlay"):
+            stage_hybrid_driver_overlay(paths, unrelated, reims_src_dir=src)
+        assert (unrelated / "important.txt").read_text(encoding="utf-8") == "do-not-delete"
+
+        # Existing regular file rejected
+        reg_file = tmp_path / "plain.txt"
+        reg_file.write_text("file", encoding="utf-8")
+        with pytest.raises(DriverError, match="non-directory"):
+            stage_hybrid_driver_overlay(paths, reg_file, reims_src_dir=src)
+
+        # Existing symlink rejected (even when pointing to a valid overlay)
+        valid_target = tmp_path / "real-overlay"
+        _make_prior_overlay(valid_target)
+        sym_out = tmp_path / "sym-overlay"
+        os.symlink(valid_target, sym_out)
+        with pytest.raises(DriverError, match="symlink"):
+            stage_hybrid_driver_overlay(paths, sym_out, reims_src_dir=src)
+
+        # Existing empty directory is allowed
+        empty_dir = tmp_path / "empty-out"
+        empty_dir.mkdir()
+        manifest = stage_hybrid_driver_overlay(paths, empty_dir, reims_src_dir=src)
+        assert manifest.profile == "macos27-x64-hybrid"
+        assert (empty_dir / "driver-manifest.json").is_file()
+
+    def test_validates_staged_kext_structure_and_custom_executable_and_corrupt_plist(
+        self, tmp_path: Path
+    ) -> None:
+        paths = SimboxPaths(home=tmp_path / "simbox")
+
+        # Valid custom CFBundleExecutable differing from bundle stem
+        src = _build_mock_reims_src(tmp_path)
+        _make_kext(src / "guest" / "prebuilt", "CustomDriver.kext", "ActualBin", b"custom-bin")
+        out_ok = tmp_path / "out-custom"
+        manifest = stage_hybrid_driver_overlay(paths, out_ok, reims_src_dir=src)
+        custom_entry = next(
+            e for e in manifest.opencore_kext_entries if e["BundlePath"] == "CustomDriver.kext"
+        )
+        assert custom_entry["ExecutablePath"] == "Contents/MacOS/ActualBin"
+
+        # Missing Contents/MacOS/<exec> fails cleanly
+        custom_kext = src / "guest" / "prebuilt" / "CustomDriver.kext"
+        (custom_kext / "Contents" / "MacOS" / "ActualBin").unlink()
+        with pytest.raises(DriverError, match="missing executable Contents/MacOS/ActualBin"):
+            stage_hybrid_driver_overlay(paths, tmp_path / "out-missing-exec", reims_src_dir=src)
+
+        # Missing Contents/Info.plist fails cleanly
+        (custom_kext / "Contents" / "Info.plist").unlink()
+        with pytest.raises(DriverError, match=r"missing Contents/Info\.plist"):
+            stage_hybrid_driver_overlay(paths, tmp_path / "out-missing-plist", reims_src_dir=src)
+
+        # Corrupt XML Info.plist raises DriverError with path (ExpatError caught)
+        bad_plist = custom_kext / "Contents" / "Info.plist"
+        bad_plist.write_bytes(b"<?xml version='1.0'?><plist><dict><broken")
+        with pytest.raises(DriverError, match=r"Info\.plist"):
+            stage_hybrid_driver_overlay(paths, tmp_path / "out-bad-xml", reims_src_dir=src)
+
+    def test_host_rename_rollback_restores_on_keyboard_interrupt_and_nonexistent_tilde(
+        self, tmp_path: Path
+    ) -> None:
+        src = _build_mock_reims_src(tmp_path)
+        paths = SimboxPaths(home=tmp_path / "simbox")
+
+        # Nonexistent ~user path raises DriverError cleanly
+        with pytest.raises(DriverError, match="Failed to expand"):
+            resolve_reims_source_dir(paths, Path("~simbox_nonexistent_user_xyz_999/repo"))
+        with pytest.raises(DriverError, match="Failed to expand"):
+            stage_hybrid_driver_overlay(
+                paths,
+                Path("~simbox_nonexistent_user_xyz_999/out"),
+                reims_src_dir=src,
+            )
+
+        # KeyboardInterrupt right after first rename restores backup cleanly and does not delete it
+        out_dir = tmp_path / "interrupt-overlay"
+        _make_prior_overlay(out_dir)
+        (out_dir / "keep.txt").write_text("original", encoding="utf-8")
+
+        real_rename = os.rename
+
+        def interrupt_after_backup_rename(s: object, d: object) -> None:
+            src_p = Path(str(s))
+            dst_p = Path(str(d))
+            real_rename(s, d)
+            if src_p == out_dir and dst_p.name.startswith(".simbox-backup-"):
+                raise KeyboardInterrupt("simulated ctrl-c right after backup rename")
+
+        with (
+            patch("simbox.drivers._try_atomic_dir_exchange", return_value=False),
+            patch("simbox.drivers.os.rename", side_effect=interrupt_after_backup_rename),
+            pytest.raises(KeyboardInterrupt),
+        ):
+            stage_hybrid_driver_overlay(paths, out_dir, reims_src_dir=src)
+
+        assert (out_dir / "keep.txt").read_text(encoding="utf-8") == "original"
+        assert not any(p.name.startswith(".simbox-backup-") for p in tmp_path.iterdir())
+
+    def test_set_toml_min_kernel_validation_and_empty_allowed(self, tmp_path: Path) -> None:
+        prebuilt = tmp_path / "prebuilt"
+        graft = _make_kext(prebuilt, "Graft.kext", "Graft", b"bin")
+
+        # Empty MinKernel "" is explicitly allowed
+        (prebuilt / "set.toml").write_text('MinKernel = ""\n', encoding="utf-8")
+        entries = build_opencore_kext_patch_plist(["Graft.kext"], kext_paths={"Graft.kext": graft})
+        assert entries[0]["MinKernel"] == ""
+
+        # Invalid top-level MinKernel rejected
+        for bad in ("abc", "-1", "20.0.0.1", "20..0"):
+            (prebuilt / "set.toml").write_text(f'MinKernel = "{bad}"\n', encoding="utf-8")
+            with pytest.raises(DriverError, match="MinKernel"):
+                build_opencore_kext_patch_plist(["Graft.kext"], kext_paths={"Graft.kext": graft})
+
+        # Invalid per-kext MinKernel rejected
+        (prebuilt / "set.toml").write_text(
+            'MinKernel = "20.0.0"\n[[kext]]\nBundlePath = "Graft.kext"\nMinKernel = "invalid"\n',
+            encoding="utf-8",
+        )
+        with pytest.raises(DriverError, match="MinKernel"):
+            build_opencore_kext_patch_plist(["Graft.kext"], kext_paths={"Graft.kext": graft})
+
+    def test_installer_rejects_invalid_nvram_types_and_rolls_back_kexts_on_commit_failure(
+        self, tmp_path: Path
+    ) -> None:
+        src = _build_mock_reims_src(tmp_path)
+        paths = SimboxPaths(home=tmp_path / "simbox")
+        out_dir = tmp_path / "staged-tx"
+        stage_hybrid_driver_overlay(paths, out_dir, reims_src_dir=src)
+        installer = out_dir / "install-reims-overlay.sh"
+        bash_bin = _bash_executable()
+
+        # 1. Invalid NVRAM / Delete types must fail BEFORE mutating live kexts
+        for bad_cfg in (
+            {"Kernel": {"Add": []}, "NVRAM": "not-a-dict"},
+            {"Kernel": {"Add": []}, "NVRAM": {"Add": {}, "Delete": "not-a-dict"}},
+            {
+                "Kernel": {"Add": []},
+                "NVRAM": {"Add": {}, "Delete": {OPENCORE_APPLE_BOOT_ARGS_GUID: "not-a-list"}},
+            },
+        ):
+            oc_dir = tmp_path / f"EFI-bad-nvram-{abs(hash(str(bad_cfg)))}" / "OC"
+            live_graft = oc_dir / "Kexts" / "Graft.kext" / "Contents" / "MacOS" / "Graft"
+            live_graft.parent.mkdir(parents=True)
+            live_graft.write_bytes(b"untouched-live")
+            cfg_path = oc_dir / "config.plist"
+            with cfg_path.open("wb") as fh:
+                plistlib.dump(bad_cfg, fh)
+
+            proc = subprocess.run(
+                [bash_bin, str(installer), str(cfg_path)],
+                capture_output=True,
+                text=True,
+                env=_controlled_env(),
+                timeout=15,
+                check=False,
+            )
+            assert proc.returncode != 0
+            assert "nvram" in proc.stderr.lower()
+            assert live_graft.read_bytes() == b"untouched-live"
+
+        # 2. Failure during Phase 3 (config.plist write) rolls back ALL kext swaps
+        # (restores pre-existing Graft.kext AND removes newly added ReimsGraphics/RgfxGate)
+        oc_tx = tmp_path / "EFI-tx-fail" / "OC"
+        live_graft_tx = oc_tx / "Kexts" / "Graft.kext" / "Contents" / "MacOS" / "Graft"
+        live_graft_tx.parent.mkdir(parents=True)
+        live_graft_tx.write_bytes(b"original-live-graft")
+        cfg_tx = oc_tx / "config.plist"
+        with cfg_tx.open("wb") as fh:
+            plistlib.dump({"Kernel": {"Add": []}}, fh)
+        original_cfg_bytes = cfg_tx.read_bytes()
+
+        # Make oc_tx directory read-only so config.plist.bak / config.plist atomic temp write fails,
+        # while oc_tx/Kexts remains writable so Phase 1 & Phase 2 succeed before Phase 3 fails!
+        oc_tx.chmod(0o555)
+        try:
+            proc_tx = subprocess.run(
+                [bash_bin, str(installer), str(cfg_tx)],
+                capture_output=True,
+                text=True,
+                env=_controlled_env(),
+                timeout=15,
+                check=False,
+            )
+        finally:
+            oc_tx.chmod(0o755)
+
+        assert proc_tx.returncode != 0
+        assert cfg_tx.read_bytes() == original_cfg_bytes
+        assert live_graft_tx.read_bytes() == b"original-live-graft"
+        assert not (oc_tx / "Kexts" / "ReimsGraphics.kext").exists()
+        assert not (oc_tx / "Kexts" / "RgfxGate.kext").exists()
+        assert not any(p.name.startswith(".simbox-kext") for p in (oc_tx / "Kexts").iterdir())

@@ -326,3 +326,101 @@ class TestRunVmBenchmark:
         assert report.ssh_rtt_ms is None
         assert report.simctl_list_ms is None
         assert report.smooth_verdict == "not_booted"
+
+    def test_registered_vm_uses_detected_tcg_accel_from_qemu_log(self, tmp_path: Path) -> None:
+        paths = SimboxPaths(home=tmp_path / "simbox")
+        register_vm(
+            paths,
+            VmRecord(name="tcg-x64", profile="macos26-x64", arch="x86_64", ssh_port=2224),
+        )
+        mgr = VmManager(paths)
+        vm_dir = tmp_path / "vms" / "tcg-x64"
+        (vm_dir / "logs").mkdir(parents=True)
+        (vm_dir / "logs" / "qemu.log").write_text(
+            "exec qemu-system-x86_64 -accel tcg\n"
+            "----\n"
+            "reims-vgpu INFO: the rt platform's device: AMD Radeon (1002:1638), driver radv\n",
+            encoding="utf-8",
+        )
+
+        def fake_screendump(_name: str, out_path: Path, fmt: str = "png") -> Path:
+            out_path.write_bytes(b"\x89PNG" + b"x" * 256)
+            return out_path
+
+        # 240 ms screendump: would be "smooth" on KVM (<=250ms), but must be "slow_tcg" on TCG!
+        perf_ticks = iter([1.0, 1.24, 2.0, 2.24])
+        with (
+            patch.object(mgr, "vm_dir", return_value=vm_dir),
+            patch.object(mgr, "screendump_vm", side_effect=fake_screendump),
+            patch("simbox.benchmark.time.perf_counter", side_effect=lambda: next(perf_ticks)),
+        ):
+            report = run_vm_benchmark(mgr, "tcg-x64", samples=2)
+
+        assert report.smooth_verdict == "slow_tcg"
+
+    def test_requested_ssh_failure_prevents_smooth_verdict(self, tmp_path: Path) -> None:
+        paths = SimboxPaths(home=tmp_path / "simbox")
+        mgr = VmManager(paths)
+        vm_dir = tmp_path / "vms" / "kvmvm"
+        (vm_dir / "logs").mkdir(parents=True)
+        (vm_dir / "logs" / "qemu.log").write_text(
+            "exec qemu-system-x86_64 -accel kvm\n----\n" + _SAMPLE_REIMS_LOG,
+            encoding="utf-8",
+        )
+
+        def fake_screendump(_name: str, out_path: Path, fmt: str = "png") -> Path:
+            out_path.write_bytes(b"\x89PNG" + b"x" * 256)
+            return out_path
+
+        # Without ssh_config -> smooth
+        with (
+            patch.object(mgr, "vm_dir", return_value=vm_dir),
+            patch.object(mgr, "screendump_vm", side_effect=fake_screendump),
+        ):
+            no_ssh = run_vm_benchmark(mgr, "kvmvm", samples=1)
+        assert no_ssh.smooth_verdict == "smooth"
+
+        # With ssh_config when SSH probe raises SshError -> degraded (not smooth)
+        with (
+            patch.object(mgr, "vm_dir", return_value=vm_dir),
+            patch.object(mgr, "screendump_vm", side_effect=fake_screendump),
+            patch("simbox.benchmark.GuestSshClient.run", side_effect=SshError("timeout")),
+        ):
+            failed_ssh = run_vm_benchmark(mgr, "kvmvm", ssh_config=SshConfig(port=2222), samples=1)
+        assert failed_ssh.ssh_rtt_ms is None
+        assert failed_ssh.smooth_verdict == "degraded"
+        assert any("ssh" in note.lower() for note in failed_ssh.notes)
+
+    def test_partial_qmp_failure_keeps_earlier_samples_and_reports_count(
+        self, tmp_path: Path
+    ) -> None:
+        paths = SimboxPaths(home=tmp_path / "simbox")
+        mgr = VmManager(paths)
+        vm_dir = tmp_path / "vms" / "partialvm"
+        (vm_dir / "logs").mkdir(parents=True)
+        (vm_dir / "logs" / "qemu.log").write_text(
+            "exec qemu-system-x86_64 -accel kvm\n----\n" + _SAMPLE_REIMS_LOG,
+            encoding="utf-8",
+        )
+
+        calls = {"n": 0}
+
+        def flaky_screendump(_name: str, out_path: Path, fmt: str = "png") -> Path:
+            calls["n"] += 1
+            if calls["n"] == 3:
+                raise QmpError("transient QMP disconnect")
+            out_path.write_bytes(b"\x89PNG" + b"x" * 508)
+            return out_path
+
+        with (
+            patch.object(mgr, "vm_dir", return_value=vm_dir),
+            patch.object(mgr, "screendump_vm", side_effect=flaky_screendump),
+        ):
+            report = run_vm_benchmark(mgr, "partialvm", samples=5)
+
+        assert report.qmp_screendump_ms is not None
+        assert report.screendump_bytes == 512
+        assert report.smooth_verdict == "degraded"
+        assert any("2/5 samples" in note for note in report.notes)
+        assert any("sample 3 failed" in note for note in report.notes)
+        assert any("stopped early" in note.lower() for note in report.notes)

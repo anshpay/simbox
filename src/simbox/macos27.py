@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+import codecs
 import contextlib
 import math
 import os
 import re
 import time
+from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -26,18 +28,195 @@ _ALREADY_STOPPED_HINTS: tuple[str, ...] = (
     "not started",
     "no running",
 )
-_MAX_LOG_READ_BYTES = 2 * 1024 * 1024  # 2 MiB tail cap
+_LOG_CHUNK_BYTES = 256 * 1024  # 256 KiB incremental read chunk
 _LOG_FIRST_LINE_CAP = 4096
+_MAX_PARTIAL_LINE_CHARS = 4096
+_PARTIAL_OVERLAP_CHARS = 256
 _SERIAL_TAIL_LINES = 30
 _SERIAL_TAIL_CHARS = 2000
 
 
-@dataclass
+@dataclass(frozen=True)
 class _LogSnapshot:
     inode: int | None
     size: int
     first_line: bytes
+
+
+@dataclass
+class _IncrementalLogCursor:
+    baseline_inode: int | None
+    baseline_size: int
+    baseline_first_line: bytes
+    active_inode: int | None
+    offset: int
     rotated: bool = False
+    partial_line: str = ""
+    partial_ambrosia_counted: int = 0
+    saw_qemu_separator: bool = False
+    pre_separator_shutdown_seen: bool = False
+    post_separator_shutdown_seen: bool = False
+    decoder: codecs.IncrementalDecoder = field(
+        default_factory=lambda: codecs.getincrementaldecoder("utf-8")(errors="replace")
+    )
+
+    def reset_stream(self, new_inode: int | None, new_first_line: bytes) -> None:
+        self.active_inode = new_inode
+        self.baseline_first_line = new_first_line
+        self.offset = 0
+        self.rotated = True
+        self.partial_line = ""
+        self.partial_ambrosia_counted = 0
+        self.saw_qemu_separator = False
+        self.pre_separator_shutdown_seen = False
+        self.post_separator_shutdown_seen = False
+        self.decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+
+
+@dataclass
+class _AttemptLogState:
+    serial_cursor: _IncrementalLogCursor
+    qemu_cursor: _IncrementalLogCursor
+    ambrosia_early_console_count: int = 0
+    eacs_marker_seen: bool = False
+    shutdown_trace_seen: bool = False
+    serial_tail_lines: deque[str] = field(default_factory=lambda: deque(maxlen=_SERIAL_TAIL_LINES))
+    serial_tail: str = ""
+
+    @classmethod
+    def from_paths(cls, serial_log_path: Path, qemu_log_path: Path) -> _AttemptLogState:
+        s_snap = _snapshot_log(serial_log_path)
+        q_snap = _snapshot_log(qemu_log_path)
+        return cls(
+            serial_cursor=_IncrementalLogCursor(
+                baseline_inode=s_snap.inode,
+                baseline_size=s_snap.size,
+                baseline_first_line=s_snap.first_line,
+                active_inode=s_snap.inode,
+                offset=s_snap.size,
+            ),
+            qemu_cursor=_IncrementalLogCursor(
+                baseline_inode=q_snap.inode,
+                baseline_size=q_snap.size,
+                baseline_first_line=q_snap.first_line,
+                active_inode=q_snap.inode,
+                offset=q_snap.size,
+            ),
+        )
+
+    def _consume_serial_complete_line(self, line: str, *, prior_partial_count: int = 0) -> None:
+        matches = len(_AMBROSIA_EARLY_CONSOLE_RE.findall(line))
+        delta = matches - prior_partial_count
+        if delta > 0:
+            self.ambrosia_early_console_count += delta
+        if not self.eacs_marker_seen and any(marker in line for marker in _EACS_BOOT_MARKERS):
+            self.eacs_marker_seen = True
+        self.serial_tail_lines.append(line)
+
+    def _consume_serial_partial_line(self, text: str) -> None:
+        matches = len(_AMBROSIA_EARLY_CONSOLE_RE.findall(text))
+        delta = matches - self.serial_cursor.partial_ambrosia_counted
+        if delta > 0:
+            self.ambrosia_early_console_count += delta
+        if not self.eacs_marker_seen and any(marker in text for marker in _EACS_BOOT_MARKERS):
+            self.eacs_marker_seen = True
+        if len(text) > _MAX_PARTIAL_LINE_CHARS:
+            trimmed = text[-_PARTIAL_OVERLAP_CHARS:]
+            self.serial_cursor.partial_line = trimmed
+            self.serial_cursor.partial_ambrosia_counted = len(
+                _AMBROSIA_EARLY_CONSOLE_RE.findall(trimmed)
+            )
+        else:
+            self.serial_cursor.partial_line = text
+            self.serial_cursor.partial_ambrosia_counted = matches
+
+    def _consume_qemu_line(self, line: str, *, is_complete: bool) -> None:
+        cur = self.qemu_cursor
+        if is_complete and not cur.saw_qemu_separator and line.strip() == "----":
+            cur.saw_qemu_separator = True
+            cur.pre_separator_shutdown_seen = False
+            self.shutdown_trace_seen = cur.post_separator_shutdown_seen
+            return
+        if _QEMU_SHUTDOWN_TRACE_RE.search(line):
+            if cur.saw_qemu_separator:
+                cur.post_separator_shutdown_seen = True
+            else:
+                cur.pre_separator_shutdown_seen = True
+        self.shutdown_trace_seen = (
+            cur.post_separator_shutdown_seen
+            if cur.saw_qemu_separator
+            else cur.pre_separator_shutdown_seen
+        )
+
+    def _ingest_serial_chunk(self, chunk_text: str) -> None:
+        if not chunk_text:
+            return
+        parts = chunk_text.split("\n")
+        if len(parts) == 1:
+            combined = self.serial_cursor.partial_line + parts[0]
+            self._consume_serial_partial_line(combined)
+            return
+
+        first_line = (self.serial_cursor.partial_line + parts[0]).rstrip("\r")
+        prior_partial = self.serial_cursor.partial_ambrosia_counted
+        self.serial_cursor.partial_line = ""
+        self.serial_cursor.partial_ambrosia_counted = 0
+        self._consume_serial_complete_line(first_line, prior_partial_count=prior_partial)
+
+        for middle in parts[1:-1]:
+            self._consume_serial_complete_line(middle.rstrip("\r"))
+
+        trailing = parts[-1]
+        if trailing:
+            self._consume_serial_partial_line(trailing)
+
+    def _ingest_qemu_chunk(self, chunk_text: str) -> None:
+        if not chunk_text:
+            return
+        parts = chunk_text.split("\n")
+        if len(parts) == 1:
+            combined = self.qemu_cursor.partial_line + parts[0]
+            self._consume_qemu_line(combined.rstrip("\r"), is_complete=False)
+            if len(combined) > _MAX_PARTIAL_LINE_CHARS:
+                self.qemu_cursor.partial_line = combined[-_PARTIAL_OVERLAP_CHARS:]
+            else:
+                self.qemu_cursor.partial_line = combined
+            return
+
+        first_line = (self.qemu_cursor.partial_line + parts[0]).rstrip("\r")
+        self.qemu_cursor.partial_line = ""
+        self._consume_qemu_line(first_line, is_complete=True)
+
+        for middle in parts[1:-1]:
+            self._consume_qemu_line(middle.rstrip("\r"), is_complete=True)
+
+        trailing = parts[-1]
+        if trailing:
+            self._consume_qemu_line(trailing.rstrip("\r"), is_complete=False)
+            if len(trailing) > _MAX_PARTIAL_LINE_CHARS:
+                self.qemu_cursor.partial_line = trailing[-_PARTIAL_OVERLAP_CHARS:]
+            else:
+                self.qemu_cursor.partial_line = trailing
+
+    def format_serial_tail(self) -> str:
+        lines = list(self.serial_tail_lines)
+        if self.serial_cursor.partial_line:
+            lines.append(self.serial_cursor.partial_line.rstrip("\r"))
+        tail = "\n".join(lines[-_SERIAL_TAIL_LINES:]).strip()
+        if len(tail) > _SERIAL_TAIL_CHARS:
+            tail = tail[-_SERIAL_TAIL_CHARS:]
+        self.serial_tail = tail
+        return tail
+
+    def poll(self, serial_log_path: Path, qemu_log_path: Path) -> None:
+        _poll_log_incremental(serial_log_path, self.serial_cursor, self._ingest_serial_chunk)
+        _poll_log_incremental(qemu_log_path, self.qemu_cursor, self._ingest_qemu_chunk)
+        self.shutdown_trace_seen = (
+            self.qemu_cursor.post_separator_shutdown_seen
+            if self.qemu_cursor.saw_qemu_separator
+            else self.qemu_cursor.pre_separator_shutdown_seen
+        )
+        self.format_serial_tail()
 
 
 @dataclass(frozen=True)
@@ -77,6 +256,10 @@ def detect_eacs_reset(
     serial_text: str,
     qemu_log_text: str,
     vm_running: bool,
+    *,
+    ambrosia_early_console_count: int = 0,
+    eacs_marker_seen: bool = False,
+    shutdown_trace_seen: bool = False,
 ) -> tuple[bool, str]:
     """Return (True, reason) once the ARM64 macOS 27 EACS first-boot reset has occurred.
 
@@ -85,14 +268,19 @@ def detect_eacs_reset(
     if not vm_running:
         return True, "vm_exited"
 
-    if len(_AMBROSIA_EARLY_CONSOLE_RE.findall(serial_text)) >= 2:
+    total_ambrosia = ambrosia_early_console_count + len(
+        _AMBROSIA_EARLY_CONSOLE_RE.findall(serial_text)
+    )
+    if total_ambrosia >= 2:
         return True, "second_ambrosia_boot"
 
+    if eacs_marker_seen:
+        return True, "eacs_boot_marker"
     for marker in _EACS_BOOT_MARKERS:
         if marker in serial_text:
             return True, "eacs_boot_marker"
 
-    if _QEMU_SHUTDOWN_TRACE_RE.search(_qemu_log_body(qemu_log_text)):
+    if shutdown_trace_seen or _QEMU_SHUTDOWN_TRACE_RE.search(_qemu_log_body(qemu_log_text)):
         return True, "qemu_shutdown_trace"
 
     return False, ""
@@ -180,40 +368,45 @@ def _snapshot_log(path: Path) -> _LogSnapshot:
         return _LogSnapshot(inode=None, size=0, first_line=b"")
 
 
-def _read_log_since(path: Path, snap: _LogSnapshot) -> str:
-    """Read new bytes appended since snap, or from byte 0 if rotated or truncated."""
+def _poll_log_incremental(
+    path: Path,
+    cursor: _IncrementalLogCursor,
+    on_chunk: Callable[[str], None],
+) -> None:
+    """Read newly appended bytes in bounded chunks, detecting rotation or truncation cleanly."""
     try:
         with path.open("rb") as fh:
             st = os.fstat(fh.fileno())
             size = int(st.st_size)
-            start_offset = 0
-            if not snap.rotated and snap.inode is not None:
-                if st.st_ino == snap.inode and size >= snap.size:
-                    first_line = fh.readline(_LOG_FIRST_LINE_CAP)
-                    if first_line == snap.first_line:
-                        start_offset = snap.size
-                    else:
-                        snap.rotated = True
-                else:
-                    snap.rotated = True
-            unread = size - start_offset
-            if unread <= 0:
-                return ""
-            if unread > _MAX_LOG_READ_BYTES:
-                start_offset = size - _MAX_LOG_READ_BYTES
-            fh.seek(start_offset)
-            data = fh.read(_MAX_LOG_READ_BYTES)
+
+            if (
+                cursor.active_inode is None
+                or st.st_ino != cursor.active_inode
+                or size < cursor.offset
+            ):
+                first_line = fh.readline(_LOG_FIRST_LINE_CAP)
+                cursor.reset_stream(st.st_ino, first_line)
+            elif not cursor.rotated and cursor.baseline_inode is not None:
+                first_line = fh.readline(_LOG_FIRST_LINE_CAP)
+                if first_line != cursor.baseline_first_line:
+                    cursor.reset_stream(st.st_ino, first_line)
+
+            if size <= cursor.offset:
+                return
+
+            fh.seek(cursor.offset)
+            remaining = size - cursor.offset
+            while remaining > 0:
+                raw = fh.read(min(_LOG_CHUNK_BYTES, remaining))
+                if not raw:
+                    break
+                cursor.offset += len(raw)
+                remaining -= len(raw)
+                decoded = cursor.decoder.decode(raw, final=False)
+                if decoded:
+                    on_chunk(decoded)
     except OSError:
-        return ""
-    return data.decode("utf-8", errors="replace")
-
-
-def _extract_serial_tail(serial_text: str) -> str:
-    lines = [line.rstrip("\r") for line in serial_text.splitlines()]
-    tail = "\n".join(lines[-_SERIAL_TAIL_LINES:]).strip()
-    if len(tail) > _SERIAL_TAIL_CHARS:
-        tail = tail[-_SERIAL_TAIL_CHARS:]
-    return tail
+        return
 
 
 def _validate_positive_finite(value: float, label: str) -> float:
@@ -293,7 +486,7 @@ def orchestrate_eacs_first_boot(
 
     serial_log_path = vm_dir / "logs" / "serial.log"
     qemu_log_path = vm_dir / "logs" / "qemu.log"
-    last_serial_text = ""
+    last_serial_tail = ""
 
     for attempt in range(1, clean_attempts + 1):
         if clock_fn() >= deadline:
@@ -303,8 +496,7 @@ def orchestrate_eacs_first_boot(
                 hint="Increase --timeout or inspect VM serial.log and qemu.log.",
             )
 
-        serial_snap = _snapshot_log(serial_log_path)
-        qemu_snap = _snapshot_log(qemu_log_path)
+        attempt_state = _AttemptLogState.from_paths(serial_log_path, qemu_log_path)
         vm_started = False
         reset_reason = ""
         try:
@@ -312,11 +504,18 @@ def orchestrate_eacs_first_boot(
             vm_started = True
 
             while True:
-                last_serial_text = _read_log_since(serial_log_path, serial_snap)
-                qemu_text = _read_log_since(qemu_log_path, qemu_snap)
+                attempt_state.poll(serial_log_path, qemu_log_path)
+                last_serial_tail = attempt_state.serial_tail
                 running = is_vm_process_running(vm_dir)
 
-                detected, reason = detect_eacs_reset(last_serial_text, qemu_text, running)
+                detected, reason = detect_eacs_reset(
+                    "",
+                    "",
+                    running,
+                    ambrosia_early_console_count=attempt_state.ambrosia_early_console_count,
+                    eacs_marker_seen=attempt_state.eacs_marker_seen,
+                    shutdown_trace_seen=attempt_state.shutdown_trace_seen,
+                )
                 if detected:
                     reset_reason = reason
                     break
@@ -354,7 +553,7 @@ def orchestrate_eacs_first_boot(
                 completed=True,
                 snapshot_taken=snapshot_taken,
                 elapsed_seconds=elapsed,
-                serial_tail=_extract_serial_tail(last_serial_text),
+                serial_tail=last_serial_tail,
                 message=(
                     f"EACS first-boot completed for VM '{clean_name}' on attempt "
                     f"{attempt}/{clean_attempts} (reset trigger: {reset_reason}){snap_note}."

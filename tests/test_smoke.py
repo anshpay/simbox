@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import plistlib
 import struct
 import zlib
 from pathlib import Path
@@ -8,7 +9,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from simbox.errors import IphoneBridgeError, VmError
+from simbox.errors import IphoneBridgeError, SshError, VmError
 from simbox.iphone import (
     GuestEnvironmentInfo,
     GuestSshClient,
@@ -19,6 +20,7 @@ from simbox.iphone import (
 from simbox.smoke import (
     _ADAM7_PASSES,
     _paeth_predictor,
+    _select_simulator_device,
     is_png_non_blank,
     run_iphone_smoke_test,
 )
@@ -71,6 +73,8 @@ def _write_png(
     filter_type: int = 0,
     interlace: int = 0,
     palette: list[tuple[int, int, int]] | None = None,
+    trns: bytes | None = None,
+    extra_chunks_before_idat: list[tuple[bytes, bytes]] | None = None,
 ) -> Path:
     channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[color_type]
     bpp = max(1, (channels * bit_depth + 7) // 8)
@@ -104,6 +108,11 @@ def _write_png(
     if palette is not None:
         plte_bytes = bytes(ch for rgb in palette for ch in rgb)
         chunks.append(_make_png_chunk(b"PLTE", plte_bytes))
+    if trns is not None:
+        chunks.append(_make_png_chunk(b"tRNS", trns))
+    if extra_chunks_before_idat:
+        for ctype, cdata in extra_chunks_before_idat:
+            chunks.append(_make_png_chunk(ctype, cdata))
     chunks.append(_make_png_chunk(b"IDAT", idat))
     chunks.append(_make_png_chunk(b"IEND", b""))
     path.write_bytes(b"\x89PNG\r\n\x1a\n" + b"".join(chunks))
@@ -257,7 +266,23 @@ class TestPngNonBlankValidator:
         )
         ok_16, meta_16 = is_png_non_blank(bottom16)
         assert ok_16 is True
-        assert meta_16["channel_spread"] == 255
+        assert meta_16["channel_spread"] == 65535
+
+        # Full 16-bit precision: shades sharing the same upper byte (0x1000 vs 0x10ff)
+        # must NOT collapse to the same pixel under >> 8.
+        shade_a = b"\x10\x00\x10\x00\x10\x00" * 16
+        shade_b = b"\x10\xff\x10\xff\x10\xff" * 16
+        subtle16 = _write_png(
+            tmp_path / "16bit-subtle.png",
+            16,
+            4,
+            [shade_a, shade_a, shade_b, shade_b],
+            bit_depth=16,
+            color_type=2,
+        )
+        ok_sub16, meta_sub16 = is_png_non_blank(subtle16)
+        assert ok_sub16 is True
+        assert meta_sub16["channel_spread"] == 0xFF
 
         # Adam7 interlaced (interlace=1): blank vs non-blank
         adam7_blank = _write_png(
@@ -391,6 +416,185 @@ class TestPngNonBlankValidator:
 
         ok_missing, _ = is_png_non_blank(tmp_path / "missing.png")
         assert ok_missing is False
+
+    def test_alpha_trns_plte_limit_trailing_iend_and_unknown_critical_chunks(
+        self, tmp_path: Path
+    ) -> None:
+        w, h = 8, 8
+        # 1. RGBA with alpha == 0 everywhere and differing hidden RGB -> blank!
+        hidden_rgb_rows = [
+            bytes(b for x in range(w) for b in ((x * 30) % 256, 200, 100, 0)) for _ in range(h)
+        ]
+        rgba_trans = _write_png(tmp_path / "rgba-trans.png", w, h, hidden_rgb_rows, color_type=6)
+        ok_rt, meta_rt = is_png_non_blank(rgba_trans)
+        assert ok_rt is False
+        assert meta_rt["reason"] == "blank_uniform_frame"
+
+        # RGBA with opaque black + fully transparent -> non-blank!
+        rgba_shape = _write_png(
+            tmp_path / "rgba-shape.png",
+            w,
+            h,
+            [b"\x00\x00\x00\xff" * w] * 4 + [b"\x00\x00\x00\x00" * w] * 4,
+            color_type=6,
+        )
+        assert is_png_non_blank(rgba_shape)[0] is True
+
+        # 2. Gray+Alpha with alpha == 0 everywhere and differing hidden gray -> blank!
+        ga_trans = _write_png(
+            tmp_path / "ga-trans.png",
+            w,
+            h,
+            [bytes(b for x in range(w) for b in ((x * 25) % 256, 0)) for _ in range(h)],
+            color_type=4,
+        )
+        assert is_png_non_blank(ga_trans)[0] is False
+
+        # 3. Indexed (color_type=3) with tRNS setting alpha=0 for both palette entries -> blank!
+        alt_row = bytes([0, 1] * (w // 2))
+        idx_trans = _write_png(
+            tmp_path / "idx-trns.png",
+            w,
+            h,
+            [alt_row] * h,
+            color_type=3,
+            palette=[(255, 0, 0), (0, 255, 0)],
+            trns=b"\x00\x00",
+        )
+        assert is_png_non_blank(idx_trans)[0] is False
+
+        # 4. RGB (color_type=2) with tRNS marking the only color transparent -> blank!
+        rgb_trns = _write_png(
+            tmp_path / "rgb-trns.png",
+            w,
+            h,
+            [b"\x01\x02\x03" * w] * h,
+            color_type=2,
+            trns=struct.pack(">HHH", 1, 2, 3),
+        )
+        assert is_png_non_blank(rgb_trns)[0] is False
+
+        # 5. Grayscale (color_type=0) with tRNS making half transparent, half opaque -> non-blank!
+        gray_trns = _write_png(
+            tmp_path / "gray-trns.png",
+            w,
+            h,
+            [b"\x00" * w] * 4 + [b"\x01" * w] * 4,
+            color_type=0,
+            trns=struct.pack(">H", 0),
+        )
+        assert is_png_non_blank(gray_trns)[0] is True
+
+        # 6. PLTE with > (1 << bit_depth) entries (1-bit indexed with 3 entries) -> rejected
+        over_plte = _write_png(
+            tmp_path / "over-plte.png",
+            8,
+            8,
+            [b"\xaa"] * 8,
+            bit_depth=1,
+            color_type=3,
+            palette=[(0, 0, 0), (255, 255, 255), (128, 0, 0)],
+        )
+        ok_op, meta_op = is_png_non_blank(over_plte)
+        assert ok_op is False
+        assert meta_op["reason"] == "invalid_plte_length"
+
+        # 7. Trailing bytes after IEND -> rejected
+        valid = _write_png(
+            tmp_path / "base-valid.png",
+            8,
+            8,
+            [b"\x00\x00\x00" * 8] * 4 + [b"\xff\xff\xff" * 8] * 4,
+            color_type=2,
+        )
+        trailing = tmp_path / "trailing-iend.png"
+        trailing.write_bytes(valid.read_bytes() + b"JUNK")
+        ok_tr, meta_tr = is_png_non_blank(trailing)
+        assert ok_tr is False
+        assert meta_tr["reason"] == "trailing_data_after_iend"
+
+        # 8. Unknown critical chunk (uppercase first byte) rejected; unknown ancillary allowed
+        crit_png = _write_png(
+            tmp_path / "unknown-crit.png",
+            8,
+            8,
+            [b"\x00\x00\x00" * 8] * 4 + [b"\xff\xff\xff" * 8] * 4,
+            color_type=2,
+            extra_chunks_before_idat=[(b"FAKE", b"1234")],
+        )
+        ok_cr, meta_cr = is_png_non_blank(crit_png)
+        assert ok_cr is False
+        assert meta_cr["reason"].startswith("unknown_critical_chunk")
+
+        anc_png = _write_png(
+            tmp_path / "unknown-anc.png",
+            8,
+            8,
+            [b"\x00\x00\x00" * 8] * 4 + [b"\xff\xff\xff" * 8] * 4,
+            color_type=2,
+            extra_chunks_before_idat=[(b"fAKe", b"1234")],
+        )
+        assert is_png_non_blank(anc_png)[0] is True
+
+    def test_handcrafted_paeth_and_adam7_pass7_independent_fixtures(self, tmp_path: Path) -> None:
+        # Hand-crafted 2x2 8-bit grayscale Paeth-filtered PNG WITHOUT calling production helpers.
+        # Target pixels:
+        #   Row 0: [10, 40] -> prev=[0,0]
+        #     x=0: a=0, b=0, c=0 => pred=0 => raw=10
+        #     x=1: a=10, b=0, c=0 => p=10, pa=0, pb=10, pc=10 => pred=10 => raw=(40-10)=30
+        #   Row 1: [50, 50] -> prev=[10,40]
+        #     x=0: a=0, b=10, c=0 => p=10, pa=10, pb=0, pc=10 => pred=10 => raw=(50-10)=40
+        #     x=1: a=50, b=40, c=10 => p=80, pa=30, pb=40, pc=70 => pred=50 => raw=(50-50)=0
+        # Also include a solid uniform 2x2 Paeth PNG where all pixels = 50:
+        #   Row 0: filter=4, raw=[50, 0]
+        #   Row 1: filter=4, raw=[0, 0]  (x=0: a=0,b=50,c=0->50; x=1: a=50,b=50,c=50->50)
+        ihdr_2x2_gray = struct.pack(">IIBBBBB", 2, 2, 8, 0, 0, 0, 0)
+        paeth_nonblank_raw = bytes([4, 10, 30, 4, 40, 0])
+        paeth_nonblank = tmp_path / "handcrafted-paeth-nonblank.png"
+        paeth_nonblank.write_bytes(
+            b"\x89PNG\r\n\x1a\n"
+            + _make_png_chunk(b"IHDR", ihdr_2x2_gray)
+            + _make_png_chunk(b"IDAT", zlib.compress(paeth_nonblank_raw))
+            + _make_png_chunk(b"IEND", b"")
+        )
+        ok_p, meta_p = is_png_non_blank(paeth_nonblank)
+        assert ok_p is True
+        assert meta_p["channel_spread"] == 40
+
+        paeth_solid_raw = bytes([4, 50, 0, 4, 0, 0])
+        paeth_solid = tmp_path / "handcrafted-paeth-solid.png"
+        paeth_solid.write_bytes(
+            b"\x89PNG\r\n\x1a\n"
+            + _make_png_chunk(b"IHDR", ihdr_2x2_gray)
+            + _make_png_chunk(b"IDAT", zlib.compress(paeth_solid_raw))
+            + _make_png_chunk(b"IEND", b"")
+        )
+        ok_ps, meta_ps = is_png_non_blank(paeth_solid)
+        assert ok_ps is False
+        assert meta_ps["reason"] == "blank_uniform_frame"
+
+        # Hand-crafted 2x2 8-bit grayscale Adam7 interlaced PNG (interlace=1):
+        # For 2x2, populated RFC 2083 Adam7 passes are:
+        #   Pass 1 (x0=0,y0=0,dx=8,dy=8): 1x1 -> (0,0) = 0x00 -> scanline: [0, 0x00]
+        #   Pass 2 (x0=4,y0=0): empty
+        #   Pass 3 (x0=0,y0=4): empty
+        #   Pass 4 (x0=2,y0=0): empty
+        #   Pass 5 (x0=0,y0=2): empty
+        #   Pass 6 (x0=1,y0=0,dx=2,dy=2): 1x1 -> (1,0) = 0x00 -> scanline: [0, 0x00]
+        #   Pass 7 (x0=0,y0=1,dx=1,dy=2): 2x1 -> (0,1)=0x00, (1,1)=0xFF -> scanline: [0, 0x00, 0xFF]
+        # Only pass 7 contains the white pixel 0xFF!
+        ihdr_2x2_adam7 = struct.pack(">IIBBBBB", 2, 2, 8, 0, 0, 0, 1)
+        adam7_pass7_raw = bytes([0, 0x00, 0, 0x00, 0, 0x00, 0xFF])
+        adam7_pass7 = tmp_path / "handcrafted-adam7-pass7.png"
+        adam7_pass7.write_bytes(
+            b"\x89PNG\r\n\x1a\n"
+            + _make_png_chunk(b"IHDR", ihdr_2x2_adam7)
+            + _make_png_chunk(b"IDAT", zlib.compress(adam7_pass7_raw))
+            + _make_png_chunk(b"IEND", b"")
+        )
+        ok_a7, meta_a7 = is_png_non_blank(adam7_pass7)
+        assert ok_a7 is True
+        assert meta_a7["channel_spread"] == 255
 
 
 class TestRunIphoneSmokeTest:
@@ -530,3 +734,214 @@ class TestRunIphoneSmokeTest:
             run_iphone_smoke_test(bridge, "--evil")
         with pytest.raises(IphoneBridgeError):
             run_iphone_smoke_test(bridge, "ios27", test_url="not a url")
+
+    def test_preexisting_valid_out_file_not_mistaken_or_clobbered_on_blank_capture(
+        self, tmp_path: Path
+    ) -> None:
+        bridge = self._make_mock_bridge(booted=True)
+        out_png = tmp_path / "existing.png"
+        grad_rows = [bytes(b for x in range(16) for b in (x * 15, y * 15, 200)) for y in range(16)]
+        _write_png(out_png, 16, 16, grad_rows, color_type=2)
+        stale_bytes = out_png.read_bytes()
+
+        seen_capture_dests: list[Path] = []
+
+        def fake_blank(_udid: str, dest: Path) -> Path:
+            seen_capture_dests.append(dest)
+            assert dest != out_png
+            assert dest.parent == out_png.parent
+            return _write_png(dest, 16, 16, [b"\x00\x00\x00" * 16] * 16, color_type=2)
+
+        bridge.screenshot.side_effect = fake_blank
+
+        res = run_iphone_smoke_test(bridge, "ios27", screenshot_out=out_png)
+        assert res.passed is False
+        assert res.screenshot_path is None
+        assert len(seen_capture_dests) == 1
+        assert not seen_capture_dests[0].exists()
+        assert out_png.read_bytes() == stale_bytes
+
+    def test_app_only_auto_resolves_bundle_id_and_rejects_missing_info_plist_before_boot(
+        self, tmp_path: Path
+    ) -> None:
+        # 1. Valid iOS .app with Info.plist auto-resolves CFBundleIdentifier and launches
+        bridge = self._make_mock_bridge(booted=True)
+        app_ios = tmp_path / "IosDemo.app"
+        app_ios.mkdir()
+        with (app_ios / "Info.plist").open("wb") as fh:
+            plistlib.dump({"CFBundleIdentifier": "com.x10x.iosdemo"}, fh)
+
+        def fake_screenshot(_udid: str, dest: Path) -> Path:
+            grad_rows = [
+                bytes(b for x in range(16) for b in (x * 15, y * 15, 200)) for y in range(16)
+            ]
+            return _write_png(dest, 16, 16, grad_rows, color_type=2)
+
+        bridge.screenshot.side_effect = fake_screenshot
+        res = run_iphone_smoke_test(
+            bridge, "ios27", app_bundle=app_ios, screenshot_out=tmp_path / "ios.png"
+        )
+        assert res.passed is True
+        bridge.install_app.assert_called_once_with("12345678-1234-1234-1234-1234567890AB", app_ios)
+        bridge.launch_app.assert_called_once_with(
+            "12345678-1234-1234-1234-1234567890AB", "com.x10x.iosdemo"
+        )
+        bridge.open_url.assert_not_called()
+
+        # 2. Valid macOS-style Contents/Info.plist also resolves
+        bridge2 = self._make_mock_bridge(booted=True)
+        bridge2.screenshot.side_effect = fake_screenshot
+        app_mac = tmp_path / "MacDemo.app"
+        (app_mac / "Contents").mkdir(parents=True)
+        with (app_mac / "Contents" / "Info.plist").open("wb") as fh:
+            plistlib.dump({"CFBundleIdentifier": "com.x10x.macdemo"}, fh)
+        res2 = run_iphone_smoke_test(
+            bridge2, "ios27", app_bundle=app_mac, screenshot_out=tmp_path / "mac.png"
+        )
+        assert res2.passed is True
+        bridge2.launch_app.assert_called_once_with(
+            "12345678-1234-1234-1234-1234567890AB", "com.x10x.macdemo"
+        )
+
+        # 3. Missing Info.plist fails BEFORE touching the bridge/simulator
+        bridge3 = self._make_mock_bridge(booted=False)
+        empty_app = tmp_path / "Broken.app"
+        empty_app.mkdir()
+        with pytest.raises(IphoneBridgeError, match="CFBundleIdentifier"):
+            run_iphone_smoke_test(bridge3, "ios27", app_bundle=empty_app)
+        bridge3.check_environment.assert_not_called()
+        bridge3.boot.assert_not_called()
+
+    def test_device_selection_case_insensitive_udid_ambiguity_and_booting_state(
+        self, tmp_path: Path
+    ) -> None:
+        dev_a = SimulatorDevice(
+            udid="AAAAAAAA-1111-2222-3333-444444444444",
+            name="iPhone 17 Pro",
+            state="Shutdown",
+            runtime="iOS-27-2",
+            is_available=True,
+        )
+        dev_b = SimulatorDevice(
+            udid="BBBBBBBB-1111-2222-3333-444444444444",
+            name="iPhone 17 Pro",
+            state="Booted",
+            runtime="iOS-27-2",
+            is_available=True,
+        )
+        dev_c = SimulatorDevice(
+            udid="CCCCCCCC-1111-2222-3333-444444444444",
+            name="iPhone 17",
+            state="Booted",
+            runtime="iOS-27-2",
+            is_available=True,
+        )
+        dev_simbox = SimulatorDevice(
+            udid="DDDDDDDD-1111-2222-3333-444444444444",
+            name="simbox-iphone",
+            state="Shutdown",
+            runtime="iOS-27-2",
+            is_available=True,
+        )
+
+        # Case-insensitive UDID returns canonical UDID
+        matched = _select_simulator_device([dev_a, dev_b], "aaaaaaaa-1111-2222-3333-444444444444")
+        assert matched.udid == "AAAAAAAA-1111-2222-3333-444444444444"
+
+        # Ambiguous name raises IphoneBridgeError
+        with pytest.raises(IphoneBridgeError, match="Ambiguous"):
+            _select_simulator_device([dev_a, dev_b], "iPhone 17 Pro")
+
+        # Multiple booted devices raises IphoneBridgeError (both requested=None and "booted")
+        with pytest.raises(IphoneBridgeError, match="Multiple booted"):
+            _select_simulator_device([dev_b, dev_c], None)
+        with pytest.raises(IphoneBridgeError, match="Multiple booted"):
+            _select_simulator_device([dev_b, dev_c], "booted")
+
+        # Multiple shutdown devices with no simbox-iphone raises IphoneBridgeError
+        dev_a2 = SimulatorDevice(
+            udid="EEEEEEEE-1111-2222-3333-444444444444",
+            name="iPhone 17",
+            state="Shutdown",
+            runtime="iOS-27-2",
+            is_available=True,
+        )
+        with pytest.raises(IphoneBridgeError, match="Multiple available"):
+            _select_simulator_device([dev_a, dev_a2], None)
+
+        # Multiple shutdown devices with sole "simbox-iphone" selects it
+        assert _select_simulator_device([dev_a, dev_simbox], None).udid == dev_simbox.udid
+
+        # Device already in "Booting" state skips bridge.boot() but still calls wait_booted()
+        bridge = self._make_mock_bridge(booted=False)
+        bridge.list_devices.return_value = [
+            SimulatorDevice(
+                udid="12345678-1234-1234-1234-1234567890AB",
+                name="iPhone 17 Pro",
+                state="Booting",
+                runtime="iOS-27-2",
+                is_available=True,
+            )
+        ]
+
+        def fake_screenshot(_udid: str, dest: Path) -> Path:
+            grad_rows = [
+                bytes(b for x in range(16) for b in (x * 15, y * 15, 200)) for y in range(16)
+            ]
+            return _write_png(dest, 16, 16, grad_rows, color_type=2)
+
+        bridge.screenshot.side_effect = fake_screenshot
+        res = run_iphone_smoke_test(bridge, "ios27", screenshot_out=tmp_path / "booting.png")
+        assert res.passed is True
+        bridge.boot.assert_not_called()
+        bridge.wait_booted.assert_called_once_with("12345678-1234-1234-1234-1234567890AB")
+
+    def test_wait_booted_ssh_error_fails_at_bootstatus_without_subsequent_steps(
+        self, tmp_path: Path
+    ) -> None:
+        bridge = self._make_mock_bridge(booted=False)
+        bridge.wait_booted.side_effect = SshError("bootstatus timed out")
+        app_dir = tmp_path / "Demo.app"
+        app_dir.mkdir()
+
+        res = run_iphone_smoke_test(
+            bridge,
+            "ios27",
+            app_bundle=app_dir,
+            bundle_id="com.x10x.app",
+            test_url="https://example.com",
+            screenshot_out=tmp_path / "never.png",
+        )
+        assert res.passed is False
+        assert res.steps[-1]["step"] == "bootstatus"
+        assert res.steps[-1]["ok"] is False
+        assert res.error == "bootstatus timed out"
+        bridge.install_app.assert_not_called()
+        bridge.launch_app.assert_not_called()
+        bridge.open_url.assert_not_called()
+        bridge.screenshot.assert_not_called()
+
+    def test_omitted_out_through_symlinked_simbox_home_preserves_verified_screenshot(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        real_home = tmp_path / "real-simbox-home"
+        real_home.mkdir()
+        link_home = tmp_path / "symlink-simbox-home"
+        link_home.symlink_to(real_home)
+        monkeypatch.setenv("SIMBOX_HOME", str(link_home))
+
+        bridge = self._make_mock_bridge(booted=True)
+
+        def fake_screenshot(_udid: str, dest: Path) -> Path:
+            resolved = dest.expanduser().resolve()
+            grad_rows = [
+                bytes(b for x in range(16) for b in (x * 15, y * 15, 200)) for y in range(16)
+            ]
+            return _write_png(resolved, 16, 16, grad_rows, color_type=2)
+
+        bridge.screenshot.side_effect = fake_screenshot
+        res = run_iphone_smoke_test(bridge, "ios27")
+        assert res.passed is True
+        assert res.screenshot_path is not None
+        assert res.screenshot_path.exists()
+        assert res.screenshot_bytes > 0

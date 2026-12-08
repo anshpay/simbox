@@ -455,7 +455,10 @@ def _register_vm_parsers(subparsers: argparse._SubParsersAction[argparse.Argumen
         "--timeout",
         type=float,
         default=1800.0,
-        help="Total timeout in seconds (default: 1800).",
+        help=(
+            "Total timeout in seconds checked between operations and during polling "
+            "(not enforced inside blocking reims-ctl calls; default: 1800)."
+        ),
     )
     vm_wait_eacs.add_argument(
         "--no-snapshots",

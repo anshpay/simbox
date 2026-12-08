@@ -572,17 +572,21 @@ class TestMilestone3CliCommands:
         out_dir = tmp_path / "staged"
 
         with (
-            patch("simbox.cli.resolve_reims_source_dir", return_value=src_dir),
-            patch("simbox.cli.inspect_reims_guest_drivers", return_value=[art]),
+            patch("simbox.cli.resolve_reims_source_dir", return_value=src_dir) as mock_resolve,
+            patch("simbox.cli.inspect_reims_guest_drivers", return_value=[art]) as mock_inspect,
         ):
             assert main(["drivers", "inspect", "--reims-src", str(src_dir), "--json"]) == 0
             payload = json.loads(capsys.readouterr().out)
             assert payload["artifacts"][0]["name"] == "Graft.kext"
+            assert mock_resolve.call_args.args[1] == src_dir
+            mock_inspect.assert_called_with(src_dir)
 
             assert main(["drivers", "inspect"]) == 0
             assert "Graft.kext" in capsys.readouterr().out
+            assert mock_resolve.call_args.args[1] is None
+            mock_inspect.assert_called_with(src_dir)
 
-        with patch("simbox.cli.stage_hybrid_driver_overlay", return_value=manifest):
+        with patch("simbox.cli.stage_hybrid_driver_overlay", return_value=manifest) as mock_stage:
             argv = [
                 "drivers",
                 "stage",
@@ -595,9 +599,13 @@ class TestMilestone3CliCommands:
             assert main(argv) == 0
             data = json.loads(capsys.readouterr().out)
             assert data["profile"] == "macos27-x64-hybrid"
+            assert mock_stage.call_args.args[1] == out_dir
+            assert mock_stage.call_args.kwargs["reims_src_dir"] == src_dir
 
             assert main(["drivers", "stage", "--out", str(out_dir)]) == 0
             assert "install-reims-overlay.sh" in capsys.readouterr().out
+            assert mock_stage.call_args.args[1] == out_dir
+            assert mock_stage.call_args.kwargs["reims_src_dir"] is None
 
     def test_iphone_smoke_test_cli(
         self, tmp_path: Path, capsys: pytest.CaptureFixture[str]

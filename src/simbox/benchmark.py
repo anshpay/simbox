@@ -232,6 +232,8 @@ def classify_smooth_verdict(
     gpu_telemetry: GpuTelemetry,
     *,
     accel: str | None = None,
+    ssh_failed: bool = False,
+    qmp_partial_failure: bool = False,
 ) -> tuple[str, list[str]]:
     """Classify VM smoothness into 'smooth' | 'degraded' | 'slow_tcg' | 'not_booted'."""
     qmp_ms = _validate_optional_latency_ms(qmp_screendump_ms, "qmp_screendump_ms")
@@ -273,10 +275,28 @@ def classify_smooth_verdict(
                 "fastest interactive throughput."
             )
             return "slow_tcg", notes
+        if qmp_partial_failure:
+            notes.append(
+                "QMP screendump sampling stopped early on error; cannot classify VM as smooth."
+            )
+            return "degraded", notes
+        if ssh_failed:
+            notes.append("Requested guest SSH probe failed; cannot classify VM as smooth.")
+            return "degraded", notes
         if gpu_telemetry.gpu_name is None:
             return "degraded", notes
         notes.append("ARM64 TCG VM responding smoothly with Vulkan vGPU.")
         return "smooth", notes
+
+    if qmp_partial_failure:
+        notes.append(
+            "QMP screendump sampling stopped early on error; cannot classify VM as smooth."
+        )
+        return "degraded", notes
+
+    if ssh_failed:
+        notes.append("Requested guest SSH probe failed; cannot classify VM as smooth.")
+        return "degraded", notes
 
     if gpu_telemetry.gpu_name is None:
         return "degraded", notes
@@ -346,7 +366,7 @@ def run_vm_benchmark(
     detected_arch, detected_accel = _detect_arch_and_accel_from_qemu_log(qemu_log_text)
     profile = record.profile if record else "unknown"
     arch = record.arch if record else (detected_arch or "unknown")
-    accel = None if record else detected_accel
+    accel = detected_accel
 
     notes: list[str] = []
     latencies_ms: list[float] = []
@@ -367,8 +387,6 @@ def run_vm_benchmark(
                     saved = vm_manager.screendump_vm(clean_name, frame_path, fmt="png")
                 except QmpError as exc:
                     notes.append(f"QMP screendump sample {idx + 1} failed: {exc.message}")
-                    latencies_ms.clear()
-                    byte_sizes.clear()
                     break
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 latencies_ms.append(elapsed_ms)
@@ -385,6 +403,12 @@ def run_vm_benchmark(
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
 
+    if 0 < len(latencies_ms) < samples:
+        notes.append(
+            f"Screendump median computed from {len(latencies_ms)}/{samples} samples "
+            "(stopped early on QMP error)."
+        )
+
     qmp_screendump_ms: float | None = (
         round(float(statistics.median(latencies_ms)), 2) if latencies_ms else None
     )
@@ -392,6 +416,7 @@ def run_vm_benchmark(
 
     ssh_rtt_ms: float | None = None
     simctl_list_ms: float | None = None
+    ssh_failed = False
     if ssh_config is not None:
         ssh_client = GuestSshClient(ssh_config)
         t_ssh = time.perf_counter()
@@ -399,6 +424,7 @@ def run_vm_benchmark(
             ssh_client.run("true", timeout=10.0)
             ssh_rtt_ms = round((time.perf_counter() - t_ssh) * 1000.0, 2)
         except SshError as exc:
+            ssh_failed = True
             notes.append(f"Guest SSH probe unreachable: {exc.message}")
 
         if ssh_rtt_ms is not None:
@@ -415,6 +441,8 @@ def run_vm_benchmark(
         ssh_rtt_ms=ssh_rtt_ms,
         gpu_telemetry=gpu_telemetry,
         accel=accel,
+        ssh_failed=ssh_failed,
+        qmp_partial_failure=0 < len(latencies_ms) < samples,
     )
     notes.extend(verdict_notes)
 
