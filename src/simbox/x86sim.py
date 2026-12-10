@@ -1551,9 +1551,6 @@ def _run_x86sim_interactive(
         run_kwargs["cwd"] = clean_cwd
     try:
         proc = subprocess.run(argv, **run_kwargs)
-    except KeyboardInterrupt:
-        sigint_rc = -int(getattr(signal, "SIGINT", 2))
-        return subprocess.CompletedProcess(argv, sigint_rc)
     except subprocess.TimeoutExpired as exc:
         raise SubprocessError(
             f"x86sim command timed out after {clean_timeout:.1f}s: {' '.join(args)}",
@@ -1570,9 +1567,7 @@ def _run_x86sim_interactive(
             ),
         ) from exc
 
-    sigint_rc = -int(getattr(signal, "SIGINT", 2))
-    effective_allowed = allowed_returncodes | {130, sigint_rc}
-    if proc.returncode not in effective_allowed:
+    if proc.returncode not in allowed_returncodes:
         raise SubprocessError(
             f"x86sim {' '.join(args)} failed with exit code {proc.returncode}",
             cmd=argv,

@@ -2581,3 +2581,11 @@ def test_cli_dev_extended_subcommands(
     assert main(["dev", "projects", "--json"]) == 0
     proj_json = json.loads(capsys.readouterr().out)
     assert proj_json["ok"] is True and proj_json["schema"] == 1
+
+    # Interrupted interactive deploy exits with POSIX SIGINT status (130), never 0
+    monkeypatch.setattr(
+        StubDevTurbo,
+        "dev_device_deploy",
+        lambda self, *a, **kw: (_ for _ in ()).throw(KeyboardInterrupt()),
+    )
+    assert main(["dev", "device", "deploy", str(proj), "--lldb"]) == 130

@@ -3972,6 +3972,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             rc = 1
         sys.stdout.flush()
         return rc
+    except KeyboardInterrupt:
+        return 130
     except BrokenPipeError:
         _silence_broken_stdout()
         return 141

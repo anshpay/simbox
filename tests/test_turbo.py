@@ -1629,7 +1629,7 @@ def test_dev_extended_wrappers_and_validation(
     assert calls[-1][0][1:] == ["dev", "device", "lldb-shadow"]
 
     # 9. Interactive AppImage enables APPIMAGE_EXTRACT_AND_RUN=1 unless explicitly set,
-    #    and KeyboardInterrupt returns cleanly without traceback.
+    #    and interrupts (KeyboardInterrupt / exit 130 / -SIGINT) fail nonzero instead of 0.
     appimage_bin = tmp_path / "x86sim.AppImage"
     appimage_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     appimage_bin.chmod(0o755)
@@ -1645,5 +1645,18 @@ def test_dev_extended_wrappers_and_validation(
     def raise_sigint(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
         raise KeyboardInterrupt
 
+    from simbox.errors import SubprocessError
+
+    deploy_dir = tmp_path / "DeployApp"
     monkeypatch.setattr("simbox.x86sim.subprocess.run", raise_sigint)
-    assert app_client.dev_auth(interactive=True) == ""
+    with pytest.raises(KeyboardInterrupt):
+        app_client.dev_device_deploy(deploy_dir, lldb=True, interactive=True)
+
+    for interrupted_rc in (130, -2):
+        monkeypatch.setattr(
+            "simbox.x86sim.subprocess.run",
+            lambda cmd, rc=interrupted_rc, **_kw: subprocess.CompletedProcess(cmd, rc),
+        )
+        with pytest.raises(SubprocessError) as exc_info:
+            app_client.dev_device_deploy(deploy_dir, lldb=True, interactive=True)
+        assert exc_info.value.returncode == interrupted_rc
