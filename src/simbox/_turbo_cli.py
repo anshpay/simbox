@@ -48,8 +48,9 @@ def _strip_leading_double_dash(items: Sequence[str]) -> list[str]:
 
 def _parse_int_arg(raw: str, flag: str) -> int:
     text = raw.strip()
-    if not text or not text.isascii() or not text.isdigit():
-        raise HostCheckError(f"Invalid integer for {flag}: {raw!r}")
+    if not text or len(text) > 10 or not text.isascii() or not text.isdigit():
+        display = raw if len(raw) <= 64 else f"{raw[:61]}..."
+        raise HostCheckError(f"Invalid integer for {flag}: {display!r}")
     return int(text)
 
 

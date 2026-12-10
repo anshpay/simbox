@@ -1627,3 +1627,23 @@ def test_dev_extended_wrappers_and_validation(
 
     assert client.dev_device_lldb_shadow() == "ok"
     assert calls[-1][0][1:] == ["dev", "device", "lldb-shadow"]
+
+    # 9. Interactive AppImage enables APPIMAGE_EXTRACT_AND_RUN=1 unless explicitly set,
+    #    and KeyboardInterrupt returns cleanly without traceback.
+    appimage_bin = tmp_path / "x86sim.AppImage"
+    appimage_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    appimage_bin.chmod(0o755)
+    app_client = NativeTurboClient(paths=paths, binary_path=appimage_bin)
+    monkeypatch.delenv("APPIMAGE_EXTRACT_AND_RUN", raising=False)
+    app_client.dev_auth(interactive=True)
+    assert calls[-1][1]["env"]["APPIMAGE_EXTRACT_AND_RUN"] == "1"
+
+    monkeypatch.setenv("APPIMAGE_EXTRACT_AND_RUN", "0")
+    app_client.dev_auth(interactive=True)
+    assert calls[-1][1]["env"]["APPIMAGE_EXTRACT_AND_RUN"] == "0"
+
+    def raise_sigint(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("simbox.x86sim.subprocess.run", raise_sigint)
+    assert app_client.dev_auth(interactive=True) == ""

@@ -2486,12 +2486,13 @@ def test_cli_dev_extended_subcommands(
     assert calls[-1][2]["console"] == 25
     assert calls[-1][2]["symbolicate"] is True
 
-    # Invalid --rsd port rejected cleanly in JSON mode (no raw ValueError)
-    assert (
-        main(["dev", "device", "deploy", "--rsd", "fd7a::1", "notaport", str(ipa), "--json"]) == 1
-    )
-    err = json.loads(capsys.readouterr().out)
-    assert err["ok"] is False and err["type"] == "HostCheckError"
+    # Invalid or oversized --rsd port rejected cleanly in JSON mode (no raw ValueError)
+    for bad_port in ("notaport", "9" * 5000):
+        assert (
+            main(["dev", "device", "deploy", "--rsd", "fd7a::1", bad_port, str(ipa), "--json"]) == 1
+        )
+        err = json.loads(capsys.readouterr().out)
+        assert err["ok"] is False and err["type"] == "HostCheckError"
 
     # dev device symbolicate / tailnet-pair / tailnet / lldb-shadow
     assert main(["dev", "device", "symbolicate", str(rep), "--binary", str(macho), "--json"]) == 0

@@ -1533,7 +1533,15 @@ def _run_x86sim_interactive(
         str(_validate_path(cwd, "working directory").absolute()) if cwd is not None else None
     )
     argv = build_x86sim_argv(binary_path, args)
+    is_appimage = binary_path.name.lower().endswith(".appimage")
+    explicit_extract_env = "APPIMAGE_EXTRACT_AND_RUN" in os.environ or (
+        env_overrides is not None and "APPIMAGE_EXTRACT_AND_RUN" in env_overrides
+    )
     env = _build_x86sim_env(binary_path, env_overrides)
+    if is_appimage and not explicit_extract_env:
+        # Interactive runs inherit terminal stdio and cannot inspect stderr for FUSE fallback;
+        # enable extract-and-run by default for AppImages unless explicitly overridden.
+        env["APPIMAGE_EXTRACT_AND_RUN"] = "1"
     run_kwargs: dict[str, Any] = {
         "timeout": clean_timeout,
         "env": env,
@@ -1543,6 +1551,9 @@ def _run_x86sim_interactive(
         run_kwargs["cwd"] = clean_cwd
     try:
         proc = subprocess.run(argv, **run_kwargs)
+    except KeyboardInterrupt:
+        sigint_rc = -int(getattr(signal, "SIGINT", 2))
+        return subprocess.CompletedProcess(argv, sigint_rc)
     except subprocess.TimeoutExpired as exc:
         raise SubprocessError(
             f"x86sim command timed out after {clean_timeout:.1f}s: {' '.join(args)}",
@@ -1559,7 +1570,9 @@ def _run_x86sim_interactive(
             ),
         ) from exc
 
-    if proc.returncode not in allowed_returncodes:
+    sigint_rc = -int(getattr(signal, "SIGINT", 2))
+    effective_allowed = allowed_returncodes | {130, sigint_rc}
+    if proc.returncode not in effective_allowed:
         raise SubprocessError(
             f"x86sim {' '.join(args)} failed with exit code {proc.returncode}",
             cmd=argv,
