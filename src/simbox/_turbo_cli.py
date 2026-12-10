@@ -36,6 +36,41 @@ def _optional_path(
     return _require_path(raw, flag, err_cls=err_cls)
 
 
+_FLAG_DEFAULT = object()
+
+
+def _strip_leading_double_dash(items: Sequence[str]) -> list[str]:
+    out = list(items)
+    if out and out[0] == "--":
+        return out[1:]
+    return out
+
+
+def _parse_int_arg(raw: str, flag: str) -> int:
+    text = raw.strip()
+    if not text or not text.isascii() or not text.isdigit():
+        raise HostCheckError(f"Invalid integer for {flag}: {raw!r}")
+    return int(text)
+
+
+def format_dev_projects(doc: dict[str, Any]) -> str:
+    projects = doc.get("projects")
+    if not isinstance(projects, list) or not projects:
+        return "No recent dev projects."
+    lines = ["Recent simbox dev projects:"]
+    for item in projects:
+        if isinstance(item, dict):
+            name = str(item.get("name") or item.get("path") or "(unnamed)")
+            path = str(item.get("path") or "")
+            kind = str(item.get("kind") or item.get("type") or "")
+            detail = f" [{kind}]" if kind else ""
+            suffix = f" — {path}" if path and path != name else ""
+            lines.append(f"  - {name}{detail}{suffix}")
+        else:
+            lines.append(f"  - {item}")
+    return "\n".join(lines)
+
+
 def _parse_kv_pairs(pairs: Sequence[str], *, flag: str = "KEY=VALUE") -> dict[str, str]:
     out: dict[str, str] = {}
     for item in pairs:
@@ -555,7 +590,7 @@ def register_turbo_parsers(subparsers: argparse._SubParsersAction[argparse.Argum
         "dev",
         help=(
             "Mac-free Apple app development on Linux "
-            "(Swift, xtool, iOS SDK, XCTest, RN/Expo, ship)."
+            "(Swift, xtool, iOS SDK, XCTest, RN/Expo, Flutter, real devices, ship)."
         ),
     )
     dev_sub = dev_p.add_subparsers(dest="dev_cmd", required=True)
@@ -571,6 +606,7 @@ def register_turbo_parsers(subparsers: argparse._SubParsersAction[argparse.Argum
         choices=(
             "all",
             "swift",
+            "swift-frontend",
             "toolchain",
             "sdk",
             "repair",
@@ -584,11 +620,26 @@ def register_turbo_parsers(subparsers: argparse._SubParsersAction[argparse.Argum
             "rust",
             "dotnet",
             "flutter",
+            "xcode",
         ),
         help="Toolchain component to install (default: all).",
     )
     dev_su.add_argument("--mode", choices=("full", "no-xcode"), default=None)
     dev_su.add_argument("--xip", default=None, help="Path to user-supplied Xcode.xip.")
+    dev_su.add_argument(
+        "--ipsw",
+        nargs="?",
+        const="",
+        default=None,
+        help=(
+            "No-Xcode mode: fetch Apple iOS IPSW sysroot (omit value for latest or pass build ID)."
+        ),
+    )
+    dev_su.add_argument(
+        "--device",
+        default=None,
+        help="No-Xcode mode: device model for --ipsw (e.g. 'iPhone18,2').",
+    )
     dev_su.add_argument("--bg", action="store_true", help="Run setup in the background.")
     dev_su.add_argument("--timeout", type=float, default=1800.0, help="Timeout in seconds.")
     dev_su.add_argument("--json", action="store_true", help="Output JSON.")
@@ -667,6 +718,191 @@ def register_turbo_parsers(subparsers: argparse._SubParsersAction[argparse.Argum
     dev_sh.add_argument("--notarize", action="store_true", help="Notarize & staple macOS .app.")
     dev_sh.add_argument("--timeout", type=float, default=1800.0, help="Timeout in seconds.")
     dev_sh.add_argument("--json", action="store_true", help="Output JSON.")
+
+    # dev device (USB / RSD / Tailscale real iPhone deploy, LLDB, crash symbolication)
+    dev_dv = dev_sub.add_parser(
+        "device",
+        help="Deploy, debug (LLDB), pair, or symbolicate crashes on a real iPhone (USB/tailnet).",
+    )
+    dev_dv_sub = dev_dv.add_subparsers(dest="dev_device_cmd", required=True)
+
+    dev_dv_dep = dev_dv_sub.add_parser(
+        "deploy", help="Build, sign, install, launch, or attach LLDB on a real iPhone."
+    )
+    dev_dv_dep.add_argument("project_dir", nargs="?", default=None, help="Project directory.")
+    dev_dv_dep.add_argument(
+        "--lldb", action="store_true", help="Attach LLDB after USB install & launch."
+    )
+    dev_dv_dep.add_argument(
+        "--attach", action="store_true", help="Attach LLDB to an app already on the iPhone."
+    )
+    dev_dv_dep.add_argument(
+        "--sudo",
+        dest="use_sudo",
+        action="store_true",
+        help="Use kernel tunnel (sudo) with --lldb/--attach.",
+    )
+    dev_dv_dep.add_argument("--network", action="store_true", help="Deploy over local Wi-Fi.")
+    dev_dv_dep.add_argument("-u", "--udid", default=None, help="Target iPhone UDID.")
+    dev_dv_dep.add_argument(
+        "--rsd",
+        nargs=3,
+        metavar=("HOST", "PORT", "PACKAGE"),
+        default=None,
+        help="Install and launch signed .app/.ipa through an RSD address.",
+    )
+    dev_dv_dep.add_argument(
+        "--over-tailnet",
+        nargs=2,
+        metavar=("HOST", "PACKAGE"),
+        default=None,
+        help="Install and launch signed .app/.ipa over Tailscale (iOS 27).",
+    )
+    dev_dv_dep.add_argument(
+        "--console",
+        nargs="?",
+        const=_FLAG_DEFAULT,
+        default=None,
+        help="With --rsd/--over-tailnet: stream console output for SECONDS (default 20).",
+    )
+    dev_dv_dep.add_argument(
+        "--symbolicate",
+        nargs="?",
+        const=_FLAG_DEFAULT,
+        default=None,
+        help="With --rsd/--over-tailnet: pull and symbolicate crash reports (optional output DIR).",
+    )
+    dev_dv_dep.add_argument("--timeout", type=float, default=1800.0, help="Timeout in seconds.")
+    dev_dv_dep.add_argument("--json", action="store_true", help="Output JSON.")
+
+    dev_dv_sym = dev_dv_sub.add_parser(
+        "symbolicate", help="Symbolicate an iOS .ips crash report against local Mach-O files."
+    )
+    dev_dv_sym.add_argument("report", help="Path to .ips crash report.")
+    dev_dv_sym.add_argument(
+        "--binary",
+        action="append",
+        default=[],
+        help="Mach-O binary (thin or fat) to resolve frames against (repeatable).",
+    )
+    dev_dv_sym.add_argument("--timeout", type=float, default=60.0, help="Timeout in seconds.")
+    dev_dv_sym.add_argument("--json", action="store_true", help="Output JSON.")
+
+    dev_dv_tp = dev_dv_sub.add_parser(
+        "tailnet-pair", help="One-time USB RemotePairing setup for Tailscale deploys."
+    )
+    dev_dv_tp.add_argument("--timeout", type=float, default=180.0, help="Timeout in seconds.")
+    dev_dv_tp.add_argument("--json", action="store_true", help="Output JSON.")
+
+    dev_dv_tn = dev_dv_sub.add_parser(
+        "tailnet", help="Open and hold a RemotePairing tunnel to an iPhone at HOST."
+    )
+    dev_dv_tn.add_argument("host", help="iPhone Tailscale IP or MagicDNS hostname.")
+    dev_dv_tn.add_argument("--port", type=int, default=None, help="RemotePairing port.")
+    dev_dv_tn.add_argument("--hold", type=int, default=None, help="Seconds to hold tunnel.")
+    dev_dv_tn.add_argument("-u", "--udid", default=None, help="Target iPhone UDID.")
+    dev_dv_tn.add_argument("--timeout", type=float, default=3660.0, help="Timeout in seconds.")
+    dev_dv_tn.add_argument("--json", action="store_true", help="Output JSON.")
+
+    dev_dv_ls = dev_dv_sub.add_parser(
+        "lldb-shadow", help="Print Swift-expression lldb and iPhoneOS SDK path."
+    )
+    dev_dv_ls.add_argument("--timeout", type=float, default=30.0, help="Timeout in seconds.")
+    dev_dv_ls.add_argument("--json", action="store_true", help="Output JSON.")
+
+    # dev flutter (build / ship)
+    dev_fl = dev_sub.add_parser("flutter", help="Build and ship Flutter iOS apps on Linux.")
+    dev_fl_sub = dev_fl.add_subparsers(dest="dev_flutter_cmd", required=True)
+
+    dev_fl_bd = dev_fl_sub.add_parser(
+        "build", help="Build Flutter iOS app (.ipa or simulator .app)."
+    )
+    dev_fl_bd.add_argument(
+        "project_dir", nargs="?", default=None, help="Flutter project directory."
+    )
+    dev_fl_bd.add_argument(
+        "--install", action="store_true", help="Install built app on a connected USB iPhone."
+    )
+    dev_fl_bd.add_argument(
+        "--simulator", action="store_true", help="Build debug Runner.app for iOS Simulator."
+    )
+    dev_fl_bd.add_argument(
+        "--define",
+        action="append",
+        default=[],
+        metavar="KEY=VALUE",
+        help="Dart define passed as KEY=VALUE (repeatable).",
+    )
+    dev_fl_bd.add_argument("--timeout", type=float, default=1800.0, help="Timeout in seconds.")
+    dev_fl_bd.add_argument("--json", action="store_true", help="Output JSON.")
+
+    dev_fl_sh = dev_fl_sub.add_parser(
+        "ship", help="Sign, validate, and optionally upload a Flutter iOS release."
+    )
+    dev_fl_sh.add_argument(
+        "project_dir", nargs="?", default=None, help="Flutter project directory."
+    )
+    dev_fl_sh.add_argument("--upload", action="store_true", help="Upload signed IPA to TestFlight.")
+    dev_fl_sh.add_argument("--timeout", type=float, default=1800.0, help="Timeout in seconds.")
+    dev_fl_sh.add_argument("--json", action="store_true", help="Output JSON.")
+
+    # dev pod (CocoaPods passthrough)
+    dev_pod = dev_sub.add_parser("pod", help="Run CocoaPods commands via managed Ruby/CocoaPods.")
+    dev_pod.add_argument(
+        "--dir", dest="project_dir", default=None, help="Directory containing Podfile."
+    )
+    dev_pod.add_argument("--timeout", type=float, default=600.0, help="Timeout in seconds.")
+    dev_pod.add_argument("--json", action="store_true", help="Output JSON.")
+    dev_pod.add_argument(
+        "pod_args",
+        nargs=argparse.REMAINDER,
+        help="Arguments passed to CocoaPods (e.g. install --repo-update).",
+    )
+
+    # dev nosdk (no-Xcode iOS build tools)
+    dev_ns = dev_sub.add_parser(
+        "nosdk", help="Run no-Xcode iOS toolchain commands (cc, swiftc, swiftui-build, etc.)."
+    )
+    dev_ns.add_argument("--timeout", type=float, default=600.0, help="Timeout in seconds.")
+    dev_ns.add_argument("--json", action="store_true", help="Output JSON.")
+    dev_ns.add_argument(
+        "nosdk_cmd",
+        choices=(
+            "cc",
+            "rncc",
+            "swiftc",
+            "swiftui-build",
+            "flutter-build",
+            "ship",
+            "rn-build",
+            "rn-js",
+            "chk-undef",
+            "dumpgen",
+            "fixplist",
+            "setmin",
+        ),
+        help="No-Xcode build tool subcommand.",
+    )
+    dev_ns.add_argument(
+        "nosdk_args",
+        nargs=argparse.REMAINDER,
+        help="Arguments forwarded to `x86sim dev nosdk <cmd>`.",
+    )
+
+    # dev auth / env / projects
+    dev_au = dev_sub.add_parser(
+        "auth", help="Sign in with an Apple ID (`xtool auth`) for real-iPhone installs."
+    )
+    dev_au.add_argument("--timeout", type=float, default=300.0, help="Timeout in seconds.")
+    dev_au.add_argument("--json", action="store_true", help="Output JSON.")
+
+    dev_en = dev_sub.add_parser(
+        "env", help='Print shell exports for xtool/swift (`eval "$(simbox dev env)"`).'
+    )
+    dev_en.add_argument("--json", action="store_true", help="Output JSON.")
+
+    dev_pr = dev_sub.add_parser("projects", help="List recent Linux Apple dev projects.")
+    dev_pr.add_argument("--json", action="store_true", help="Output JSON.")
 
 
 def handle_host_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
@@ -1173,6 +1409,8 @@ def handle_dev_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
             args.step,
             mode=args.mode,
             xip_path=xip_p,
+            ipsw=args.ipsw,
+            device_model=args.device,
             background=args.bg,
             timeout=args.timeout,
         )
@@ -1299,6 +1537,170 @@ def handle_dev_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
             _print_json({"ok": True, "output": msg})
         else:
             _print_output(msg)
+        return 0
+
+    if cmd == "device":
+        sub = args.dev_device_cmd
+        if sub == "deploy":
+            proj = _optional_path(args.project_dir, "project_dir")
+            rsd_tuple: tuple[str, int, Path] | None = None
+            if args.rsd is not None:
+                r_host, r_port_raw, r_pkg_raw = args.rsd
+                rsd_tuple = (
+                    r_host,
+                    _parse_int_arg(r_port_raw, "--rsd PORT"),
+                    _require_path(r_pkg_raw, "--rsd PACKAGE"),
+                )
+            tailnet_tuple: tuple[str, Path] | None = None
+            if args.over_tailnet is not None:
+                t_host, t_pkg_raw = args.over_tailnet
+                tailnet_tuple = (t_host, _require_path(t_pkg_raw, "--over-tailnet PACKAGE"))
+            console_val: bool | int | None = None
+            if args.console is not None:
+                console_val = (
+                    True
+                    if args.console is _FLAG_DEFAULT
+                    else _parse_int_arg(str(args.console), "--console")
+                )
+            sym_val: bool | Path | None = None
+            if args.symbolicate is not None:
+                sym_val = (
+                    True
+                    if args.symbolicate is _FLAG_DEFAULT
+                    else _require_path(str(args.symbolicate), "--symbolicate")
+                )
+            interactive = (args.lldb or args.attach) and not args.json
+            msg = client.dev_device_deploy(
+                proj,
+                lldb=args.lldb,
+                attach=args.attach,
+                use_sudo=args.use_sudo,
+                network=args.network,
+                udid=args.udid,
+                rsd=rsd_tuple,
+                over_tailnet=tailnet_tuple,
+                console=console_val,
+                symbolicate=sym_val,
+                interactive=interactive,
+                timeout=args.timeout,
+            )
+            if args.json:
+                _print_json({"ok": True, "action": "deploy", "output": msg})
+            else:
+                _print_output(msg)
+            return 0
+        if sub == "symbolicate":
+            binaries = [_require_path(b, "--binary") for b in args.binary]
+            msg = client.dev_device_symbolicate(
+                _require_path(args.report, "report"),
+                binaries=binaries,
+                timeout=args.timeout,
+            )
+            if args.json:
+                _print_json({"ok": True, "action": "symbolicate", "output": msg})
+            else:
+                _print_output(msg)
+            return 0
+        if sub == "tailnet-pair":
+            msg = client.dev_device_tailnet_pair(
+                interactive=not args.json,
+                timeout=args.timeout,
+            )
+            if args.json:
+                _print_json({"ok": True, "action": "tailnet-pair", "output": msg})
+            else:
+                _print_output(msg)
+            return 0
+        if sub == "tailnet":
+            msg = client.dev_device_tailnet(
+                args.host,
+                port=args.port,
+                hold=args.hold,
+                udid=args.udid,
+                timeout=args.timeout,
+            )
+            if args.json:
+                _print_json({"ok": True, "action": "tailnet", "host": args.host, "output": msg})
+            else:
+                _print_output(msg)
+            return 0
+        if sub == "lldb-shadow":
+            msg = client.dev_device_lldb_shadow(timeout=args.timeout)
+            if args.json:
+                _print_json({"ok": True, "action": "lldb-shadow", "output": msg})
+            else:
+                _print_output(msg)
+            return 0
+        raise SimboxError(f"Unhandled dev device subcommand: {sub!r}")
+
+    if cmd == "flutter":
+        sub = args.dev_flutter_cmd
+        proj = _optional_path(args.project_dir, "project_dir")
+        if sub == "build":
+            msg = client.dev_flutter_build(
+                proj,
+                install=args.install,
+                simulator=args.simulator,
+                dart_defines=args.define,
+                timeout=args.timeout,
+            )
+        elif sub == "ship":
+            msg = client.dev_flutter_ship(
+                proj,
+                upload=args.upload,
+                timeout=args.timeout,
+            )
+        else:
+            raise SimboxError(f"Unhandled dev flutter subcommand: {sub!r}")
+        if args.json:
+            _print_json({"ok": True, "action": sub, "output": msg})
+        else:
+            _print_output(msg)
+        return 0
+
+    if cmd == "pod":
+        proj = _optional_path(args.project_dir, "--dir")
+        pod_args = _strip_leading_double_dash(args.pod_args)
+        msg = client.dev_pod(pod_args, project_dir=proj, timeout=args.timeout)
+        if args.json:
+            _print_json({"ok": True, "output": msg})
+        else:
+            _print_output(msg)
+        return 0
+
+    if cmd == "nosdk":
+        nosdk_args = _strip_leading_double_dash(args.nosdk_args)
+        msg = client.dev_nosdk(args.nosdk_cmd, nosdk_args, timeout=args.timeout)
+        if args.json:
+            _print_json({"ok": True, "command": args.nosdk_cmd, "output": msg})
+        else:
+            _print_output(msg)
+        return 0
+
+    if cmd == "auth":
+        msg = client.dev_auth(interactive=not args.json, timeout=args.timeout)
+        if args.json:
+            _print_json({"ok": True, "output": msg})
+        else:
+            _print_output(msg)
+        return 0
+
+    if cmd == "env":
+        from simbox.turbo import parse_dev_env_exports
+
+        raw = client.dev_env()
+        if args.json:
+            _print_json({"ok": True, "exports": raw, "env": parse_dev_env_exports(raw)})
+        else:
+            _print_output(raw)
+        return 0
+
+    if cmd == "projects":
+        doc = client.dev_projects()
+        if args.json:
+            _print_json({**doc, "ok": True})
+        else:
+            print(format_dev_projects(doc))
         return 0
 
     raise SimboxError(f"Unhandled dev subcommand: {cmd!r}")

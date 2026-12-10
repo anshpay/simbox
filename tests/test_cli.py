@@ -2364,3 +2364,219 @@ class TestMultiPlatformNativeAndMacStandbyCli:
                 assert "\n" not in raw_out
                 parsed = json.loads(raw_out)
                 assert parsed["ok"] is True and parsed["device"] == "ipad13"
+
+
+def test_cli_dev_extended_subcommands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    calls: list[tuple[str, tuple[object, ...], dict[str, object]]] = []
+
+    class StubDevTurbo:
+        def __init__(self, **_kw: object) -> None:
+            pass
+
+        def dev_setup(self, *a: object, **kw: object) -> str:
+            calls.append(("dev_setup", a, kw))
+            return "setup ok"
+
+        def dev_device_deploy(self, *a: object, **kw: object) -> str:
+            calls.append(("dev_device_deploy", a, kw))
+            return "deployed"
+
+        def dev_device_symbolicate(self, *a: object, **kw: object) -> str:
+            calls.append(("dev_device_symbolicate", a, kw))
+            return "symbolicated"
+
+        def dev_device_tailnet_pair(self, *a: object, **kw: object) -> str:
+            calls.append(("dev_device_tailnet_pair", a, kw))
+            return "paired"
+
+        def dev_device_tailnet(self, *a: object, **kw: object) -> str:
+            calls.append(("dev_device_tailnet", a, kw))
+            return "RSD fd7a::1 49152"
+
+        def dev_device_lldb_shadow(self, *a: object, **kw: object) -> str:
+            calls.append(("dev_device_lldb_shadow", a, kw))
+            return "/opt/lldb /opt/sdk"
+
+        def dev_flutter_build(self, *a: object, **kw: object) -> str:
+            calls.append(("dev_flutter_build", a, kw))
+            return "build/ios-linux-sim/Runner.app"
+
+        def dev_flutter_ship(self, *a: object, **kw: object) -> str:
+            calls.append(("dev_flutter_ship", a, kw))
+            return "build/ios-linux/Runner-store.ipa"
+
+        def dev_pod(self, *a: object, **kw: object) -> str:
+            calls.append(("dev_pod", a, kw))
+            return "Pod installation complete"
+
+        def dev_nosdk(self, *a: object, **kw: object) -> str:
+            calls.append(("dev_nosdk", a, kw))
+            return "built"
+
+        def dev_auth(self, *a: object, **kw: object) -> str:
+            calls.append(("dev_auth", a, kw))
+            return "authenticated"
+
+        def dev_env(self) -> str:
+            calls.append(("dev_env", (), {}))
+            return "export PATH='/opt/swift/bin'\n"
+
+        def dev_projects(self) -> dict[str, object]:
+            calls.append(("dev_projects", (), {}))
+            return {"schema": 1, "projects": [{"name": "Demo", "path": "/tmp/Demo", "kind": "spm"}]}
+
+    monkeypatch.setattr("simbox.cli.NativeTurboClient", StubDevTurbo)
+
+    proj = tmp_path / "App"
+    ipa = tmp_path / "App.ipa"
+    rep = tmp_path / "crash.ips"
+    macho = tmp_path / "AppBin"
+
+    # dev setup --mode no-xcode --ipsw --device
+    assert (
+        main(
+            [
+                "dev",
+                "setup",
+                "toolchain",
+                "--mode",
+                "no-xcode",
+                "--ipsw",
+                "24B8117",
+                "--device",
+                "iPhone18,2",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out)["ok"] is True
+    assert calls[-1][0] == "dev_setup"
+    assert calls[-1][2]["ipsw"] == "24B8117"
+    assert calls[-1][2]["device_model"] == "iPhone18,2"
+
+    # dev device deploy (USB LLDB interactive vs --json, RSD, tailnet)
+    assert main(["dev", "device", "deploy", str(proj), "--lldb", "--sudo"]) == 0
+    capsys.readouterr()
+    assert calls[-1][2]["interactive"] is True
+    assert calls[-1][2]["use_sudo"] is True
+
+    assert (
+        main(
+            [
+                "dev",
+                "device",
+                "deploy",
+                "--rsd",
+                "fd7a::1",
+                "49152",
+                str(ipa),
+                "--console",
+                "25",
+                "--symbolicate",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out)["ok"] is True
+    assert calls[-1][2]["rsd"] == ("fd7a::1", 49152, ipa)
+    assert calls[-1][2]["console"] == 25
+    assert calls[-1][2]["symbolicate"] is True
+
+    # Invalid --rsd port rejected cleanly in JSON mode (no raw ValueError)
+    assert (
+        main(["dev", "device", "deploy", "--rsd", "fd7a::1", "notaport", str(ipa), "--json"]) == 1
+    )
+    err = json.loads(capsys.readouterr().out)
+    assert err["ok"] is False and err["type"] == "HostCheckError"
+
+    # dev device symbolicate / tailnet-pair / tailnet / lldb-shadow
+    assert main(["dev", "device", "symbolicate", str(rep), "--binary", str(macho), "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["action"] == "symbolicate"
+
+    assert main(["dev", "device", "tailnet-pair", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["action"] == "tailnet-pair"
+    assert calls[-1][2]["interactive"] is False
+
+    assert (
+        main(
+            [
+                "dev",
+                "device",
+                "tailnet",
+                "iphone.ts.net",
+                "--port",
+                "49152",
+                "--hold",
+                "60",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out)["host"] == "iphone.ts.net"
+
+    assert main(["dev", "device", "lldb-shadow", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["action"] == "lldb-shadow"
+
+    # dev flutter build / ship
+    assert (
+        main(
+            [
+                "dev",
+                "flutter",
+                "build",
+                str(proj),
+                "--simulator",
+                "--define",
+                "ENV=dev",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out)["action"] == "build"
+    assert calls[-1][2]["dart_defines"] == ["ENV=dev"]
+
+    assert main(["dev", "flutter", "ship", str(proj), "--upload", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["action"] == "ship"
+
+    # dev pod (with and without leading --)
+    assert main(["dev", "pod", "--dir", str(proj), "--json", "--", "install", "--repo-update"]) == 0
+    assert json.loads(capsys.readouterr().out)["ok"] is True
+    assert calls[-1][1] == (["install", "--repo-update"],)
+    assert calls[-1][2]["project_dir"] == proj
+
+    # dev nosdk
+    assert (
+        main(["dev", "nosdk", "--json", "swiftui-build", "--", "-Onone", "-o", "/tmp/a", "A.swift"])
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out)["command"] == "swiftui-build"
+    assert calls[-1][1] == ("swiftui-build", ["-Onone", "-o", "/tmp/a", "A.swift"])
+
+    # dev auth (interactive when no --json, captured when --json)
+    assert main(["dev", "auth"]) == 0
+    capsys.readouterr()
+    assert calls[-1][2]["interactive"] is True
+    assert main(["dev", "auth", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["ok"] is True
+    assert calls[-1][2]["interactive"] is False
+
+    # dev env (raw shell output vs parsed JSON)
+    assert main(["dev", "env"]) == 0
+    assert capsys.readouterr().out.strip() == "export PATH='/opt/swift/bin'"
+    assert main(["dev", "env", "--json"]) == 0
+    env_doc = json.loads(capsys.readouterr().out)
+    assert env_doc["ok"] is True and env_doc["env"] == {"PATH": "/opt/swift/bin"}
+
+    # dev projects (human formatted vs JSON)
+    assert main(["dev", "projects"]) == 0
+    proj_text = capsys.readouterr().out
+    assert "Demo" in proj_text and "/tmp/Demo" in proj_text
+    assert main(["dev", "projects", "--json"]) == 0
+    proj_json = json.loads(capsys.readouterr().out)
+    assert proj_json["ok"] is True and proj_json["schema"] == 1

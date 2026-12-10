@@ -1438,8 +1438,12 @@ def _run_x86sim(
     timeout: float = DEFAULT_X86SIM_TIMEOUT,
     env_overrides: Mapping[str, str] | None = None,
     allowed_returncodes: frozenset[int] = frozenset({0}),
+    cwd: Path | str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     clean_timeout = _validate_timeout(timeout)
+    clean_cwd: str | None = (
+        str(_validate_path(cwd, "working directory").absolute()) if cwd is not None else None
+    )
     argv = build_x86sim_argv(binary_path, args)
     is_appimage = binary_path.name.lower().endswith(".appimage")
     explicit_extract_env = "APPIMAGE_EXTRACT_AND_RUN" in os.environ or (
@@ -1448,18 +1452,20 @@ def _run_x86sim(
     env = _build_x86sim_env(binary_path, env_overrides)
 
     def _exec_once(run_env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        run_kwargs: dict[str, Any] = {
+            "stdin": subprocess.DEVNULL,
+            "capture_output": True,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "timeout": clean_timeout,
+            "env": run_env,
+            "check": False,
+        }
+        if clean_cwd is not None:
+            run_kwargs["cwd"] = clean_cwd
         try:
-            return subprocess.run(
-                argv,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=clean_timeout,
-                env=run_env,
-                check=False,
-            )
+            return subprocess.run(argv, **run_kwargs)
         except subprocess.TimeoutExpired as exc:
             raise SubprocessError(
                 f"x86sim command timed out after {clean_timeout:.1f}s: {' '.join(args)}",
@@ -1508,6 +1514,56 @@ def _run_x86sim(
             stdout=proc.stdout,
             stderr=proc.stderr,
             hint=hint,
+        )
+    return proc
+
+
+def _run_x86sim_interactive(
+    binary_path: Path,
+    args: Sequence[str],
+    *,
+    timeout: float = DEFAULT_X86SIM_TIMEOUT,
+    env_overrides: Mapping[str, str] | None = None,
+    allowed_returncodes: frozenset[int] = frozenset({0}),
+    cwd: Path | str | None = None,
+) -> subprocess.CompletedProcess[Any]:
+    """Run an interactive x86sim command with inherited stdio (TTY prompts / LLDB)."""
+    clean_timeout = _validate_timeout(timeout)
+    clean_cwd: str | None = (
+        str(_validate_path(cwd, "working directory").absolute()) if cwd is not None else None
+    )
+    argv = build_x86sim_argv(binary_path, args)
+    env = _build_x86sim_env(binary_path, env_overrides)
+    run_kwargs: dict[str, Any] = {
+        "timeout": clean_timeout,
+        "env": env,
+        "check": False,
+    }
+    if clean_cwd is not None:
+        run_kwargs["cwd"] = clean_cwd
+    try:
+        proc = subprocess.run(argv, **run_kwargs)
+    except subprocess.TimeoutExpired as exc:
+        raise SubprocessError(
+            f"x86sim command timed out after {clean_timeout:.1f}s: {' '.join(args)}",
+            cmd=argv,
+            hint="Verify host load and that no interactive prompt stalled.",
+        ) from exc
+    except OSError as exc:
+        raise SubprocessError(
+            f"Failed to execute x86sim ({binary_path}): {exc}",
+            cmd=argv,
+            hint=(
+                "Verify executable permissions and FUSE/libfuse2 support "
+                "(or set APPIMAGE_EXTRACT_AND_RUN=1)."
+            ),
+        ) from exc
+
+    if proc.returncode not in allowed_returncodes:
+        raise SubprocessError(
+            f"x86sim {' '.join(args)} failed with exit code {proc.returncode}",
+            cmd=argv,
+            returncode=proc.returncode,
         )
     return proc
 

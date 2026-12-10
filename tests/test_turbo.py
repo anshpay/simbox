@@ -1350,3 +1350,280 @@ def test_coderabbit_major_and_minor_turbo_regressions(
         r_v1_back = client.install_app_smart("iphone18", revert_app, if_changed=True)
         assert r_v1_back["skipped"] is False
     assert len(rev_installs) == 3
+
+
+def test_dev_extended_wrappers_and_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from simbox.turbo import parse_dev_env_exports
+
+    fake_bin = tmp_path / "x86sim"
+    fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+    paths = SimboxPaths(home=tmp_path / "simbox_home")
+    client = NativeTurboClient(paths=paths, binary_path=fake_bin)
+
+    calls: list[tuple[list[str], dict[str, Any]]] = []
+
+    def fake_run(cmd: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        calls.append((list(cmd), dict(kw)))
+        if "projects" in cmd:
+            return subprocess.CompletedProcess(
+                cmd, 0, '{"schema": 1, "projects": [{"name": "Demo", "path": "/tmp/Demo"}]}\n', ""
+            )
+        if "env" in cmd:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                "export PATH='/opt/swift/bin:/usr/bin'\nexport XTOOL_HOME='/tmp/xtool'\n",
+                "",
+            )
+        return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
+
+    monkeypatch.setattr("simbox.x86sim.subprocess.run", fake_run)
+
+    # 1. dev_setup with --mode no-xcode --ipsw --device
+    assert (
+        client.dev_setup(
+            "toolchain",
+            mode="no-xcode",
+            ipsw="24B8117",
+            device_model="iPhone18,2",
+        )
+        == "ok"
+    )
+    assert calls[-1][0][1:] == [
+        "dev",
+        "setup",
+        "toolchain",
+        "--mode",
+        "no-xcode",
+        "--ipsw=24B8117",
+        "--device",
+        "iPhone18,2",
+    ]
+    assert client.dev_setup("toolchain", mode="no-xcode", ipsw="") == "ok"
+    assert calls[-1][0][1:] == ["dev", "setup", "toolchain", "--mode", "no-xcode", "--ipsw"]
+
+    # Conflicting dev_setup options rejected
+    for bad_kw in (
+        {"mode": "no-xcode", "xip_path": tmp_path / "Xcode.xip"},
+        {"mode": "full", "ipsw": ""},
+        {"mode": "no-xcode", "device_model": "iPhone18,2"},
+        {"xip_path": tmp_path / "Xcode.xip", "ipsw": ""},
+        {"mode": "no-xcode", "ipsw": "-evil"},
+        {"mode": "no-xcode", "ipsw": "../bad"},
+    ):
+        with pytest.raises(HostCheckError):
+            client.dev_setup("toolchain", **bad_kw)
+
+    # 2. dev_auth (interactive vs captured)
+    assert client.dev_auth(interactive=True) == ""
+    assert calls[-1][0][1:] == ["dev", "auth"]
+    assert "capture_output" not in calls[-1][1]
+    assert client.dev_auth(interactive=False) == "ok"
+    assert calls[-1][1].get("capture_output") is True
+
+    # 3. dev_env + parse_dev_env_exports
+    raw_env = client.dev_env()
+    parsed = parse_dev_env_exports(raw_env)
+    assert parsed == {"PATH": "/opt/swift/bin:/usr/bin", "XTOOL_HOME": "/tmp/xtool"}
+    assert parse_dev_env_exports("# comment\nexport 1BAD=x\nexport OK='a b'\n") == {"OK": "a b"}
+
+    # 4. dev_projects
+    proj_doc = client.dev_projects()
+    assert proj_doc["schema"] == 1
+    assert proj_doc["projects"][0]["name"] == "Demo"
+
+    # 5. dev_pod
+    pod_dir = tmp_path / "ios"
+    pod_dir.mkdir()
+    assert client.dev_pod(["install", "--repo-update"], project_dir=pod_dir) == "ok"
+    assert calls[-1][0][1:] == ["dev", "pod", str(pod_dir.absolute()), "install", "--repo-update"]
+    assert client.dev_pod(["--version"]) == "ok"
+    assert calls[-1][0][1:] == ["dev", "pod", "--version"]
+    with pytest.raises(HostCheckError):
+        client.dev_pod([])
+    with pytest.raises(HostCheckError):
+        client.dev_pod("install")  # type: ignore[arg-type]
+    with pytest.raises(HostCheckError):
+        client.dev_pod(["install\x00bad"])
+
+    # 6. dev_nosdk
+    assert client.dev_nosdk("swiftui-build", ["-Onone", "-o", "/tmp/out", "App.swift"]) == "ok"
+    assert calls[-1][0][1:] == [
+        "dev",
+        "nosdk",
+        "swiftui-build",
+        "-Onone",
+        "-o",
+        "/tmp/out",
+        "App.swift",
+    ]
+    with pytest.raises(HostCheckError):
+        client.dev_nosdk("rm-rf")
+    with pytest.raises(HostCheckError):
+        client.dev_nosdk("cc", ["bad\narg"])
+
+    # 7. dev_flutter build / ship
+    fl_dir = tmp_path / "my_flutter"
+    fl_dir.mkdir()
+    assert (
+        client.dev_flutter_build(
+            fl_dir,
+            simulator=True,
+            dart_defines=["API_URL=https://example.com", "ENV=dev"],
+        )
+        == "ok"
+    )
+    assert calls[-1][0][1:] == [
+        "dev",
+        "flutter",
+        "build",
+        "--simulator",
+        "--",
+        str(fl_dir.absolute()),
+        "API_URL=https://example.com",
+        "ENV=dev",
+    ]
+    assert client.dev_flutter_ship(fl_dir, upload=True) == "ok"
+    assert calls[-1][0][1:] == ["dev", "flutter", "ship", "--upload", "--", str(fl_dir.absolute())]
+    with pytest.raises(HostCheckError):
+        client.dev_flutter_build(fl_dir, install=True, simulator=True)
+    with pytest.raises(HostCheckError):
+        client.dev_flutter_build(fl_dir, dart_defines=["--evil=1"])
+    with pytest.raises(HostCheckError):
+        client.dev_flutter_build(fl_dir, dart_defines=["MISSING_EQUALS"])
+
+    # 8. dev_device deploy / symbolicate / tailnet-pair / tailnet / lldb-shadow
+    app_dir = tmp_path / "MyApp"
+    app_dir.mkdir()
+    ipa = tmp_path / "App.ipa"
+    ipa.write_bytes(b"zip")
+    sym_dir = tmp_path / "crashes"
+
+    assert (
+        client.dev_device_deploy(
+            app_dir,
+            lldb=True,
+            use_sudo=True,
+            udid="00008130-001234567890001E",
+            interactive=True,
+        )
+        == ""
+    )
+    assert calls[-1][0][1:] == [
+        "dev",
+        "device",
+        "--lldb",
+        "--sudo",
+        "--udid",
+        "00008130-001234567890001E",
+    ]
+    assert calls[-1][1]["cwd"] == str(app_dir.absolute())
+    assert "capture_output" not in calls[-1][1]
+
+    assert (
+        client.dev_device_deploy(
+            rsd=("fd7a:115c:a1e0::1", 49152, ipa),
+            console=30,
+            symbolicate=sym_dir,
+        )
+        == "ok"
+    )
+    assert calls[-1][0][1:] == [
+        "dev",
+        "device",
+        "--rsd",
+        "fd7a:115c:a1e0::1",
+        "49152",
+        str(ipa.absolute()),
+        "--console=30",
+        f"--symbolicate={sym_dir.absolute()}",
+    ]
+
+    assert (
+        client.dev_device_deploy(
+            over_tailnet=("iphone.tail123.ts.net", ipa),
+            console=True,
+            symbolicate=True,
+        )
+        == "ok"
+    )
+    assert calls[-1][0][1:] == [
+        "dev",
+        "device",
+        "--over-tailnet",
+        "iphone.tail123.ts.net",
+        str(ipa.absolute()),
+        "--console",
+        "--symbolicate",
+    ]
+
+    # Conflicting / injection inputs rejected for dev_device_deploy
+    for bad_dev_kw in (
+        {"lldb": True, "attach": True},
+        {"use_sudo": True},
+        {"rsd": ("10.0.0.1", 49152, ipa), "over_tailnet": ("10.0.0.1", ipa)},
+        {"lldb": True, "over_tailnet": ("10.0.0.1", ipa)},
+        {"console": 10},
+        {"symbolicate": True},
+        {"udid": "--evil"},
+        {"rsd": ("-badhost", 49152, ipa)},
+        {"rsd": ("fe80::1%;evil", 49152, ipa)},
+        {"rsd": ("10.0.0.1", True, ipa)},
+        {"rsd": ("10.0.0.1", 0, ipa)},
+        {"rsd": ("10.0.0.1", 70000, ipa)},
+        {"over_tailnet": ("bad host", ipa)},
+        {"over_tailnet": ("10.0.0.1", ipa), "console": 0},
+    ):
+        with pytest.raises(HostCheckError):
+            client.dev_device_deploy(**bad_dev_kw)
+
+    # symbolicate, tailnet-pair, tailnet, lldb-shadow
+    rep = tmp_path / "crash.ips"
+    macho = tmp_path / "App"
+    assert client.dev_device_symbolicate(rep, binaries=[macho]) == "ok"
+    assert calls[-1][0][1:] == [
+        "dev",
+        "device",
+        "symbolicate",
+        "--binary",
+        str(macho.absolute()),
+        "--",
+        str(rep.absolute()),
+    ]
+    assert client.dev_device_tailnet_pair(interactive=False) == "ok"
+    assert calls[-1][0][1:] == ["dev", "device", "tailnet-pair"]
+
+    assert (
+        client.dev_device_tailnet(
+            "fe80::1%en0",
+            port=49155,
+            hold=120,
+            udid="00008130-001234567890001E",
+        )
+        == "ok"
+    )
+    assert calls[-1][0][1:] == [
+        "dev",
+        "device",
+        "tailnet",
+        "--port",
+        "49155",
+        "--hold",
+        "120",
+        "--udid",
+        "00008130-001234567890001E",
+        "--",
+        "fe80::1%en0",
+    ]
+    with pytest.raises(HostCheckError):
+        client.dev_device_tailnet("iphone.ts.net", hold=True)  # type: ignore[arg-type]
+    with pytest.raises(HostCheckError):
+        client.dev_device_tailnet("iphone.ts.net", hold=0)
+    with pytest.raises(HostCheckError):
+        client.dev_device_tailnet("fe80::1%$(id)")
+
+    assert client.dev_device_lldb_shadow() == "ok"
+    assert calls[-1][0][1:] == ["dev", "device", "lldb-shadow"]

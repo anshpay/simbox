@@ -4,6 +4,7 @@ import contextlib
 import errno
 import fcntl
 import hashlib
+import ipaddress
 import json
 import logging
 import math
@@ -31,6 +32,7 @@ from simbox.x86sim import (
     DEFAULT_X86SIM_TIMEOUT,
     _has_control_chars,
     _run_x86sim,
+    _run_x86sim_interactive,
     _strict_json_loads,
     _validate_bundle_id,
     _validate_device_name,
@@ -124,6 +126,7 @@ _VALID_DEV_SETUP_STEPS: frozenset[str] = frozenset(
     {
         "all",
         "swift",
+        "swift-frontend",
         "toolchain",
         "sdk",
         "repair",
@@ -137,10 +140,38 @@ _VALID_DEV_SETUP_STEPS: frozenset[str] = frozenset(
         "rust",
         "dotnet",
         "flutter",
+        "xcode",
     }
 )
 _VALID_DEV_MODES: frozenset[str] = frozenset({"full", "no-xcode"})
 _VALID_DEV_PLATFORMS: frozenset[str] = frozenset({"ios", "tvos", "watchos", "xros", "visionos"})
+_VALID_DEV_NOSDK_COMMANDS: frozenset[str] = frozenset(
+    {
+        "cc",
+        "rncc",
+        "swiftc",
+        "swiftui-build",
+        "flutter-build",
+        "ship",
+        "rn-build",
+        "rn-js",
+        "chk-undef",
+        "dumpgen",
+        "fixplist",
+        "setmin",
+    }
+)
+_UDID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{3,63}\Z")
+_HOSTNAME_RE = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\.?\Z"
+)
+_IPSW_BUILD_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+_IPV6_SCOPE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}\Z")
+_DART_DEFINE_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,127}\Z")
+_ENV_VAR_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}\Z")
+_MAX_PASSTHROUGH_ARGS = 128
+_MAX_PASSTHROUGH_ARG_LEN = 4096
 _VALID_APPEARANCES: frozenset[str] = frozenset({"light", "dark"})
 _VALID_NET_FAIL_KINDS: frozenset[str] = frozenset(
     {"timeout", "offline", "dns", "reset", "tls", "refused"}
@@ -225,6 +256,133 @@ def _validate_non_flag_text(value: str, label: str) -> str:
 def _validate_abs_path_arg(path: Path | str, label: str) -> str:
     """Validate and normalize a path argument to an absolute path (guaranteed leading '/')."""
     return str(_validate_path(path, label).absolute())
+
+
+def _validate_udid(udid: str, label: str = "UDID") -> str:
+    if not isinstance(udid, str) or not _UDID_RE.match(udid):
+        raise HostCheckError(
+            f"Invalid device {label}: {udid!r}",
+            hint="Expected a 4-64 character alphanumeric/hyphen Apple device UDID.",
+        )
+    return udid
+
+
+def _validate_device_host(host: str, label: str = "host") -> str:
+    if (
+        not isinstance(host, str)
+        or not host
+        or len(host) > 255
+        or _has_control_chars(host)
+        or any(ch.isspace() for ch in host)
+        or host.startswith("-")
+        or ".." in host
+    ):
+        raise HostCheckError(f"Invalid {label}: {host!r}")
+    inner = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    if "%" in inner:
+        addr_part, scope_part = inner.split("%", 1)
+        if not _IPV6_SCOPE_RE.match(scope_part):
+            raise HostCheckError(f"Invalid IPv6 scope identifier in {label}: {host!r}")
+        try:
+            ip_obj = ipaddress.ip_address(addr_part)
+        except ValueError as exc:
+            raise HostCheckError(f"Invalid {label}: {host!r}") from exc
+        if not isinstance(ip_obj, ipaddress.IPv6Address):
+            raise HostCheckError(f"Scope identifier only valid for IPv6 in {label}: {host!r}")
+        return f"{addr_part}%{scope_part}"
+    try:
+        ipaddress.ip_address(inner)
+        return inner
+    except ValueError:
+        pass
+    if not _HOSTNAME_RE.match(host):
+        raise HostCheckError(
+            f"Invalid {label}: {host!r}",
+            hint="Provide a valid IPv4/IPv6 address or RFC hostname (e.g. iphone.ts.net).",
+        )
+    return host
+
+
+def _validate_tcp_port(port: int, label: str = "port") -> int:
+    clean = _validate_non_neg_int(port, label=label, max_value=65535)
+    if clean < 1:
+        raise HostCheckError(f"{label} must be between 1 and 65535")
+    return clean
+
+
+def _validate_ipsw_build(value: str) -> str:
+    if not isinstance(value, str):
+        raise HostCheckError(f"Invalid --ipsw value: {value!r}")
+    if value == "":
+        return ""
+    if ".." in value or not _IPSW_BUILD_RE.match(value):
+        raise HostCheckError(
+            f"Invalid --ipsw build identifier: {value!r}",
+            hint=(
+                "Omit the value for latest iOS, or supply an alphanumeric build ID (e.g. 24B8117)."
+            ),
+        )
+    return value
+
+
+def _validate_dart_define(pair: str) -> str:
+    if (
+        not isinstance(pair, str)
+        or "=" not in pair
+        or len(pair) > _MAX_PASSTHROUGH_ARG_LEN
+        or _has_control_chars(pair)
+    ):
+        raise HostCheckError(f"Invalid Flutter dart-define {pair!r}; expected KEY=VALUE")
+    key, _val = pair.split("=", 1)
+    if not _DART_DEFINE_KEY_RE.match(key):
+        raise HostCheckError(
+            f"Invalid Flutter dart-define key {key!r}",
+            hint="Keys must start with an ASCII letter or underscore.",
+        )
+    return pair
+
+
+def _validate_passthrough_args(
+    args: Sequence[str],
+    *,
+    label: str,
+    require_non_empty: bool = False,
+) -> list[str]:
+    if isinstance(args, (str, bytes)) or not isinstance(args, Sequence):
+        raise HostCheckError(f"{label} must be a sequence of string arguments")
+    if require_non_empty and not args:
+        raise HostCheckError(f"At least one argument is required for {label}")
+    if len(args) > _MAX_PASSTHROUGH_ARGS:
+        raise HostCheckError(f"Too many arguments for {label} (max {_MAX_PASSTHROUGH_ARGS})")
+    cleaned: list[str] = []
+    for item in args:
+        if (
+            not isinstance(item, str)
+            or not item
+            or len(item) > _MAX_PASSTHROUGH_ARG_LEN
+            or _has_control_chars(item)
+        ):
+            raise HostCheckError(f"Invalid argument for {label}: {item!r}")
+        cleaned.append(item)
+    return cleaned
+
+
+def parse_dev_env_exports(raw: str) -> dict[str, str]:
+    """Parse POSIX `export KEY='VALUE'` lines emitted by `x86sim dev env`."""
+    parsed: dict[str, str] = {}
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        try:
+            tokens = shlex.split(stripped)
+        except ValueError:
+            continue
+        if len(tokens) == 2 and tokens[0] == "export" and "=" in tokens[1]:
+            key, val = tokens[1].split("=", 1)
+            if _ENV_VAR_KEY_RE.match(key):
+                parsed[key] = val
+    return parsed
 
 
 def _parse_bounded_ascii_int(
@@ -2534,15 +2692,42 @@ class NativeTurboClient:
         *,
         timeout: float = DEFAULT_X86SIM_TIMEOUT,
         allowed_returncodes: frozenset[int] = frozenset({0}),
+        cwd: Path | str | None = None,
     ) -> str:
+        run_kwargs: dict[str, Any] = {
+            "timeout": timeout,
+            "env_overrides": self._effective_env(),
+            "allowed_returncodes": allowed_returncodes,
+        }
+        if cwd is not None:
+            run_kwargs["cwd"] = cwd
         proc = _run_x86sim(
             self.binary,
             args,
-            timeout=timeout,
-            env_overrides=self._effective_env(),
-            allowed_returncodes=allowed_returncodes,
+            **run_kwargs,
         )
         return proc.stdout
+
+    def _run_interactive(
+        self,
+        args: Sequence[str],
+        *,
+        timeout: float = DEFAULT_X86SIM_TIMEOUT,
+        allowed_returncodes: frozenset[int] = frozenset({0}),
+        cwd: Path | str | None = None,
+    ) -> None:
+        run_kwargs: dict[str, Any] = {
+            "timeout": timeout,
+            "env_overrides": self._effective_env(),
+            "allowed_returncodes": allowed_returncodes,
+        }
+        if cwd is not None:
+            run_kwargs["cwd"] = cwd
+        _run_x86sim_interactive(
+            self.binary,
+            args,
+            **run_kwargs,
+        )
 
     def _run_json(
         self,
@@ -3786,20 +3971,42 @@ class NativeTurboClient:
         *,
         mode: str | None = None,
         xip_path: Path | str | None = None,
+        ipsw: str | None = None,
+        device_model: str | None = None,
         background: bool = False,
         timeout: float = 1800.0,
     ) -> str:
         if step not in _VALID_DEV_SETUP_STEPS:
             valid = ", ".join(sorted(_VALID_DEV_SETUP_STEPS))
             raise HostCheckError(f"Invalid dev setup step {step!r}; expected one of: {valid}")
+        if mode is not None and mode not in _VALID_DEV_MODES:
+            valid = ", ".join(sorted(_VALID_DEV_MODES))
+            raise HostCheckError(f"Invalid dev setup mode {mode!r}; expected one of: {valid}")
+        if xip_path is not None and mode == "no-xcode":
+            raise HostCheckError(
+                "Conflicting dev setup options: --xip cannot be used with --mode no-xcode"
+            )
+        if (ipsw is not None or device_model is not None) and mode == "full":
+            raise HostCheckError(
+                "Conflicting dev setup options: --ipsw/--device are only valid with --mode no-xcode"
+            )
+        if xip_path is not None and (ipsw is not None or device_model is not None):
+            raise HostCheckError(
+                "Conflicting dev setup options: --xip cannot be combined with --ipsw/--device"
+            )
+        if device_model is not None and ipsw is None:
+            raise HostCheckError("--device requires --ipsw in --mode no-xcode")
+
         args = ["dev", "setup", step]
         if mode is not None:
-            if mode not in _VALID_DEV_MODES:
-                valid = ", ".join(sorted(_VALID_DEV_MODES))
-                raise HostCheckError(f"Invalid dev setup mode {mode!r}; expected one of: {valid}")
             args.extend(["--mode", mode])
         if xip_path is not None:
             args.extend(["--xip", _validate_abs_path_arg(xip_path, "Xcode.xip")])
+        if ipsw is not None:
+            clean_ipsw = _validate_ipsw_build(ipsw)
+            args.append(f"--ipsw={clean_ipsw}" if clean_ipsw else "--ipsw")
+        if device_model is not None:
+            args.extend(["--device", _validate_model_name(device_model)])
         if background:
             args.append("--bg")
         return self._run(args, timeout=timeout).strip()
@@ -3970,6 +4177,269 @@ class NativeTurboClient:
             if simulator:
                 args.append("--simulator")
         return self._run(args, timeout=timeout).strip()
+
+    def dev_auth(self, *, interactive: bool = True, timeout: float = 300.0) -> str:
+        """Run interactive Apple ID sign-in (`xtool auth`) for real-iPhone signing."""
+        if interactive:
+            self._run_interactive(["dev", "auth"], timeout=timeout)
+            return ""
+        return self._run(["dev", "auth"], timeout=timeout).strip()
+
+    def dev_env(self, *, timeout: float = 15.0) -> str:
+        """Return POSIX shell exports for using xtool / swift directly."""
+        return self._run(["dev", "env"], timeout=timeout).strip()
+
+    def dev_projects(self, *, timeout: float = 15.0) -> dict[str, Any]:
+        """List recent x86sim dev projects."""
+        return self._run_json(["dev", "projects", "--json"], label="dev projects", timeout=timeout)
+
+    def dev_pod(
+        self,
+        pod_args: Sequence[str],
+        *,
+        project_dir: Path | str | None = None,
+        timeout: float = 600.0,
+    ) -> str:
+        """Run CocoaPods passthrough (`x86sim dev pod [DIR] ARGS`)."""
+        clean_args = _validate_passthrough_args(
+            pod_args, label="pod arguments", require_non_empty=True
+        )
+        args = ["dev", "pod"]
+        if project_dir is not None:
+            args.append(_validate_abs_path_arg(project_dir, "CocoaPods directory"))
+        args.extend(clean_args)
+        return self._run(args, timeout=timeout).strip()
+
+    def dev_nosdk(
+        self,
+        command: str,
+        extra_args: Sequence[str] = (),
+        *,
+        timeout: float = 600.0,
+    ) -> str:
+        """Run a no-Xcode iOS toolchain subcommand (`x86sim dev nosdk <cmd> ...`)."""
+        if not isinstance(command, str) or command not in _VALID_DEV_NOSDK_COMMANDS:
+            valid = ", ".join(sorted(_VALID_DEV_NOSDK_COMMANDS))
+            raise HostCheckError(f"Invalid dev nosdk command {command!r}; expected one of: {valid}")
+        clean_args = _validate_passthrough_args(extra_args, label=f"dev nosdk {command}")
+        return self._run(["dev", "nosdk", command, *clean_args], timeout=timeout).strip()
+
+    def dev_flutter_build(
+        self,
+        project_dir: Path | str | None = None,
+        *,
+        install: bool = False,
+        simulator: bool = False,
+        dart_defines: Sequence[str] = (),
+        timeout: float = 1800.0,
+    ) -> str:
+        """Build a Flutter iOS app on Linux (`x86sim dev flutter build`)."""
+        if install and simulator:
+            raise HostCheckError(
+                "Conflicting dev flutter build options: "
+                "--install cannot be combined with --simulator"
+            )
+        if isinstance(dart_defines, (str, bytes)) or not isinstance(dart_defines, Sequence):
+            raise HostCheckError("dart_defines must be a sequence of KEY=VALUE strings")
+        if len(dart_defines) > _MAX_PASSTHROUGH_ARGS:
+            raise HostCheckError(f"Too many Flutter dart-defines (max {_MAX_PASSTHROUGH_ARGS})")
+        clean_defines = [_validate_dart_define(pair) for pair in dart_defines]
+        args = ["dev", "flutter", "build"]
+        if install:
+            args.append("--install")
+        if simulator:
+            args.append("--simulator")
+        positional: list[str] = []
+        if project_dir is not None:
+            positional.append(_validate_abs_path_arg(project_dir, "Flutter project directory"))
+        positional.extend(clean_defines)
+        if positional:
+            args.append("--")
+            args.extend(positional)
+        return self._run(args, timeout=timeout).strip()
+
+    def dev_flutter_ship(
+        self,
+        project_dir: Path | str | None = None,
+        *,
+        upload: bool = False,
+        timeout: float = 1800.0,
+    ) -> str:
+        """Sign, validate, and optionally upload a Flutter iOS release."""
+        args = ["dev", "flutter", "ship"]
+        if upload:
+            args.append("--upload")
+        if project_dir is not None:
+            args.extend(["--", _validate_abs_path_arg(project_dir, "Flutter project directory")])
+        return self._run(args, timeout=timeout).strip()
+
+    def dev_device_deploy(
+        self,
+        project_dir: Path | str | None = None,
+        *,
+        lldb: bool = False,
+        attach: bool = False,
+        use_sudo: bool = False,
+        network: bool = False,
+        udid: str | None = None,
+        rsd: tuple[str, int, Path | str] | None = None,
+        over_tailnet: tuple[str, Path | str] | None = None,
+        console: bool | int | None = None,
+        symbolicate: bool | Path | str | None = None,
+        interactive: bool = False,
+        timeout: float = 1800.0,
+    ) -> str:
+        """Deploy and optionally debug an app on a real iPhone over USB, RSD, or Tailscale."""
+        if lldb and attach:
+            raise HostCheckError(
+                "Conflicting dev device options: specify either --lldb or --attach, not both"
+            )
+        if use_sudo and not (lldb or attach):
+            raise HostCheckError("--sudo is only valid with --lldb or --attach")
+        if rsd is not None and over_tailnet is not None:
+            raise HostCheckError(
+                "Conflicting dev device options: --rsd and --over-tailnet are mutually exclusive"
+            )
+        remote_mode = rsd is not None or over_tailnet is not None
+        if remote_mode and (lldb or attach or network):
+            raise HostCheckError(
+                "Conflicting dev device options: --lldb/--attach/--network cannot be combined "
+                "with --rsd or --over-tailnet"
+            )
+        console_active = console is not None and console is not False
+        symbolicate_active = symbolicate is not None and symbolicate is not False
+        if not remote_mode and (console_active or symbolicate_active):
+            raise HostCheckError("--console and --symbolicate require --rsd or --over-tailnet")
+
+        args = ["dev", "device"]
+        if lldb:
+            args.append("--lldb")
+        if attach:
+            args.append("--attach")
+        if use_sudo:
+            args.append("--sudo")
+        if network:
+            args.append("--network")
+        if udid is not None:
+            args.extend(["--udid", _validate_udid(udid)])
+        if rsd is not None:
+            if not isinstance(rsd, tuple) or len(rsd) != 3:
+                raise HostCheckError("--rsd requires (host, port, package_path)")
+            r_host, r_port, r_pkg = rsd
+            args.extend(
+                [
+                    "--rsd",
+                    _validate_device_host(r_host, "RSD host"),
+                    str(_validate_tcp_port(r_port, "RSD port")),
+                    _validate_abs_path_arg(r_pkg, "RSD package"),
+                ]
+            )
+        if over_tailnet is not None:
+            if not isinstance(over_tailnet, tuple) or len(over_tailnet) != 2:
+                raise HostCheckError("--over-tailnet requires (host, package_path)")
+            t_host, t_pkg = over_tailnet
+            args.extend(
+                [
+                    "--over-tailnet",
+                    _validate_device_host(t_host, "tailnet host"),
+                    _validate_abs_path_arg(t_pkg, "tailnet package"),
+                ]
+            )
+        if console is not None:
+            if isinstance(console, bool):
+                if console:
+                    args.append("--console")
+            else:
+                clean_secs = _validate_non_neg_int(
+                    console, label="console seconds", max_value=86400
+                )
+                if clean_secs < 1:
+                    raise HostCheckError("console seconds must be between 1 and 86400")
+                args.append(f"--console={clean_secs}")
+        if symbolicate is not None:
+            if isinstance(symbolicate, bool):
+                if symbolicate:
+                    args.append("--symbolicate")
+            else:
+                args.append(
+                    f"--symbolicate={_validate_abs_path_arg(symbolicate, 'symbolicate directory')}"
+                )
+
+        run_cwd = (
+            _validate_path(project_dir, "project directory").absolute()
+            if project_dir is not None
+            else None
+        )
+        if interactive:
+            self._run_interactive(args, timeout=timeout, cwd=run_cwd)
+            return ""
+        return self._run(args, timeout=timeout, cwd=run_cwd).strip()
+
+    def dev_device_symbolicate(
+        self,
+        report_path: Path | str,
+        *,
+        binaries: Sequence[Path | str] = (),
+        timeout: float = 60.0,
+    ) -> str:
+        """Symbolicate an iOS .ips crash report against local Mach-O files."""
+        if isinstance(binaries, (str, bytes)) or not isinstance(binaries, Sequence):
+            raise HostCheckError("binaries must be a sequence of Mach-O paths")
+        if len(binaries) > _MAX_PASSTHROUGH_ARGS:
+            raise HostCheckError(f"Too many Mach-O binaries (max {_MAX_PASSTHROUGH_ARGS})")
+        clean_report = _validate_abs_path_arg(report_path, "crash report")
+        args = ["dev", "device", "symbolicate"]
+        for bin_path in binaries:
+            args.extend(["--binary", _validate_abs_path_arg(bin_path, "Mach-O binary")])
+        args.extend(["--", clean_report])
+        return self._run(args, timeout=timeout).strip()
+
+    def dev_device_tailnet_pair(
+        self,
+        *,
+        interactive: bool = True,
+        timeout: float = 180.0,
+    ) -> str:
+        """Create a portable USB RemotePairing record for Tailscale deploys."""
+        if interactive:
+            self._run_interactive(["dev", "device", "tailnet-pair"], timeout=timeout)
+            return ""
+        return self._run(["dev", "device", "tailnet-pair"], timeout=timeout).strip()
+
+    def dev_device_tailnet(
+        self,
+        host: str,
+        *,
+        port: int | None = None,
+        hold: int | None = None,
+        udid: str | None = None,
+        timeout: float = 3660.0,
+    ) -> str:
+        """Hold a RemotePairing tunnel to an iPhone at HOST (`x86sim dev device tailnet`)."""
+        clean_host = _validate_device_host(host, "tailnet host")
+        args = ["dev", "device", "tailnet"]
+        if port is not None:
+            args.extend(["--port", str(_validate_tcp_port(port, "RemotePairing port"))])
+        clean_hold: int | None = None
+        if hold is not None:
+            clean_hold = _validate_non_neg_int(hold, label="hold seconds", max_value=86400)
+            if clean_hold < 1:
+                raise HostCheckError("hold seconds must be between 1 and 86400")
+            args.extend(["--hold", str(clean_hold)])
+        if udid is not None:
+            args.extend(["--udid", _validate_udid(udid)])
+        args.extend(["--", clean_host])
+        clean_timeout = _validate_timeout(timeout)
+        effective_timeout = (
+            max(clean_timeout, float(clean_hold) + 60.0)
+            if clean_hold is not None
+            else clean_timeout
+        )
+        return self._run(args, timeout=effective_timeout).strip()
+
+    def dev_device_lldb_shadow(self, *, timeout: float = 30.0) -> str:
+        """Print the Swift-expression lldb and iPhoneOS SDK path for target.sdk-path."""
+        return self._run(["dev", "device", "lldb-shadow"], timeout=timeout).strip()
 
     def run_xctest(
         self,
