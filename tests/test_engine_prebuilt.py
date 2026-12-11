@@ -422,6 +422,41 @@ class TestReleaseSelectionAndNetworkHardening:
             _download_to_file(url, dest, timeout=10.0, max_bytes=1024)
         assert not dest.exists()
 
+    def test_read_bounded_stream_rejects_truncated_content_length_bodies(
+        self, tmp_path: Path
+    ) -> None:
+        url = "https://github.com/steelbrain/reims-vgpu/releases/download/v1.0.0/a.tar.gz"
+        dest = tmp_path / "a.tar.gz"
+
+        class TruncatedOpener:
+            def open(self, req: urllib.request.Request, timeout: float = 30.0) -> _FakeHttpResponse:
+                return _FakeHttpResponse([b"short"], content_length=64)
+
+        with (
+            patch("simbox.engine.prebuilt._build_url_opener", return_value=TruncatedOpener()),
+            pytest.raises(EngineInstallError, match="truncated"),
+        ):
+            _download_to_file(url, dest, max_bytes=1024)
+        assert not dest.exists()
+
+        class TruncatedJsonOpener:
+            def open(self, req: urllib.request.Request, timeout: float = 30.0) -> _FakeHttpResponse:
+                return _FakeHttpResponse([b'[{"tag_name": "v1.0.0"}]'], content_length=4096)
+
+        with (
+            patch("simbox.engine.prebuilt._build_url_opener", return_value=TruncatedJsonOpener()),
+            pytest.raises(EngineInstallError, match="truncated"),
+        ):
+            _fetch_releases()
+
+        class CompleteOpener:
+            def open(self, req: urllib.request.Request, timeout: float = 30.0) -> _FakeHttpResponse:
+                return _FakeHttpResponse([b"full-body"], content_length=9)
+
+        with patch("simbox.engine.prebuilt._build_url_opener", return_value=CompleteOpener()):
+            _download_to_file(url, dest, max_bytes=1024)
+        assert dest.read_bytes() == b"full-body"
+
     def test_fetch_releases_catches_invalid_utf8(self) -> None:
         class BadUtf8Opener:
             def open(self, req: urllib.request.Request, timeout: float = 30.0) -> _FakeHttpResponse:

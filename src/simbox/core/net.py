@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import re
 import time
 import urllib.parse
 from collections.abc import Callable
@@ -30,6 +31,10 @@ MAX_CHECKSUMS_BYTES = 1 * 1024 * 1024  # 1 MiB
 MAX_ARCHIVE_DOWNLOAD_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB
 MAX_REDIRECTS = 5
 DOWNLOAD_CHUNK_SIZE = 1024 * 1024  # 1 MiB
+_ASCII_UINT_RE = re.compile(r"[0-9]+")
+_MAX_CONTENT_LENGTH_RAW_CHARS = 256
+_MAX_CONTENT_LENGTH_DIGITS = 64
+_MAX_CONTENT_LENGTH_BITS = 212  # ~6.5e63, safely below CPython's 4300-digit int-to-str limit
 
 
 def validate_https_url(url: str, *, allowed_hosts: frozenset[str]) -> str:
@@ -110,6 +115,114 @@ def build_url_opener(allowed_hosts: frozenset[str]) -> urllib.request.OpenerDire
     return urllib.request.build_opener(handler_cls(allowed_hosts, max_redirects=MAX_REDIRECTS))
 
 
+def _get_header_values(headers: Any, name: str) -> list[Any]:
+    """Return all non-None values for an HTTP header name from HTTPMessage or mapping headers."""
+    if headers is None:
+        return []
+    get_all = getattr(headers, "get_all", None)
+    if callable(get_all):
+        values = get_all(name)
+        if values is None:
+            return []
+        if isinstance(values, (list, tuple)):
+            return [v for v in values if v is not None]
+        return [values]
+    items = getattr(headers, "items", None)
+    if callable(items):
+        target = name.lower()
+        return [
+            v for k, v in items() if isinstance(k, str) and k.lower() == target and v is not None
+        ]
+    get = getattr(headers, "get", None)
+    if callable(get):
+        value = get(name)
+        if value is None:
+            value = get(name.lower())
+        return [] if value is None else [value]
+    return []
+
+
+def _declared_content_length(resp: Any, *, url: str) -> int | None:
+    """Return a validated non-negative Content-Length from resp headers, if declared.
+
+    Per RFC 9112 §6.3, Transfer-Encoding overrides Content-Length. Because CPython's
+    ``http.client.HTTPResponse`` only decodes a single ``chunked`` transfer coding,
+    any unsupported or undecoded Transfer-Encoding framing fails closed with
+    EngineInstallError before opening/streaming the response.
+    Repeated or comma-separated identical ASCII decimal values are accepted per
+    RFC 9110 §8.6; malformed, negative, non-ASCII, oversized, or conflicting
+    Content-Length values fail closed with EngineInstallError per RFC 9112 §6.3.
+    """
+    headers = getattr(resp, "headers", None)
+    if headers is None:
+        return None
+
+    te_tokens: list[str] = []
+    for raw_te in _get_header_values(headers, "Transfer-Encoding"):
+        if not isinstance(raw_te, str):
+            raise EngineInstallError(f"Unsupported Transfer-Encoding header received from {url}")
+        for part in raw_te.split(","):
+            token = part.strip(" \t").lower()
+            if token:
+                te_tokens.append(token)
+    if te_tokens:
+        if te_tokens != ["chunked"] or getattr(resp, "chunked", False) is not True:
+            raise EngineInstallError(
+                f"Unsupported Transfer-Encoding framing received from {url}: {', '.join(te_tokens)}"
+            )
+        return None
+
+    raw_values = _get_header_values(headers, "Content-Length")
+    if not raw_values:
+        return None
+
+    parsed_values: set[int] = set()
+    for raw in raw_values:
+        if isinstance(raw, bool):
+            raise EngineInstallError(f"Invalid Content-Length header received from {url}")
+        if isinstance(raw, int):
+            if raw < 0:
+                raise EngineInstallError(f"Invalid Content-Length header received from {url}")
+            if raw.bit_length() > _MAX_CONTENT_LENGTH_BITS:
+                raise EngineInstallError(
+                    f"Response from {url} declared an oversized Content-Length header"
+                )
+            parsed_values.add(raw)
+            continue
+        if not isinstance(raw, str):
+            raise EngineInstallError(f"Invalid Content-Length header received from {url}")
+        for part in raw.split(","):
+            token = part.strip(" \t")
+            if _ASCII_UINT_RE.fullmatch(token) is None:
+                raise EngineInstallError(f"Invalid Content-Length header received from {url}")
+            # Guard both significant digit count and raw token length so absurdly padded
+            # headers (including >4300-digit values that exceed CPython's int-to-str
+            # limit in HTTPResponse.begin()) fail closed consistently across Python versions.
+            normalized = token.lstrip("0") or "0"
+            if len(normalized) > _MAX_CONTENT_LENGTH_DIGITS:
+                raise EngineInstallError(
+                    f"Response from {url} declared an oversized Content-Length header"
+                )
+            if len(token) > _MAX_CONTENT_LENGTH_RAW_CHARS:
+                raise EngineInstallError(f"Invalid Content-Length header received from {url}")
+            parsed_values.add(int(normalized))
+
+    if len(parsed_values) > 1:
+        raise EngineInstallError(f"Conflicting Content-Length headers received from {url}")
+    return next(iter(parsed_values))
+
+
+def _validate_declared_content_length(resp: Any, *, max_bytes: int, url: str) -> int | None:
+    """Validate declared Content-Length headers and fail fast if they exceed max_bytes."""
+    declared = _declared_content_length(resp, url=url)
+    if declared is not None and declared > max_bytes:
+        raise EngineInstallError(
+            f"Response from {url} declared Content-Length of {declared} bytes, "
+            f"exceeding size limit of {max_bytes} bytes"
+        )
+    return declared
+
+
 def read_bounded_stream(
     resp: Any,
     *,
@@ -118,7 +231,17 @@ def read_bounded_stream(
     url: str,
     sink: BinaryIO | None = None,
 ) -> bytes:
-    """Stream from an HTTP response with strict byte limit and wall-clock deadline."""
+    """Stream from an HTTP response with strict byte limit, deadline, and Content-Length checks."""
+    declared = _validate_declared_content_length(resp, max_bytes=max_bytes, url=url)
+    # When a server sends repeated identical Content-Length values (e.g. "9, 9"),
+    # CPython's HTTPResponse leaves resp.length = None and would read until connection EOF.
+    # Bound non-chunked HTTPResponse reads to the validated length before the first read.
+    if (
+        declared is not None
+        and getattr(resp, "chunked", None) is False
+        and getattr(resp, "length", -1) is None
+    ):
+        resp.length = declared
     chunks: list[bytes] = []
     total_bytes = 0
     while True:
@@ -132,10 +255,20 @@ def read_bounded_stream(
             raise EngineInstallError(
                 f"Response from {url} exceeded size limit of {max_bytes} bytes"
             )
+        if declared is not None and total_bytes > declared:
+            raise EngineInstallError(
+                f"Download from {url} exceeded declared Content-Length: received {total_bytes} "
+                f"of {declared} bytes"
+            )
         if sink is not None:
             sink.write(chunk)
         else:
             chunks.append(chunk)
+    if declared is not None and total_bytes < declared:
+        raise EngineInstallError(
+            f"Download from {url} was truncated: received {total_bytes} of "
+            f"{declared} bytes declared by Content-Length"
+        )
     return b"" if sink is not None else b"".join(chunks)
 
 
@@ -236,15 +369,17 @@ def download_https_file(
     dest_opened = False
     completed = False
     try:
-        with opener.open(req, timeout=timeout) as resp, dest_path.open("wb") as out:
-            dest_opened = True
-            read_bounded_stream(
-                resp,
-                max_bytes=max_bytes,
-                deadline=deadline,
-                url=url,
-                sink=out,
-            )
+        with opener.open(req, timeout=timeout) as resp:
+            _validate_declared_content_length(resp, max_bytes=max_bytes, url=url)
+            with dest_path.open("wb") as out:
+                dest_opened = True
+                read_bounded_stream(
+                    resp,
+                    max_bytes=max_bytes,
+                    deadline=deadline,
+                    url=url,
+                    sink=out,
+                )
         completed = True
     except EngineInstallError:
         raise

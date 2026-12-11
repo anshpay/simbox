@@ -7,6 +7,7 @@ import io
 import shutil
 import tarfile
 from pathlib import Path
+from typing import Any
 
 _REAL_SHUTIL_WHICH = shutil.which
 
@@ -34,10 +35,23 @@ def _build_tar_gz(path: Path, entries: list[tuple[tarfile.TarInfo, bytes | None]
 
 
 class _FakeHttpResponse:
-    def __init__(self, chunks: list[bytes], *, interrupt_after: int | None = None) -> None:
+    def __init__(
+        self,
+        chunks: list[bytes],
+        *,
+        interrupt_after: int | None = None,
+        content_length: int | str | None = None,
+        headers: Any | None = None,
+    ) -> None:
         self._chunks = list(chunks)
         self._reads = 0
         self._interrupt_after = interrupt_after
+        if headers is not None:
+            self.headers: Any = headers
+        elif content_length is not None:
+            self.headers = {"Content-Length": str(content_length)}
+        else:
+            self.headers = {}
 
     def read(self, _size: int = -1) -> bytes:
         self._reads += 1

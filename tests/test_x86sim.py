@@ -990,6 +990,50 @@ def test_review_fixes_security_numerics_fuse_and_parsers(
             timeout=5.0,
         )
 
+    # 9b. Truncated and invalid Content-Length headers fail closed in x86sim installer helpers.
+    class _X86SimResp:
+        def __init__(self, payload: bytes, headers: dict[str, str]) -> None:
+            self._chunks = [payload]
+            self.headers = headers
+
+        def read(self, _size: int = -1) -> bytes:
+            return self._chunks.pop(0) if self._chunks else b""
+
+        def __enter__(self) -> _X86SimResp:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    class _X86SimOpener:
+        def __init__(self, payload: bytes, headers: dict[str, str]) -> None:
+            self._payload = payload
+            self._headers = headers
+
+        def open(self, *_a: object, **_kw: object) -> _X86SimResp:
+            return _X86SimResp(self._payload, self._headers)
+
+    x86_dest = tmp_path / "x86sim-trunc.txt"
+    monkeypatch.setattr(
+        "simbox.native.installer._build_url_opener",
+        lambda _hosts: _X86SimOpener(b"short", {"Content-Length": "64"}),
+    )
+    with pytest.raises(EngineInstallError, match="truncated"):
+        _download_x86sim_file(
+            "https://github.com/x86sim/x86sim/releases/download/v0.12.6/SHA256SUMS",
+            x86_dest,
+            max_bytes=1024,
+            timeout=5.0,
+        )
+    assert not x86_dest.exists()
+
+    monkeypatch.setattr(
+        "simbox.native.installer._build_url_opener",
+        lambda _hosts: _X86SimOpener(b'[{"tag_name": "v0.12.6"}]', {"Content-Length": "bogus"}),
+    )
+    with pytest.raises(EngineInstallError, match="Invalid Content-Length"):
+        _fetch_x86sim_releases(timeout=5.0)
+
     # 10. SIMBOX_X86SIM_BIN invalid override does NOT fall through to managed binary.
     paths = SimboxPaths(tmp_path / "simbox-home")
     managed_bin = paths.x86sim_current_link / "x86sim.AppImage"
