@@ -7,7 +7,7 @@ The [MIT License](./LICENSE) in this repository applies **only to the source cod
 The `simbox` project and copyright holder (Ansh) own the following marks and brand assets, whether registered or unregistered:
 
 - The name **simbox**
-- Official `simbox` logos, wordmarks, icons, and visual assets in [`docs/assets/`](./docs/assets/)
+- Official `simbox` logos, wordmarks, icons, and original `simbox` benchmark charts
 - Official repository and release channels (`github.com/anshpay/simbox`)
 
 ## Forks and derivative projects
@@ -32,7 +32,7 @@ The only official `simbox` source repository and releases are:
 
 ## Third-party trademarks
 
-`simbox` is an independent project and is not affiliated with, endorsed by, or sponsored by Apple Inc. or any upstream project. See [NOTICE.md](./NOTICE.md) for third-party trademark and software notices.
+`simbox` is an independent project and is not affiliated with, endorsed by, or sponsored by Apple Inc. or any upstream project. Demo recordings in [`docs/assets/demos/`](./docs/assets/demos/) show Apple operating system interfaces belonging to Apple Inc. and are not claimed as `simbox` trademarks or brand assets. See [NOTICE.md](./NOTICE.md) for third-party trademark and software notices.
 
 ## Contact
 
