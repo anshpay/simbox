@@ -215,3 +215,196 @@ reims_tag = "v0.4.0"
             assert mock_reg.call_args.kwargs["profile_name"] is None
             assert mock_reg.call_args.kwargs["ssh_user"] is None
             assert mock_reg.call_args.kwargs["default_ssh_user"] == "cfguser"
+
+    def test_dev_and_turbo_config_env_cli_precedence_and_defaults(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        from unittest.mock import MagicMock, patch
+
+        from simbox.cli import main
+
+        cfg = tmp_path / "config.toml"
+        cfg.write_text('device = "iphone18"\ntimeout = 77.5\n', encoding="utf-8")
+        monkeypatch.setenv(SIMBOX_CONFIG_ENV, str(cfg))
+
+        fake_client = MagicMock()
+        fake_client.dev_build.return_value = "built"
+        fake_client.dev_run.return_value = "ran"
+        fake_client.dev_test.return_value = (True, "passed")
+        fake_client.dev_setup.return_value = "setup ok"
+        fake_client.dev_pod.return_value = "pod ok"
+        fake_client.pool_up.return_value = {"pool": "pool"}
+        fake_client.wait_for.return_value = "matched"
+        fake_client.expect.return_value = (True, "ok")
+        fake_client.serve_link.return_value = "https://example.invalid/link"
+        fake_client.install_app_smart.return_value = {"skipped": False, "output": "installed"}
+
+        with patch("simbox.cli.NativeTurboClient", return_value=fake_client):
+            # 1. config.toml applies to dev build/run/test & turbo commands.
+            assert main(["dev", "build", "--json"]) == 0
+            assert fake_client.dev_build.call_args.kwargs["device"] == "iphone18"
+            assert fake_client.dev_build.call_args.kwargs["timeout"] == 77.5
+
+            assert main(["dev", "run", "--json"]) == 0
+            assert fake_client.dev_run.call_args.kwargs["device"] == "iphone18"
+            assert fake_client.dev_run.call_args.kwargs["timeout"] == 77.5
+
+            assert main(["dev", "test", "--json"]) == 0
+            assert fake_client.dev_test.call_args.kwargs["device"] == "iphone18"
+            assert fake_client.dev_test.call_args.kwargs["timeout"] == 77.5
+
+            # dev build --platform must NOT inject config.device (would conflict).
+            assert main(["dev", "build", "--platform", "tvos", "--json"]) == 0
+            assert fake_client.dev_build.call_args.kwargs["device"] is None
+            assert fake_client.dev_build.call_args.kwargs["platform_name"] == "tvos"
+            assert fake_client.dev_build.call_args.kwargs["timeout"] == 77.5
+
+            # dev setup --device is hardware model for --ipsw; config.device must NOT be injected.
+            assert main(["dev", "setup", "verify", "--json"]) == 0
+            assert fake_client.dev_setup.call_args.kwargs["device_model"] is None
+            assert fake_client.dev_setup.call_args.kwargs["timeout"] == 77.5
+
+            assert main(["turbo", "pool", "up", "2", "--json"]) == 0
+            assert fake_client.pool_up.call_args.kwargs["timeout"] == 77.5
+
+            assert main(["turbo", "wait-for", "iphone18", "Home", "--json"]) == 0
+            assert fake_client.wait_for.call_args.kwargs["wait_seconds"] == 77.5
+
+            assert main(["turbo", "expect", "iphone18", "Home", "--json"]) == 0
+            assert fake_client.expect.call_args.kwargs["wait_seconds"] == 77.5
+
+            assert main(["turbo", "serve", "link", "--json"]) == 0
+            assert fake_client.serve_link.call_args.kwargs["device"] == "iphone18"
+
+            assert (
+                main(["turbo", "app-cache", "install", "iphone18", "/tmp/App.app", "--json"]) == 0
+            )
+            assert fake_client.install_app_smart.call_args.kwargs["timeout"] == 77.5
+
+            # 2. Environment variables override config.toml.
+            monkeypatch.setenv("SIMBOX_DEVICE", "ipad13")
+            monkeypatch.setenv("SIMBOX_TIMEOUT", "123.0")
+            assert main(["dev", "run", "--json"]) == 0
+            assert fake_client.dev_run.call_args.kwargs["device"] == "ipad13"
+            assert fake_client.dev_run.call_args.kwargs["timeout"] == 123.0
+
+            assert main(["turbo", "serve", "link", "--json"]) == 0
+            assert fake_client.serve_link.call_args.kwargs["device"] == "ipad13"
+
+            assert main(["turbo", "wait-for", "iphone18", "Home", "--json"]) == 0
+            assert fake_client.wait_for.call_args.kwargs["wait_seconds"] == 123.0
+
+            # 3. CLI flags override both env vars and config.toml.
+            assert main(["dev", "run", "--device", "watch4", "--timeout", "19.5", "--json"]) == 0
+            assert fake_client.dev_run.call_args.kwargs["device"] == "watch4"
+            assert fake_client.dev_run.call_args.kwargs["timeout"] == 19.5
+
+            assert main(["turbo", "serve", "link", "--device", "tv4k", "--json"]) == 0
+            assert fake_client.serve_link.call_args.kwargs["device"] == "tv4k"
+
+            assert (
+                main(["turbo", "wait-for", "iphone18", "Home", "--timeout", "5.5", "--json"]) == 0
+            )
+            assert fake_client.wait_for.call_args.kwargs["wait_seconds"] == 5.5
+
+            # 4. Command defaults are preserved when config and env are unset.
+            monkeypatch.delenv("SIMBOX_DEVICE")
+            monkeypatch.delenv("SIMBOX_TIMEOUT")
+            monkeypatch.delenv(SIMBOX_CONFIG_ENV)
+            monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "empty-xdg"))
+
+            assert main(["dev", "build", "--json"]) == 0
+            assert fake_client.dev_build.call_args.kwargs["device"] is None
+            assert fake_client.dev_build.call_args.kwargs["timeout"] == 1800.0
+
+            assert main(["dev", "pod", "--json", "--", "install"]) == 0
+            assert fake_client.dev_pod.call_args.kwargs["timeout"] == 600.0
+
+            assert main(["turbo", "pool", "up", "1", "--json"]) == 0
+            assert fake_client.pool_up.call_args.kwargs["timeout"] == 600.0
+
+            assert main(["turbo", "wait-for", "iphone18", "Home", "--json"]) == 0
+            assert fake_client.wait_for.call_args.kwargs["wait_seconds"] == 15.0
+
+            assert main(["turbo", "expect", "iphone18", "Home", "--json"]) == 0
+            assert fake_client.expect.call_args.kwargs["wait_seconds"] == 10.0
+
+            assert (
+                main(["turbo", "app-cache", "install", "iphone18", "/tmp/App.app", "--json"]) == 0
+            )
+            assert fake_client.install_app_smart.call_args.kwargs["timeout"] == 300.0
+
+            assert main(["turbo", "serve", "link", "--json"]) == 0
+            assert fake_client.serve_link.call_args.kwargs["device"] is None
+        capsys.readouterr()
+
+        # turbo app-cache clear without --device must NOT inject config.device (clears all).
+        monkeypatch.setenv(SIMBOX_CONFIG_ENV, str(cfg))
+        with patch("simbox.turbo.clear_app_bundle_cache", return_value=2) as mock_clear:
+            assert main(["turbo", "app-cache", "clear", "--json"]) == 0
+            assert mock_clear.call_args.kwargs["device"] is None
+        capsys.readouterr()
+
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["dev", "status", "--json"],
+            ["turbo", "frozen", "--json"],
+            ["host", "tune", "--json"],
+            ["drivers", "inspect", "--json"],
+        ],
+    )
+    def test_invalid_simbox_config_not_silently_ignored_on_dev_turbo_host_drivers(
+        self,
+        argv: list[str],
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        import json
+
+        from simbox.cli import main
+
+        bad_cfg = tmp_path / "broken.toml"
+        bad_cfg.write_text('timeout = "not-a-number"\n', encoding="utf-8")
+        monkeypatch.setenv(SIMBOX_CONFIG_ENV, str(bad_cfg))
+
+        rc = main(argv)
+        assert rc == 1
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["ok"] is False
+        assert "timeout" in payload["error"]
+
+    @pytest.mark.parametrize("bad_timeout", ["0", "-1", "nan", "inf"])
+    def test_cli_timeout_rejects_non_positive_and_non_finite_values_early(
+        self,
+        bad_timeout: str,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        import json
+
+        from simbox.cli import main
+
+        for argv in (
+            ["dev", "build", "--timeout", bad_timeout, "--json"],
+            [
+                "turbo",
+                "app-cache",
+                "install",
+                "iphone18",
+                "/tmp/App.app",
+                "--if-changed",
+                "--timeout",
+                bad_timeout,
+                "--json",
+            ],
+        ):
+            rc = main(argv)
+            assert rc == 1
+            payload = json.loads(capsys.readouterr().out)
+            assert payload["ok"] is False
+            assert payload["type"] == "SimboxError"
+            assert "--timeout" in payload["error"]

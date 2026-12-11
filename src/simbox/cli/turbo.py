@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from simbox.cli.common import (
     optional_cli_path,
@@ -14,6 +14,7 @@ from simbox.cli.common import (
     print_output,
     require_cli_path,
     resolve_attr,
+    resolve_timeout_arg,
 )
 from simbox.cli.formatting import (
     format_app_cache_diff,
@@ -23,6 +24,9 @@ from simbox.cli.formatting import (
 )
 from simbox.errors import IphoneBridgeError, SimboxError
 from simbox.paths import SimboxPaths
+
+if TYPE_CHECKING:
+    from simbox.config import SimboxConfig
 
 _print_json = print_json
 _print_output = print_output
@@ -93,7 +97,9 @@ def register_turbo_parsers(
     pool_up.add_argument("--watch-model", default=None, help="Specific paired Apple Watch model.")
     pool_up.add_argument("--reserve-mb", type=int, default=None, help="Host RAM reserve in MiB.")
     pool_up.add_argument("--force", action="store_true", help="Override safety limits.")
-    pool_up.add_argument("--timeout", type=float, default=600.0, help="Timeout in seconds.")
+    pool_up.add_argument(
+        "--timeout", type=float, default=None, help="Timeout in seconds (default: 600)."
+    )
 
     pool_take = pool_sub.add_parser(
         "take", parents=[json_parent], help="Lease a warm booted device immediately."
@@ -255,7 +261,9 @@ def register_turbo_parsers(
     wf_p.add_argument("target", help="Target element selector.")
     wf_p.add_argument("--gone", action="store_true", help="Wait until element disappears.")
     wf_p.add_argument("--value", default=None, help="Expected element value.")
-    wf_p.add_argument("--timeout", type=float, default=15.0, help="Wait timeout in seconds.")
+    wf_p.add_argument(
+        "--timeout", type=float, default=None, help="Wait timeout in seconds (default: 15)."
+    )
 
     exp_p = turbo_sub.add_parser(
         "expect", parents=[json_parent], help="Assert an accessibility element state on screen."
@@ -265,7 +273,9 @@ def register_turbo_parsers(
     exp_p.add_argument("--gone", action="store_true", help="Assert element is absent.")
     exp_p.add_argument("--contains", default=None, help="Assert text contains substring.")
     exp_p.add_argument("--value", default=None, help="Assert exact element value.")
-    exp_p.add_argument("--timeout", type=float, default=10.0, help="Assertion timeout in seconds.")
+    exp_p.add_argument(
+        "--timeout", type=float, default=None, help="Assertion timeout in seconds (default: 10)."
+    )
 
     ax_p = turbo_sub.add_parser(
         "ax-audit", parents=[json_parent], help="Run WCAG/44pt/VoiceOver accessibility audit."
@@ -440,7 +450,9 @@ def register_turbo_parsers(
         action="store_true",
         help="Skip reinstall when all Mach-O slices are identical to the cached install.",
     )
-    ac_inst.add_argument("--timeout", type=float, default=300.0, help="Install timeout seconds.")
+    ac_inst.add_argument(
+        "--timeout", type=float, default=None, help="Install timeout seconds (default: 300)."
+    )
     ac_clr = ac_sub.add_parser(
         "clear", parents=[json_parent], help="Clear cached app bundle fingerprints."
     )
@@ -517,7 +529,13 @@ def register_turbo_parsers(
     # --- simbox dev (Complete Mac-free Linux Apple dev toolchain) ---
 
 
-def handle_host_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
+def handle_host_command(
+    paths: SimboxPaths,
+    args: argparse.Namespace,
+    *,
+    config: SimboxConfig | None = None,
+) -> int:
+    _ = config
     from simbox.doctor import check_vulkan
 
     if args.host_cmd == "tune":
@@ -539,7 +557,13 @@ def handle_host_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
     raise SimboxError(f"Unhandled host subcommand: {args.host_cmd!r}")
 
 
-def handle_turbo_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
+def handle_turbo_command(
+    paths: SimboxPaths,
+    args: argparse.Namespace,
+    *,
+    config: SimboxConfig | None = None,
+) -> int:
+    from simbox.config import resolve_option
     from simbox.turbo import (
         clear_app_bundle_cache,
         diff_app_bundle_cache,
@@ -554,6 +578,7 @@ def handle_turbo_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
         if sub == "status":
             doc = client.pool_status(pool=args.pool)
         elif sub == "up":
+            eff_timeout = resolve_timeout_arg(args.timeout, config=config, default=600.0)
             doc = client.pool_up(
                 args.count,
                 pool=args.pool,
@@ -564,7 +589,7 @@ def handle_turbo_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
                 watch_model=args.watch_model,
                 reserve_mb=args.reserve_mb,
                 force=args.force,
-                timeout=args.timeout,
+                timeout=eff_timeout,
             )
         elif sub == "take":
             doc = client.pool_take(
@@ -728,12 +753,13 @@ def handle_turbo_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
         return 0
 
     if cmd == "wait-for":
+        eff_timeout = resolve_timeout_arg(args.timeout, config=config, default=15.0)
         msg = client.wait_for(
             args.device,
             args.target,
             gone=args.gone,
             value=args.value,
-            wait_seconds=args.timeout,
+            wait_seconds=eff_timeout,
         )
         if args.json:
             _print_json({"ok": True, "device": args.device, "message": msg})
@@ -742,13 +768,14 @@ def handle_turbo_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
         return 0
 
     if cmd == "expect":
+        eff_timeout = resolve_timeout_arg(args.timeout, config=config, default=10.0)
         passed, msg = client.expect(
             args.device,
             args.target,
             gone=args.gone,
             contains=args.contains,
             value=args.value,
-            wait_seconds=args.timeout,
+            wait_seconds=eff_timeout,
         )
         if args.json:
             _print_json({"ok": passed, "passed": passed, "device": args.device, "message": msg})
@@ -830,7 +857,13 @@ def handle_turbo_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
         elif sub == "stop":
             msg = client.serve_stop()
         elif sub == "link":
-            msg = client.serve_link(device=args.device, control=args.control, ttl=args.ttl)
+            eff_device = resolve_option(
+                args.device,
+                env_var="SIMBOX_DEVICE",
+                config_value=config.device if config is not None else None,
+                default=None,
+            )
+            msg = client.serve_link(device=eff_device, control=args.control, ttl=args.ttl)
         else:
             raise SimboxError(f"Unhandled serve subcommand: {sub!r}")
         if args.json:
@@ -932,11 +965,12 @@ def handle_turbo_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
                 print(format_app_cache_diff(diff))
             return 0
         if sub == "install":
+            eff_timeout = resolve_timeout_arg(args.timeout, config=config, default=300.0)
             res = client.install_app_smart(
                 args.device,
                 _require_path(args.app_path, "app_path", err_cls=IphoneBridgeError),
                 if_changed=args.if_changed,
-                timeout=args.timeout,
+                timeout=eff_timeout,
             )
             if args.json:
                 _print_json({**res, "ok": True})

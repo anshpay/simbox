@@ -11,6 +11,9 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_ROOT = REPO_ROOT / "src" / "simbox"
 
+# Documented shared internal modules (ARCHITECTURE.md Layer 0) whose public APIs may be imported.
+_ALLOWED_INTERNAL_MODULES: frozenset[str] = frozenset({"simbox._png"})
+
 
 def _module_name_for_path(path: Path) -> str:
     rel = path.relative_to(REPO_ROOT / "src").with_suffix("")
@@ -25,6 +28,139 @@ def _top_domain(module_name: str) -> str:
     if len(parts) <= 1:
         return parts[0]
     return ".".join(parts[:2])
+
+
+def _is_private_segment(name: str) -> bool:
+    is_dunder = len(name) > 4 and name.startswith("__") and name.endswith("__")
+    return name.startswith("_") and not is_dunder
+
+
+def _resolve_import_from(
+    current_mod: str,
+    is_package_init: bool,
+    node: ast.ImportFrom,
+) -> tuple[str | None, list[str]]:
+    """Resolve an ``ast.ImportFrom`` (absolute or relative) to ``(base_mod, targets)``.
+
+    ``base_mod`` is the resolved dotted module path after ``from``, or ``None`` if a
+    relative import ascends past the top-level package. ``targets`` lists the resolved
+    module/member paths referenced by the import (including ``base_mod.<alias>`` for
+    each non-wildcard alias so ``from . import sibling`` and ``from simbox import vm``
+    resolve to concrete submodules).
+    """
+    if node.level == 0:
+        base_mod = node.module
+    else:
+        pkg_parts = current_mod.split(".") if is_package_init else current_mod.split(".")[:-1]
+        up = node.level - 1
+        if up >= len(pkg_parts):
+            return None, []
+        anchor = pkg_parts[: len(pkg_parts) - up]
+        base_mod = ".".join([*anchor, node.module]) if node.module else ".".join(anchor)
+
+    if not base_mod:
+        return None, []
+
+    targets: list[str] = []
+    if node.module:
+        targets.append(base_mod)
+    for alias in node.names:
+        if alias.name != "*":
+            targets.append(f"{base_mod}.{alias.name}")
+    if not targets:
+        targets.append(base_mod)
+    return base_mod, targets
+
+
+def _find_private_imports_in_tree(
+    tree: ast.AST,
+    current_mod: str,
+    is_package_init: bool,
+    display_path: str,
+) -> list[str]:
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                name = alias.name
+                if not (name == "simbox" or name.startswith("simbox.")):
+                    continue
+                if name not in _ALLOWED_INTERNAL_MODULES and any(
+                    _is_private_segment(seg) for seg in name.split(".")
+                ):
+                    violations.append(f"{display_path}:{node.lineno} imports {name}")
+        elif isinstance(node, ast.ImportFrom):
+            base_mod, _targets = _resolve_import_from(current_mod, is_package_init, node)
+            if base_mod is None or not (base_mod == "simbox" or base_mod.startswith("simbox.")):
+                continue
+            has_private_mod = base_mod not in _ALLOWED_INTERNAL_MODULES and any(
+                _is_private_segment(seg) for seg in base_mod.split(".")
+            )
+            if has_private_mod:
+                for alias in node.names:
+                    violations.append(
+                        f"{display_path}:{node.lineno} imports {base_mod}.{alias.name}"
+                    )
+                continue
+            for alias in node.names:
+                full_member = f"{base_mod}.{alias.name}"
+                if full_member in _ALLOWED_INTERNAL_MODULES:
+                    continue
+                if _is_private_segment(alias.name):
+                    violations.append(f"{display_path}:{node.lineno} imports {full_member}")
+    return violations
+
+
+def _build_import_graphs(
+    entries: list[tuple[str, bool, ast.AST]],
+) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+    mod_graph: dict[str, set[str]] = {}
+    pkg_graph: dict[str, set[str]] = {}
+    all_mods: set[str] = {mod for mod, _, _ in entries}
+
+    def _record_edge(src_mod: str, src_pkg: str, target: str) -> None:
+        if target != "simbox" and not target.startswith("simbox."):
+            return
+        if target in all_mods:
+            mod_graph[src_mod].add(target)
+        target_pkg = _top_domain(target)
+        if target_pkg != src_pkg:
+            pkg_graph[src_pkg].add(target_pkg)
+
+    for mod, is_pkg_init, tree in entries:
+        mod_graph.setdefault(mod, set())
+        pkg = _top_domain(mod)
+        pkg_graph.setdefault(pkg, set())
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    _record_edge(mod, pkg, alias.name)
+            elif isinstance(node, ast.ImportFrom):
+                base_mod, targets = _resolve_import_from(mod, is_pkg_init, node)
+                if base_mod is None:
+                    continue
+                if node.module:
+                    _record_edge(mod, pkg, base_mod)
+                    for target in targets:
+                        if target == base_mod:
+                            continue
+                        if target in all_mods or (
+                            base_mod not in all_mods and base_mod != "simbox"
+                        ):
+                            _record_edge(mod, pkg, target)
+                else:
+                    # `from . import a, CONST`: submodules resolve to `base_mod.a`;
+                    # symbols from the package `__init__.py` resolve to `base_mod`.
+                    for target in targets:
+                        if target in all_mods:
+                            _record_edge(mod, pkg, target)
+                        elif base_mod in all_mods:
+                            _record_edge(mod, pkg, base_mod)
+                        else:
+                            _record_edge(mod, pkg, target)
+
+    return mod_graph, pkg_graph
 
 
 def _find_cycles(graph: dict[str, set[str]]) -> list[list[str]]:
@@ -73,53 +209,176 @@ class TestArchitectureGuardrails:
     def test_no_cross_module_private_imports_in_src(self) -> None:
         violations: list[str] = []
         for py_file in sorted(SRC_ROOT.rglob("*.py")):
+            mod = _module_name_for_path(py_file)
+            is_pkg_init = py_file.name == "__init__.py"
             tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-            for node in ast.walk(tree):
-                if isinstance(node, ast.ImportFrom) and node.module:
-                    if not node.module.startswith("simbox"):
-                        continue
-                    for alias in node.names:
-                        name = alias.name
-                        is_dunder = name.startswith("__") and name.endswith("__")
-                        if name.startswith("_") and not is_dunder:
-                            violations.append(
-                                f"{py_file.relative_to(REPO_ROOT)}:{node.lineno} "
-                                f"imports {node.module}.{name}"
-                            )
+            violations.extend(
+                _find_private_imports_in_tree(
+                    tree,
+                    mod,
+                    is_pkg_init,
+                    str(py_file.relative_to(REPO_ROOT)),
+                )
+            )
         assert violations == [], f"Cross-module private imports found: {violations}"
 
     def test_no_circular_package_or_module_imports(self) -> None:
-        mod_graph: dict[str, set[str]] = {}
-        pkg_graph: dict[str, set[str]] = {}
-        all_mods: set[str] = set()
-        py_files = sorted(SRC_ROOT.rglob("*.py"))
-        for py_file in py_files:
-            all_mods.add(_module_name_for_path(py_file))
-
-        for py_file in py_files:
+        entries: list[tuple[str, bool, ast.AST]] = []
+        for py_file in sorted(SRC_ROOT.rglob("*.py")):
             mod = _module_name_for_path(py_file)
-            mod_graph.setdefault(mod, set())
-            pkg = _top_domain(mod)
-            pkg_graph.setdefault(pkg, set())
-
+            is_pkg_init = py_file.name == "__init__.py"
             tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-            for node in ast.walk(tree):
-                targets: list[str] = []
-                if isinstance(node, ast.Import):
-                    targets.extend(alias.name for alias in node.names)
-                elif isinstance(node, ast.ImportFrom) and node.module:
-                    targets.append(node.module)
-                for target in targets:
-                    if not target.startswith("simbox."):
-                        continue
-                    if target in all_mods:
-                        mod_graph[mod].add(target)
-                    target_pkg = _top_domain(target)
-                    if target_pkg != pkg:
-                        pkg_graph[pkg].add(target_pkg)
+            entries.append((mod, is_pkg_init, tree))
 
+        mod_graph, pkg_graph = _build_import_graphs(entries)
         assert _find_cycles(mod_graph) == [], f"Module import cycles: {_find_cycles(mod_graph)}"
         assert _find_cycles(pkg_graph) == [], f"Package DAG cycles: {_find_cycles(pkg_graph)}"
+
+    def test_resolve_import_from_handles_relative_and_package_init(self) -> None:
+        def _parse_from(src: str) -> ast.ImportFrom:
+            stmt = ast.parse(src).body[0]
+            assert isinstance(stmt, ast.ImportFrom)
+            return stmt
+
+        # Regular module: simbox.cli.app (package is simbox.cli)
+        assert _resolve_import_from(
+            "simbox.cli.app", False, _parse_from("from ._foo import bar")
+        ) == (
+            "simbox.cli._foo",
+            ["simbox.cli._foo", "simbox.cli._foo.bar"],
+        )
+        assert _resolve_import_from("simbox.cli.app", False, _parse_from("from . import _foo")) == (
+            "simbox.cli",
+            ["simbox.cli._foo"],
+        )
+        assert _resolve_import_from(
+            "simbox.cli.app", False, _parse_from("from ..vm import VmManager")
+        ) == (
+            "simbox.vm",
+            ["simbox.vm", "simbox.vm.VmManager"],
+        )
+        assert _resolve_import_from(
+            "simbox.cli.app", False, _parse_from("from .. import config")
+        ) == (
+            "simbox",
+            ["simbox.config"],
+        )
+        # Package __init__.py: simbox.cli (package is simbox.cli itself)
+        assert _resolve_import_from("simbox.cli", True, _parse_from("from . import app")) == (
+            "simbox.cli",
+            ["simbox.cli.app"],
+        )
+        assert _resolve_import_from("simbox.cli", True, _parse_from("from ._secret import x")) == (
+            "simbox.cli._secret",
+            ["simbox.cli._secret", "simbox.cli._secret.x"],
+        )
+        assert _resolve_import_from(
+            "simbox.cli", True, _parse_from("from ..vm import VmManager")
+        ) == (
+            "simbox.vm",
+            ["simbox.vm", "simbox.vm.VmManager"],
+        )
+        # Relative import escaping past top-level package returns (None, []).
+        assert _resolve_import_from(
+            "simbox.cli.app", False, _parse_from("from ... import oops")
+        ) == (
+            None,
+            [],
+        )
+        # Wildcard import preserves base module without bogus '.*'.
+        assert _resolve_import_from(
+            "simbox.cli.app", False, _parse_from("from .common import *")
+        ) == (
+            "simbox.cli.common",
+            ["simbox.cli.common"],
+        )
+
+    def test_private_import_check_catches_relative_loopholes(self) -> None:
+        bad_src = (
+            "from ._foo import bar\n"
+            "from . import _foo\n"
+            "from .common import _secret\n"
+            "from ..vm import _private_vm\n"
+            "from simbox._png import _private_png\n"
+            "import simbox.cli._hidden\n"
+            "from simbox import __, ___\n"
+        )
+        violations = _find_private_imports_in_tree(
+            ast.parse(bad_src), "simbox.cli.app", False, "src/simbox/cli/app.py"
+        )
+        assert len(violations) == 8
+        assert any("simbox.cli._foo.bar" in v for v in violations)
+        assert any("simbox.cli._foo" in v and not v.endswith(".bar") for v in violations)
+        assert any("simbox.cli.common._secret" in v for v in violations)
+        assert any("simbox.vm._private_vm" in v for v in violations)
+        assert any("simbox._png._private_png" in v for v in violations)
+        assert any("simbox.cli._hidden" in v for v in violations)
+        assert any("simbox.__" in v and not v.endswith("___") for v in violations)
+        assert any("simbox.___" in v for v in violations)
+
+        good_src = (
+            "from . import common\n"
+            "from .common import __all__, print_json\n"
+            "from simbox._png import validate_png_file\n"
+            "from simbox import _png\n"
+        )
+        assert (
+            _find_private_imports_in_tree(
+                ast.parse(good_src), "simbox.cli.app", False, "src/simbox/cli/app.py"
+            )
+            == []
+        )
+        assert (
+            _find_private_imports_in_tree(
+                ast.parse("from . import _png\n"), "simbox.iphone", False, "src/simbox/iphone.py"
+            )
+            == []
+        )
+
+    def test_cycle_check_catches_relative_module_and_package_cycles(self) -> None:
+        # 1. Sibling relative module cycle via `from . import b` and `from .a import x`.
+        mod_graph, pkg_graph = _build_import_graphs(
+            [
+                ("simbox.pkg.a", False, ast.parse("from . import b\n")),
+                ("simbox.pkg.b", False, ast.parse("from .a import x\n")),
+            ]
+        )
+        assert _find_cycles(mod_graph) == [["simbox.pkg.a", "simbox.pkg.b", "simbox.pkg.a"]]
+        assert _find_cycles(pkg_graph) == []
+
+        # 2. Package __init__.py cycle via `from .a import x` and `from . import CONST`.
+        init_mod_graph, _ = _build_import_graphs(
+            [
+                ("simbox.pkg", True, ast.parse("from .a import x\n")),
+                ("simbox.pkg.a", False, ast.parse("from . import CONST\n")),
+            ]
+        )
+        assert _find_cycles(init_mod_graph) == [["simbox.pkg", "simbox.pkg.a", "simbox.pkg"]]
+
+        # 3. Cross-package relative DAG cycle via `from ..beta import y` and `from .. import alpha`.
+        _, cross_pkg_graph = _build_import_graphs(
+            [
+                ("simbox.alpha.mod", False, ast.parse("from ..beta import y\n")),
+                ("simbox.beta.mod", False, ast.parse("from .. import alpha\n")),
+                ("simbox.alpha", True, ast.parse("")),
+                ("simbox.beta", True, ast.parse("")),
+            ]
+        )
+        assert _find_cycles(cross_pkg_graph) == [["simbox.alpha", "simbox.beta", "simbox.alpha"]]
+
+        # 4. Root `simbox` (__init__.py) cycle is caught, and `from simbox import get_version`
+        # records an edge to `simbox` without fabricating a phantom `simbox.get_version` package.
+        root_mod_graph, root_pkg_graph = _build_import_graphs(
+            [
+                ("simbox", True, ast.parse("from .cli import main\n")),
+                ("simbox.cli", True, ast.parse("from simbox import get_version\n")),
+                ("simbox.cli.app", False, ast.parse("from simbox import get_version\n")),
+            ]
+        )
+        assert _find_cycles(root_mod_graph) == [["simbox", "simbox.cli", "simbox"]]
+        assert _find_cycles(root_pkg_graph) == [["simbox", "simbox.cli", "simbox"]]
+        assert root_pkg_graph["simbox.cli"] == {"simbox"}
+        assert "simbox.get_version" not in root_pkg_graph["simbox.cli"]
 
     def test_py_typed_marker_and_guest_scripts_compat32(self) -> None:
         assert (SRC_ROOT / "py.typed").is_file()

@@ -9,7 +9,7 @@ import json
 import sys
 from collections.abc import Iterator
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, overload
 
 from simbox.errors import HostCheckError, SimboxError, SshError, VmError
 from simbox.paths import SimboxPaths
@@ -211,6 +211,24 @@ def resolve_vm_name_arg(
     return resolved
 
 
+@overload
+def resolve_timeout_arg(
+    cli_timeout: float | None,
+    *,
+    config: SimboxConfig | None = None,
+    default: float,
+) -> float: ...
+
+
+@overload
+def resolve_timeout_arg(
+    cli_timeout: float | None,
+    *,
+    config: SimboxConfig | None = None,
+    default: None = None,
+) -> float | None: ...
+
+
 def resolve_timeout_arg(
     cli_timeout: float | None,
     *,
@@ -219,9 +237,13 @@ def resolve_timeout_arg(
 ) -> float | None:
     """Resolve a timeout via CLI > SIMBOX_TIMEOUT > config.toml > default."""
     from simbox.config import parse_timeout_env, resolve_option
+    from simbox.core.validate import validate_positive_timeout
+
+    if cli_timeout is not None:
+        return validate_positive_timeout(cli_timeout, "--timeout", error_cls=SimboxError)
 
     return resolve_option(
-        cli_timeout,
+        None,
         env_var="SIMBOX_TIMEOUT",
         config_value=config.timeout if config is not None else None,
         default=default,

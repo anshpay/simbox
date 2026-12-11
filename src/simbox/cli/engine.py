@@ -98,11 +98,20 @@ def register_engine_parsers(
     )
 
 
+def _observed_release_ref(status: Any) -> str | None:
+    """Return the first non-blank string release tag or version recorded on a status object."""
+    for attr in ("tag", "version"):
+        val = getattr(status, attr, None)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
+
 def _check_reims_status_compat(status: Any) -> None:
     """Emit release-tag drift warning only for prebuilt release installs (not --from-source)."""
     if getattr(status, "source", None) == "source":
         return
-    check_upstream_compatibility("reims-vgpu", status.tag or status.version)
+    check_upstream_compatibility("reims-vgpu", _observed_release_ref(status))
 
 
 def handle_engine_command(
@@ -116,7 +125,7 @@ def handle_engine_command(
     if args.engine_cmd == "status":
         if args.backend == "x86sim":
             x_status = resolve_attr("get_x86sim_status")(paths)
-            check_upstream_compatibility("x86sim", x_status.tag or x_status.version)
+            check_upstream_compatibility("x86sim", _observed_release_ref(x_status))
             if args.json:
                 print_json(x_status.to_dict())
             else:
@@ -126,7 +135,7 @@ def handle_engine_command(
             reims_status = resolve_attr("get_engine_status")(paths)
             x_status = resolve_attr("get_x86sim_status")(paths)
             _check_reims_status_compat(reims_status)
-            check_upstream_compatibility("x86sim", x_status.tag or x_status.version)
+            check_upstream_compatibility("x86sim", _observed_release_ref(x_status))
             if args.json:
                 print_json(
                     {
@@ -177,7 +186,7 @@ def handle_engine_command(
                 force=args.force,
                 include_prerelease=args.prerelease,
             )
-            check_upstream_compatibility("x86sim", x_status.tag or x_status.version)
+            check_upstream_compatibility("x86sim", _observed_release_ref(x_status))
             if args.json:
                 print_json(x_status.to_dict())
             else:
@@ -238,7 +247,7 @@ def handle_engine_command(
                 force=args.force,
                 include_prerelease=args.prerelease,
             )
-            check_upstream_compatibility("reims-vgpu", status.tag or status.version)
+            _check_reims_status_compat(status)
         if args.json:
             print_json(status.to_dict())
         else:

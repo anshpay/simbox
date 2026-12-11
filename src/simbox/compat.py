@@ -35,15 +35,15 @@ UPSTREAM_COMPAT_BASELINES: dict[str, UpstreamBaseline] = {
     "x86sim": UpstreamBaseline(
         engine="x86sim",
         repo="x86sim/x86sim",
-        verified_tag="v0.12.6",
-        verified_version="0.12.6",
+        verified_tag="v0.12.9",
+        verified_version="0.12.9",
         notes="Verified zero-VM Apple 27.2 Simulator CLI & JSON schema baseline.",
     ),
     "reims-vgpu": UpstreamBaseline(
         engine="reims-vgpu",
         repo="steelbrain/reims-vgpu",
-        verified_tag="v0.4.0",
-        verified_version="0.4.0",
+        verified_tag="2026-12-07.abc5591",
+        verified_version="2026-12-07.abc5591",
         notes="Verified reims-ctl, QEMU/QMP, and Ambrosia vmapple baseline.",
     ),
 }
@@ -86,17 +86,25 @@ def check_upstream_compatibility(
     baseline, or ``None`` when matching or unknown.
     """
     baseline = get_upstream_baseline(engine)
-    if baseline is None:
+    if baseline is None or not isinstance(version_or_tag, str):
         return None
     observed = normalize_version_tag(version_or_tag)
     if observed is None:
         return None
-    expected = normalize_version_tag(baseline.verified_version)
-    if observed == expected:
+    expected_refs = {
+        ref
+        for ref in (
+            normalize_version_tag(baseline.verified_tag),
+            normalize_version_tag(baseline.verified_version),
+        )
+        if ref is not None
+    }
+    if observed in expected_refs:
         return None
 
+    display_ref = version_or_tag.strip()
     warning_msg = (
-        f"Upstream {baseline.engine} release {version_or_tag!r} differs from simbox's "
+        f"Upstream {baseline.engine} release {display_ref!r} differs from simbox's "
         f"verified compatibility baseline ({baseline.verified_tag}); "
         "CLI flags or JSON schemas may differ. Pin with '--tag "
         f"{baseline.verified_tag}' if you hit regressions."

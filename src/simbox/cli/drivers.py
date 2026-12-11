@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import argparse
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from simbox.cli.common import optional_cli_path, print_json, require_cli_path, resolve_attr
 from simbox.cli.formatting import format_driver_artifacts, format_driver_manifest
 from simbox.errors import DriverError, SimboxError
 from simbox.paths import SimboxPaths
+
+if TYPE_CHECKING:
+    from simbox.config import SimboxConfig
 
 
 def register_drivers_parsers(
@@ -49,7 +52,13 @@ def register_drivers_parsers(
     )
 
 
-def handle_drivers_command(paths: SimboxPaths, args: argparse.Namespace) -> int:
+def handle_drivers_command(
+    paths: SimboxPaths,
+    args: argparse.Namespace,
+    *,
+    config: SimboxConfig | None = None,
+) -> int:
+    _ = config
     if args.drivers_cmd == "inspect":
         reims_src = optional_cli_path(args.reims_src, "--reims-src", err_cls=DriverError)
         src_dir = resolve_attr("resolve_reims_source_dir")(paths, reims_src)

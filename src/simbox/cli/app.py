@@ -126,21 +126,20 @@ def _handle_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
         return handle_profiles_command(args)
 
     paths = SimboxPaths()
-
-    if args.command == "host":
-        return handle_host_command(paths, args)
-
-    if args.command == "turbo":
-        return handle_turbo_command(paths, args)
-
-    if args.command == "dev":
-        return handle_dev_command(paths, args)
-
-    if args.command == "drivers":
-        return handle_drivers_command(paths, args)
-
     config = load_config()
     structured = _use_structured_exit_codes()
+
+    if args.command == "host":
+        return handle_host_command(paths, args, config=config)
+
+    if args.command == "turbo":
+        return handle_turbo_command(paths, args, config=config)
+
+    if args.command == "dev":
+        return handle_dev_command(paths, args, config=config)
+
+    if args.command == "drivers":
+        return handle_drivers_command(paths, args, config=config)
 
     if args.command == "doctor":
         rc = handle_doctor_command(paths, args, config=config)
