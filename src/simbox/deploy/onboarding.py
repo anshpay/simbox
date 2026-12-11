@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import fcntl
 import http.client
 import ipaddress
@@ -61,22 +62,48 @@ _SOCKET_READ_TIMEOUT = 60.0
 _NATIVE_STATE_CACHE_TTL = 2.5
 _STAGE_LOCK_NAME = ".simbox-stage.lock"
 _STAGE_ROOT_LOCK_NAME = ".simbox-stage-root.lock"
+_STAGE_ROOT_LOCK_TIMEOUT = 5.0
+_STAGE_CLEANUP_LOCK_TIMEOUT = 2.0
+_STAGE_LOCK_POLL_SECONDS = 0.02
 _STAGE_PREFIXES = ("xcode-upload-", "xcode-url-", "xcode-boot-")
 
 
-def _acquire_stage_root_lock(tmp_root: Path) -> int:
-    """Acquire blocking exclusive advisory lock serializing stage creation and startup cleanup."""
+def _acquire_stage_root_lock(
+    tmp_root: Path,
+    *,
+    timeout: float = _STAGE_ROOT_LOCK_TIMEOUT,
+    stop_event: threading.Event | None = None,
+) -> int:
+    """Acquire exclusive advisory root lock using bounded non-blocking retries + shutdown check."""
     tmp_root.mkdir(parents=True, exist_ok=True)
     lock_path = tmp_root / _STAGE_ROOT_LOCK_NAME
     flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
     fd = os.open(lock_path, flags, 0o600)
+    deadline = time.monotonic() + max(0.0, timeout)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                raise HostCheckError("Staging cancelled during server shutdown")
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fd
+            except BlockingIOError:
+                pass
+            except OSError as exc:
+                if exc.errno not in {errno.EAGAIN, errno.EWOULDBLOCK}:
+                    raise
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError(f"Timed out waiting for staging root lock at {lock_path}")
+            if stop_event is not None:
+                if stop_event.wait(timeout=min(_STAGE_LOCK_POLL_SECONDS, rem)):
+                    raise HostCheckError("Staging cancelled during server shutdown")
+            else:
+                time.sleep(min(_STAGE_LOCK_POLL_SECONDS, rem))
     except BaseException:
         with contextlib.suppress(OSError):
             os.close(fd)
         raise
-    return fd
 
 
 def acquire_stage_lock(stage_dir: Path) -> int:
@@ -93,9 +120,25 @@ def acquire_stage_lock(stage_dir: Path) -> int:
     return fd
 
 
-def create_locked_stage_dir(tmp_root: Path, prefix: str) -> tuple[Path, int]:
+def create_locked_stage_dir(
+    tmp_root: Path,
+    prefix: str,
+    *,
+    timeout: float = _STAGE_ROOT_LOCK_TIMEOUT,
+    stop_event: threading.Event | None = None,
+) -> tuple[Path, int]:
     """Create a staging directory and acquire its stage lock atomically under the root lock."""
-    root_lock_fd = _acquire_stage_root_lock(tmp_root)
+    try:
+        root_lock_fd = _acquire_stage_root_lock(
+            tmp_root,
+            timeout=timeout,
+            stop_event=stop_event,
+        )
+    except TimeoutError as exc:
+        raise HostCheckError(
+            f"Staging directory lock busy at {tmp_root}",
+            hint="Retry once concurrent startup cleanup finishes.",
+        ) from exc
     stage_dir: Path | None = None
     try:
         stage_dir = Path(tempfile.mkdtemp(prefix=prefix, dir=tmp_root))
@@ -119,16 +162,22 @@ def release_stage_lock(fd: int | None) -> None:
         os.close(fd)
 
 
-def cleanup_abandoned_staging_dirs(paths: SimboxPaths) -> int:
+def cleanup_abandoned_staging_dirs(
+    paths: SimboxPaths,
+    *,
+    timeout: float = _STAGE_CLEANUP_LOCK_TIMEOUT,
+) -> int:
     """Reclaim abandoned BYO staging dirs under ``SIMBOX_HOME/tmp`` not locked by a live process."""
     tmp_root = paths.home / "tmp"
     if not tmp_root.is_dir():
         return 0
     try:
-        root_lock_fd = _acquire_stage_root_lock(tmp_root)
-    except OSError:
+        root_lock_fd = _acquire_stage_root_lock(tmp_root, timeout=timeout)
+    except (OSError, TimeoutError):
+        # Defer cleanup rather than blocking startup or deleting without the root lock.
         return 0
-    removed = 0
+
+    claimed: list[tuple[Path, int]] = []
     try:
         try:
             entries = list(tmp_root.iterdir())
@@ -158,15 +207,24 @@ def cleanup_abandoned_staging_dirs(paths: SimboxPaths) -> int:
                     with contextlib.suppress(OSError):
                         os.close(fd)
                 continue
-            try:
-                shutil.rmtree(entry, ignore_errors=True)
-                if not os.path.lexists(entry):
-                    removed += 1
-            finally:
-                release_stage_lock(fd)
-        return removed
+            claimed.append((entry, fd))
+    except BaseException:
+        for _entry, fd in claimed:
+            release_stage_lock(fd)
+        raise
     finally:
+        # Release the root lock BEFORE recursive rmtree so slow disk I/O never stalls creators.
         release_stage_lock(root_lock_fd)
+
+    removed = 0
+    for entry, fd in claimed:
+        try:
+            shutil.rmtree(entry, ignore_errors=True)
+            if not os.path.lexists(entry):
+                removed += 1
+        finally:
+            release_stage_lock(fd)
+    return removed
 
 
 def ensure_runtime_dirs(paths: SimboxPaths) -> None:
@@ -926,7 +984,11 @@ class OnboardingManager:
 
         def _work() -> dict[str, Any]:
             tmp_root = self.paths.home / "tmp"
-            stage_dir, stage_lock_fd = create_locked_stage_dir(tmp_root, "xcode-url-")
+            stage_dir, stage_lock_fd = create_locked_stage_dir(
+                tmp_root,
+                "xcode-url-",
+                stop_event=self.stop_event,
+            )
             try:
                 archive_path = download_user_xcode_url(
                     url,
@@ -1110,7 +1172,11 @@ class OnboardingManager:
                 if "Apple's simulator parts" in readiness.missing_assets:
                     if self.config.xcode_url:
                         tmp_root = self.paths.home / "tmp"
-                        stage_dir, stage_lock_fd = create_locked_stage_dir(tmp_root, "xcode-boot-")
+                        stage_dir, stage_lock_fd = create_locked_stage_dir(
+                            tmp_root,
+                            "xcode-boot-",
+                            stop_event=self.stop_event,
+                        )
                         try:
                             archive_path = download_user_xcode_url(
                                 self.config.xcode_url,

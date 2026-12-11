@@ -33,6 +33,7 @@ from simbox.core.validate import has_control_chars, strict_json_loads
 from simbox.deploy.models import (
     DeployConfig,
     is_ipv6_host,
+    normalize_trusted_proxy_network,
     validate_auth_token,
     validate_xcode_upload_filename,
 )
@@ -373,7 +374,7 @@ class SimboxDeployServer(http.server.ThreadingHTTPServer):
         self.manager = manager
         self.auth = _AuthManager(auth_token)
         self.trusted_proxy_networks = tuple(
-            ipaddress.ip_network(cidr, strict=False) for cidr in config.trusted_proxies
+            normalize_trusted_proxy_network(cidr) for cidr in config.trusted_proxies
         )
         self._conn_semaphore = threading.BoundedSemaphore(_MAX_CONCURRENT_REQUESTS)
         self._ws_semaphore = threading.BoundedSemaphore(_MAX_CONCURRENT_WEBSOCKETS)
@@ -1228,7 +1229,11 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
                     f"({declared_len / (1024**2):.1f} MiB + 1 GiB headroom required)"
                 )
 
-            stage_dir, stage_lock_fd = create_locked_stage_dir(tmp_root, "xcode-upload-")
+            stage_dir, stage_lock_fd = create_locked_stage_dir(
+                tmp_root,
+                "xcode-upload-",
+                stop_event=self.server.manager.stop_event,
+            )
             staged_file = stage_dir / f"upload{suffix}"
             fd = os.open(staged_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
             received = 0

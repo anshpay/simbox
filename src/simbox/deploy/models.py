@@ -250,6 +250,20 @@ def validate_xcode_upload_filename(filename: str) -> str:
 _IPV4_MAPPED_V6_NET = ipaddress.IPv6Network("::ffff:0:0/96")
 
 
+def normalize_trusted_proxy_network(
+    raw: str,
+) -> ipaddress.IPv4Network | ipaddress.IPv6Network:
+    """Parse an IP/CIDR and normalize IPv4-mapped IPv6 subnets (``::ffff:0:0/96``) to IPv4."""
+    net: ipaddress.IPv4Network | ipaddress.IPv6Network = ipaddress.ip_network(
+        raw.strip(), strict=False
+    )
+    if isinstance(net, ipaddress.IPv6Network) and net.subnet_of(_IPV4_MAPPED_V6_NET):
+        mapped_addr = net.network_address.ipv4_mapped
+        if mapped_addr is not None:
+            return ipaddress.IPv4Network((mapped_addr, net.prefixlen - 96), strict=False)
+    return net
+
+
 def parse_trusted_proxies(raw: str | None) -> tuple[str, ...]:
     """Parse a comma-separated list of trusted proxy IPs or CIDRs."""
     if raw is None or not raw.strip():
@@ -262,18 +276,12 @@ def parse_trusted_proxies(raw: str | None) -> tuple[str, ...]:
         if not token:
             continue
         try:
-            net: ipaddress.IPv4Network | ipaddress.IPv6Network = ipaddress.ip_network(
-                token, strict=False
-            )
+            net = normalize_trusted_proxy_network(token)
         except ValueError as exc:
             raise HostCheckError(
                 f"Invalid entry in SIMBOX_TRUSTED_PROXIES: {token!r}",
                 hint="Use comma-separated IP addresses or CIDRs (e.g. '127.0.0.1,::1,10.0.0.0/8').",
             ) from exc
-        if isinstance(net, ipaddress.IPv6Network) and net.subnet_of(_IPV4_MAPPED_V6_NET):
-            mapped_addr = net.network_address.ipv4_mapped
-            if mapped_addr is not None:
-                net = ipaddress.IPv4Network((mapped_addr, net.prefixlen - 96), strict=False)
         normalized = str(net)
         if normalized not in out:
             out.append(normalized)

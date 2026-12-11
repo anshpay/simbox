@@ -6,6 +6,7 @@ import contextlib
 import http.client
 import http.server
 import json
+import os
 import re
 import socket
 import stat
@@ -919,9 +920,14 @@ class TestDeployHttpServer:
                         ).encode("ascii")
                     )
                     self.wfile.flush()
-                    data = self.connection.recv(64)
+                    data = bytearray()
+                    while len(data) < 4:
+                        chunk = self.connection.recv(4 - len(data))
+                        if not chunk:
+                            break
+                        data.extend(chunk)
                     if data:
-                        self.connection.sendall(b"echo:" + data)
+                        self.connection.sendall(b"echo:" + bytes(data))
                     self.close_connection = True
                     return
 
@@ -1687,25 +1693,48 @@ class TestDeployHttpServer:
             assert removed == 1
             assert not abandoned.exists()
             assert live.exists()
+
+            # When the staging-root lock is busy, cleanup defers promptly without deleting.
+            deferred = tmp_root / "xcode-upload-deferred"
+            deferred.mkdir()
+            root_fd = os.open(
+                tmp_root / ".simbox-stage-root.lock",
+                os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC,
+                0o600,
+            )
+            try:
+                import fcntl
+
+                fcntl.flock(root_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                assert cleanup_abandoned_staging_dirs(paths, timeout=0.05) == 0
+                assert deferred.exists()
+            finally:
+                release_stage_lock(root_fd)
+            assert cleanup_abandoned_staging_dirs(paths) == 1
+            assert not deferred.exists()
         finally:
             release_stage_lock(live_lock_fd)
 
         # 2. Trusted proxy XFF isolates per-client rate limiting without locking out other users.
         tok = "trusted-proxy-secret-token-12345"
-        from dataclasses import replace
 
-        cfg = replace(
-            DeployConfig.from_env_and_args(
-                env={
-                    "SIMBOX_AUTH_TOKEN": tok,
-                    "SIMBOX_TRUSTED_PROXIES": "::ffff:127.0.0.0/120,::1,::ffff:192.0.2.0/120",
-                },
-                host="127.0.0.1",
-            ),
+        cfg = DeployConfig(
+            host="127.0.0.1",
             port=0,
+            upstream_port=18997,
+            auth_token=tok,
+            trusted_proxies=("::ffff:127.0.0.0/120", "::1", "::ffff:192.0.2.0/120"),
         )
-        assert "127.0.0.0/24" in cfg.trusted_proxies
-        assert "192.0.2.0/24" in cfg.trusted_proxies
+        # Also verify from_env_and_args normalizes IPv4-mapped CIDRs cleanly.
+        env_cfg = DeployConfig.from_env_and_args(
+            env={
+                "SIMBOX_AUTH_TOKEN": tok,
+                "SIMBOX_TRUSTED_PROXIES": "::ffff:127.0.0.0/120,::1,::ffff:192.0.2.0/120",
+            },
+            host="127.0.0.1",
+        )
+        assert "127.0.0.0/24" in env_cfg.trusted_proxies
+        assert "192.0.2.0/24" in env_cfg.trusted_proxies
         with patch(
             "simbox.deploy.onboarding.probe_host_capabilities",
             return_value=_make_fake_caps("native"),
