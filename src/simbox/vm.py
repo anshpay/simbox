@@ -143,7 +143,13 @@ def _validate_cli_path(path: Path, field_name: str) -> str:
     raw = str(path)
     if not raw or raw.startswith("-") or _has_control_chars(raw):
         raise VmError(f"Invalid {field_name} path: {raw!r}")
-    expanded = str(Path(raw).expanduser())
+    try:
+        expanded = str(Path(raw).expanduser())
+    except (RuntimeError, OSError) as exc:
+        raise VmError(
+            f"Invalid {field_name} path: {raw!r}",
+            hint=f"The path could not be expanded: {exc}",
+        ) from exc
     if not expanded or expanded.startswith("-") or _has_control_chars(expanded):
         raise VmError(f"Invalid {field_name} path: {expanded!r}")
     return expanded

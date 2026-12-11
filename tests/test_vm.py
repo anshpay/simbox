@@ -201,6 +201,38 @@ class TestBuildCreateArgv:
             "2224",
         ]
 
+    def test_tilde_paths_expand_and_unexpandable_paths_raise_structured_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        profile = get_profile("macos27-x64-hybrid")
+        ctl = Path("/bin/reims-ctl")
+
+        monkeypatch.setenv("HOME", str(tmp_path))
+        argv = build_create_argv(
+            ctl,
+            "tilde-vm",
+            profile,
+            disk=Path("~/mac27.qcow2"),
+            opencore=Path("~/OpenCore.qcow2"),
+        )
+        assert argv[:6] == [
+            "/bin/reims-ctl",
+            "create",
+            "tilde-vm",
+            "--disk",
+            str(tmp_path / "mac27.qcow2"),
+            "--opencore",
+        ]
+        assert argv[6] == str(tmp_path / "OpenCore.qcow2")
+
+        with pytest.raises(VmError, match="Invalid disk path"):
+            build_create_argv(
+                ctl,
+                "tilde-vm",
+                profile,
+                disk=Path("~simbox_no_such_user_9f3c1a/mac27.qcow2"),
+            )
+
     def test_rejects_mismatched_arch_flags_conflicts_and_option_injection(self) -> None:
         arm_profile = get_profile("macos27-arm64")
         x64_profile = get_profile("macos26-x64")
