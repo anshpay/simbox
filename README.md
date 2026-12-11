@@ -7,7 +7,7 @@ Built on top of [`x86sim`](https://github.com/x86sim/x86sim), [`reims-vgpu`](htt
 
 [![CI](https://github.com/anshpay/simbox/actions/workflows/ci.yml/badge.svg)](https://github.com/anshpay/simbox/actions/workflows/ci.yml)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-18181b?style=flat)](https://www.python.org/downloads/)
-[![License: MIT](https://img.shields.io/badge/license-MIT-2952ff?style=flat)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/license-MIT-2952ff?style=flat)](https://github.com/anshpay/simbox/blob/main/LICENSE)
 [![Linux](https://img.shields.io/badge/platform-Linux%20x86__64%20%7C%20ARM64-2c2c2e?style=flat)](#hardware-portability)
 
 <p>
@@ -15,18 +15,18 @@ Built on top of [`x86sim`](https://github.com/x86sim/x86sim), [`reims-vgpu`](htt
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="#quickstart">Quickstart</a> ·
   <a href="#architecture">Architecture</a> ·
-  <a href="#mac-free-apple-dev-loop">Mac-Free Dev Loop</a> ·
+  <a href="#mac-free-apple-dev-loop-simbox-dev--simbox-turbo">Mac-Free Dev Loop</a> ·
   <a href="#hardware-portability">Hardware Support</a> ·
-  <a href="docs/MULTI_PLATFORM_NATIVE_SPEED.md">Full Matrix</a>
+  <a href="https://github.com/anshpay/simbox/blob/main/docs/MULTI_PLATFORM_NATIVE_SPEED.md">Full Matrix</a>
 </p>
 
 <br />
 
 <table>
   <tr>
-    <td align="center" width="33%"><img src="docs/assets/boot-collapse.png" alt="simbox Boot Time Collapse" width="100%" /></td>
-    <td align="center" width="33%"><img src="docs/assets/benchmark-matrix.png" alt="simbox Multi-Platform Benchmarks" width="100%" /></td>
-    <td align="center" width="33%"><img src="docs/assets/memory-footprint.png" alt="simbox Zero-VM Memory Footprint" width="100%" /></td>
+    <td align="center" width="33%"><img src="https://raw.githubusercontent.com/anshpay/simbox/main/docs/assets/boot-collapse.png" alt="simbox Boot Time Collapse" width="100%" /></td>
+    <td align="center" width="33%"><img src="https://raw.githubusercontent.com/anshpay/simbox/main/docs/assets/benchmark-matrix.png" alt="simbox Multi-Platform Benchmarks" width="100%" /></td>
+    <td align="center" width="33%"><img src="https://raw.githubusercontent.com/anshpay/simbox/main/docs/assets/memory-footprint.png" alt="simbox Zero-VM Memory Footprint" width="100%" /></td>
   </tr>
 </table>
 
@@ -41,31 +41,31 @@ Every clip below was captured live at 1080p60 on a single `x86_64` Linux laptop 
 <table>
   <tr>
     <td align="center" width="50%">
-      <img src="docs/assets/demos/iphone-duo.gif" alt="Foldable iPhone Duo on Linux" width="100%" /><br />
+      <img src="https://raw.githubusercontent.com/anshpay/simbox/main/docs/assets/demos/iphone-duo.gif" alt="Foldable iPhone Duo on Linux" width="100%" /><br />
       <b>Foldable iPhone Duo (iOS 27.2 · 3D Hinge, Zero VM)</b>
     </td>
     <td align="center" width="50%">
-      <img src="docs/assets/demos/ios-iphone18max.gif" alt="iPhone 18 Pro Max iOS 27.2 on Linux" width="100%" /><br />
+      <img src="https://raw.githubusercontent.com/anshpay/simbox/main/docs/assets/demos/ios-iphone18max.gif" alt="iPhone 18 Pro Max iOS 27.2 on Linux" width="100%" /><br />
       <b>iPhone 18 Pro Max (iOS 27.2 · Face ID, 60fps Metal)</b>
     </td>
   </tr>
   <tr>
     <td align="center" width="50%">
-      <img src="docs/assets/demos/ipados-ipad-pro-m5.gif" alt="iPad Pro M5 iPadOS 27.2 on Linux" width="100%" /><br />
+      <img src="https://raw.githubusercontent.com/anshpay/simbox/main/docs/assets/demos/ipados-ipad-pro-m5.gif" alt="iPad Pro M5 iPadOS 27.2 on Linux" width="100%" /><br />
       <b>iPad Pro 13-inch M5 (iPadOS 27.2 · Landscape &amp; Trackpad)</b>
     </td>
     <td align="center" width="50%">
-      <img src="docs/assets/demos/watchos-watch-ultra-4.gif" alt="Apple Watch Ultra 4 watchOS 27.2 on Linux" width="100%" /><br />
+      <img src="https://raw.githubusercontent.com/anshpay/simbox/main/docs/assets/demos/watchos-watch-ultra-4.gif" alt="Apple Watch Ultra 4 watchOS 27.2 on Linux" width="100%" /><br />
       <b>Apple Watch Ultra 4 (watchOS 27.2 · Crown, Double Tap, Action)</b>
     </td>
   </tr>
   <tr>
     <td align="center" width="50%">
-      <img src="docs/assets/demos/tvos-apple-tv-4k.gif" alt="Apple TV 4K tvOS 27.2 on Linux" width="100%" /><br />
+      <img src="https://raw.githubusercontent.com/anshpay/simbox/main/docs/assets/demos/tvos-apple-tv-4k.gif" alt="Apple TV 4K tvOS 27.2 on Linux" width="100%" /><br />
       <b>Apple TV 4K (tvOS 27.2 · 4K 3840×2160 &amp; Siri Remote)</b>
     </td>
     <td align="center" width="50%">
-      <img src="docs/assets/demos/macos-26-kvm.gif" alt="macOS 26 Tahoe KVM on Linux" width="100%" /><br />
+      <img src="https://raw.githubusercontent.com/anshpay/simbox/main/docs/assets/demos/macos-26-kvm.gif" alt="macOS 26 Tahoe KVM on Linux" width="100%" /><br />
       <b>macOS 26.7.3 Tahoe KVM (Live Desktop · 0% CPU Standby &amp; Wake)</b>
     </td>
   </tr>
@@ -119,7 +119,7 @@ All numbers below were **live-verified** on an ordinary `x86_64` Linux laptop (*
 | **Accessibility (AX) snapshot** | `simbox turbo snapshot iphone18 --text` | Live SwiftUI tree (`@e6`, `@e7`) | **0.46 s** |
 | Slim 9-platform Xcode 27.2 SDK | `xtool sdk install --slim` | All 9 Apple SDKs (`ready_sim: true`) | **3.1 GiB** |
 
-> See [docs/MULTI_PLATFORM_NATIVE_SPEED.md](docs/MULTI_PLATFORM_NATIVE_SPEED.md) for the complete methodology, per-platform disk guards, and QEMU `vmapple-arm64` engineering notes.
+> See [docs/MULTI_PLATFORM_NATIVE_SPEED.md](https://github.com/anshpay/simbox/blob/main/docs/MULTI_PLATFORM_NATIVE_SPEED.md) for the complete methodology, per-platform disk guards, and QEMU `vmapple-arm64` engineering notes.
 
 ---
 
@@ -252,7 +252,7 @@ simbox vm standby-bench macos26 --wait-ssh
 
 ## License
 
-The source code in this repository is licensed under the [MIT License](./LICENSE).
+The source code in this repository is licensed under the [MIT License](https://github.com/anshpay/simbox/blob/main/LICENSE).
 
 ## Trademarks and forks
 
@@ -265,12 +265,12 @@ If you fork, redistribute, or build on `simbox`'s source code:
 
 Using our name, logo, or branding in a way that suggests official status or affiliation is trademark infringement and unlawful. **Any project indicating or implying that it is an official version of `simbox` when it is not will be pursued to the full extent of the law.**
 
-See [TRADEMARK.md](./TRADEMARK.md) for the full trademark and branding policy.
+See [TRADEMARK.md](https://github.com/anshpay/simbox/blob/main/TRADEMARK.md) for the full trademark and branding policy.
 
 ## Security, Disclaimers & Third-Party Notices
 
 - **Disclaimer (Use at Your Own Risk):** This software is provided **"as is"** without warranty of any kind. The author and contributors are **not responsible or liable for anything you do with it** — including how you use, modify, deploy, or distribute it, any resulting issues or damages, or your compliance with applicable laws and third-party agreements.
 - **Attribution (Recommended, Not Required):** Beyond retaining the standard MIT copyright and license notice in copies of the software, truthful plain-text attribution linking back to [`simbox`](https://github.com/anshpay/simbox) if you use or build on it is appreciated and recommended — though it is a friendly recommendation, not a strict requirement.
-- **Independent Project & Apple Trademark Notice:** `simbox` is an independent project and is **not affiliated with, endorsed by, or sponsored by Apple Inc.** Apple, macOS, iOS, iPadOS, watchOS, tvOS, visionOS, iPhone, iPad, Apple Watch, Apple TV, Apple Vision Pro, Xcode, Swift, SwiftUI, and Metal are trademarks or registered trademarks of Apple Inc. See [NOTICE.md](./NOTICE.md).
+- **Independent Project & Apple Trademark Notice:** `simbox` is an independent project and is **not affiliated with, endorsed by, or sponsored by Apple Inc.** Apple, macOS, iOS, iPadOS, watchOS, tvOS, visionOS, iPhone, iPad, Apple Watch, Apple TV, Apple Vision Pro, Xcode, Swift, SwiftUI, and Metal are trademarks or registered trademarks of Apple Inc. See [NOTICE.md](https://github.com/anshpay/simbox/blob/main/NOTICE.md).
 - **No Proprietary Apple Software Distributed:** This repository contains only original Python CLI/orchestration code. It does **not** bundle, mirror, or distribute macOS, Xcode, Apple SDKs, IPSWs, simulator runtimes, `SimulatorHID`, `CoreSimulatorBridge`, `*.usdz` models, credentials, or DRM-circumvention tools. Users are solely responsible for obtaining any Apple software through official channels and complying with Apple’s Software License Agreements.
-- **Provenance & Safety:** External engines (`x86sim`, `reims-ctl`) are invoked strictly out-of-process. Managed installs verify SHA-256 checksums (pin exact releases with `--tag`). See [SECURITY.md](./SECURITY.md) and [CONTRIBUTING.md](./CONTRIBUTING.md).
+- **Provenance & Safety:** External engines (`x86sim`, `reims-ctl`) are invoked strictly out-of-process. Managed installs verify SHA-256 checksums (pin exact releases with `--tag`). See [SECURITY.md](https://github.com/anshpay/simbox/blob/main/SECURITY.md) and [CONTRIBUTING.md](https://github.com/anshpay/simbox/blob/main/CONTRIBUTING.md).

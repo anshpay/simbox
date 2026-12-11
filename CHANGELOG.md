@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-11
+
+### Changed
+- Updated verified upstream compatibility baselines (`x86sim` `v0.12.9`, `reims-vgpu` `2026-12-07.abc5591`), wired `config.toml` resolution into `dev`, `turbo`, `host`, and `drivers` CLI commands (with native device-slug guards), and extended architecture tests to check relative import edges and private-import loopholes (#26).
+- Narrowed `TRADEMARK.md` asset scope to official `simbox` logos, wordmarks, icons, and original benchmark charts (clarifying that `docs/assets/demos/` recordings depict Apple Inc. OS interfaces) and aligned `[0.1.0]` changelog entries (#24).
+
+### Fixed
+- Hardened `SIMBOX_HOME` override validation to surface unexpandable `~user` and invalid paths as structured `SimboxError` exceptions with actionable hints instead of raw `RuntimeError` tracebacks (#17).
+- Ignored non-string `udid`, `name`, and `state` fields in `simctl` device JSON listings and failed closed on malformed `isAvailable` or legacy `availability` fields (#22).
+
+### Security
+- Validated HTTP `Content-Length` headers in `simbox.core.net.read_bounded_stream()` (RFC 9112 §6.3 `Transfer-Encoding` precedence, RFC 9110 §8.6 duplicate/conflicting header rejection, strict ASCII decimal parsing) to fail fast on oversized responses and reject truncated or over-length downloads while preserving partial-file cleanup (#27).
+- Upgraded and pinned all GitHub Actions in `ci.yml` and `release.yml` to verified 40-character commit SHAs (#24).
+
 ## [0.1.0] - 2026-12-11
 
 ### Added
@@ -36,5 +50,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Reorganized `COMMON_ISSUES.md` by engineering topic while retaining all security, concurrency, and Bash 3.2 invariants.
 - Refactored monolithic test modules into focused per-package test suites preserving all regression coverage.
 
-[Unreleased]: https://github.com/anshpay/simbox/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/anshpay/simbox/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/anshpay/simbox/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/anshpay/simbox/releases/tag/v0.1.0

@@ -1,10 +1,10 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "simbox"
-version = "0.1.0"
+version = "0.1.1"
 description = "Open-source Linux-native Apple Simulator & macOS KVM orchestration CLI"
 readme = "README.md"
 license = "MIT"
@@ -44,6 +44,7 @@ dependencies = []
 [project.urls]
 Homepage = "https://github.com/anshpay/simbox"
 Repository = "https://github.com/anshpay/simbox"
+Changelog = "https://github.com/anshpay/simbox/blob/main/CHANGELOG.md"
 Issues = "https://github.com/anshpay/simbox/issues"
 
 [project.optional-dependencies]

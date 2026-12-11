@@ -57,7 +57,7 @@ flowchart TD
 ## Package Breakdown
 
 ### Layer 0 — Leaf Primitives
-- `simbox/__init__.py` — Single-sourced `__version__` via `importlib.metadata` (fallback `"0.1.0"`).
+- `simbox/__init__.py` — Single-sourced `__version__` via `importlib.metadata` (with `_FALLBACK_VERSION` source fallback).
 - `simbox/errors.py` — Structured `SimboxError` exception hierarchy and `ExitCode` constants.
 - `simbox/compat.py` — Verified upstream compatibility baselines for `x86sim` and `reims-vgpu` with drift warnings.
 - `simbox/logging_setup.py` — Centralized `logging` configuration (`-v`/`--verbose`, `--debug`, `-q`/`--quiet`, `NO_COLOR`).
