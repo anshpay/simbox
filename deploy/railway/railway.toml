@@ -1,0 +1,18 @@
+# Railway deployment config for simbox.
+# Probes container capabilities automatically:
+# - Always works cleanly for Mac-free simbox dev (Swift/xtool) & web console.
+# - Automatically enables zero-VM simulators if the Railway runtime allows Darling namespaces.
+#
+# Required Railway settings:
+#   1. Attach a persistent Volume mounted at /data (recommended: 40-50 GB).
+#   2. Set SIMBOX_AUTH_TOKEN (or SIMBOX_AUTO_TOKEN=1) in service variables.
+
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "Dockerfile"
+
+[deploy]
+healthcheckPath = "/healthz"
+healthcheckTimeout = 60
+restartPolicyType = "ON_FAILURE"
+restartPolicyMaxRetries = 5

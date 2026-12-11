@@ -17,6 +17,7 @@ Built on top of [`x86sim`](https://github.com/x86sim/x86sim), [`reims-vgpu`](htt
   <a href="#architecture">Architecture</a> ·
   <a href="#mac-free-apple-dev-loop-simbox-dev--simbox-turbo">Mac-Free Dev Loop</a> ·
   <a href="#hardware-portability">Hardware Support</a> ·
+  <a href="#one-click-cloud-deploy">Cloud Deploy</a> ·
   <a href="https://github.com/anshpay/simbox/blob/main/docs/MULTI_PLATFORM_NATIVE_SPEED.md">Full Matrix</a>
 </p>
 
@@ -234,6 +235,31 @@ simbox vm standby-bench macos26 --wait-ssh
 | **Intel GPU (`ANV`)** (`x86_64`) | Vulkan Metal acceleration (`Iris Xe`, `Arc`, `UHD`) | `reims-vgpu` Vulkan Metal + KVM | Mesa 4 GiB shader cache + APICv / EPT probe |
 | **Headless / CI CPU** (`x86_64`) | Bundled `lavapipe` software Vulkan (`--gpu cpu`) | Headless QEMU (`--headless`, QMP `screendump`) | Works without `/dev/dri` or `/dev/fuse` |
 | **ARM64 Linux** (`aarch64`) | Cleanly detects `aarch64` and routes to native KVM `macos27-arm64` | **Native ARM64 KVM** `macos27-arm64` + Metal | Detects native `aarch64` KVM automatically |
+
+---
+
+## One-Click Cloud Deploy
+
+Run `simbox` on your own cloud account or VPS using the clean-room MIT-licensed container image (`ghcr.io/anshpay/simbox:latest` / `ghcr.io/anshpay/simbox:gpu`) and built-in authenticated onboarding console (`simbox serve`). Zero Apple binaries are bundled or mirrored — runtimes are fetched directly from Apple's public CDN onto your persistent `/data` volume, and you supply your own `XcodeSystemResources.pkg` / `Xcode.xip` once in the browser wizard.
+
+| Platform | Template | Supported Modes |
+| --- | --- | --- |
+| **Fly.io** (CPU & NVIDIA L40S GPU) | [`deploy/fly/fly.toml`](deploy/fly/fly.toml) · [`fly.gpu.toml`](deploy/fly/fly.gpu.toml) | Zero-VM Apple 27.2 Simulators + `simbox dev` (Firecracker microVM, auto-suspend) |
+| **RunPod** (NVIDIA GPU Pod) | [`deploy/runpod/template.json`](deploy/runpod/template.json) | 60 fps hardware Metal-over-Vulkan Simulators + `simbox dev` |
+| **Docker / Coolify / Dokploy** | [`deploy/docker-compose.yml`](deploy/docker-compose.yml) | CPU, NVIDIA, AMD (`/dev/udmabuf`), and KVM Compose overlays |
+| **Hetzner / DO / AWS / GCP / Azure** | [`deploy/cloud-init.yaml`](deploy/cloud-init.yaml) | Full parity: Zero-VM Simulators + `simbox dev` + macOS KVM VMs |
+| **Railway / Render / DO App Platform** | [`deploy/railway/railway.toml`](deploy/railway/railway.toml) · [`deploy/render/render.yaml`](deploy/render/render.yaml) · [`.do/deploy.template.yaml`](.do/deploy.template.yaml) | `simbox dev` Swift/`xtool` builds & console (auto-probes Darling namespaces) |
+
+```bash
+# Probe what your current Linux host/container supports:
+simbox serve check
+
+# Start the clean-room web console & BYO onboarding gateway locally:
+SIMBOX_AUTH_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')" \
+  simbox serve start --port 8080
+```
+
+See [`deploy/README.md`](deploy/README.md) for platform launch commands, environment variables, and the security model.
 
 ---
 

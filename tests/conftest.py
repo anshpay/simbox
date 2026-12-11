@@ -122,4 +122,48 @@ def _isolate_host_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iter
         monkeypatch.setattr(
             "simbox.optimize.jemalloc._SYS_PCI_DEVICES_ROOT", fake_sys / "pci_devices"
         )
+        for deploy_var in (
+            "PORT",
+            "SIMBOX_PORT",
+            "SIMBOX_LISTEN_HOST",
+            "SIMBOX_UPSTREAM_PORT",
+            "SIMBOX_AUTH_TOKEN",
+            "SIMBOX_AUTO_TOKEN",
+            "SIMBOX_SECURE_COOKIE",
+            "SIMBOX_AUTO_BOOTSTRAP",
+            "SIMBOX_AUTO_INSTALL_ENGINE",
+            "SIMBOX_AUTO_FETCH_RUNTIME",
+            "SIMBOX_DEV_MODE",
+            "SIMBOX_XCODE_URL",
+            "SIMBOX_DEFAULT_DEVICE",
+            "SIMBOX_DEFAULT_PRESET",
+            "SIMBOX_GPU",
+            "SIMBOX_MAX_UPLOAD_MB",
+            "FLY_APP_NAME",
+            "FLY_MACHINE_ID",
+            "RAILWAY_ENVIRONMENT",
+            "RAILWAY_PROJECT_ID",
+            "RENDER",
+            "RENDER_SERVICE_ID",
+            "RUNPOD_POD_ID",
+            "COOLIFY_APP_ID",
+            "COOLIFY_URL",
+            "KUBERNETES_SERVICE_HOST",
+        ):
+            monkeypatch.delenv(deploy_var, raising=False)
+        monkeypatch.setattr("simbox.deploy.probe._DEV_KVM", tmp_path / "_isolated_deploy_kvm")
+        monkeypatch.setattr("simbox.deploy.probe._DEV_DRI", tmp_path / "_isolated_deploy_dri")
+        monkeypatch.setattr(
+            "simbox.deploy.probe._DEV_NVIDIA0", tmp_path / "_isolated_deploy_nvidia0"
+        )
+        monkeypatch.setattr(
+            "simbox.deploy.probe._DOCKERENV", tmp_path / "_isolated_deploy_dockerenv"
+        )
+        monkeypatch.setattr(
+            "simbox.deploy.probe._PROC_MEMINFO", tmp_path / "_isolated_deploy_meminfo"
+        )
+        monkeypatch.setattr(
+            "simbox.deploy.probe._USERNS_SYSCTL", tmp_path / "_isolated_deploy_userns"
+        )
+        monkeypatch.setattr("simbox.deploy.probe.shutil.which", lambda _name: None)
         yield

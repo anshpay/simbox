@@ -13,6 +13,7 @@ flowchart TD
     CLI --> BENCH["simbox.benchmark"]
     CLI --> MACOS27["simbox.macos27"]
     CLI --> DOCTOR["simbox.doctor"]
+    CLI --> DEPLOY["simbox.deploy"]
     CLI --> SMOKE["simbox.smoke"]
     CLI --> TURBO["simbox.turbo"]
     CLI --> VM["simbox.vm"]
@@ -30,6 +31,8 @@ flowchart TD
     DOCTOR --> ENGINE
     DOCTOR --> NATIVE
     DOCTOR --> PROFILES["simbox.profiles"]
+    DEPLOY --> TURBO
+    DEPLOY --> NATIVE
     TURBO --> NATIVE
     VM --> OPT
     VM --> SSH
@@ -94,6 +97,7 @@ flowchart TD
 
 ### Layer 5 — Diagnostics, Verification & Workflows
 - `simbox/doctor.py` — Multi-backend host readiness checks (kernel, `/dev/kvm`, `/dev/udmabuf`, Vulkan, disk, libs, engine, MGLRU, KVM tuning, VM storage, ARM64 TCG, native iOS).
+- `simbox/deploy/` — Clean-room cloud deployment gateway (`models.py`, `probe.py`, `onboarding.py`, `ui.py`, `server.py`) powering `simbox serve` (capability probing, fail-closed Bearer/HttpOnly session auth, SSRF-hardened BYO onboarding, loopback simulator proxy).
 - `simbox/smoke.py` — End-to-end iOS Simulator smoke test with RFC 2083 non-blank screenshot verification.
 - `simbox/benchmark.py` — VM boot, SSH, and `simctl` latency benchmark suite.
 - `simbox/macos27.py` — ARM64 macOS 27 `finish-eacs` first-boot monitor and orchestrator.
@@ -104,4 +108,4 @@ flowchart TD
 - `common.py` — Shared parent parsers (`--json`, `-v`/`--verbose`, `--debug`, `-q`/`--quiet`, SSH options, path/int validators).
 - `formatting.py` — Human-readable report formatters across all domains.
 - `completion.py` — Zero-dependency `bash`/`zsh`/`fish` completion script generator introspecting the `argparse` parser tree.
-- Per-namespace command modules: `vm.py`, `iphone.py`, `native.py`, `turbo.py`, `dev.py`, `engine.py`, `doctor.py`, `drivers.py`, `profiles.py`.
+- Per-namespace command modules: `vm.py`, `iphone.py`, `native.py`, `turbo.py`, `dev.py`, `engine.py`, `doctor.py`, `drivers.py`, `profiles.py`, `serve.py`.

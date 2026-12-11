@@ -1,0 +1,40 @@
+# DigitalOcean App Platform 1-click button template (official .do/deploy.template.yaml path).
+# Note: DigitalOcean App Platform containers restrict mount namespaces; for full live
+# iOS Simulators or macOS KVM VMs on DigitalOcean, use deploy/cloud-init.yaml on a Droplet.
+
+spec:
+  name: simbox-cloud
+  region: nyc
+  services:
+    - name: simbox
+      dockerfile_path: Dockerfile
+      source_dir: /
+      github:
+        repo: anshpay/simbox
+        branch: main
+        deploy_on_push: false
+      http_port: 8080
+      instance_count: 1
+      instance_size_slug: apps-d-2vcpu-4gb
+      health_check:
+        http_path: /healthz
+        initial_delay_seconds: 15
+        period_seconds: 30
+        timeout_seconds: 5
+      envs:
+        - key: SIMBOX_AUTH_TOKEN
+          scope: RUN_TIME
+          type: SECRET
+          value: ""
+        - key: SIMBOX_AUTO_TOKEN
+          scope: RUN_TIME
+          value: "1"
+        - key: SIMBOX_AUTO_BOOTSTRAP
+          scope: RUN_TIME
+          value: "1"
+        - key: SIMBOX_DEV_MODE
+          scope: RUN_TIME
+          value: "no-xcode"
+        - key: SIMBOX_GPU
+          scope: RUN_TIME
+          value: "cpu"

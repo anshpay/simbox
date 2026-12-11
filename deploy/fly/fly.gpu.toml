@@ -1,0 +1,45 @@
+# Fly.io GPU template — NVIDIA L40S hardware Vulkan Metal (60 fps zero-copy).
+#
+# Quick launch:
+#   fly launch --config deploy/fly/fly.gpu.toml --no-deploy
+#   fly secrets set SIMBOX_AUTH_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+#   fly deploy --config deploy/fly/fly.gpu.toml
+
+app = "simbox-gpu"
+primary_region = "ord"
+
+[build]
+  image = "ghcr.io/anshpay/simbox:gpu"
+
+[env]
+  PORT = "8080"
+  SIMBOX_AUTO_BOOTSTRAP = "1"
+  SIMBOX_AUTO_INSTALL_ENGINE = "1"
+  SIMBOX_AUTO_FETCH_RUNTIME = "24B8117"
+  SIMBOX_DEFAULT_DEVICE = "iphone18max"
+  SIMBOX_DEFAULT_PRESET = "iphone-18-pro-max"
+  SIMBOX_GPU = "auto"
+
+[mounts]
+  source = "simbox_gpu_data"
+  destination = "/data"
+  initial_size = "60gb"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 0
+
+  [[http_service.checks]]
+    grace_period = "25s"
+    interval = "30s"
+    method = "GET"
+    timeout = "5s"
+    path = "/healthz"
+
+[[vm]]
+  size = "performance-8x"
+  memory = "32gb"
+  gpu_kind = "l40s"

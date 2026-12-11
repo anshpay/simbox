@@ -1,0 +1,44 @@
+{
+  "name": "simbox Clean-Room GPU Simulator",
+  "imageName": "ghcr.io/anshpay/simbox:gpu",
+  "isServerless": false,
+  "containerDiskInGb": 20,
+  "volumeInGb": 60,
+  "volumeMountPath": "/data",
+  "ports": "8080/http",
+  "env": [
+    {
+      "key": "PORT",
+      "value": "8080"
+    },
+    {
+      "key": "SIMBOX_AUTO_TOKEN",
+      "value": "1"
+    },
+    {
+      "key": "SIMBOX_AUTO_BOOTSTRAP",
+      "value": "1"
+    },
+    {
+      "key": "SIMBOX_AUTO_INSTALL_ENGINE",
+      "value": "1"
+    },
+    {
+      "key": "SIMBOX_AUTO_FETCH_RUNTIME",
+      "value": "24B8117"
+    },
+    {
+      "key": "SIMBOX_DEFAULT_DEVICE",
+      "value": "iphone18max"
+    },
+    {
+      "key": "SIMBOX_DEFAULT_PRESET",
+      "value": "iphone-18-pro-max"
+    },
+    {
+      "key": "SIMBOX_GPU",
+      "value": "auto"
+    }
+  ],
+  "readme": "# simbox Clean-Room GPU Pod\n\nRuns MIT-licensed **simbox** with hardware NVIDIA Vulkan Metal (`VK_EXT_external_memory_host`). Zero Apple binaries are included in the image.\n\n1. Check container logs for your persisted `SIMBOX_AUTH_TOKEN` (stored at `/data/simbox/deploy-token`), or set `SIMBOX_AUTH_TOKEN` explicitly before launching.\n2. Open port `8080` HTTP proxy in RunPod.\n3. Upload your own `XcodeSystemResources.pkg` / `Xcode.xip` (or paste a private HTTPS URL) in the web console to unlock live 60 fps iOS/iPadOS/watchOS/tvOS 27.2 Simulators."
+}

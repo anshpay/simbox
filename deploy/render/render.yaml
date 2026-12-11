@@ -1,0 +1,27 @@
+# Render Blueprint (1-click deploy) for simbox clean-room console & Swift/xtool dev loop.
+# Docs: https://render.com/docs/blueprint-spec
+# Note: dockerfilePath and dockerContext are evaluated relative to the repository root.
+
+services:
+  - type: web
+    name: simbox-cloud
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    plan: standard
+    healthCheckPath: /healthz
+    disk:
+      name: simbox-data
+      mountPath: /data
+      sizeGB: 40
+    envVars:
+      - key: SIMBOX_AUTH_TOKEN
+        generateValue: true
+      - key: SIMBOX_AUTO_BOOTSTRAP
+        value: "1"
+      - key: SIMBOX_AUTO_INSTALL_ENGINE
+        value: "1"
+      - key: SIMBOX_DEV_MODE
+        value: "no-xcode"
+      - key: SIMBOX_GPU
+        value: "cpu"

@@ -1,0 +1,570 @@
+"""Self-contained zero-dependency HTML console for ``simbox serve``."""
+
+from __future__ import annotations
+
+CONSOLE_HTML = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>simbox Cloud Console</title>
+<style>
+  :root {
+    --bg: #0b0d12;
+    --card: #131722;
+    --border: #242b3d;
+    --text: #e6ebf5;
+    --muted: #93a0b8;
+    --accent: #3b82f6;
+    --accent-hover: #2563eb;
+    --ok: #22c55e;
+    --warn: #f59e0b;
+    --err: #ef4444;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.5;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 16px 24px;
+    border-bottom: 1px solid var(--border);
+    background: #0f131c;
+  }
+  header h1 { margin: 0; font-size: 1.15rem; letter-spacing: 0.02em; }
+  .badge {
+    display: inline-block;
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-size: 0.78rem;
+    font-weight: 600;
+    border: 1px solid var(--border);
+    background: #1a2030;
+    color: var(--text);
+  }
+  .badge.ok { border-color: #166534; background: #052e16; color: #86efac; }
+  .badge.warn { border-color: #854d0e; background: #422006; color: #fde047; }
+  .badge.err { border-color: #991b1b; background: #450a0a; color: #fca5a5; }
+  main { max-width: 1080px; margin: 24px auto; padding: 0 20px 60px; }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 18px 20px;
+    margin-bottom: 18px;
+  }
+  .card h2 { margin: 0 0 10px; font-size: 1rem; }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    gap: 12px;
+  }
+  .metric {
+    background: #0e121b;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+  }
+  .metric .label { font-size: 0.75rem; color: var(--muted); text-transform: uppercase; }
+  .metric .value { font-size: 0.95rem; font-weight: 600; margin-top: 2px; word-break: break-word; }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-top: 10px; }
+  input[type="text"], input[type="password"], input[type="url"], select {
+    background: #0b0e16;
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 12px;
+    font-size: 0.9rem;
+    min-width: 220px;
+    flex: 1;
+  }
+  button {
+    background: var(--accent);
+    color: #fff;
+    border: none;
+    border-radius: 8px;
+    padding: 8px 14px;
+    font-size: 0.88rem;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  button:hover { background: var(--accent-hover); }
+  button.secondary { background: #1f2738; border: 1px solid var(--border); }
+  button.secondary:hover { background: #2a344a; }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  .muted { color: var(--muted); font-size: 0.86rem; }
+  .hidden { display: none !important; }
+  .notice {
+    border-left: 3px solid var(--accent);
+    background: #0e1526;
+    padding: 10px 14px;
+    border-radius: 6px;
+    font-size: 0.86rem;
+    margin-top: 10px;
+  }
+  .notice.warn { border-left-color: var(--warn); background: #261b0a; }
+  .notice.err { border-left-color: var(--err); background: #2a0f12; }
+  pre {
+    background: #090c12;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px;
+    overflow-x: auto;
+    font-size: 0.8rem;
+    color: #cbd5e1;
+  }
+  iframe.sim-frame {
+    width: 100%;
+    height: 680px;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: #000;
+  }
+  footer {
+    max-width: 1080px;
+    margin: 0 auto 32px;
+    padding: 0 20px;
+    font-size: 0.78rem;
+    color: var(--muted);
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>simbox Cloud Console</h1>
+  <div class="row" style="margin-top:0">
+    <span id="hdr-mode" class="badge">Connecting...</span>
+    <button id="btn-logout" class="secondary hidden" type="button">Sign Out</button>
+  </div>
+</header>
+
+<main>
+  <section id="auth-card" class="card hidden">
+    <h2>Authenticate</h2>
+    <p class="muted">
+      Enter your <code>SIMBOX_AUTH_TOKEN</code> to manage this self-hosted simbox instance.
+    </p>
+    <form id="login-form" class="row">
+      <input
+        id="token-input"
+        type="password"
+        placeholder="SIMBOX_AUTH_TOKEN"
+        autocomplete="current-password"
+        required
+      />
+      <button type="submit">Unlock Console</button>
+    </form>
+    <p id="auth-error" class="notice err hidden"></p>
+  </section>
+
+  <div id="dashboard" class="hidden">
+    <section id="job-card" class="card hidden">
+      <h2>Background Task</h2>
+      <div class="row" style="margin-top:0">
+        <span id="job-status" class="badge">idle</span>
+        <span id="job-msg" class="muted"></span>
+      </div>
+      <p id="job-error" class="notice err hidden"></p>
+    </section>
+
+    <section class="card">
+      <h2>Host Capabilities</h2>
+      <div class="grid" id="cap-grid"></div>
+      <div id="mode-notice" class="notice"></div>
+      <div id="warnings-box"></div>
+    </section>
+
+    <section class="card" id="onboarding-card">
+      <h2>Clean-Room Onboarding (Stored on Persistent Volume)</h2>
+      <p class="muted">
+        Zero Apple binaries are baked into this container image. Complete each step once:
+      </p>
+
+      <div class="row">
+        <span id="st-engine" class="badge">1. Engine</span>
+        <button id="btn-install-engine" type="button">Install x86sim Engine</button>
+        <button id="btn-setup-dev" class="secondary" type="button">
+          Bootstrap simbox dev (no-xcode)
+        </button>
+      </div>
+
+      <div class="row">
+        <span id="st-runtime" class="badge">2. Runtimes</span>
+        <select id="runtime-select" aria-label="Simulator runtime build">
+          <option value="24B8117">
+            iOS / iPadOS 27.2 (24B8117 - iPhone 18 &amp; iPad Pro M5)
+          </option>
+          <option value="24B91016s">
+            iOS 27.2 Foldable Duo (24B91016s - iPhone Duo)
+          </option>
+          <option value="24S118">
+            watchOS 27.2 (24S118 - Apple Watch Ultra 4)
+          </option>
+          <option value="24K150">
+            tvOS 27.2 (24K150 - Apple TV 4K)
+          </option>
+        </select>
+        <button id="btn-fetch-runtime" type="button">Fetch Runtime (Apple Public CDN)</button>
+      </div>
+
+      <div class="row">
+        <span id="st-xcode" class="badge">3. BYO Xcode Parts</span>
+        <input id="xcode-file" type="file" accept=".pkg,.xip" />
+        <button id="btn-upload-xcode" type="button">Upload .pkg / .xip</button>
+      </div>
+
+      <div class="row">
+        <input
+          id="xcode-url"
+          type="url"
+          placeholder="Or paste your private https:// URL to XcodeSystemResources.pkg / Xcode.xip"
+        />
+        <button id="btn-fetch-xcode-url" class="secondary" type="button">
+          Import from Private HTTPS URL
+        </button>
+      </div>
+      <p id="upload-status" class="muted"></p>
+    </section>
+
+    <section class="card" id="devices-card">
+      <h2>Simulator Control &amp; Live Browser View</h2>
+      <div class="row">
+        <input
+          id="dev-name"
+          type="text"
+          value="iphone18"
+          placeholder="Device slug (e.g. iphone18)"
+        />
+        <select id="dev-preset" aria-label="Device preset">
+          <option value="iphone-18-pro">iPhone 18 Pro</option>
+          <option value="iphone-18-pro-max">iPhone 18 Pro Max</option>
+          <option value="iphone-duo">iPhone Duo (Foldable)</option>
+          <option value="ipad-pro-13">iPad Pro 13-inch (M5)</option>
+          <option value="watch-ultra-4">Apple Watch Ultra 4</option>
+          <option value="apple-tv-4k">Apple TV 4K (4th gen)</option>
+        </select>
+        <button id="btn-boot" type="button">Create &amp; Boot</button>
+        <button id="btn-freeze" class="secondary" type="button">Freeze (0% CPU)</button>
+        <button id="btn-thaw" class="secondary" type="button">Thaw (&lt;300ms)</button>
+        <button id="btn-refresh" class="secondary" type="button">Refresh</button>
+      </div>
+      <pre id="devices-json">[]</pre>
+      <div id="sim-view-wrap" class="hidden">
+        <div class="row" style="margin-bottom:10px">
+          <span class="badge ok">Live Stream Ready</span>
+          <a href="/sim/" target="_blank" rel="noopener" style="color:#93c5fd;font-size:0.86rem">
+            Open Simulator in New Tab
+          </a>
+        </div>
+        <iframe id="sim-frame" class="sim-frame" title="Live simbox simulator stream"></iframe>
+      </div>
+    </section>
+  </div>
+</main>
+
+<footer>
+  <p>
+    <strong>simbox</strong> is an independent MIT-licensed open-source project and is not
+    affiliated with, endorsed by, or sponsored by Apple Inc. This deployment contains zero
+    proprietary Apple software; users are solely responsible for obtaining Apple developer
+    tools through official channels and complying with applicable license agreements.
+  </p>
+</footer>
+
+<script>
+(function () {
+  "use strict";
+  const $ = (id) => document.getElementById(id);
+  let pollTimer = null;
+
+  function setBadge(el, text, kind) {
+    el.textContent = text;
+    el.className = "badge" + (kind ? " " + kind : "");
+  }
+
+  function addMetric(container, label, value) {
+    const box = document.createElement("div");
+    box.className = "metric";
+    const l = document.createElement("div");
+    l.className = "label";
+    l.textContent = label;
+    const v = document.createElement("div");
+    v.className = "value";
+    v.textContent = value;
+    box.appendChild(l);
+    box.appendChild(v);
+    container.appendChild(box);
+  }
+
+  async function apiFetch(path, opts) {
+    const headers = Object.assign(
+      { "X-Simbox-Request": "1" },
+      (opts && opts.headers) || {}
+    );
+    const resp = await fetch(
+      path,
+      Object.assign({}, opts, { headers, credentials: "same-origin" })
+    );
+    const data = await resp.json().catch(() => ({
+      ok: false,
+      error: "HTTP " + resp.status,
+    }));
+    if (resp.status === 401) {
+      showAuth();
+      throw new Error(data.error || "Authentication required");
+    }
+    if (!resp.ok || data.ok === false) {
+      throw new Error(data.error || ("Request failed (HTTP " + resp.status + ")"));
+    }
+    return data;
+  }
+
+  function showAuth(msg) {
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    const simFrame = $("sim-frame");
+    if (simFrame) {
+      simFrame.removeAttribute("src");
+    }
+    $("auth-card").classList.remove("hidden");
+    $("dashboard").classList.add("hidden");
+    $("btn-logout").classList.add("hidden");
+    setBadge($("hdr-mode"), "Locked", "warn");
+    if (msg) {
+      $("auth-error").textContent = msg;
+      $("auth-error").classList.remove("hidden");
+    } else {
+      $("auth-error").classList.add("hidden");
+    }
+  }
+
+  function renderStatus(data) {
+    $("auth-card").classList.add("hidden");
+    $("dashboard").classList.remove("hidden");
+    if (data.config && data.config.auth_enabled) {
+      $("btn-logout").classList.remove("hidden");
+    }
+
+    const caps = data.capabilities || {};
+    const onb = data.onboarding || {};
+    const modeKind = caps.mode === "dev-only" ? "warn" : "ok";
+    const hdrLabel = (caps.platform_hint || "linux") + " - " + (caps.mode || "unknown");
+    setBadge($("hdr-mode"), hdrLabel, modeKind);
+
+    const grid = $("cap-grid");
+    grid.replaceChildren();
+    addMetric(
+      grid,
+      "Platform / Arch",
+      (caps.platform_hint || "?") + " (" + (caps.arch || "?") + ")"
+    );
+    addMetric(grid, "Mode", caps.mode || "unknown");
+    addMetric(
+      grid,
+      "Darling Namespaces",
+      caps.userns_available ? "Available" : "Blocked"
+    );
+    addMetric(grid, "GPU / Vulkan", caps.gpu_vendor || "cpu");
+    const memText = caps.mem_total_mb
+      ? caps.mem_available_mb + " / " + caps.mem_total_mb + " MiB free"
+      : "Unknown";
+    addMetric(grid, "Memory", memText);
+    const diskText = caps.disk_free_gb != null ? caps.disk_free_gb + " GiB" : "Unknown";
+    addMetric(grid, "Disk Free", diskText);
+
+    const modeNotice = $("mode-notice");
+    modeNotice.textContent = caps.mode_reason || "";
+    modeNotice.className = "notice" + (caps.mode === "dev-only" ? " warn" : "");
+
+    const warnBox = $("warnings-box");
+    warnBox.replaceChildren();
+    for (const w of (caps.warnings || [])) {
+      const p = document.createElement("div");
+      p.className = "notice warn";
+      p.textContent = w;
+      warnBox.appendChild(p);
+    }
+
+    setBadge(
+      $("st-engine"),
+      onb.engine_installed ? "1. Engine Ready" : "1. Engine Missing",
+      onb.engine_installed ? "ok" : "warn"
+    );
+    setBadge(
+      $("st-runtime"),
+      onb.runtimes_ready ? "2. Runtimes Ready" : "2. No Runtime Yet",
+      onb.runtimes_ready ? "ok" : "warn"
+    );
+    setBadge(
+      $("st-xcode"),
+      onb.xcode_parts_ready ? "3. Xcode Parts Ready" : "3. BYO Xcode Parts Needed",
+      onb.xcode_parts_ready ? "ok" : "warn"
+    );
+
+    const devices = onb.devices || [];
+    $("devices-json").textContent = JSON.stringify(devices, null, 2);
+
+    const simWrap = $("sim-view-wrap");
+    const simFrame = $("sim-frame");
+    if (onb.upstream_running) {
+      simWrap.classList.remove("hidden");
+      if (!simFrame.getAttribute("src")) {
+        simFrame.setAttribute("src", "/sim/");
+      }
+    } else {
+      simWrap.classList.add("hidden");
+    }
+
+    const job = data.active_job || data.last_job;
+    const jobCard = $("job-card");
+    if (job) {
+      jobCard.classList.remove("hidden");
+      let jKind = "warn";
+      if (job.status === "succeeded") jKind = "ok";
+      else if (job.status === "failed") jKind = "err";
+      setBadge($("job-status"), job.kind + ": " + job.status, jKind);
+      $("job-msg").textContent = job.message || "";
+      if (job.error) {
+        $("job-error").textContent =
+          job.error + (job.hint ? " -- " + job.hint : "");
+        $("job-error").classList.remove("hidden");
+      } else {
+        $("job-error").classList.add("hidden");
+      }
+    } else {
+      jobCard.classList.add("hidden");
+    }
+
+    const busy = Boolean(data.active_job || data.upload_in_progress);
+    const actionIds = [
+      "btn-install-engine",
+      "btn-setup-dev",
+      "btn-fetch-runtime",
+      "btn-upload-xcode",
+      "btn-fetch-xcode-url",
+      "btn-boot",
+      "btn-freeze",
+      "btn-thaw",
+    ];
+    for (const id of actionIds) {
+      $(id).disabled = busy;
+    }
+
+    if (busy && !pollTimer) {
+      pollTimer = setInterval(() => { loadStatus().catch(() => {}); }, 2500);
+    } else if (!busy && pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  }
+
+  async function loadStatus() {
+    const data = await apiFetch("/api/status", { method: "GET" });
+    renderStatus(data);
+  }
+
+  $("login-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      const token = $("token-input").value;
+      await apiFetch("/api/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token }),
+      });
+      $("token-input").value = "";
+      await loadStatus();
+    } catch (err) {
+      showAuth(err.message);
+    }
+  });
+
+  $("btn-logout").addEventListener("click", async () => {
+    try {
+      await apiFetch("/api/auth/logout", { method: "POST" });
+    } catch (_err) {}
+    showAuth();
+  });
+
+  async function runAction(path, body) {
+    $("upload-status").textContent = "";
+    try {
+      await apiFetch(path, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body || {}),
+      });
+      await loadStatus();
+    } catch (err) {
+      $("upload-status").textContent = "Error: " + err.message;
+    }
+  }
+
+  $("btn-install-engine").addEventListener("click", () => {
+    runAction("/api/actions/install-engine", {});
+  });
+  $("btn-setup-dev").addEventListener("click", () => {
+    runAction("/api/actions/setup-dev", { mode: "no-xcode" });
+  });
+  $("btn-fetch-runtime").addEventListener("click", () => {
+    runAction("/api/actions/fetch-runtime", { build_id: $("runtime-select").value });
+  });
+  $("btn-fetch-xcode-url").addEventListener("click", () => {
+    runAction("/api/actions/setup-xcode-url", { url: $("xcode-url").value.trim() });
+  });
+  $("btn-boot").addEventListener("click", () => {
+    runAction("/api/actions/boot-device", {
+      name: $("dev-name").value.trim(),
+      preset: $("dev-preset").value,
+    });
+  });
+  $("btn-freeze").addEventListener("click", () => {
+    runAction("/api/actions/freeze-device", { name: $("dev-name").value.trim() });
+  });
+  $("btn-thaw").addEventListener("click", () => {
+    runAction("/api/actions/thaw-device", { name: $("dev-name").value.trim() });
+  });
+  $("btn-refresh").addEventListener("click", () => {
+    loadStatus().catch(() => {});
+  });
+
+  $("btn-upload-xcode").addEventListener("click", async () => {
+    const input = $("xcode-file");
+    const file = input.files && input.files[0];
+    if (!file) {
+      $("upload-status").textContent =
+        "Select XcodeSystemResources.pkg or Xcode.xip first.";
+      return;
+    }
+    const sizeMb = Math.round(file.size / (1024 * 1024));
+    $("upload-status").textContent = "Uploading " + file.name + " (" + sizeMb + " MiB)...";
+    try {
+      await apiFetch("/api/actions/upload-xcode", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/octet-stream",
+          "X-Simbox-Filename": encodeURIComponent(file.name),
+        },
+        body: file,
+      });
+      $("upload-status").textContent = "Uploaded. Extracting Apple simulator parts...";
+      await loadStatus();
+    } catch (err) {
+      $("upload-status").textContent = "Upload failed: " + err.message;
+    }
+  });
+
+  loadStatus().catch(() => {});
+})();
+</script>
+</body>
+</html>
+"""

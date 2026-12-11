@@ -1,0 +1,45 @@
+# Clean-room Docker Compose stack for Coolify, Dokploy, Portainer, and self-hosted Linux hosts.
+#
+# Quickstart (CPU / lavapipe — works anywhere):
+#   SIMBOX_AUTH_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')" \
+#     docker compose -f deploy/docker-compose.yml up -d
+#
+# Hardware GPU / KVM overlays (zero port or volume collisions):
+#   docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.nvidia.yml up -d
+#   docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.amd.yml up -d
+#   docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.kvm.yml up -d
+
+services:
+  simbox:
+    image: ${SIMBOX_IMAGE:-ghcr.io/anshpay/simbox:latest}
+    build:
+      context: ..
+      dockerfile: Dockerfile
+      target: runtime
+    restart: unless-stopped
+    init: true
+    ports:
+      - "${SIMBOX_HOST_BIND:-127.0.0.1}:${SIMBOX_PORT:-8080}:8080"
+    volumes:
+      - simbox_data:/data
+    environment:
+      PORT: "8080"
+      SIMBOX_AUTH_TOKEN: "${SIMBOX_AUTH_TOKEN:-}"
+      SIMBOX_AUTO_TOKEN: "${SIMBOX_AUTO_TOKEN:-1}"
+      SIMBOX_AUTO_BOOTSTRAP: "${SIMBOX_AUTO_BOOTSTRAP:-1}"
+      SIMBOX_AUTO_INSTALL_ENGINE: "${SIMBOX_AUTO_INSTALL_ENGINE:-1}"
+      SIMBOX_AUTO_FETCH_RUNTIME: "${SIMBOX_AUTO_FETCH_RUNTIME:-24B8117}"
+      SIMBOX_DEFAULT_DEVICE: "${SIMBOX_DEFAULT_DEVICE:-iphone18}"
+      SIMBOX_DEFAULT_PRESET: "${SIMBOX_DEFAULT_PRESET:-iphone-18-pro}"
+      SIMBOX_XCODE_URL: "${SIMBOX_XCODE_URL:-}"
+      SIMBOX_DEV_MODE: "${SIMBOX_DEV_MODE:-}"
+      SIMBOX_GPU: "${SIMBOX_GPU:-auto}"
+    cap_add:
+      # Darling mounts a private Darwin rootfs inside its own mount namespace.
+      - SYS_ADMIN
+    security_opt:
+      - apparmor=unconfined
+    shm_size: "2gb"
+
+volumes:
+  simbox_data:
