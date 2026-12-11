@@ -903,7 +903,7 @@ class TestEngineInstallLifecycle:
     def test_install_from_source_requires_bash_and_git(self, tmp_path: Path) -> None:
         paths = SimboxPaths(home=tmp_path / "simbox")
         with (
-            patch("simbox.engine.prebuilt.ensure_free_disk_space"),
+            patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch(
                 "shutil.which",
                 side_effect=lambda name: "/usr/bin/git" if name == "git" else None,
@@ -945,7 +945,7 @@ class TestEngineInstallLifecycle:
         with (
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
-            patch("simbox.engine.prebuilt.ensure_free_disk_space"),
+            patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch(
                 "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
@@ -995,7 +995,7 @@ class TestEngineInstallLifecycle:
         with (
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
-            patch("simbox.engine.prebuilt.ensure_free_disk_space"),
+            patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch(
                 "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
@@ -1016,7 +1016,7 @@ class TestEngineInstallLifecycle:
         with (
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
-            patch("simbox.engine.prebuilt.ensure_free_disk_space"),
+            patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch(
                 "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
@@ -1068,7 +1068,7 @@ class TestEngineInstallLifecycle:
         assert ei.value.hint is not None
 
         with (
-            patch("simbox.engine.prebuilt.ensure_free_disk_space"),
+            patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch.object(SimboxPaths, "ensure_dirs", side_effect=PermissionError("denied")),
             pytest.raises(EngineInstallError, match="Failed to prepare simbox directories") as ei2,
         ):
@@ -1328,7 +1328,7 @@ esac
         with (
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
-            patch("simbox.engine.prebuilt.ensure_free_disk_space"),
+            patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch(
                 "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,
@@ -1370,7 +1370,7 @@ esac
         with (
             patch("platform.system", return_value="Linux"),
             patch("platform.machine", return_value="x86_64"),
-            patch("simbox.engine.prebuilt.ensure_free_disk_space"),
+            patch("simbox.engine.source_build.ensure_free_disk_space"),
             patch(
                 "shutil.which",
                 side_effect=lambda name: f"/usr/bin/{name}" if name in ("git", "bash") else None,

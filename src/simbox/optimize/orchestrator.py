@@ -5,7 +5,9 @@ from __future__ import annotations
 import contextlib
 import os
 import platform
+import shutil
 import stat
+import subprocess
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,7 +22,7 @@ from simbox.core.validate import (
     validate_bounded_int,
     validate_vm_name,
 )
-from simbox.errors import VmError
+from simbox.errors import DiskSpaceError, VmError
 from simbox.iphone import IphoneBridge
 from simbox.optimize.guest import parse_guest_optimize_summary, resolve_debloat_script
 from simbox.optimize.jemalloc import (
@@ -40,8 +42,8 @@ from simbox.optimize.lock import (
 )
 from simbox.optimize.pinning import pin_vm_threads, resolve_live_vm_pid
 from simbox.optimize.storage import (
-    defrag_btrfs_disk,
     detect_path_fstype,
+    has_external_disk_snapshots,
     resolve_vm_toml_file_path,
     set_btrfs_compression_none,
 )
@@ -50,6 +52,8 @@ from simbox.ssh import GuestSshClient
 
 if TYPE_CHECKING:
     from simbox.ssh import SshConfig
+
+_BYTES_PER_GIB = 1024**3
 
 
 @dataclass(frozen=True)
@@ -509,6 +513,98 @@ def _tune_trimmed_aux_candidate(
             tune_fn(trimmed_candidate)
 
 
+def _defrag_btrfs_disk(vm_dir: Path, vm_name: str, disk_path: Path, fstype: str | None) -> None:
+    """Defragment a stopped VM's btrfs raw disk (caller must hold vm_lifecycle_lock)."""
+    if fstype != "btrfs":
+        raise VmError(
+            f"--defrag is only supported on btrfs filesystems (detected {fstype or 'unknown'})",
+            hint="Omit --defrag on non-btrfs volumes.",
+        )
+
+    try:
+        st = os.lstat(disk_path)
+    except OSError as exc:
+        raise VmError(f"Cannot inspect disk image {disk_path} for defragmentation: {exc}") from exc
+
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise VmError(f"Refusing to defragment symlink or non-regular file: {disk_path}")
+
+    try:
+        resolved_vm_dir = vm_dir.resolve()
+        resolved_disk = disk_path.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise VmError(f"Cannot resolve disk image {disk_path} for defragmentation: {exc}") from exc
+
+    if not resolved_disk.is_relative_to(resolved_vm_dir):
+        raise VmError(
+            f"Refusing to defragment disk image outside VM directory {resolved_vm_dir}: "
+            f"{disk_path}",
+            hint=(
+                "Cannot guard external btrfs reflink snapshots for disk images stored outside "
+                "the VM directory."
+            ),
+        )
+
+    if has_external_disk_snapshots(vm_dir):
+        raise VmError(
+            f"Refusing to defragment {disk_path.name}: VM {vm_name!r} has external btrfs "
+            f"reflink snapshots under {vm_dir / 'snapshots'}",
+            hint=(
+                "Defragmenting a raw disk with btrfs reflink snapshots would unshare extents "
+                "and duplicate disk space. Delete external snapshots first or omit --defrag."
+            ),
+        )
+
+    allocated_size = max(0, int(st.st_blocks) * 512)
+    required_bytes = max(2 * _BYTES_PER_GIB, allocated_size + 2 * _BYTES_PER_GIB)
+    try:
+        usage = shutil.disk_usage(disk_path.parent)
+    except OSError as exc:
+        raise VmError(
+            f"Unable to check free disk space before defragmenting {disk_path}: {exc}"
+        ) from exc
+
+    if usage.free < required_bytes:
+        avail_gib = usage.free / _BYTES_PER_GIB
+        req_gib = required_bytes / _BYTES_PER_GIB
+        raise DiskSpaceError(
+            f"Insufficient free disk space to defragment {disk_path.name}: "
+            f"{avail_gib:.1f} GiB available, need at least {req_gib:.1f} GiB",
+            path=disk_path.parent,
+            required_bytes=required_bytes,
+            available_bytes=usage.free,
+            hint="Free up disk space on the btrfs volume before running --defrag.",
+        )
+
+    btrfs_bin = shutil.which("btrfs")
+    if not btrfs_bin:
+        raise VmError(
+            "btrfs command not found in PATH",
+            hint="Install btrfs-progs (e.g. Arch: sudo pacman -S btrfs-progs).",
+        )
+
+    try:
+        proc = subprocess.run(
+            [btrfs_bin, "filesystem", "defragment", "--", str(disk_path)],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "LC_ALL": "C"},
+            timeout=600.0,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise VmError(
+            f"Timed out defragmenting {disk_path} after 600s",
+            hint="Check host storage I/O load and retry.",
+        ) from exc
+    except OSError as exc:
+        raise VmError(f"Failed to execute btrfs defragment for {disk_path}: {exc}") from exc
+
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+        raise VmError(f"btrfs filesystem defragment failed for {disk_path}: {detail}")
+
+
 def _step_btrfs_defrag(
     ctx: _VmOptimizeContext,
     *,
@@ -531,7 +627,7 @@ def _step_btrfs_defrag(
                     "before running --defrag."
                 ),
             )
-        defrag_btrfs_disk(ctx.vm_dir, ctx.clean_name, ctx.disk_path, fstype)
+        _defrag_btrfs_disk(ctx.vm_dir, ctx.clean_name, ctx.disk_path, fstype)
     steps.append(
         OptimizeStep(
             name="btrfs_defrag",
