@@ -60,7 +60,23 @@ _CONNECT_TIMEOUT = 20.0
 _SOCKET_READ_TIMEOUT = 60.0
 _NATIVE_STATE_CACHE_TTL = 2.5
 _STAGE_LOCK_NAME = ".simbox-stage.lock"
+_STAGE_ROOT_LOCK_NAME = ".simbox-stage-root.lock"
 _STAGE_PREFIXES = ("xcode-upload-", "xcode-url-", "xcode-boot-")
+
+
+def _acquire_stage_root_lock(tmp_root: Path) -> int:
+    """Acquire blocking exclusive advisory lock serializing stage creation and startup cleanup."""
+    tmp_root.mkdir(parents=True, exist_ok=True)
+    lock_path = tmp_root / _STAGE_ROOT_LOCK_NAME
+    flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open(lock_path, flags, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        raise
+    return fd
 
 
 def acquire_stage_lock(stage_dir: Path) -> int:
@@ -77,6 +93,23 @@ def acquire_stage_lock(stage_dir: Path) -> int:
     return fd
 
 
+def create_locked_stage_dir(tmp_root: Path, prefix: str) -> tuple[Path, int]:
+    """Create a staging directory and acquire its stage lock atomically under the root lock."""
+    root_lock_fd = _acquire_stage_root_lock(tmp_root)
+    stage_dir: Path | None = None
+    try:
+        stage_dir = Path(tempfile.mkdtemp(prefix=prefix, dir=tmp_root))
+        stage_lock_fd = acquire_stage_lock(stage_dir)
+        return stage_dir, stage_lock_fd
+    except BaseException:
+        if stage_dir is not None:
+            with contextlib.suppress(OSError):
+                shutil.rmtree(stage_dir)
+        raise
+    finally:
+        release_stage_lock(root_lock_fd)
+
+
 def release_stage_lock(fd: int | None) -> None:
     if fd is None or fd < 0:
         return
@@ -91,42 +124,49 @@ def cleanup_abandoned_staging_dirs(paths: SimboxPaths) -> int:
     tmp_root = paths.home / "tmp"
     if not tmp_root.is_dir():
         return 0
-    removed = 0
     try:
-        entries = list(tmp_root.iterdir())
+        root_lock_fd = _acquire_stage_root_lock(tmp_root)
     except OSError:
         return 0
-    for entry in entries:
-        if not entry.name.startswith(_STAGE_PREFIXES):
-            continue
+    removed = 0
+    try:
         try:
-            st = os.lstat(entry)
+            entries = list(tmp_root.iterdir())
         except OSError:
-            continue
-        if not stat.S_ISDIR(st.st_mode):
-            continue
-        lock_path = entry / _STAGE_LOCK_NAME
-        fd = -1
-        try:
-            fd = os.open(
-                lock_path,
-                os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC,
-                0o600,
-            )
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            # Held by a live process (EWOULDBLOCK) or unreadable/symlink -> leave untouched.
-            if fd != -1:
-                with contextlib.suppress(OSError):
-                    os.close(fd)
-            continue
-        try:
-            shutil.rmtree(entry, ignore_errors=True)
-            if not os.path.lexists(entry):
-                removed += 1
-        finally:
-            release_stage_lock(fd)
-    return removed
+            return 0
+        for entry in entries:
+            if not entry.name.startswith(_STAGE_PREFIXES):
+                continue
+            try:
+                st = os.lstat(entry)
+            except OSError:
+                continue
+            if not stat.S_ISDIR(st.st_mode):
+                continue
+            lock_path = entry / _STAGE_LOCK_NAME
+            fd = -1
+            try:
+                fd = os.open(
+                    lock_path,
+                    os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    0o600,
+                )
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                # Held by a live process (EWOULDBLOCK) or unreadable/symlink -> leave untouched.
+                if fd != -1:
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
+                continue
+            try:
+                shutil.rmtree(entry, ignore_errors=True)
+                if not os.path.lexists(entry):
+                    removed += 1
+            finally:
+                release_stage_lock(fd)
+        return removed
+    finally:
+        release_stage_lock(root_lock_fd)
 
 
 def ensure_runtime_dirs(paths: SimboxPaths) -> None:
@@ -589,16 +629,16 @@ class OnboardingManager:
 
     def request_shutdown(self) -> None:
         """Signal in-flight BYO transfers to abort immediately and run their staging cleanup."""
-        self.stop_event.set()
         with self._lock:
+            self.stop_event.set()
             for sock in list(self._active_transfer_sockets):
                 self._shutdown_transfer_socket_locked(sock)
 
     def wait_for_shutdown(self, *, timeout: float = 5.0) -> None:
         """Give active background onboarding/staging threads a bounded window to clean up."""
-        self.stop_event.set()
         deadline = time.monotonic() + max(0.0, timeout)
         with self._lock:
+            self.stop_event.set()
             threads = list(self._worker_threads)
         for thread in threads:
             rem = deadline - time.monotonic()
@@ -625,6 +665,11 @@ class OnboardingManager:
     def reserve_upload_slot(self) -> None:
         """Reserve single-flight execution slot BEFORE streaming upload bytes to disk."""
         with self._lock:
+            if self.stop_event.is_set():
+                raise HostCheckError(
+                    "Simbox is shutting down",
+                    hint="Retry after the gateway restarts.",
+                )
             if self._upload_reserved:
                 raise HostCheckError(
                     "Another Xcode upload is already running",
@@ -758,29 +803,13 @@ class OnboardingManager:
         consume_upload_slot: bool = False,
     ) -> dict[str, Any]:
         """Start a single-flight background job and return an immutable job dict snapshot."""
-        with self._lock:
-            if not consume_upload_slot and self._upload_reserved:
-                raise HostCheckError(
-                    "Another Xcode upload is already running",
-                    hint="Wait for the current upload to complete before starting another task.",
-                )
-            if self._active_job is not None and self._active_job.status == "running":
-                raise HostCheckError(
-                    f"Another job is already running: {self._active_job.kind}",
-                    hint="Wait for the current task to finish before starting another.",
-                )
-            job = OnboardingJob(
-                job_id=secrets.token_hex(8),
-                kind=kind,
-                status="running",
-                started_at=time.time(),
-                message=message,
-            )
-            self._active_job = job
-            if consume_upload_slot:
-                self._upload_reserved = False
-            self._native_cache = None
-            snapshot = job.to_dict()
+        job = OnboardingJob(
+            job_id=secrets.token_hex(8),
+            kind=kind,
+            status="running",
+            started_at=time.time(),
+            message=message,
+        )
 
         def _runner() -> None:
             try:
@@ -814,18 +843,35 @@ class OnboardingManager:
                     self._native_cache = None
 
         thread = threading.Thread(target=_runner, name=f"simbox-job-{kind}", daemon=True)
-        try:
-            with self._lock:
-                self._worker_threads = [t for t in self._worker_threads if t.is_alive()]
-                self._worker_threads.append(thread)
-            thread.start()
-        except BaseException:
-            with self._lock:
+        with self._lock:
+            if self.stop_event.is_set():
+                raise HostCheckError(
+                    "Simbox is shutting down",
+                    hint="Retry after the gateway restarts.",
+                )
+            if not consume_upload_slot and self._upload_reserved:
+                raise HostCheckError(
+                    "Another Xcode upload is already running",
+                    hint="Wait for the current upload to complete before starting another task.",
+                )
+            if self._active_job is not None and self._active_job.status == "running":
+                raise HostCheckError(
+                    f"Another job is already running: {self._active_job.kind}",
+                    hint="Wait for the current task to finish before starting another.",
+                )
+            self._active_job = job
+            self._native_cache = None
+            try:
+                thread.start()
+            except BaseException:
                 if self._active_job is job:
                     self._active_job = None
-                self._worker_threads = [t for t in self._worker_threads if t is not thread]
-            raise
-        return snapshot
+                raise
+            if consume_upload_slot:
+                self._upload_reserved = False
+            self._worker_threads = [t for t in self._worker_threads if t.is_alive()]
+            self._worker_threads.append(thread)
+            return job.to_dict()
 
     def _ensure_upstream_serve(self) -> bool:
         """Start ``x86sim serve`` bound strictly to loopback if not already listening."""
@@ -880,11 +926,8 @@ class OnboardingManager:
 
         def _work() -> dict[str, Any]:
             tmp_root = self.paths.home / "tmp"
-            tmp_root.mkdir(parents=True, exist_ok=True)
-            stage_dir = Path(tempfile.mkdtemp(prefix="xcode-url-", dir=tmp_root))
-            stage_lock_fd: int | None = None
+            stage_dir, stage_lock_fd = create_locked_stage_dir(tmp_root, "xcode-url-")
             try:
-                stage_lock_fd = acquire_stage_lock(stage_dir)
                 archive_path = download_user_xcode_url(
                     url,
                     stage_dir,
@@ -1067,11 +1110,8 @@ class OnboardingManager:
                 if "Apple's simulator parts" in readiness.missing_assets:
                     if self.config.xcode_url:
                         tmp_root = self.paths.home / "tmp"
-                        tmp_root.mkdir(parents=True, exist_ok=True)
-                        stage_dir = Path(tempfile.mkdtemp(prefix="xcode-boot-", dir=tmp_root))
-                        stage_lock_fd: int | None = None
+                        stage_dir, stage_lock_fd = create_locked_stage_dir(tmp_root, "xcode-boot-")
                         try:
-                            stage_lock_fd = acquire_stage_lock(stage_dir)
                             archive_path = download_user_xcode_url(
                                 self.config.xcode_url,
                                 stage_dir,

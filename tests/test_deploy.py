@@ -1003,7 +1003,13 @@ class TestDeployHttpServer:
                 assert b"101 Switching Protocols" in resp_head
                 assert b"Set-Cookie" not in resp_head
                 sock.sendall(b"ping")
-                assert sock.recv(64) == b"echo:ping"
+                echo = bytearray()
+                while len(echo) < len(b"echo:ping"):
+                    part = sock.recv(64)
+                    if not part:
+                        break
+                    echo.extend(part)
+                assert bytes(echo) == b"echo:ping"
             finally:
                 sock.close()
         finally:
@@ -1102,6 +1108,42 @@ class TestDeployHttpServer:
                     self.connection.sendall(bytes(recvd))
                     self.close_connection = True
                     return
+                if self.path == "/ws/http10":
+                    if (self.headers.get("Upgrade") or "").lower() == "websocket":
+                        accept = self._accept_for()
+                        self.wfile.write(
+                            (
+                                "HTTP/1.1 101 Switching Protocols\r\n"
+                                "Upgrade: websocket\r\n"
+                                "Connection: Upgrade\r\n"
+                                f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+                            ).encode("ascii")
+                        )
+                        self.wfile.flush()
+                        self.close_connection = True
+                        return
+                    body = b"http10-plain"
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path == "/ws/exact-16k":
+                    accept = self._accept_for()
+                    prefix = (
+                        "HTTP/1.1 101 Switching Protocols\r\n"
+                        "Upgrade: websocket\r\n"
+                        "Connection: Upgrade\r\n"
+                        f"Sec-WebSocket-Accept: {accept}\r\n"
+                        "X-Pad: "
+                    ).encode("ascii")
+                    pad = b"p" * (16 * 1024 - len(prefix))
+                    # Send exact 16 KiB header bytes first, then split \r\n\r\n terminator.
+                    self.connection.sendall(prefix + pad)
+                    time.sleep(0.02)
+                    self.connection.sendall(b"\r\n\r\n")
+                    self.close_connection = True
+                    return
                 if self.path == "/ws/idle":
                     accept = self._accept_for()
                     self.wfile.write(
@@ -1130,56 +1172,207 @@ class TestDeployHttpServer:
         upstream_thread.start()
 
         tok = "ws-edge-security-token-123456"
-        server, port, thread = self._start_test_server(
-            tmp_path / "auth",
-            token=tok,
-            upstream_port=upstream_port,
-        )
         ws_key = "dGhlIHNhbXBsZSBub25jZQ=="
         try:
-            # Obtain a real HttpOnly session cookie.
-            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
-            conn.request(
-                "POST",
-                "/api/auth/login",
-                body=json.dumps({"token": tok}),
-                headers={"Content-Type": "application/json"},
+            server, port, thread = self._start_test_server(
+                tmp_path / "auth",
+                token=tok,
+                upstream_port=upstream_port,
             )
-            r = conn.getresponse()
-            r.read()
-            assert r.status == 200
-            cookie = (r.getheader("Set-Cookie") or "").split(";", 1)[0]
-            conn.close()
-
-            # 1. Unauthenticated WS -> 401.
-            s = socket.create_connection(("127.0.0.1", port), timeout=5.0)
             try:
-                s.sendall(
-                    (
-                        "GET /ws/pipeline HTTP/1.1\r\n"
-                        f"Host: 127.0.0.1:{port}\r\n"
-                        "Upgrade: websocket\r\nConnection: Upgrade\r\n"
-                        f"Sec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
-                    ).encode("ascii")
+                # Obtain a real HttpOnly session cookie.
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+                conn.request(
+                    "POST",
+                    "/api/auth/login",
+                    body=json.dumps({"token": tok}),
+                    headers={"Content-Type": "application/json"},
                 )
-                head, _ = _recv_headers(s)
-                assert head.startswith(b"HTTP/1.1 401 ")
-            finally:
-                s.close()
+                r = conn.getresponse()
+                r.read()
+                assert r.status == 200
+                cookie = (r.getheader("Set-Cookie") or "").split(";", 1)[0]
+                conn.close()
 
-            # 2. Cookie WS with cross-origin Origin or Sec-Fetch-Site: cross-site -> 403.
-            for extra in (
-                "Origin: http://evil.example\r\n",
-                f"Origin: http://127.0.0.1:{port}\r\nSec-Fetch-Site: cross-site\r\n",
-            ):
+                # 1. Unauthenticated WS -> 401.
                 s = socket.create_connection(("127.0.0.1", port), timeout=5.0)
                 try:
                     s.sendall(
                         (
                             "GET /ws/pipeline HTTP/1.1\r\n"
                             f"Host: 127.0.0.1:{port}\r\n"
-                            f"Cookie: {cookie}\r\n"
-                            f"{extra}"
+                            "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                            f"Sec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                        ).encode("ascii")
+                    )
+                    head, _ = _recv_headers(s)
+                    assert head.startswith(b"HTTP/1.1 401 ")
+                finally:
+                    s.close()
+
+                # 2. Cookie WS with cross-origin Origin or Sec-Fetch-Site: cross-site -> 403.
+                for extra in (
+                    "Origin: http://evil.example\r\n",
+                    f"Origin: http://127.0.0.1:{port}\r\nSec-Fetch-Site: cross-site\r\n",
+                ):
+                    s = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+                    try:
+                        s.sendall(
+                            (
+                                "GET /ws/pipeline HTTP/1.1\r\n"
+                                f"Host: 127.0.0.1:{port}\r\n"
+                                f"Cookie: {cookie}\r\n"
+                                f"{extra}"
+                                "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                                f"Sec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                            ).encode("ascii")
+                        )
+                        head, _ = _recv_headers(s)
+                        assert head.startswith(b"HTTP/1.1 403 ")
+                    finally:
+                        s.close()
+
+                # 3. Pipelined WS payload > 16 KiB (48 KiB) with same-origin cookie upgrade.
+                payload = bytes(i % 251 for i in range(48 * 1024))
+                s = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+                try:
+                    req = (
+                        "GET /ws/pipeline HTTP/1.1\r\n"
+                        f"Host: 127.0.0.1:{port}\r\n"
+                        f"Cookie: {cookie}\r\n"
+                        f"Origin: http://127.0.0.1:{port}\r\n"
+                        "Sec-Fetch-Site: same-origin\r\n"
+                        "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                        f"Sec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                    ).encode("ascii")
+                    s.sendall(req + payload)
+                    head, rest = _recv_headers(s)
+                    assert head.startswith(b"HTTP/1.1 101 ")
+                    echoed = _recv_exact(s, len(payload), prefix=rest)
+                    assert echoed == payload
+                finally:
+                    s.close()
+
+                # 4. Bad Sec-WebSocket-Key -> 400; HTTP/1.0 does not forward upgrade (200).
+                s = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+                try:
+                    s.sendall(
+                        (
+                            "GET /ws/pipeline HTTP/1.1\r\n"
+                            f"Host: 127.0.0.1:{port}\r\n"
+                            f"Authorization: Bearer {tok}\r\n"
+                            "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                            "Sec-WebSocket-Key: not-a-valid-key\r\n"
+                            "Sec-WebSocket-Version: 13\r\n\r\n"
+                        ).encode("ascii")
+                    )
+                    head, _ = _recv_headers(s)
+                    assert head.startswith(b"HTTP/1.1 400 ")
+                finally:
+                    s.close()
+
+                s = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+                try:
+                    s.sendall(
+                        (
+                            "GET /ws/http10 HTTP/1.0\r\n"
+                            f"Host: 127.0.0.1:{port}\r\n"
+                            f"Authorization: Bearer {tok}\r\n"
+                            "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                            f"Sec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                        ).encode("ascii")
+                    )
+                    head, rest = _recv_headers(s)
+                    assert head.startswith(b"HTTP/1.1 200 ")
+                    body = _recv_exact(s, len(b"http10-plain"), prefix=rest)
+                    assert body == b"http10-plain"
+                finally:
+                    s.close()
+
+                # 4b. Split \r\n\r\n terminator at exact 16 KiB header limit still succeeds (101).
+                s = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+                try:
+                    s.sendall(
+                        (
+                            "GET /ws/exact-16k HTTP/1.1\r\n"
+                            f"Host: 127.0.0.1:{port}\r\n"
+                            f"Authorization: Bearer {tok}\r\n"
+                            "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                            f"Sec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                        ).encode("ascii")
+                    )
+                    head, _ = _recv_headers(s)
+                    assert head.startswith(b"HTTP/1.1 101 ")
+                finally:
+                    s.close()
+
+                # 5. Upstream bad Sec-WebSocket-Accept and forbidden Content-Length on 101 -> 502.
+                for bad_path in ("/ws/bad-accept", "/ws/bad-cl"):
+                    s = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+                    try:
+                        s.sendall(
+                            (
+                                f"GET {bad_path} HTTP/1.1\r\n"
+                                f"Host: 127.0.0.1:{port}\r\n"
+                                f"Authorization: Bearer {tok}\r\n"
+                                "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                                f"Sec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                            ).encode("ascii")
+                        )
+                        head, _ = _recv_headers(s)
+                        assert head.startswith(b"HTTP/1.1 502 "), (
+                            f"Expected 502 for {bad_path}: {head!r}"
+                        )
+                    finally:
+                        s.close()
+
+                # 6. Idle WebSocket tunnel wakes immediately on server shutdown (no 300s hang).
+                idle_sock = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+                try:
+                    idle_sock.sendall(
+                        (
+                            "GET /ws/idle HTTP/1.1\r\n"
+                            f"Host: 127.0.0.1:{port}\r\n"
+                            f"Authorization: Bearer {tok}\r\n"
+                            "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                            f"Sec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                        ).encode("ascii")
+                    )
+                    head, _ = _recv_headers(idle_sock)
+                    assert head.startswith(b"HTTP/1.1 101 ")
+                    assert idle_started.wait(timeout=3.0)
+                    t0 = time.monotonic()
+                    server.shutdown()
+                    server.server_close()
+                    thread.join(timeout=3.0)
+                    assert not thread.is_alive()
+                    # Confirm shutdown woke tunnel promptly (well below 5s poll/idle timers).
+                    idle_sock.settimeout(2.0)
+                    assert idle_sock.recv(16) == b""
+                    assert (time.monotonic() - t0) < 3.0
+                finally:
+                    idle_sock.close()
+            finally:
+                if thread.is_alive():
+                    server.shutdown()
+                    server.server_close()
+                    thread.join(timeout=5.0)
+
+            # 7. --allow-unauthenticated still blocks browser CSWSH/CSRF with cross-origin Origin.
+            unauth_server, unauth_port, unauth_thread = self._start_test_server(
+                tmp_path / "unauth",
+                token=None,
+                allow_unauthenticated=True,
+                upstream_port=upstream_port,
+            )
+            try:
+                s = socket.create_connection(("127.0.0.1", unauth_port), timeout=5.0)
+                try:
+                    s.sendall(
+                        (
+                            "GET /ws/pipeline HTTP/1.1\r\n"
+                            f"Host: 127.0.0.1:{unauth_port}\r\n"
+                            "Origin: http://evil.example\r\n"
                             "Upgrade: websocket\r\nConnection: Upgrade\r\n"
                             f"Sec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
                         ).encode("ascii")
@@ -1189,188 +1382,59 @@ class TestDeployHttpServer:
                 finally:
                     s.close()
 
-            # 3. Pipelined WS payload > 16 KiB (48 KiB) coalesced with same-origin cookie upgrade.
-            payload = bytes(i % 251 for i in range(48 * 1024))
-            s = socket.create_connection(("127.0.0.1", port), timeout=5.0)
-            try:
-                req = (
-                    "GET /ws/pipeline HTTP/1.1\r\n"
-                    f"Host: 127.0.0.1:{port}\r\n"
-                    f"Cookie: {cookie}\r\n"
-                    f"Origin: http://127.0.0.1:{port}\r\n"
-                    "Sec-Fetch-Site: same-origin\r\n"
-                    "Upgrade: websocket\r\nConnection: Upgrade\r\n"
-                    f"Sec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
-                ).encode("ascii")
-                s.sendall(req + payload)
-                head, rest = _recv_headers(s)
-                assert head.startswith(b"HTTP/1.1 101 ")
-                echoed = _recv_exact(s, len(payload), prefix=rest)
-                assert echoed == payload
-            finally:
-                s.close()
-
-            # 4. Invalid Sec-WebSocket-Key -> 400; HTTP/1.0 upgrade does not return 101.
-            s = socket.create_connection(("127.0.0.1", port), timeout=5.0)
-            try:
-                s.sendall(
-                    (
-                        "GET /ws/pipeline HTTP/1.1\r\n"
-                        f"Host: 127.0.0.1:{port}\r\n"
-                        f"Authorization: Bearer {tok}\r\n"
-                        "Upgrade: websocket\r\nConnection: Upgrade\r\n"
-                        "Sec-WebSocket-Key: not-a-valid-key\r\nSec-WebSocket-Version: 13\r\n\r\n"
-                    ).encode("ascii")
+                conn = http.client.HTTPConnection("127.0.0.1", unauth_port, timeout=5.0)
+                conn.request(
+                    "PUT",
+                    "/api/phones/dev1",
+                    body=b"{}",
+                    headers={"Origin": "http://evil.example"},
                 )
-                head, _ = _recv_headers(s)
-                assert head.startswith(b"HTTP/1.1 400 ")
-            finally:
-                s.close()
+                r = conn.getresponse()
+                r.read()
+                assert r.status == 403
 
-            s = socket.create_connection(("127.0.0.1", port), timeout=5.0)
-            try:
-                s.sendall(
-                    (
-                        "GET /ws/http10 HTTP/1.0\r\n"
-                        f"Host: 127.0.0.1:{port}\r\n"
-                        f"Authorization: Bearer {tok}\r\n"
-                        "Upgrade: websocket\r\nConnection: Upgrade\r\n"
-                        f"Sec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
-                    ).encode("ascii")
-                )
-                head, _ = _recv_headers(s)
-                assert not head.startswith(b"HTTP/1.1 101 ")
-            finally:
-                s.close()
-
-            # 5. Upstream bad Sec-WebSocket-Accept and forbidden Content-Length on 101 -> 502.
-            for bad_path in ("/ws/bad-accept", "/ws/bad-cl"):
-                s = socket.create_connection(("127.0.0.1", port), timeout=5.0)
-                try:
-                    s.sendall(
-                        (
-                            f"GET {bad_path} HTTP/1.1\r\n"
-                            f"Host: 127.0.0.1:{port}\r\n"
-                            f"Authorization: Bearer {tok}\r\n"
-                            "Upgrade: websocket\r\nConnection: Upgrade\r\n"
-                            f"Sec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
-                        ).encode("ascii")
-                    )
-                    head, _ = _recv_headers(s)
-                    assert head.startswith(b"HTTP/1.1 502 "), (
-                        f"Expected 502 for {bad_path}: {head!r}"
-                    )
-                finally:
-                    s.close()
-
-            # 6. Idle WebSocket tunnel wakes immediately on server shutdown (no 300s hang).
-            idle_sock = socket.create_connection(("127.0.0.1", port), timeout=5.0)
-            try:
-                idle_sock.sendall(
-                    (
-                        "GET /ws/idle HTTP/1.1\r\n"
-                        f"Host: 127.0.0.1:{port}\r\n"
-                        f"Authorization: Bearer {tok}\r\n"
-                        "Upgrade: websocket\r\nConnection: Upgrade\r\n"
-                        f"Sec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
-                    ).encode("ascii")
-                )
-                head, _ = _recv_headers(idle_sock)
-                assert head.startswith(b"HTTP/1.1 101 ")
-                assert idle_started.wait(timeout=3.0)
-                t0 = time.monotonic()
-                server.shutdown()
-                server.server_close()
-                thread.join(timeout=3.0)
-                assert not thread.is_alive()
-                # Confirm shutdown woke tunnel promptly (well below 5s poll/idle timers).
-                idle_sock.settimeout(2.0)
-                assert idle_sock.recv(16) == b""
-                assert (time.monotonic() - t0) < 3.0
-            finally:
-                idle_sock.close()
-        finally:
-            if thread.is_alive():
-                server.shutdown()
-                server.server_close()
-                thread.join(timeout=5.0)
-
-        # 7. --allow-unauthenticated still blocks browser CSWSH/CSRF with cross-origin Origin.
-        unauth_server, unauth_port, unauth_thread = self._start_test_server(
-            tmp_path / "unauth",
-            token=None,
-            allow_unauthenticated=True,
-            upstream_port=upstream_port,
-        )
-        try:
-            s = socket.create_connection(("127.0.0.1", unauth_port), timeout=5.0)
-            try:
-                s.sendall(
-                    (
-                        "GET /ws/pipeline HTTP/1.1\r\n"
-                        f"Host: 127.0.0.1:{unauth_port}\r\n"
-                        "Origin: http://evil.example\r\n"
-                        "Upgrade: websocket\r\nConnection: Upgrade\r\n"
-                        f"Sec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
-                    ).encode("ascii")
-                )
-                head, _ = _recv_headers(s)
-                assert head.startswith(b"HTTP/1.1 403 ")
-            finally:
-                s.close()
-
-            conn = http.client.HTTPConnection("127.0.0.1", unauth_port, timeout=5.0)
-            conn.request(
-                "PUT",
-                "/api/phones/dev1",
-                body=b"{}",
-                headers={"Origin": "http://evil.example"},
-            )
-            r = conn.getresponse()
-            r.read()
-            assert r.status == 403
-
-            # Cross-origin POST /api/actions/* (e.g. text/plain no-cors CSRF) is rejected (403),
-            # while same-origin console and non-browser CLI (no Origin/Sec-Fetch-Site) succeed.
-            conn.request(
-                "POST",
-                "/api/actions/setup-xcode-url",
-                body=b'{"url":"https://attacker.example/evil.pkg"}',
-                headers={"Origin": "http://evil.example", "Content-Type": "text/plain"},
-            )
-            r = conn.getresponse()
-            r.read()
-            assert r.status == 403
-
-            with patch.object(
-                unauth_server.manager,
-                "trigger_install_engine",
-                return_value={"job_id": "ok", "status": "running"},
-            ):
-                # Same-origin browser request succeeds.
+                # Cross-origin POST /api/actions/* (e.g. text/plain no-cors CSRF) -> 403,
+                # while same-origin console and non-browser CLI (no Origin/Sec-Fetch-Site) succeed.
                 conn.request(
                     "POST",
-                    "/api/actions/install-engine",
-                    body=b"{}",
-                    headers={
-                        "Origin": f"http://127.0.0.1:{unauth_port}",
-                        "Sec-Fetch-Site": "same-origin",
-                    },
+                    "/api/actions/setup-xcode-url",
+                    body=b'{"url":"https://attacker.example/evil.pkg"}',
+                    headers={"Origin": "http://evil.example", "Content-Type": "text/plain"},
                 )
                 r = conn.getresponse()
                 r.read()
-                assert r.status == 202
+                assert r.status == 403
 
-                # Non-browser CLI (curl) omitting Origin & Sec-Fetch-Site succeeds.
-                conn.request("POST", "/api/actions/install-engine", body=b"{}")
-                r = conn.getresponse()
-                r.read()
-                assert r.status == 202
-            conn.close()
+                with patch.object(
+                    unauth_server.manager,
+                    "trigger_install_engine",
+                    return_value={"job_id": "ok", "status": "running"},
+                ):
+                    # Same-origin browser request succeeds.
+                    conn.request(
+                        "POST",
+                        "/api/actions/install-engine",
+                        body=b"{}",
+                        headers={
+                            "Origin": f"http://127.0.0.1:{unauth_port}",
+                            "Sec-Fetch-Site": "same-origin",
+                        },
+                    )
+                    r = conn.getresponse()
+                    r.read()
+                    assert r.status == 202
+
+                    # Non-browser CLI (curl) omitting Origin & Sec-Fetch-Site succeeds.
+                    conn.request("POST", "/api/actions/install-engine", body=b"{}")
+                    r = conn.getresponse()
+                    r.read()
+                    assert r.status == 202
+                conn.close()
+            finally:
+                unauth_server.shutdown()
+                unauth_server.server_close()
+                unauth_thread.join(timeout=5.0)
         finally:
-            unauth_server.shutdown()
-            unauth_server.server_close()
-            unauth_thread.join(timeout=5.0)
             upstream.shutdown()
             upstream.server_close()
             upstream_thread.join(timeout=5.0)
@@ -1408,6 +1472,7 @@ class TestDeployHttpServer:
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Access-Control-Allow-Origin", "https://evil.example")
                 self.send_header("Access-Control-Allow-Credentials", "true")
+                self.send_header("Trailer", "Digest")
                 self.end_headers()
                 self.wfile.write(body)
 
@@ -1485,6 +1550,7 @@ class TestDeployHttpServer:
             assert body == b"PUT:/api/phones/dev-1"
             assert r.getheader("Access-Control-Allow-Origin") is None
             assert r.getheader("Access-Control-Allow-Credentials") is None
+            assert r.getheader("Trailer") is None
             forwarded = seen_headers[-1]
             for stripped in (
                 "origin",
@@ -1539,29 +1605,36 @@ class TestDeployHttpServer:
         thread.start()
         sock = socket.create_connection(("127.0.0.1", port), timeout=5.0)
         try:
-            # Declare 4 MiB upload, send only 64 KiB, then trigger server shutdown.
-            headers = (
-                "POST /api/actions/upload-xcode HTTP/1.1\r\n"
-                f"Host: 127.0.0.1:{port}\r\n"
-                f"Authorization: Bearer {tok}\r\n"
-                "X-Simbox-Filename: XcodeSystemResources.pkg\r\n"
-                f"Content-Length: {4 * 1024 * 1024}\r\n\r\n"
-            ).encode("ascii")
-            sock.sendall(headers + b"A" * (64 * 1024))
-            tmp_root = paths.home / "tmp"
-            deadline = time.monotonic() + 3.0
-            while time.monotonic() < deadline:
-                if any(p.name.startswith("xcode-upload-") for p in tmp_root.iterdir()):
-                    break
-                time.sleep(0.02)
-            assert any(p.name.startswith("xcode-upload-") for p in tmp_root.iterdir())
+            with patch(
+                "simbox.deploy.server.shutil.disk_usage",
+                return_value=MagicMock(free=10 * 1024**3),
+            ):
+                # Declare 4 MiB upload, send only 64 KiB, then trigger server shutdown.
+                headers = (
+                    "POST /api/actions/upload-xcode HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{port}\r\n"
+                    f"Authorization: Bearer {tok}\r\n"
+                    "X-Simbox-Filename: XcodeSystemResources.pkg\r\n"
+                    f"Content-Length: {4 * 1024 * 1024}\r\n\r\n"
+                ).encode("ascii")
+                sock.sendall(headers + b"A" * (64 * 1024))
+                tmp_root = paths.home / "tmp"
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    if any(p.name.startswith("xcode-upload-") for p in tmp_root.iterdir()):
+                        break
+                    time.sleep(0.02)
+                assert any(p.name.startswith("xcode-upload-") for p in tmp_root.iterdir())
 
-            server.manager.request_shutdown()
-            server.shutdown()
-            server.server_close()
-            server.wait_for_active_uploads(timeout=5.0)
-            thread.join(timeout=5.0)
-            assert list(tmp_root.iterdir()) == []
+                server.manager.request_shutdown()
+                server.shutdown()
+                server.server_close()
+                server.wait_for_active_uploads(timeout=5.0)
+                thread.join(timeout=5.0)
+                assert [p for p in tmp_root.iterdir() if p.name.startswith("xcode-")] == []
+                # New jobs are atomically rejected once shutdown has begun.
+                with pytest.raises(HostCheckError, match="shutting down"):
+                    server.manager.start_job("noop", "noop", lambda: {})
         finally:
             sock.close()
             if thread.is_alive():
@@ -1625,12 +1698,14 @@ class TestDeployHttpServer:
             DeployConfig.from_env_and_args(
                 env={
                     "SIMBOX_AUTH_TOKEN": tok,
-                    "SIMBOX_TRUSTED_PROXIES": "127.0.0.1,::1",
+                    "SIMBOX_TRUSTED_PROXIES": "::ffff:127.0.0.0/120,::1,::ffff:192.0.2.0/120",
                 },
                 host="127.0.0.1",
             ),
             port=0,
         )
+        assert "127.0.0.0/24" in cfg.trusted_proxies
+        assert "192.0.2.0/24" in cfg.trusted_proxies
         with patch(
             "simbox.deploy.onboarding.probe_host_capabilities",
             return_value=_make_fake_caps("native"),

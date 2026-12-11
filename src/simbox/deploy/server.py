@@ -21,7 +21,6 @@ import shutil
 import signal
 import socket
 import stat
-import tempfile
 import threading
 import time
 import urllib.parse
@@ -39,8 +38,8 @@ from simbox.deploy.models import (
 )
 from simbox.deploy.onboarding import (
     OnboardingManager,
-    acquire_stage_lock,
     cleanup_abandoned_staging_dirs,
+    create_locked_stage_dir,
     ensure_runtime_dirs,
     release_stage_lock,
 )
@@ -112,6 +111,7 @@ _HOP_BY_HOP_HEADERS = frozenset(
         "proxy-authenticate",
         "proxy-authorization",
         "te",
+        "trailer",
         "trailers",
         "transfer-encoding",
         "upgrade",
@@ -421,6 +421,7 @@ class SimboxDeployServer(http.server.ThreadingHTTPServer):
 
     def signal_tunnels_shutdown(self) -> None:
         """Wake any active WebSocket tunnel selectors and unblock active upload sockets."""
+        self.manager.request_shutdown()
         with self._shutdown_lock:
             if not self._shutdown_signaled:
                 self._shutdown_signaled = True
@@ -1227,8 +1228,7 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
                     f"({declared_len / (1024**2):.1f} MiB + 1 GiB headroom required)"
                 )
 
-            stage_dir = Path(tempfile.mkdtemp(prefix="xcode-upload-", dir=tmp_root))
-            stage_lock_fd = acquire_stage_lock(stage_dir)
+            stage_dir, stage_lock_fd = create_locked_stage_dir(tmp_root, "xcode-upload-")
             staged_file = stage_dir / f"upload{suffix}"
             fd = os.open(staged_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
             received = 0
@@ -1262,12 +1262,16 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
                         os.close(fd)
 
             self._body_consumed = True
+            if self.server._shutdown_signaled or self.server.manager.stop_event.is_set():
+                raise HostCheckError("Upload cancelled during server shutdown")
             slot_owned = False
             lock_to_pass = stage_lock_fd
             stage_lock_fd = None
+            stage_to_pass = stage_dir
+            stage_dir = None
             job = self.server.manager.trigger_setup_xcode_staged_file(
                 staged_file,
-                stage_dir,
+                stage_to_pass,
                 consume_upload_slot=True,
                 stage_lock_fd=lock_to_pass,
             )
@@ -1556,13 +1560,13 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
                 rem = deadline - time.monotonic()
                 if rem <= 0:
                     raise TimeoutError("Upstream WebSocket handshake exceeded deadline")
-                if len(buf) >= _WS_MAX_HANDSHAKE_BYTES:
+                if len(buf) >= _WS_MAX_HANDSHAKE_BYTES + 4:
                     self._send_json(
                         502, {"ok": False, "error": "Upstream WebSocket header too large"}
                     )
                     return
                 upstream_sock.settimeout(rem)
-                chunk = upstream_sock.recv(min(4096, _WS_MAX_HANDSHAKE_BYTES - len(buf) + 4))
+                chunk = upstream_sock.recv(min(4096, (_WS_MAX_HANDSHAKE_BYTES + 4) - len(buf)))
                 if not chunk:
                     self._send_json(
                         502,
