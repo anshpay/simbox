@@ -1,8 +1,8 @@
-# KVM + DRM hardware overlay for Linux hosts supporting /dev/kvm.
+# KVM hardware overlay for Linux hosts supporting /dev/kvm (works on headless hosts without /dev/dri).
+# Combine with deploy/docker-compose.amd.yml or deploy/docker-compose.nvidia.yml if GPU passthrough is also desired.
 # Usage: docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.kvm.yml up -d
 
 services:
   simbox:
     devices:
       - /dev/kvm:/dev/kvm
-      - /dev/dri:/dev/dri

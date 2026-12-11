@@ -255,8 +255,9 @@ Run `simbox` on your own cloud account or VPS using the clean-room MIT-licensed 
 simbox serve check
 
 # Start the clean-room web console & BYO onboarding gateway locally:
-SIMBOX_AUTH_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')" \
-  simbox serve start --port 8080
+export SIMBOX_AUTH_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+printf 'Console token: %s\n' "$SIMBOX_AUTH_TOKEN"
+simbox serve start --port 8080
 ```
 
 See [`deploy/README.md`](deploy/README.md) for platform launch commands, environment variables, and the security model.

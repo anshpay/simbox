@@ -40,5 +40,5 @@
       "value": "auto"
     }
   ],
-  "readme": "# simbox Clean-Room GPU Pod\n\nRuns MIT-licensed **simbox** with hardware NVIDIA Vulkan Metal (`VK_EXT_external_memory_host`). Zero Apple binaries are included in the image.\n\n1. Check container logs for your persisted `SIMBOX_AUTH_TOKEN` (stored at `/data/simbox/deploy-token`), or set `SIMBOX_AUTH_TOKEN` explicitly before launching.\n2. Open port `8080` HTTP proxy in RunPod.\n3. Upload your own `XcodeSystemResources.pkg` / `Xcode.xip` (or paste a private HTTPS URL) in the web console to unlock live 60 fps iOS/iPadOS/watchOS/tvOS 27.2 Simulators."
+  "readme": "# simbox Clean-Room GPU Pod\n\nRuns MIT-licensed **simbox** with hardware NVIDIA Vulkan Metal (`VK_EXT_external_memory_host`). Zero Apple binaries are included in the image.\n\n1. Set `SIMBOX_AUTH_TOKEN` before launching, or read the auto-generated `0600` token from `/data/simbox/deploy-token` via RunPod SSH/web terminal (tokens are never printed to container logs).\n2. Open port `8080` HTTP proxy in RunPod.\n3. Upload your own `XcodeSystemResources.pkg` / `Xcode.xip` (or paste a private HTTPS URL) in the web console to unlock live 60 fps iOS/iPadOS/watchOS/tvOS 27.2 Simulators."
 }

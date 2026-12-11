@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import http.client
 import ipaddress
 import logging
@@ -58,6 +59,74 @@ _DEFAULT_DOWNLOAD_TIMEOUT = 1800.0
 _CONNECT_TIMEOUT = 20.0
 _SOCKET_READ_TIMEOUT = 60.0
 _NATIVE_STATE_CACHE_TTL = 2.5
+_STAGE_LOCK_NAME = ".simbox-stage.lock"
+_STAGE_PREFIXES = ("xcode-upload-", "xcode-url-", "xcode-boot-")
+
+
+def acquire_stage_lock(stage_dir: Path) -> int:
+    """Create and exclusively flock ``.simbox-stage.lock`` inside a staging directory."""
+    lock_path = stage_dir / _STAGE_LOCK_NAME
+    flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open(lock_path, flags, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        raise
+    return fd
+
+
+def release_stage_lock(fd: int | None) -> None:
+    if fd is None or fd < 0:
+        return
+    with contextlib.suppress(OSError):
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    with contextlib.suppress(OSError):
+        os.close(fd)
+
+
+def cleanup_abandoned_staging_dirs(paths: SimboxPaths) -> int:
+    """Reclaim abandoned BYO staging dirs under ``SIMBOX_HOME/tmp`` not locked by a live process."""
+    tmp_root = paths.home / "tmp"
+    if not tmp_root.is_dir():
+        return 0
+    removed = 0
+    try:
+        entries = list(tmp_root.iterdir())
+    except OSError:
+        return 0
+    for entry in entries:
+        if not entry.name.startswith(_STAGE_PREFIXES):
+            continue
+        try:
+            st = os.lstat(entry)
+        except OSError:
+            continue
+        if not stat.S_ISDIR(st.st_mode):
+            continue
+        lock_path = entry / _STAGE_LOCK_NAME
+        fd = -1
+        try:
+            fd = os.open(
+                lock_path,
+                os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC,
+                0o600,
+            )
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            # Held by a live process (EWOULDBLOCK) or unreadable/symlink -> leave untouched.
+            if fd != -1:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+            continue
+        try:
+            shutil.rmtree(entry, ignore_errors=True)
+            if not os.path.lexists(entry):
+                removed += 1
+        finally:
+            release_stage_lock(fd)
+    return removed
 
 
 def ensure_runtime_dirs(paths: SimboxPaths) -> None:
@@ -210,16 +279,26 @@ def _parse_response_content_length(resp: http.client.HTTPResponse, hostname: str
 
 
 class _DiskGuardedSink:
-    """BinaryIO wrapper enforcing disk-space headroom during chunked/streaming downloads."""
+    """BinaryIO wrapper enforcing disk-space headroom and shutdown cancellation on streams."""
 
-    def __init__(self, inner: BinaryIO, directory: Path, headroom_bytes: int) -> None:
+    def __init__(
+        self,
+        inner: BinaryIO,
+        directory: Path,
+        headroom_bytes: int,
+        *,
+        stop_event: threading.Event | None = None,
+    ) -> None:
         self._inner = inner
         self._dir = directory
         self._headroom = headroom_bytes
+        self._stop_event = stop_event
         self.written = 0
         self._since_check = 0
 
     def write(self, data: bytes | bytearray | memoryview) -> int:
+        if self._stop_event is not None and self._stop_event.is_set():
+            raise HostCheckError("BYO download cancelled during server shutdown")
         n = self._inner.write(data)
         self.written += n
         self._since_check += n
@@ -258,6 +337,9 @@ def download_user_xcode_url(
     *,
     max_bytes: int,
     timeout: float = _DEFAULT_DOWNLOAD_TIMEOUT,
+    stop_event: threading.Event | None = None,
+    on_socket_open: Callable[[socket.socket], None] | None = None,
+    on_socket_close: Callable[[socket.socket], None] | None = None,
 ) -> Path:
     """Download a user-supplied private HTTPS Xcode archive with SSRF and DNS-rebinding guards."""
     dest_dir.mkdir(parents=True, exist_ok=True)
@@ -266,6 +348,8 @@ def download_user_xcode_url(
     current_url = url.strip()
 
     for hop in range(MAX_REDIRECTS + 1):
+        if stop_event is not None and stop_event.is_set():
+            raise HostCheckError("BYO download cancelled during server shutdown")
         rem = deadline - time.monotonic()
         if rem <= 0:
             raise HostCheckError("BYO Xcode download exceeded wall-clock deadline")
@@ -278,7 +362,12 @@ def download_user_xcode_url(
         conn: _PinnedHttpsConnection | None = None
         last_conn_err: OSError | None = None
         for ip_addr in pinned_ips:
-            attempt_timeout = min(_CONNECT_TIMEOUT, max(1.0, deadline - time.monotonic()))
+            if stop_event is not None and stop_event.is_set():
+                raise HostCheckError("BYO download cancelled during server shutdown")
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise HostCheckError("BYO Xcode download exceeded wall-clock deadline")
+            attempt_timeout = min(_CONNECT_TIMEOUT, rem)
             candidate = _PinnedHttpsConnection(
                 connect_ip=ip_addr,
                 server_hostname=hostname,
@@ -298,9 +387,22 @@ def download_user_xcode_url(
         if conn is None:
             raise HostCheckError(f"Failed to connect to {hostname!r}: {last_conn_err}")
 
+        tracked_sock: socket.socket | None = None
+        pin_fp: Any = None
         try:
+            tracked_sock = conn.sock
+            if tracked_sock is not None and on_socket_open is not None:
+                if isinstance(tracked_sock, socket.socket):
+                    # Pin _io_refs >= 1 so http.client cannot close FD before on_socket_close.
+                    pin_fp = tracked_sock.makefile("rb")
+                on_socket_open(tracked_sock)
+            if stop_event is not None and stop_event.is_set():
+                raise HostCheckError("BYO download cancelled during server shutdown")
             if conn.sock is not None:
-                read_timeout = min(_SOCKET_READ_TIMEOUT, max(1.0, deadline - time.monotonic()))
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise HostCheckError("BYO Xcode download exceeded wall-clock deadline")
+                read_timeout = min(_SOCKET_READ_TIMEOUT, rem)
                 conn.sock.settimeout(read_timeout)
             conn.request(
                 "GET",
@@ -354,7 +456,12 @@ def download_user_xcode_url(
             try:
                 with os.fdopen(fd, "wb") as raw_sink:
                     fd = -1
-                    guarded = _DiskGuardedSink(raw_sink, dest_dir, _MIN_HEADROOM_BYTES)
+                    guarded = _DiskGuardedSink(
+                        raw_sink,
+                        dest_dir,
+                        _MIN_HEADROOM_BYTES,
+                        stop_event=stop_event,
+                    )
                     read_bounded_stream(
                         resp,
                         max_bytes=max_bytes,
@@ -382,8 +489,15 @@ def download_user_xcode_url(
         except EngineInstallError as exc:
             raise HostCheckError(exc.message, hint=exc.hint) from exc
         finally:
-            with contextlib.suppress(Exception):
-                conn.close()
+            try:
+                if tracked_sock is not None and on_socket_close is not None:
+                    on_socket_close(tracked_sock)
+            finally:
+                if pin_fp is not None:
+                    with contextlib.suppress(Exception):
+                        pin_fp.close()
+                with contextlib.suppress(Exception):
+                    conn.close()
 
     raise HostCheckError(f"Too many HTTP redirects (>{MAX_REDIRECTS})")
 
@@ -447,7 +561,50 @@ class OnboardingManager:
         self._last_job: OnboardingJob | None = None
         self._upload_reserved = False
         self._worker_threads: list[threading.Thread] = []
+        self._active_transfer_sockets: set[socket.socket] = set()
         self._native_cache: tuple[float, dict[str, Any]] | None = None
+        self.stop_event = threading.Event()
+
+    @staticmethod
+    def _shutdown_transfer_socket_locked(sock: socket.socket) -> None:
+        # Use base socket.socket.shutdown() on SSLSocket so we never mutate sock._sslobj = None
+        # concurrently with the worker thread's SSLSocket.read()/write().
+        with contextlib.suppress(OSError):
+            if isinstance(sock, ssl.SSLSocket):
+                socket.socket.shutdown(sock, socket.SHUT_RDWR)
+            else:
+                sock.shutdown(socket.SHUT_RDWR)
+
+    def _register_transfer_socket(self, sock: socket.socket) -> None:
+        with self._lock:
+            if self.stop_event.is_set():
+                # Shutdown in progress: unblock while holding lock; owner still closes FD.
+                self._shutdown_transfer_socket_locked(sock)
+            else:
+                self._active_transfer_sockets.add(sock)
+
+    def _unregister_transfer_socket(self, sock: socket.socket) -> None:
+        with self._lock:
+            self._active_transfer_sockets.discard(sock)
+
+    def request_shutdown(self) -> None:
+        """Signal in-flight BYO transfers to abort immediately and run their staging cleanup."""
+        self.stop_event.set()
+        with self._lock:
+            for sock in list(self._active_transfer_sockets):
+                self._shutdown_transfer_socket_locked(sock)
+
+    def wait_for_shutdown(self, *, timeout: float = 5.0) -> None:
+        """Give active background onboarding/staging threads a bounded window to clean up."""
+        self.stop_event.set()
+        deadline = time.monotonic() + max(0.0, timeout)
+        with self._lock:
+            threads = list(self._worker_threads)
+        for thread in threads:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            thread.join(timeout=rem)
 
     @property
     def capabilities(self) -> HostCapabilityReport:
@@ -551,7 +708,8 @@ class OnboardingManager:
                 c.name == "Apple's simulator parts" and c.level == "ok" for c in readiness.checks
             )
             state["runtimes_ready"] = any(
-                c.name == "Runtimes" and c.level == "ok" for c in readiness.checks
+                (c.name == "Runtimes" or c.name.startswith("Runtime ")) and c.level == "ok"
+                for c in readiness.checks
             )
             state["can_boot_now"] = readiness.can_boot_now
             state["boot_blockers"] = list(readiness.boot_blockers)
@@ -724,11 +882,16 @@ class OnboardingManager:
             tmp_root = self.paths.home / "tmp"
             tmp_root.mkdir(parents=True, exist_ok=True)
             stage_dir = Path(tempfile.mkdtemp(prefix="xcode-url-", dir=tmp_root))
+            stage_lock_fd: int | None = None
             try:
+                stage_lock_fd = acquire_stage_lock(stage_dir)
                 archive_path = download_user_xcode_url(
                     url,
                     stage_dir,
                     max_bytes=self.config.max_upload_bytes,
+                    stop_event=self.stop_event,
+                    on_socket_open=self._register_transfer_socket,
+                    on_socket_close=self._unregister_transfer_socket,
                 )
                 result = setup_x86sim_xcode_parts(
                     archive_path,
@@ -740,8 +903,11 @@ class OnboardingManager:
                     self._ensure_upstream_serve()
                 return result
             finally:
-                with contextlib.suppress(OSError):
-                    shutil.rmtree(stage_dir)
+                try:
+                    with contextlib.suppress(OSError):
+                        shutil.rmtree(stage_dir)
+                finally:
+                    release_stage_lock(stage_lock_fd)
 
         return self.start_job(
             "setup-xcode-url",
@@ -756,6 +922,7 @@ class OnboardingManager:
         *,
         include_3d_models: bool = False,
         consume_upload_slot: bool = False,
+        stage_lock_fd: int | None = None,
     ) -> dict[str, Any]:
         """Run ``setup_x86sim_xcode_parts`` on an uploaded file and clean up stage_dir afterward."""
 
@@ -771,8 +938,11 @@ class OnboardingManager:
                     self._ensure_upstream_serve()
                 return result
             finally:
-                with contextlib.suppress(OSError):
-                    shutil.rmtree(stage_dir)
+                try:
+                    with contextlib.suppress(OSError):
+                        shutil.rmtree(stage_dir)
+                finally:
+                    release_stage_lock(stage_lock_fd)
 
         try:
             return self.start_job(
@@ -784,8 +954,11 @@ class OnboardingManager:
         except BaseException:
             if consume_upload_slot:
                 self.release_upload_slot()
-            with contextlib.suppress(OSError):
-                shutil.rmtree(stage_dir)
+            try:
+                with contextlib.suppress(OSError):
+                    shutil.rmtree(stage_dir)
+            finally:
+                release_stage_lock(stage_lock_fd)
             raise
 
     def trigger_setup_dev(self, mode: str = "no-xcode") -> dict[str, Any]:
@@ -896,11 +1069,16 @@ class OnboardingManager:
                         tmp_root = self.paths.home / "tmp"
                         tmp_root.mkdir(parents=True, exist_ok=True)
                         stage_dir = Path(tempfile.mkdtemp(prefix="xcode-boot-", dir=tmp_root))
+                        stage_lock_fd: int | None = None
                         try:
+                            stage_lock_fd = acquire_stage_lock(stage_dir)
                             archive_path = download_user_xcode_url(
                                 self.config.xcode_url,
                                 stage_dir,
                                 max_bytes=self.config.max_upload_bytes,
+                                stop_event=self.stop_event,
+                                on_socket_open=self._register_transfer_socket,
+                                on_socket_close=self._unregister_transfer_socket,
                             )
                             setup_x86sim_xcode_parts(
                                 archive_path,
@@ -909,8 +1087,11 @@ class OnboardingManager:
                             )
                             steps.append("extracted BYO Xcode parts from SIMBOX_XCODE_URL")
                         finally:
-                            with contextlib.suppress(OSError):
-                                shutil.rmtree(stage_dir)
+                            try:
+                                with contextlib.suppress(OSError):
+                                    shutil.rmtree(stage_dir)
+                            finally:
+                                release_stage_lock(stage_lock_fd)
                     else:
                         local_imports = self.list_local_imports()
                         if local_imports:

@@ -130,6 +130,7 @@ def _isolate_host_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iter
             "SIMBOX_AUTH_TOKEN",
             "SIMBOX_AUTO_TOKEN",
             "SIMBOX_SECURE_COOKIE",
+            "SIMBOX_TRUSTED_PROXIES",
             "SIMBOX_AUTO_BOOTSTRAP",
             "SIMBOX_AUTO_INSTALL_ENGINE",
             "SIMBOX_AUTO_FETCH_RUNTIME",

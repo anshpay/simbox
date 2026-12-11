@@ -129,6 +129,11 @@ def register_serve_parsers(
         help="GPU selector for created simulators (default: auto).",
     )
     st.add_argument(
+        "--trusted-proxies",
+        default=None,
+        help="Comma-separated trusted proxy IPs/CIDRs for X-Forwarded-For rate limiting.",
+    )
+    st.add_argument(
         "--max-upload-mb",
         type=int,
         default=None,
@@ -160,6 +165,7 @@ def handle_serve_command(
             auth_token=args.token,
             auto_token=args.auto_token,
             allow_unauthenticated=bool(args.allow_unauthenticated),
+            trusted_proxies=args.trusted_proxies,
             auto_bootstrap=args.auto_bootstrap,
             auto_fetch_runtime=args.auto_fetch_runtime,
             auto_dev_mode=args.dev_mode,

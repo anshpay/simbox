@@ -247,6 +247,30 @@ def validate_xcode_upload_filename(filename: str) -> str:
     )
 
 
+def parse_trusted_proxies(raw: str | None) -> tuple[str, ...]:
+    """Parse a comma-separated list of trusted proxy IPs or CIDRs."""
+    if raw is None or not raw.strip():
+        return ()
+    if has_control_chars(raw):
+        raise HostCheckError("SIMBOX_TRUSTED_PROXIES must not contain control characters")
+    out: list[str] = []
+    for part in raw.split(","):
+        token = part.strip()
+        if not token:
+            continue
+        try:
+            net = ipaddress.ip_network(token, strict=False)
+        except ValueError as exc:
+            raise HostCheckError(
+                f"Invalid entry in SIMBOX_TRUSTED_PROXIES: {token!r}",
+                hint="Use comma-separated IP addresses or CIDRs (e.g. '127.0.0.1,::1,10.0.0.0/8').",
+            ) from exc
+        normalized = str(net)
+        if normalized not in out:
+            out.append(normalized)
+    return tuple(out)
+
+
 def _reject_empty_cli_arg(value: str | None, flag: str) -> str | None:
     if value is None:
         return None
@@ -266,6 +290,7 @@ class DeployConfig:
     auto_token: bool = False
     allow_unauthenticated: bool = False
     secure_cookie: bool | None = None
+    trusted_proxies: tuple[str, ...] = ()
     auto_bootstrap: bool = False
     auto_install_engine: bool = True
     auto_fetch_runtime: str | None = None
@@ -284,6 +309,7 @@ class DeployConfig:
             "upstream_port": self.upstream_port,
             "auth_enabled": not self.allow_unauthenticated,
             "auto_token": self.auto_token,
+            "trusted_proxies": list(self.trusted_proxies),
             "auto_bootstrap": self.auto_bootstrap,
             "auto_install_engine": self.auto_install_engine,
             "auto_fetch_runtime": self.auto_fetch_runtime,
@@ -307,6 +333,7 @@ class DeployConfig:
         auto_token: bool | None = None,
         allow_unauthenticated: bool = False,
         secure_cookie: bool | None = None,
+        trusted_proxies: str | None = None,
         auto_bootstrap: bool | None = None,
         auto_install_engine: bool | None = None,
         auto_fetch_runtime: str | None = None,
@@ -329,6 +356,7 @@ class DeployConfig:
         _reject_empty_cli_arg(default_device, "--default-device")
         _reject_empty_cli_arg(default_preset, "--default-preset")
         _reject_empty_cli_arg(gpu, "--gpu")
+        _reject_empty_cli_arg(trusted_proxies, "--trusted-proxies")
 
         # Port precedence: CLI > $PORT (Railway/Render/Fly/Cloud Run) > $SIMBOX_PORT > 8080.
         raw_paas_port = source.get("PORT")
@@ -415,6 +443,11 @@ class DeployConfig:
                 label="SIMBOX_SECURE_COOKIE",
             )
         )
+
+        raw_trusted_proxies = (
+            trusted_proxies if trusted_proxies is not None else source.get("SIMBOX_TRUSTED_PROXIES")
+        )
+        resolved_trusted_proxies = parse_trusted_proxies(raw_trusted_proxies)
 
         resolved_bootstrap = (
             auto_bootstrap
@@ -507,6 +540,7 @@ class DeployConfig:
             auto_token=resolved_auto_token,
             allow_unauthenticated=allow_unauthenticated,
             secure_cookie=resolved_secure_cookie,
+            trusted_proxies=resolved_trusted_proxies,
             auto_bootstrap=resolved_bootstrap,
             auto_install_engine=resolved_install_engine,
             auto_fetch_runtime=resolved_runtime,

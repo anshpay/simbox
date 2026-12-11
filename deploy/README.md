@@ -43,12 +43,16 @@ Different cloud platforms expose different Linux kernel primitives. `simbox serv
 ```bash
 # CPU (lavapipe software Vulkan, auto-suspends when idle):
 fly launch --config deploy/fly/fly.toml --no-deploy
-fly secrets set SIMBOX_AUTH_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+export SIMBOX_AUTH_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+printf 'Save your SIMBOX_AUTH_TOKEN: %s\n' "$SIMBOX_AUTH_TOKEN"
+fly secrets set "SIMBOX_AUTH_TOKEN=${SIMBOX_AUTH_TOKEN}"
 fly deploy --config deploy/fly/fly.toml
 
 # Or NVIDIA L40S GPU (60 fps hardware Metal-over-Vulkan):
 fly launch --config deploy/fly/fly.gpu.toml --no-deploy
-fly secrets set SIMBOX_AUTH_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+export SIMBOX_AUTH_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+printf 'Save your SIMBOX_AUTH_TOKEN: %s\n' "$SIMBOX_AUTH_TOKEN"
+fly secrets set "SIMBOX_AUTH_TOKEN=${SIMBOX_AUTH_TOKEN}"
 fly deploy --config deploy/fly/fly.gpu.toml
 ```
 
@@ -82,7 +86,7 @@ Use [`deploy/render/render.yaml`](render/render.yaml) as a Render Blueprint (`SI
 
 ### RunPod (Hardware NVIDIA GPU)
 
-Import [`deploy/runpod/template.json`](runpod/template.json) as a RunPod template (uses `ghcr.io/anshpay/simbox:gpu`, 60 GB volume at `/data`, HTTP port `8080`). Check container logs for your persisted `SIMBOX_AUTH_TOKEN` or supply one before launch.
+Import [`deploy/runpod/template.json`](runpod/template.json) as a RunPod template (uses `ghcr.io/anshpay/simbox:gpu`, 60 GB volume at `/data`, HTTP port `8080`). Set `SIMBOX_AUTH_TOKEN` before launching, or read the generated `0o600` token from `/data/simbox/deploy-token` via RunPod SSH/web terminal.
 
 ### Hetzner / DigitalOcean Droplet / AWS EC2 / GCP GCE / Azure VM
 
@@ -97,7 +101,8 @@ Pass [`deploy/cloud-init.yaml`](cloud-init.yaml) as **User Data** when creating 
 | `PORT` / `SIMBOX_PORT` | `8080` | Gateway HTTP port (`$PORT` takes precedence for PaaS compatibility). |
 | `SIMBOX_LISTEN_HOST` | `127.0.0.1` (`0.0.0.0` if `PORT` set) | Bind address. Non-loopback binds **fail closed** without auth. |
 | `SIMBOX_AUTH_TOKEN` | *(required on non-loopback)* | Bearer / login token (min 12 chars, no whitespace/control chars). |
-| `SIMBOX_AUTO_TOKEN` | `0` | Set `1` to persist a random `0o600` token at `$SIMBOX_HOME/deploy-token`. |
+| `SIMBOX_AUTO_TOKEN` | `0` | Set `1` to persist a random `0o600` token at `$SIMBOX_HOME/deploy-token` (never printed to logs). |
+| `SIMBOX_TRUSTED_PROXIES` | *(unset)* | Comma-separated trusted proxy IPs/CIDRs (e.g. `127.0.0.1,::1`) for per-client rate limiting behind Caddy/Nginx. |
 | `SIMBOX_UPSTREAM_PORT` | `8081` | Loopback-only port for `x86sim serve` (never exposed directly). |
 | `SIMBOX_AUTO_BOOTSTRAP` | `0` (`1` in Docker image) | Run non-blocking first-boot engine/runtime/BYO bootstrap on startup. |
 | `SIMBOX_AUTO_INSTALL_ENGINE` | `1` | Install SHA-256-verified `x86sim` during bootstrap if absent. |
