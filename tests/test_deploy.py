@@ -651,6 +651,7 @@ class TestDeployHttpServer:
             raw_v09 = socket.create_connection(("127.0.0.1", port), timeout=5.0)
             try:
                 raw_v09.sendall(b"GET /healthz\r\n")
+                raw_v09.shutdown(socket.SHUT_WR)
                 v09_resp = raw_v09.recv(4096)
                 assert b"505" in v09_resp
             finally:
