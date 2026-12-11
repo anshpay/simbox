@@ -13,6 +13,7 @@ from simbox.cli.common import (
     print_output,
     require_cli_path,
     resolve_attr,
+    resolve_native_device_arg,
     resolve_timeout_arg,
     strip_leading_double_dash,
 )
@@ -413,8 +414,6 @@ def handle_dev_command(
     *,
     config: SimboxConfig | None = None,
 ) -> int:
-    from simbox.config import resolve_option
-
     client = _resolve_attr("NativeTurboClient")(paths=paths)
     cmd = args.dev_cmd
 
@@ -455,12 +454,7 @@ def handle_dev_command(
         eff_device = (
             args.device
             if args.platform is not None
-            else resolve_option(
-                args.device,
-                env_var="SIMBOX_DEVICE",
-                config_value=config.device if config is not None else None,
-                default=None,
-            )
+            else resolve_native_device_arg(args.device, config=config)
         )
         eff_timeout = resolve_timeout_arg(args.timeout, config=config, default=1800.0)
         msg = client.dev_build(
@@ -478,12 +472,7 @@ def handle_dev_command(
 
     if cmd == "run":
         proj = _optional_path(args.project_dir, "project_dir")
-        eff_device = resolve_option(
-            args.device,
-            env_var="SIMBOX_DEVICE",
-            config_value=config.device if config is not None else None,
-            default=None,
-        )
+        eff_device = resolve_native_device_arg(args.device, config=config)
         eff_timeout = resolve_timeout_arg(args.timeout, config=config, default=1800.0)
         msg = client.dev_run(
             proj,
@@ -501,12 +490,7 @@ def handle_dev_command(
 
     if cmd == "test":
         proj = _optional_path(args.project_dir, "project_dir")
-        eff_device = resolve_option(
-            args.device,
-            env_var="SIMBOX_DEVICE",
-            config_value=config.device if config is not None else None,
-            default=None,
-        )
+        eff_device = resolve_native_device_arg(args.device, config=config)
         eff_timeout = resolve_timeout_arg(args.timeout, config=config, default=1800.0)
         passed, msg = client.dev_test(
             proj,

@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import importlib
 import json
+import re
 import sys
 from collections.abc import Iterator
 from pathlib import Path
@@ -187,6 +188,38 @@ def parse_kv_pairs(pairs: list[str]) -> dict[str, str]:
         k, v = item.split("=", 1)
         out[k.strip()] = v.strip()
     return out
+
+
+_NATIVE_DEVICE_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def resolve_native_device_arg(
+    cli_device: str | None,
+    *,
+    config: SimboxConfig | None = None,
+) -> str | None:
+    """Resolve an optional native x86sim device slug via CLI > SIMBOX_DEVICE > config.toml.
+
+    Non-native config.toml device names (such as macOS simctl display names like
+    ``"iPhone 17 Pro"``) are not forwarded implicitly to native commands, while
+    explicit ``--device`` flags and ``SIMBOX_DEVICE`` values are still passed
+    through unchanged so invalid overrides fail loudly.
+    """
+    from simbox.config import resolve_option
+
+    cfg_device = (
+        config.device
+        if config is not None
+        and config.device is not None
+        and _NATIVE_DEVICE_SLUG_RE.fullmatch(config.device)
+        else None
+    )
+    return resolve_option(
+        cli_device,
+        env_var="SIMBOX_DEVICE",
+        config_value=cfg_device,
+        default=None,
+    )
 
 
 def resolve_vm_name_arg(

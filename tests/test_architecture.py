@@ -150,14 +150,12 @@ def _build_import_graphs(
                         ):
                             _record_edge(mod, pkg, target)
                 else:
-                    # `from . import a, CONST`: submodules resolve to `base_mod.a`;
-                    # symbols from the package `__init__.py` resolve to `base_mod`.
+                    # `from . import a, CONST` / `from .. import vm`:
+                    # Python imports the base package before resolving submodules or members.
+                    if base_mod in all_mods:
+                        _record_edge(mod, pkg, base_mod)
                     for target in targets:
-                        if target in all_mods:
-                            _record_edge(mod, pkg, target)
-                        elif base_mod in all_mods:
-                            _record_edge(mod, pkg, base_mod)
-                        else:
+                        if target in all_mods or base_mod not in all_mods:
                             _record_edge(mod, pkg, target)
 
     return mod_graph, pkg_graph
@@ -379,6 +377,27 @@ class TestArchitectureGuardrails:
         assert _find_cycles(root_pkg_graph) == [["simbox", "simbox.cli", "simbox"]]
         assert root_pkg_graph["simbox.cli"] == {"simbox"}
         assert "simbox.get_version" not in root_pkg_graph["simbox.cli"]
+
+        # 5. Equivalent absolute (`from simbox import vm`) and relative (`from .. import vm`)
+        # submodule imports record identical edges (including the base package `simbox`).
+        abs_mod_graph, abs_pkg_graph = _build_import_graphs(
+            [
+                ("simbox", True, ast.parse("from .cli import main\n")),
+                ("simbox.cli", True, ast.parse("from simbox import vm\n")),
+                ("simbox.vm", False, ast.parse("")),
+            ]
+        )
+        rel_mod_graph, rel_pkg_graph = _build_import_graphs(
+            [
+                ("simbox", True, ast.parse("from .cli import main\n")),
+                ("simbox.cli", True, ast.parse("from .. import vm\n")),
+                ("simbox.vm", False, ast.parse("")),
+            ]
+        )
+        assert abs_mod_graph == rel_mod_graph
+        assert abs_pkg_graph == rel_pkg_graph
+        assert _find_cycles(rel_mod_graph) == [["simbox", "simbox.cli", "simbox"]]
+        assert _find_cycles(rel_pkg_graph) == [["simbox", "simbox.cli", "simbox"]]
 
     def test_py_typed_marker_and_guest_scripts_compat32(self) -> None:
         assert (SRC_ROOT / "py.typed").is_file()

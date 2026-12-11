@@ -348,6 +348,29 @@ reims_tag = "v0.4.0"
             assert mock_clear.call_args.kwargs["device"] is None
         capsys.readouterr()
 
+        # Non-native macOS simctl display name in config.toml (e.g. "iPhone 17 Pro") must NOT
+        # be forwarded implicitly to native dev/turbo commands, while explicit --device / env
+        # overrides still pass through unchanged.
+        mac_cfg = tmp_path / "mac-device.toml"
+        mac_cfg.write_text('device = "iPhone 17 Pro"\n', encoding="utf-8")
+        monkeypatch.setenv(SIMBOX_CONFIG_ENV, str(mac_cfg))
+        with patch("simbox.cli.NativeTurboClient", return_value=fake_client):
+            assert main(["dev", "build", "--json"]) == 0
+            assert fake_client.dev_build.call_args.kwargs["device"] is None
+            assert main(["dev", "run", "--json"]) == 0
+            assert fake_client.dev_run.call_args.kwargs["device"] is None
+            assert main(["dev", "test", "--json"]) == 0
+            assert fake_client.dev_test.call_args.kwargs["device"] is None
+            assert main(["turbo", "serve", "link", "--json"]) == 0
+            assert fake_client.serve_link.call_args.kwargs["device"] is None
+            # With --control, never silently drop config.device and widen link scope to all devices.
+            assert main(["turbo", "serve", "link", "--control", "--json"]) == 0
+            assert fake_client.serve_link.call_args.kwargs["device"] == "iPhone 17 Pro"
+
+            assert main(["dev", "build", "--device", "iPhone 17 Pro", "--json"]) == 0
+            assert fake_client.dev_build.call_args.kwargs["device"] == "iPhone 17 Pro"
+        capsys.readouterr()
+
     @pytest.mark.parametrize(
         "argv",
         [

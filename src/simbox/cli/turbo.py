@@ -14,6 +14,7 @@ from simbox.cli.common import (
     print_output,
     require_cli_path,
     resolve_attr,
+    resolve_native_device_arg,
     resolve_timeout_arg,
 )
 from simbox.cli.formatting import (
@@ -356,7 +357,14 @@ def register_turbo_parsers(
         "link", parents=[json_parent], help="Generate an expiring device view/control link."
     )
     srv_lk.add_argument("--device", default=None, help="Specific device name.")
-    srv_lk.add_argument("--control", action="store_true", help="Allow interactive touch/key input.")
+    srv_lk.add_argument(
+        "--control",
+        action="store_true",
+        help=(
+            "Allow interactive touch/key input "
+            "(scoped to --device / SIMBOX_DEVICE / config.toml device when set)."
+        ),
+    )
     srv_lk.add_argument("--ttl", default=None, help="Link TTL (e.g. 1h).")
 
     # translator & AOT features & CPU profiling
@@ -563,7 +571,6 @@ def handle_turbo_command(
     *,
     config: SimboxConfig | None = None,
 ) -> int:
-    from simbox.config import resolve_option
     from simbox.turbo import (
         clear_app_bundle_cache,
         diff_app_bundle_cache,
@@ -857,12 +864,19 @@ def handle_turbo_command(
         elif sub == "stop":
             msg = client.serve_stop()
         elif sub == "link":
-            eff_device = resolve_option(
-                args.device,
-                env_var="SIMBOX_DEVICE",
-                config_value=config.device if config is not None else None,
-                default=None,
-            )
+            if args.control:
+                from simbox.config import resolve_option
+
+                # Never silently drop a configured config.device on --control, which would
+                # widen interactive control scope to all devices.
+                eff_device = resolve_option(
+                    args.device,
+                    env_var="SIMBOX_DEVICE",
+                    config_value=config.device if config is not None else None,
+                    default=None,
+                )
+            else:
+                eff_device = resolve_native_device_arg(args.device, config=config)
             msg = client.serve_link(device=eff_device, control=args.control, ttl=args.ttl)
         else:
             raise SimboxError(f"Unhandled serve subcommand: {sub!r}")
