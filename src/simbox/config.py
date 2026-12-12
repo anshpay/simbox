@@ -32,7 +32,17 @@ def default_config_path() -> Path:
             return Path(override).expanduser()
         except (RuntimeError, OSError) as exc:
             raise SimboxError(f"Invalid {SIMBOX_CONFIG_ENV} path {override!r}: {exc}") from exc
-    return xdg_config_home() / "simbox" / "config.toml"
+    try:
+        config_home = xdg_config_home()
+    except (RuntimeError, OSError, ValueError) as exc:
+        raise SimboxError(
+            f"Could not determine simbox config directory: {exc}",
+            hint=(
+                "Set HOME to a valid path, set XDG_CONFIG_HOME to an absolute path "
+                "without control characters, or set SIMBOX_CONFIG."
+            ),
+        ) from exc
+    return config_home / "simbox" / "config.toml"
 
 
 @dataclass(frozen=True)

@@ -148,6 +148,21 @@ class TestCoreNetAndArchive:
                 allowed_hosts=ALLOWED_DOWNLOAD_HOSTS,
             )
 
+    def test_validate_https_url_rejects_non_default_and_malformed_ports(self) -> None:
+        default_port_url = "https://api.github.com:443/repos/x86sim/x86sim/releases"
+        assert validate_https_url(default_port_url, allowed_hosts=ALLOWED_API_HOSTS) == (
+            default_port_url
+        )
+
+        for bad_url in (
+            "https://api.github.com:8443/repos/x86sim/x86sim/releases",
+            "https://api.github.com:80/repos/x86sim/x86sim/releases",
+            "https://api.github.com:bad/repos/x86sim/x86sim/releases",
+            "https://api.github.com:99999/repos/x86sim/x86sim/releases",
+        ):
+            with pytest.raises(EngineInstallError, match=r"[Pp]ort"):
+                validate_https_url(bad_url, allowed_hosts=ALLOWED_API_HOSTS)
+
     def test_sha256_and_safe_extract(self, tmp_path: Path) -> None:
         payload = tmp_path / "artifact.bin"
         payload.write_bytes(b"simbox-core-payload")

@@ -66,11 +66,17 @@ def xdg_data_home() -> Path:
 
 def xdg_config_home() -> Path:
     """Return $XDG_CONFIG_HOME if absolute and non-empty, otherwise ~/.config."""
-    env_xdg = os.environ.get(XDG_CONFIG_HOME_ENV, "").strip()
-    if env_xdg:
-        candidate = Path(env_xdg)
-        if candidate.is_absolute():
-            return candidate
+    raw_xdg = os.environ.get(XDG_CONFIG_HOME_ENV)
+    if raw_xdg is not None:
+        if has_control_chars(raw_xdg):
+            raise ValueError(
+                f"Invalid {XDG_CONFIG_HOME_ENV}: {raw_xdg!r} contains control characters"
+            )
+        env_xdg = raw_xdg.strip()
+        if env_xdg:
+            candidate = Path(env_xdg)
+            if candidate.is_absolute():
+                return candidate
     return Path.home() / ".config"
 
 

@@ -42,7 +42,16 @@ _CLI_DESCRIPTION = (
     "(reims-vgpu + QEMU/QMP)."
 )
 
+_APPLE_NOTICE = (
+    "Apple restricts Xcode and SDK use to Apple hardware running macOS. "
+    "Apple also prohibits running macOS on non-Apple hosts. "
+    "Violations can lead to app rejection or removal, certificate revocation "
+    "or loss of developer membership. "
+    "https://github.com/anshpay/simbox/blob/main/NOTICE.md#apple-licensing-risks"
+)
+
 _CLI_EPILOG = (
+    _APPLE_NOTICE + " "
     "Exit codes: 0=ok, 1=error, 2=usage. "
     "Set SIMBOX_STRUCTURED_EXIT_CODES=1 for granular codes "
     "(3=host readiness/doctor, 4=missing/broken engine, 5=guest/simulator)."
@@ -201,6 +210,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         try:
+            if (
+                getattr(args, "apple_notice", False)
+                and not want_json
+                and not getattr(args, "quiet", False)
+            ):
+                print(f"Warning: {_APPLE_NOTICE}", file=sys.stderr)
             rc = _handle_command(args, parser)
         except SimboxError as exc:
             if want_json:

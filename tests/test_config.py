@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pwd
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,10 @@ from simbox.config import (
     resolve_option,
 )
 from simbox.errors import SimboxError
+
+
+def _missing_uid(_uid: int) -> pwd.struct_passwd:
+    raise KeyError("no such uid")
 
 
 class TestConfigLoading:
@@ -431,3 +436,30 @@ reims_tag = "v0.4.0"
             assert payload["ok"] is False
             assert payload["type"] == "SimboxError"
             assert "--timeout" in payload["error"]
+
+
+class TestConfigHomeResolution:
+    def test_unresolvable_home_raises_structured_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv(SIMBOX_CONFIG_ENV, raising=False)
+        monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+        monkeypatch.delenv("HOME", raising=False)
+        monkeypatch.setattr(pwd, "getpwuid", _missing_uid)
+
+        with pytest.raises(SimboxError, match="config directory") as exc_info:
+            default_config_path()
+        assert exc_info.value.hint
+
+        with pytest.raises(SimboxError, match="config directory"):
+            load_config()
+
+    def test_control_chars_in_xdg_config_home_raise_structured_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv(SIMBOX_CONFIG_ENV, raising=False)
+        monkeypatch.setattr("simbox.paths.os.environ", {"XDG_CONFIG_HOME": "/tmp/bad\x00config"})
+
+        with pytest.raises(SimboxError, match="config directory") as exc_info:
+            default_config_path()
+        assert exc_info.value.hint

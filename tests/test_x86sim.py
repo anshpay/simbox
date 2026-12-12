@@ -1088,6 +1088,34 @@ def test_review_fixes_security_numerics_fuse_and_parsers(
     assert "unknown OS" in _format_native_benchmark(bench_empty_os)
 
 
+def test_runtime_disk_guard_stays_finite_when_catalog_size_overflows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A huge finite catalog size must not turn the guard into inf and crash int()."""
+    from simbox.x86sim import estimate_runtime_min_free_gb
+
+    guard = estimate_runtime_min_free_gb("24B91016s", size_gb=1e308)
+    assert math.isfinite(guard)
+    assert guard > 0.0
+
+    exe = tmp_path / "x86sim"
+    exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    exe.chmod(0o755)
+    client = NativeSimulatorClient(binary_path=exe, env_overrides={"X86SIM_DATA": str(tmp_path)})
+    huge_runtime = X86SimRuntime(
+        build="24B91016s", name="iOS 27.2 Simulator Runtime", size_gb=1e308, platform="ios"
+    )
+    monkeypatch.setattr(client, "list_runtimes", lambda *_a, **_kw: [huge_runtime])
+    monkeypatch.setattr(
+        "simbox.native.client.shutil.disk_usage",
+        lambda _path: type(
+            "Usage", (), {"total": 100 * 1024**3, "used": 80 * 1024**3, "free": 20 * 1024**3}
+        )(),
+    )
+    with pytest.raises(DiskSpaceError, match="24B91016s"):
+        client.fetch_runtime("24B91016s")
+
+
 def test_screenshot_private_staging_reason_and_fifo_rejection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

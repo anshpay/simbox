@@ -12,6 +12,7 @@ from simbox.native.models import (
     DEFAULT_WATCHOS_RUNTIME_BUILD,
     DEFAULT_X86SIM_MIN_RUNTIME_FREE_GB,
     DUO_RUNTIME_BUILD,
+    MAX_MIN_FREE_GB,
     RUNTIME_CONSERVATIVE_FREE_GB_BY_PLATFORM,
     RUNTIME_PEAK_FREE_GB_BY_PLATFORM,
     VALID_PRESET_PLATFORMS,
@@ -311,7 +312,9 @@ def estimate_runtime_min_free_gb(
             # watchOS/tvOS 3.8-3.9 GB unpacks to ~10-11 GB (~14 GB peak).
             mult = 3.4 if clean_sz <= 4.5 else 4.2
             estimated = round(clean_sz * mult + 1.0, 1)
-            return max(floor, estimated)
+            # A huge (but finite) catalog size can overflow the estimate to inf; keep the
+            # guard finite and fail closed at the same ceiling enforced for --min-free-gb.
+            return min(MAX_MIN_FREE_GB, max(floor, estimated))
     if conservative:
         return RUNTIME_CONSERVATIVE_FREE_GB_BY_PLATFORM.get(
             plat, DEFAULT_X86SIM_MIN_RUNTIME_FREE_GB

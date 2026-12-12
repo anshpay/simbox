@@ -8,7 +8,14 @@ import pytest
 
 from simbox.cli import main
 from simbox.errors import SimboxError
-from simbox.paths import SIMBOX_HOME_ENV, XDG_DATA_HOME_ENV, SimboxPaths, find_x86sim_binary
+from simbox.paths import (
+    SIMBOX_HOME_ENV,
+    XDG_CONFIG_HOME_ENV,
+    XDG_DATA_HOME_ENV,
+    SimboxPaths,
+    find_x86sim_binary,
+    xdg_config_home,
+)
 
 
 def _missing_user(_name: str) -> pwd.struct_passwd:
@@ -120,6 +127,14 @@ class TestSimboxHomeResolution:
 
         assert exc_info.value.hint
         assert XDG_DATA_HOME_ENV in exc_info.value.hint
+
+    def test_control_chars_in_xdg_config_home_raise_value_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("simbox.paths.os.environ", {XDG_CONFIG_HOME_ENV: "/tmp/bad\x00config"})
+
+        with pytest.raises(ValueError, match="control characters"):
+            xdg_config_home()
 
     def test_relative_xdg_data_home_falls_back_to_home_local_share(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path

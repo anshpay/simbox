@@ -48,6 +48,14 @@ def validate_https_url(url: str, *, allowed_hosts: frozenset[str]) -> str:
         raise EngineInstallError(f"Refusing non-HTTPS URL: {url!r}")
     if parsed.username is not None or parsed.password is not None:
         raise EngineInstallError(f"Refusing URL with embedded credentials: {url!r}")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise EngineInstallError(f"Malformed URL {url!r}: {exc}") from exc
+    if port is not None and port != 443:
+        raise EngineInstallError(
+            f"Refusing URL with non-default HTTPS port {port}: {url!r} (only port 443 is allowed)"
+        )
     hostname = (parsed.hostname or "").lower()
     if hostname not in allowed_hosts:
         allowed = ", ".join(sorted(allowed_hosts))

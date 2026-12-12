@@ -91,6 +91,11 @@ jobs:
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           generate_release_notes: true
+          body: |
+            **Before downloading** — Apple restricts Xcode and SDK use to Apple hardware running macOS.
+            Running macOS on non-Apple hardware is also prohibited under Apple's standard terms.
+            Violations can lead to app rejection or removal, certificate revocation or loss of developer membership.
+            [Read the risks and Apple terms](https://github.com/${{ github.repository }}/blob/${{ github.ref_name }}/NOTICE.md#apple-licensing-risks)
           files: |
             dist/*.whl
             dist/*.tar.gz
