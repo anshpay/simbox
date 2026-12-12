@@ -225,12 +225,15 @@ class TestBuildCreateArgv:
         ]
         assert argv[6] == str(tmp_path / "OpenCore.qcow2")
 
-        with pytest.raises(VmError, match="Invalid disk path"):
+        with (
+            patch("pwd.getpwnam", side_effect=KeyError),
+            pytest.raises(VmError, match="Invalid disk path"),
+        ):
             build_create_argv(
                 ctl,
                 "tilde-vm",
                 profile,
-                disk=Path("~simbox_no_such_user_9f3c1a/mac27.qcow2"),
+                disk=Path("~missing_user/mac27.qcow2"),
             )
 
     def test_rejects_mismatched_arch_flags_conflicts_and_option_injection(self) -> None:
