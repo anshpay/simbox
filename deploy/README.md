@@ -18,7 +18,7 @@ The CPU and GPU images target Linux amd64. Both start the console without instal
 | Fly.io, RunPod, DigitalOcean App Platform | Local checks of template settings | Live provisioning, region capacity and persistence |
 | Railway | Manual setup for new services | Live deployment |
 
-All provider integrations are **experimental**. CI checks run on deployment changes and weekly. Mark a workload **community verified** or **maintainer verified** only with a dated report that names the version, provider, plan and successful action. Record known incompatibilities alongside the affected workload.
+All provider integrations are **experimental**. The required `cloud-compatibility` check runs on every pull request to `main`. CI also repeats these tests weekly. Mark a workload **community verified** or **maintainer verified** only with a dated report that names the version, provider, plan and successful action. Record known incompatibilities alongside the affected workload.
 
 ## First sign-in
 

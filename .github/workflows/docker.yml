@@ -17,18 +17,10 @@ on:
       - "pyproject.toml"
       - "src/simbox/**"
       - ".github/workflows/docker.yml"
+  # Required on every PR, including changes outside the current Python tree.
   pull_request:
     branches: [main]
-    paths:
-      - "deploy/**"
-      - "render.yaml"
-      - ".do/**"
-      - ".github/scripts/**"
-      - "Dockerfile"
-      - ".dockerignore"
-      - "pyproject.toml"
-      - "src/simbox/**"
-      - ".github/workflows/docker.yml"
+  merge_group:
 
 permissions:
   contents: read
@@ -136,3 +128,19 @@ jobs:
           while IFS= read -r tag; do
             docker push "$tag"
           done <<< "$IMAGE_TAGS"
+
+  cloud-compatibility:
+    # Keep this job name stable. The main branch ruleset requires it.
+    if: always()
+    needs: [templates, build-and-publish]
+    runs-on: ubuntu-24.04
+    permissions: {}
+    timeout-minutes: 2
+    steps:
+      - name: Require templates and both image smoke tests
+        env:
+          TEMPLATES: ${{ needs.templates.result }}
+          IMAGES: ${{ needs.build-and-publish.result }}
+        run: |
+          echo "Templates=$TEMPLATES Images=$IMAGES"
+          test "$TEMPLATES" = success && test "$IMAGES" = success

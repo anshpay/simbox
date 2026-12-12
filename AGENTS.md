@@ -13,6 +13,7 @@ Build a fast, reliable, end-to-end testable, open-source Linux orchestrator for 
 - **Python 3.12+** (`src/simbox/` package layout, `pyproject.toml`, stdlib-first with zero runtime third-party dependencies).
 - **Strict typing:** Full type annotations, `from __future__ import annotations`, dataclasses/TypedDicts/Enums, `py.typed`, and clean `mypy src/simbox`.
 - **Testing & Linting:** Every PR MUST pass `ruff check .`, `ruff format --check .`, `mypy src/simbox`, `shellcheck src/simbox/guest/*.sh`, `for f in src/simbox/guest/*.sh; do bash -O compat32 -n "$f" || exit 1; done`, and `pytest -v`.
+- **Cloud compatibility:** Every PR must pass `cloud-compatibility`. Preserve restricted, CPU-only startup for both images. Exercise optional accelerators with and without their prerequisites, and keep the Python fallback working without special privileges, paid cloud accounts or Apple downloads.
 - **Modular DAG discipline:** Keep shared low-level infrastructure in `src/simbox/core/`, avoid cross-module `_private` imports and circular imports, and preserve PEP 562 lazy loading in `simbox.cli`.
 - **Safe subprocesses:** Never use `shell=True` with untrusted/interpolated input. Always pass argv lists, explicit timeouts, `LC_ALL=C` when parsing output, and structured error types.
 - **No secrets or binaries in git:** Store all runtime artifacts under `SIMBOX_HOME` (default `~/.local/share/simbox`).
