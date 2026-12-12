@@ -6,6 +6,7 @@ services:
   - type: web
     name: simbox-cloud
     runtime: docker
+    autoDeployTrigger: "off"
     dockerfilePath: ./Dockerfile
     dockerContext: .
     plan: standard
@@ -18,10 +19,6 @@ services:
       - key: SIMBOX_AUTH_TOKEN
         generateValue: true
       - key: SIMBOX_AUTO_BOOTSTRAP
-        value: "1"
-      - key: SIMBOX_AUTO_INSTALL_ENGINE
-        value: "1"
-      - key: SIMBOX_DEV_MODE
-        value: "no-xcode"
+        value: "0"
       - key: SIMBOX_GPU
         value: "cpu"

@@ -1,6 +1,4 @@
-# DigitalOcean App Platform 1-click button template (official .do/deploy.template.yaml path).
-# Note: DigitalOcean App Platform containers restrict mount namespaces; for full live
-# iOS Simulators or macOS KVM VMs on DigitalOcean, use deploy/cloud-init.yaml on a Droplet.
+# Early testing. Set SIMBOX_AUTH_TOKEN before launch. Local storage is ephemeral.
 
 spec:
   name: simbox-cloud
@@ -15,7 +13,7 @@ spec:
         deploy_on_push: false
       http_port: 8080
       instance_count: 1
-      instance_size_slug: apps-d-2vcpu-4gb
+      instance_size_slug: apps-s-1vcpu-1gb-fixed
       health_check:
         http_path: /healthz
         initial_delay_seconds: 15
@@ -26,15 +24,9 @@ spec:
           scope: RUN_TIME
           type: SECRET
           value: ""
-        - key: SIMBOX_AUTO_TOKEN
-          scope: RUN_TIME
-          value: "1"
         - key: SIMBOX_AUTO_BOOTSTRAP
           scope: RUN_TIME
-          value: "1"
-        - key: SIMBOX_DEV_MODE
-          scope: RUN_TIME
-          value: "no-xcode"
+          value: "0"
         - key: SIMBOX_GPU
           scope: RUN_TIME
           value: "cpu"

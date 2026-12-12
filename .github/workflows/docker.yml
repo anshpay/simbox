@@ -1,10 +1,17 @@
 name: Container Image
 
 on:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
   push:
     branches: [main]
     tags: ["v*"]
     paths:
+      - "deploy/**"
+      - "render.yaml"
+      - ".do/**"
+      - ".github/scripts/**"
       - "Dockerfile"
       - ".dockerignore"
       - "pyproject.toml"
@@ -13,6 +20,10 @@ on:
   pull_request:
     branches: [main]
     paths:
+      - "deploy/**"
+      - "render.yaml"
+      - ".do/**"
+      - ".github/scripts/**"
       - "Dockerfile"
       - ".dockerignore"
       - "pyproject.toml"
@@ -27,7 +38,34 @@ env:
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
+  templates:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Validate provider settings and Render Blueprint
+        run: |
+          python -m pip install PyYAML==6.0.3 jsonschema==4.26.0
+          curl -fsSL --proto '=https' --max-time 25 --retry 3 --max-filesize 2097152 \
+            https://render.com/schema/render.yaml.json -o "$RUNNER_TEMP/render.json"
+          python .github/scripts/check-deploy.py "$RUNNER_TEMP/render.json" "$RUNNER_TEMP/vm.yml"
+      - name: Validate cloud-init and Compose variants
+        run: |
+          if ! command -v cloud-init >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y cloud-init
+          fi
+          cloud-init schema --config-file deploy/cloud-init.yaml
+          docker compose -f "$RUNNER_TEMP/vm.yml" config -q
+          docker compose -f deploy/docker-compose.yml config -q
+          for overlay in deploy/docker-compose.*.yml; do
+            docker compose -f deploy/docker-compose.yml -f "$overlay" config -q
+          done
+          shellcheck .github/scripts/deploy-smoke.sh
+
   build-and-publish:
+    needs: templates
+    timeout-minutes: 25
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -49,14 +87,6 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: Log in to GitHub Container Registry
-        if: github.event_name != 'pull_request'
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
       - name: Extract Docker metadata
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
@@ -69,14 +99,39 @@ jobs:
             type=semver,pattern={{version}}${{ matrix.tag_suffix }}
             type=sha,prefix=sha-,suffix=${{ matrix.tag_suffix }}
 
-      - name: Build and push clean-room image (${{ matrix.target }})
+      - name: Build clean-room image (${{ matrix.target }})
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           target: ${{ matrix.target }}
           platforms: linux/amd64
-          push: ${{ github.event_name != 'pull_request' }}
+          load: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=${{ matrix.target }}
-          cache-to: ${{ github.event_name != 'pull_request' && format('type=gha,mode=max,scope={0}', matrix.target) || '' }}
+          cache-to: ${{ github.event_name == 'push' && format('type=gha,mode=max,scope={0}', matrix.target) || '' }}
+
+      - name: Test restricted container, browser onboarding and volume replacement
+        env:
+          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          python -m pip install playwright==1.56.0
+          python -m playwright install --with-deps chromium --only-shell
+          bash .github/scripts/deploy-smoke.sh "$(head -n1 <<< "$IMAGE_TAGS")"
+
+      - name: Log in to GitHub Container Registry
+        if: github.event_name == 'push'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish tested image
+        if: github.event_name == 'push'
+        env:
+          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          while IFS= read -r tag; do
+            docker push "$tag"
+          done <<< "$IMAGE_TAGS"

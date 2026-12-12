@@ -836,8 +836,24 @@ class OnboardingManager:
             active = self._active_job.to_dict() if self._active_job is not None else None
             last = self._last_job.to_dict() if self._last_job is not None else None
             upload_in_progress = self._upload_reserved
+        if caps.mode == "dev-only":
+            simulator = "unavailable"
+        elif active or upload_in_progress:
+            simulator = "busy"
+        elif not native_state["engine_installed"]:
+            simulator = "install-engine"
+        elif native_state.get("readiness_error"):
+            simulator = "check-failed"
+        elif not native_state["native_ready"]:
+            simulator = "setup-required"
+        elif not native_state["can_boot_now"]:
+            simulator = "boot-blocked"
+        else:
+            simulator = "ready"
         return {
             "ok": True,
+            "simulator": simulator,
+            "feedback_report": {**caps.feedback_report(), "simulator": simulator},
             "capabilities": caps.to_dict(),
             "config": self.config.to_safe_dict(),
             "onboarding": native_state,
@@ -960,6 +976,11 @@ class OnboardingManager:
         )
 
     def trigger_fetch_runtime(self, build_id: str) -> dict[str, Any]:
+        if self.capabilities.mode == "dev-only":
+            raise HostCheckError(
+                "Runtime downloads are unavailable in dev-only mode",
+                hint=self.capabilities.mode_reason,
+            )
         clean_build = validate_build_id(build_id)
 
         def _work() -> dict[str, Any]:

@@ -38,7 +38,7 @@ ENV SIMBOX_HOME=/data/simbox \
     X86SIM_DATA=/data/x86sim \
     X86SIM_DEVICEMODELS=/data/x86sim/devicemodels \
     APPIMAGE_EXTRACT_AND_RUN=1 \
-    SIMBOX_AUTO_BOOTSTRAP=1 \
+    SIMBOX_AUTO_BOOTSTRAP=0 \
     SIMBOX_AUTO_INSTALL_ENGINE=1 \
     PORT=8080
 
@@ -52,14 +52,14 @@ ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["simbox", "serve", "start"]
 
 # Default CPU / lavapipe software-Vulkan target (works headless without /dev/dri or /dev/fuse).
-FROM base AS runtime
+FROM base AS cpu
 LABEL org.opencontainers.image.title="simbox" \
       org.opencontainers.image.description="Clean-room Linux orchestrator & onboarding gateway for Apple Simulators and Swift/xtool dev loops" \
       org.opencontainers.image.source="https://github.com/anshpay/simbox" \
       org.opencontainers.image.licenses="MIT"
 
 # Hardware NVIDIA Vulkan GPU target (RunPod, Fly.io GPUs, Vast.ai, NVIDIA Container Toolkit).
-FROM runtime AS gpu
+FROM cpu AS gpu
 ENV NVIDIA_VISIBLE_DEVICES=all \
     NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics \
     __GL_SHADER_DISK_CACHE=1 \
@@ -68,3 +68,6 @@ ENV NVIDIA_VISIBLE_DEVICES=all \
     SIMBOX_GPU=auto
 LABEL org.opencontainers.image.title="simbox-gpu" \
       org.opencontainers.image.description="Clean-room simbox image configured for NVIDIA hardware Vulkan Metal acceleration"
+
+# Source-based PaaS builds use the CPU image by default.
+FROM cpu AS runtime

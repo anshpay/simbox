@@ -1,12 +1,4 @@
-# Fly.io GPU template — NVIDIA L40S hardware Vulkan Metal (60 fps zero-copy).
-#
-# Quick launch:
-#   fly launch --config deploy/fly/fly.gpu.toml --no-deploy
-#   export SIMBOX_AUTH_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
-#   printf 'Save your SIMBOX_AUTH_TOKEN: %s\n' "$SIMBOX_AUTH_TOKEN"
-#   fly secrets set "SIMBOX_AUTH_TOKEN=${SIMBOX_AUTH_TOKEN}"
-#   fly deploy --config deploy/fly/fly.gpu.toml
-
+# Experimental Fly.io configuration. Choose a unique app name and check regional capacity.
 app = "simbox-gpu"
 primary_region = "ord"
 
@@ -15,9 +7,8 @@ primary_region = "ord"
 
 [env]
   PORT = "8080"
-  SIMBOX_AUTO_BOOTSTRAP = "1"
+  SIMBOX_AUTO_BOOTSTRAP = "0"
   SIMBOX_AUTO_INSTALL_ENGINE = "1"
-  SIMBOX_AUTO_FETCH_RUNTIME = "24B8117"
   SIMBOX_DEFAULT_DEVICE = "iphone18max"
   SIMBOX_DEFAULT_PRESET = "iphone-18-pro-max"
   SIMBOX_GPU = "auto"

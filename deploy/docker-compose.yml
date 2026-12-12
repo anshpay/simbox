@@ -1,6 +1,6 @@
 # Clean-room Docker Compose stack for Coolify, Dokploy, Portainer, and self-hosted Linux hosts.
 #
-# Quickstart (CPU / lavapipe — works anywhere):
+# Quickstart (CPU / lavapipe):
 #   SIMBOX_AUTH_TOKEN="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')" \
 #     docker compose -f deploy/docker-compose.yml up -d
 #
@@ -26,9 +26,9 @@ services:
       PORT: "8080"
       SIMBOX_AUTH_TOKEN: "${SIMBOX_AUTH_TOKEN:-}"
       SIMBOX_AUTO_TOKEN: "${SIMBOX_AUTO_TOKEN:-1}"
-      SIMBOX_AUTO_BOOTSTRAP: "${SIMBOX_AUTO_BOOTSTRAP:-1}"
+      SIMBOX_AUTO_BOOTSTRAP: "${SIMBOX_AUTO_BOOTSTRAP:-0}"
       SIMBOX_AUTO_INSTALL_ENGINE: "${SIMBOX_AUTO_INSTALL_ENGINE:-1}"
-      SIMBOX_AUTO_FETCH_RUNTIME: "${SIMBOX_AUTO_FETCH_RUNTIME:-24B8117}"
+      SIMBOX_AUTO_FETCH_RUNTIME: "${SIMBOX_AUTO_FETCH_RUNTIME:-}"
       SIMBOX_DEFAULT_DEVICE: "${SIMBOX_DEFAULT_DEVICE:-iphone18}"
       SIMBOX_DEFAULT_PRESET: "${SIMBOX_DEFAULT_PRESET:-iphone-18-pro}"
       SIMBOX_XCODE_URL: "${SIMBOX_XCODE_URL:-}"

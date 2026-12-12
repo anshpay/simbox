@@ -10,6 +10,7 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from typing import Any
 
+from simbox import get_version
 from simbox.core.validate import has_control_chars, validate_bounded_int, validate_port
 from simbox.errors import HostCheckError
 from simbox.native import (
@@ -410,7 +411,8 @@ class DeployConfig:
         else:
             resolved_upstream = parse_int_env(
                 source.get("SIMBOX_UPSTREAM_PORT"),
-                default=DEFAULT_UPSTREAM_PORT,
+                # A provider can assign our usual loopback port to the public gateway.
+                default=8082 if resolved_port == DEFAULT_UPSTREAM_PORT else DEFAULT_UPSTREAM_PORT,
                 minimum=1,
                 maximum=65535,
                 label="SIMBOX_UPSTREAM_PORT",
@@ -595,3 +597,16 @@ class HostCapabilityReport:
         payload = asdict(self)
         payload["warnings"] = list(self.warnings)
         return payload
+
+    def feedback_report(self) -> dict[str, object]:
+        """Only include categorical probe results. Never include paths, names or logs."""
+        return {
+            "version": get_version(),
+            "platform": self.platform_hint,
+            "arch": self.arch if self.arch in {"x86_64", "amd64", "aarch64", "arm64"} else "other",
+            "mode": self.mode,
+            "namespaces": self.userns_available,
+            "kvm": self.kvm_available,
+            "fuse": self.fuse_available,
+            "gpu": self.gpu_vendor,
+        }

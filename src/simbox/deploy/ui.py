@@ -145,6 +145,13 @@ CONSOLE_HTML = """<!DOCTYPE html>
 </header>
 
 <main>
+  <p class="notice">
+    <strong>Cloud deployment is in early testing.</strong>
+    <a style="color:#93c5fd" target="_blank" rel="noopener noreferrer"
+       href="https://github.com/anshpay/simbox/issues/new?template=deployment.yml">
+      Feedback welcome</a>
+    — tell us which provider you tried and what worked or failed. Leave out secrets and logs.
+  </p>
   <section id="auth-card" class="card hidden">
     <h2>Authenticate</h2>
     <p class="muted">
@@ -178,11 +185,19 @@ CONSOLE_HTML = """<!DOCTYPE html>
       <div class="grid" id="cap-grid"></div>
       <div id="mode-notice" class="notice"></div>
       <div id="warnings-box"></div>
+      <p id="sim-status" role="status"></p>
+      <details>
+        <summary>Review deployment report</summary>
+        <pre id="feedback"></pre>
+        <button type="button" class="secondary" id="download-report">Download report</button>
+        <p class="muted">Nothing is sent automatically. Review the file before sharing it.</p>
+      </details>
     </section>
 
     <section class="card" id="onboarding-card">
-      <h2>Clean-Room Onboarding (Stored on Persistent Volume)</h2>
+      <h2>Setup</h2>
       <p class="muted">
+        Confirm that your provider keeps /data across redeploys before installing anything.
         <strong>Before uploading Xcode or fetching runtimes</strong>, check Apple's hosting and
         hardware restrictions. Using Apple software on unauthorized hosts can put your apps
         and developer membership at risk. This image contains no Apple binaries.
@@ -254,14 +269,14 @@ CONSOLE_HTML = """<!DOCTYPE html>
           <option value="apple-tv-4k">Apple TV 4K (4th gen)</option>
         </select>
         <button id="btn-boot" type="button">Create &amp; Boot</button>
-        <button id="btn-freeze" class="secondary" type="button">Freeze (0% CPU)</button>
-        <button id="btn-thaw" class="secondary" type="button">Thaw (&lt;300ms)</button>
+        <button id="btn-freeze" class="secondary" type="button">Freeze</button>
+        <button id="btn-thaw" class="secondary" type="button">Thaw</button>
         <button id="btn-refresh" class="secondary" type="button">Refresh</button>
       </div>
       <pre id="devices-json">[]</pre>
       <div id="sim-view-wrap" class="hidden">
         <div class="row" style="margin-bottom:10px">
-          <span class="badge ok">Live Stream Ready</span>
+          <span class="badge ok">Stream service detected</span>
           <a href="/sim/" target="_blank" rel="noopener" style="color:#93c5fd;font-size:0.86rem">
             Open Simulator in New Tab
           </a>
@@ -376,9 +391,10 @@ CONSOLE_HTML = """<!DOCTYPE html>
       "Darling Namespaces",
       caps.userns_available ? "Available" : "Blocked"
     );
-    addMetric(grid, "GPU / Vulkan", caps.gpu_vendor || "cpu");
-    const memText = caps.mem_total_mb
-      ? caps.mem_available_mb + " / " + caps.mem_total_mb + " MiB free"
+    addMetric(grid, "KVM device", caps.kvm_available ? "Accessible" : "Unavailable");
+    addMetric(grid, "GPU hint", caps.gpu_vendor || "cpu");
+    const memText = caps.mem_total_mb != null
+      ? (caps.mem_available_mb ?? "?") + " / " + caps.mem_total_mb + " MiB free"
       : "Unknown";
     addMetric(grid, "Memory", memText);
     const diskText = caps.disk_free_gb != null ? caps.disk_free_gb + " GiB" : "Unknown";
@@ -413,6 +429,17 @@ CONSOLE_HTML = """<!DOCTYPE html>
       onb.xcode_parts_ready ? "ok" : "warn"
     );
 
+    const explanations = {
+      "unavailable": "Local simulators are unavailable here. You can still try developer setup.",
+      "busy": "Setup is in progress.",
+      "install-engine": "Install the engine to check simulator requirements.",
+      "check-failed": "Simulator check failed. " + (onb.readiness_error || ""),
+      "setup-required": "Finish simulator setup. " + (onb.missing_assets || []).join(", "),
+      "boot-blocked": "Boot checks have not passed. " + (onb.boot_blockers || []).join(", "),
+      "ready": "Simulator checks passed. Choose a device to boot.",
+    };
+    $("sim-status").textContent = explanations[data.simulator] || "Simulator status unknown";
+    $("feedback").textContent = JSON.stringify(data.feedback_report, null, 2);
     const devices = onb.devices || [];
     $("devices-json").textContent = JSON.stringify(devices, null, 2);
 
@@ -448,18 +475,15 @@ CONSOLE_HTML = """<!DOCTYPE html>
     }
 
     const busy = Boolean(data.active_job || data.upload_in_progress);
-    const actionIds = [
-      "btn-install-engine",
-      "btn-setup-dev",
-      "btn-fetch-runtime",
-      "btn-upload-xcode",
-      "btn-fetch-xcode-url",
-      "btn-boot",
-      "btn-freeze",
-      "btn-thaw",
-    ];
-    for (const id of actionIds) {
-      $(id).disabled = busy;
+    $("btn-install-engine").disabled = busy;
+    const noSimulator = caps.mode === "dev-only";
+    $("btn-setup-dev").disabled = busy || !onb.engine_installed;
+    for (const id of ["btn-fetch-runtime", "btn-upload-xcode", "btn-fetch-xcode-url"]) {
+      $(id).disabled = busy || noSimulator || !onb.engine_installed;
+    }
+    $("btn-boot").disabled = busy || noSimulator || data.simulator !== "ready";
+    for (const id of ["btn-freeze", "btn-thaw"]) {
+      $(id).disabled = busy || noSimulator || !devices.length;
     }
 
     if (busy && !pollTimer) {
@@ -469,6 +493,15 @@ CONSOLE_HTML = """<!DOCTYPE html>
       pollTimer = null;
     }
   }
+
+  $("download-report").addEventListener("click", () => {
+    const link = document.createElement("a");
+    const blob = new Blob([$("feedback").textContent], {type: "application/json"});
+    link.href = URL.createObjectURL(blob);
+    link.download = "simbox-deployment.json";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  });
 
   async function loadStatus() {
     const data = await apiFetch("/api/status", { method: "GET" });
@@ -566,7 +599,9 @@ CONSOLE_HTML = """<!DOCTYPE html>
     }
   });
 
-  loadStatus().catch(() => {});
+  loadStatus().catch((err) => {
+    if ($("auth-card").classList.contains("hidden")) showAuth(err.message);
+  });
 })();
 </script>
 </body>

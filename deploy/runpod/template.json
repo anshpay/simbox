@@ -17,15 +17,11 @@
     },
     {
       "key": "SIMBOX_AUTO_BOOTSTRAP",
-      "value": "1"
+      "value": "0"
     },
     {
       "key": "SIMBOX_AUTO_INSTALL_ENGINE",
       "value": "1"
-    },
-    {
-      "key": "SIMBOX_AUTO_FETCH_RUNTIME",
-      "value": "24B8117"
     },
     {
       "key": "SIMBOX_DEFAULT_DEVICE",
@@ -40,5 +36,5 @@
       "value": "auto"
     }
   ],
-  "readme": "# simbox Clean-Room GPU Pod\n\nRuns MIT-licensed **simbox** with hardware NVIDIA Vulkan Metal (`VK_EXT_external_memory_host`). Zero Apple binaries are included in the image.\n\n1. Set `SIMBOX_AUTH_TOKEN` before launching, or read the auto-generated `0600` token from `/data/simbox/deploy-token` via RunPod SSH/web terminal (tokens are never printed to container logs).\n2. Open port `8080` HTTP proxy in RunPod.\n3. Upload your own `XcodeSystemResources.pkg` / `Xcode.xip` (or paste a private HTTPS URL) in the web console to unlock live 60 fps iOS/iPadOS/watchOS/tvOS 27.2 Simulators."
+  "readme": "# simbox GPU Pod — early testing\n\nSet SIMBOX_AUTH_TOKEN before launching. Open the HTTP proxy on port 8080 and check host capabilities before downloading anything. GPU access and simulator support depend on your host. No Apple software is bundled. Review https://github.com/anshpay/simbox/blob/main/NOTICE.md before setup.\n\nFeedback welcome at https://github.com/anshpay/simbox/issues/new?template=deployment.yml"
 }

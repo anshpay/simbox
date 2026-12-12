@@ -1,7 +1,4 @@
-# Railway deployment config for simbox.
-# Probes container capabilities automatically:
-# - Always works cleanly for Mac-free simbox dev (Swift/xtool) & web console.
-# - Automatically enables zero-VM simulators if the Railway runtime allows Darling namespaces.
+# Legacy configuration for existing Railway services. See deploy/README.md for new services.
 #
 # Required Railway settings:
 #   1. Attach a persistent Volume mounted at /data (recommended: 40-50 GB).

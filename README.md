@@ -240,17 +240,20 @@ simbox vm standby-bench macos26 --wait-ssh
 
 ## One-Click Cloud Deploy
 
+**Cloud deployment is in early testing. [Feedback welcome](https://github.com/anshpay/simbox/issues/new?template=deployment.yml)** — tell us what worked, where you got stuck, and which provider you tried. Please leave out tokens and logs.
+
 **Before deploying**, verify [Apple’s hosting and hardware restrictions](https://github.com/anshpay/simbox/blob/main/NOTICE.md#apple-licensing-risks). A private cloud account does not grant permission to upload Xcode or run Apple software on Linux.
 
-Run `simbox` on your own cloud account or VPS using the clean-room MIT-licensed container image (`ghcr.io/anshpay/simbox:latest` / `ghcr.io/anshpay/simbox:gpu`) and built-in authenticated onboarding console (`simbox serve`). Zero Apple binaries are bundled or mirrored — runtimes are fetched directly from Apple's public CDN onto your persistent `/data` volume, and you supply your own `XcodeSystemResources.pkg` / `Xcode.xip` once in the browser wizard.
+Start with the authenticated console on Linux amd64. It checks your host before you choose any downloads. The image includes no Apple software. A working console does not guarantee that a simulator can boot.
 
-| Platform | Template | Supported Modes |
-| --- | --- | --- |
-| **Fly.io** (CPU & NVIDIA L40S GPU) | [`deploy/fly/fly.toml`](deploy/fly/fly.toml) · [`fly.gpu.toml`](deploy/fly/fly.gpu.toml) | Zero-VM Apple 27.2 Simulators + `simbox dev` (Firecracker microVM, auto-suspend) |
-| **RunPod** (NVIDIA GPU Pod) | [`deploy/runpod/template.json`](deploy/runpod/template.json) | 60 fps hardware Metal-over-Vulkan Simulators + `simbox dev` |
-| **Docker / Coolify / Dokploy** | [`deploy/docker-compose.yml`](deploy/docker-compose.yml) | CPU, NVIDIA, AMD (`/dev/udmabuf`), and KVM Compose overlays |
-| **Hetzner / DO / AWS / GCP / Azure** | [`deploy/cloud-init.yaml`](deploy/cloud-init.yaml) | Full parity: Zero-VM Simulators + `simbox dev` + macOS KVM VMs |
-| **Railway / Render / DO App Platform** | [`deploy/railway/railway.toml`](deploy/railway/railway.toml) · [`deploy/render/render.yaml`](deploy/render/render.yaml) · [`.do/deploy.template.yaml`](.do/deploy.template.yaml) | `simbox dev` Swift/`xtool` builds & console (auto-probes Darling namespaces) |
+**Check pricing before confirming.** Both shortcuts open a provider setup page and can create billable resources. They use the default branch.
+
+| Launch | What to expect |
+| --- | --- |
+| [Deploy to Render](https://render.com/deploy?repo=https://github.com/anshpay/simbox) | Paid service and 40 GB disk. Get the generated `SIMBOX_AUTH_TOKEN` from the service environment. |
+| [Deploy to DigitalOcean](https://cloud.digitalocean.com/apps/new?repo=https://github.com/anshpay/simbox/tree/main) | Temporary console only. Set `SIMBOX_AUTH_TOKEN` before launch. Local data disappears on redeploy. |
+| [Docker, Coolify, Dokploy or Linux VM](deploy/README.md#self-hosted) | Use Compose or Ubuntu cloud-init for a host you control. |
+| [Fly.io, Railway or RunPod](deploy/README.md#other-providers) | Manual setup. Check storage, instance availability and permissions first. |
 
 ```bash
 # Probe what your current Linux host/container supports:

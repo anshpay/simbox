@@ -119,6 +119,14 @@ class TestDeployConfigAndValidators:
         assert paas_cfg.auto_dev_mode == "no-xcode"
         assert "super-secret" not in json.dumps(paas_cfg.to_safe_dict())
 
+    def test_provider_assigned_port_only_moves_implicit_upstream(self) -> None:
+        env = {"PORT": "8081", "SIMBOX_AUTO_TOKEN": "1"}
+        cfg = DeployConfig.from_env_and_args(env=env)
+        assert cfg.port == 8081
+        assert cfg.upstream_port == 8082
+        with pytest.raises(HostCheckError, match="must differ"):
+            DeployConfig.from_env_and_args(env={**env, "SIMBOX_UPSTREAM_PORT": "8081"})
+
     def test_rejects_bad_tokens_empty_cli_flags_presets_and_filenames(self) -> None:
         with pytest.raises(HostCheckError, match="too short"):
             validate_auth_token("short")
@@ -192,6 +200,7 @@ class TestHostCapabilityProbes:
         assert detect_platform_hint({"RENDER_SERVICE_ID": "srv-1"}) == "render"
         assert detect_platform_hint({"RUNPOD_POD_ID": "pod-1"}) == "runpod"
         assert detect_platform_hint({"COOLIFY_APP_ID": "1"}) == "coolify"
+        assert detect_platform_hint({"container": "podman"}) == "podman"
         assert detect_platform_hint({}) == "linux-vm"
 
     def test_probe_darling_namespaces_root_and_nonroot(self, tmp_path: Path) -> None:
@@ -465,6 +474,13 @@ class TestOnboardingManagerBehavior:
             mock_st.return_value.installed = True
             mock_client = mock_cls.return_value
             mock_client.list_runtimes.return_value = catalog
+            mock_client.fetch_runtime.side_effect = HostCheckError("interrupted download")
+            mgr.start_auto_bootstrap()
+            for worker in list(mgr._worker_threads):
+                worker.join(timeout=5.0)
+            assert mgr.snapshot_state()["last_job"]["status"] == "failed"
+
+            # A subsequent startup can retry the missing build without a stuck job.
             mock_client.fetch_runtime.side_effect = lambda b: fetched.append(b) or tmp_path / b
             mock_client.status.return_value = ready_obj
             mgr.start_auto_bootstrap()
@@ -472,6 +488,7 @@ class TestOnboardingManagerBehavior:
                 t.join(timeout=5.0)
             mock_client.list_runtimes.assert_called_with("all", timeout=20.0)
             snap = mgr.snapshot_state()
+            assert snap["last_job"]["status"] == "succeeded"
             assert snap["onboarding"]["runtimes_ready"] is True
             assert snap["onboarding"]["xcode_parts_ready"] is True
         assert fetched == ["24B8117"]
@@ -1947,7 +1964,7 @@ class TestDeployTemplatesCleanRoomAndSyntax:
         assert "/dev/dri:/dev/dri" not in kvm_overlay
 
         for rel in (
-            "deploy/render/render.yaml",
+            "render.yaml",
             "deploy/docker-compose.yml",
             "deploy/docker-compose.nvidia.yml",
             "deploy/docker-compose.amd.yml",
@@ -1959,3 +1976,67 @@ class TestDeployTemplatesCleanRoomAndSyntax:
             text = (REPO_ROOT / rel).read_text(encoding="utf-8")
             assert len(text) > 50
             assert "simbox" in text
+
+
+def test_export_report_omits_host_details(capsys: pytest.CaptureFixture[str]) -> None:
+    with patch("simbox.cli.probe_host_capabilities", return_value=_make_fake_caps()):
+        assert main(["serve", "check", "--export-report"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert set(report) == {
+        "version",
+        "platform",
+        "arch",
+        "mode",
+        "namespaces",
+        "kvm",
+        "fuse",
+        "gpu",
+    }
+    assert report["platform"] == "fly"
+    assert report["mode"] == "native"
+
+
+@pytest.mark.parametrize(
+    ("mode", "installed", "ready", "boot", "expected"),
+    [
+        ("dev-only", True, True, True, "unavailable"),
+        ("native", False, False, False, "install-engine"),
+        ("native", True, False, True, "setup-required"),
+        ("full", True, True, False, "boot-blocked"),
+        ("native", True, True, True, "ready"),
+    ],
+)
+def test_simulator_readiness_is_separate_from_gateway(
+    tmp_path: Path, mode: str, installed: bool, ready: bool, boot: bool, expected: str
+) -> None:
+    manager = OnboardingManager(
+        SimboxPaths(home=tmp_path),
+        DeployConfig(host="127.0.0.1", port=8080),
+        capabilities=_make_fake_caps(mode),
+    )
+    state = {"engine_installed": installed, "native_ready": ready, "can_boot_now": boot}
+    with patch.object(manager, "_probe_native_state", return_value=state):
+        snapshot = manager.snapshot_state()
+    assert snapshot["ok"] is True
+    assert snapshot["simulator"] == expected
+    assert snapshot["feedback_report"]["simulator"] == expected
+    if mode == "dev-only":
+        with pytest.raises(HostCheckError, match="dev-only"):
+            manager.trigger_fetch_runtime("24B8117")
+
+
+def test_deployment_checks_container_memory_and_low_disk(tmp_path: Path) -> None:
+    mem = tmp_path / "meminfo"
+    mem.write_text("MemTotal: 8388608 kB\nMemAvailable: 6291456 kB\n")
+    (tmp_path / "memory.max").write_text(str(512 * 1024**2))
+    (tmp_path / "memory.current").write_text(str(64 * 1024**2))
+    with (
+        patch("simbox.deploy.probe._PROC_MEMINFO", mem),
+        patch("simbox.deploy.probe._CGROUP", tmp_path),
+        patch("simbox.deploy.probe._probe_disk_free_gb", return_value=1.0),
+    ):
+        caps = probe_host_capabilities(SimboxPaths(home=tmp_path), env={})
+    assert caps.mem_total_mb == 512
+    assert caps.mem_available_mb == 448
+    assert any("512 MiB" in message for message in caps.warnings)
+    assert any("1.0 GiB" in message for message in caps.warnings)

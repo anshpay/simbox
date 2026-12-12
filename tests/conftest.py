@@ -123,6 +123,7 @@ def _isolate_host_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iter
             "simbox.optimize.jemalloc._SYS_PCI_DEVICES_ROOT", fake_sys / "pci_devices"
         )
         for deploy_var in (
+            "container",
             "PORT",
             "SIMBOX_PORT",
             "SIMBOX_LISTEN_HOST",
@@ -152,6 +153,7 @@ def _isolate_host_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iter
             "KUBERNETES_SERVICE_HOST",
         ):
             monkeypatch.delenv(deploy_var, raising=False)
+        monkeypatch.setattr("simbox.deploy.probe._CGROUP", tmp_path / "_isolated_cgroup")
         monkeypatch.setattr("simbox.deploy.probe._DEV_KVM", tmp_path / "_isolated_deploy_kvm")
         monkeypatch.setattr("simbox.deploy.probe._DEV_DRI", tmp_path / "_isolated_deploy_dri")
         monkeypatch.setattr(

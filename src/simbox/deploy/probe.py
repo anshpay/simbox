@@ -20,6 +20,7 @@ _DEV_KVM = Path("/dev/kvm")
 _DEV_DRI = Path("/dev/dri")
 _DEV_NVIDIA0 = Path("/dev/nvidia0")
 _DOCKERENV = Path("/.dockerenv")
+_CGROUP = Path("/sys/fs/cgroup")
 _PROC_MEMINFO = Path("/proc/meminfo")
 _USERNS_SYSCTL = Path("/proc/sys/kernel/unprivileged_userns_clone")
 _MAX_PROC_MEMINFO_BYTES = 64 * 1024
@@ -43,6 +44,8 @@ def detect_platform_hint(env: Mapping[str, str] | None = None) -> str:
         return "coolify"
     if source.get("KUBERNETES_SERVICE_HOST"):
         return "kubernetes"
+    if source.get("container") == "podman":
+        return "podman"
     if _DOCKERENV.exists():
         return "docker"
     return "linux-vm"
@@ -126,10 +129,25 @@ def _read_proc_meminfo_mb() -> tuple[int | None, int | None]:
             parts = line.split()
             if len(parts) >= 2 and parts[1].isascii() and parts[1].isdigit():
                 avail_kb = int(parts[1])
+    # Containers often see the host's entire RAM in /proc/meminfo.
+    limit = _cgroup_bytes("memory.max")
+    if limit is not None:
+        total_kb = min(total_kb, limit // 1024) if total_kb is not None else limit // 1024
+        usage = _cgroup_bytes("memory.current")
+        remaining = max(0, limit - usage) // 1024 if usage is not None else total_kb
+        avail_kb = min(avail_kb, remaining) if avail_kb is not None else None
     return (
         total_kb // 1024 if total_kb is not None else None,
         avail_kb // 1024 if avail_kb is not None else None,
     )
+
+
+def _cgroup_bytes(name: str) -> int | None:
+    try:
+        value = read_bounded_proc_bytes(_CGROUP / name, 64).strip()
+    except OSError:
+        return None
+    return int(value) if value.isdigit() else None
 
 
 def _probe_disk_free_gb(directory: Path) -> float | None:
@@ -151,7 +169,7 @@ def _probe_gpu_hint(*, udmabuf_available: bool) -> tuple[str, str]:
     if _DEV_NVIDIA0.exists():
         return (
             "nvidia",
-            "NVIDIA GPU device detected (/dev/nvidia0; VK_EXT_external_memory_host zero-copy)",
+            "NVIDIA device detected. Vulkan support is unverified.",
         )
     if _DEV_DRI.is_dir():
         try:
@@ -206,16 +224,10 @@ def probe_host_capabilities(
     is_x86_64 = arch.lower() in {"x86_64", "amd64"}
     if is_linux and is_x86_64 and userns_ok and kvm_ok:
         mode = "full"
-        mode_reason = (
-            "x86_64 Linux with Darling namespaces and /dev/kvm: supports zero-VM Apple 27.2 "
-            "simulators, simbox dev builds, and full macOS KVM VMs."
-        )
+        mode_reason = "Namespace and KVM checks passed. Simulator and VM boot are unverified."
     elif is_linux and is_x86_64 and userns_ok:
         mode = "native"
-        mode_reason = (
-            "x86_64 Linux with Darling namespaces: supports zero-VM Apple 27.2 simulators "
-            "and Mac-free simbox dev builds (no /dev/kvm for full macOS VMs)."
-        )
+        mode_reason = "Namespace check passed. Simulator boot is unverified. KVM is unavailable."
     else:
         mode = "dev-only"
         if not is_linux:
@@ -231,8 +243,7 @@ def probe_host_capabilities(
         else:
             mode_reason = (
                 f"Container runtime blocked Darling namespaces ({userns_detail}). "
-                "Running cleanly in dev/control-plane mode (simbox dev builds + remote worker "
-                "orchestration). Use Fly.io, RunPod, or a Linux VM for local live simulators."
+                "Local simulators are unavailable. Try a Linux host that allows mount namespaces."
             )
 
     return HostCapabilityReport(

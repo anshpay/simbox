@@ -47,10 +47,16 @@ def register_serve_parsers(
     )
     serve_sub = serve_p.add_subparsers(dest="serve_cmd", required=True)
 
-    serve_sub.add_parser(
+    check = serve_sub.add_parser(
         "check",
         parents=[json_parent],
         help="Probe host/container capabilities (namespaces, GPU, KVM, RAM, disk) and deploy mode.",
+    )
+
+    check.add_argument(
+        "--export-report",
+        action="store_true",
+        help="Print a minimal JSON report for voluntary deployment feedback.",
     )
 
     st = serve_sub.add_parser(
@@ -73,7 +79,7 @@ def register_serve_parsers(
         "--upstream-port",
         type=int,
         default=None,
-        help="Loopback port for x86sim serve (default: 8081).",
+        help="Loopback port for x86sim serve (default: 8081, or 8082 on conflict).",
     )
     st.add_argument(
         "--token",
@@ -150,7 +156,9 @@ def handle_serve_command(
     _ = config
     if args.serve_cmd == "check":
         report = resolve_attr("probe_host_capabilities")(paths)
-        if args.json:
+        if args.export_report:
+            print_json(report.feedback_report())
+        elif args.json:
             print_json({"ok": True, **report.to_dict()})
         else:
             print_output(_format_capability_report(report))

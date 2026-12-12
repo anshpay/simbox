@@ -39,9 +39,8 @@ write_files:
           environment:
             PORT: "8080"
             SIMBOX_AUTO_TOKEN: "1"
-            SIMBOX_AUTO_BOOTSTRAP: "1"
+            SIMBOX_AUTO_BOOTSTRAP: "0"
             SIMBOX_AUTO_INSTALL_ENGINE: "1"
-            SIMBOX_AUTO_FETCH_RUNTIME: "24B8117"
             SIMBOX_DEFAULT_DEVICE: "iphone18"
             SIMBOX_DEFAULT_PRESET: "iphone-18-pro"
             SIMBOX_GPU: "auto"

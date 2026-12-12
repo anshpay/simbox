@@ -1,0 +1,43 @@
+name: Cloud deployment feedback
+description: Tell us what worked or where setup got stuck during early testing.
+title: "[Deploy] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Success reports are welcome too. This issue is public. Leave out tokens, URLs,
+        account names, IP addresses, raw logs, screenshots with private details and Apple files.
+  - type: input
+    id: platform
+    attributes:
+      label: Provider and deployment method
+      placeholder: Render Blueprint, Docker Compose, Ubuntu cloud-init…
+    validations:
+      required: true
+  - type: dropdown
+    id: result
+    attributes:
+      label: How far did you get?
+      options:
+        - Provisioning failed
+        - Service started but the console was unreachable
+        - Console opened but sign-in failed
+        - Signed in
+        - Completed a developer build
+        - Booted a simulator
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: What worked or got in the way?
+      description: Include the date, version or commit, and anything you had to change.
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: Optional deployment report
+      description: Review the console report or simbox serve check --export-report before pasting. Omit private information.
+      render: json
