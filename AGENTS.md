@@ -5,6 +5,10 @@ Build a fast, reliable, end-to-end testable, open-source Linux orchestrator for 
 - **Zero-VM Apple 27.2 Simulators & Mac-free Dev Loop** (`iOS`, `iPadOS`, `watchOS`, `tvOS`, `visionOS`, foldable `iPhone Duo`) powered by `x86sim`, rootless Darling, Swift/`xtool`, and cgroup freeze/thaw; and
 - **Instant-On macOS 26 & 27 VMs** powered by `reims-vgpu`, QEMU/KVM/TCG, Ambrosia `vmapple`, QMP zero-CPU standby/wake, custom driver overlays, live snapshots, and SSH/`simctl` automation.
 
+## One-click deployment requests
+
+When a user asks for one-click deploy, cloud setup or help hosting the Simbox console, read and follow [deploy/AGENT_SETUP.md](deploy/AGENT_SETUP.md) before provisioning. A request for deployment instructions or a link alone does not authorize provisioning.
+
 ## Licensing & Legal Boundary
 - **Keep the MIT license and trademark boundary intact:** `LICENSE`, `NOTICE.md`, `TRADEMARK.md`, `license = "MIT"`, and `license-files = ["LICENSE", "NOTICE.md", "TRADEMARK.md"]` in `pyproject.toml` are binding. Never commit Apple binaries, IPSWs, `Xcode.xip`, SDKs, `SimulatorHID`, `CoreSimulatorBridge`, `*.usdz`, credentials, or tokens.
 

@@ -7,6 +7,8 @@
 
 The CPU and GPU images target Linux amd64. Both start the console without installing the engine or fetching Apple software. Check the provider's compute and storage costs before launch. Delete test services and unused volumes when finished.
 
+**Using an AI agent?** [Copy the setup prompt](../README.md#deploy-with-an-ai-agent) or give your agent the [step-by-step instructions](AGENT_SETUP.md).
+
 ## What has been tested?
 
 | Deployment | Evidence | What remains unverified |

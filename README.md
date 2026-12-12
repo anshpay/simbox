@@ -256,6 +256,20 @@ simbox vm standby-bench macos26 --wait-ssh
 
 Start with the authenticated console on Linux amd64. It checks your host before you choose any downloads. The image includes no Apple software. A working console does not guarantee that a simulator can boot.
 
+### Deploy with an AI agent
+
+Copy this prompt into your coding agent. It can use the [setup guide](deploy/AGENT_SETUP.md) even without a local checkout.
+
+```text
+Set up Simbox for me. Follow the one-click deployment guide at
+https://raw.githubusercontent.com/anshpay/simbox/main/deploy/AGENT_SETUP.md
+Use my existing host if suitable. Ask before spending money or making the
+console public. Keep secrets out of chat. Verify sign-in, tell me what
+works on this host, and show me how to stop any charges.
+```
+
+### Choose a provider
+
 **Check pricing before confirming.** Both shortcuts open a provider setup page and can create billable resources. They use the default branch.
 
 | Launch | What to expect |
