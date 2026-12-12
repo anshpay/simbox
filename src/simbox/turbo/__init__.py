@@ -3,6 +3,11 @@
 from __future__ import annotations
 
 from simbox.turbo.client import NativeTurboClient
+from simbox.turbo.dev import (
+    XctestPlatformProbe,
+    annotate_dev_status,
+    probe_xctest_platform,
+)
 from simbox.turbo.freeze import (
     TRANSLATOR_PRESETS,
     FrozenDeviceRecord,
@@ -25,7 +30,11 @@ from simbox.turbo.macho import (
     parse_macho_uuids,
     record_app_bundle_cache,
 )
-from simbox.turbo.runtime import AotFeatureToggle, parse_aot_features_list
+from simbox.turbo.runtime import (
+    AotFeatureToggle,
+    parse_aot_features_list,
+    parse_x86sim_json_output,
+)
 
 __all__ = [
     "TRANSLATOR_PRESETS",
@@ -37,6 +46,8 @@ __all__ = [
     "HostTurboReport",
     "MachOBinarySlice",
     "NativeTurboClient",
+    "XctestPlatformProbe",
+    "annotate_dev_status",
     "apply_host_shader_cache",
     "audit_host_turbo",
     "build_turbo_gpu_env",
@@ -46,5 +57,7 @@ __all__ = [
     "parse_aot_features_list",
     "parse_dev_env_exports",
     "parse_macho_uuids",
+    "parse_x86sim_json_output",
+    "probe_xctest_platform",
     "record_app_bundle_cache",
 ]

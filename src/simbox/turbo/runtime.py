@@ -135,6 +135,72 @@ def parse_aot_features_list(text: str) -> tuple[str, list[AotFeatureToggle]]:
     return preset, toggles
 
 
+_MAX_JSON_SNIPPET_CHARS = 800
+_MAX_JSON_OUTPUT_CHARS = 8 * 1024 * 1024  # 8 MiB safety cap before json.loads
+
+
+def _json_output_snippet(raw: str) -> str:
+    """Quote the tail of what x86sim printed for a JSON parse error message."""
+    text = raw.strip()
+    if not text:
+        return ""
+    if len(text) <= _MAX_JSON_SNIPPET_CHARS:
+        return repr(text)
+    return repr("..." + text[-(_MAX_JSON_SNIPPET_CHARS - 3) :])
+
+
+def _looks_like_truncated_json(raw: str) -> bool:
+    """Heuristically detect a JSON document cut off before its closing bracket."""
+    text = raw.strip()
+    if text.startswith("{"):
+        return not text.endswith("}")
+    if text.startswith("["):
+        return not text.endswith("]")
+    return False
+
+
+def parse_x86sim_json_output(raw: str, *, label: str, command: str) -> dict[str, Any]:
+    """Parse an x86sim JSON document defensively, bounding size, nesting, and diagnostics."""
+    snippet = _json_output_snippet(raw)
+    hint = (
+        f"Run `{command}` directly to inspect x86sim's full output, and verify the "
+        "installed x86sim version supports this command."
+    )
+    if not raw.strip():
+        raise HostCheckError(
+            f"x86sim {label} produced no output (expected JSON from `{command}`)",
+            hint=hint,
+        )
+    if len(raw) > _MAX_JSON_OUTPUT_CHARS:
+        raise HostCheckError(
+            f"x86sim {label} JSON output exceeded {_MAX_JSON_OUTPUT_CHARS} characters "
+            f"(got {len(raw)}); tail: {snippet}",
+            hint=hint,
+        )
+    try:
+        doc = _strict_json_loads(raw)
+    except RecursionError as exc:
+        raise HostCheckError(
+            f"Failed to parse x86sim {label} JSON (excessively nested JSON); "
+            f"x86sim printed: {snippet}",
+            hint=hint,
+        ) from exc
+    except (json.JSONDecodeError, ValueError) as exc:
+        truncated = _looks_like_truncated_json(raw)
+        detail = "truncated JSON document" if truncated else "invalid JSON"
+        raise HostCheckError(
+            f"Failed to parse x86sim {label} JSON ({detail}: {exc}); x86sim printed: {snippet}",
+            hint=hint,
+        ) from exc
+    if not isinstance(doc, dict):
+        raise HostCheckError(
+            f"x86sim {label} JSON root must be an object, got {type(doc).__name__}; "
+            f"x86sim printed: {snippet}",
+            hint=hint,
+        )
+    return doc
+
+
 class TurboRuntimeBase:
     """Core x86sim turbo execution, limits, translator/AOT config, profiling, and env methods."""
 
@@ -224,13 +290,7 @@ class TurboRuntimeBase:
         allowed_returncodes: frozenset[int] = frozenset({0}),
     ) -> dict[str, Any]:
         raw = self._run(args, timeout=timeout, allowed_returncodes=allowed_returncodes)
-        try:
-            doc = _strict_json_loads(raw)
-        except (json.JSONDecodeError, ValueError) as exc:
-            raise HostCheckError(f"Failed to parse x86sim {label} JSON: {exc}") from exc
-        if not isinstance(doc, dict):
-            raise HostCheckError(f"x86sim {label} JSON root must be an object")
-        return doc
+        return parse_x86sim_json_output(raw, label=label, command=" ".join(["x86sim", *args]))
 
     def limits_status(self, *, timeout: float = 30.0) -> dict[str, Any]:
         return self._run_json(["limits", "--json"], label="limits", timeout=timeout)

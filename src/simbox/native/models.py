@@ -30,6 +30,7 @@ from simbox.paths import (
     SIMBOX_X86SIM_BIN_ENV,
     SimboxPaths,
     find_x86sim_binary,
+    xdg_data_home,
 )
 
 logger = logging.getLogger("simbox.native")
@@ -84,6 +85,10 @@ MAX_XCODE_PKG_BYTES = 512 * 1024 * 1024  # 512 MiB
 MAX_USDZ_BYTES = 256 * 1024 * 1024  # 256 MiB
 MAX_BENCHMARK_SAMPLES = 100
 _MAX_OUTPUT_CHARS = 2 * 1024 * 1024  # 2 MiB text cap
+_MAX_ERROR_SNIPPET_CHARS = 2000  # x86sim output tail quoted in SubprocessError message
+_MAX_ERROR_OUTPUT_CHARS = 64 * 1024  # bounded x86sim tail stored on SubprocessError
+_MAX_JSON_OUTPUT_CHARS = 8 * 1024 * 1024  # 8 MiB safety cap before json.loads
+_SWIFT_TOOLCHAIN_REL = Path("x86sim-dev") / "swift" / "usr" / "bin"
 _MAX_MANIFEST_BYTES = 256 * 1024  # 256 KiB
 _DEV_FUSE = Path("/dev/fuse")
 _DEV_UDMABUF = Path("/dev/udmabuf")
@@ -1076,6 +1081,87 @@ def _is_appimage_fuse_error(stderr: str, stdout: str) -> bool:
     )
 
 
+def _which_in_path(cmd: str, path: str | None) -> str | None:
+    """Resolve ``cmd`` against an explicit ``PATH`` while tolerating 1-arg test stubs."""
+    if not path:
+        return None
+    which_fn = shutil.which
+    try:
+        return which_fn(cmd, path=path)
+    except TypeError:
+        return which_fn(cmd)
+
+
+def _executable_file(path: Path) -> bool:
+    try:
+        st = path.stat()
+    except (OSError, ValueError):
+        return False
+    return stat.S_ISREG(st.st_mode) and os.access(path, os.X_OK)
+
+
+def _merge_validated_x86sim_env(
+    env_overrides: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    env = dict(os.environ)
+    if env_overrides:
+        for key, value in env_overrides.items():
+            if (
+                not isinstance(key, str)
+                or not isinstance(value, str)
+                or not key
+                or "=" in key
+                or "\x00" in key
+                or "\x00" in value
+            ):
+                raise HostCheckError(f"Invalid environment override for x86sim: {key!r}")
+            env[key] = value
+    return env
+
+
+def _managed_swift_bin_dir_from_env(env: Mapping[str, str]) -> Path | None:
+    """Resolve x86sim's user-only Swift bin dir from child env without failing on missing HOME."""
+    raw_xdg = env.get("XDG_DATA_HOME", "").strip()
+    if raw_xdg and not _has_control_chars(raw_xdg):
+        candidate = Path(raw_xdg)
+        if candidate.is_absolute():
+            return candidate / _SWIFT_TOOLCHAIN_REL
+    raw_home = env.get("HOME", "").strip()
+    if raw_home and not _has_control_chars(raw_home):
+        home_path = Path(raw_home)
+        if home_path.is_absolute():
+            return home_path / ".local" / "share" / _SWIFT_TOOLCHAIN_REL
+        return None
+    try:
+        return xdg_data_home() / _SWIFT_TOOLCHAIN_REL
+    except (RuntimeError, ValueError, OSError):
+        return None
+
+
+def resolve_swift_binary(env_overrides: Mapping[str, str] | None = None) -> Path | None:
+    """Return ``swift`` from child PATH or x86sim's managed toolchain, if executable."""
+    merged = _merge_validated_x86sim_env(env_overrides)
+    on_path = _which_in_path("swift", merged.get("PATH"))
+    if on_path:
+        return Path(on_path)
+    swift_bin = _managed_swift_bin_dir_from_env(merged)
+    if swift_bin is None:
+        return None
+    candidate = swift_bin / "swift"
+    return candidate if _executable_file(candidate) else None
+
+
+def _bounded_tail(text: str, max_chars: int) -> str:
+    """Return at most ``max_chars`` characters from the end of ``text``."""
+    if max_chars <= 0:
+        return ""
+    if len(text) <= max_chars:
+        return text
+    if max_chars <= 3:
+        return text[-max_chars:]
+    return "..." + text[-(max_chars - 3) :]
+
+
 def _build_x86sim_env(
     binary_path: Path,
     env_overrides: Mapping[str, str] | None = None,
@@ -1101,6 +1187,13 @@ def _build_x86sim_env(
             ):
                 raise HostCheckError(f"Invalid environment override for x86sim: {key!r}")
             env[key] = value
+    if _which_in_path("swift", env.get("PATH")) is None:
+        swift_bin = _managed_swift_bin_dir_from_env(env)
+        if swift_bin is not None and _executable_file(swift_bin / "swift"):
+            current_path = env.get("PATH", "")
+            env["PATH"] = (
+                f"{swift_bin}{os.pathsep}{current_path}" if current_path else str(swift_bin)
+            )
     return env
 
 
@@ -1167,26 +1260,30 @@ def _run_x86sim(
         retry_env["APPIMAGE_EXTRACT_AND_RUN"] = "1"
         proc = _exec_once(retry_env)
 
-    if len(proc.stdout) > _MAX_OUTPUT_CHARS or len(proc.stderr) > _MAX_OUTPUT_CHARS:
-        raise HostCheckError(
-            f"x86sim command output exceeded {_MAX_OUTPUT_CHARS} characters: {' '.join(args)}"
-        )
-
     if proc.returncode not in allowed_returncodes:
-        stderr_snippet = (proc.stderr.strip() or proc.stdout.strip())[:500]
-        hint = (
-            "Install libfuse2 or run with APPIMAGE_EXTRACT_AND_RUN=1."
-            if is_appimage and _is_appimage_fuse_error(proc.stderr, proc.stdout)
-            else ""
+        # Check the exit code BEFORE output size: long builds may emit megabytes and succeed,
+        # and the actionable compiler/build failure sits at the tail of the log, not the head.
+        combined = proc.stderr.strip() or proc.stdout.strip()
+        tail = _bounded_tail(combined, _MAX_ERROR_SNIPPET_CHARS)
+        output_truncated = (
+            len(proc.stdout) > _MAX_OUTPUT_CHARS or len(proc.stderr) > _MAX_OUTPUT_CHARS
         )
+        hint_parts: list[str] = []
+        if is_appimage and _is_appimage_fuse_error(proc.stderr, proc.stdout):
+            hint_parts.append("Install libfuse2 or run with APPIMAGE_EXTRACT_AND_RUN=1.")
+        if output_truncated:
+            hint_parts.append(
+                f"x86sim printed more than {_MAX_OUTPUT_CHARS} characters; only the tail "
+                "is shown. Re-run the x86sim command directly to see the full log."
+            )
         raise SubprocessError(
             f"x86sim {' '.join(args)} failed with exit code {proc.returncode}"
-            + (f": {stderr_snippet}" if stderr_snippet else ""),
+            + (f": {tail}" if tail else ""),
             cmd=argv,
             returncode=proc.returncode,
-            stdout=proc.stdout,
-            stderr=proc.stderr,
-            hint=hint,
+            stdout=_bounded_tail(proc.stdout, _MAX_ERROR_OUTPUT_CHARS),
+            stderr=_bounded_tail(proc.stderr, _MAX_ERROR_OUTPUT_CHARS),
+            hint=" ".join(hint_parts) or None,
         )
     return proc
 
@@ -1275,6 +1372,7 @@ BUILD_ID_RE = _BUILD_ID_RE
 BUILD_LETTER_TO_PLATFORM = _BUILD_LETTER_TO_PLATFORM
 BUILD_PREFIX_LETTER_RE = _BUILD_PREFIX_LETTER_RE
 MAX_OUTPUT_CHARS = _MAX_OUTPUT_CHARS
+MAX_JSON_OUTPUT_CHARS = _MAX_JSON_OUTPUT_CHARS
 MAX_MANIFEST_BYTES = _MAX_MANIFEST_BYTES
 MAX_TIMEOUT_SECONDS = _MAX_TIMEOUT_SECONDS
 MAX_MIN_FREE_GB = _MAX_MIN_FREE_GB

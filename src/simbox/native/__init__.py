@@ -58,6 +58,7 @@ from simbox.native.models import (
     describe_gpu_transport,
     has_usable_fuse,
     has_usable_udmabuf,
+    resolve_swift_binary,
     resolve_x86sim_binary,
     run_x86sim,
     run_x86sim_interactive,
@@ -105,6 +106,7 @@ from simbox.native.presets import (
 from simbox.native.xcode import (
     setup_x86sim_xcode_parts,
     setup_x86sim_xcode_parts_from_vm,
+    x86sim_data_dir,
 )
 
 __all__ = [
@@ -186,6 +188,7 @@ __all__ = [
     "probe_x86sim_runtimes",
     "resolve_model_or_preset",
     "resolve_native_device_preset",
+    "resolve_swift_binary",
     "resolve_x86sim_binary",
     "run_x86sim",
     "run_x86sim_interactive",
@@ -206,4 +209,5 @@ __all__ = [
     "validate_target_selector",
     "validate_timeout",
     "validate_url",
+    "x86sim_data_dir",
 ]
