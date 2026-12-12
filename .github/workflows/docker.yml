@@ -66,7 +66,8 @@ jobs:
   build-and-publish:
     needs: templates
     timeout-minutes: 25
-    runs-on: ubuntu-latest
+    # Playwright 1.56 has no Chromium headless shell for Ubuntu 26.04.
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       packages: write
