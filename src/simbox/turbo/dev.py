@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import os
+import re
+import shlex
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from simbox.core.validate import has_control_chars
 from simbox.errors import HostCheckError
 from simbox.native import (
+    resolve_swift_binary,
     run_x86sim,
     validate_bundle_id,
     validate_device_name,
@@ -16,6 +22,7 @@ from simbox.native import (
     validate_path,
     validate_timeout,
     validate_url,
+    x86sim_data_dir,
 )
 from simbox.turbo.freeze import (
     MAX_PASSTHROUGH_ARGS,
@@ -65,12 +72,268 @@ _validate_url = validate_url
 _validate_value_text = validate_value_text
 _validate_xcode_target_name = validate_xcode_target_name
 
+_XCTEST_PLATFORM_PIECE_ID = "xctest-platform"
+_XCTEST_PLATFORMS_ENV = "X86SIM_XCTEST_PLATFORMS"
+_XCTEST_FRAMEWORK_REL = Path("Developer/Library/Frameworks/XCTest.framework")
+_MAX_XTOOL_SDK_SCAN_ENTRIES = 64
+_SWIFT_INSTALL_HINT = (
+    "Install Swift with 'simbox dev setup swift' (or 'simbox dev setup toolchain'), "
+    "then ensure the Swift bin directory is on PATH."
+)
+_MISSING_SWIFT_RE = re.compile(
+    r"(?m)^(?:nice:\s+|env:\s+|(?:/[^\s:]+/)?(?:ba|da|z)?sh:\s+(?:line\s+\d+:\s+|\d+:\s+)?)?"
+    r"'?swift'?:\s*(?:No such file or directory|command not found|not found)\b"
+)
+
+
+@dataclass(frozen=True)
+class XctestPlatformProbe:
+    """Where ``x86sim test`` looks for (and whether it finds) XCTest's platform files."""
+
+    available: bool
+    platform_dir: Path | None
+    searched: tuple[Path, ...]
+    override: Path | None
+    suggested_xtool_platforms: Path | None = None
+
+
+def _merged_child_env(env_overrides: Mapping[str, str] | None) -> dict[str, str]:
+    """Return the child process environment (host env plus overrides)."""
+    merged = dict(os.environ)
+    if env_overrides:
+        merged.update(env_overrides)
+    return merged
+
+
+def _resolve_child_home(merged: Mapping[str, str]) -> Path | None:
+    """Resolve HOME from the merged child environment without raising on missing passwd entry."""
+    raw_home = merged.get("HOME", "")
+    if raw_home:
+        if has_control_chars(raw_home):
+            return None
+        home_path = Path(raw_home)
+        return home_path if home_path.is_absolute() else None
+    try:
+        return Path.home()
+    except (RuntimeError, OSError):
+        return None
+
+
+def _has_xctest_framework(platform_dir: Path) -> bool:
+    try:
+        return (platform_dir / _XCTEST_FRAMEWORK_REL).is_dir()
+    except (OSError, ValueError):
+        return False
+
+
+def _detect_xtool_platforms_dir(merged: Mapping[str, str]) -> Path | None:
+    """Locate an extracted xtool SDK Platforms dir containing iPhoneSimulator XCTest frameworks."""
+    raw_cache = merged.get("XDG_CACHE_HOME", "")
+    cache_root: Path | None = None
+    if raw_cache and not has_control_chars(raw_cache):
+        candidate_cache = Path(raw_cache)
+        if candidate_cache.is_absolute():
+            cache_root = candidate_cache
+    if cache_root is None:
+        home = _resolve_child_home(merged)
+        if home is not None:
+            cache_root = home / ".cache"
+    if cache_root is None:
+        return None
+
+    xtool_cache = cache_root / "xtool"
+    try:
+        if xtool_cache.is_symlink() or not xtool_cache.is_dir():
+            return None
+        entries = sorted(
+            (
+                entry
+                for entry in xtool_cache.iterdir()
+                if entry.name.startswith("darwin-") and entry.name.endswith(".xtoolsdk")
+            ),
+            key=lambda p: p.name,
+            reverse=True,
+        )[:_MAX_XTOOL_SDK_SCAN_ENTRIES]
+    except (OSError, ValueError):
+        return None
+
+    for entry in entries:
+        try:
+            if entry.is_symlink() or not entry.is_dir():
+                continue
+        except (OSError, ValueError):
+            continue
+        platforms_dir = entry / "Developer" / "Platforms"
+        if _has_xctest_framework(platforms_dir / "iPhoneSimulator.platform"):
+            return platforms_dir
+    return None
+
+
+def _build_xctest_fetch_hint(suggested_platforms: Path | None) -> str:
+    if suggested_platforms is not None:
+        quoted = shlex.quote(str(suggested_platforms))
+        return (
+            f"Run `x86sim test fetch-platform ios --platform {quoted}` "
+            f"(or set {_XCTEST_PLATFORMS_ENV}={quoted}): "
+            "`simbox dev xctest` needs the iPhoneSimulator XCTest platform files."
+        )
+    return (
+        "Run `x86sim test fetch-platform ios --platform <xtool SDK>/Developer/Platforms` "
+        f"(or point {_XCTEST_PLATFORMS_ENV} at a copy of Xcode's Platforms): "
+        "`simbox dev xctest` needs the iPhoneSimulator XCTest platform files."
+    )
+
+
+def _xctest_platform_candidates(
+    env_overrides: Mapping[str, str] | None,
+    *,
+    binary_path: Path | None = None,
+) -> tuple[tuple[Path, ...], Path | None, dict[str, str]]:
+    """Mirror x86sim v0.12.9 find_platform() candidate order and mode semantics."""
+    merged = _merged_child_env(env_overrides)
+    candidates: list[Path] = []
+    seen: set[Path] = set()
+    override: Path | None = None
+
+    def _add(path: Path) -> None:
+        if path not in seen:
+            seen.add(path)
+            candidates.append(path)
+
+    # 1. Explicit override (verbatim — upstream does not strip whitespace).
+    raw_override = merged.get(_XCTEST_PLATFORMS_ENV, "")
+    if raw_override and "\x00" not in raw_override:
+        override = Path(raw_override)
+        _add(override / "iPhoneSimulator.platform")
+        _add(override)
+
+    # 2. Standalone binary X86SIM_ROOT/sdks (AppRun overwrites X86SIM_ROOT with data dir).
+    is_appimage = binary_path is not None and binary_path.name.lower().endswith(".appimage")
+    if not is_appimage:
+        raw_root = merged.get("X86SIM_ROOT", "")
+        if raw_root and "\x00" not in raw_root:
+            root_sdks = Path(raw_root) / "sdks"
+            _add(root_sdks / "iPhoneSimulator.platform")
+            _add(root_sdks)
+
+    # 3. Managed x86sim data dir sdks (AppImage default + X86SIM_DATA/XDG_DATA_HOME).
+    try:
+        sdks = x86sim_data_dir(env_overrides) / "sdks"
+    except (HostCheckError, OSError, ValueError):
+        sdks = None
+    if sdks is not None:
+        _add(sdks / "iPhoneSimulator.platform")
+        _add(sdks)
+
+    # 4. Upstream xtool SwiftPM SDK fallback under child HOME.
+    home = _resolve_child_home(merged)
+    if home is not None:
+        swiftpm_platform = (
+            home
+            / ".config"
+            / "swiftpm"
+            / "swift-sdks"
+            / "darwin.artifactbundle"
+            / "Developer"
+            / "Platforms"
+            / "iPhoneSimulator.platform"
+        )
+        _add(swiftpm_platform)
+
+    return tuple(candidates), override, merged
+
+
+def probe_xctest_platform(
+    env_overrides: Mapping[str, str] | None = None,
+    *,
+    binary_path: Path | None = None,
+) -> XctestPlatformProbe:
+    """Check whether ``x86sim test`` can load XCTest for the iOS Simulator."""
+    searched, override, merged = _xctest_platform_candidates(
+        env_overrides,
+        binary_path=binary_path,
+    )
+    for candidate in searched:
+        if _has_xctest_framework(candidate):
+            try:
+                resolved = candidate.resolve()
+            except (OSError, RuntimeError):
+                resolved = candidate
+            return XctestPlatformProbe(
+                available=True,
+                platform_dir=resolved,
+                searched=searched,
+                override=override,
+                suggested_xtool_platforms=None,
+            )
+    suggested = _detect_xtool_platforms_dir(merged)
+    return XctestPlatformProbe(
+        available=False,
+        platform_dir=None,
+        searched=searched,
+        override=override,
+        suggested_xtool_platforms=suggested,
+    )
+
+
+def annotate_dev_status(
+    doc: dict[str, Any],
+    *,
+    env_overrides: Mapping[str, str] | None = None,
+    binary_path: Path | None = None,
+) -> dict[str, Any]:
+    """Augment x86sim's ``dev status`` with XCTest platform readiness (``ready_xctest``).
+
+    Preserves upstream ``ready_sim`` so app build/run workflows remain accurately reported,
+    while surfacing ``ready_xctest``, an ``xctest-platform`` piece, and an auto-detected
+    ``fetch-platform`` hint when XCTest platform files are missing.
+    """
+    annotated = dict(doc)
+    probe = probe_xctest_platform(env_overrides, binary_path=binary_path)
+    if probe.available:
+        state, detail, fix = "ok", f"XCTest platform at {probe.platform_dir}", ""
+    else:
+        state = "missing"
+        detail = (
+            "no XCTest platform in " + ", ".join(str(p) for p in probe.searched)
+            if probe.searched
+            else "no XCTest platform: x86sim's data directory could not be resolved"
+        )
+        fix = _build_xctest_fetch_hint(probe.suggested_xtool_platforms)
+
+    raw_pieces = doc.get("pieces")
+    pieces = list(raw_pieces) if isinstance(raw_pieces, list) else []
+    pieces = [
+        p for p in pieces if not (isinstance(p, dict) and p.get("id") == _XCTEST_PLATFORM_PIECE_ID)
+    ]
+    pieces.append(
+        {
+            "id": _XCTEST_PLATFORM_PIECE_ID,
+            "title": "XCTest platform",
+            "state": state,
+            "detail": detail,
+            "fix": fix,
+        }
+    )
+    annotated["pieces"] = pieces
+    annotated["ready_xctest"] = bool(doc.get("ready_sim") is True and probe.available)
+    if not probe.available:
+        annotated["xctest_hint"] = fix
+    else:
+        annotated.pop("xctest_hint", None)
+    return annotated
+
 
 class TurboDevMixin(TurboRuntimeBase):
     """Mac-free Swift, xtool, XCTest, React Native, Flutter, CocoaPods, and device methods."""
 
     def dev_status(self, *, timeout: float = 30.0) -> dict[str, Any]:
-        return self._run_json(["dev", "status", "--json"], label="dev status", timeout=timeout)
+        doc = self._run_json(["dev", "status", "--json"], label="dev status", timeout=timeout)
+        return annotate_dev_status(
+            doc,
+            env_overrides=self._effective_env(),
+            binary_path=self.binary,
+        )
 
     def dev_setup(
         self,
@@ -581,11 +844,17 @@ class TurboDevMixin(TurboRuntimeBase):
             args.extend(["--json", _validate_abs_path_arg(json_out, "results JSON")])
         if junit_out is not None:
             args.extend(["--junit", _validate_abs_path_arg(junit_out, "junit XML")])
+        env_overrides = self._effective_env()
+        if spm_dir is not None and resolve_swift_binary(env_overrides) is None:
+            raise HostCheckError(
+                "Swift toolchain not found; cannot build SwiftPM tests",
+                hint=_SWIFT_INSTALL_HINT,
+            )
         proc = _run_x86sim(
             self.binary,
             args,
             timeout=timeout,
-            env_overrides=self._effective_env(),
+            env_overrides=env_overrides,
             allowed_returncodes=frozenset({0, 1}),
         )
         out = proc.stdout.strip()
@@ -593,4 +862,16 @@ class TurboDevMixin(TurboRuntimeBase):
         combined = (
             f"{out}\n{err}".strip() if (proc.returncode != 0 and out and err) else (out or err)
         )
+        if proc.returncode != 0:
+            if _MISSING_SWIFT_RE.search(combined):
+                raise HostCheckError(
+                    "x86sim could not execute the Swift toolchain while running XCTest",
+                    hint=_SWIFT_INSTALL_HINT,
+                )
+            if "no xctest frameworks for iphonesimulator" in combined.lower():
+                suggested = _detect_xtool_platforms_dir(_merged_child_env(env_overrides))
+                raise HostCheckError(
+                    "x86sim test could not find iPhoneSimulator XCTest frameworks",
+                    hint=_build_xctest_fetch_hint(suggested),
+                )
         return proc.returncode == 0, combined

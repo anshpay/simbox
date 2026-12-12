@@ -186,3 +186,70 @@ def wait_proc_locked(
         else:
             time.sleep(step)
         delay = min(delay * 2.0, 0.025)
+
+
+def run_bounded(
+    argv: list[str],
+    *,
+    env: Mapping[str, str],
+    cwd: str | None,
+    timeout: float,
+    max_bytes: int,
+) -> subprocess.CompletedProcess[str]:
+    """Drain both pipes on one thread, retaining a bounded tail of each stream."""
+    if max_bytes <= 0:
+        raise ValueError("max_bytes must be positive")
+    deadline = time.monotonic() + timeout
+    buffers = (bytearray(), bytearray())
+    truncated = [False, False]
+    with (
+        selectors.DefaultSelector() as selector,
+        subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            cwd=cwd,
+        ) as proc,
+    ):
+        try:
+            for index, pipe in enumerate((proc.stdout, proc.stderr)):
+                if pipe is None:
+                    raise OSError("Missing subprocess pipe")
+                os.set_blocking(pipe.fileno(), False)
+                selector.register(pipe, selectors.EVENT_READ, index)
+            while selector.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                for key, _ in selector.select(min(remaining, 1.0)):
+                    try:
+                        chunk = os.read(key.fd, 65536)
+                    except BlockingIOError:
+                        continue
+                    if not chunk:
+                        selector.unregister(key.fd)
+                        continue
+                    buf = buffers[key.data]
+                    buf.extend(chunk)
+                    if len(buf) > max_bytes:
+                        truncated[key.data] = True
+                        del buf[:-max_bytes]
+            code = proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+        except BaseException:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=0.2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+            raise
+
+    def decode(index: int) -> str:
+        # Never let a truncated suffix masquerade as a complete JSON document.
+        prefix = "[output truncated]\n" if truncated[index] else ""
+        value = buffers[index].decode("utf-8", errors="replace")
+        return prefix + value.replace("\r\n", "\n").replace("\r", "\n")
+
+    return subprocess.CompletedProcess(argv, code, decode(0), decode(1))

@@ -55,6 +55,8 @@ def _isolate_host_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iter
         monkeypatch.delenv("X86SIM_SCRATCH", raising=False)
         monkeypatch.delenv("X86SIM_APPLESIM", raising=False)
         monkeypatch.delenv("X86SIM_DEVICEMODELS", raising=False)
+        monkeypatch.delenv("X86SIM_XCTEST_PLATFORMS", raising=False)
+        monkeypatch.delenv("X86SIM_ROOT", raising=False)
         monkeypatch.delenv("REIMS_CTL_DATA_DIR", raising=False)
         monkeypatch.delenv("REIMS_CTL_CONFIG_DIR", raising=False)
         monkeypatch.delenv("PKG_CONFIG", raising=False)
@@ -92,7 +94,10 @@ def _isolate_host_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iter
         monkeypatch.setattr("simbox.native.models._DEV_UDMABUF", tmp_path / "_isolated_dev_udmabuf")
         monkeypatch.setattr("simbox.native.models._LIBFUSE2_FALLBACK_PATHS", ())
         monkeypatch.setattr("simbox.native.models._LDCONFIG_FALLBACK_PATHS", ())
-        monkeypatch.setattr("simbox.native.models.shutil.which", lambda _name: None)
+        monkeypatch.setattr(
+            "simbox.native.models.shutil.which",
+            lambda _name, path=None: None,
+        )
         monkeypatch.delenv("MESA_SHADER_CACHE_DIR", raising=False)
         monkeypatch.delenv("__GL_SHADER_DISK_CACHE_PATH", raising=False)
         monkeypatch.setattr("simbox.turbo.freeze._PROC_ROOT", tmp_path / "_isolated_proc")
