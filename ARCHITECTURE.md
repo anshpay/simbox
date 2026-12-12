@@ -98,6 +98,7 @@ flowchart TD
 ### Layer 5 — Diagnostics, Verification & Workflows
 - `simbox/doctor.py` — Multi-backend host readiness checks (kernel, `/dev/kvm`, `/dev/udmabuf`, Vulkan, disk, libs, engine, MGLRU, KVM tuning, VM storage, ARM64 TCG, native iOS).
 - `simbox/deploy/` — Clean-room cloud deployment gateway (`models.py`, `probe.py`, `onboarding.py`, `ui.py`, `server.py`) powering `simbox serve` (capability probing, fail-closed Bearer/HttpOnly session auth, SSRF-hardened BYO onboarding, loopback simulator proxy).
+- `simbox/deploy/relay.py` holds the authenticated console’s single-worker registration and bounded, in-memory request queue. `worker.py` polls outbound and dispatches validated simulator commands through onboarding and the native client. No worker listener is required.
 - `simbox/smoke.py` — End-to-end iOS Simulator smoke test with RFC 2083 non-blank screenshot verification.
 - `simbox/benchmark.py` — VM boot, SSH, and `simctl` latency benchmark suite.
 - `simbox/macos27.py` — ARM64 macOS 27 `finish-eacs` first-boot monitor and orchestrator.

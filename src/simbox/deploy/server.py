@@ -44,6 +44,7 @@ from simbox.deploy.onboarding import (
     ensure_runtime_dirs,
     release_stage_lock,
 )
+from simbox.deploy.relay import MAX_FRAME, Relay
 from simbox.deploy.ui import CONSOLE_HTML
 from simbox.errors import DiskSpaceError, HostCheckError, SimboxError
 from simbox.paths import SimboxPaths
@@ -373,6 +374,7 @@ class SimboxDeployServer(http.server.ThreadingHTTPServer):
         self.config = config
         self.manager = manager
         self.auth = _AuthManager(auth_token)
+        self.relay = Relay(paths.home) if self.auth.enabled else None
         self.trusted_proxy_networks = tuple(
             normalize_trusted_proxy_network(cidr) for cidr in config.trusted_proxies
         )
@@ -429,6 +431,8 @@ class SimboxDeployServer(http.server.ThreadingHTTPServer):
                 if self._shutdown_w_fd >= 0:
                     with contextlib.suppress(OSError):
                         os.write(self._shutdown_w_fd, b"x")
+            if self.relay:
+                self.relay.close()
             # Call shutdown(SHUT_RDWR) under lock so the owner thread cannot concurrently
             # unregister & close the FD; FD closing stays strictly owned by the handler thread.
             for sock in list(self._active_uploads.values()):
@@ -920,14 +924,14 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
         self._body_consumed = True
         return raw
 
-    def _read_json_body(self) -> dict[str, Any]:
-        raw = self._read_exact_body(max_bytes=_MAX_JSON_BODY_BYTES, required=False)
+    def _read_json_body(self, limit: int = _MAX_JSON_BODY_BYTES) -> dict[str, Any]:
+        raw = self._read_exact_body(max_bytes=limit, required=False)
         if not raw:
             return {}
         try:
             decoded = raw.decode("utf-8")
             parsed = strict_json_loads(decoded)
-        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        except (ValueError, RecursionError) as exc:
             raise HostCheckError(f"Invalid JSON body: {exc}") from exc
         if not isinstance(parsed, dict):
             raise HostCheckError("JSON body must be an object")
@@ -958,6 +962,12 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
 
         if path in {"/", "/index.html"}:
             self._send_html(200, CONSOLE_HTML)
+            return
+
+        if path == "/api/worker/status":
+            if self._check_auth():
+                relay = self.server.relay
+                self._send_json(200, {"enabled": bool(relay), **(relay.status() if relay else {})})
             return
 
         if path == "/api/status":
@@ -1032,6 +1042,10 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path
 
+        if path in {"/worker/pair", "/worker/poll"}:
+            self._worker_exchange(path)
+            return
+
         if path == "/api/auth/login":
             self._handle_login()
             return
@@ -1069,6 +1083,19 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
             return
 
         try:
+            if path in {"/api/worker/code", "/api/worker/revoke", "/api/worker/action"}:
+                relay = self.server.relay
+                if relay is None:
+                    raise HostCheckError("Enable console authentication to use workers")
+                data = self._read_json_body()
+                if path == "/api/worker/code":
+                    self._send_json(200, {"code": relay.issue()})
+                elif path == "/api/worker/revoke":
+                    relay.revoke()
+                    self._send_json(200, {"ok": True})
+                else:
+                    self._send_json(200, relay.submit(data))
+                return
             if path == "/api/actions/install-engine":
                 self._read_json_body()
                 job = self.server.manager.trigger_install_engine()
@@ -1161,6 +1188,36 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
             status = 507 if exc.errno == errno.ENOSPC else 500
             with contextlib.suppress(OSError):
                 self._send_json(status, {"ok": False, "error": f"Filesystem or I/O error: {exc}"})
+
+    def _worker_exchange(self, path: str) -> None:
+        relay = self.server.relay
+        auth = self.headers.get("Authorization", "")
+        key = auth.removeprefix("Worker ")
+        response: dict[str, Any] | None = None
+        try:
+            if relay and auth.startswith("Worker ") and key.isascii() and key:
+                if path == "/worker/pair":
+                    self._read_exact_body(max_bytes=2)
+                    with self.server._shutdown_lock:
+                        token = None if self.server._shutdown_signaled else relay.pair(key)
+                    if token:
+                        response = {"key": token}
+                elif relay.authorized(key):
+                    data = self._read_json_body(MAX_FRAME * 4 // 3 + _MAX_JSON_BODY_BYTES)
+                    response = relay.poll(key, data)
+            if response is None and self.server._shutdown_signaled:
+                self._send_json(503, {"error": "Restarting"})
+            elif response is None:
+                self.close_connection = True
+                self._send_json(401, {"error": "Invalid or expired worker credential"})
+            else:
+                self._send_json(200, response)
+        except (SimboxError, ValueError, RecursionError):
+            self._send_json(400, {"error": "Invalid worker message"})
+        except ConnectionError:
+            self.close_connection = True
+        except OSError:
+            self._send_json(500, {"error": "Worker registration or transport failed"})
 
     def _handle_login(self) -> None:
         client_key = self._client_key()

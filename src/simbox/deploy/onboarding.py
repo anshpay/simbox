@@ -1111,6 +1111,7 @@ class OnboardingManager:
         name: str | None = None,
         preset: str | None = None,
         gpu: str | None = None,
+        start_proxy: bool = True,
     ) -> dict[str, Any]:
         if self.capabilities.mode not in {"full", "native"}:
             raise HostCheckError(
@@ -1135,8 +1136,9 @@ class OnboardingManager:
                 created = True
             boot_res = client.start_device(clean_name, gpu=clean_gpu)
             upstream_started = False
-            with contextlib.suppress(SimboxError):
-                upstream_started = self._ensure_upstream_serve()
+            if start_proxy:
+                with contextlib.suppress(SimboxError):
+                    upstream_started = self._ensure_upstream_serve()
             return {
                 "device": clean_name,
                 "preset": clean_preset,

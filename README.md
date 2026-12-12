@@ -268,6 +268,10 @@ console public. Keep secrets out of chat. Verify sign-in, tell me what
 works on this host, and show me how to stop any charges.
 ```
 
+### Run simulators from a restricted console
+
+If the console reports `dev-only`, keep its isolation settings. [Pair your own Linux worker](deploy/README.md#remote-worker) to boot and control a simulator from the browser. The worker needs a working native Simbox setup and outbound HTTPS. The console host handles sign-in and relays commands and live snapshots.
+
 ### Choose a provider
 
 **Check pricing before confirming.** The hosted shortcuts open a provider setup page and can create billable resources.

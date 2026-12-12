@@ -32,6 +32,20 @@ All provider integrations are **experimental**. The required `cloud-compatibilit
 
 To share results, open **Review deployment report** in the console or run `simbox serve check --export-report` inside the deployment. The CLI reports host capabilities only. The console adds simulator status. Review the JSON before posting. Nothing is submitted automatically.
 
+## Remote worker
+
+Use this when the console runs on Railway or another host that cannot boot a local simulator. Local setup, reports and controls continue to describe the console host. The separate **Remote worker** panel shows the worker's devices. You can leave it unpaired.
+
+1. On a Linux x86_64 host you control, install the same Simbox checkout as the console. Follow [native setup](../README.md#2-boot-your-first-zero-vm-apple-272-simulator-x86_64-linux) using only assets and hardware you're authorized to use. Run `simbox serve check` and `simbox native status` as the worker user. Resolve blocked namespaces, missing runtimes or simulator parts on that machine first. Use a different compatible host if the checks fail.
+2. Sign in over HTTPS. Choose **Pair worker**. On the worker, run the command shown, for example `simbox serve worker --pair https://your-console.example`. Enter the displayed code at the private prompt. It expires in five minutes and works once. Never use your console login token here.
+3. Keep the process running. Wait for **Online**, then select an existing device or choose **New device**, a name and a preset. Click **Boot on worker**. Wait for the task to succeed and select the new device if needed. Click **Live view** and tap the image. **Home**, **Freeze on worker** and **Thaw on worker** use the selected device. Freeze requires working cgroup support.
+4. Stop viewing to save bandwidth. Ctrl+C disconnects the worker. Run `simbox serve worker` as the same user to resume. Network interruptions trigger automatic retries. Allow about 15 seconds for offline detection. After a timeout, check the device state before retrying a command.
+5. Choose **Revoke access** to cancel a code or remove a worker before replacing it. This stops further access. Already dispatched tasks and running simulators can continue on the worker. Stop them there if needed. If pairing was interrupted or storage was lost, revoke any remaining registration and pair again.
+
+Use a trusted console and dedicated worker account. Everyone with console access can control that account's simulators. The console sees device names, status, inputs and screenshots. Avoid sensitive content. The worker sends outbound HTTP requests over TLS and opens no listening port. Plain HTTP is limited to literal loopback addresses for local use. No remote shell, file upload, engine installation or general HTTP forwarding is provided by the worker.
+
+Run one console replica and one worker process. Keep the console's `SIMBOX_HOME` persistent for its registration digest and protect the worker's private `SIMBOX_HOME/worker.json`. A reverse proxy must pass Authorization headers and allow four-second long polls and uploads up to 9 MiB. Live view requests successive PNG snapshots (6 MiB each maximum). Speed depends on capture time, latency and bandwidth. Device status lists up to 64 devices with valid native names. Use 1–64 ASCII letters, digits, dots, underscores or hyphens, starting with a letter or digit. Avoid consecutive dots. Other names are omitted. This path is tested with synthetic simulators in Chromium. A real remote Apple runtime and provider-specific worker connectivity remain unverified.
+
 ## Self-hosted
 
 ### Docker Compose, Coolify and Dokploy
