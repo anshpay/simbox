@@ -169,6 +169,11 @@ _verify_published_paths = verify_published_paths
 _verify_staged_identity = verify_staged_identity
 
 
+# x86sim's viewers for a device's screen: its native window, or the hub's page
+# (x86sim open --native / --web)
+VALID_VIEWERS: frozenset[str] = frozenset({"native", "web"})
+
+
 class NativeSimulatorClient:
     """High-level Linux-native iOS 27.2+ Simulator client backed by external `x86sim`."""
 
@@ -1812,22 +1817,48 @@ class NativeSimulatorClient:
         self,
         target: str | None = None,
         *,
+        viewer: str | None = None,
         timeout: float = DEFAULT_X86SIM_TIMEOUT,
     ) -> dict[str, Any]:
-        """Open the x86sim desktop hub GUI window (optionally focused on a page or device)."""
+        """Open the x86sim desktop hub GUI window (optionally focused on a page or device).
+
+        `viewer` shows a device's screen in x86sim's native window (`native`: full size, every
+        frame, nothing encoded; detached, `open` returns at once) or the hub's page (`web`);
+        None leaves it to x86sim's X86SIM_VIEWER.
+        """
         args = ["open"]
         clean_target: str | None = None
+        is_page = False
         if target is not None:
             if not isinstance(target, str):
                 raise IphoneBridgeError(f"Invalid open target {target!r}")
             raw_t = target.strip()
             if raw_t.lower() in VALID_OPEN_PAGES:
                 clean_target = raw_t.lower()
+                is_page = True
             else:
                 clean_target = _validate_device_name(raw_t)
             args.append(clean_target)
+        clean_viewer: str | None = None
+        if viewer is not None:
+            clean_viewer = viewer.strip().lower() if isinstance(viewer, str) else ""
+            if clean_viewer not in VALID_VIEWERS:
+                valid = ", ".join(sorted(VALID_VIEWERS))
+                raise IphoneBridgeError(f"Invalid viewer {viewer!r}; expected one of: {valid}")
+            if clean_viewer == "native" and (clean_target is None or is_page):
+                raise IphoneBridgeError(
+                    "The native viewer shows a device: name one",
+                    hint=(
+                        "simbox native open DEVICE --viewer native, or simbox native window DEVICE"
+                    ),
+                )
+            args.append(f"--{clean_viewer}")
         proc = self._run(args, timeout=timeout)
-        return {"target": clean_target or "hub", "output": proc.stdout.strip()}
+        return {
+            "target": clean_target or "hub",
+            "viewer": clean_viewer,
+            "output": proc.stdout.strip(),
+        }
 
     def serve(
         self,

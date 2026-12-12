@@ -2284,6 +2284,8 @@ class TestMultiPlatformNativeAndMacStandbyCli:
             )
             assert main(["native", "fidelity", "iphone18", "fast", "--json"]) == 0
             assert main(["native", "open", "--json"]) == 0
+            assert main(["native", "open", "iphone18", "--viewer", "native", "--json"]) == 0
+            assert main(["native", "window", "iphone18", "--json"]) == 0
             assert main(["native", "serve", "status", "--json"]) == 0
             capsys.readouterr()
 

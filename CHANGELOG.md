@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `simbox native open DEVICE --viewer native|web` and `simbox native window DEVICE`: a device's screen in x86sim's native window (`x86sim open --native`, full size, every frame, no H.264 encoding) or the hub's browser page. Needs an x86sim with `x86sim window`.
+
 ## [0.1.1] - 2026-12-11
 
 ### Changed

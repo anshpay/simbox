@@ -2007,6 +2007,12 @@ def test_native_platform_controls_pairing_delete_duo_and_darling(
 
     # Viewer & Hub
     assert client.open_hub("versions")["target"] == "versions"
+    assert client.open_hub("iphone18", viewer="native")["viewer"] == "native"
+    assert client.open_hub("iphone18", viewer="web")["viewer"] == "web"
+    with pytest.raises(IphoneBridgeError, match="shows a device"):
+        client.open_hub("versions", viewer="native")
+    with pytest.raises(IphoneBridgeError, match="Invalid viewer"):
+        client.open_hub("iphone18", viewer="vnc")
     assert client.serve("start", listen="127.0.0.1:7380", ttl="2h")["action"] == "start"
     assert client.serve("status")["action"] == "status"
     assert client.serve("link", phone="iphone18", control=True, ttl="1h")["action"] == "link"
