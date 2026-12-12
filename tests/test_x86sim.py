@@ -294,7 +294,7 @@ def test_probe_wrappers_with_fake_subprocess(
     runtimes = probe_x86sim_runtimes("ios", binary_path=exe)
     assert any(r.build == "24B91016s" for r in runtimes)
 
-    assert all(lc == "C" for _argv, lc in captured)
+    assert all(lc == "C.UTF-8" for _argv, lc in captured)
 
     with pytest.raises(HostCheckError, match="Invalid x86sim runtime platform filter"):
         probe_x86sim_runtimes("--inject", binary_path=exe)

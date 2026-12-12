@@ -1169,7 +1169,11 @@ def _build_x86sim_env(
     env_overrides: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
     env = dict(os.environ)
-    env["LC_ALL"] = "C"
+    # C.UTF-8, not C: messages stay untranslated for parsing, and the tools x86sim runs
+    # (CocoaPods' Ruby for `dev flutter build`) still read paths as UTF-8; under plain C,
+    # `pod install` fails on the project path ("Unicode Normalization not appropriate for
+    # ASCII-8BIT")
+    env["LC_ALL"] = "C.UTF-8"
     is_appimage = binary_path.name.lower().endswith(".appimage")
     explicit_extract_env = "APPIMAGE_EXTRACT_AND_RUN" in env or (
         env_overrides is not None and "APPIMAGE_EXTRACT_AND_RUN" in env_overrides
