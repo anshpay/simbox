@@ -747,8 +747,9 @@ class TestVmManager:
             assert mgr.stop_vm("reims-only") == "ok\n"
             assert mgr.delete_vm("reims-only") == "ok\n"
 
-    def test_snapshot_restore_pre_resolves_ssh_port_before_restoring_vm_toml(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    @pytest.mark.parametrize("enabled", [True, False])
+    def test_snapshot_restore_only_closes_pre_restore_port(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enabled: bool
     ) -> None:
         paths = SimboxPaths(home=tmp_path / "simbox")
         _install_fake_engine(paths)
@@ -759,7 +760,9 @@ class TestVmManager:
         vm_dir = mgr.vm_dir("reims-only")
         vm_dir.mkdir(parents=True)
         vm_toml = vm_dir / "vm.toml"
-        vm_toml.write_text("[network]\nssh_port = 2277\n", encoding="utf-8")
+        vm_toml.write_text(
+            f"[network]\nenabled = {str(enabled).lower()}\nssh_port = 2277\n", encoding="utf-8"
+        )
         assert get_vm_record(paths, "reims-only") is None
 
         def fake_restore_run(
@@ -777,7 +780,10 @@ class TestVmManager:
             assert mgr.snapshot_restore("reims-only", "before-update") == "restored\n"
 
         # The stale ControlMaster belongs to the port in use during the restore.
-        mock_close.assert_called_once_with(2277)
+        if enabled:
+            mock_close.assert_called_once_with(2277)
+        else:
+            mock_close.assert_not_called()
 
 
 class TestWave2VmLifecycle:

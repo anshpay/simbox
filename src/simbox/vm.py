@@ -1978,7 +1978,8 @@ class VmManager:
             timeout=600.0,
             action=f"reims-ctl snapshot restore {clean_name} {clean_snap!r}",
         )
-        self._close_vm_ssh_masters(clean_name, ssh_port=ssh_port)
+        if ssh_port is not None:
+            self._close_vm_ssh_masters(clean_name, ssh_port=ssh_port)
         return proc.stdout
 
     def snapshot_delete(self, name: str, snap_name: str) -> str:
