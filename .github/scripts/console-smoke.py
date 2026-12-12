@@ -5,9 +5,64 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
+import tempfile
+from pathlib import Path
 
-from playwright.sync_api import expect, sync_playwright
+from playwright.sync_api import Page, expect, sync_playwright
+
+
+def remote(page: Page, home: Path) -> None:
+    page.locator("#worker-code").click()
+    expect(page.locator("#worker-secret")).to_be_visible()
+    code = page.locator("#worker-secret").inner_text()
+    env = {"SIMBOX_HOME": str(home), "HOME": str(home), "PYTHONPATH": "src", "PATH": os.defpath}
+    argv = [sys.executable, ".github/scripts/fixture-worker.py", str(home)]
+    with subprocess.Popen([*argv, "--pair", sys.argv[1]], env=env, stdin=subprocess.PIPE) as worker:
+        try:
+            assert worker.stdin
+            worker.stdin.write((code + "\n").encode())
+            worker.stdin.close()
+            worker.stdin = None
+            expect(page.locator("#worker-state")).to_have_text("Online", timeout=15000)
+            expect(page.locator("#worker-secret")).to_be_empty()
+            page.locator("#remote-device").select_option("second", timeout=15000)
+            page.locator("#remote-boot").click()
+            expect(page.locator("#remote-feedback")).to_contain_text("Boot requested")
+            expect(page.locator("#remote-device")).to_contain_text(
+                "second · Running", timeout=15000
+            )
+            page.locator("#remote-view").click()
+            screen = page.locator("#remote-screen")
+            expect(screen).to_be_visible()
+            page.wait_for_function("document.getElementById('remote-screen').naturalWidth === 120")
+            first = screen.get_attribute("src")
+            expect(screen).not_to_have_attribute("src", first)
+            screen.click(position={"x": 25, "y": 50})
+            expect(page.locator("#remote-feedback")).to_have_text("Sent")
+            page.locator("#remote-home").click()
+            expect(page.locator("#remote-feedback")).to_have_text("Sent")
+            log = (home / "events").read_text()
+            assert "boot second" in log
+            assert log.count("frame second") >= 2
+            assert "--phone second tap 25 50" in log, log
+            assert "--phone second button home" in log
+        finally:
+            worker.kill()
+            worker.wait(timeout=5)
+    expect(page.locator("#worker-state")).to_have_text("Offline", timeout=22000)
+    expect(screen).to_be_hidden()
+    with subprocess.Popen(argv, env=env) as resumed:
+        try:
+            expect(page.locator("#worker-state")).to_have_text("Online", timeout=15000)
+            page.locator("#worker-revoke").click()
+            expect(page.locator("#worker-state")).to_have_text("Not paired")
+            assert resumed.wait(timeout=10) != 0
+            expect(page.locator("#btn-boot")).to_be_disabled()
+        finally:
+            resumed.kill()
+            resumed.wait(timeout=5)
 
 
 def main() -> None:
@@ -23,6 +78,8 @@ def main() -> None:
         expect(page.locator("#btn-fetch-runtime")).to_be_disabled()
         expect(page.locator("#btn-boot")).to_be_disabled()
         expect(page.locator("#cap-grid")).to_contain_text("512 MiB")
+        with tempfile.TemporaryDirectory() as tmp:
+            remote(page, Path(tmp))
         page.get_by_text("Review deployment report").click()
         with page.expect_download() as download:
             page.get_by_role("button", name="Download report").click()

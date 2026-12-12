@@ -47,6 +47,15 @@ def register_serve_parsers(
     )
     serve_sub = serve_p.add_subparsers(dest="serve_cmd", required=True)
 
+    worker = serve_sub.add_parser(
+        "worker", help="Connect this simulator host to an authenticated console."
+    )
+    worker.add_argument(
+        "--pair",
+        metavar="CONSOLE_URL",
+        help="Pair with an HTTPS console using a prompted one-time code.",
+    )
+
     check = serve_sub.add_parser(
         "check",
         parents=[json_parent],
@@ -154,6 +163,10 @@ def handle_serve_command(
     config: SimboxConfig | None = None,
 ) -> int:
     _ = config
+    if args.serve_cmd == "worker":
+        from simbox.deploy.worker import run_worker
+
+        return run_worker(paths, args.pair)
     if args.serve_cmd == "check":
         report = resolve_attr("probe_host_capabilities")(paths)
         if args.export_report:

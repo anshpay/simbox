@@ -171,6 +171,42 @@ CONSOLE_HTML = """<!DOCTYPE html>
   </section>
 
   <div id="dashboard" class="hidden">
+    <section class="card" id="worker-card">
+      <h2>Remote worker <span id="worker-state" class="badge">Checking</span></h2>
+      <p id="worker-help" role="status"></p>
+      <div class="row">
+        <button id="worker-code">Pair worker</button>
+        <button id="worker-revoke" class="secondary hidden">Revoke access</button>
+      </div>
+      <div class="hidden" id="worker-pair">
+        <p>On your prepared Linux host, run this command and enter the code privately.</p>
+        <pre id="worker-command"></pre>
+        <p>Single-use code · expires in 5 minutes</p>
+        <pre id="worker-secret"></pre>
+      </div>
+      <div id="worker-controls" class="hidden">
+        <div class="row">
+          <select id="remote-device" aria-label="Worker device"></select>
+          <input id="remote-name" aria-label="New device name" value="iphone18" />
+          <select id="remote-preset" aria-label="Worker preset"></select>
+          <button id="remote-boot">Boot on worker</button>
+          <button id="remote-view" class="secondary">Live view</button>
+        </div>
+        <div class="row">
+          <button id="remote-home" class="secondary">Home</button>
+          <button id="remote-freeze" class="secondary">Freeze on worker</button>
+          <button id="remote-thaw" class="secondary">Thaw on worker</button>
+        </div>
+        <p id="remote-feedback" role="status"></p>
+        <div style="text-align:center">
+          <img id="remote-screen" class="hidden" alt="Worker simulator. Click to tap."
+               style="max-height:70vh;max-width:100%;cursor:crosshair" />
+        </div>
+        <p class="muted" id="view-status"></p>
+      </div>
+      <p id="worker-error" role="alert"></p>
+    </section>
+
     <section id="job-card" class="card hidden">
       <h2>Background Task</h2>
       <div class="row" style="margin-top:0">
@@ -344,7 +380,166 @@ CONSOLE_HTML = """<!DOCTYPE html>
     return data;
   }
 
+  let workerTimer, expiry, refreshId = 0, generation = 0, viewing = false;
+  const device = $("remote-device"), screen = $("remote-screen");
+  for (const option of $("dev-preset").options) $("remote-preset").add(option.cloneNode(true));
+  const workerPost = (path, data = {}) => apiFetch("/api/worker/" + path, {
+    method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(data)
+  });
+
+  function hideCode() {
+    clearTimeout(expiry);
+    $("worker-secret").textContent = "";
+    $("worker-pair").classList.add("hidden");
+  }
+
+  function stopView() {
+    generation++;
+    viewing = false;
+    screen.removeAttribute("src");
+    screen.classList.add("hidden");
+    $("remote-view").textContent = "Live view";
+    $("view-status").textContent = "";
+  }
+
+  function selectDevice() {
+    stopView();
+    $("remote-feedback").textContent = "";
+    for (const id of ["remote-name","remote-preset"])
+      $(id).classList.toggle("hidden",!!device.value);
+    for (const op of ["view","home","freeze","thaw"]) $("remote-"+op).disabled = !device.value;
+  }
+  device.onchange = selectDevice;
+
+  async function refreshWorker() {
+    const requestId = ++refreshId;
+    clearTimeout(workerTimer);
+    if ($("dashboard").classList.contains("hidden")) return;
+    try {
+      const state = await apiFetch("/api/worker/status");
+      if (requestId !== refreshId) return;
+      if ($("dashboard").classList.contains("hidden")) return;
+      const report = state.report || {};
+      const local = ["127.0.0.1","[::1]"].includes(location.hostname);
+      const allowed = state.enabled && (local || location.protocol === "https:");
+      $("worker-code").classList.toggle("hidden",state.paired || !allowed);
+      $("worker-revoke").classList.toggle("hidden",!state.paired &&
+        !$("worker-secret").textContent);
+      if (state.paired) hideCode();
+      const label = state.online ? "Online" : state.paired ? "Offline" : "Not paired";
+      setBadge($("worker-state"),label,state.online ? "ok" : "warn");
+      $("worker-controls").classList.toggle("hidden",!state.online);
+      const help = $("worker-help");
+      if (!state.online) {
+        stopView();
+        help.textContent = state.paired
+          ? "Run simbox serve worker again on the paired host. It reconnects automatically."
+          : !state.enabled ? "Enable console authentication to pair a worker."
+          : !allowed ? "Open this console over HTTPS or via 127.0.0.1 to pair."
+          : "Run simulators on your own compatible Linux host. " +
+            "Set up x86sim and your licensed assets there first. " +
+            "Anyone signed in here can view and control its devices.";
+      } else {
+        const hints = {
+          ready:"Select a device or create one. Open Live view after boot, then click to tap.",
+          busy:"Worker task in progress.",
+          unavailable:"Use a host with working Darling namespaces.",
+          "install-engine":"Install x86sim on the worker.",
+          "setup-required":"Finish runtime and Xcode setup on the worker.",
+          "boot-blocked":"Run simbox native status on the worker to check boot requirements.",
+          "check-failed":"Check simbox native status on the worker."
+        };
+        help.textContent = (hints[report.simulator] || "Checking simulator…") +
+          (report.job ? " Last task: " + report.job +
+            (report.job === "failed" ? ". Check worker logs." : "") : "");
+        $("remote-boot").disabled = report.simulator !== "ready";
+        const devices = Array.isArray(report.devices) ? report.devices : [];
+        const signature = JSON.stringify(devices);
+        if (device.dataset.list !== signature) {
+          const old = device.value;
+          device.replaceChildren(...devices.map(d => new Option(d.name + " · " + d.state,d.name)),
+                                 new Option("New device",""));
+          if (device.dataset.list && [...device.options].some(o => o.value === old))
+            device.value = old;
+          if (!device.dataset.list || old !== device.value) selectDevice();
+          device.dataset.list = signature;
+        }
+      }
+      if (state.enabled) workerTimer = setTimeout(refreshWorker,2000);
+    } catch (err) {
+      if (requestId !== refreshId) return;
+      stopView();
+      setBadge($("worker-state"),"Connection lost","warn");
+      $("worker-controls").classList.add("hidden");
+      workerTimer = setTimeout(refreshWorker,3000);
+    }
+  }
+  $("worker-code").onclick = async () => {
+    try {
+      $("worker-error").textContent = "";
+      const data = await workerPost("code");
+      if ($("dashboard").classList.contains("hidden")) return;
+      hideCode();
+      $("worker-command").textContent = "simbox serve worker --pair " + location.origin;
+      $("worker-secret").textContent = data.code;
+      $("worker-pair").classList.remove("hidden");
+      $("worker-revoke").classList.remove("hidden");
+      expiry = setTimeout(hideCode,300000);
+    } catch (err) { $("worker-error").textContent = err.message; }
+  };
+  $("worker-revoke").onclick = async () => {
+    try {
+      stopView();
+      hideCode();
+      await workerPost("revoke");
+      $("worker-error").textContent = "";
+      delete device.dataset.list;
+      refreshWorker();
+    } catch (err) { $("worker-error").textContent = err.message; }
+  };
+  async function control(op, extra = {}) {
+    try {
+      $("remote-feedback").textContent = "Sending…";
+      await workerPost("action",{op,name:device.value || $("remote-name").value.trim(),...extra});
+      $("remote-feedback").textContent = op === "boot"
+        ? "Boot requested. Check device state." : "Sent";
+    } catch (err) { $("remote-feedback").textContent = err.message; }
+  }
+  $("remote-boot").onclick = () => control("boot",{preset:$("remote-preset").value});
+  for (const op of ["home","freeze","thaw"]) $("remote-"+op).onclick = () => control(op);
+  screen.onclick = e => {
+    const rect = screen.getBoundingClientRect();
+    control("tap",{x:Math.floor(e.offsetX*screen.naturalWidth/rect.width),
+                   y:Math.floor(e.offsetY*screen.naturalHeight/rect.height)});
+  };
+  $("remote-view").onclick = async () => {
+    if (viewing) return stopView();
+    viewing = true;
+    const current = ++generation;
+    $("remote-view").textContent = "Stop view";
+    $("view-status").textContent = "Waiting for first frame…";
+    while (current === generation) {
+      try {
+        const data = await workerPost("action",{op:"frame",name:device.value});
+        if (current !== generation) return;
+        screen.src = "data:image/png;base64," + data.png;
+        screen.classList.remove("hidden");
+        $("view-status").textContent = "Live snapshots · Click the screen to tap";
+      } catch (err) {
+        if (current !== generation) return;
+        stopView();
+        $("view-status").textContent = err.message;
+        return;
+      }
+      await new Promise(resolve => setTimeout(resolve,350));
+    }
+  };
+
   function showAuth(msg) {
+    refreshId++;
+    clearTimeout(workerTimer);
+    hideCode();
+    stopView();
     if (pollTimer) {
       clearInterval(pollTimer);
       pollTimer = null;
@@ -506,6 +701,7 @@ CONSOLE_HTML = """<!DOCTYPE html>
   async function loadStatus() {
     const data = await apiFetch("/api/status", { method: "GET" });
     renderStatus(data);
+    refreshWorker();
   }
 
   $("login-form").addEventListener("submit", async (e) => {

@@ -26,6 +26,12 @@ The user can read the generated token privately in their own terminal with `dock
 - Check `/healthz`, then verify sign-in and inspect **Host Capabilities** or authenticated `/api/status`. If only the user can sign in, ask them to complete that step privately. A healthy gateway proves only that the console service is running. Report the simulator status separately. In `dev-only` mode, explain that local simulator boot is unavailable. Only claim a successful boot if you observed one.
 - If setup fails, identify the failed step and give the smallest corrective action. Check for resources still accruing charges. Never delete existing data or create a second paid deployment as a retry without approval.
 
+## When local boot is unavailable
+
+- Offer the [remote worker flow](README.md#remote-worker) for a user-controlled, authorized Linux x86_64 host. Check that the deployed version has **Pair worker** and the worker has `simbox serve worker --help`. Keep one authenticated console replica with persistent storage. Do not provision another machine or change isolation without authorization.
+- Verify `simbox serve check` and `simbox native status` on the worker. Explain that console users can see and control its simulators. Have the user enter the five-minute code privately at the prompt from `simbox serve worker --pair https://their-console.example`. Never put the code in chat, arguments or logs. No inbound worker port is needed.
+- Check **Remote worker** separately from **Host Capabilities**. With permission, select the intended device, boot, observe changing frames and verify a control. Report synthetic tests separately from real boots. Leave current workloads intact. Explain automatic retries, `simbox serve worker` after a stop, and **Revoke access** to unpair. Disconnecting does not stop an existing device or billing.
+
 ## Hand off
 
 Give the user the console URL or tunnel command, private sign-in instructions, verified capabilities, anything untested, storage lifetime, ongoing costs and how to stop billing. Mention any separately billed disks. Invite [feedback](https://github.com/anshpay/simbox/issues/new?template=deployment.yml). The user can review the console report or run `simbox serve check --export-report` inside the deployment. Never submit feedback automatically.
