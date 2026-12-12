@@ -855,8 +855,16 @@ Connected Ports:
         assert elapsed_stall < 5.0, f"watchdog hung for {elapsed_stall:.2f}s"
         assert pid_file.exists(), "leaf PID file was never written"
         leaf_pid = int(pid_file.read_text(encoding="utf-8").strip())
-        with pytest.raises(ProcessLookupError):
-            os.kill(leaf_pid, 0)
+        # The watchdog can exit before the OS reaps the orphaned grandchild.
+        # Require PID disappearance within the original five-second budget.
+        while time.monotonic() < t0 + 5.0:
+            try:
+                os.kill(leaf_pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.01)
+        else:
+            pytest.fail(f"Stalled grandchild PID {leaf_pid} still present after 5s")
 
         # Multi-level grandchild `sh -c "sh -c 'sleep 8; echo leaked'"` is recursively killed
         # in ~1-3s (NOT 8s!) and never leaks output or holds stdout/stderr FDs open.
