@@ -218,6 +218,35 @@ simbox turbo serve start --listen 127.0.0.1:8080
 simbox turbo profile iphone18max com.example.app --secs 10 --format speedscope --out profile.json
 ```
 
+### Can I run a Kotlin or Compose Multiplatform iOS app?
+
+[Kotlin/Native requires macOS to link final Apple binaries](https://kotlinlang.org/docs/native-target-support.html#hosts).
+The slim SDK and `xtool` don't change that. On x86_64 Linux you can produce an
+Apple-target `.klib` without cinterop dependencies, but simbox needs a complete app.
+
+To try a prebuilt app, use your project's Gradle and Xcode build on macOS.
+Choose an **arm64 iOS Simulator** destination (`iosSimulatorArm64` in Kotlin)
+and copy the entire resulting `.app` directory to Linux, including any embedded
+frameworks. A device build targets a different platform even when it uses arm64.
+
+With `iphone18max` running from the quickstart, replace the example path and
+bundle ID with your app's path and `CFBundleIdentifier` from its `Info.plist`.
+
+```bash
+simbox native install iphone18max ./MyApp.app
+simbox native launch iphone18max com.example.MyApp
+```
+
+We haven't verified a Kotlin or Compose Multiplatform app end to end.
+If you try it, please share your versions and whether the app launches,
+renders and responds to input in [#39](https://github.com/anshpay/simbox/issues/39).
+
+### Can I attach a SIM or provision an eSIM?
+
+No. The simulated iPhone has no cellular modem. Connecting a modem to the Linux
+host doesn't expose it to iOS apps through simbox. Changing a carrier label or
+signal bars in a screenshot would only change the display.
+
 ### Instant-On macOS VMs (`simbox vm`)
 
 ```bash
