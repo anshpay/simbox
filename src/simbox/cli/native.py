@@ -696,6 +696,22 @@ def register_native_parsers(
         default=None,
         help="Optional device name or hub page (devices, versions, aot, settings, setup, develop).",
     )
+    native_open.add_argument(
+        "--viewer",
+        choices=("native", "web"),
+        default=None,
+        help=(
+            "Show the device in x86sim's native window (full size, every frame, nothing encoded) "
+            "or the hub's browser page (default: x86sim's X86SIM_VIEWER, else web)."
+        ),
+    )
+
+    native_window = native_sub.add_parser(
+        "window",
+        parents=[json_parent],
+        help="Open a device's screen in x86sim's native window (open DEVICE --viewer native).",
+    )
+    native_window.add_argument("name", help="Device name.")
 
     native_serve = native_sub.add_parser(
         "serve",
@@ -1299,12 +1315,16 @@ def handle_native_command(
             _print_output(res.get("output") or f"{args.name} fidelity: {res['mode']}")
         return 0
 
-    if args.native_cmd == "open":
-        res = client.open_hub(args.target)
+    if args.native_cmd in ("open", "window"):
+        if args.native_cmd == "window":
+            res = client.open_hub(args.name, viewer="native")
+        else:
+            res = client.open_hub(args.target, viewer=args.viewer)
         if args.json:
             _print_json({"ok": True, **res})
         else:
-            _print_output(res.get("output") or f"Opened x86sim hub ({res['target']})")
+            where = "native window" if res.get("viewer") == "native" else "x86sim hub"
+            _print_output(res.get("output") or f"Opened {where} ({res['target']})")
         return 0
 
     if args.native_cmd == "serve":
