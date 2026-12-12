@@ -418,6 +418,39 @@ def test_fuseless_appimage_sets_extract_and_run(
     assert seen_env.get("APPIMAGE_EXTRACT_AND_RUN") == "1"
 
 
+def test_x86sim_env_prepends_installed_swift_toolchain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    exe = tmp_path / "x86sim"
+    exe.write_text("#!/bin/sh\n", encoding="utf-8")
+    exe.chmod(0o755)
+
+    xdg_data = tmp_path / "xdg"
+    swift_bin = xdg_data / "x86sim-dev" / "swift" / "usr" / "bin"
+    swift_bin.mkdir(parents=True)
+    swift = swift_bin / "swift"
+    swift.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    swift.chmod(0o755)
+
+    monkeypatch.setenv("XDG_DATA_HOME", str(xdg_data))
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.setattr("simbox.native.models.shutil.which", lambda _name, path=None: None)
+
+    seen_path = ""
+
+    def fake_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        nonlocal seen_path
+        env = kwargs.get("env")
+        assert isinstance(env, dict)
+        seen_path = env.get("PATH", "")
+        return subprocess.CompletedProcess(argv, 0, SAMPLE_GPU_OUTPUT, "")
+
+    monkeypatch.setattr("subprocess.run", fake_run)
+    probe_x86sim_gpus(binary_path=exe)
+    assert seen_path.split(os.pathsep)[0] == str(swift_bin)
+    assert seen_path.endswith("/usr/bin:/bin")
+
+
 def test_select_x86sim_release_and_install_lifecycle(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -1101,6 +1101,17 @@ def _build_x86sim_env(
             ):
                 raise HostCheckError(f"Invalid environment override for x86sim: {key!r}")
             env[key] = value
+
+    if shutil.which("swift", path=env.get("PATH")) is None:
+        xdg_data_home = env.get("XDG_DATA_HOME")
+        if xdg_data_home and os.path.isabs(xdg_data_home):
+            swift_bin = Path(xdg_data_home) / "x86sim-dev" / "swift" / "usr" / "bin"
+        else:
+            swift_bin = Path.home() / ".local" / "share" / "x86sim-dev" / "swift" / "usr" / "bin"
+        swift = swift_bin / "swift"
+        if swift.is_file() and os.access(swift, os.X_OK):
+            current_path = env.get("PATH", "")
+            env["PATH"] = str(swift_bin) + (os.pathsep + current_path if current_path else "")
     return env
 
 
