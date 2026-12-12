@@ -279,7 +279,7 @@ def test_probe_wrappers_with_fake_subprocess(
             return subprocess.CompletedProcess(argv, 0, SAMPLE_RUNTIMES_OUTPUT, "")
         return subprocess.CompletedProcess(argv, 2, "", "unexpected command")
 
-    monkeypatch.setattr("subprocess.run", fake_run)
+    monkeypatch.setattr("simbox.native.models.run_bounded", fake_run)
 
     readiness = probe_x86sim_readiness(binary_path=exe)
     assert readiness.host_capable is True
@@ -308,7 +308,7 @@ def test_probe_readiness_raises_on_nonzero_nonone_or_timeout(
     exe.chmod(0o755)
 
     monkeypatch.setattr(
-        "subprocess.run",
+        "simbox.native.models.run_bounded",
         lambda argv, **_kw: subprocess.CompletedProcess(argv, 2, "", "boom"),
     )
     with pytest.raises(SubprocessError, match="exit code 2"):
@@ -317,7 +317,7 @@ def test_probe_readiness_raises_on_nonzero_nonone_or_timeout(
     def raise_timeout(argv: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
         raise subprocess.TimeoutExpired(argv, 5.0)
 
-    monkeypatch.setattr("subprocess.run", raise_timeout)
+    monkeypatch.setattr("simbox.native.models.run_bounded", raise_timeout)
     with pytest.raises(SubprocessError, match="timed out"):
         probe_x86sim_readiness(binary_path=exe, timeout=5.0)
 
@@ -413,7 +413,7 @@ def test_fuseless_appimage_sets_extract_and_run(
         seen_env.update(env)
         return subprocess.CompletedProcess(argv, 0, SAMPLE_GPU_OUTPUT, "")
 
-    monkeypatch.setattr("subprocess.run", fake_run)
+    monkeypatch.setattr("simbox.native.models.run_bounded", fake_run)
     probe_x86sim_gpus(binary_path=exe)
     assert seen_env.get("APPIMAGE_EXTRACT_AND_RUN") == "1"
 
@@ -689,7 +689,7 @@ def test_native_simulator_client_end_to_end_and_screenshot_safety(
             )
         return subprocess.CompletedProcess(argv, 0, "ok\n", "")
 
-    monkeypatch.setattr("subprocess.run", fake_run)
+    monkeypatch.setattr("simbox.native.models.run_bounded", fake_run)
     client = NativeSimulatorClient(binary_path=exe)
 
     # visionos maps to xros in x86sim CLI
@@ -733,7 +733,7 @@ def test_native_simulator_client_end_to_end_and_screenshot_safety(
             return subprocess.CompletedProcess(argv, 0, "", "")
         return subprocess.CompletedProcess(argv, 0, "", "")
 
-    monkeypatch.setattr("subprocess.run", bad_shot_run)
+    monkeypatch.setattr("simbox.native.models.run_bounded", bad_shot_run)
     with pytest.raises(IphoneBridgeError, match="RFC 2083"):
         client.screenshot("iphone18", out_png)
     assert out_png.read_bytes() == valid_png
@@ -756,7 +756,7 @@ def test_setup_xcode_parts_local_and_from_vm(
             argv, 0, "Apple's simulator parts: CoreSimulator 1174\n", ""
         )
 
-    monkeypatch.setattr("subprocess.run", fake_run)
+    monkeypatch.setattr("simbox.native.models.run_bounded", fake_run)
     res = setup_x86sim_xcode_parts(pkg, binary_path=exe)
     assert "CoreSimulator" in res["applesim_output"]
     assert seen[-1][1:4] == ["ctl", "xip", "applesim"]
@@ -895,7 +895,7 @@ def test_review_fixes_security_numerics_fuse_and_parsers(
         seen_cmds.append(cmd)
         return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
 
-    monkeypatch.setattr("subprocess.run", fake_run_fold)
+    monkeypatch.setattr("simbox.native.models.run_bounded", fake_run_fold)
     res_fold = client.fold("duo", angle=-0.0, ms=250)
     assert res_fold["angle"] == 0.0
     assert not str(res_fold["angle"]).startswith("-")
@@ -940,7 +940,7 @@ def test_review_fixes_security_numerics_fuse_and_parsers(
 
     with monkeypatch.context() as mp:
         mp.setattr("simbox.native.models.has_usable_fuse", lambda: True)
-        mp.setattr("subprocess.run", fake_run_fuse)
+        mp.setattr("simbox.native.models.run_bounded", fake_run_fuse)
         retried = _run_x86sim(appimage, ["check"])
     assert retried.returncode == 0
     assert len(fuse_attempts) == 2
@@ -1142,7 +1142,7 @@ def test_screenshot_private_staging_reason_and_fifo_rejection(
         out_file.write_bytes(b"not-a-png-header" * 8)
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
-    monkeypatch.setattr("subprocess.run", fake_corrupt_shot)
+    monkeypatch.setattr("simbox.native.models.run_bounded", fake_corrupt_shot)
     out_png = tmp_path / "shot.png"
     with pytest.raises(IphoneBridgeError, match="invalid_png_signature"):
         client.screenshot("iphone18", out_png)
@@ -1701,7 +1701,7 @@ def test_coderabbit_major_and_minor_x86sim_regressions(
         return subprocess.CompletedProcess(cmd, 0, gpu_json, "")
 
     with monkeypatch.context() as mp:
-        mp.setattr("subprocess.run", fake_gpu_run)
+        mp.setattr("simbox.native.models.run_bounded", fake_gpu_run)
         rep = client.set_gpu("list", "cpu")
     assert gpu_cmds[0][1:5] == ["--phone", "list", "gpu", "set"]
     assert gpu_cmds[1][1:4] == ["--phone", "list", "gpu"]
@@ -1716,7 +1716,7 @@ def test_coderabbit_major_and_minor_x86sim_regressions(
         return subprocess.CompletedProcess(cmd, 0, "started\n", "")
 
     with monkeypatch.context() as mp:
-        mp.setattr("subprocess.run", fake_start_run)
+        mp.setattr("simbox.native.models.run_bounded", fake_start_run)
         boot_res = client.start_device("iphone18", wait_home=False)
     assert boot_res.reached_home is False
     assert len(start_cmds) == 1
@@ -1822,7 +1822,7 @@ def test_native_presets_and_platform_aware_runtime_disk_guard(
             return subprocess.CompletedProcess(argv, 0, str(tmp_path / "runtimes" / argv[3]), "")
         return subprocess.CompletedProcess(argv, 0, "", "")
 
-    monkeypatch.setattr("subprocess.run", fake_run)
+    monkeypatch.setattr("simbox.native.models.run_bounded", fake_run)
     monkeypatch.setattr(
         "shutil.disk_usage",
         lambda _p: type(
@@ -1936,7 +1936,7 @@ def test_native_platform_controls_pairing_delete_duo_and_darling(
             return subprocess.CompletedProcess(argv, 1, "ok Swift 6.4.3\nmissing xtool\n", "")
         return subprocess.CompletedProcess(argv, 0, "ok\n", "")
 
-    monkeypatch.setattr("subprocess.run", fake_run)
+    monkeypatch.setattr("simbox.native.models.run_bounded", fake_run)
     monkeypatch.setattr(
         "shutil.disk_usage",
         lambda _p: type(

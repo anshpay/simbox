@@ -7,6 +7,7 @@ import http.client
 import io
 import os
 import stat
+import subprocess
 import sys
 import tarfile
 import time
@@ -35,7 +36,7 @@ from simbox.core.net import (
     read_bounded_stream,
     validate_https_url,
 )
-from simbox.core.subproc import c_locale_env, run_argv
+from simbox.core.subproc import c_locale_env, run_argv, run_bounded
 from simbox.core.validate import (
     has_control_chars,
     validate_int_range,
@@ -745,6 +746,36 @@ class TestCoreNetAndArchive:
 
 
 class TestCoreSubprocAndHost:
+    def test_bounded_capture_drains_both_pipes_and_keeps_exit_status(self) -> None:
+        script = (
+            "import sys\n"
+            "for stream in (sys.stdout, sys.stderr):\n"
+            "    stream.buffer.write(b'x' * 1_000_000 + b'end')\n"
+            "    stream.flush()\n"
+            "sys.exit(7)"
+        )
+        result = run_bounded(
+            [sys.executable, "-c", script], env={}, cwd=None, timeout=10, max_bytes=64
+        )
+        assert result.returncode == 7
+        assert result.stdout == result.stderr == "[output truncated]\n" + "x" * 61 + "end"
+
+    def test_bounded_capture_normalizes_text_and_times_out(self) -> None:
+        script = r"import sys; sys.stdout.buffer.write(b'a\r\nb\xff')"
+        result = run_bounded(
+            [sys.executable, "-c", script], env={}, cwd=None, timeout=10, max_bytes=5
+        )
+        assert result.stdout == "a\nb\ufffd"
+        assert result.stderr == ""
+        with pytest.raises(subprocess.TimeoutExpired):
+            run_bounded(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                env={},
+                cwd=None,
+                timeout=0.1,
+                max_bytes=64,
+            )
+
     def test_c_locale_env_and_run_argv(self) -> None:
         env = c_locale_env()
         assert env["LC_ALL"] == "C"

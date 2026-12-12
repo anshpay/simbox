@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from simbox.core.subproc import run_bounded
 from simbox.core.validate import (
     has_control_chars,
     safe_int_repr,
@@ -88,6 +89,7 @@ _MAX_OUTPUT_CHARS = 2 * 1024 * 1024  # 2 MiB text cap
 _MAX_ERROR_SNIPPET_CHARS = 2000  # x86sim output tail quoted in SubprocessError message
 _MAX_ERROR_OUTPUT_CHARS = 64 * 1024  # bounded x86sim tail stored on SubprocessError
 _MAX_JSON_OUTPUT_CHARS = 8 * 1024 * 1024  # 8 MiB safety cap before json.loads
+_MAX_CAPTURE_BYTES = 4 * _MAX_JSON_OUTPUT_CHARS  # Allow up to four UTF-8 bytes per character.
 _SWIFT_TOOLCHAIN_REL = Path("x86sim-dev") / "swift" / "usr" / "bin"
 _MAX_MANIFEST_BYTES = 256 * 1024  # 256 KiB
 _DEV_FUSE = Path("/dev/fuse")
@@ -1141,7 +1143,7 @@ def _managed_swift_bin_dir_from_env(env: Mapping[str, str]) -> Path | None:
 def resolve_swift_binary(env_overrides: Mapping[str, str] | None = None) -> Path | None:
     """Return ``swift`` from child PATH or x86sim's managed toolchain, if executable."""
     merged = _merge_validated_x86sim_env(env_overrides)
-    on_path = _which_in_path("swift", merged.get("PATH"))
+    on_path = _which_in_path("swift", merged.get("PATH", os.defpath))
     if on_path:
         return Path(on_path)
     swift_bin = _managed_swift_bin_dir_from_env(merged)
@@ -1187,10 +1189,10 @@ def _build_x86sim_env(
             ):
                 raise HostCheckError(f"Invalid environment override for x86sim: {key!r}")
             env[key] = value
-    if _which_in_path("swift", env.get("PATH")) is None:
+    if _which_in_path("swift", env.get("PATH", os.defpath)) is None:
         swift_bin = _managed_swift_bin_dir_from_env(env)
         if swift_bin is not None and _executable_file(swift_bin / "swift"):
-            current_path = env.get("PATH", "")
+            current_path = env.get("PATH", os.defpath)
             env["PATH"] = (
                 f"{swift_bin}{os.pathsep}{current_path}" if current_path else str(swift_bin)
             )
@@ -1218,20 +1220,14 @@ def _run_x86sim(
     env = _build_x86sim_env(binary_path, env_overrides)
 
     def _exec_once(run_env: dict[str, str]) -> subprocess.CompletedProcess[str]:
-        run_kwargs: dict[str, Any] = {
-            "stdin": subprocess.DEVNULL,
-            "capture_output": True,
-            "text": True,
-            "encoding": "utf-8",
-            "errors": "replace",
-            "timeout": clean_timeout,
-            "env": run_env,
-            "check": False,
-        }
-        if clean_cwd is not None:
-            run_kwargs["cwd"] = clean_cwd
         try:
-            return subprocess.run(argv, **run_kwargs)
+            return run_bounded(
+                argv,
+                env=run_env,
+                cwd=clean_cwd,
+                timeout=clean_timeout,
+                max_bytes=_MAX_CAPTURE_BYTES,
+            )
         except subprocess.TimeoutExpired as exc:
             raise SubprocessError(
                 f"x86sim command timed out after {clean_timeout:.1f}s: {' '.join(args)}",

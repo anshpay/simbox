@@ -107,7 +107,7 @@ class TestManagedSwiftToolchainPath:
                 "",
             )
 
-        monkeypatch.setattr("subprocess.run", fake_run)
+        monkeypatch.setattr("simbox.native.models.run_bounded", fake_run)
         probe_x86sim_gpus(binary_path=exe)
         assert seen_path.split(os.pathsep)[0] == str(swift_bin)
         assert seen_path.endswith("/usr/bin:/bin")
@@ -132,6 +132,19 @@ class TestManagedSwiftToolchainPath:
         env_no_home = build_x86sim_env(exe)
         assert env_no_home["PATH"] == "/usr/bin:/bin"
         assert resolve_swift_binary() is None
+
+    def test_unset_path_preserves_default_search_for_helpers(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        default_bin = tmp_path / "system"
+        default_bin.mkdir()
+        monkeypatch.setattr(os, "defpath", str(default_bin))
+        monkeypatch.delenv("PATH", raising=False)
+        monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+        swift_bin = _install_fake_swift(tmp_path)
+        env = build_x86sim_env(_make_fake_exe(tmp_path))
+        assert env["PATH"].split(os.pathsep) == [str(swift_bin), str(default_bin)]
+        assert resolve_swift_binary() == swift_bin / "swift"
 
     def test_non_executable_swift_not_prepended_and_empty_path_handled(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -172,7 +185,7 @@ class TestManagedSwiftToolchainPath:
             seen_envs.append(dict(kwargs["env"]))
             return subprocess.CompletedProcess(cmd, 0, "97 tests passed\n", "")
 
-        monkeypatch.setattr("subprocess.run", fake_ok)
+        monkeypatch.setattr("simbox.native.models.run_bounded", fake_ok)
         passed, out = client.run_xctest("iphone18", spm_dir=spm)
         assert passed is True
         assert out == "97 tests passed"
@@ -180,7 +193,7 @@ class TestManagedSwiftToolchainPath:
 
         # 3. Real anchored missing-swift error translates to HostCheckError.
         monkeypatch.setattr(
-            "subprocess.run",
+            "simbox.native.models.run_bounded",
             lambda cmd, **_kw: subprocess.CompletedProcess(
                 cmd,
                 1,
@@ -195,7 +208,7 @@ class TestManagedSwiftToolchainPath:
 
         # 4. Unrelated missing `.swift` source file must NOT be misclassified as missing toolchain.
         monkeypatch.setattr(
-            "subprocess.run",
+            "simbox.native.models.run_bounded",
             lambda cmd, **_kw: subprocess.CompletedProcess(
                 cmd,
                 1,
@@ -223,7 +236,7 @@ class TestBoundedOutputAndJsonParsing:
                 cmd, current.returncode, current.stdout, current.stderr
             )
 
-        monkeypatch.setattr("subprocess.run", fake_run)
+        monkeypatch.setattr("simbox.native.models.run_bounded", fake_run)
 
         # 1. Oversized successful output succeeds instead of bogus failure.
         current = subprocess.CompletedProcess([], 0, progress + tail_marker, "")
@@ -264,7 +277,7 @@ class TestBoundedOutputAndJsonParsing:
             rc, out, err = payloads[-1]
             return subprocess.CompletedProcess(cmd, rc, out, err)
 
-        monkeypatch.setattr("subprocess.run", fake_run)
+        monkeypatch.setattr("simbox.native.models.run_bounded", fake_run)
 
         # 1. Valid JSON object succeeds via limits_status (decoupled from dev_status).
         payloads.append((0, '{"max_ram_gb": 16}\n', ""))
@@ -333,7 +346,7 @@ class TestXctestPlatformDiscovery:
         _install_xctest_platform(xtool_platforms)
 
         monkeypatch.setattr(
-            "subprocess.run",
+            "simbox.native.models.run_bounded",
             lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, json.dumps(_status_doc()), ""),
         )
         doc = client.dev_status()
@@ -431,7 +444,7 @@ class TestXctestPlatformDiscovery:
         spm.mkdir()
 
         monkeypatch.setattr(
-            "subprocess.run",
+            "simbox.native.models.run_bounded",
             lambda cmd, **_kw: subprocess.CompletedProcess(
                 cmd,
                 1,
