@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Ran `x86sim` with `LC_ALL=C.UTF-8` instead of `C`, so CocoaPods (Ruby) under `simbox dev flutter build` reads project paths as UTF-8 instead of failing `pod install` with "Unicode Normalization not appropriate for ASCII-8BIT".
+
 ## [0.1.1] - 2026-12-11
 
 ### Changed
