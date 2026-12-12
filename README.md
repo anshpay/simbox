@@ -10,6 +10,13 @@ Built on top of [`x86sim`](https://github.com/x86sim/x86sim), [`reims-vgpu`](htt
 [![License: MIT](https://img.shields.io/badge/license-MIT-2952ff?style=flat)](https://github.com/anshpay/simbox/blob/main/LICENSE)
 [![Linux](https://img.shields.io/badge/platform-Linux%20x86__64%20%7C%20ARM64-2c2c2e?style=flat)](#hardware-portability)
 
+</div>
+
+> **Before you download simbox**
+>
+> Apple restricts Xcode and SDK use to Apple hardware running macOS and prohibits running macOS on non-Apple hosts. These limits apply even to local testing. Violations can put your app and your team's Apple Developer Program membership at risk, including app rejection or removal, certificate revocation and membership termination. [Read the risks and Apple terms](https://github.com/anshpay/simbox/blob/main/NOTICE.md#apple-licensing-risks).
+
+<div align="center">
 <p>
   <a href="#live-demos">Live Demos</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
@@ -80,7 +87,7 @@ Developing and testing Apple apps on Linux usually meant slow nested VMs, 40+ Gi
 1. **Linux-Native Apple 27.2 Simulators (`simbox native` + `simbox dev` + `simbox turbo`, powered by [`x86sim`](https://github.com/x86sim/x86sim))**
    - Runs Apple’s unmodified ARM64 **iOS 27.2, iPadOS 27.2, watchOS 27.2, tvOS 27.2, and visionOS 27.2** simulators directly on `x86_64` Linux with **zero macOS VM** and **hardware Metal-over-Vulkan**.
    - Supports **iPhone 18 Pro**, **iPhone 18 Pro Max**, dual-display foldable **iPhone Duo** (`V68.usdz` 3D hinge + cover/inner displays + `0°`/`90°`/`180°` fold), **iPad Pro 13-inch (M5)**, **Apple Watch Ultra 4 (49mm)** (pairing, Digital Crown, `doubletap`/`wristflick`), **Apple TV 4K (4th gen)** (Siri Remote), and **Apple Vision Pro**.
-   - **Full Mac-free Apple dev loop on Linux:** slim `3.1 GiB` 9-platform Xcode 27.2 Swift SDK, **`1.16s` incremental SwiftUI rebuilds**, **`8.30s` real ARM64 iOS 27.2 `XCTest`**, Swift LLDB (`po`/`expression`), CocoaPods, React Native/Expo, Flutter, and App Store shipping.
+   - **Full Mac-free Apple dev loop on Linux:** slim `3.1 GiB` 9-platform Xcode 27.2 Swift SDK, **`1.16s` incremental SwiftUI rebuilds**, **`8.30s` real ARM64 iOS 27.2 `XCTest`**, Swift LLDB (`po`/`expression`), CocoaPods, React Native/Expo, Flutter, and release tooling.
    - **66 ms warm macOS CLI userland** (`plutil`, `otool`, `codesign`, `clang`, `sw_vers`) via rootless Darling (zero `sudo`).
 
 2. **Instant-On Full macOS VM Engine (`simbox vm` + `simbox iphone`, powered by [`reims-vgpu`](https://github.com/steelbrain/reims-vgpu) + QEMU/KVM + Ambrosia)**
@@ -144,6 +151,8 @@ flowchart TD
 
 ### 1. Install `simbox`
 
+[Check Apple’s licensing restrictions](https://github.com/anshpay/simbox/blob/main/NOTICE.md#apple-licensing-risks) before using Apple software. The MIT license covers simbox source code only.
+
 Requires **Python 3.12+** on Linux (zero runtime pip dependencies):
 
 ```bash
@@ -186,6 +195,8 @@ simbox native benchmark iphone18max
 
 ## Mac-Free Apple Dev Loop (`simbox dev` & `simbox turbo`)
 
+**Planning a TestFlight or App Store release?** Check the [submission risks](https://github.com/anshpay/simbox/blob/main/NOTICE.md#apple-licensing-risks) before using `simbox dev ship` or `simbox dev flutter ship`. Use an authorized Mac build environment and supported Xcode for release builds. Rebuilding later does not resolve earlier license violations.
+
 ```bash
 # Audit & tune Linux host performance (Intel / AMD / NVIDIA / ARM64 + persistent Vulkan shader cache)
 simbox host tune --apply
@@ -196,7 +207,6 @@ simbox dev setup all --xip /path/to/Xcode.xip
 simbox dev new MyApp
 simbox dev build ./MyApp --device iphone18max
 simbox dev test ./MyApp --device iphone18max --xctest
-simbox dev ship ./MyApp --upload
 
 # Instant <300ms wake via zero-CPU freeze/thaw, warm KSM pools, AX snapshots & H.264 browser view
 simbox turbo freeze iphone18max

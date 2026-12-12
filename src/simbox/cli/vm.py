@@ -81,6 +81,7 @@ def register_vm_parsers(
     vm_create = vm_sub.add_parser(
         "create", parents=[json_parent], help="Create and register a macOS VM."
     )
+    vm_create.set_defaults(apple_notice=True)
     vm_create.add_argument("name", help="VM name.")
     vm_create.add_argument(
         "--profile",
@@ -465,6 +466,7 @@ def register_vm_parsers(
         "bootstrap",
         help="Run packaged bootstrap-simulator.sh inside the VM over SSH.",
     )
+    vm_bootstrap.set_defaults(apple_notice=True)
     vm_bootstrap.add_argument("name", help="VM name.")
     vm_bootstrap.add_argument("--boot", action="store_true", help="Boot the default simulator.")
     _add_ssh_options(vm_bootstrap)

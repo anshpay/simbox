@@ -130,6 +130,7 @@ def register_native_parsers(
             "(.xip, .app, .pkg, or an existing simbox macOS VM)."
         ),
     )
+    native_setup.set_defaults(apple_notice=True)
     native_setup.add_argument("--xip", default=None, help="Path to local Xcode.xip.")
     native_setup.add_argument("--pkg", default=None, help="Path to local XcodeSystemResources.pkg.")
     native_setup.add_argument("--xcode-app", default=None, help="Path to local Xcode.app.")
@@ -170,6 +171,7 @@ def register_native_parsers(
         parents=[json_parent],
         help="Download and unpack an Apple simulator runtime build (no Apple ID required).",
     )
+    rt_fetch.set_defaults(apple_notice=True)
     rt_fetch.add_argument("build", help="Apple runtime build ID (e.g. 24B8117, 24S118, 24K150).")
     rt_fetch.add_argument(
         "--min-free-gb",

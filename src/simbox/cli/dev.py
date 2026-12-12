@@ -54,6 +54,7 @@ def register_dev_parsers(
     dev_su = dev_sub.add_parser(
         "setup", parents=[json_parent], help="Install or repair Mac-free Apple dev toolchain."
     )
+    dev_su.set_defaults(apple_notice=True)
     dev_su.add_argument(
         "step",
         nargs="?",
@@ -183,6 +184,7 @@ def register_dev_parsers(
         parents=[json_parent],
         help="Build, sign, validate, and optionally upload iOS/macOS releases on Linux.",
     )
+    dev_sh.set_defaults(apple_notice=True)
     dev_sh.add_argument("project_dir", nargs="?", default=None, help="Project directory.")
     dev_sh.add_argument("--upload", action="store_true", help="Upload signed IPA to TestFlight.")
     dev_sh.add_argument("--simulator", action="store_true", help="Build simulator bundle instead.")
@@ -204,6 +206,7 @@ def register_dev_parsers(
         parents=[json_parent],
         help="Build, sign, install, launch, or attach LLDB on a real iPhone.",
     )
+    dev_dv_dep.set_defaults(apple_notice=True)
     dev_dv_dep.add_argument("project_dir", nargs="?", default=None, help="Project directory.")
     dev_dv_dep.add_argument(
         "--lldb", action="store_true", help="Attach LLDB after USB install & launch."
@@ -330,6 +333,7 @@ def register_dev_parsers(
         parents=[json_parent],
         help="Sign, validate, and optionally upload a Flutter iOS release.",
     )
+    dev_fl_sh.set_defaults(apple_notice=True)
     dev_fl_sh.add_argument(
         "project_dir", nargs="?", default=None, help="Flutter project directory."
     )
@@ -393,6 +397,7 @@ def register_dev_parsers(
         parents=[json_parent],
         help="Sign in with an Apple ID (`xtool auth`) for real-iPhone installs.",
     )
+    dev_au.set_defaults(apple_notice=True)
     dev_au.add_argument(
         "--timeout", type=float, default=None, help="Timeout in seconds (default: 300)."
     )
