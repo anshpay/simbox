@@ -747,6 +747,44 @@ class TestVmManager:
             assert mgr.stop_vm("reims-only") == "ok\n"
             assert mgr.delete_vm("reims-only") == "ok\n"
 
+    @pytest.mark.parametrize("enabled", [True, False])
+    def test_snapshot_restore_only_closes_pre_restore_port(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enabled: bool
+    ) -> None:
+        paths = SimboxPaths(home=tmp_path / "simbox")
+        _install_fake_engine(paths)
+        reims_data = tmp_path / "reims-data"
+        monkeypatch.setenv("REIMS_CTL_DATA_DIR", str(reims_data))
+        mgr = VmManager(paths)
+
+        vm_dir = mgr.vm_dir("reims-only")
+        vm_dir.mkdir(parents=True)
+        vm_toml = vm_dir / "vm.toml"
+        vm_toml.write_text(
+            f"[network]\nenabled = {str(enabled).lower()}\nssh_port = 2277\n", encoding="utf-8"
+        )
+        assert get_vm_record(paths, "reims-only") is None
+
+        def fake_restore_run(
+            argv: list[str], **_kwargs: object
+        ) -> subprocess.CompletedProcess[str]:
+            if "restore" in argv:
+                # The snapshot puts back an older vm.toml with a different ssh_port.
+                vm_toml.write_text("[network]\nssh_port = 2288\n", encoding="utf-8")
+            return _completed("restored\n")
+
+        with (
+            patch("simbox.vm.subprocess.run", side_effect=fake_restore_run),
+            patch("simbox.ssh.close_ssh_masters_for_port") as mock_close,
+        ):
+            assert mgr.snapshot_restore("reims-only", "before-update") == "restored\n"
+
+        # The stale ControlMaster belongs to the port in use during the restore.
+        if enabled:
+            mock_close.assert_called_once_with(2277)
+        else:
+            mock_close.assert_not_called()
+
 
 class TestWave2VmLifecycle:
     def test_set_vm_options_builds_atomic_command_and_validates(self, tmp_path: Path) -> None:

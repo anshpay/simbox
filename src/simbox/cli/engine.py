@@ -42,6 +42,7 @@ def register_engine_parsers(
     engine_install = engine_sub.add_parser(
         "install", parents=[json_parent], help="Install or update an engine backend."
     )
+    engine_install.set_defaults(apple_notice=True)
     engine_install.add_argument(
         "--backend",
         choices=("reims", "x86sim"),

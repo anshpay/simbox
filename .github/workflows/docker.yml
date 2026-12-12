@@ -1,0 +1,162 @@
+name: Container Image
+
+on:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths:
+      - "deploy/**"
+      - "render.yaml"
+      - ".do/**"
+      - ".github/scripts/**"
+      - "Dockerfile"
+      - ".dockerignore"
+      - "pyproject.toml"
+      - "src/simbox/**"
+      - ".github/workflows/docker.yml"
+  # Required on every PR, including changes outside the current Python tree.
+  pull_request:
+    branches: [main]
+  merge_group:
+
+permissions:
+  contents: read
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  templates:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Validate provider settings and Render Blueprint
+        run: |
+          python -m pip install PyYAML==6.0.3 jsonschema==4.26.0
+          curl -fsSL --proto '=https' --max-time 25 --retry 3 --max-filesize 2097152 \
+            https://render.com/schema/render.yaml.json -o "$RUNNER_TEMP/render.json"
+          python .github/scripts/check-deploy.py "$RUNNER_TEMP/render.json" "$RUNNER_TEMP/vm.yml"
+      - name: Validate cloud-init and Compose variants
+        run: |
+          if ! command -v cloud-init >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y cloud-init
+          fi
+          cloud-init schema --config-file deploy/cloud-init.yaml
+          docker compose -f "$RUNNER_TEMP/vm.yml" config -q
+          docker compose -f deploy/docker-compose.yml config -q
+          for overlay in deploy/docker-compose.*.yml; do
+            docker compose -f deploy/docker-compose.yml -f "$overlay" config -q
+          done
+          shellcheck .github/scripts/deploy-smoke.sh
+
+  railway-template:
+    # Check the public setup page without provisioning or requiring Railway credentials.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    permissions: {}
+    timeout-minutes: 3
+    steps:
+      - name: Check Railway deploy link and advertised settings
+        run: |
+          page="$RUNNER_TEMP/railway.html"
+          curl -fsSL --proto '=https' --max-time 25 --retry 2 --max-filesize 4194304 \
+            https://railway.com/new/template/p0lBDz -o "$page"
+          for field in 'Deploy Simbox' 'ghcr.io/anshpay/simbox:latest' '/data' '/healthz' 'SIMBOX_AUTH_TOKEN' 'secret(64)'; do
+            grep -aFq "$field" "$page" || { echo "Railway template missing $field"; exit 1; }
+          done
+
+  build-and-publish:
+    needs: templates
+    timeout-minutes: 25
+    # Playwright 1.56 has no Chromium headless shell for Ubuntu 26.04.
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: runtime
+            primary_tag: latest
+            tag_suffix: ""
+          - target: gpu
+            primary_tag: gpu
+            tag_suffix: "-gpu"
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          labels: |
+            org.opencontainers.image.description=Linux simulator and VM orchestrator. Check Apple's hardware and hosting restrictions before setup. Violations can put apps and developer membership at risk. See https://github.com/${{ github.repository }}/blob/main/NOTICE.md#apple-licensing-risks
+          tags: |
+            type=raw,value=${{ matrix.primary_tag }},enable={{is_default_branch}}
+            type=semver,pattern={{version}}${{ matrix.tag_suffix }}
+            type=sha,prefix=sha-,suffix=${{ matrix.tag_suffix }}
+
+      - name: Build clean-room image (${{ matrix.target }})
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: ${{ matrix.target }}
+          platforms: linux/amd64
+          load: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ matrix.target }}
+          cache-to: ${{ github.event_name == 'push' && format('type=gha,mode=max,scope={0}', matrix.target) || '' }}
+
+      - name: Test restricted container, browser onboarding and volume replacement
+        env:
+          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          python -m pip install playwright==1.56.0
+          python -m playwright install --with-deps chromium --only-shell
+          bash .github/scripts/deploy-smoke.sh "$(head -n1 <<< "$IMAGE_TAGS")"
+
+      - name: Log in to GitHub Container Registry
+        if: github.event_name == 'push'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish tested image
+        if: github.event_name == 'push'
+        env:
+          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          while IFS= read -r tag; do
+            docker push "$tag"
+          done <<< "$IMAGE_TAGS"
+
+  cloud-compatibility:
+    # Keep this job name stable. The main branch ruleset requires it.
+    if: always()
+    needs: [templates, build-and-publish]
+    runs-on: ubuntu-24.04
+    permissions: {}
+    timeout-minutes: 2
+    steps:
+      - name: Require templates and both image smoke tests
+        env:
+          TEMPLATES: ${{ needs.templates.result }}
+          IMAGES: ${{ needs.build-and-publish.result }}
+        run: |
+          echo "Templates=$TEMPLATES Images=$IMAGES"
+          test "$TEMPLATES" = success && test "$IMAGES" = success

@@ -1,0 +1,8 @@
+# AMD RADV hardware Vulkan Metal + /dev/udmabuf zero-copy overlay.
+# Usage: docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.amd.yml up -d
+
+services:
+  simbox:
+    devices:
+      - /dev/dri:/dev/dri
+      - /dev/udmabuf:/dev/udmabuf

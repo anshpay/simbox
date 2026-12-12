@@ -1,0 +1,31 @@
+# Early testing. Set SIMBOX_AUTH_TOKEN before launch. Local storage is ephemeral.
+
+name: simbox-cloud
+region: nyc
+services:
+  - name: simbox
+    dockerfile_path: Dockerfile
+    source_dir: /
+    github:
+      repo: anshpay/simbox
+      branch: main
+      deploy_on_push: false
+    http_port: 8080
+    instance_count: 1
+    instance_size_slug: apps-s-1vcpu-1gb-fixed
+    health_check:
+      http_path: /healthz
+      initial_delay_seconds: 15
+      period_seconds: 30
+      timeout_seconds: 5
+    envs:
+      - key: SIMBOX_AUTH_TOKEN
+        scope: RUN_TIME
+        type: SECRET
+        value: ""
+      - key: SIMBOX_AUTO_BOOTSTRAP
+        scope: RUN_TIME
+        value: "0"
+      - key: SIMBOX_GPU
+        scope: RUN_TIME
+        value: "cpu"

@@ -1,0 +1,17 @@
+# NVIDIA hardware Vulkan Metal overlay (requires NVIDIA Container Toolkit).
+# Usage: docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.nvidia.yml up -d
+
+services:
+  simbox:
+    image: ${SIMBOX_GPU_IMAGE:-ghcr.io/anshpay/simbox:gpu}
+    build:
+      context: ..
+      dockerfile: Dockerfile
+      target: gpu
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu, graphics, utility, compute]

@@ -27,6 +27,12 @@ for f in src/simbox/guest/*.sh; do bash -O compat32 -n "$f" || exit 1; done
 pytest -n auto
 ```
 
+## Cloud compatibility
+
+Every PR to `main` must pass `cloud-compatibility`. It checks the deployment templates and runs both images without GPU access, KVM or extra Linux capabilities. Browser tests cover login, the restricted console, report export and persistent access after container replacement. No cloud account is needed.
+
+When adding an accelerator, test both the accelerated path and the Python fallback. Include missing devices, unavailable optional binaries and unsupported engine versions. Keep the console usable when a workload is unavailable. Document hardware results separately in the [deployment guide](deploy/README.md).
+
 ## Contribution Guidelines
 
 - **Hardware portability:** Never hardcode vendor-specific assumptions (NVIDIA, AMD, Intel, CPU `lavapipe`, or `aarch64` Linux should all degrade or optimize gracefully).

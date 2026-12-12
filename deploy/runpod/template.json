@@ -1,0 +1,40 @@
+{
+  "name": "simbox Clean-Room GPU Simulator",
+  "imageName": "ghcr.io/anshpay/simbox:gpu",
+  "isServerless": false,
+  "containerDiskInGb": 20,
+  "volumeInGb": 60,
+  "volumeMountPath": "/data",
+  "ports": "8080/http",
+  "env": [
+    {
+      "key": "PORT",
+      "value": "8080"
+    },
+    {
+      "key": "SIMBOX_AUTO_TOKEN",
+      "value": "1"
+    },
+    {
+      "key": "SIMBOX_AUTO_BOOTSTRAP",
+      "value": "0"
+    },
+    {
+      "key": "SIMBOX_AUTO_INSTALL_ENGINE",
+      "value": "1"
+    },
+    {
+      "key": "SIMBOX_DEFAULT_DEVICE",
+      "value": "iphone18max"
+    },
+    {
+      "key": "SIMBOX_DEFAULT_PRESET",
+      "value": "iphone-18-pro-max"
+    },
+    {
+      "key": "SIMBOX_GPU",
+      "value": "auto"
+    }
+  ],
+  "readme": "# simbox GPU Pod — early testing\n\nSet SIMBOX_AUTH_TOKEN before launching. Open the HTTP proxy on port 8080 and check host capabilities before downloading anything. GPU access and simulator support depend on your host. No Apple software is bundled. Review https://github.com/anshpay/simbox/blob/main/NOTICE.md before setup.\n\nFeedback welcome at https://github.com/anshpay/simbox/issues/new?template=deployment.yml"
+}

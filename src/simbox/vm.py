@@ -1966,12 +1966,20 @@ class VmManager:
         clean_name = validate_vm_name(name)
         clean_snap = validate_snapshot_name(snap_name)
         reims_ctl = self._require_reims_ctl()
+        # Restoring puts back the VM's settings, possibly an older vm.toml with a
+        # different ssh_port: resolve the port in use now so its ControlMaster is closed.
+        try:
+            ssh_port = self._resolve_vm_ssh_port(clean_name)
+        except Exception as exc:
+            logger.debug("Best-effort SSH port resolution for %s failed: %s", clean_name, exc)
+            ssh_port = None
         proc = self._run_cmd(
             [str(reims_ctl), "snapshot", "restore", "--yes", clean_name, clean_snap],
             timeout=600.0,
             action=f"reims-ctl snapshot restore {clean_name} {clean_snap!r}",
         )
-        self._close_vm_ssh_masters(clean_name)
+        if ssh_port is not None:
+            self._close_vm_ssh_masters(clean_name, ssh_port=ssh_port)
         return proc.stdout
 
     def snapshot_delete(self, name: str, snap_name: str) -> str:

@@ -1,0 +1,59 @@
+#cloud-config
+# Universal clean-room cloud-init for Linux VMs:
+# Hetzner Cloud, DigitalOcean Droplets, AWS EC2, GCP Compute Engine, Azure VMs, Vultr, Linode.
+#
+# Recommended minimum VM spec:
+#   - Architecture: x86_64 (amd64)
+#   - OS: Ubuntu 24.04 LTS
+#   - RAM: 8+ GiB (16 GiB recommended for multiple simulators or macOS KVM)
+#   - Disk: 60+ GiB SSD/NVMe
+#
+# After first boot (~2 minutes):
+#   - Inspect token: sudo cat /var/lib/simbox/simbox/deploy-token
+#   - Check status:  curl -s http://127.0.0.1:8080/healthz
+#   - Tunnel safely: ssh -L 8080:127.0.0.1:8080 ubuntu@<VM_IP>
+
+package_update: true
+packages:
+  - ca-certificates
+  - curl
+  - docker.io
+  - docker-compose-v2
+  - git
+  - python3
+  - util-linux
+
+write_files:
+  - path: /opt/simbox/docker-compose.yml
+    permissions: "0644"
+    content: |
+      services:
+        simbox:
+          image: ghcr.io/anshpay/simbox:latest
+          restart: unless-stopped
+          init: true
+          ports:
+            - "127.0.0.1:8080:8080"
+          volumes:
+            - /var/lib/simbox:/data
+          environment:
+            PORT: "8080"
+            SIMBOX_AUTO_TOKEN: "1"
+            SIMBOX_AUTO_BOOTSTRAP: "0"
+            SIMBOX_AUTO_INSTALL_ENGINE: "1"
+            SIMBOX_DEFAULT_DEVICE: "iphone18"
+            SIMBOX_DEFAULT_PRESET: "iphone-18-pro"
+            SIMBOX_GPU: "auto"
+          cap_add:
+            - SYS_ADMIN
+          security_opt:
+            - apparmor=unconfined
+          shm_size: "2gb"
+
+runcmd:
+  - mkdir -p /var/lib/simbox/simbox/imports /var/lib/simbox/xdg /var/lib/simbox/config /var/lib/simbox/x86sim
+  - chmod 700 /var/lib/simbox/simbox
+  - sh -c 'if [ -c /dev/kvm ]; then printf "services:\n  simbox:\n    devices:\n      - /dev/kvm:/dev/kvm\n" >/opt/simbox/docker-compose.override.yml; fi'
+  - systemctl enable --now docker
+  - docker compose --project-directory /opt/simbox pull
+  - docker compose --project-directory /opt/simbox up -d

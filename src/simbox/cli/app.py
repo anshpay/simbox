@@ -18,6 +18,7 @@ from simbox.cli.engine import handle_engine_command, register_engine_parsers
 from simbox.cli.iphone import handle_iphone_command, register_iphone_parsers
 from simbox.cli.native import handle_native_command, register_native_parsers
 from simbox.cli.profiles import handle_profiles_command, register_profiles_parsers
+from simbox.cli.serve import handle_serve_command, register_serve_parsers
 from simbox.cli.turbo import (
     handle_host_command,
     handle_turbo_command,
@@ -41,7 +42,16 @@ _CLI_DESCRIPTION = (
     "(reims-vgpu + QEMU/QMP)."
 )
 
+_APPLE_NOTICE = (
+    "Apple restricts Xcode and SDK use to Apple hardware running macOS. "
+    "Apple also prohibits running macOS on non-Apple hosts. "
+    "Violations can lead to app rejection or removal, certificate revocation "
+    "or loss of developer membership. "
+    "https://github.com/anshpay/simbox/blob/main/NOTICE.md#apple-licensing-risks"
+)
+
 _CLI_EPILOG = (
+    _APPLE_NOTICE + " "
     "Exit codes: 0=ok, 1=error, 2=usage. "
     "Set SIMBOX_STRUCTURED_EXIT_CODES=1 for granular codes "
     "(3=host readiness/doctor, 4=missing/broken engine, 5=guest/simulator)."
@@ -101,6 +111,7 @@ def build_parser() -> argparse.ArgumentParser:
     register_turbo_parsers(subparsers, json_parent)
     register_dev_parsers(subparsers, json_parent)
     register_drivers_parsers(subparsers, json_parent)
+    register_serve_parsers(subparsers, json_parent)
 
     return parser
 
@@ -140,6 +151,9 @@ def _handle_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
 
     if args.command == "drivers":
         return handle_drivers_command(paths, args, config=config)
+
+    if args.command == "serve":
+        return handle_serve_command(paths, args, config=config)
 
     if args.command == "doctor":
         rc = handle_doctor_command(paths, args, config=config)
@@ -196,6 +210,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     try:
         try:
+            if (
+                getattr(args, "apple_notice", False)
+                and not want_json
+                and not getattr(args, "quiet", False)
+            ):
+                print(f"Warning: {_APPLE_NOTICE}", file=sys.stderr)
             rc = _handle_command(args, parser)
         except SimboxError as exc:
             if want_json:

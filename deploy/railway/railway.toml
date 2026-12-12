@@ -1,0 +1,15 @@
+# Legacy configuration for existing Railway services. See deploy/README.md for new services.
+#
+# Required Railway settings:
+#   1. Attach a persistent Volume mounted at /data (recommended: 40-50 GB).
+#   2. Set SIMBOX_AUTH_TOKEN (or SIMBOX_AUTO_TOKEN=1) in service variables.
+
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "Dockerfile"
+
+[deploy]
+healthcheckPath = "/healthz"
+healthcheckTimeout = 60
+restartPolicyType = "ON_FAILURE"
+restartPolicyMaxRetries = 5

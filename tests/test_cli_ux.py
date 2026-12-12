@@ -244,3 +244,40 @@ class TestVersionAndStructuredExitCodes:
             "X86SIM_MAX_DEVICES": "4",
             "FOO": "bar",
         }
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "engine install",
+        "native setup-xcode --from-vm mac",
+        "native runtime fetch 24B8117",
+        "vm create mac",
+        "vm bootstrap mac",
+        "dev setup all",
+        "dev auth",
+        "dev device deploy",
+        "dev ship --upload",
+        "dev flutter ship --upload",
+    ],
+)
+def test_apple_notice_precedes_dispatch(command: str, capsys: pytest.CaptureFixture[str]) -> None:
+    def dispatch(*args: object) -> int:
+        output = capsys.readouterr()
+        assert output.out == ""
+        assert "app rejection" in output.err
+        assert "NOTICE.md#apple-licensing-risks" in output.err
+        return 0
+
+    with patch("simbox.cli.app._handle_command", side_effect=dispatch) as handler:
+        assert main(command.split()) == 0
+        handler.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "command", ["dev ship --json", "-q dev ship", "native status", "dev status"]
+)
+def test_no_apple_notice(command: str, capsys: pytest.CaptureFixture[str]) -> None:
+    with patch("simbox.cli.app._handle_command", return_value=0):
+        assert main(command.split()) == 0
+    assert capsys.readouterr().err == ""

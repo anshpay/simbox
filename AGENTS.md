@@ -5,6 +5,10 @@ Build a fast, reliable, end-to-end testable, open-source Linux orchestrator for 
 - **Zero-VM Apple 27.2 Simulators & Mac-free Dev Loop** (`iOS`, `iPadOS`, `watchOS`, `tvOS`, `visionOS`, foldable `iPhone Duo`) powered by `x86sim`, rootless Darling, Swift/`xtool`, and cgroup freeze/thaw; and
 - **Instant-On macOS 26 & 27 VMs** powered by `reims-vgpu`, QEMU/KVM/TCG, Ambrosia `vmapple`, QMP zero-CPU standby/wake, custom driver overlays, live snapshots, and SSH/`simctl` automation.
 
+## One-click deployment requests
+
+When a user asks for one-click deploy, cloud setup or help hosting the Simbox console, read and follow [deploy/AGENT_SETUP.md](deploy/AGENT_SETUP.md) before provisioning. A request for deployment instructions or a link alone does not authorize provisioning.
+
 ## Licensing & Legal Boundary
 - **Keep the MIT license and trademark boundary intact:** `LICENSE`, `NOTICE.md`, `TRADEMARK.md`, `license = "MIT"`, and `license-files = ["LICENSE", "NOTICE.md", "TRADEMARK.md"]` in `pyproject.toml` are binding. Never commit Apple binaries, IPSWs, `Xcode.xip`, SDKs, `SimulatorHID`, `CoreSimulatorBridge`, `*.usdz`, credentials, or tokens.
 
@@ -13,6 +17,7 @@ Build a fast, reliable, end-to-end testable, open-source Linux orchestrator for 
 - **Python 3.12+** (`src/simbox/` package layout, `pyproject.toml`, stdlib-first with zero runtime third-party dependencies).
 - **Strict typing:** Full type annotations, `from __future__ import annotations`, dataclasses/TypedDicts/Enums, `py.typed`, and clean `mypy src/simbox`.
 - **Testing & Linting:** Every PR MUST pass `ruff check .`, `ruff format --check .`, `mypy src/simbox`, `shellcheck src/simbox/guest/*.sh`, `for f in src/simbox/guest/*.sh; do bash -O compat32 -n "$f" || exit 1; done`, and `pytest -v`.
+- **Cloud compatibility:** Every PR must pass `cloud-compatibility`. Preserve restricted, CPU-only startup for both images. Exercise optional accelerators with and without their prerequisites, and keep the Python fallback working without special privileges, paid cloud accounts or Apple downloads.
 - **Modular DAG discipline:** Keep shared low-level infrastructure in `src/simbox/core/`, avoid cross-module `_private` imports and circular imports, and preserve PEP 562 lazy loading in `simbox.cli`.
 - **Safe subprocesses:** Never use `shell=True` with untrusted/interpolated input. Always pass argv lists, explicit timeouts, `LC_ALL=C` when parsing output, and structured error types.
 - **No secrets or binaries in git:** Store all runtime artifacts under `SIMBOX_HOME` (default `~/.local/share/simbox`).
