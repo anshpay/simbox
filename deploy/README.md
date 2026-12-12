@@ -2,6 +2,9 @@
 
 Deploy **`simbox`** to your own cloud account or Linux server in minutes using a single **clean-room, MIT-licensed container image** (`ghcr.io/anshpay/simbox:latest` / `ghcr.io/anshpay/simbox:gpu`) and built-in authenticated web console (`simbox serve`).
 
+> [!WARNING]
+> **Check permissions before deploying.** Apple restricts hosting and uploading Xcode, even on a private server. Running Apple SDKs or macOS on non-Apple hardware can put your team's developer membership and app distribution at risk. The matrix below describes technical capabilities only. [Review the restrictions and consequences](../NOTICE.md#apple-licensing-risks).
+
 > [!IMPORTANT]
 > **Clean-Room & Legal Boundary:** Neither this repository nor any published `simbox` container image contains, mirrors, or redistributes Apple software (no `Xcode.xip`, `XcodeSystemResources.pkg`, `SimulatorHID`, `CoreSimulatorBridge`, Apple SDKs, Simulator runtimes, `*.usdz`, or macOS IPSWs). Every deployment runs in **your own** cloud account with an empty persistent `/data` volume where you supply your own lawfully obtained Apple tools and remain responsible for complying with Apple's Software License Agreements and your cloud provider's Terms of Service. See [`NOTICE.md`](../NOTICE.md) and [`TRADEMARK.md`](../TRADEMARK.md).
 

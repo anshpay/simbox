@@ -240,6 +240,8 @@ simbox vm standby-bench macos26 --wait-ssh
 
 ## One-Click Cloud Deploy
 
+**Before deploying**, verify [Apple’s hosting and hardware restrictions](https://github.com/anshpay/simbox/blob/main/NOTICE.md#apple-licensing-risks). A private cloud account does not grant permission to upload Xcode or run Apple software on Linux.
+
 Run `simbox` on your own cloud account or VPS using the clean-room MIT-licensed container image (`ghcr.io/anshpay/simbox:latest` / `ghcr.io/anshpay/simbox:gpu`) and built-in authenticated onboarding console (`simbox serve`). Zero Apple binaries are bundled or mirrored — runtimes are fetched directly from Apple's public CDN onto your persistent `/data` volume, and you supply your own `XcodeSystemResources.pkg` / `Xcode.xip` once in the browser wizard.
 
 | Platform | Template | Supported Modes |

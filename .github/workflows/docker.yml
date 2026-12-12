@@ -62,6 +62,8 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          labels: |
+            org.opencontainers.image.description=Linux simulator and VM orchestrator. Check Apple's hardware and hosting restrictions before setup. Violations can put apps and developer membership at risk. See https://github.com/${{ github.repository }}/blob/main/NOTICE.md#apple-licensing-risks
           tags: |
             type=raw,value=${{ matrix.primary_tag }},enable={{is_default_branch}}
             type=semver,pattern={{version}}${{ matrix.tag_suffix }}

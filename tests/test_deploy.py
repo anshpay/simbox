@@ -1853,6 +1853,11 @@ class TestDeployHttpServer:
 
 
 class TestServeCliAndUiConsistency:
+    def test_apple_notice_before_onboarding_actions(self) -> None:
+        notice = CONSOLE_HTML.index("NOTICE.md#apple-licensing-risks")
+        assert CONSOLE_HTML.index('id="onboarding-card"') < notice
+        assert notice < CONSOLE_HTML.index('id="btn-install-engine"')
+
     def test_console_html_presets_all_resolve(self) -> None:
         select_match = re.search(
             r'<select id="dev-preset"[^>]*>(.*?)</select>',

@@ -183,7 +183,11 @@ CONSOLE_HTML = """<!DOCTYPE html>
     <section class="card" id="onboarding-card">
       <h2>Clean-Room Onboarding (Stored on Persistent Volume)</h2>
       <p class="muted">
-        Zero Apple binaries are baked into this container image. Complete each step once:
+        <strong>Before uploading Xcode or fetching runtimes</strong>, check Apple's hosting and
+        hardware restrictions. Using Apple software on unauthorized hosts can put your apps
+        and developer membership at risk. This image contains no Apple binaries.
+        <a href="https://github.com/anshpay/simbox/blob/main/NOTICE.md#apple-licensing-risks"
+           target="_blank" rel="noopener noreferrer" style="color:#93c5fd">Apple licensing risks</a>
       </p>
 
       <div class="row">
