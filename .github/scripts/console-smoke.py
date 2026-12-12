@@ -14,6 +14,31 @@ from playwright.sync_api import Page, expect, sync_playwright
 
 
 def remote(page: Page, home: Path) -> None:
+    # Hold one real response after the gateway commits, then change UI state.
+    page.evaluate("""() => {
+        const send = window.fetch.bind(window);
+        window.fetch = async (path, opts) => {
+            const response = await send(path, opts);
+            if (path === window.holdPath &&
+                (path.endsWith('/code') || JSON.parse(opts.body).op === 'home')) {
+                window.holdPath = null;
+                document.body.dataset.held = path;
+                await new Promise(resolve => { window.releaseResponse = resolve; });
+                delete document.body.dataset.held;
+            }
+            return response;
+        };
+    }""")
+    page.locator("#worker-code").click()
+    expect(page.locator("#worker-secret")).to_be_visible()
+    page.evaluate("window.holdPath = '/api/worker/code'")
+    page.locator("#worker-code").click()
+    expect(page.locator("body")).to_have_attribute("data-held", "/api/worker/code")
+    expect(page.locator("#worker-code")).to_be_disabled()
+    page.locator("#worker-revoke").click()
+    expect(page.locator("#worker-code")).to_be_enabled()
+    page.evaluate("window.releaseResponse(); window.releaseResponse = null")
+    expect(page.locator("#worker-secret")).to_be_empty()
     page.locator("#worker-code").click()
     expect(page.locator("#worker-secret")).to_be_visible()
     code = page.locator("#worker-secret").inner_text()
@@ -36,13 +61,20 @@ def remote(page: Page, home: Path) -> None:
             page.locator("#remote-view").click()
             screen = page.locator("#remote-screen")
             expect(screen).to_be_visible()
-            page.wait_for_function("document.getElementById('remote-screen').naturalWidth === 120")
+            expect(screen).to_have_js_property("naturalWidth", 120)
             first = screen.get_attribute("src")
             expect(screen).not_to_have_attribute("src", first)
             screen.click(position={"x": 25, "y": 50})
             expect(page.locator("#remote-feedback")).to_have_text("Sent")
             page.locator("#remote-home").click()
             expect(page.locator("#remote-feedback")).to_have_text("Sent")
+            page.locator("#remote-view").click()
+            page.evaluate("window.holdPath = '/api/worker/action'")
+            page.locator("#remote-home").click()
+            expect(page.locator("body")).to_have_attribute("data-held", "/api/worker/action")
+            page.locator("#remote-device").select_option("first")
+            page.evaluate("window.releaseResponse(); window.releaseResponse = null")
+            expect(page.locator("#remote-feedback")).to_be_empty()
             log = (home / "events").read_text()
             assert "boot second" in log
             assert log.count("frame second") >= 2

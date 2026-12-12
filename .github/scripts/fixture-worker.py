@@ -43,7 +43,7 @@ def boot(name: str, *, gpu: str) -> SimpleNamespace:
 
 
 def frame(name: str, path: Path, *, timeout: float) -> Path:
-    if not events.exists() or "boot " + name not in events.read_text():
+    if name not in running:
         raise ValueError
 
     def chunk(kind: bytes, data: bytes) -> bytes:

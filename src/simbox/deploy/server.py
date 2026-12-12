@@ -1198,13 +1198,14 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
             if relay and auth.startswith("Worker ") and key.isascii() and key:
                 if path == "/worker/pair":
                     self._read_exact_body(max_bytes=2)
-                    token = relay.pair(key)
+                    with self.server._shutdown_lock:
+                        token = None if self.server._shutdown_signaled else relay.pair(key)
                     if token:
                         response = {"key": token}
                 elif relay.authorized(key):
                     data = self._read_json_body(MAX_FRAME * 4 // 3 + _MAX_JSON_BODY_BYTES)
                     response = relay.poll(key, data)
-            if self.server._shutdown_signaled:
+            if response is None and self.server._shutdown_signaled:
                 self._send_json(503, {"error": "Restarting"})
             elif response is None:
                 self.close_connection = True

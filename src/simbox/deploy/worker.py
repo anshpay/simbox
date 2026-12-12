@@ -20,10 +20,14 @@ from simbox.core.net import read_bounded_stream
 from simbox.core.validate import strict_json_loads
 from simbox.deploy.models import DeployConfig
 from simbox.deploy.onboarding import OnboardingManager
-from simbox.deploy.relay import MAX_FRAME, command
+from simbox.deploy.relay import MAX_FRAME, command, targetable
 from simbox.errors import HostCheckError, SimboxError
 from simbox.native import NativeSimulatorClient
 from simbox.paths import SimboxPaths
+
+
+class UploadRejected(HostCheckError):
+    """A proxy or gateway explicitly rejected the payload size."""
 
 
 class Rejected(HostCheckError):
@@ -64,6 +68,8 @@ def exchange(
             raise Rejected(
                 "Worker code expired or access revoked. Generate a fresh code and pair again."
             )
+        if resp.status == 413:
+            raise UploadRejected("Console rejected the upload size")
         if resp.status != 200:
             raise HostCheckError(f"Console returned HTTP {resp.status}")
         raw = read_bounded_stream(resp, max_bytes=65536, deadline=deadline, url="console")
@@ -75,12 +81,12 @@ def exchange(
 
 def summary(manager: OnboardingManager) -> dict[str, Any]:
     state = manager.snapshot_state()
-    devices = state["onboarding"]["devices"]
+    devices = [d for d in state["onboarding"]["devices"] if targetable(d["name"])]
     job = state["active_job"] or state["last_job"] or {}
     return {
         "simulator": state["simulator"],
         "job": job.get("status", ""),
-        "devices": [{"name": d["name"][:64], "state": d["state"][:32]} for d in devices[:64]],
+        "devices": [{"name": d["name"], "state": d["state"][:32]} for d in devices[:64]],
     }
 
 
@@ -139,10 +145,16 @@ def serve(manager: OnboardingManager, origin: str, key: str) -> None:
                 reply = {}
             except Rejected:
                 raise
-            except (OSError, http.client.HTTPException, SimboxError, ValueError, RecursionError):
+            except (
+                OSError,
+                http.client.HTTPException,
+                SimboxError,
+                ValueError,
+                RecursionError,
+            ) as exc:
                 conn.close()
                 # A proxy may reject a large frame. Resume polling with a small error.
-                if "png" in reply.get("result", {}):
+                if isinstance(exc, UploadRejected) and "png" in reply.get("result", {}):
                     reply["result"] = {
                         "ok": False,
                         "error": "Frame transfer failed. Check proxy upload limits.",

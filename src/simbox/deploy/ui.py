@@ -381,6 +381,7 @@ CONSOLE_HTML = """<!DOCTYPE html>
   }
 
   let workerTimer, expiry, refreshId = 0, generation = 0, viewing = false;
+  let pairingId = 0, controlId = 0;
   const device = $("remote-device"), screen = $("remote-screen");
   for (const option of $("dev-preset").options) $("remote-preset").add(option.cloneNode(true));
   const workerPost = (path, data = {}) => apiFetch("/api/worker/" + path, {
@@ -403,6 +404,7 @@ CONSOLE_HTML = """<!DOCTYPE html>
   }
 
   function selectDevice() {
+    controlId++;
     stopView();
     $("remote-feedback").textContent = "";
     for (const id of ["remote-name","remote-preset"])
@@ -424,7 +426,7 @@ CONSOLE_HTML = """<!DOCTYPE html>
       const allowed = state.enabled && (local || location.protocol === "https:");
       $("worker-code").classList.toggle("hidden",state.paired || !allowed);
       $("worker-revoke").classList.toggle("hidden",!state.paired &&
-        !$("worker-secret").textContent);
+        !$("worker-code").disabled && !$("worker-secret").textContent);
       if (state.paired) hideCode();
       const label = state.online ? "Online" : state.paired ? "Offline" : "Not paired";
       setBadge($("worker-state"),label,state.online ? "ok" : "warn");
@@ -475,9 +477,13 @@ CONSOLE_HTML = """<!DOCTYPE html>
     }
   }
   $("worker-code").onclick = async () => {
+    const id = ++pairingId;
+    $("worker-code").disabled = true;
+    hideCode();
     try {
       $("worker-error").textContent = "";
       const data = await workerPost("code");
+      if (id !== pairingId) return;
       if ($("dashboard").classList.contains("hidden")) return;
       hideCode();
       $("worker-command").textContent = "simbox serve worker --pair " + location.origin;
@@ -485,9 +491,17 @@ CONSOLE_HTML = """<!DOCTYPE html>
       $("worker-pair").classList.remove("hidden");
       $("worker-revoke").classList.remove("hidden");
       expiry = setTimeout(hideCode,300000);
-    } catch (err) { $("worker-error").textContent = err.message; }
+    } catch (err) {
+      if (id === pairingId) $("worker-error").textContent = err.message;
+    } finally {
+      if (id === pairingId) $("worker-code").disabled = false;
+    }
   };
   $("worker-revoke").onclick = async () => {
+    ++pairingId;
+    ++controlId;
+    $("worker-code").disabled = true;
+    $("worker-revoke").disabled = true;
     try {
       stopView();
       hideCode();
@@ -496,14 +510,28 @@ CONSOLE_HTML = """<!DOCTYPE html>
       delete device.dataset.list;
       refreshWorker();
     } catch (err) { $("worker-error").textContent = err.message; }
+    finally {
+      $("worker-code").disabled = false;
+      $("worker-revoke").disabled = false;
+    }
+  };
+  const targetName = () => device.value || $("remote-name").value.trim();
+  $("remote-name").oninput = () => {
+    controlId++;
+    $("remote-feedback").textContent = "";
   };
   async function control(op, extra = {}) {
+    const id = ++controlId, name = targetName();
+    const ownsFeedback = () => id === controlId && name === targetName();
     try {
       $("remote-feedback").textContent = "Sending…";
-      await workerPost("action",{op,name:device.value || $("remote-name").value.trim(),...extra});
+      await workerPost("action",{op,name,...extra});
+      if (!ownsFeedback()) return;
       $("remote-feedback").textContent = op === "boot"
         ? "Boot requested. Check device state." : "Sent";
-    } catch (err) { $("remote-feedback").textContent = err.message; }
+    } catch (err) {
+      if (ownsFeedback()) $("remote-feedback").textContent = err.message;
+    }
   }
   $("remote-boot").onclick = () => control("boot",{preset:$("remote-preset").value});
   for (const op of ["home","freeze","thaw"]) $("remote-"+op).onclick = () => control(op);
@@ -536,6 +564,9 @@ CONSOLE_HTML = """<!DOCTYPE html>
   };
 
   function showAuth(msg) {
+    pairingId++;
+    controlId++;
+    $("worker-code").disabled = false;
     refreshId++;
     clearTimeout(workerTimer);
     hideCode();

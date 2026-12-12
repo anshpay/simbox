@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import re
 import secrets
@@ -9,8 +10,9 @@ import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
+from simbox._png import parse_and_validate_png_bytes
 from simbox.core.fs import atomic_write_bytes, fsync_dir, read_bounded_regular_bytes
 from simbox.deploy.models import validate_preset_slug
 from simbox.errors import HostCheckError
@@ -21,16 +23,19 @@ POLL_SECONDS = 4
 OFFLINE_SECONDS = 15
 
 
+def targetable(name: object) -> TypeGuard[str]:
+    return (
+        isinstance(name, str)
+        and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}", name) is not None
+        and ".." not in name
+    )
+
+
 def command(data: dict[str, Any]) -> dict[str, Any]:
     """Validate at both ends. Never forward arbitrary arguments or paths."""
     op = data.get("op")
     name = data.get("name")
-    if (
-        op not in ("boot", "frame", "tap", "home", "freeze", "thaw")
-        or not isinstance(name, str)
-        or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}", name)
-        or ".." in name
-    ):
+    if op not in ("boot", "frame", "tap", "home", "freeze", "thaw") or not targetable(name):
         raise HostCheckError("Invalid worker operation or device name")
     clean: dict[str, Any] = {"op": op, "name": validate_device_name(name)}
     if op == "boot":
@@ -49,6 +54,7 @@ def command(data: dict[str, Any]) -> dict[str, Any]:
 @dataclass
 class Pending:
     request: dict[str, Any]
+    deadline: float
     sent: bool = False
     result: dict[str, Any] | None = None
 
@@ -66,7 +72,8 @@ def worker_report(data: dict[str, Any]) -> dict[str, Any]:
             or not isinstance(device.get("state"), str)
         ):
             raise HostCheckError("Invalid worker device")
-        clean.append({"name": device["name"][:64], "state": device["state"][:32]})
+        if targetable(device["name"]):
+            clean.append({"name": device["name"], "state": device["state"][:32]})
     report: dict[str, Any] = {"devices": clean}
     for field in ("simulator", "job"):
         value = data.get(field, "")
@@ -85,12 +92,14 @@ def worker_result(op: str, data: dict[str, Any]) -> dict[str, Any]:
         }
     if op == "frame":
         png = data.get("png")
-        if (
-            not isinstance(png, str)
-            or len(png) > MAX_FRAME * 4 // 3
-            or not png.startswith("iVBORw0KGgo")
-        ):
-            raise HostCheckError("Invalid worker frame")
+        try:
+            if not isinstance(png, str) or len(png) > MAX_FRAME * 4 // 3:
+                raise ValueError
+            raw = base64.b64decode(png, validate=True)
+            if parse_and_validate_png_bytes(raw)[0] is None:
+                raise ValueError
+        except ValueError:
+            return {"ok": False, "error": "Invalid worker frame"}
         return {"ok": True, "png": png}
     return {"ok": True}
 
@@ -132,7 +141,8 @@ class Relay:
     def pair(self, code: str) -> str | None:
         with self.lock:
             if (
-                not self.code
+                self.closed
+                or not self.code
                 or time.monotonic() >= self.expires
                 or not secrets.compare_digest(self.code, code)
             ):
@@ -167,7 +177,7 @@ class Relay:
             self.lock.notify_all()
 
     def submit(self, data: dict[str, Any]) -> dict[str, Any]:
-        item = Pending(command(data))
+        item = Pending(command(data), time.monotonic() + 12)
         with self.lock:
             if not self.status()["online"]:
                 raise HostCheckError(
@@ -181,7 +191,7 @@ class Relay:
             try:
                 self.lock.wait_for(
                     lambda: item.result is not None or ident not in self.pending or self.closed,
-                    timeout=12,
+                    timeout=max(0.0, item.deadline - time.monotonic()),
                 )
                 if item.result is None or ident not in self.pending:
                     raise HostCheckError(
@@ -216,7 +226,7 @@ class Relay:
             if self.closed or not self.authorized(key):
                 return None
             for ident, item in self.pending.items():
-                if not item.sent:
+                if not item.sent and time.monotonic() < item.deadline:
                     item.sent = True
                     return {"id": ident, "command": item.request}
             return {}
