@@ -29,3 +29,22 @@ for port in 8081 9897; do
   "$engine" rm -f "$container" >/dev/null
   container=
 done
+
+# Railway's nonroot service uses the image user's ephemeral home, without a volume.
+profile=deploy/railway/nonroot.env
+uid=$(sed -n 's/^RAILWAY_RUN_UID=//p' "$profile")
+test "$uid" = 1000
+container=$("$engine" run -d --user "$uid" --cap-drop ALL --memory 512m \
+  --security-opt no-new-privileges --env-file "$profile" -e SIMBOX_AUTO_TOKEN=1 \
+  -p 127.0.0.1::8080 "$image")
+url="http://$("$engine" port "$container" 8080/tcp)"
+curl -fs --retry 12 --retry-delay 1 --retry-all-errors --max-time 3 \
+  "$url/healthz" >/dev/null || { "$engine" logs "$container"; exit 1; }
+"$engine" exec -i "$container" sh -eu <<'EOF'
+  test "$(id -u)" = "$RAILWAY_RUN_UID"
+  command -v ip >/dev/null
+  for path in "$SIMBOX_HOME" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$X86SIM_DATA" "$X86SIM_DEVICEMODELS"; do
+    test -w "$path"
+  done
+  test -s "$SIMBOX_HOME/deploy-token"
+EOF

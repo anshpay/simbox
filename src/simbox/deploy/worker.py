@@ -80,6 +80,9 @@ def exchange(
 
 
 def summary(manager: OnboardingManager) -> dict[str, Any]:
+    if manager.capabilities.mode == "dev-only":
+        # Match execute(): the copy-mode experiment is local to the console.
+        return {"simulator": "unavailable", "job": "", "devices": []}
     state = manager.snapshot_state()
     devices = [d for d in state["onboarding"]["devices"] if targetable(d["name"])]
     job = state["active_job"] or state["last_job"] or {}

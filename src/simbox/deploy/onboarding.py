@@ -20,7 +20,7 @@ import threading
 import time
 import urllib.parse
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -32,7 +32,7 @@ from simbox.deploy.models import (
     validate_xcode_upload_filename,
     validate_xcode_url_syntax,
 )
-from simbox.deploy.probe import probe_host_capabilities
+from simbox.deploy.probe import can_check_nonroot_darling, probe_host_capabilities
 from simbox.errors import DiskSpaceError, EngineInstallError, HostCheckError, SimboxError
 from simbox.native import (
     NativeSimulatorClient,
@@ -660,6 +660,7 @@ class OnboardingManager:
         self._upload_reserved = False
         self._worker_threads: list[threading.Thread] = []
         self._active_transfer_sockets: set[socket.socket] = set()
+        self._probe_lock = threading.Lock()
         self._native_cache: tuple[float, dict[str, Any]] | None = None
         self.stop_event = threading.Event()
 
@@ -774,6 +775,11 @@ class OnboardingManager:
         return {}
 
     def _probe_native_state(self) -> dict[str, Any]:
+        # A cold AppImage extraction can outlast several console polling intervals.
+        with self._probe_lock:
+            return self._read_native_state()
+
+    def _read_native_state(self) -> dict[str, Any]:
         now = time.monotonic()
         with self._lock:
             cached = self._native_cache
@@ -803,8 +809,17 @@ class OnboardingManager:
             return state
 
         client = NativeSimulatorClient(paths=self.paths, env_overrides=self._native_env())
+        nonroot_candidate = can_check_nonroot_darling(self.capabilities)
         try:
-            readiness = client.status(timeout=15.0)
+            readiness = client.status(timeout=45.0 if nonroot_candidate else 15.0)
+            if nonroot_candidate:
+                state["namespace_free_darling"] = readiness.namespace_free_darling
+                state["host_capable"] = readiness.host_capable
+                state["host_failures"] = [
+                    check.name
+                    for check in readiness.checks
+                    if check.level == "fail" and check.name not in readiness.missing_assets
+                ]
             state["native_ready"] = readiness.ready
             state["missing_assets"] = list(readiness.missing_assets)
             state["xcode_parts_ready"] = any(
@@ -819,19 +834,67 @@ class OnboardingManager:
         except SimboxError as exc:
             state["readiness_error"] = exc.message
 
-        with contextlib.suppress(SimboxError):
-            state["runtimes"] = [rt.to_dict() for rt in client.list_runtimes("all", timeout=15.0)]
-        with contextlib.suppress(SimboxError):
-            state["devices"] = [dev.to_dict() for dev in client.list_devices(timeout=15.0)]
+        if not nonroot_candidate or (
+            state.get("namespace_free_darling") and state.get("host_capable")
+        ):
+            with contextlib.suppress(SimboxError):
+                state["runtimes"] = [
+                    rt.to_dict() for rt in client.list_runtimes("all", timeout=15.0)
+                ]
+            with contextlib.suppress(SimboxError):
+                state["devices"] = [dev.to_dict() for dev in client.list_devices(timeout=15.0)]
 
         with self._lock:
             self._native_cache = (time.monotonic(), dict(state))
         return state
 
+    def _effective_capabilities(self, state: dict[str, Any]) -> HostCapabilityReport:
+        caps = self.capabilities
+        if not can_check_nonroot_darling(caps) or not state["engine_installed"]:
+            return caps
+        if state.get("readiness_error"):
+            return replace(caps, mode_reason=f"x86sim check failed: {state['readiness_error']}")
+        if state.get("namespace_free_darling") is not True:
+            return replace(caps, mode_reason="x86sim did not confirm Darling nonroot mode.")
+        if state.get("host_capable") is not True:
+            failures = ", ".join(state.get("host_failures", []))
+            return replace(
+                caps, mode_reason=f"Darling nonroot mode detected. Host checks failed: {failures}."
+            )
+        return replace(
+            caps,
+            mode="native",
+            mode_reason=(
+                "x86sim confirmed Darling nonroot mode. Each device copies its "
+                "system files. Boot is unverified."
+            ),
+        )
+
+    def _require_simulator_host(self, *, boot: bool = False) -> HostCapabilityReport:
+        caps = self.capabilities
+        if can_check_nonroot_darling(caps):
+            state = self._probe_native_state()
+            caps = self._effective_capabilities(state)
+            if (
+                caps.mode == "native"
+                and boot
+                and not (state["native_ready"] and state["can_boot_now"])
+            ):
+                raise HostCheckError(
+                    "Simulator boot checks have not passed",
+                    hint="Check simulator setup and resource limits.",
+                )
+        if caps.mode not in {"native", "full"}:
+            raise HostCheckError(
+                "Local simulators are unavailable in dev-only mode", hint=caps.mode_reason
+            )
+
+        return caps
+
     def snapshot_state(self) -> dict[str, Any]:
         """Return a JSON-serializable snapshot of capabilities, onboarding, and job state."""
-        caps = self.capabilities
         native_state = self._probe_native_state()
+        caps = self._effective_capabilities(native_state)
         with self._lock:
             active = self._active_job.to_dict() if self._active_job is not None else None
             last = self._last_job.to_dict() if self._last_job is not None else None
@@ -947,9 +1010,9 @@ class OnboardingManager:
             self._worker_threads.append(thread)
             return job.to_dict()
 
-    def _ensure_upstream_serve(self) -> bool:
+    def _ensure_upstream_serve(self, caps: HostCapabilityReport | None = None) -> bool:
         """Start ``x86sim serve`` bound strictly to loopback if not already listening."""
-        if self.capabilities.mode not in {"full", "native"}:
+        if (caps or self.capabilities).mode not in {"full", "native"}:
             return False
         if check_tcp_loopback_open(self.config.upstream_port):
             return True
@@ -976,11 +1039,7 @@ class OnboardingManager:
         )
 
     def trigger_fetch_runtime(self, build_id: str) -> dict[str, Any]:
-        if self.capabilities.mode == "dev-only":
-            raise HostCheckError(
-                "Runtime downloads are unavailable in dev-only mode",
-                hint=self.capabilities.mode_reason,
-            )
+        self._require_simulator_host()
         clean_build = validate_build_id(build_id)
 
         def _work() -> dict[str, Any]:
@@ -1113,11 +1172,7 @@ class OnboardingManager:
         gpu: str | None = None,
         start_proxy: bool = True,
     ) -> dict[str, Any]:
-        if self.capabilities.mode not in {"full", "native"}:
-            raise HostCheckError(
-                "Local simulator boot is unavailable in dev-only container mode",
-                hint=self.capabilities.mode_reason,
-            )
+        caps = self._require_simulator_host(boot=True)
         clean_name = validate_device_name(name or self.config.default_device)
         clean_preset = validate_preset_slug(preset or self.config.default_preset)
         clean_gpu = validate_gpu_selector(gpu or self.config.gpu)
@@ -1138,7 +1193,7 @@ class OnboardingManager:
             upstream_started = False
             if start_proxy:
                 with contextlib.suppress(SimboxError):
-                    upstream_started = self._ensure_upstream_serve()
+                    upstream_started = self._ensure_upstream_serve(caps)
             return {
                 "device": clean_name,
                 "preset": clean_preset,

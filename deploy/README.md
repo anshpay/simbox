@@ -95,6 +95,8 @@ Supply [cloud-init.yaml](cloud-init.yaml) as user data for an amd64 Ubuntu 24.04
 
 The template uses the image's default port 8080 and checks `/healthz`. It generates a fresh token for each new project with `${{secret(64)}}`. The [legacy service files](railway/) are separate from this template. [Railway has deprecated Config as Code](https://docs.railway.com/config-as-code).
 
+For a single-service experiment without a paired worker, see the [Railway nonroot profile](railway/README.md). It uses ephemeral storage and requires an engine check. A Railway simulator boot remains unverified.
+
 ### Fly.io
 
 Choose [CPU](fly/fly.toml) or [GPU](fly/fly.gpu.toml), check regional availability and replace the example app name with a unique one. Use the same configuration file throughout.

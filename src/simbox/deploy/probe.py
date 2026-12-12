@@ -7,13 +7,14 @@ import platform
 import shutil
 import stat
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 
 from simbox.core.fs import read_bounded_proc_bytes
 from simbox.core.subproc import run_argv
 from simbox.deploy.models import HostCapabilityReport
 from simbox.errors import SubprocessError
-from simbox.native import has_usable_fuse, has_usable_udmabuf
+from simbox.native import DEFAULT_X86SIM_MIN_RUNTIME_FREE_GB, has_usable_fuse, has_usable_udmabuf
 from simbox.paths import SimboxPaths
 
 _DEV_KVM = Path("/dev/kvm")
@@ -25,8 +26,8 @@ _PROC_MEMINFO = Path("/proc/meminfo")
 _USERNS_SYSCTL = Path("/proc/sys/kernel/unprivileged_userns_clone")
 _MAX_PROC_MEMINFO_BYTES = 64 * 1024
 _MAX_USERNS_SYSCTL_BYTES = 256
-_MIN_NATIVE_MEM_MB = 4096
-_MIN_NATIVE_DISK_GB = 20.0
+_MIN_NATIVE_MEM_MB = 8192
+_MIN_NATIVE_DISK_GB = DEFAULT_X86SIM_MIN_RUNTIME_FREE_GB
 
 
 def detect_platform_hint(env: Mapping[str, str] | None = None) -> str:
@@ -186,6 +187,17 @@ def _probe_gpu_hint(*, udmabuf_available: bool) -> tuple[str, str]:
     return "cpu", "No hardware GPU device detected (lavapipe software Vulkan CPU fallback)"
 
 
+def can_check_nonroot_darling(caps: HostCapabilityReport) -> bool:
+    """Only an ordinary Linux x86-64 user can use the AppImage copy mode."""
+    return (
+        caps.mode == "dev-only"
+        and not caps.userns_available
+        and caps.arch.lower() in {"x86_64", "amd64"}
+        and platform.system() == "Linux"
+        and os.geteuid() != 0
+    )
+
+
 def probe_host_capabilities(
     paths: SimboxPaths,
     *,
@@ -212,7 +224,7 @@ def probe_host_capabilities(
     if disk_free_gb is not None and disk_free_gb < _MIN_NATIVE_DISK_GB:
         warnings.append(
             f"Only {disk_free_gb:.1f} GiB free at {paths.home} "
-            f"(>= {_MIN_NATIVE_DISK_GB:.0f} GiB recommended for simulator runtimes)."
+            f"(>= {_MIN_NATIVE_DISK_GB:.0f} GiB recommended for initial iOS setup)."
         )
     if not fuse_ok:
         warnings.append(
@@ -246,7 +258,7 @@ def probe_host_capabilities(
                 "Local simulators are unavailable. Try a Linux host that allows mount namespaces."
             )
 
-    return HostCapabilityReport(
+    report = HostCapabilityReport(
         platform_hint=platform_hint,
         arch=arch,
         userns_available=userns_ok,
@@ -264,3 +276,12 @@ def probe_host_capabilities(
         mode_reason=mode_reason,
         warnings=tuple(warnings),
     )
+    if can_check_nonroot_darling(report):
+        return replace(
+            report,
+            mode_reason=(
+                f"Namespaces unavailable ({userns_detail}). Install x86sim and check the "
+                "console for Darling nonroot mode. Simulator boot is unverified."
+            ),
+        )
+    return report

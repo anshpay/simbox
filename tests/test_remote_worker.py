@@ -185,6 +185,8 @@ def test_only_exact_targetable_names_are_offered() -> None:
         "simulator": "ready",
     }
     assert summary(manager)["devices"] == [devices[-1]]
+    manager.capabilities.mode = "dev-only"
+    assert summary(manager) == {"simulator": "unavailable", "job": "", "devices": []}
     assert worker_report({"devices": devices})["devices"] == [devices[-1]]
 
 

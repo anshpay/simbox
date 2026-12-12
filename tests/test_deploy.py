@@ -56,6 +56,7 @@ from simbox.native import (
     X86SimCheckItem,
     X86SimReadiness,
     X86SimRuntime,
+    parse_x86sim_check_json,
     resolve_native_device_preset,
 )
 from simbox.paths import SimboxPaths
@@ -2040,3 +2041,105 @@ def test_deployment_checks_container_memory_and_low_disk(tmp_path: Path) -> None
     assert caps.mem_available_mb == 448
     assert any("512 MiB" in message for message in caps.warnings)
     assert any("1.0 GiB" in message for message in caps.warnings)
+
+
+_COPY_MODE = "runs without root or namespaces (nonroot mode: each device's prefix is a copy)"
+
+
+@pytest.mark.parametrize(
+    ("uid", "level", "detail", "failure", "expected"),
+    [
+        (1000, "ok", _COPY_MODE, "", "setup-required"),
+        (0, "ok", _COPY_MODE, "", "unavailable"),
+        (1000, "warn", _COPY_MODE, "", "unavailable"),
+        (1000, "ok", "runs without root (user namespace)", "", "unavailable"),
+        (1000, "ok", "runs without root", "", "unavailable"),
+        (1000, "ok", _COPY_MODE, "Programs", "unavailable"),
+        (1000, "ok", _COPY_MODE, "Disk space", "unavailable"),
+    ],
+)
+def test_nonroot_engine_evidence(
+    tmp_path: Path, uid: int, level: str, detail: str, failure: str, expected: str
+) -> None:
+    manager = OnboardingManager(
+        SimboxPaths(home=tmp_path), DeployConfig(), capabilities=_make_fake_caps("dev-only")
+    )
+    checks = [
+        {"name": "Darling", "level": level, "detail": detail},
+        {"name": "Runtimes", "level": "fail", "detail": "none installed"},
+    ]
+    if failure:
+        checks.append({"name": failure, "level": "fail", "detail": "unavailable"})
+    report = parse_x86sim_check_json(
+        json.dumps(
+            {
+                "schema": 1,
+                "ready": False,
+                "checks": checks,
+                "limits": {"can_boot": True},
+            }
+        )
+    )
+    with (
+        patch("simbox.deploy.probe.platform.system", return_value="Linux"),
+        patch("simbox.deploy.probe.os.geteuid", return_value=uid),
+        patch("simbox.deploy.onboarding.get_x86sim_status") as installed,
+        patch("simbox.deploy.onboarding.NativeSimulatorClient") as client,
+        patch("simbox.deploy.onboarding.check_tcp_loopback_open", return_value=False),
+        patch.object(manager, "start_job") as start,
+    ):
+        installed.return_value.installed = True
+        client.return_value.status.return_value = report
+        result = manager.snapshot_state()
+        assert result["simulator"] == expected
+        assert result["feedback_report"]["namespaces"] is False
+        with pytest.raises(HostCheckError):
+            manager.trigger_boot_device()
+        if expected == "unavailable":
+            assert result["capabilities"]["mode"] == "dev-only"
+            if failure:
+                assert failure in result["capabilities"]["mode_reason"]
+            with pytest.raises(HostCheckError):
+                manager.trigger_fetch_runtime("24B8117")
+            start.assert_not_called()
+        else:
+            assert result["capabilities"]["mode"] == "native"
+            manager.trigger_fetch_runtime("24B8117")
+            start.assert_called_once()
+            manager.invalidate_state_cache()
+            client.return_value.status.side_effect = HostCheckError("check timed out")
+            assert manager.snapshot_state()["simulator"] == "unavailable"
+
+
+def test_nonroot_boot_requires_limits_and_passes_verified_mode_to_proxy(tmp_path: Path) -> None:
+    manager = OnboardingManager(
+        SimboxPaths(home=tmp_path), DeployConfig(), capabilities=_make_fake_caps("dev-only")
+    )
+    state = dict(
+        engine_installed=True,
+        namespace_free_darling=True,
+        host_capable=True,
+        native_ready=True,
+        can_boot_now=False,
+    )
+    with (
+        patch("simbox.deploy.probe.platform.system", return_value="Linux"),
+        patch("simbox.deploy.probe.os.geteuid", return_value=1000),
+        patch.object(manager, "_probe_native_state", return_value=state),
+        patch("simbox.deploy.onboarding.NativeSimulatorClient") as client,
+        patch("simbox.deploy.onboarding.check_tcp_loopback_open", return_value=False),
+        patch("simbox.deploy.onboarding.get_x86sim_status") as installed,
+        patch("simbox.deploy.onboarding.NativeTurboClient") as turbo,
+    ):
+        installed.return_value.installed = True
+        assert manager.snapshot_state()["simulator"] == "boot-blocked"
+        with pytest.raises(HostCheckError, match="boot checks"):
+            manager.trigger_boot_device()
+        state["can_boot_now"] = True
+        assert manager.snapshot_state()["simulator"] == "ready"
+        manager.trigger_boot_device(name="iphone18", preset="iphone-18-pro")
+        manager.wait_for_shutdown(timeout=5.0)
+        client.return_value.start_device.assert_called_once()
+        turbo.return_value.serve_start.assert_called_once_with(
+            background=True, listen=f"127.0.0.1:{manager.config.upstream_port}", timeout=30.0
+        )

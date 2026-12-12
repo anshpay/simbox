@@ -894,6 +894,16 @@ class X86SimReadiness:
     gpu_summary: str = ""
     darling_mode: str = "unknown"
 
+    @property
+    def namespace_free_darling(self) -> bool:
+        """Require explicit copy-mode evidence, not just a generic rootless check."""
+        checks = [item for item in self.checks if item.name == "Darling"]
+        return (
+            len(checks) == 1
+            and checks[0].level == "ok"
+            and checks[0].detail.startswith("runs without root or namespaces (nonroot mode")
+        )
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "binary_path": str(self.binary_path) if self.binary_path else None,
