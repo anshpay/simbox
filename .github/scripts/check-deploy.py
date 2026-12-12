@@ -58,6 +58,15 @@ def main() -> None:
     assert pod["volumeMountPath"] == "/data"
     check_env({item["key"]: item["value"] for item in pod["env"]})
 
+    railway_url = "https://railway.com/new/template/p0lBDz"
+    for path in (
+        "README.md",
+        "deploy/README.md",
+        "deploy/AGENT_SETUP.md",
+        ".github/workflows/docker.yml",
+    ):
+        assert railway_url in Path(path).read_text(), f"Railway template link missing from {path}"
+
     legacy = json.loads((root / "railway/railway.json").read_text())
     legacy.pop("$schema")
     assert legacy == tomllib.loads((root / "railway/railway.toml").read_text())

@@ -270,14 +270,15 @@ works on this host, and show me how to stop any charges.
 
 ### Choose a provider
 
-**Check pricing before confirming.** Both shortcuts open a provider setup page and can create billable resources. They use the default branch.
+**Check pricing before confirming.** The hosted shortcuts open a provider setup page and can create billable resources.
 
 | Launch | What to expect |
 | --- | --- |
+| [Deploy on Railway](https://railway.com/new/template/p0lBDz) | Console and persistent storage verified. Local simulators unavailable on the tested host. Open **Simbox → Variables** for `SIMBOX_AUTH_TOKEN`. [Setup and limits](deploy/README.md#railway). |
 | [Deploy to Render](https://render.com/deploy?repo=https://github.com/anshpay/simbox) | Paid service and 40 GB disk. Get the generated `SIMBOX_AUTH_TOKEN` from the service environment. |
 | [Deploy to DigitalOcean](https://cloud.digitalocean.com/apps/new?repo=https://github.com/anshpay/simbox/tree/main) | Temporary console only. Set `SIMBOX_AUTH_TOKEN` before launch. Local data disappears on redeploy. |
 | [Docker, Coolify, Dokploy or Linux VM](deploy/README.md#self-hosted) | Use Compose or Ubuntu cloud-init for a host you control. |
-| [Fly.io, Railway or RunPod](deploy/README.md#other-providers) | Manual setup. Check storage, instance availability and permissions first. |
+| [Fly.io or RunPod](deploy/README.md#other-providers) | Manual setup. Check storage, instance availability and permissions first. |
 
 ```bash
 # Probe what your current Linux host/container supports:

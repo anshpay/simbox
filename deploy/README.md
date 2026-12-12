@@ -18,7 +18,7 @@ The CPU and GPU images target Linux amd64. Both start the console without instal
 | Ubuntu 24.04 VMs on Hetzner, DigitalOcean, AWS, GCP or Azure | cloud-init schema and embedded Compose checks | VM provisioning, networking and nested virtualization |
 | Render | [Blueprint schema](https://render.com/docs/blueprint-spec) | Live service, disk and proxy |
 | Fly.io, RunPod, DigitalOcean App Platform | Local checks of template settings | Live provisioning, region capacity and persistence |
-| Railway | Manual setup for new services | Live deployment |
+| Railway | Maintainer verified on Hobby, 2026-12-12, Simbox 0.1.1. HTTPS, sign-in, sign-out and storage across redeploys passed. | Developer builds untested. The tested host blocked local simulator boot. |
 
 All provider integrations are **experimental**. The required `cloud-compatibility` check runs on every pull request to `main`. CI also repeats these tests weekly. Mark a workload **community verified** or **maintainer verified** only with a dated report that names the version, provider, plan and successful action. Record known incompatibilities alongside the affected workload.
 
@@ -72,7 +72,14 @@ Supply [cloud-init.yaml](cloud-init.yaml) as user data for an amd64 Ubuntu 24.04
 
 ### Railway
 
-Create a service from this repository using the root Dockerfile. Attach a volume at `/data`, set `SIMBOX_AUTH_TOKEN`, configure the health check at `/healthz` and enable a public HTTPS domain on the assigned port. The [legacy config files](railway/) are for existing services only. [Railway has deprecated Config as Code](https://docs.railway.com/config-as-code).
+[![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/new/template/p0lBDz)
+
+1. Open the template and review [Railway pricing](https://docs.railway.com/pricing) before confirming. It creates one CPU service from `ghcr.io/anshpay/simbox:latest`, a public HTTPS domain and a persistent volume mounted at `/data`. The initial disk can be small. Check its size before installing anything.
+2. Leave the generated `SIMBOX_AUTH_TOKEN` in place. Once deployment succeeds, open **Simbox → Variables** and privately copy the token. Open the service domain and use it to unlock the console.
+3. Check **Host Capabilities**. Our test reported `dev-only`. The template starts the console without downloading the engine or Apple runtimes. A successful health check does not mean a simulator can run.
+4. To end a trial, back up anything you need, then delete the dedicated test project and confirm that its service and volume are gone. Stopping compute alone can leave storage charges.
+
+The template uses the image's default port 8080 and checks `/healthz`. It generates a fresh token for each new project with `${{secret(64)}}`. The [legacy service files](railway/) are separate from this template. [Railway has deprecated Config as Code](https://docs.railway.com/config-as-code).
 
 ### Fly.io
 

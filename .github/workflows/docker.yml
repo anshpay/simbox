@@ -55,6 +55,22 @@ jobs:
           done
           shellcheck .github/scripts/deploy-smoke.sh
 
+  railway-template:
+    # Check the public setup page without provisioning or requiring Railway credentials.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    permissions: {}
+    timeout-minutes: 3
+    steps:
+      - name: Check Railway deploy link and advertised settings
+        run: |
+          page="$RUNNER_TEMP/railway.html"
+          curl -fsSL --proto '=https' --max-time 25 --retry 2 --max-filesize 4194304 \
+            https://railway.com/new/template/p0lBDz -o "$page"
+          for field in 'Deploy Simbox' 'ghcr.io/anshpay/simbox:latest' '/data' '/healthz' 'SIMBOX_AUTH_TOKEN' 'secret(64)'; do
+            grep -aFq "$field" "$page" || { echo "Railway template missing $field"; exit 1; }
+          done
+
   build-and-publish:
     needs: templates
     timeout-minutes: 25
