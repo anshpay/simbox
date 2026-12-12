@@ -107,7 +107,7 @@ def _merged_child_env(env_overrides: Mapping[str, str] | None) -> dict[str, str]
 
 def _resolve_child_home(merged: Mapping[str, str]) -> Path | None:
     """Resolve HOME from the merged child environment without raising on missing passwd entry."""
-    raw_home = merged.get("HOME", "").strip()
+    raw_home = merged.get("HOME", "")
     if raw_home:
         if has_control_chars(raw_home):
             return None
@@ -128,7 +128,7 @@ def _has_xctest_framework(platform_dir: Path) -> bool:
 
 def _detect_xtool_platforms_dir(merged: Mapping[str, str]) -> Path | None:
     """Locate an extracted xtool SDK Platforms dir containing iPhoneSimulator XCTest frameworks."""
-    raw_cache = merged.get("XDG_CACHE_HOME", "").strip()
+    raw_cache = merged.get("XDG_CACHE_HOME", "")
     cache_root: Path | None = None
     if raw_cache and not has_control_chars(raw_cache):
         candidate_cache = Path(raw_cache)

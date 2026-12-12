@@ -82,11 +82,12 @@ def _missing_uid(_uid: int) -> pwd.struct_passwd:
 
 
 class TestManagedSwiftToolchainPath:
+    @pytest.mark.parametrize("suffix", ["", " "], ids=["plain", "trailing-space"])
     def test_build_env_prepends_xdg_managed_swift_for_all_x86sim_commands(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, suffix: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         exe = _make_fake_exe(tmp_path)
-        xdg_data = tmp_path / "xdg-data"
+        xdg_data = tmp_path / f"xdg-data{suffix}"
         swift_bin = _install_fake_swift(xdg_data)
 
         monkeypatch.setenv("XDG_DATA_HOME", str(xdg_data))
@@ -111,11 +112,12 @@ class TestManagedSwiftToolchainPath:
         assert seen_path.split(os.pathsep)[0] == str(swift_bin)
         assert seen_path.endswith("/usr/bin:/bin")
 
+    @pytest.mark.parametrize("suffix", ["", " "], ids=["plain", "trailing-space"])
     def test_build_env_honors_child_home_override_and_survives_unresolvable_home(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, suffix: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         exe = _make_fake_exe(tmp_path)
-        child_home = tmp_path / "child-home"
+        child_home = tmp_path / f"child-home{suffix}"
         swift_bin = _install_fake_swift(child_home / ".local" / "share")
 
         monkeypatch.delenv("XDG_DATA_HOME", raising=False)
@@ -312,12 +314,14 @@ class TestBoundedOutputAndJsonParsing:
 
 
 class TestXctestPlatformDiscovery:
+    @pytest.mark.parametrize("suffix", ["", " "], ids=["plain", "trailing-space"])
     def test_dev_status_preserves_ready_sim_and_reports_ready_xctest_with_xtool_hint(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, suffix: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         exe = _make_fake_exe(tmp_path)
         client = NativeTurboClient(paths=SimboxPaths(home=tmp_path / "simbox"), binary_path=exe)
 
+        monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / f"cache{suffix}"))
         # Simulate extracted xtool SDK in XDG_CACHE_HOME/xtool.
         xtool_platforms = (
             Path(os.environ["XDG_CACHE_HOME"])
@@ -371,10 +375,11 @@ class TestXctestPlatformDiscovery:
         appimage_probe = probe_xctest_platform(binary_path=tmp_path / "x86sim.AppImage")
         assert appimage_probe.available is False
 
+    @pytest.mark.parametrize("suffix", ["", " "], ids=["plain", "trailing-space"])
     def test_probe_finds_upstream_swiftpm_artifactbundle_fallback_using_child_home(
-        self, tmp_path: Path
+        self, suffix: str, tmp_path: Path
     ) -> None:
-        child_home = tmp_path / "child-home"
+        child_home = tmp_path / f"child-home{suffix}"
         swiftpm_platforms = (
             child_home
             / ".config"

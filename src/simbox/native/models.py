@@ -1121,12 +1121,12 @@ def _merge_validated_x86sim_env(
 
 def _managed_swift_bin_dir_from_env(env: Mapping[str, str]) -> Path | None:
     """Resolve x86sim's user-only Swift bin dir from child env without failing on missing HOME."""
-    raw_xdg = env.get("XDG_DATA_HOME", "").strip()
+    raw_xdg = env.get("XDG_DATA_HOME", "")
     if raw_xdg and not _has_control_chars(raw_xdg):
         candidate = Path(raw_xdg)
         if candidate.is_absolute():
             return candidate / _SWIFT_TOOLCHAIN_REL
-    raw_home = env.get("HOME", "").strip()
+    raw_home = env.get("HOME", "")
     if raw_home and not _has_control_chars(raw_home):
         home_path = Path(raw_home)
         if home_path.is_absolute():
