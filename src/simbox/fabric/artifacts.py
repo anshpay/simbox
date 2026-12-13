@@ -771,7 +771,7 @@ def _fingerprint_artifact_internal(
 
 
 def fingerprint_artifact(
-    source: Path,
+    source: Path | str,
     *,
     kind: str | None = None,
     clock: Callable[[], str] | None = None,
@@ -780,7 +780,7 @@ def fingerprint_artifact(
     return _fingerprint_artifact_internal(source, kind=kind, clock=clock)
 
 
-def verify_artifact_path(source: Path, expected_manifest: ArtifactManifest) -> bool:
+def verify_artifact_path(source: Path | str, expected_manifest: ArtifactManifest) -> bool:
     """Re-hash ``source`` and return True iff it exactly matches ``expected_manifest``."""
     if not isinstance(expected_manifest, ArtifactManifest):
         raise FabricError(
@@ -1417,7 +1417,7 @@ class ArtifactStore:
             return False
         return verify_artifact_path(payload, manifest)
 
-    def put(self, source: Path, *, kind: str | None = None) -> ArtifactManifest:
+    def put(self, source: Path | str, *, kind: str | None = None) -> ArtifactManifest:
         """Fingerprint, atomically stage, verify, and store ``source`` in the artifact cache."""
         manifest = fingerprint_artifact(source, kind=kind, clock=self._clock)
         expanded = _validate_input_path(source)
@@ -1480,6 +1480,15 @@ class ArtifactStore:
                 had_existing_manifest = dest_manifest_st is not None
                 orig_manifest_id = (
                     (int(dest_manifest_st.st_dev), int(dest_manifest_st.st_ino))
+                    if dest_manifest_st is not None
+                    else None
+                )
+                orig_manifest_meta = (
+                    (
+                        int(dest_manifest_st.st_size),
+                        int(dest_manifest_st.st_mtime_ns),
+                        int(dest_manifest_st.st_ctime_ns),
+                    )
                     if dest_manifest_st is not None
                     else None
                 )
@@ -1629,6 +1638,7 @@ class ArtifactStore:
                             had_existing_manifest=had_existing_manifest,
                             manifest_mutated=manifest_mutated,
                             orig_manifest_id=orig_manifest_id,
+                            orig_manifest_meta=orig_manifest_meta,
                             orig_manifest_is_regular=orig_manifest_is_regular,
                             manifest_backup_path=manifest_backup_path,
                             backup_manifest_id=backup_manifest_id,
@@ -1815,6 +1825,7 @@ class ArtifactStore:
         had_existing_manifest: bool,
         manifest_mutated: bool,
         orig_manifest_id: tuple[int, int] | None,
+        orig_manifest_meta: tuple[int, int, int] | None,
         orig_manifest_is_regular: bool,
         manifest_backup_path: Path | None,
         backup_manifest_id: tuple[int, int] | None,
@@ -1846,10 +1857,19 @@ class ArtifactStore:
             cur_path_id = (
                 (int(dest_st.st_dev), int(dest_st.st_ino)) if dest_st is not None else None
             )
-            matches_orig = orig_manifest_id is not None and (
-                cur_reg_id == orig_manifest_id
-                if orig_manifest_is_regular
-                else (cur_is_symlink and cur_path_id == orig_manifest_id)
+            cur_meta = (
+                (int(dest_st.st_size), int(dest_st.st_mtime_ns), int(dest_st.st_ctime_ns))
+                if dest_st is not None
+                else None
+            )
+            matches_orig = (
+                orig_manifest_id is not None
+                and (orig_manifest_meta is None or cur_meta == orig_manifest_meta)
+                and (
+                    cur_reg_id == orig_manifest_id
+                    if orig_manifest_is_regular
+                    else (cur_is_symlink and cur_path_id == orig_manifest_id)
+                )
             )
             manifest_needs_rollback = manifest_mutated or not matches_orig
             if not manifest_needs_rollback:

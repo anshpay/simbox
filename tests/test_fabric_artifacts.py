@@ -484,7 +484,12 @@ class TestSymlinkAndPathSecurity:
     )
     def test_control_char_paths_rejected_before_resolve(self, bad_path: str) -> None:
         with pytest.raises(FabricError):
-            fingerprint_artifact(Path(bad_path))
+            fingerprint_artifact(bad_path)
+        if bad_path:
+            # Path("") normalizes to Path(".") in Python; non-empty bad paths must also
+            # be rejected when passed as Path instances before Path.resolve().
+            with pytest.raises(FabricError):
+                fingerprint_artifact(Path(bad_path))
 
     def test_nonexistent_path_rejected(self, tmp_path: Path) -> None:
         with pytest.raises(FabricError, match="does not exist"):
@@ -1158,16 +1163,17 @@ class TestArtifactStore:
             _self: ArtifactStore, _staged: Path, dest: Path
         ) -> None:
             assert dest == manifest_path
-            dest.unlink()
             if unrelated_kind == "file":
                 replacement = dest.parent / ".unrelated-manifest-src"
                 replacement.write_bytes(b"unrelated-live-manifest")
                 os.replace(replacement, dest)
-            elif unrelated_kind == "symlink":
-                os.symlink("nonexistent-unrelated-target", dest)
             else:
-                dest.mkdir()
-                (dest / "keep.txt").write_bytes(b"unrelated-manifest-dir")
+                dest.unlink()
+                if unrelated_kind == "symlink":
+                    os.symlink("nonexistent-unrelated-target", dest)
+                else:
+                    dest.mkdir()
+                    (dest / "keep.txt").write_bytes(b"unrelated-manifest-dir")
             st = os.lstat(dest)
             unrelated_identity.append((int(st.st_dev), int(st.st_ino)))
             raise OSError("simulated publish failure after unrelated manifest appeared")
