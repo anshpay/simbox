@@ -2357,7 +2357,7 @@ class AndroidDriver:
         self._real_boot_seq: int = 0
         self._active_boot_transitions: dict[str, dict[str, Any]] = {}
         self._active_real_boot_ops: set[str] = set()
-        self._dry_run_start_seqs: dict[str, int] = {}
+        self._dry_run_start_state: dict[str, tuple[int, bool]] = {}
         self._completed_boot_transitions: dict[str, dict[str, Any]] = {}
 
     @property
@@ -2429,7 +2429,10 @@ class AndroidDriver:
             # once an operation completes in `_finish_boot_transition`.
             self._active_boot_transitions[op_id] = record
             if dry_run:
-                self._dry_run_start_seqs[op_id] = self._real_boot_seq
+                self._dry_run_start_state[op_id] = (
+                    self._real_boot_seq,
+                    bool(self._active_real_boot_ops),
+                )
             else:
                 self._real_boot_seq += 1
                 self._active_real_boot_ops.add(op_id)
@@ -2465,7 +2468,7 @@ class AndroidDriver:
         with self._boot_transition_lock:
             record = self._active_boot_transitions.pop(op_id, None)
             self._active_real_boot_ops.discard(op_id)
-            dry_start_seq = self._dry_run_start_seqs.pop(op_id, None)
+            dry_start_state = self._dry_run_start_state.pop(op_id, None)
             if record is None:
                 existing = self._completed_boot_transitions.get(op_id)
                 return dict(existing) if existing is not None else {"op_id": op_id}
@@ -2476,13 +2479,15 @@ class AndroidDriver:
                     break
                 self._completed_boot_transitions.pop(oldest_key, None)
             if clear_latest_if_isolated_dry_run:
-                if (
-                    dry_start_seq is not None
-                    and not self._active_real_boot_ops
-                    and self._real_boot_seq == dry_start_seq
-                ):
-                    self._last_boot_op_id = None
-                    self._last_boot_transition = None
+                if dry_start_state is not None:
+                    dry_start_seq, had_active_real = dry_start_state
+                    if (
+                        not had_active_real
+                        and not self._active_real_boot_ops
+                        and self._real_boot_seq == dry_start_seq
+                    ):
+                        self._last_boot_op_id = None
+                        self._last_boot_transition = None
             elif self._last_boot_op_id == op_id:
                 self._last_boot_transition = record
             return dict(record)
@@ -5115,7 +5120,11 @@ class AndroidDriver:
                                 data=fail_data,
                             )
                         )
-                    self._update_boot_transition(boot_op_id, redundant_spawn_cleaned=True)
+                    self._update_boot_transition(
+                        boot_op_id,
+                        redundant_spawn_cleaned=True,
+                        cleanup_succeeded=True,
+                    )
                     return _finalize_boot_result(
                         self._handle_preexisting_boot_matches(
                             adb_bin,

@@ -6471,7 +6471,7 @@ def test_boot_device_dry_run_clears_only_own_latest_transition(
     assert driver.get_boot_transition() is None
     isolated_op = isolated.data["boot_op_id"]
     assert isolated_op not in driver._active_boot_transitions
-    assert isolated_op not in driver._dry_run_start_seqs
+    assert isolated_op not in driver._dry_run_start_state
     isolated_rec = driver.get_boot_transition(isolated_op)
     assert isolated_rec is not None
     assert isolated_rec["device"] == "pixel-dry"
@@ -6491,7 +6491,7 @@ def test_boot_device_dry_run_clears_only_own_latest_transition(
     assert dry_second.ok is True
     dry_second_op = dry_second.data["boot_op_id"]
     assert dry_second_op not in driver._active_boot_transitions
-    assert dry_second_op not in driver._dry_run_start_seqs
+    assert dry_second_op not in driver._dry_run_start_state
     assert driver.get_boot_transition(dry_second_op) is not None
 
     # A is still the latest owner both before and after A's final update + completion
@@ -6512,15 +6512,15 @@ def test_boot_device_dry_run_clears_only_own_latest_transition(
     # dry run MUST NOT clear B's latest transition!
     real_finish = driver._finish_boot_transition
     op_b = "real-boot-after-dry-op"
-    injected = [False]
+    injected_b = [False]
 
     def _finish_with_interleaved_real_boot(
         op_id: str,
         *,
         clear_latest_if_isolated_dry_run: bool = False,
     ) -> dict[str, Any]:
-        if clear_latest_if_isolated_dry_run and not injected[0]:
-            injected[0] = True
+        if clear_latest_if_isolated_dry_run and not injected_b[0]:
+            injected_b[0] = True
             driver._begin_boot_transition(op_b, "pixel-b")
             driver._update_boot_transition(
                 op_b,
@@ -6538,7 +6538,7 @@ def test_boot_device_dry_run_clears_only_own_latest_transition(
     monkeypatch.setattr(driver, "_finish_boot_transition", _finish_with_interleaved_real_boot)
     dry_first = driver.boot_device("pixel-dry-first", dry_run=True)
     assert dry_first.ok is True
-    assert injected[0] is True
+    assert injected_b[0] is True
 
     latest_after_c = driver.last_boot_transition
     assert latest_after_c is not None
@@ -6548,9 +6548,49 @@ def test_boot_device_dry_run_clears_only_own_latest_transition(
     assert latest_after_c["did_transition"] is True
     assert driver.get_boot_transition() == latest_after_c
     assert driver.get_boot_transition(dry_first.data["boot_op_id"]) is not None
+
+    # (d) Real boot C starts -> dry run D starts -> C finishes while D is still active ->
+    # D finishes: D MUST NOT clear C's latest record even though active set is empty at D's finish!
+    op_c = "real-boot-finishes-during-dry-op"
+    driver._begin_boot_transition(op_c, "pixel-c")
+    driver._update_boot_transition(
+        op_c,
+        prior_state="stopped",
+        attempted=True,
+        did_transition=True,
+        serial="emulator-5558",
+    )
+    finished_c_during_dry = [False]
+
+    def _finish_after_c_completes(
+        op_id: str,
+        *,
+        clear_latest_if_isolated_dry_run: bool = False,
+    ) -> dict[str, Any]:
+        if clear_latest_if_isolated_dry_run and not finished_c_during_dry[0]:
+            finished_c_during_dry[0] = True
+            real_finish(op_c)
+        return real_finish(
+            op_id,
+            clear_latest_if_isolated_dry_run=clear_latest_if_isolated_dry_run,
+        )
+
+    monkeypatch.setattr(driver, "_finish_boot_transition", _finish_after_c_completes)
+    dry_overlap = driver.boot_device("pixel-dry-overlap", dry_run=True)
+    assert dry_overlap.ok is True
+    assert finished_c_during_dry[0] is True
+
+    latest_after_d = driver.last_boot_transition
+    assert latest_after_d is not None
+    assert latest_after_d["op_id"] == op_c
+    assert latest_after_d["device"] == "pixel-c"
+    assert latest_after_d["serial"] == "emulator-5558"
+    assert latest_after_d["did_transition"] is True
+    assert driver.get_boot_transition() == latest_after_d
+    assert driver.get_boot_transition(dry_overlap.data["boot_op_id"]) is not None
     assert not driver._active_boot_transitions
     assert not driver._active_real_boot_ops
-    assert not driver._dry_run_start_seqs
+    assert not driver._dry_run_start_state
 
 
 def test_boot_device_popen_failure_clears_attempted_and_avoids_false_ownership(
@@ -6875,7 +6915,10 @@ def test_boot_device_true_concurrent_active_boots_isolate_cleanup_and_exceptions
     ) == (True, False, False, False)
 
 
-@pytest.mark.parametrize("cleanup_mode", ["unreaped", "interrupted", "reaped"])
+@pytest.mark.parametrize(
+    "cleanup_mode",
+    ["unreaped", "interrupted", "interrupted_after_reap", "reaped"],
+)
 def test_boot_device_preexisting_redundant_spawn_cleanup_outcome(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -6932,11 +6975,22 @@ def test_boot_device_preexisting_redundant_spawn_cleanup_outcome(
         terminate_calls.append(proc)
         if cleanup_mode == "interrupted":
             raise KeyboardInterrupt("interrupted while reaping redundant emulator")
-        return cleanup_mode == "reaped"
+        return cleanup_mode in {"reaped", "interrupted_after_reap"}
 
     monkeypatch.setattr(android_mod, "_terminate_process_group", _fake_terminate)
 
-    if cleanup_mode == "interrupted":
+    if cleanup_mode == "interrupted_after_reap":
+
+        def _interrupt_on_preexisting_entry(*_a: Any, **_kw: Any) -> Any:
+            raise KeyboardInterrupt("interrupted after redundant child reaped")
+
+        monkeypatch.setattr(
+            driver,
+            "_handle_preexisting_boot_matches",
+            _interrupt_on_preexisting_entry,
+        )
+
+    if cleanup_mode in {"interrupted", "interrupted_after_reap"}:
         with pytest.raises(KeyboardInterrupt) as exc_info:
             driver.boot_device("pixel-pre", gpu_mode="host")
         exc = exc_info.value
@@ -6949,8 +7003,9 @@ def test_boot_device_preexisting_redundant_spawn_cleanup_outcome(
         assert bt["prior_state"] == "running"
         assert bt["did_transition"] is False
         assert bt["cleanup_attempted"] is True
-        assert bt["cleanup_succeeded"] is False
-        assert bt["redundant_spawn_cleaned"] is False
+        expect_reaped = cleanup_mode == "interrupted_after_reap"
+        assert bt["cleanup_succeeded"] is expect_reaped
+        assert bt["redundant_spawn_cleaned"] is expect_reaped
         assert bt["redundant_spawn_pid"] == 424242
         assert bt["serial"] == "emulator-5554"
         assert reconcile_boot_ownership(
