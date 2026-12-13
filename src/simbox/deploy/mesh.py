@@ -74,6 +74,7 @@ MAX_REGISTRY_BYTES = 256 * 1024
 MAX_ACTIVE_JOIN_CODES = 32
 MAX_RETIRED_SESSIONS_PER_NODE = 32
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}\Z", re.ASCII)
+_PAIR_ATTEMPT_ID_RE = re.compile(r"^[0-9a-f]{32}\Z", re.ASCII)
 _TERMINAL_OP_STATES: frozenset[str] = frozenset({"completed", "failed", "uncertain"})
 _ALL_OP_STATES: frozenset[str] = frozenset({"queued", "dispatched", *_TERMINAL_OP_STATES})
 
@@ -83,6 +84,23 @@ class _JoinCodeEntry:
     code: str
     node_id: str | None
     labels: tuple[str, ...]
+    expires_at: float
+
+
+@dataclass
+class _PendingPairRecovery:
+    """In-memory-only recovery entry for a pairing reply lost in transit or after dir fsync.
+
+    Cleared immediately once the worker establishes a session, is revoked, expires, or the
+    broker closes. Raw worker keys are never persisted to disk.
+    """
+
+    code: str
+    pair_attempt_id: str | None
+    node_id: str
+    enrollment_id: str
+    response: dict[str, Any]
+    needs_dir_fsync: bool
     expires_at: float
 
 
@@ -533,6 +551,7 @@ class MeshBroker:
         self._lock_fd: int | None = None
         self._cond = threading.Condition()
         self._codes: dict[str, _JoinCodeEntry] = {}
+        self._pending_pair_recoveries: dict[str, _PendingPairRecovery] = {}
         self._ops: dict[str, _OpRecord] = {}
         self._tombstones: dict[str, _OpTombstone] = {}
         self._session_receipts: dict[str, _SessionReceipt] = {}
@@ -1016,6 +1035,8 @@ class MeshBroker:
     def _prune_expired_codes_unlocked(self, now: float) -> None:
         for code in [c for c, entry in self._codes.items() if entry.expires_at <= now]:
             del self._codes[code]
+        for nid in [n for n, rec in self._pending_pair_recoveries.items() if rec.expires_at <= now]:
+            del self._pending_pair_recoveries[nid]
 
     def _expire_queued_ops_unlocked(self, node_id: str | None, now: float) -> bool:
         changed = False
@@ -1207,6 +1228,54 @@ class MeshBroker:
             if self._closed:
                 return None
             self._prune_expired_codes_unlocked(time.monotonic())
+
+            raw_attempt = payload.get("pair_attempt_id") if isinstance(payload, Mapping) else None
+            pair_attempt_id: str | None = None
+            if raw_attempt is not None:
+                if not isinstance(raw_attempt, str) or not _PAIR_ATTEMPT_ID_RE.match(raw_attempt):
+                    raise FabricError("Invalid mesh pair_attempt_id format")
+                pair_attempt_id = raw_attempt
+
+            # Allow idempotent credential recovery ONLY for the exact same pairing attempt
+            # (matching join code + pair_attempt_id, or an undelivered post-replace fsync failure)
+            # before the worker has established any session or expired.
+            recovered: _PendingPairRecovery | None = None
+            for rec in self._pending_pair_recoveries.values():
+                if not secrets.compare_digest(rec.code, clean_code):
+                    continue
+                if rec.pair_attempt_id is not None:
+                    if pair_attempt_id is not None and secrets.compare_digest(
+                        rec.pair_attempt_id, pair_attempt_id
+                    ):
+                        recovered = rec
+                        break
+                elif rec.needs_dir_fsync and pair_attempt_id is None:
+                    recovered = rec
+                    break
+            if recovered is not None:
+                enrolled = self._nodes.get(recovered.node_id)
+                if (
+                    enrolled is not None
+                    and enrolled.enrollment_id == recovered.enrollment_id
+                    and enrolled.session_id is None
+                ):
+                    if recovered.needs_dir_fsync:
+                        try:
+                            _fsync_dir_strict(self.mesh_dir)
+                        except OSError as exc:
+                            raise MeshOperationError(
+                                f"Failed to fsync mesh state directory {self.mesh_dir}: {exc}",
+                                code="journal_unavailable",
+                                http_status=507,
+                            ) from exc
+                        recovered.needs_dir_fsync = False
+                    reply = dict(recovered.response)
+                    if recovered.pair_attempt_id is None:
+                        # Un-nonced post-replace recovery is single-delivery once handed back.
+                        self._pending_pair_recoveries.pop(recovered.node_id, None)
+                    return reply
+                self._pending_pair_recoveries.pop(recovered.node_id, None)
+
             matched: _JoinCodeEntry | None = None
             for entry in self._codes.values():
                 if secrets.compare_digest(entry.code, clean_code):
@@ -1275,12 +1344,7 @@ class MeshBroker:
                 last_seen=time.monotonic(),
                 manifest=normalized,
             )
-            self._save_nodes_unlocked({**self._nodes, target_id: new_node}, next_gen)
-            self._codes.pop(matched.code, None)
-            self._nodes[target_id] = new_node
-            self._next_lease_generation = next_gen
-            self._cond.notify_all()
-            return {
+            response_payload: dict[str, Any] = {
                 "key": token,
                 "node_id": target_id,
                 "enrollment_id": enrollment_id,
@@ -1289,6 +1353,30 @@ class MeshBroker:
                 "backend": normalized.backend.value,
                 "provenance": normalized.provenance.value,
             }
+            post_replace_err: _PostReplaceFsyncError | None = None
+            try:
+                self._save_nodes_unlocked({**self._nodes, target_id: new_node}, next_gen)
+            except _PostReplaceFsyncError as exc:
+                post_replace_err = exc
+            self._codes.pop(matched.code, None)
+            self._nodes[target_id] = new_node
+            self._next_lease_generation = next_gen
+            if (pair_attempt_id is not None or post_replace_err is not None) and (
+                initial_session is None
+            ):
+                self._pending_pair_recoveries[target_id] = _PendingPairRecovery(
+                    code=matched.code,
+                    pair_attempt_id=pair_attempt_id,
+                    node_id=target_id,
+                    enrollment_id=enrollment_id,
+                    response=dict(response_payload),
+                    needs_dir_fsync=post_replace_err is not None,
+                    expires_at=matched.expires_at,
+                )
+            self._cond.notify_all()
+            if post_replace_err is not None:
+                raise post_replace_err
+            return response_payload
 
     def authenticate_worker(self, token: str) -> str | None:
         """Return the enrolled ``node_id`` matching ``token``, or ``None``."""
@@ -1309,8 +1397,15 @@ class MeshBroker:
                 return False
             remaining = {nid: entry for nid, entry in self._nodes.items() if nid != clean_id}
             # Persist registry deletion FIRST so restart reconciliation stays authoritative.
-            self._save_nodes_unlocked(remaining, self._next_lease_generation)
+            # If registry replacement succeeded and only dir fsync failed, STILL fence the
+            # revoked key in memory and reconcile its ops before surfacing the durability error.
+            post_replace_err: _PostReplaceFsyncError | None = None
+            try:
+                self._save_nodes_unlocked(remaining, self._next_lease_generation)
+            except _PostReplaceFsyncError as exc:
+                post_replace_err = exc
             del self._nodes[clean_id]
+            self._pending_pair_recoveries.pop(clean_id, None)
 
             changed_ops = False
             if self._session_receipts.pop(clean_id, None) is not None:
@@ -1337,8 +1432,14 @@ class MeshBroker:
                     rec.error_type = "MeshOperationError"
                 changed_ops = True
             if changed_ops:
-                self._save_ops_unlocked()
+                if post_replace_err is not None:
+                    with contextlib.suppress(MeshOperationError):
+                        self._save_ops_unlocked()
+                else:
+                    self._save_ops_unlocked()
             self._cond.notify_all()
+            if post_replace_err is not None:
+                raise post_replace_err
             return True
 
     def list_nodes(self) -> list[dict[str, Any]]:
@@ -1489,7 +1590,7 @@ class MeshBroker:
                         op_id=op_id,
                         hint="Refresh node inventory with 'simbox mesh nodes' before dispatching.",
                     )
-                if not self._is_online(entry, now) or entry.session_id is None:
+                if not self._is_online(entry, now):
                     raise MeshOperationError(
                         f"Mesh node {bound_request.node_id!r} is offline",
                         code="node_offline",
@@ -1700,6 +1801,11 @@ class MeshBroker:
                 entry.manifest = candidate_manifest
                 entry.labels = candidate_manifest.labels
             entry.last_seen = time.monotonic()
+            self._pending_pair_recoveries.pop(node_id, None)
+            # Reconcile any stale dispatches left over if a prior takeover replaced nodes.json
+            # before failing on directory fsync; valid current-session dispatches stay intact.
+            self._reconcile_ops_against_nodes_unlocked(startup=False)
+            self._cond.notify_all()
             return {
                 "ok": True,
                 "action": "establish",
@@ -1719,6 +1825,28 @@ class MeshBroker:
                     code="stale_lease",
                     http_status=409,
                     hint="Supply the current expected_generation to take over an active session.",
+                )
+            # Fence in-flight mutations: refuse takeover while the current online worker still
+            # holds an active dispatched op (until it finishes or its lease expires offline).
+            now_takeover = time.monotonic()
+            has_live_dispatched = any(
+                rec.state == "dispatched"
+                and rec.node_id == node_id
+                and rec.enrollment_id == entry.enrollment_id
+                and rec.session_id == entry.session_id
+                and rec.lease_generation == entry.lease_generation
+                for rec in self._ops.values()
+            )
+            if has_live_dispatched and self._is_online(entry, now_takeover):
+                raise MeshOperationError(
+                    f"Cannot take over active lease for {node_id!r} while an operation is "
+                    "still in flight on the current online worker",
+                    code="lease_active",
+                    http_status=409,
+                    hint=(
+                        "Wait for the in-flight operation to finish or for the prior worker "
+                        "lease to expire before taking over."
+                    ),
                 )
         elif expected_gen is not None and expected_gen != entry.lease_generation:
             raise MeshOperationError(
@@ -1757,6 +1885,9 @@ class MeshBroker:
             self._save_nodes_unlocked(self._nodes, new_next)
         except _PostReplaceFsyncError:
             self._next_lease_generation = new_next
+            self._pending_pair_recoveries.pop(node_id, None)
+            with contextlib.suppress(MeshOperationError):
+                self._reconcile_ops_against_nodes_unlocked(startup=False)
             self._cond.notify_all()
             raise
         except BaseException:
@@ -1767,6 +1898,7 @@ class MeshBroker:
             raise
 
         self._next_lease_generation = new_next
+        self._pending_pair_recoveries.pop(node_id, None)
         if candidate_manifest is not None:
             entry.manifest = candidate_manifest
             entry.labels = candidate_manifest.labels
@@ -2215,6 +2347,7 @@ class MeshBroker:
         with self._cond:
             self._closed = True
             self._codes.clear()
+            self._pending_pair_recoveries.clear()
             self._cond.notify_all()
             self._release_broker_lock()
 

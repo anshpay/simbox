@@ -142,6 +142,10 @@ def worker_journal_path(paths: SimboxPaths, node_id: str) -> Path:
     return worker_journal_dir(paths) / f"{validate_fabric_slug(node_id, 'node_id')}.json"
 
 
+class _WorkerPostReplaceFsyncError(MeshOperationError):
+    """Raised when worker journal replacement succeeded on disk before dir fsync failed."""
+
+
 @dataclass
 class _WorkerOpEntry:
     op_id: str
@@ -162,6 +166,7 @@ class _WorkerOpEntry:
     error_type: str | None = None
     frame_stored: bool = False
     compacted: bool = False
+    delivery_abandoned: bool = False
 
     def to_persisted_dict(self) -> dict[str, Any]:
         return {
@@ -183,6 +188,7 @@ class _WorkerOpEntry:
             "error_type": self.error_type,
             "frame_stored": self.frame_stored,
             "compacted": self.compacted,
+            "delivery_abandoned": self.delivery_abandoned,
         }
 
 
@@ -429,6 +435,7 @@ class WorkerOpJournal:
                 ),
                 frame_stored=bool(item.get("frame_stored", False)),
                 compacted=bool(item.get("compacted", False)),
+                delivery_abandoned=bool(item.get("delivery_abandoned", False)),
             )
             max_seq = max(max_seq, seq)
             max_entry_gen = entry_gen if max_entry_gen is None else max(max_entry_gen, entry_gen)
@@ -483,7 +490,11 @@ class WorkerOpJournal:
         evicted_frames: list[str] = []
 
         def _evict_one_acked() -> bool:
-            evictable = [e for e in entries_copy.values() if e.acked and e.state != "running"]
+            evictable = [
+                e
+                for e in entries_copy.values()
+                if (e.acked or e.delivery_abandoned) and e.state != "running"
+            ]
             if not evictable:
                 return False
             oldest = min(evictable, key=lambda e: e.seq)
@@ -536,7 +547,6 @@ class WorkerOpJournal:
                     http_status=507,
                 )
             atomic_write_json(self.journal_path, payload, mode=0o600)
-            _fsync_dir_strict(self.dir_path)
         except MeshOperationError:
             raise
         except OSError as exc:
@@ -546,7 +556,17 @@ class WorkerOpJournal:
                 http_status=507,
             ) from exc
 
+        # Journal file replacement already succeeded on disk; keep memory synchronized.
         self._entries = entries_copy
+        try:
+            _fsync_dir_strict(self.dir_path)
+        except OSError as exc:
+            raise _WorkerPostReplaceFsyncError(
+                f"Failed to fsync worker journal directory {self.dir_path}: {exc}",
+                code="journal_unavailable",
+                http_status=507,
+            ) from exc
+
         for op_id in evicted_frames:
             with contextlib.suppress(OSError):
                 self._frame_path(op_id).unlink(missing_ok=True)
@@ -573,7 +593,11 @@ class WorkerOpJournal:
 
     def unacked_entries(self) -> list[_WorkerOpEntry]:
         return sorted(
-            (e for e in self._entries.values() if not e.acked and e.state != "running"),
+            (
+                e
+                for e in self._entries.values()
+                if not e.acked and not e.delivery_abandoned and e.state != "running"
+            ),
             key=lambda e: e.seq,
         )
 
@@ -605,6 +629,8 @@ class WorkerOpJournal:
         self._entries[op_id] = entry
         try:
             self._save()
+        except _WorkerPostReplaceFsyncError:
+            raise
         except BaseException:
             self._entries.pop(op_id, None)
             raise
@@ -620,6 +646,7 @@ class WorkerOpJournal:
     ) -> _WorkerOpEntry:
         entry = self._entries[op_id]
         frame_stored = False
+        had_prior_frame = entry.frame_stored
         if result.png_b64 is not None:
             raw_png = decode_and_validate_mesh_png(result.png_b64)
             self._ensure_dir()
@@ -650,9 +677,6 @@ class WorkerOpJournal:
                     http_status=507,
                 ) from exc
             frame_stored = True
-        elif entry.frame_stored:
-            with contextlib.suppress(OSError):
-                self._frame_path(op_id).unlink(missing_ok=True)
 
         prev = (
             entry.state,
@@ -665,6 +689,7 @@ class WorkerOpJournal:
             entry.exec_ms,
             entry.frame_stored,
             entry.compacted,
+            entry.delivery_abandoned,
         )
         entry.state = result.outcome
         entry.outcome = result.outcome
@@ -677,8 +702,12 @@ class WorkerOpJournal:
         entry.frame_stored = frame_stored
         entry.compacted = compacted
         entry.acked = False
+        entry.delivery_abandoned = False
         try:
             self._save()
+        except _WorkerPostReplaceFsyncError:
+            # Journal file already points to the updated entry/frame; do NOT delete the new frame!
+            raise
         except BaseException:
             (
                 entry.state,
@@ -691,12 +720,30 @@ class WorkerOpJournal:
                 entry.exec_ms,
                 entry.frame_stored,
                 entry.compacted,
+                entry.delivery_abandoned,
             ) = prev
-            if frame_stored:
+            if frame_stored and not had_prior_frame:
                 with contextlib.suppress(OSError):
                     self._frame_path(op_id).unlink(missing_ok=True)
             raise
+        if had_prior_frame and not frame_stored:
+            with contextlib.suppress(OSError):
+                self._frame_path(op_id).unlink(missing_ok=True)
         return entry
+
+    def mark_delivery_abandoned(self, op_id: str) -> None:
+        """Stop blocking startup/polling on a permanently 413-rejected completion while keeping it
+        recoverable in the durable worker journal for deduplication."""
+        entry = self._entries.get(op_id)
+        if entry is None:
+            return
+        entry.delivery_abandoned = True
+        had_frame = entry.frame_stored
+        entry.frame_stored = False
+        self._save()
+        if had_frame:
+            with contextlib.suppress(OSError):
+                self._frame_path(op_id).unlink(missing_ok=True)
 
     def mark_acked(self, op_id: str) -> None:
         entry = self._entries.get(op_id)
@@ -1199,6 +1246,7 @@ def pair_mesh_worker(
     manifest: NodeCapabilityManifest,
     node_id: str | None = None,
     labels: tuple[str, ...] = (),
+    pair_attempt_id: str | None = None,
 ) -> dict[str, Any]:
     """Exchange a one-time join code for a persistent worker key and save ``0o600`` credentials."""
     canonical = normalize_console_origin(origin)
@@ -1213,13 +1261,34 @@ def pair_mesh_worker(
     remote_manifest = normalize_remote_manifest(
         manifest.to_dict(), node_id=req_id, forced_labels=clean_labels
     )
+    attempt_id = (
+        validate_job_id(pair_attempt_id) if pair_attempt_id is not None else secrets.token_hex(16)
+    )
     pair_payload: dict[str, Any] = {
         "protocol_version": MESH_PROTOCOL_VERSION,
+        "pair_attempt_id": attempt_id,
         "manifest": remote_manifest.to_dict(),
     }
     if explicit_id is not None:
         pair_payload["node_id"] = explicit_id
-    resp = mesh_exchange(canonical, "pair", clean_code, pair_payload)
+    resp: dict[str, Any] | None = None
+    last_exc: FabricError | None = None
+    for attempt in range(3):
+        try:
+            resp = mesh_exchange(canonical, "pair", clean_code, pair_payload)
+            break
+        except (MeshWorkerRejected, MeshUploadRejected, MeshLeaseSuperseded):
+            raise
+        except MeshOperationError as exc:
+            if exc.http_status < 500:
+                raise
+            last_exc = exc
+        except FabricError as exc:
+            last_exc = exc
+        if attempt == 2 and last_exc is not None:
+            raise last_exc
+    if resp is None:
+        raise FabricError("Mesh pairing failed without a response")
     assigned_id = validate_fabric_slug(resp.get("node_id", req_id), "node_id")
     raw_labels = resp.get("labels")
     stored_labels = (
@@ -1382,9 +1451,16 @@ def _deliver_completion(
                 continue
             if once:
                 raise
-            stop_event.wait(delay)
-            delay = min(delay * 2.0, _MAX_BACKOFF_SECONDS)
-            continue
+            # Proxy persistently rejects even the compacted completion with HTTP 413:
+            # record a terminal delivery-abandoned state while preserving the result in the
+            # local journal for deduplication/recovery so startup and lease polling can resume.
+            logger.error(
+                "Mesh completion for %s persistently rejected with HTTP 413 even after "
+                "compaction; preserving outcome in local journal and resuming lease polling.",
+                entry.op_id,
+            )
+            journal.mark_delivery_abandoned(entry.op_id)
+            return False
         except FabricError as exc:
             if once:
                 raise
@@ -1548,6 +1624,7 @@ def _execute_leased_with_journal(
             prior.session_id = session_id
             prior.lease_generation = lease_generation
             prior.acked = False
+            prior.delivery_abandoned = False
             journal._save()
             return prior, None
         # Prior state is "running" or "uncertain": never re-execute or stop device!

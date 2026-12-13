@@ -871,3 +871,128 @@ def test_mesh_shutdown_closes_broker_and_legacy_worker_routes_stay_intact(tmp_pa
         assert st_pair == 503 and body_pair == {"ok": False, "error": "Restarting"}
         # Give any background socket cleanup a tiny moment before context teardown.
         time.sleep(0.01)
+
+
+def test_corrupt_mesh_state_keeps_authenticated_gateway_and_legacy_relay_online(
+    tmp_path: Path,
+) -> None:
+    """Thread 5: corrupt SIMBOX_HOME/mesh/nodes.json degrades only mesh routes to 503."""
+    mesh_dir = tmp_path / "control-plane" / "mesh"
+    mesh_dir.mkdir(mode=0o700, parents=True)
+    corrupt_nodes = mesh_dir / "nodes.json"
+    corrupt_bytes = b"{not-valid-json"
+    corrupt_nodes.write_bytes(corrupt_bytes)
+
+    auth_token = secrets.token_urlsafe(32)
+    with _live_deploy_server(tmp_path, auth_token=auth_token) as (server, origin):
+        port = server.server_port
+        hdrs = {
+            "Authorization": f"Bearer {auth_token}",
+            "X-Simbox-Request": "1",
+            "Origin": origin,
+        }
+        assert server.mesh is None
+        assert server.mesh_init_error is not None
+
+        # Gateway /healthz and legacy /api/worker/status remain healthy!
+        st_h, body_h = _http_json(port, "GET", "/healthz")
+        assert st_h == 200 and body_h["ok"] is True
+        st_ws, body_ws = _http_json(port, "GET", "/api/worker/status", headers=hdrs)
+        assert st_ws == 200 and body_ws["enabled"] is True
+
+        # Mesh routes fail closed with 503 mesh_unavailable without wiping nodes.json!
+        st_nodes, body_nodes = _http_json(port, "GET", "/api/mesh/nodes", headers=hdrs)
+        assert st_nodes == 503 and body_nodes["code"] == "mesh_unavailable"
+
+        st_code, body_code = _http_json(port, "POST", "/api/mesh/join-code", body={}, headers=hdrs)
+        assert st_code == 503 and body_code["code"] == "mesh_unavailable"
+
+        st_mp, body_mp = _http_json(
+            port,
+            "POST",
+            "/mesh/pair",
+            body={"protocol_version": MESH_PROTOCOL_VERSION, "manifest": {}},
+            headers={"Authorization": f"Mesh {'A' * 32}"},
+        )
+        assert st_mp == 503 and body_mp["code"] == "mesh_unavailable"
+        assert corrupt_nodes.read_bytes() == corrupt_bytes
+
+
+def test_dropped_pair_reply_recoverable_with_same_pair_attempt_id_only(tmp_path: Path) -> None:
+    """Thread 6: lost pairing HTTP reply is recoverable by same attempt ID, never replayed."""
+    auth_token = secrets.token_urlsafe(32)
+    with _live_deploy_server(tmp_path, auth_token=auth_token) as (server, origin):
+        port = server.server_port
+        client = RemoteMeshClient(origin, auth_token)
+        join_code = client.issue_join_code(node_id="mac-pair-rec")["code"]
+        driver = _FakeMacNativeDriver()
+        manifest = driver.probe_capabilities(node_id="mac-pair-rec").to_dict()
+        attempt_id = secrets.token_hex(16)
+        pair_body = {
+            "protocol_version": MESH_PROTOCOL_VERSION,
+            "pair_attempt_id": attempt_id,
+            "node_id": "mac-pair-rec",
+            "manifest": manifest,
+        }
+        # First pairing enrolls the node (simulate caller losing the HTTP reply).
+        st1, body1 = _http_json(
+            port,
+            "POST",
+            "/mesh/pair",
+            body=pair_body,
+            headers={"Authorization": f"Mesh {join_code}"},
+        )
+        assert st1 == 200 and body1["ok"] is True
+
+        # Unrelated caller with different/missing pair_attempt_id CANNOT replay the spent code!
+        st_bad1, _ = _http_json(
+            port,
+            "POST",
+            "/mesh/pair",
+            body={**pair_body, "pair_attempt_id": secrets.token_hex(16)},
+            headers={"Authorization": f"Mesh {join_code}"},
+        )
+        assert st_bad1 == 401
+        st_bad2, _ = _http_json(
+            port,
+            "POST",
+            "/mesh/pair",
+            body={"protocol_version": MESH_PROTOCOL_VERSION, "manifest": manifest},
+            headers={"Authorization": f"Mesh {join_code}"},
+        )
+        assert st_bad2 == 401
+
+        # Same attempt retries with exact same (code, pair_attempt_id) -> recovers identical key!
+        st2, body2 = _http_json(
+            port,
+            "POST",
+            "/mesh/pair",
+            body=pair_body,
+            headers={"Authorization": f"Mesh {join_code}"},
+        )
+        assert st2 == 200 and body2["key"] == body1["key"]
+        assert body2["enrollment_id"] == body1["enrollment_id"]
+
+        # Once worker establishes its session, recovery entry is wiped immediately -> 401!
+        st_est, _ = _http_json(
+            port,
+            "POST",
+            "/mesh/poll",
+            body={
+                "protocol_version": MESH_PROTOCOL_VERSION,
+                "action": "establish",
+                "session_id": "sess-pair-rec-1",
+                "expected_generation": body1["lease_generation"],
+                "manifest": manifest,
+            },
+            headers={"Authorization": f"Mesh {body1['key']}"},
+        )
+        assert st_est == 200
+        st_after, _ = _http_json(
+            port,
+            "POST",
+            "/mesh/pair",
+            body=pair_body,
+            headers={"Authorization": f"Mesh {join_code}"},
+        )
+        assert st_after == 401

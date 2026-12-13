@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import errno
 import json
 import stat
@@ -36,6 +37,7 @@ from simbox.fabric.mesh_protocol import (
     MAX_MESH_FRAME_BYTES,
     VALID_MESH_OPS,
     MeshJobRequest,
+    MeshJobResult,
     decode_and_validate_mesh_png,
 )
 from simbox.fabric.models import (
@@ -1084,3 +1086,142 @@ class TestPairingResumeAndServeLoop:
         assert [p["action"] for p in poll_payloads] == ["establish", "lease", "complete"]
         assert poll_payloads[2]["result"]["ok"] is False
         assert "other-node" in poll_payloads[2]["result"]["error"]
+
+    def test_post_replace_journal_fsync_failure_preserves_worker_screenshot_frame(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        paths = _make_paths(tmp_path)
+        journal = mesh_worker.WorkerOpJournal(
+            paths, origin="https://console.example.com", node_id="shot-fsync"
+        )
+        try:
+            op_id = "op-wfsync0001"
+            journal.record_running(
+                op_id=op_id,
+                job_id=_VALID_JOB_ID,
+                op="screenshot",
+                request_digest="a" * 64,
+                session_id="sess-fsync-1",
+                lease_generation=1,
+            )
+            orig_fsync = mesh_worker._fsync_dir_strict
+            monkeypatch.setattr(
+                mesh_worker,
+                "_fsync_dir_strict",
+                lambda d: (
+                    orig_fsync(d)
+                    if d != journal.dir_path
+                    else (_ for _ in ()).throw(OSError("dir fsync EIO"))
+                ),
+            )
+            png_b64 = base64.b64encode(_make_valid_png()).decode("ascii")
+            with pytest.raises(mesh_worker._WorkerPostReplaceFsyncError):
+                journal.record_finished(
+                    op_id,
+                    result=MeshJobResult(
+                        ok=True,
+                        op="screenshot",
+                        outcome="completed",
+                        detail="ok",
+                        png_b64=png_b64,
+                    ),
+                    exec_ms=12.0,
+                )
+            monkeypatch.setattr(mesh_worker, "_fsync_dir_strict", orig_fsync)
+            assert journal._frame_path(op_id).is_file()
+        finally:
+            journal.close()
+
+        reloaded = mesh_worker.WorkerOpJournal(
+            paths, origin="https://console.example.com", node_id="shot-fsync"
+        )
+        try:
+            entry = reloaded.get(op_id)
+            assert entry is not None and entry.frame_stored is True
+            recovered_res = reloaded.build_completion_result(entry)
+            assert recovered_res.ok is True
+            assert recovered_res.png_b64 == png_b64
+        finally:
+            reloaded.close()
+
+    def test_persistent_413_on_recovered_completion_does_not_block_startup_polling(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        paths = _make_paths(tmp_path)
+        driver = _FakeDriver(BackendKind.LINUX_X86SIM, HardwareProvenance.LINUX_EMULATED)
+        manifest = driver.probe_capabilities(node_id="linux-413")
+        stop = threading.Event()
+        op_id = "op-persist413"
+
+        # Seed an unacknowledged screenshot completion from a prior crashed run.
+        j_seed = mesh_worker.WorkerOpJournal(
+            paths, origin="https://console.example.com", node_id="linux-413"
+        )
+        try:
+            j_seed.record_running(
+                op_id=op_id,
+                job_id=_VALID_JOB_ID,
+                op="screenshot",
+                request_digest="b" * 64,
+                session_id="sess-prev-413",
+                lease_generation=1,
+            )
+            j_seed.record_finished(
+                op_id,
+                result=MeshJobResult(
+                    ok=True,
+                    op="screenshot",
+                    outcome="completed",
+                    detail="captured",
+                    png_b64=base64.b64encode(_make_valid_png()).decode("ascii"),
+                ),
+                exec_ms=5.0,
+            )
+        finally:
+            j_seed.close()
+
+        actions: list[str] = []
+
+        def _always_413_on_complete(
+            origin: str, route: str, token: str, payload: dict[str, Any], **kwargs: Any
+        ) -> dict[str, Any]:
+            action = str(payload.get("action"))
+            actions.append(action)
+            if action == "complete":
+                raise MeshUploadRejected("HTTP 413 persistent proxy cap")
+            if action == "establish":
+                return {
+                    "ok": True,
+                    "action": "establish",
+                    "enrollment_id": "0123456789abcdef",
+                    "lease_generation": 2,
+                }
+            if action == "lease":
+                stop.set()
+                return {"ok": True, "action": "lease"}
+            return {"ok": True}
+
+        monkeypatch.setattr(mesh_worker, "mesh_exchange", _always_413_on_complete)
+        serve_mesh_worker(
+            paths,
+            origin="https://console.example.com",
+            key=_VALID_WORKER_KEY,
+            node_id="linux-413",
+            driver=driver,
+            initial_manifest=manifest,
+            stop_event=stop,
+        )
+        # Tried original + compacted upload, abandoned delivery without blocking, then
+        # established session and resumed lease polling!
+        assert actions == ["complete", "complete", "establish", "lease"]
+        j_check = mesh_worker.WorkerOpJournal(
+            paths, origin="https://console.example.com", node_id="linux-413"
+        )
+        try:
+            saved = j_check.get(op_id)
+            assert saved is not None
+            assert saved.delivery_abandoned is True
+            assert saved.compacted is True
+            assert j_check.unacked_entries() == []
+        finally:
+            j_check.close()

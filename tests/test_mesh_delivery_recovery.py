@@ -91,6 +91,7 @@ class _PhysicalFakeDriver:
         physical_state: dict[str, str] | None = None,
         boot_delay_s: float = 0.0,
         partial_boot_fail: bool = False,
+        on_boot: Any = None,
     ) -> None:
         self._node_id = node_id
         self._backend = backend
@@ -100,6 +101,7 @@ class _PhysicalFakeDriver:
         self.physical_state: dict[str, str] = physical_state if physical_state is not None else {}
         self.boot_delay_s = boot_delay_s
         self.partial_boot_fail = partial_boot_fail
+        self.on_boot = on_boot
         self.calls: list[tuple[str, dict[str, Any]]] = []
 
     @property
@@ -159,6 +161,8 @@ class _PhysicalFakeDriver:
         self.calls.append(
             ("boot_device", {"device_name": device_name, "preset": preset, "dry_run": dry_run})
         )
+        if self.on_boot is not None:
+            self.on_boot(device_name)
         if self.boot_delay_s > 0.0:
             time.sleep(self.boot_delay_s)
         prior = self.physical_state.get(device_name, "stopped")
@@ -2973,3 +2977,263 @@ def test_astra_recheck_10_findings_all_closed(
     assert foreign_err.value.http_status == 429
     assert foreign_err.value.op_id == "op-caller7777"
     assert foreign_err.value.outcome is None
+
+
+def test_coderabbit_post_replace_fsync_and_active_lease_takeover_fencing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regressions for CodeRabbit Threads 2, 3, 4, and 8 on PR #61."""
+    monkeypatch.setattr(mesh_mod, "MESH_POLL_SECONDS", 0.05)
+
+    # Thread 2: pair() post-replace dir fsync failure stays recoverable (pre-replace keeps code).
+    p_home = tmp_path / "pair-fsync"
+    b_p = MeshBroker(p_home)
+    d_p = _PhysicalFakeDriver(node_id="n-pair-fs")
+    try:
+        inv_pre = b_p.issue_join_code(node_id="n-pair-pre")
+        orig_atomic = mesh_mod.atomic_write_json
+        monkeypatch.setattr(
+            mesh_mod,
+            "atomic_write_json",
+            lambda *_a, **_kw: (_ for _ in ()).throw(OSError("ENOSPC before replace")),
+        )
+        with pytest.raises(MeshOperationError) as pre_err:
+            b_p.pair(
+                inv_pre["code"],
+                {
+                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "manifest": _PhysicalFakeDriver(node_id="n-pair-pre")
+                    .probe_capabilities()
+                    .to_dict(),
+                },
+            )
+        assert pre_err.value.http_status == 507
+        monkeypatch.setattr(mesh_mod, "atomic_write_json", orig_atomic)
+        # Pre-replace failure left code usable and node unenrolled!
+        assert b_p.list_nodes() == []
+        ok_pre = b_p.pair(
+            inv_pre["code"],
+            {
+                "protocol_version": MESH_PROTOCOL_VERSION,
+                "manifest": _PhysicalFakeDriver(node_id="n-pair-pre")
+                .probe_capabilities()
+                .to_dict(),
+            },
+        )
+        assert ok_pre is not None and ok_pre["node_id"] == "n-pair-pre"
+
+        # Now fail ONLY dir fsync AFTER nodes.json replacement!
+        inv_post = b_p.issue_join_code(node_id="n-pair-fs")
+        orig_fsync = mesh_mod._fsync_dir_strict
+        monkeypatch.setattr(
+            mesh_mod,
+            "_fsync_dir_strict",
+            lambda _d: (_ for _ in ()).throw(OSError("dir fsync EIO")),
+        )
+        with pytest.raises(MeshOperationError) as post_err:
+            b_p.pair(
+                inv_post["code"],
+                {
+                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "manifest": d_p.probe_capabilities().to_dict(),
+                },
+            )
+        assert post_err.value.http_status == 507
+        monkeypatch.setattr(mesh_mod, "_fsync_dir_strict", orig_fsync)
+        # Retry with the same code recovers the exact committed enrollment + key ONCE!
+        rec_pair = b_p.pair(
+            inv_post["code"],
+            {
+                "protocol_version": MESH_PROTOCOL_VERSION,
+                "manifest": d_p.probe_capabilities().to_dict(),
+            },
+        )
+        assert rec_pair is not None and rec_pair["node_id"] == "n-pair-fs"
+        assert b_p.authenticate_worker(rec_pair["key"]) == "n-pair-fs"
+        # After returning the un-nonced key once, code is strictly spent!
+        assert (
+            b_p.pair(
+                inv_post["code"],
+                {
+                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "manifest": d_p.probe_capabilities().to_dict(),
+                },
+            )
+            is None
+        )
+    finally:
+        b_p.close()
+
+    # Thread 3: revoke_node() post-replace dir fsync failure STILL fences revoked key in memory!
+    r_home = tmp_path / "revoke-fsync"
+    b_r = MeshBroker(r_home)
+    d_r = _PhysicalFakeDriver(node_id="n-rev-fs")
+    w_r = _pair_and_establish(b_r, d_r)
+    try:
+        orig_fsync = mesh_mod._fsync_dir_strict
+        monkeypatch.setattr(
+            mesh_mod,
+            "_fsync_dir_strict",
+            lambda _d: (_ for _ in ()).throw(OSError("dir fsync EIO")),
+        )
+        with pytest.raises(MeshOperationError) as rev_err:
+            b_r.revoke_node("n-rev-fs")
+        assert rev_err.value.http_status == 507
+        monkeypatch.setattr(mesh_mod, "_fsync_dir_strict", orig_fsync)
+        # Key MUST ALREADY be fenced in memory!
+        assert b_r.authenticate_worker(w_r["key"]) is None
+        assert b_r.list_nodes() == []
+    finally:
+        b_r.close()
+
+    # Thread 4: Takeover post-replace dir fsync failure followed by same-session establish retry
+    #           reconciles gen-1 dispatched op to uncertain!
+    t4_home = tmp_path / "takeover-fsync"
+    b_t4 = MeshBroker(t4_home)
+    d_t4 = _PhysicalFakeDriver(node_id="n-tk-fs")
+    w_t4 = _pair_and_establish(b_t4, d_t4, session_id="sess-t4-gen1")
+    try:
+        oid_t4 = generate_op_id()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            f_t4 = pool.submit(
+                b_t4.submit_job,
+                {
+                    "node_id": "n-tk-fs",
+                    "op": "boot_device",
+                    "op_id": oid_t4,
+                    "params": {"device_name": "duo"},
+                    "timeout_seconds": 3.0,
+                },
+            )
+            l_t4 = b_t4.poll(
+                w_t4["key"],
+                {
+                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "action": "lease",
+                    "session_id": w_t4["session_id"],
+                    "lease_generation": w_t4["lease_generation"],
+                },
+            )
+            assert l_t4 is not None
+            # Expire worker 1's lease offline so takeover is eligible, then fail dir fsync.
+            b_t4._nodes["n-tk-fs"].last_seen = time.monotonic() - (
+                mesh_mod.MESH_OFFLINE_SECONDS + 10.0
+            )
+            orig_fsync = mesh_mod._fsync_dir_strict
+            monkeypatch.setattr(
+                mesh_mod,
+                "_fsync_dir_strict",
+                lambda _d: (_ for _ in ()).throw(OSError("dir fsync EIO")),
+            )
+            with pytest.raises(MeshOperationError) as tk_err:
+                b_t4.poll(
+                    w_t4["key"],
+                    {
+                        "protocol_version": MESH_PROTOCOL_VERSION,
+                        "action": "establish",
+                        "session_id": "sess-t4-gen2",
+                        "expected_generation": w_t4["lease_generation"],
+                    },
+                )
+            assert tk_err.value.http_status == 507
+            monkeypatch.setattr(mesh_mod, "_fsync_dir_strict", orig_fsync)
+            # Same-session establish retry MUST reconcile stale gen-1 dispatched op!
+            est_retry = b_t4.poll(
+                w_t4["key"],
+                {
+                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "action": "establish",
+                    "session_id": "sess-t4-gen2",
+                    "expected_generation": w_t4["lease_generation"],
+                },
+            )
+            assert (
+                est_retry is not None and est_retry["lease_generation"] > w_t4["lease_generation"]
+            )
+            res_t4 = f_t4.result()
+            assert res_t4["ok"] is False and res_t4["outcome"] == "uncertain"
+    finally:
+        b_t4.close()
+
+    # Thread 8: Blocking mid-boot driver proves Worker B takeover is rejected (409 lease_active)
+    #           while Worker A is online & executing boot_device, preventing stop_device overlap!
+    t8_home = tmp_path / "active-lease-fence"
+    b_t8 = MeshBroker(t8_home)
+    boot_entered = threading.Event()
+    release_boot = threading.Event()
+    d_t8 = _PhysicalFakeDriver(
+        node_id="n-fence",
+        on_boot=lambda _dev: (boot_entered.set(), release_boot.wait(5.0)),
+    )
+    w_t8 = _pair_and_establish(b_t8, d_t8, session_id="sess-worker-A")
+    try:
+        oid_boot = generate_op_id()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fut_boot = pool.submit(
+                b_t8.submit_job,
+                {
+                    "node_id": "n-fence",
+                    "op": "boot_device",
+                    "op_id": oid_boot,
+                    "params": {"device_name": "duo-1"},
+                    "timeout_seconds": 5.0,
+                },
+            )
+            leased_a = b_t8.poll(
+                w_t8["key"],
+                {
+                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "action": "lease",
+                    "session_id": "sess-worker-A",
+                    "lease_generation": w_t8["lease_generation"],
+                },
+            )
+            assert leased_a is not None
+            # Run Worker A's boot in a background thread so it blocks mid-boot!
+            work_dir = tmp_path / "work-t8"
+            work_dir.mkdir()
+            fut_exec = pool.submit(
+                execute_mesh_job,
+                d_t8,
+                MeshJobRequest.from_dict(leased_a["job"]),
+                work_dir=work_dir,
+                node_id="n-fence",
+                labels=(),
+            )
+            assert boot_entered.wait(timeout=3.0)
+
+            # Worker B attempts takeover while Worker A is mid-boot and online -> 409 lease_active!
+            with pytest.raises(MeshOperationError) as active_err:
+                b_t8.poll(
+                    w_t8["key"],
+                    {
+                        "protocol_version": MESH_PROTOCOL_VERSION,
+                        "action": "establish",
+                        "session_id": "sess-worker-B",
+                        "expected_generation": w_t8["lease_generation"],
+                    },
+                )
+            assert active_err.value.http_status == 409
+            assert active_err.value.code == "lease_active"
+            assert b_t8.list_nodes()[0]["lease_generation"] == w_t8["lease_generation"]
+
+            # Release Worker A's boot and complete cleanly -> NOW Worker B can take over!
+            release_boot.set()
+            boot_res = fut_exec.result(timeout=5.0)
+            ack_a = b_t8.poll(w_t8["key"], _complete_msg(w_t8, leased_a, boot_res))
+            assert ack_a is not None and ack_a["ack"]["accepted"] is True
+            assert fut_boot.result()["ok"] is True
+
+            est_b = b_t8.poll(
+                w_t8["key"],
+                {
+                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "action": "establish",
+                    "session_id": "sess-worker-B",
+                    "expected_generation": w_t8["lease_generation"],
+                },
+            )
+            assert est_b is not None and est_b["lease_generation"] == w_t8["lease_generation"] + 1
+    finally:
+        release_boot.set()
+        b_t8.close()

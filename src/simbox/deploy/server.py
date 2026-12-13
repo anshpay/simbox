@@ -383,7 +383,14 @@ class SimboxDeployServer(http.server.ThreadingHTTPServer):
         self.manager = manager
         self.auth = _AuthManager(auth_token)
         self.relay = Relay(paths.home) if self.auth.enabled else None
-        self.mesh = MeshBroker(paths.home) if self.auth.enabled else None
+        self.mesh: MeshBroker | None = None
+        self.mesh_init_error: str | None = None
+        if self.auth.enabled:
+            try:
+                self.mesh = MeshBroker(paths.home)
+            except (FabricError, OSError) as exc:
+                self.mesh_init_error = str(exc)
+                logger.error("Mesh broker unavailable at startup (gateway remains online): %s", exc)
         self.trusted_proxy_networks = tuple(
             normalize_trusted_proxy_network(cidr) for cidr in config.trusted_proxies
         )
@@ -1000,7 +1007,18 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
                 return
             mesh = self.server.mesh
             if mesh is None:
-                self._send_json(200, {"ok": True, "enabled": False, "nodes": []})
+                if self.server.mesh_init_error is not None:
+                    self._send_json(
+                        503,
+                        {
+                            "ok": False,
+                            "enabled": False,
+                            "code": "mesh_unavailable",
+                            "error": f"Mesh broker unavailable: {self.server.mesh_init_error}",
+                        },
+                    )
+                else:
+                    self._send_json(200, {"ok": True, "enabled": False, "nodes": []})
             else:
                 self._send_json(200, {"ok": True, "enabled": True, "nodes": mesh.list_nodes()})
             return
@@ -1138,6 +1156,13 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
             if path in {"/api/mesh/join-code", "/api/mesh/revoke", "/api/mesh/jobs"}:
                 mesh = self.server.mesh
                 if mesh is None:
+                    if self.server.mesh_init_error is not None:
+                        raise MeshOperationError(
+                            f"Mesh broker unavailable: {self.server.mesh_init_error}",
+                            code="mesh_unavailable",
+                            http_status=503,
+                            hint="Repair or inspect SIMBOX_HOME/mesh before using mesh endpoints.",
+                        )
                     raise HostCheckError("Enable console authentication to use the multi-node mesh")
                 if path == "/api/mesh/jobs":
                     declared_len = getattr(self, "_declared_body_len", 0)
@@ -1359,6 +1384,15 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
         if mesh is None:
             if self.server._shutdown_signaled:
                 self._send_json(503, {"ok": False, "error": "Restarting"})
+            elif self.server.mesh_init_error is not None:
+                self._send_json(
+                    503,
+                    {
+                        "ok": False,
+                        "code": "mesh_unavailable",
+                        "error": f"Mesh broker unavailable: {self.server.mesh_init_error}",
+                    },
+                )
             else:
                 self.close_connection = True
                 self._send_json(401, {"ok": False, "error": "Mesh broker is not enabled"})
