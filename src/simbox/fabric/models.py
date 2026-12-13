@@ -530,6 +530,27 @@ def _validate_unique_names(names: tuple[str, ...], field_name: str) -> None:
         seen.add(name)
 
 
+def validate_tart_oci_ref(value: object, field_name: str = "preset") -> str:
+    """Validate a Tart OCI image reference (e.g. ``ghcr.io/cirruslabs/macos-tahoe-base:latest``)."""
+    if not isinstance(value, str):
+        raise FabricError(f"{field_name} must be a string, got {type(value).__name__}")
+    if not value or len(value) > 256:
+        raise FabricError(f"{field_name} OCI reference length must be between 1 and 256 chars")
+    if "\x00" in value or has_control_chars(value) or has_surrogates(value):
+        raise FabricError(f"{field_name} must not contain control or surrogate characters")
+    if value.startswith("-") or ".." in value or "//" in value or "\\" in value or "://" in value:
+        raise FabricError(f"Invalid {field_name} OCI reference: {value!r}")
+    if not _TART_OCI_REF_RE.match(value):
+        raise FabricError(
+            f"Invalid {field_name} Tart OCI reference: {value!r}",
+            hint=(
+                "Use a valid OCI image reference such as "
+                "'ghcr.io/cirruslabs/macos-tahoe-base:latest'."
+            ),
+        )
+    return value
+
+
 def _validate_device_preset(
     value: object,
     field_name: str,
@@ -538,27 +559,7 @@ def _validate_device_preset(
 ) -> str:
     """Validate ``DeviceSpec.preset`` (allowing OCI refs strictly for ``mac-tart-vm``)."""
     if backend is BackendKind.MAC_TART_VM and isinstance(value, str) and "/" in value:
-        if not value or len(value) > 256:
-            raise FabricError(f"{field_name} OCI reference length must be between 1 and 256 chars")
-        if "\x00" in value or has_control_chars(value) or has_surrogates(value):
-            raise FabricError(f"{field_name} must not contain control or surrogate characters")
-        if (
-            value.startswith("-")
-            or ".." in value
-            or "//" in value
-            or "\\" in value
-            or "://" in value
-        ):
-            raise FabricError(f"Invalid {field_name} OCI reference: {value!r}")
-        if not _TART_OCI_REF_RE.match(value):
-            raise FabricError(
-                f"Invalid {field_name} Tart OCI reference: {value!r}",
-                hint=(
-                    "Use a valid OCI image reference such as "
-                    "'ghcr.io/cirruslabs/macos-tahoe-base:latest'."
-                ),
-            )
-        return value
+        return validate_tart_oci_ref(value, field_name)
     return _validate_safe_token(value, field_name, max_len=128)
 
 
@@ -2226,4 +2227,5 @@ __all__ = [
     "is_apple_hardware_provenance",
     "validate_bundle_identifier",
     "validate_fabric_slug",
+    "validate_tart_oci_ref",
 ]

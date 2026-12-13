@@ -88,6 +88,7 @@ from simbox.fabric.models import (
     DriverActionResult,
     NodeCapabilityManifest,
     NodeStatus,
+    StepKind,
     validate_fabric_slug,
 )
 from simbox.fabric.protocol import (
@@ -1538,6 +1539,7 @@ def execute_mesh_job(
     allow_remote_exec: bool = False,
     exec_root: Path | None = None,
     defer_artifact_upload: bool = False,
+    supported_steps: Sequence[StepKind] | None = None,
 ) -> MeshJobResult:
     """Execute one allowlisted ``MeshJobRequest`` against ``driver`` and return a result."""
     if not isinstance(request, MeshJobRequest) or request.op not in VALID_MESH_OPS:
@@ -1736,6 +1738,20 @@ def execute_mesh_job(
                     hint="Start 'simbox join' with explicit --allow-remote-exec --exec-root <dir>.",
                 )
             check_mandatory_step_provenance(params["step_kind"], driver.provenance)
+            requested_step = StepKind(params["step_kind"])
+            if supported_steps is not None:
+                allowed_steps = tuple(supported_steps)
+            else:
+                allowed_steps = driver.probe_capabilities(
+                    node_id=clean_id, labels=clean_labels
+                ).supported_steps
+            if requested_step not in allowed_steps:
+                supported = ", ".join(s.value for s in allowed_steps)
+                raise FabricError(
+                    f"Mesh worker {clean_id!r} ({driver.backend.value}) does not support "
+                    f"step {requested_step.value!r} (supported steps: {supported or 'none'})",
+                    hint="Route this step to a worker advertising the required step kind.",
+                )
             resolved_root = exec_root.resolve(strict=True)
             rel_cwd = validate_relative_exec_path(
                 params.get("cwd", "."), field_name="cwd", allow_dot=True
@@ -2711,6 +2727,7 @@ def _execute_leased_with_journal(
     paths: SimboxPaths | None = None,
     allow_remote_exec: bool = False,
     exec_root: Path | None = None,
+    supported_steps: Sequence[StepKind] | None = None,
 ) -> tuple[_WorkerOpEntry | None, Exception | None]:
     if not isinstance(raw_job, Mapping):
         logger.warning("Ignoring malformed non-object leased mesh job")
@@ -2856,6 +2873,7 @@ def _execute_leased_with_journal(
             allow_remote_exec=allow_remote_exec,
             exec_root=exec_root,
             defer_artifact_upload=True,
+            supported_steps=supported_steps,
         ),
     )
     exec_ms = sanitize_optional_timing_ms((time.monotonic() - started) * 1000.0)
@@ -3111,6 +3129,7 @@ def serve_mesh_worker(
                 paths=paths,
                 allow_remote_exec=allow_remote_exec,
                 exec_root=resolved_exec_root,
+                supported_steps=manifest.supported_steps,
             )
             if finished_entry is None:
                 if once:

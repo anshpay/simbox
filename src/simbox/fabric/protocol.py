@@ -46,6 +46,7 @@ from simbox.fabric.models import (
     NodeCapabilityManifest,
     NodeStatus,
     validate_fabric_slug,
+    validate_tart_oci_ref,
 )
 
 _PROC_MEMINFO = Path("/proc/meminfo")
@@ -307,10 +308,12 @@ def validate_driver_device_name(device_name: object) -> str:
     return validate_fabric_slug(device_name, "device_name")
 
 
-def validate_driver_preset(preset: object) -> str:
-    """Validate an optional device preset / model token."""
+def validate_driver_preset(preset: object, *, allow_oci_ref: bool = False) -> str:
+    """Validate an optional device preset / model token (or Tart OCI ref when opted in)."""
     if not isinstance(preset, str):
         raise FabricError(f"preset must be a string, got {type(preset).__name__}")
+    if allow_oci_ref and "/" in preset:
+        return validate_tart_oci_ref(preset, "preset")
     if not preset or "\x00" in preset or has_control_chars(preset) or has_surrogates(preset):
         raise FabricError(f"Invalid preset {preset!r}")
     if preset != preset.strip() or preset.startswith("-"):
@@ -1709,6 +1712,58 @@ def _probe_supports_deadline(driver: SimboxDriver) -> bool:
     return False
 
 
+_CONSERVATIVE_BACKEND_PROVENANCE: dict[BackendKind, HardwareProvenance] = {
+    BackendKind.LINUX_X86SIM: HardwareProvenance.LINUX_EMULATED,
+    BackendKind.LINUX_KVM_VM: HardwareProvenance.LINUX_KVM,
+    BackendKind.ANDROID: HardwareProvenance.ANDROID_HOST,
+    BackendKind.PHYSICAL_IOS: HardwareProvenance.PHYSICAL_DEVICE,
+    BackendKind.MAC_NATIVE: HardwareProvenance.EXTERNAL_PROVIDER,
+    BackendKind.MAC_TART_VM: HardwareProvenance.EXTERNAL_PROVIDER,
+    BackendKind.EXTERNAL_INTEROP: HardwareProvenance.EXTERNAL_PROVIDER,
+}
+_EVENT_WAIT_CHUNK_SECONDS = 60.0
+
+
+def _capture_driver_fallback_provenance(
+    driver: SimboxDriver,
+    backend: BackendKind,
+) -> HardwareProvenance:
+    """Return conservative provenance without invoking live hardware-probing properties."""
+    driver_dict = getattr(driver, "__dict__", None)
+    if isinstance(driver_dict, Mapping):
+        cached = driver_dict.get("_probed_provenance")
+        if isinstance(cached, HardwareProvenance):
+            return cached
+        direct = driver_dict.get("_provenance")
+        if isinstance(direct, HardwareProvenance):
+            return direct
+    if backend in (BackendKind.MAC_NATIVE, BackendKind.MAC_TART_VM):
+        return HardwareProvenance.EXTERNAL_PROVIDER
+    try:
+        prov = driver.provenance
+        if isinstance(prov, HardwareProvenance):
+            return prov
+    except (SimboxError, OSError, ValueError, RuntimeError, AttributeError):
+        pass
+    return _CONSERVATIVE_BACKEND_PROVENANCE.get(backend, HardwareProvenance.EXTERNAL_PROVIDER)
+
+
+def _wait_event_until(event: threading.Event, deadline: float | None) -> bool:
+    """Wait on ``event`` until ``deadline`` in bounded chunks to avoid ``TIMEOUT_MAX`` overflow."""
+    if deadline is None:
+        event.wait()
+        return True
+    while True:
+        if event.is_set():
+            return True
+        rem = deadline - time.monotonic()
+        if rem <= 0.0:
+            return event.is_set()
+        chunk = min(rem, _EVENT_WAIT_CHUNK_SECONDS)
+        if event.wait(timeout=chunk):
+            return True
+
+
 def _offline_probe_manifest(
     driver: SimboxDriver,
     backend: BackendKind,
@@ -1716,11 +1771,23 @@ def _offline_probe_manifest(
     warning: str,
     *,
     status: NodeStatus = NodeStatus.OFFLINE,
+    fallback_node_id: str | None = None,
+    fallback_provenance: HardwareProvenance | None = None,
 ) -> NodeCapabilityManifest:
+    node_id = (
+        fallback_node_id
+        if fallback_node_id is not None
+        else DriverRegistry._fallback_node_id(driver, backend)
+    )
+    provenance = (
+        fallback_provenance
+        if fallback_provenance is not None
+        else _capture_driver_fallback_provenance(driver, backend)
+    )
     return NodeCapabilityManifest(
-        node_id=DriverRegistry._fallback_node_id(driver, backend),
+        node_id=node_id,
         backend=backend,
-        provenance=driver.provenance,
+        provenance=provenance,
         status=status,
         host_os=normalize_host_os(),
         host_arch=normalize_host_arch(),
@@ -1902,6 +1969,8 @@ class DriverRegistry:
             {
                 "backend": backend,
                 "driver": driver,
+                "fallback_node_id": self._fallback_node_id(driver, backend),
+                "fallback_provenance": _capture_driver_fallback_provenance(driver, backend),
                 "done": threading.Event(),
                 "manifest": None,
                 "error": None,
@@ -1941,28 +2010,23 @@ class DriverRegistry:
                 slot["done"].set()
 
         threads: list[threading.Thread] = []
-        for idx, slot in enumerate(slots):
-            thread = threading.Thread(
-                target=_worker,
-                args=(slot,),
-                name=f"simbox-probe-{idx}",
-                daemon=True,
-            )
-            thread.start()
-            threads.append(thread)
-
         timed_out_any = False
         abnormal_exit = False
         try:
+            for idx, slot in enumerate(slots):
+                thread = threading.Thread(
+                    target=_worker,
+                    args=(slot,),
+                    name=f"simbox-probe-{idx}",
+                    daemon=True,
+                )
+                thread.start()
+                threads.append(thread)
+
             results: list[NodeCapabilityManifest] = []
             for slot in slots:
                 done_event: threading.Event = slot["done"]
-                if deadline is not None:
-                    wait_s = max(0.0, deadline - time.monotonic())
-                    finished = done_event.wait(timeout=wait_s)
-                else:
-                    done_event.wait()
-                    finished = True
+                finished = _wait_event_until(done_event, deadline)
                 if not finished:
                     timed_out_any = True
                     stop_event.set()
@@ -1972,6 +2036,8 @@ class DriverRegistry:
                             slot["backend"],
                             clean_labels,
                             f"Capability probe timed out for {slot['backend'].value}",
+                            fallback_node_id=slot["fallback_node_id"],
+                            fallback_provenance=slot["fallback_provenance"],
                         )
                     )
                     continue
@@ -1988,6 +2054,8 @@ class DriverRegistry:
                             slot["backend"],
                             clean_labels,
                             f"Capability probe timed out for {slot['backend'].value}",
+                            fallback_node_id=slot["fallback_node_id"],
+                            fallback_provenance=slot["fallback_provenance"],
                         )
                     )
                 else:

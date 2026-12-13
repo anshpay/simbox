@@ -377,6 +377,35 @@ def probe_darwin_hardware_provenance(
     )
 
 
+def probe_darwin_memory_gb_checked(
+    *,
+    run_tool: ToolRunner | None = None,
+    timeout: float = _DEFAULT_SYSCTL_TIMEOUT_SECONDS,
+    deadline: float | None = None,
+) -> tuple[float, bool]:
+    """Return ``(memory_gb, measured_ok)`` via ``sysctl -n hw.memsize``.
+
+    When ``hw.memsize`` fails, is missing, or exceeds the 64-bit byte-count range,
+    returns ``(0.0, False)`` so callers can warn and report unknown memory instead of
+    confusing a failed probe with a real 1.0 GiB host.
+    """
+    sysctl_bin = shutil.which("sysctl")
+    if not sysctl_bin:
+        return 0.0, False
+    runner = run_tool if run_tool is not None else _default_run_sysctl
+    raw_bytes, err = _read_sysctl(
+        sysctl_bin, "hw.memsize", run_tool=runner, timeout=timeout, deadline=deadline
+    )
+    if err is not None or raw_bytes is None or not _ASCII_DIGITS_RE.match(raw_bytes):
+        return 0.0, False
+    if len(raw_bytes) > 20:
+        return 0.0, False
+    mem_bytes = int(raw_bytes)
+    if mem_bytes <= 0 or mem_bytes > (1 << 64) - 1:
+        return 0.0, False
+    return max(0.01, round(mem_bytes / (1024.0**3), 2)), True
+
+
 def probe_darwin_memory_gb(
     *,
     run_tool: ToolRunner | None = None,
@@ -384,25 +413,17 @@ def probe_darwin_memory_gb(
     deadline: float | None = None,
 ) -> float:
     """Return macOS physical memory in GiB via ``sysctl -n hw.memsize``, falling back to ``1.0``."""
-    sysctl_bin = shutil.which("sysctl")
-    if not sysctl_bin:
-        return 1.0
-    runner = run_tool if run_tool is not None else _default_run_sysctl
-    raw_bytes, err = _read_sysctl(
-        sysctl_bin, "hw.memsize", run_tool=runner, timeout=timeout, deadline=deadline
+    gb, measured_ok = probe_darwin_memory_gb_checked(
+        run_tool=run_tool,
+        timeout=timeout,
+        deadline=deadline,
     )
-    if err is not None or raw_bytes is None or not _ASCII_DIGITS_RE.match(raw_bytes):
-        return 1.0
-    if len(raw_bytes) > 20:
-        return 1.0
-    mem_bytes = int(raw_bytes)
-    if mem_bytes <= 0 or mem_bytes > (1 << 64) - 1:
-        return 1.0
-    return max(0.01, round(mem_bytes / (1024.0**3), 2))
+    return gb if measured_ok else 1.0
 
 
 __all__ = [
     "DarwinHardwareCheck",
     "probe_darwin_hardware_provenance",
     "probe_darwin_memory_gb",
+    "probe_darwin_memory_gb_checked",
 ]

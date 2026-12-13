@@ -855,30 +855,30 @@ class TestFabricPoolAndRequireBackendCli:
         assert empty["slots"] == []
 
         # Dry-run warm, real warm + acquire (via patched registry), cool refusal, release, reconcile
-        assert (
-            main(
-                [
-                    "fabric",
-                    "pool",
-                    "warm",
-                    "iphone18",
-                    "--backend",
-                    "linux-x86sim",
-                    "--preset",
-                    "iphone-18-pro",
-                    "--dry-run",
-                    "--json",
-                ]
-            )
-            == 0
-        )
-        warm_res = json.loads(capsys.readouterr().out)
-        assert warm_res["ok"] is True
-        assert warm_res["dry_run"] is True
-        assert warm_res["action"] == "warm"
-
         reg, _ = _make_linux_registry()
         with patch("simbox.fabric.warm_pool.build_default_registry", return_value=reg):
+            assert (
+                main(
+                    [
+                        "fabric",
+                        "pool",
+                        "warm",
+                        "iphone18",
+                        "--backend",
+                        "linux-x86sim",
+                        "--preset",
+                        "iphone-18-pro",
+                        "--dry-run",
+                        "--json",
+                    ]
+                )
+                == 0
+            )
+            warm_res = json.loads(capsys.readouterr().out)
+            assert warm_res["ok"] is True
+            assert warm_res["dry_run"] is True
+            assert warm_res["action"] == "warm"
+
             assert (
                 main(
                     [
@@ -920,7 +920,7 @@ class TestFabricPoolAndRequireBackendCli:
             assert cool_refused["type"] == "FabricError"
             assert "lease" in cool_refused["error"].lower()
 
-            # Release without --lease-id, --owner, or --force must fail closed
+            # Release without --lease-id, --owner, or --force must fail closed and preserve lease
             assert (
                 main(
                     [
@@ -939,7 +939,11 @@ class TestFabricPoolAndRequireBackendCli:
             assert no_sel["ok"] is False
             assert "--force" in no_sel["error"]
 
-            # Release succeeds with explicit --lease-id
+            assert main(["fabric", "pool", "status", "--json"]) == 0
+            still_leased = json.loads(capsys.readouterr().out)
+            assert still_leased["slots"][0]["lease_id"] == lease_id
+
+            # Release succeeds with explicit --lease-id and clears the lease
             assert (
                 main(
                     [
@@ -958,6 +962,10 @@ class TestFabricPoolAndRequireBackendCli:
             )
             rel = json.loads(capsys.readouterr().out)
             assert rel["ok"] is True
+
+            assert main(["fabric", "pool", "status", "--json"]) == 0
+            after_release = json.loads(capsys.readouterr().out)
+            assert after_release["slots"][0]["lease_id"] is None
 
             # Status human output and reconcile
             assert main(["fabric", "pool", "status"]) == 0

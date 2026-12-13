@@ -1287,20 +1287,22 @@ class TestProtocolSanitizationAndProbeAll:
         self,
     ) -> None:
         import threading as _threading
-        import time as _time
 
+        entered = _threading.Event()
         blocker = _threading.Event()
 
         class _TypeErrorDriver(_StubProbeDriver):
             def probe_capabilities(
                 self, *, node_id: str | None = None, labels: tuple[str, ...] = ()
             ) -> NodeCapabilityManifest:
+                assert entered.wait(timeout=5.0), "blocker driver never entered probe_capabilities"
                 raise TypeError("unexpected probe bug")
 
         class _BlockedDriver(_StubProbeDriver):
             def probe_capabilities(
                 self, *, node_id: str | None = None, labels: tuple[str, ...] = ()
             ) -> NodeCapabilityManifest:
+                entered.set()
                 blocker.wait(timeout=10.0)
                 return super().probe_capabilities(node_id=node_id, labels=labels)
 
@@ -1308,23 +1310,79 @@ class TestProtocolSanitizationAndProbeAll:
         reg.register(_TypeErrorDriver(BackendKind.LINUX_X86SIM, HardwareProvenance.LINUX_EMULATED))
         reg.register(_BlockedDriver(BackendKind.ANDROID, HardwareProvenance.ANDROID_HOST))
         try:
-            started = _time.monotonic()
             with pytest.raises(TypeError, match="unexpected probe bug"):
                 reg.probe_all(timeout=5.0)
-            elapsed = _time.monotonic() - started
+            assert entered.is_set()
+            assert not blocker.is_set()
         finally:
             blocker.set()
-        assert elapsed < 1.5
+
+    def test_probe_all_huge_timeout_and_timeout_path_never_reprobes_provenance(self) -> None:
+        import threading as _threading
+
+        from simbox.fabric.models import validate_tart_oci_ref
+        from simbox.fabric.protocol import validate_driver_preset
+
+        # validate_tart_oci_ref and validate_driver_preset agree for Tart OCI presets.
+        oci_ref = "ghcr.io/cirruslabs/macos-tahoe-base:latest"
+        assert validate_tart_oci_ref(oci_ref) == oci_ref
+        assert validate_driver_preset(oci_ref, allow_oci_ref=True) == oci_ref
+        with pytest.raises(FabricError):
+            validate_driver_preset(oci_ref, allow_oci_ref=False)
+
+        # Very large finite timeout (> threading.TIMEOUT_MAX) must not raise OverflowError.
+        fast_reg = DriverRegistry()
+        fast_reg.register(
+            _StubProbeDriver(BackendKind.LINUX_X86SIM, HardwareProvenance.LINUX_EMULATED)
+        )
+        manifests = fast_reg.probe_all(timeout=1e30)
+        assert len(manifests) == 1
+        assert manifests[0].status is NodeStatus.READY
+
+        # Timed-out driver must never have driver.provenance re-invoked on timeout path.
+        gate = _threading.Event()
+        prov_calls = 0
+
+        class _TimeoutDriver(_StubProbeDriver):
+            @property
+            def provenance(self) -> HardwareProvenance:
+                nonlocal prov_calls
+                prov_calls += 1
+                if prov_calls > 1:
+                    raise AssertionError("provenance must not be called on timeout fallback path")
+                return super().provenance
+
+            def probe_capabilities(
+                self, *, node_id: str | None = None, labels: tuple[str, ...] = ()
+            ) -> NodeCapabilityManifest:
+                gate.wait(timeout=5.0)
+                return super().probe_capabilities(node_id=node_id, labels=labels)
+
+        slow_reg = DriverRegistry()
+        slow_reg.register(
+            _TimeoutDriver(BackendKind.MAC_TART_VM, HardwareProvenance.EXTERNAL_PROVIDER)
+        )
+        try:
+            res = slow_reg.probe_all(timeout=0.05)
+            assert len(res) == 1
+            assert res[0].status is NodeStatus.OFFLINE
+            assert prov_calls == 1
+        finally:
+            gate.set()
 
     def test_darwin_memory_fallback_on_5000_digit_sysctl_output(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from simbox.fabric.darwin_host import probe_darwin_memory_gb
+        from simbox.fabric.darwin_host import probe_darwin_memory_gb, probe_darwin_memory_gb_checked
 
         monkeypatch.setattr(
             "simbox.fabric.darwin_host.shutil.which", lambda _name: "/usr/sbin/sysctl"
         )
         huge = subprocess.CompletedProcess(["sysctl", "-n", "hw.memsize"], 0, "9" * 5000, "")
         assert probe_darwin_memory_gb(run_tool=lambda _a, _t, _m: huge) == 1.0
+        assert probe_darwin_memory_gb_checked(run_tool=lambda _a, _t, _m: huge) == (0.0, False)
+        one_gib = subprocess.CompletedProcess(["sysctl", "-n", "hw.memsize"], 0, "1073741824", "")
+        assert probe_darwin_memory_gb_checked(run_tool=lambda _a, _t, _m: one_gib) == (1.0, True)
         normal = subprocess.CompletedProcess(["sysctl", "-n", "hw.memsize"], 0, "34359738368", "")
         assert probe_darwin_memory_gb(run_tool=lambda _a, _t, _m: normal) == 32.0
+        assert probe_darwin_memory_gb_checked(run_tool=lambda _a, _t, _m: normal) == (32.0, True)

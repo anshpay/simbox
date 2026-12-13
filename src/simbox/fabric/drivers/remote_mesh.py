@@ -1053,7 +1053,14 @@ class RemoteMeshDriver:
         timeout: float = DEFAULT_MESH_JOB_TIMEOUT_SECONDS,
     ) -> DriverActionResult:
         clean_name = validate_driver_device_name(device_name)
-        clean_preset = validate_driver_preset(preset) if preset is not None else None
+        clean_preset = (
+            validate_driver_preset(
+                preset,
+                allow_oci_ref=(self._backend is BackendKind.MAC_TART_VM),
+            )
+            if preset is not None
+            else None
+        )
         if not isinstance(dry_run, bool):
             raise FabricError(f"dry_run must be a bool, got {type(dry_run).__name__}")
         clean_timeout = validate_mesh_timeout(timeout, field_name="timeout")

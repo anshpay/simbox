@@ -1858,6 +1858,21 @@ class MeshBroker:
                             op_id=op_id,
                             hint=exc.hint,
                         ) from exc
+                    supported_steps = (
+                        entry.manifest.supported_steps if entry.manifest is not None else ()
+                    )
+                    requested_step = StepKind(bound_request.params["step_kind"])
+                    if requested_step not in supported_steps:
+                        supported = ", ".join(s.value for s in supported_steps)
+                        raise MeshOperationError(
+                            f"Mesh node {bound_request.node_id!r} does not advertise support "
+                            f"for step {requested_step.value!r} "
+                            f"(supported steps: {supported or 'none'})",
+                            code="unsupported_step",
+                            http_status=400,
+                            op_id=op_id,
+                            hint=("Route this step to a node advertising the required step kind."),
+                        )
                 if self._active_jobs_for(bound_request.node_id) >= MAX_PENDING_JOBS_PER_NODE:
                     raise MeshOperationError(
                         f"Mesh node {bound_request.node_id!r} is busy "
@@ -2650,13 +2665,28 @@ class MeshBroker:
                             f"Mesh node {node_id!r} session no longer advertises 'run-step'"
                         )
                     else:
+                        raw_step_kind = cand.request_dict.get("params", {}).get("step_kind", "")
                         try:
                             check_mandatory_step_provenance(
-                                cand.request_dict.get("params", {}).get("step_kind", ""),
+                                raw_step_kind,
                                 current.provenance,
                             )
+                            requested_step = StepKind(raw_step_kind)
                         except (MeshOperationError, ValueError) as exc:
                             incompat_reason = str(exc)
+                        else:
+                            supported_steps = (
+                                current.manifest.supported_steps
+                                if current.manifest is not None
+                                else ()
+                            )
+                            if requested_step not in supported_steps:
+                                supported = ", ".join(s.value for s in supported_steps)
+                                incompat_reason = (
+                                    f"Mesh node {node_id!r} session does not advertise support "
+                                    f"for step {requested_step.value!r} "
+                                    f"(supported steps: {supported or 'none'})"
+                                )
                 if incompat_reason is not None:
                     cand.state = "failed"
                     cand.outcome = "failed"

@@ -3285,10 +3285,11 @@ def teardown_topology(
         results: list[DriverActionResult] = []
         errors: list[str] = []
         confirmed_stopped: set[_DeviceRecordKey] = set()
+        pending_detach_indices: list[tuple[int, str, str, str]] = []
 
-        def _persist_teardown_state(*, record_errors: bool) -> None:
+        def _persist_teardown_state(*, record_errors: bool) -> bool:
             if dry_run or not ordered_targets:
-                return
+                return True
             projects: dict[str, Any] = (
                 dict(existing_state.get("projects", {})) if existing_state else {}
             )
@@ -3322,12 +3323,15 @@ def teardown_topology(
             }
             try:
                 _write_topology_state_unlocked(clean_paths, updated_payload)
+                return True
             except (FabricError, OSError) as exc:
                 if record_errors:
                     errors.append(_sanitize_error_message(str(exc)))
+                return False
             except Exception:
                 if record_errors:
                     raise
+                return False
 
         try:
             for rec in ordered_targets:
@@ -3361,6 +3365,10 @@ def teardown_topology(
                         },
                     )
                     results.append(release_res)
+                    if not dry_run:
+                        pending_detach_indices.append(
+                            (len(results) - 1, dev_name, node_id, target_id)
+                        )
                     confirmed_stopped.add(_device_record_key(rec))
                     continue
 
@@ -3409,7 +3417,26 @@ def teardown_topology(
                 _persist_teardown_state(record_errors=False)
             raise
 
-        _persist_teardown_state(record_errors=True)
+        persisted_ok = _persist_teardown_state(record_errors=True)
+        if not persisted_ok and pending_detach_indices:
+            for idx, dev_name, node_id, target_id in pending_detach_indices:
+                results[idx] = DriverActionResult(
+                    ok=False,
+                    backend=BackendKind.PHYSICAL_IOS,
+                    node_id=node_id,
+                    action="detach-device",
+                    device=dev_name,
+                    detail=(
+                        f"Ownership release for externally managed physical iOS device "
+                        f"{dev_name!r} was not confirmed because saving topology state failed"
+                    ),
+                    data={
+                        "non_destructive": True,
+                        "action": "release_failed",
+                        "device_id": target_id,
+                        "dry_run": dry_run,
+                    },
+                )
 
         return TopologyApplyResult(
             ok=not errors,

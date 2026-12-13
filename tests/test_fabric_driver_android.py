@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import json
 import os
 import signal
 import stat
 import struct
+import subprocess
 import sys
 import textwrap
 import time
 import zlib
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -84,37 +87,36 @@ def _make_complete_system_image(
     tag: str,
     abi: str,
     *,
-    payload_file: str = "system.img",
+    kernel_file: str = "kernel-ranchu",
 ) -> Path:
     img_dir = sdk_root / "system-images" / api / tag / abi
     img_dir.mkdir(parents=True, exist_ok=True)
     (img_dir / "source.properties").write_text(f"Pkg.Desc=Android {api}\n", encoding="utf-8")
-    (img_dir / payload_file).write_bytes(b"fake-android-image-payload")
+    (img_dir / "system.img").write_bytes(b"fake-android-system-image")
+    (img_dir / "ramdisk.img").write_bytes(b"fake-android-ramdisk-image")
+    (img_dir / kernel_file).write_bytes(b"fake-android-kernel-image")
     return img_dir
 
 
-def _assert_grandchild_terminated(pid: int, *, timeout: float = 2.0) -> None:
-    """Verify a grandchild PID is gone or a Linux zombie/dead process (not executing)."""
+def _assert_flock_released(lock_path: Path, *, timeout: float = 2.0) -> None:
+    """Confirm a child process holding an exclusive flock has exited (no /proc dependency)."""
     deadline = time.monotonic() + timeout
     while True:
+        fd = os.open(lock_path, os.O_RDWR)
         try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return
-        proc_stat = Path(f"/proc/{pid}/stat")
-        if proc_stat.exists():
             try:
-                raw_stat = proc_stat.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                return
-            rparen = raw_stat.rfind(")")
-            if rparen != -1:
-                rest = raw_stat[rparen + 1 :].strip().split()
-                if rest and rest[0] in {"Z", "X", "x"}:
-                    return
-        if time.monotonic() >= deadline:
-            pytest.fail(f"Grandchild PID {pid} is still running after process-group kill")
-        time.sleep(0.02)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    pytest.fail(
+                        f"Exclusive lock on {lock_path} is still held after process-group kill"
+                    )
+                time.sleep(0.02)
+                continue
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return
+        finally:
+            os.close(fd)
 
 
 def _make_sdk_layout(
@@ -465,9 +467,29 @@ def test_probe_degraded_without_avds_or_system_images(tmp_path: Path) -> None:
     ).probe_capabilities()
     assert manifest_meta_only.status is NodeStatus.DEGRADED
     assert manifest_meta_only.supported_runtimes == ()
+    assert manifest_meta_only.supported_steps == ()
 
-    # Once a real image payload file exists alongside source.properties -> READY!
+    # build.prop is metadata, NOT a bootable emulator image: still DEGRADED with no BOOT!
+    (empty_img_dir / "build.prop").write_text("ro.build.version.sdk=35\n", encoding="utf-8")
+    manifest_build_prop_only = AndroidDriver(
+        paths=paths, sdk_root=sdk, kvm_device=kvm_dev
+    ).probe_capabilities()
+    assert manifest_build_prop_only.status is NodeStatus.DEGRADED
+    assert manifest_build_prop_only.supported_runtimes == ()
+    assert manifest_build_prop_only.supported_steps == ()
+
+    # system.img alone without ramdisk.img and kernel is still incomplete -> DEGRADED!
     (empty_img_dir / "system.img").write_bytes(b"img-bytes")
+    manifest_partial_img = AndroidDriver(
+        paths=paths, sdk_root=sdk, kvm_device=kvm_dev
+    ).probe_capabilities()
+    assert manifest_partial_img.status is NodeStatus.DEGRADED
+    assert manifest_partial_img.supported_runtimes == ()
+    assert manifest_partial_img.supported_steps == ()
+
+    # Once a complete bootable layout (system.img + ramdisk.img + kernel) exists -> READY!
+    (empty_img_dir / "ramdisk.img").write_bytes(b"ramdisk-bytes")
+    (empty_img_dir / "kernel-ranchu").write_bytes(b"kernel-bytes")
     manifest_ready = AndroidDriver(
         paths=paths, sdk_root=sdk, kvm_device=kvm_dev
     ).probe_capabilities()
@@ -807,6 +829,12 @@ def test_ensure_device_existing_avd_noop_and_runtime_conflict(
     avd_home = tmp_path / "avd-home"
     avd_home.mkdir()
     (avd_home / "pixel-35.ini").write_text("target=android-35\n", encoding="utf-8")
+    avd_dir = avd_home / "pixel-35.avd"
+    avd_dir.mkdir()
+    (avd_dir / "config.ini").write_text(
+        "hw.device.name=pixel_8\nimage.sysdir.1=system-images/android-35/google_apis/x86_64/\n",
+        encoding="utf-8",
+    )
     monkeypatch.setenv("ANDROID_AVD_HOME", str(avd_home))
 
     sdk = tmp_path / "sdk"
@@ -1059,6 +1087,9 @@ def test_boot_device_quick_boot_default_omits_no_snapshot_load_and_uses_host_gpu
 def test_boot_device_partial_boot_rollback_on_timeout_kills_process_group(tmp_path: Path) -> None:
     paths = SimboxPaths(home=tmp_path / "simbox")
     pid_file = tmp_path / "spawned_pids.json"
+    child_lock = tmp_path / "grandchild_alive.lock"
+    child_ready = tmp_path / "grandchild_ready.flag"
+    child_lock.touch()
     sdk = tmp_path / "sdk"
     _make_sdk_layout(
         sdk,
@@ -1069,7 +1100,18 @@ def test_boot_device_partial_boot_rollback_on_timeout_kills_process_group(tmp_pa
                 sys.exit(0)
             # Ignore SIGTERM to verify SIGKILL process-group escalation also kills children.
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
-            child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+            grandchild_code = (
+                "import fcntl, os, pathlib, time\\n"
+                "fd = os.open({str(child_lock)!r}, os.O_RDWR)\\n"
+                "fcntl.flock(fd, fcntl.LOCK_EX)\\n"
+                "pathlib.Path({str(child_ready)!r}).write_text('locked', encoding='utf-8')\\n"
+                "time.sleep(60)\\n"
+            )
+            child = subprocess.Popen([sys.executable, "-c", grandchild_code])
+            ready_flag = pathlib.Path({str(child_ready)!r})
+            ready_deadline = time.monotonic() + 5.0
+            while not ready_flag.exists() and time.monotonic() < ready_deadline:
+                time.sleep(0.01)
             tmp_pid = pathlib.Path({str(pid_file) + ".tmp"!r})
             tmp_pid.write_text(
                 json.dumps({{"parent": os.getpid(), "child": child.pid}}),
@@ -1087,7 +1129,7 @@ def test_boot_device_partial_boot_rollback_on_timeout_kills_process_group(tmp_pa
             sys.exit(1)
         """,
     )
-    driver = AndroidDriver(paths=paths, sdk_root=sdk, boot_timeout=0.4, poll_interval=0.05)
+    driver = AndroidDriver(paths=paths, sdk_root=sdk, boot_timeout=0.5, poll_interval=0.05)
     res = driver.boot_device("pixel-hang")
 
     assert res.ok is False
@@ -1108,7 +1150,9 @@ def test_boot_device_partial_boot_rollback_on_timeout_kills_process_group(tmp_pa
     pids = json.loads(pid_file.read_text(encoding="utf-8"))
     with pytest.raises(ProcessLookupError):
         os.kill(pids["parent"], 0)
-    _assert_grandchild_terminated(pids["child"])
+    # Kernel releases grandchild's exclusive flock immediately when SIGKILL terminates it.
+    assert child_ready.exists()
+    _assert_flock_released(child_lock)
 
 
 def test_boot_device_partial_boot_rollback_on_keyboard_interrupt(
@@ -1974,64 +2018,123 @@ def test_boot_device_preexisting_unresolved_serial_preserves_ownership_and_kills
     assert (started_by_us, already_booted, uncertain, unknown) == (False, True, False, False)
 
 
-def test_boot_device_shared_deadline_bounds_adb_inventory_round(tmp_path: Path) -> None:
+def test_boot_device_shared_deadline_bounds_adb_inventory_round(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     paths = SimboxPaths(home=tmp_path / "simbox")
-    queries_log = tmp_path / "emu_queries.txt"
-    spawned_flag = tmp_path / "spawned.txt"
     sdk = tmp_path / "sdk"
     _make_sdk_layout(
         sdk,
-        emulator_script=f"""
-            import pathlib, sys, time
-            if "-list-avds" in sys.argv:
-                print("pixel-budget")
-                sys.exit(0)
-            pathlib.Path({str(spawned_flag)!r}).write_text("1")
-            time.sleep(30.0)
-        """,
-        adb_script=f"""
-            import pathlib, sys, time
-            args = sys.argv[1:]
-            spawned = pathlib.Path({str(spawned_flag)!r}).exists()
-            if args == ["devices", "-l"]:
-                print("List of devices attached")
-                if spawned:
-                    time.sleep(0.18)
-                    print("emulator-5554 device")
-                    print("emulator-5556 device")
-                    print("emulator-5558 device")
-                    print("emulator-5560 device")
-                sys.exit(0)
-            if args[:1] == ["-s"] and args[2:] == ["emu", "avd", "name"]:
-                with pathlib.Path({str(queries_log)!r}).open("a", encoding="utf-8") as fh:
-                    fh.write(args[1] + "\\n")
-                time.sleep(0.6)
-                print("other_avd\\nOK")
-                sys.exit(0)
-            sys.exit(1)
-        """,
+        emulator_script="import sys; print('pixel-budget'); sys.exit(0)\n",
+        adb_script="import sys; sys.exit(0)\n",
     )
+
+    now = [100.0]
+
+    def _fake_monotonic() -> float:
+        return now[0]
+
+    def _fake_sleep(secs: float) -> None:
+        now[0] += max(0.0, secs)
+
+    monkeypatch.setattr(android_mod.time, "monotonic", _fake_monotonic)
+    monkeypatch.setattr(android_mod.time, "sleep", _fake_sleep)
+
+    class _FakePopen:
+        pid = 424242
+
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            self._rc: int | None = None
+
+        def poll(self) -> int | None:
+            return self._rc
+
+        def terminate(self) -> None:
+            self._rc = -signal.SIGTERM
+
+        def kill(self) -> None:
+            self._rc = -signal.SIGKILL
+
+        def wait(self, timeout: float | None = None) -> int:
+            del timeout
+            if self._rc is None:
+                self._rc = 0
+            return self._rc
+
+    spawned_instances: list[_FakePopen] = []
+
+    def _fake_popen(*args: object, **kwargs: object) -> _FakePopen:
+        inst = _FakePopen(*args, **kwargs)
+        spawned_instances.append(inst)
+        return inst
+
+    monkeypatch.setattr(android_mod.subprocess, "Popen", _fake_popen)
+    monkeypatch.setattr(android_mod.os, "killpg", lambda _pid, _sig: None)
+
     driver = AndroidDriver(
         paths=paths,
         sdk_root=sdk,
-        boot_timeout=0.35,
-        poll_interval=0.02,
-        command_timeout=5.0,
+        boot_timeout=5.0,
+        poll_interval=0.1,
+        command_timeout=30.0,
     )
-    started = time.monotonic()
+    monkeypatch.setattr(driver, "_list_avds", lambda *_args, **_kwargs: ["pixel-budget"])
+
+    list_calls = 0
+    list_deadlines: list[float | None] = []
+    queried_calls: list[tuple[str, float | None]] = []
+
+    def _controlled_list_adb_devices(
+        _adb_bin: Path,
+        *,
+        timeout: float | None = None,
+        deadline: float | None = None,
+        sdk_root: Path | None = None,
+    ) -> list[android_mod._AdbDevice]:
+        nonlocal list_calls
+        del timeout, sdk_root
+        list_calls += 1
+        list_deadlines.append(deadline)
+        if list_calls == 1:
+            return []
+        # Post-spawn poll: consume 4s of the 5s boot budget and return 3 emulator serials.
+        now[0] = 104.0
+        return [
+            android_mod._AdbDevice("emulator-5554", "device", {"transport_id": "1"}),
+            android_mod._AdbDevice("emulator-5556", "device", {"transport_id": "2"}),
+            android_mod._AdbDevice("emulator-5558", "device", {"transport_id": "3"}),
+        ]
+
+    def _controlled_query_name(
+        _adb_bin: Path,
+        serial: str,
+        *,
+        timeout: float | None = None,
+        deadline: float | None = None,
+        sdk_root: Path | None = None,
+    ) -> str | None:
+        del timeout, sdk_root
+        queried_calls.append((serial, deadline))
+        # First query runs until past boot_deadline (105.0); loop must abort before serial #2.
+        now[0] = 105.5
+        return "other_avd"
+
+    monkeypatch.setattr(driver, "_list_adb_devices", _controlled_list_adb_devices)
+    monkeypatch.setattr(driver, "_query_emulator_avd_name", _controlled_query_name)
+
     res = driver.boot_device("pixel-budget")
-    elapsed = time.monotonic() - started
 
     assert res.ok is False
     assert res.data["timed_out"] is True
     assert res.data["partial_boot"] is True
     assert res.data["did_transition"] is True
     assert res.data["cleanup_succeeded"] is True
-    # Without a shared deadline, 4 serials * 0.6s would take >2.4s (+ 1.5s kill grace).
-    # With shared boot_deadline, only the first query runs before deadline expiry aborts the round!
-    queried = queries_log.read_text(encoding="utf-8").splitlines() if queries_log.exists() else []
-    assert len(queried) <= 1
-    assert elapsed < 2.5
+    assert len(spawned_instances) == 1
+    assert list_deadlines == [None, 105.0]
+    # Deterministically proves the first name query executed with the exact boot_deadline
+    # and zero subsequent name queries started after expiry.
+    assert queried_calls == [("emulator-5554", 105.0)]
 
 
 def test_stop_device_and_list_devices_fail_closed_on_unresolved_adb_emulators(
@@ -2070,3 +2173,715 @@ def test_stop_device_and_list_devices_fail_closed_on_unresolved_adb_emulators(
     assert devices[0]["name"] == "pixel-target"
     assert devices[0]["state"] == "unknown"
     assert devices[0]["unresolved_serials"] == ["emulator-5554"]
+
+
+# ---------------------------------------------------------------------------
+# PR #66 Round 2 Review Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_terminate_process_group_controlled_signal_and_reap_sequence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify SIGTERM -> wait -> SIGKILL -> reap with controlled process state (no /proc)."""
+    events: list[tuple[str, Any]] = []
+
+    def _fake_killpg(pid: int, sig: int) -> None:
+        events.append(("killpg", (pid, sig)))
+
+    monkeypatch.setattr(android_mod.os, "killpg", _fake_killpg)
+
+    class _ControlledPopen:
+        def __init__(
+            self, pid: int, *, ignore_sigterm: bool, interrupt_grace: bool = False
+        ) -> None:
+            self.pid = pid
+            self._ignore_sigterm = ignore_sigterm
+            self._interrupt_grace = interrupt_grace
+            self._rc: int | None = None
+            self._wait_calls = 0
+
+        def poll(self) -> int | None:
+            return self._rc
+
+        def terminate(self) -> None:
+            events.append(("terminate", self.pid))
+            if not self._ignore_sigterm:
+                self._rc = -signal.SIGTERM
+
+        def kill(self) -> None:
+            events.append(("kill", self.pid))
+            self._rc = -signal.SIGKILL
+
+        def wait(self, timeout: float | None = None) -> int:
+            self._wait_calls += 1
+            events.append(("wait", (self.pid, self._wait_calls, timeout)))
+            if self._wait_calls == 1 and self._interrupt_grace:
+                raise KeyboardInterrupt("interrupted during grace wait")
+            if self._wait_calls == 1 and self._ignore_sigterm:
+                raise subprocess.TimeoutExpired(["emulator"], timeout or 1.5)
+            if self._rc is None:
+                self._rc = -signal.SIGKILL
+            return self._rc
+
+    # 1. Process ignores SIGTERM -> escalates to SIGKILL and reaps cleanly
+    proc_stubborn = _ControlledPopen(515151, ignore_sigterm=True)
+    ok = android_mod._terminate_process_group(proc_stubborn, grace_seconds=0.25)  # type: ignore[arg-type]
+    assert ok is True
+    assert events == [
+        ("killpg", (515151, signal.SIGTERM)),
+        ("terminate", 515151),
+        ("wait", (515151, 1, 0.25)),
+        ("killpg", (515151, signal.SIGKILL)),
+        ("kill", 515151),
+        ("wait", (515151, 2, 0.25)),
+    ]
+
+    # 2. KeyboardInterrupt during grace wait STILL sends SIGKILL and reaps in finally
+    events.clear()
+    proc_interrupted = _ControlledPopen(616161, ignore_sigterm=True, interrupt_grace=True)
+    with pytest.raises(KeyboardInterrupt):
+        android_mod._terminate_process_group(proc_interrupted, grace_seconds=0.25)  # type: ignore[arg-type]
+    assert ("killpg", (616161, signal.SIGKILL)) in events
+    assert ("kill", 616161) in events
+    assert ("wait", (616161, 2, 0.25)) in events
+
+
+def test_duplicate_package_across_sdk_roots_retains_usable_avdmanager_and_skips_invalid_override(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = SimboxPaths(home=tmp_path / "simbox")
+    kvm_dev = tmp_path / "kvm"
+    kvm_dev.touch()
+
+    # 1. Invalid ANDROID_HOME override (nonexistent path / file) MUST NOT mask valid HOME SDK
+    fake_home = tmp_path / "home"
+    fallback_sdk = fake_home / "Android" / "Sdk"
+    _make_sdk_layout(
+        fallback_sdk,
+        emulator_script="""
+            import sys
+            if "-accel-check" in sys.argv:
+                print("accel:\\n0\\nKVM (version 12) is installed and usable.\\naccel")
+                sys.exit(0)
+            if "-list-avds" in sys.argv:
+                sys.exit(0)
+            sys.exit(1)
+        """,
+        system_images=(("android-35", "google_apis", "x86_64"),),
+    )
+    bad_file = tmp_path / "not-a-dir"
+    bad_file.write_text("file", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("ANDROID_HOME", str(tmp_path / "does-not-exist"))
+    monkeypatch.setenv("ANDROID_SDK_ROOT", str(bad_file))
+
+    driver_fallback = AndroidDriver(paths=paths, kvm_device=kvm_dev)
+    tools_fb = driver_fallback._discover_tools()
+    assert tools_fb.sdk_roots == (fallback_sdk,)
+    manifest_fb = driver_fallback.probe_capabilities()
+    assert manifest_fb.status is NodeStatus.READY
+    assert manifest_fb.supported_runtimes == ("android-35",)
+
+    # 2. Both SDK A (no avdmanager) and SDK B (has avdmanager) contain the SAME android-35 package.
+    # Filtering SDK roots BEFORE deduplicating packages MUST retain SDK B's copy and resolve
+    # avdmanager once per unique SDK root (not once per image).
+    sdk_a = tmp_path / "sdk-a"
+    sdk_b = tmp_path / "sdk-b"
+    call_b = tmp_path / "call_b.json"
+
+    _make_sdk_layout(
+        sdk_a,
+        with_adb=True,
+        with_emulator=True,
+        with_avdmanager=False,
+        emulator_script="""
+            import sys
+            if "-accel-check" in sys.argv:
+                print("accel:\\n0\\nKVM (version 12) is installed and usable.\\naccel")
+                sys.exit(0)
+            if "-list-avds" in sys.argv:
+                sys.exit(0)
+            sys.exit(1)
+        """,
+        system_images=(
+            ("android-35", "google_apis", "x86_64"),
+            ("android-34", "google_apis", "x86_64"),
+        ),
+    )
+    _make_sdk_layout(
+        sdk_b,
+        with_adb=False,
+        with_emulator=False,
+        with_avdmanager=True,
+        avdmanager_script=f"""
+            import json, os, pathlib, sys
+            pathlib.Path({str(call_b)!r}).write_text(
+                json.dumps({{
+                    "argv": sys.argv[1:],
+                    "android_home": os.environ.get("ANDROID_HOME"),
+                    "android_sdk_root": os.environ.get("ANDROID_SDK_ROOT"),
+                }}),
+                encoding="utf-8",
+            )
+            sys.exit(0)
+        """,
+        system_images=(
+            ("android-35", "google_apis", "x86_64"),
+            ("android-35", "default", "x86_64"),
+            ("android-34", "google_apis", "x86_64"),
+        ),
+    )
+    monkeypatch.setenv("ANDROID_HOME", str(sdk_a))
+    monkeypatch.setenv("ANDROID_SDK_ROOT", str(sdk_b))
+
+    driver_dup = AndroidDriver(paths=paths, kvm_device=kvm_dev)
+    resolve_calls: list[Path] = []
+    real_resolve_mgr = driver_dup._resolve_avdmanager_for_sdk_root
+
+    def _counting_resolve_mgr(tools: android_mod._AndroidTools, root: Path) -> Path | None:
+        resolve_calls.append(root)
+        return real_resolve_mgr(tools, root)
+
+    monkeypatch.setattr(driver_dup, "_resolve_avdmanager_for_sdk_root", _counting_resolve_mgr)
+
+    manifest_dup = driver_dup.probe_capabilities()
+    assert manifest_dup.status is NodeStatus.READY
+    assert manifest_dup.supported_runtimes == ("android-35", "android-34")
+    # 5 total images across 2 roots (plus fallback HOME root) -> resolved once per unique root
+    assert len(resolve_calls) == len(driver_dup._discover_tools().sdk_roots)
+
+    res = driver_dup.ensure_device(
+        DeviceSpec(name="pixel-dup35", platform="android", preset="pixel_8", runtime="android-35")
+    )
+    assert res.ok is True, res.detail
+    assert res.data["created"] is True
+    assert res.data["sdk_root"] == str(sdk_b)
+    recorded = json.loads(call_b.read_text(encoding="utf-8"))
+    assert recorded["android_home"] == str(sdk_b)
+    assert recorded["android_sdk_root"] == str(sdk_b)
+    assert "system-images;android-35;google_apis;x86_64" in recorded["argv"]
+
+
+def test_ensure_then_boot_across_new_driver_instance_uses_selected_image_sdk_root(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AVD created from SDK B while ANDROID_HOME=SDK A boots with SDK B across driver instances."""
+    paths = SimboxPaths(home=tmp_path / "simbox")
+    fake_home = tmp_path / "user-home"
+    avd_home = fake_home / ".android" / "avd"
+    avd_home.mkdir(parents=True)
+    sdk_a = tmp_path / "sdk-a"
+    sdk_b = fake_home / "Android" / "Sdk"
+    launch_env_file = tmp_path / "emulator_boot_env.json"
+
+    _make_sdk_layout(
+        sdk_a,
+        with_adb=True,
+        with_emulator=True,
+        with_avdmanager=False,
+        emulator_script=f"""
+            import json, os, pathlib, sys, time
+            avd_dir = pathlib.Path({str(avd_home)!r})
+            if "-list-avds" in sys.argv:
+                for ini in sorted(avd_dir.glob("*.ini")):
+                    print(ini.stem)
+                sys.exit(0)
+            pathlib.Path({str(launch_env_file)!r}).write_text(
+                json.dumps({{
+                    "argv": sys.argv[1:],
+                    "android_home": os.environ.get("ANDROID_HOME"),
+                    "android_sdk_root": os.environ.get("ANDROID_SDK_ROOT"),
+                }}),
+                encoding="utf-8",
+            )
+            time.sleep(30.0)
+        """,
+        adb_script=f"""
+            import json, pathlib, sys
+            args = sys.argv[1:]
+            booted = pathlib.Path({str(launch_env_file)!r}).exists()
+            if args == ["devices", "-l"]:
+                print("List of devices attached")
+                if booted:
+                    print("emulator-5554          device transport_id:1")
+                sys.exit(0)
+            if args == ["-s", "emulator-5554", "emu", "avd", "name"]:
+                meta = json.loads(pathlib.Path({str(launch_env_file)!r}).read_text())
+                avd_name = meta["argv"][meta["argv"].index("-avd") + 1]
+                print(avd_name)
+                print("OK")
+                sys.exit(0)
+            if args == ["-s", "emulator-5554", "shell", "getprop", "sys.boot_completed"]:
+                print("1")
+                sys.exit(0)
+            sys.exit(1)
+        """,
+        system_images=(),
+    )
+    _make_sdk_layout(
+        sdk_b,
+        with_adb=False,
+        with_emulator=False,
+        with_avdmanager=True,
+        avdmanager_script=f"""
+            import pathlib, sys
+            args = sys.argv[1:]
+            name = args[args.index("-n") + 1]
+            pkg = args[args.index("-k") + 1]
+            parts = pkg.split(";")
+            sysdir = f"system-images/{{parts[1]}}/{{parts[2]}}/{{parts[3]}}/"
+            avd_home = pathlib.Path({str(avd_home)!r})
+            avd_dir = avd_home / f"{{name}}.avd"
+            avd_dir.mkdir(parents=True, exist_ok=True)
+            (avd_home / f"{{name}}.ini").write_text(
+                f"path={{avd_dir}}\\ntarget={{parts[1]}}\\n", encoding="utf-8"
+            )
+            (avd_dir / "config.ini").write_text(
+                f"hw.device.name=pixel_8\\nimage.sysdir.1={{sysdir}}\\n", encoding="utf-8"
+            )
+            sys.exit(0)
+        """,
+        system_images=(("android-35", "google_apis", "x86_64"),),
+    )
+
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("ANDROID_HOME", str(sdk_a))
+    monkeypatch.setenv("ANDROID_SDK_ROOT", str(sdk_a))
+
+    # Driver instance 1 creates the AVD from SDK B
+    driver_1 = AndroidDriver(paths=paths)
+    ensure_res = driver_1.ensure_device(
+        DeviceSpec(name="pixel-split", platform="android", preset="pixel_8", runtime="android-35")
+    )
+    assert ensure_res.ok is True, ensure_res.detail
+    assert ensure_res.data["created"] is True
+    assert ensure_res.data["sdk_root"] == str(sdk_b)
+    meta_sidecar = paths.home / "android" / "avd-meta" / "pixel-split.json"
+    assert meta_sidecar.is_file()
+    assert stat.S_IMODE(os.stat(meta_sidecar).st_mode) == 0o600
+
+    # Brand-new Driver instance 2 boots pixel-split while ANDROID_HOME/ANDROID_SDK_ROOT = SDK A
+    driver_2 = AndroidDriver(paths=paths, boot_timeout=10.0, poll_interval=0.05)
+    boot_res = driver_2.boot_device("pixel-split")
+    pid = boot_res.data.get("pid")
+    try:
+        assert boot_res.ok is True, boot_res.detail
+        assert boot_res.data["sdk_root"] == str(sdk_b)
+        boot_env = json.loads(launch_env_file.read_text(encoding="utf-8"))
+        assert boot_env["android_home"] == str(sdk_b)
+        assert boot_env["android_sdk_root"] == str(sdk_b)
+    finally:
+        if isinstance(pid, int):
+            with contextlib.suppress(OSError):
+                os.killpg(pid, signal.SIGKILL)
+
+    # Also verify externally-created AVD (NO sidecar file) resolves SDK B via config.ini
+    launch_env_file.unlink()
+    meta_sidecar.unlink()
+    driver_3 = AndroidDriver(paths=paths, boot_timeout=10.0, poll_interval=0.05)
+    boot_res_no_sidecar = driver_3.boot_device("pixel-split")
+    pid_3 = boot_res_no_sidecar.data.get("pid")
+    try:
+        assert boot_res_no_sidecar.ok is True, boot_res_no_sidecar.detail
+        assert boot_res_no_sidecar.data["sdk_root"] == str(sdk_b)
+        boot_env_3 = json.loads(launch_env_file.read_text(encoding="utf-8"))
+        assert boot_env_3["android_home"] == str(sdk_b)
+        assert boot_env_3["android_sdk_root"] == str(sdk_b)
+    finally:
+        if isinstance(pid_3, int):
+            with contextlib.suppress(OSError):
+                os.killpg(pid_3, signal.SIGKILL)
+
+
+def test_existing_avd_custom_pointer_path_and_contradictory_package_runtime_rejection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Follow pointer .ini path/path.rel safely and reject contradictory package selectors."""
+    paths = SimboxPaths(home=tmp_path / "simbox")
+    android_user_home = tmp_path / "android-user"
+    avd_home = android_user_home / "avd"
+    avd_home.mkdir(parents=True)
+    monkeypatch.setenv("ANDROID_AVD_HOME", str(avd_home))
+
+    # 1. Astra P2 New #4: existing AVD at custom path= with target=android-34 and NO image.sysdir.1
+    custom_34_dir = tmp_path / "moved-storage" / "pixel-custom-34.avd"
+    custom_34_dir.mkdir(parents=True)
+    (avd_home / "pixel-custom-34.ini").write_text(
+        f"path={custom_34_dir}\ntarget=android-34\n",
+        encoding="utf-8",
+    )
+    (custom_34_dir / "config.ini").write_text("hw.device.name=pixel_8\n", encoding="utf-8")
+
+    # 2. CodeRabbit 987-988: custom path= with pixel_6 profile (no sibling <name>.avd!)
+    custom_moved_dir = tmp_path / "moved-storage" / "pixel-moved.avd"
+    custom_moved_dir.mkdir(parents=True)
+    (avd_home / "pixel-moved.ini").write_text(
+        f"path={custom_moved_dir}\ntarget=android-35\n",
+        encoding="utf-8",
+    )
+    (custom_moved_dir / "config.ini").write_text(
+        "hw.device.name=pixel_6\nimage.sysdir.1=system-images/android-35/google_apis/x86_64/\n",
+        encoding="utf-8",
+    )
+
+    # 3. Relative path.rel= under ANDROID_USER_HOME (avd_home.parent)
+    rel_dir = android_user_home / "custom-rel" / "pixel-rel.avd"
+    rel_dir.mkdir(parents=True)
+    (avd_home / "pixel-rel.ini").write_text(
+        "path.rel=custom-rel/pixel-rel.avd\ntarget=android-35\n",
+        encoding="utf-8",
+    )
+    (rel_dir / "config.ini").write_text(
+        "hw.device.name=pixel_6\nimage.sysdir.1=system-images/android-35/google_apis/x86_64/\n",
+        encoding="utf-8",
+    )
+
+    # 4. Unsafe path.rel traversal MUST NOT resolve and MUST NOT pass explicit preset
+    (avd_home / "pixel-traversal.ini").write_text(
+        "path.rel=../../outside\ntarget=android-35\n",
+        encoding="utf-8",
+    )
+
+    sdk = tmp_path / "sdk"
+    _make_sdk_layout(
+        sdk,
+        emulator_script=(
+            "import sys\n"
+            "for n in ('pixel-custom-34', 'pixel-moved', 'pixel-rel', 'pixel-traversal'):\n"
+            "    print(n)\n"
+            "sys.exit(0)\n"
+        ),
+        adb_script="import sys; print('List of devices attached'); sys.exit(0)\n",
+        avdmanager_script="import sys; sys.exit(99)\n",
+    )
+    driver = AndroidDriver(paths=paths, sdk_root=sdk)
+
+    # Contradictory package selector against target=android-34 MUST fail closed!
+    bad_pkg = driver.ensure_device(
+        DeviceSpec(
+            name="pixel-custom-34",
+            platform="android",
+            preset="pixel_8",
+            runtime="system-images;android-35;google_apis;x86_64",
+        )
+    )
+    assert bad_pkg.ok is False
+    assert bad_pkg.data["conflict"] is True
+    assert bad_pkg.data["conflict_field"] == "runtime"
+    assert bad_pkg.data["actual_runtime"] == "android-34"
+
+    # Matching API runtime selector android-34 succeeds against custom path= AVD
+    ok_api34 = driver.ensure_device(
+        DeviceSpec(
+            name="pixel-custom-34",
+            platform="android",
+            preset="pixel_8",
+            runtime="android-34",
+        )
+    )
+    assert ok_api34.ok is True, ok_api34.detail
+
+    # Once config.ini records matching image.sysdir.1, matching package succeeds and 35 still fails
+    (custom_34_dir / "config.ini").write_text(
+        "hw.device.name=pixel_8\nimage.sysdir.1=system-images/android-34/google_apis/x86_64/\n",
+        encoding="utf-8",
+    )
+    ok_pkg34 = driver.ensure_device(
+        DeviceSpec(
+            name="pixel-custom-34",
+            platform="android",
+            preset="pixel_8",
+            runtime="system-images;android-34;google_apis;x86_64",
+        )
+    )
+    assert ok_pkg34.ok is True, ok_pkg34.detail
+    still_bad_pkg35 = driver.ensure_device(
+        DeviceSpec(
+            name="pixel-custom-34",
+            platform="android",
+            preset="pixel_8",
+            runtime="system-images;android-35;google_apis;x86_64",
+        )
+    )
+    assert still_bad_pkg35.ok is False
+    assert still_bad_pkg35.data["conflict"] is True
+
+    # Custom path= profile pixel_6 rejects pixel_8 and accepts pixel_6
+    moved_conflict = driver.ensure_device(
+        DeviceSpec(name="pixel-moved", platform="android", preset="pixel_8", runtime="android-35")
+    )
+    assert moved_conflict.ok is False
+    assert moved_conflict.data["conflict"] is True
+    assert moved_conflict.data["conflict_field"] == "preset"
+    assert moved_conflict.data["actual_preset"] == "pixel_6"
+    assert (
+        driver.ensure_device(
+            DeviceSpec(
+                name="pixel-moved", platform="android", preset="pixel_6", runtime="android-35"
+            )
+        ).ok
+        is True
+    )
+
+    # Custom path.rel= profile pixel_6 rejects pixel_8 and accepts pixel_6
+    rel_conflict = driver.ensure_device(
+        DeviceSpec(name="pixel-rel", platform="android", preset="pixel_8", runtime="android-35")
+    )
+    assert rel_conflict.ok is False
+    assert rel_conflict.data["conflict_field"] == "preset"
+    assert rel_conflict.data["actual_preset"] == "pixel_6"
+    assert (
+        driver.ensure_device(
+            DeviceSpec(name="pixel-rel", platform="android", preset="pixel_6", runtime="android-35")
+        ).ok
+        is True
+    )
+
+    # Traversal path.rel fails closed on non-default preset (unverifiable profile)
+    trav_res = driver.ensure_device(
+        DeviceSpec(
+            name="pixel-traversal", platform="android", preset="pixel_8", runtime="android-35"
+        )
+    )
+    assert trav_res.ok is False
+    assert trav_res.data["conflict"] is True
+    assert trav_res.data["conflict_field"] == "preset"
+
+
+def test_minor_api_level_36_1_aligned_with_router_and_distinct_from_36(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify minor API selectors (36.1 / android-36.1 / Android API 36.1) stay distinct from 36."""
+    paths = SimboxPaths(home=tmp_path / "simbox")
+    kvm_dev = tmp_path / "kvm"
+    kvm_dev.touch()
+    avd_home = tmp_path / "avd-home"
+    avd_home.mkdir()
+    monkeypatch.setenv("ANDROID_AVD_HOME", str(avd_home))
+
+    # Existing AVD targeting android-36.1
+    (avd_home / "pixel-36-1.ini").write_text("target=android-36.1\n", encoding="utf-8")
+    existing_dir = avd_home / "pixel-36-1.avd"
+    existing_dir.mkdir()
+    (existing_dir / "config.ini").write_text(
+        "hw.device.name=pixel_8\nimage.sysdir.1=system-images/android-36.1/google_apis/x86_64/\n",
+        encoding="utf-8",
+    )
+
+    sdk_both = tmp_path / "sdk-both"
+    _make_sdk_layout(
+        sdk_both,
+        emulator_script="""
+            import sys
+            if "-accel-check" in sys.argv:
+                print("accel:\\n0\\nKVM (version 12) is installed and usable.\\naccel")
+                sys.exit(0)
+            if "-list-avds" in sys.argv:
+                print("pixel-36-1")
+                sys.exit(0)
+            sys.exit(1)
+        """,
+        adb_script="import sys; print('List of devices attached'); sys.exit(0)\n",
+        avdmanager_script="import sys; sys.exit(0)\n",
+        system_images=(
+            ("android-36", "google_apis", "x86_64"),
+            ("android-36.1", "google_apis", "x86_64"),
+            ("android-35", "google_apis", "x86_64"),
+        ),
+    )
+
+    driver = AndroidDriver(paths=paths, sdk_root=sdk_both, kvm_device=kvm_dev)
+    manifest = driver.probe_capabilities()
+    assert manifest.status is NodeStatus.READY
+    # Newest minor sorts strictly ahead of major-only 36 and 35
+    assert manifest.supported_runtimes == ("android-36.1", "android-36", "android-35")
+
+    # Ensure creation selects android-36.1 for all 36.1 variants, and android-36 for 36 variants
+    for sel_36_1 in ("36.1", "android-36.1", "Android API 36.1", "api-36.1"):
+        res_36_1 = driver.ensure_device(
+            DeviceSpec(name="new-36-1", platform="android", preset="pixel_8", runtime=sel_36_1)
+        )
+        assert res_36_1.ok is True, res_36_1.detail
+        assert res_36_1.data["package"] == "system-images;android-36.1;google_apis;x86_64"
+        assert res_36_1.data["runtime"] == "android-36.1"
+
+    for sel_36 in ("36", "android-36", "Android API 36"):
+        res_36 = driver.ensure_device(
+            DeviceSpec(name="new-36", platform="android", preset="pixel_8", runtime=sel_36)
+        )
+        assert res_36.ok is True, res_36.detail
+        assert res_36.data["package"] == "system-images;android-36;google_apis;x86_64"
+        assert res_36.data["runtime"] == "android-36"
+
+    # Existing android-36.1 AVD accepts 36.1 selectors and REJECTS 36 selectors
+    assert (
+        driver.ensure_device(
+            DeviceSpec(
+                name="pixel-36-1", platform="android", preset="pixel_8", runtime="Android API 36.1"
+            )
+        ).ok
+        is True
+    )
+    conflict_36 = driver.ensure_device(
+        DeviceSpec(name="pixel-36-1", platform="android", preset="pixel_8", runtime="36")
+    )
+    assert conflict_36.ok is False
+    assert conflict_36.data["conflict"] is True
+    assert conflict_36.data["conflict_field"] == "runtime"
+
+    # Router keeps 36.1 strictly distinct from 36 on single-runtime node manifests
+    sdk_only_36_1 = tmp_path / "sdk-only-36-1"
+    _make_sdk_layout(
+        sdk_only_36_1,
+        emulator_script="""
+            import sys
+            if "-accel-check" in sys.argv:
+                print("accel:\\n0\\nKVM (version 12) is installed and usable.\\naccel")
+                sys.exit(0)
+            if "-list-avds" in sys.argv:
+                sys.exit(0)
+            sys.exit(1)
+        """,
+        system_images=(("android-36.1", "google_apis", "x86_64"),),
+    )
+    manifest_36_1 = AndroidDriver(
+        paths=paths, sdk_root=sdk_only_36_1, kvm_device=kvm_dev
+    ).probe_capabilities()
+    assert manifest_36_1.supported_runtimes == ("android-36.1",)
+
+    router = PolicyRouter(PolicyConfig())
+    decision = router.select_node(
+        [manifest_36_1],
+        RouteRequirements(step=StepKind.BOOT, platform="android", runtime="Android API 36.1"),
+    )
+    assert decision.selected_node.node_id == "local-android"
+    with pytest.raises(FabricError):
+        router.select_node(
+            [manifest_36_1],
+            RouteRequirements(step=StepKind.BOOT, platform="android", runtime="Android API 36"),
+        )
+
+
+@pytest.mark.parametrize("preexisting_was_unresolved", [False, True])
+def test_boot_device_port_reuse_by_new_emulator_does_not_kill_spawned_process(
+    tmp_path: Path,
+    preexisting_was_unresolved: bool,
+) -> None:
+    """Reusing emulator-5554 after another emulator exits must NOT misclassify/kill our spawn."""
+    paths = SimboxPaths(home=tmp_path / "simbox")
+    spawned_flag = tmp_path / "spawned.flag"
+    sdk = tmp_path / "sdk"
+    _make_sdk_layout(
+        sdk,
+        emulator_script=f"""
+            import os, pathlib, sys, time
+            if "-list-avds" in sys.argv:
+                print("pixel-reused")
+                sys.exit(0)
+            pathlib.Path({str(spawned_flag)!r}).write_text(str(os.getpid()), encoding="utf-8")
+            time.sleep(30.0)
+        """,
+        adb_script=f"""
+            import pathlib, sys
+            args = sys.argv[1:]
+            spawned = pathlib.Path({str(spawned_flag)!r}).exists()
+            unresolved_pre = {preexisting_was_unresolved!r}
+            if args == ["devices", "-l"]:
+                print("List of devices attached")
+                if not spawned:
+                    # Earlier unrelated emulator held port 5554 under transport_id:1
+                    print("emulator-5554          device transport_id:1")
+                else:
+                    # Earlier emulator exited; our newly spawned emulator took 5554 (transport_id:2)
+                    print("emulator-5554          device transport_id:2")
+                sys.exit(0)
+            if args == ["-s", "emulator-5554", "emu", "avd", "name"]:
+                if not spawned:
+                    if unresolved_pre:
+                        sys.stderr.write("error: timeout\\n")
+                        sys.exit(1)
+                    print("other_avd")
+                    print("OK")
+                    sys.exit(0)
+                print("pixel-reused")
+                print("OK")
+                sys.exit(0)
+            if args == ["-s", "emulator-5554", "shell", "getprop", "sys.boot_completed"]:
+                print("1")
+                sys.exit(0)
+            sys.exit(1)
+        """,
+    )
+
+    driver = AndroidDriver(paths=paths, sdk_root=sdk, boot_timeout=10.0, poll_interval=0.05)
+    res = driver.boot_device("pixel-reused")
+    pid = res.data.get("pid")
+    try:
+        assert res.ok is True, res.detail
+        assert res.data["serial"] == "emulator-5554"
+        assert res.data["prior_state"] == "stopped"
+        assert res.data["lifecycle_transition"] == "started"
+        assert res.data["already_booted"] is False
+        assert res.data["did_transition"] is True
+        assert res.data["partial_boot"] is False
+        assert isinstance(pid, int)
+        # Our newly spawned emulator MUST still be alive (not falsely killed as redundant!)
+        os.kill(pid, 0)
+    finally:
+        if isinstance(pid, int):
+            with contextlib.suppress(OSError):
+                os.killpg(pid, signal.SIGKILL)
+
+
+def test_boot_device_preexisting_serial_rebound_to_other_avd_does_not_report_running(
+    tmp_path: Path,
+) -> None:
+    """If a pre-existing booting emulator exits and another AVD takes its port, boot fails."""
+    paths = SimboxPaths(home=tmp_path / "simbox")
+    boot_poll_count = tmp_path / "boot_polls.txt"
+    sdk = tmp_path / "sdk"
+    _make_sdk_layout(
+        sdk,
+        emulator_script="import sys; sys.exit(99)\n",
+        adb_script=f"""
+            import pathlib, sys
+            args = sys.argv[1:]
+            cnt_file = pathlib.Path({str(boot_poll_count)!r})
+            polls = int(cnt_file.read_text()) if cnt_file.exists() else 0
+            if args == ["devices", "-l"]:
+                print("List of devices attached")
+                print("emulator-5554          device transport_id:1")
+                sys.exit(0)
+            if args == ["-s", "emulator-5554", "emu", "avd", "name"]:
+                # Initially pixel-orig owns emulator-5554; after first boot check, pixel-orig
+                # exited and other_avd bound emulator-5554.
+                if polls == 0:
+                    print("pixel-orig")
+                else:
+                    print("other_avd")
+                print("OK")
+                sys.exit(0)
+            if args == ["-s", "emulator-5554", "shell", "getprop", "sys.boot_completed"]:
+                cnt_file.write_text(str(polls + 1))
+                # First poll: pixel-orig still booting; subsequent polls: replacement is booted
+                print("1" if polls >= 1 else "")
+                sys.exit(0)
+            sys.exit(1)
+        """,
+    )
+
+    driver = AndroidDriver(paths=paths, sdk_root=sdk, boot_timeout=5.0, poll_interval=0.02)
+    res = driver.boot_device("pixel-orig")
+
+    assert res.ok is False
+    assert res.data["serial"] == "emulator-5554"
+    assert res.data["serial_rebound"] is True
+    assert res.data["actual_avd"] == "other_avd"
+    assert res.data["did_transition"] is False
+    assert res.data["partial_boot"] is False
+    assert "other_avd" in res.detail

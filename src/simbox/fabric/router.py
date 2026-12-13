@@ -72,10 +72,10 @@ _VERSION_PATTERN = r"[0-9]+(?:[.-][0-9]+){0,3}"
 _DOTTED_VERSION_PATTERN = r"[0-9]+(?:\.[0-9]+){1,3}"
 _PLATFORM_PATTERN = r"ios|ipados|watchos|tvos|xros|visionos|macos|android"
 _ANDROID_API_RE = re.compile(
-    r"^(?:android(?:[ -]api)?|api)[ -]?([0-9]{1,3})\Z",
+    r"^(?:android(?:[ -]api)?|api)[ -]?([0-9]{1,3}(?:\.[0-9]{1,2})?)\Z",
     re.ASCII | re.IGNORECASE,
 )
-_BARE_ANDROID_API_RE = re.compile(r"^([0-9]{1,3})\Z", re.ASCII)
+_BARE_ANDROID_API_RE = re.compile(r"^([0-9]{1,3}(?:\.[0-9]{1,2})?)\Z", re.ASCII)
 _PHYSICAL_OPT_IN_STEPS: frozenset[StepKind] = frozenset(
     {
         StepKind.BOOT,
@@ -166,11 +166,11 @@ def normalize_android_api_level(
     *,
     allow_bare_number: bool = False,
 ) -> str | None:
-    """Normalize Android API runtime selectors (``Android API 35``, ``api-35``, ``android-35``).
+    """Normalize Android API runtime selectors (``Android API 35``, ``api-36.1``, ``android-35``).
 
-    Returns the canonical numeric API level string (e.g. ``"35"``) or ``None``.
-    Bare integers such as ``"35"`` are accepted ONLY when ``allow_bare_number=True``
-    (i.e. inside an explicit ``platform="android"`` context).
+    Returns the canonical numeric API level string (e.g. ``"35"`` or ``"36.1"``) or ``None``.
+    Bare numbers such as ``"35"`` or ``"36.1"`` are accepted ONLY when
+    ``allow_bare_number=True`` (i.e. inside an explicit ``platform="android"`` context).
     """
     if not isinstance(raw, str) or not raw or _has_disallowed_runtime_chars(raw):
         return None
@@ -182,7 +182,15 @@ def normalize_android_api_level(
         match = _BARE_ANDROID_API_RE.match(cleaned)
     if match is None:
         return None
-    api_num = int(match.group(1))
+    raw_ver = match.group(1)
+    if "." in raw_ver:
+        major_s, minor_s = raw_ver.split(".", 1)
+        major = int(major_s)
+        minor = int(minor_s)
+        if major <= 0:
+            return None
+        return f"{major}.{minor}"
+    api_num = int(raw_ver)
     if api_num <= 0:
         return None
     return str(api_num)
@@ -931,13 +939,13 @@ class PolicyRouter:
             reasons.append("local affinity label (+10)")
 
         cpu_bonus = min(node.cpu_cores, 32)
-        mem_bonus = int(min(node.memory_gb, 64.0)) // 4
+        mem_known = node.memory_gb > 0.0
+        mem_bonus = int(min(node.memory_gb, 64.0)) // 4 if mem_known else 0
         resource_bonus = cpu_bonus + mem_bonus
         if resource_bonus > 0:
             score += resource_bonus
-            reasons.append(
-                f"resources cpu={node.cpu_cores} mem={node.memory_gb:.1f}GB (+{resource_bonus})"
-            )
+            mem_desc = f"{node.memory_gb:.1f}GB" if mem_known else "unknown"
+            reasons.append(f"resources cpu={node.cpu_cores} mem={mem_desc} (+{resource_bonus})")
 
         return _NodeEvaluation(
             eligible=True,

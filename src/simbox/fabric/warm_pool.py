@@ -30,7 +30,12 @@ from simbox.core.validate import (
 )
 from simbox.errors import FabricError, SimboxError
 from simbox.fabric.drivers import LinuxKvmVmDriver, LinuxX86SimDriver, build_default_registry
-from simbox.fabric.interop import SimlockLease, list_simlock_leases
+from simbox.fabric.interop import (
+    SimlockLease,
+    acquire_simlock_lease,
+    list_simlock_leases,
+    release_simlock_lease,
+)
 from simbox.fabric.models import (
     MAX_DETAIL_LENGTH,
     BackendKind,
@@ -71,19 +76,17 @@ VALID_POOL_ACTIONS: frozenset[str] = frozenset(
 _MAX_SLOT_ID_LENGTH = 256
 _MAX_ALIAS_LENGTH = 256
 _MAX_ALIASES_PER_SLOT = 32
+_MAX_PENDING_OP_PID = (1 << 31) - 1  # signed 32-bit C pid_t max for os.kill()
 _BACKEND_VALUES: frozenset[str] = frozenset(b.value for b in BackendKind)
 _SAFE_TRANSITION_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}\Z", re.ASCII)
 _UUID_RE = re.compile(
     r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\Z",
     re.ASCII,
 )
-_ALIAS_ENTRY_KEYS: tuple[str, ...] = (
-    "name",
-    "udid",
-    "device_id",
-    "device",
-    "device_name",
-    "serial",
+_ANDROID_TRANSIENT_SERIAL_RE = re.compile(r"^emulator-[0-9]+\Z", re.ASCII | re.IGNORECASE)
+_NAME_ENTRY_KEYS: tuple[str, ...] = ("name", "device", "device_name", "device_id")
+_ALIAS_CAPABLE_BACKENDS: frozenset[BackendKind] = frozenset(
+    {BackendKind.MAC_NATIVE, BackendKind.LINUX_X86SIM, BackendKind.PHYSICAL_IOS}
 )
 _COOLED_STATES: frozenset[str] = frozenset({"cold", "frozen", "standby"})
 
@@ -168,8 +171,12 @@ def _validate_non_negative_int(value: object, field_name: str) -> int:
 def _validate_optional_pid(value: object, field_name: str = "pending_op_pid") -> int | None:
     if value is None:
         return None
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        raise FabricError(f"{field_name} must be a positive integer or None")
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise FabricError(f"{field_name} must be a valid OS process ID or None")
+    if value < 1 or value > _MAX_PENDING_OP_PID:
+        raise FabricError(
+            f"{field_name} must be between 1 and {_MAX_PENDING_OP_PID} (valid OS pid_t range)"
+        )
     return value
 
 
@@ -195,15 +202,33 @@ def _validate_alias(value: object, field_name: str = "alias") -> str:
     return value
 
 
+def _is_uuid(value: str) -> bool:
+    return _UUID_RE.match(value) is not None
+
+
+def _extract_uuid(value: str) -> str | None:
+    return value.lower() if _is_uuid(value) else None
+
+
+def _is_android_transient_serial(value: str) -> bool:
+    return _ANDROID_TRANSIENT_SERIAL_RE.match(value) is not None
+
+
 def _normalize_alias_key(alias: str) -> str:
-    if _UUID_RE.match(alias):
+    if _is_uuid(alias):
         return alias.lower()
     return alias
 
 
-def _merge_aliases(*groups: Iterable[str]) -> tuple[str, ...]:
+def _merge_aliases(
+    *groups: Iterable[str],
+    backend: BackendKind | None = None,
+    preserve_primary: str | None = None,
+    exclude_keys: frozenset[str] = frozenset(),
+) -> tuple[str, ...]:
     merged: list[str] = []
     seen: set[str] = set()
+    primary_key = _normalize_alias_key(preserve_primary) if preserve_primary else None
     for group in groups:
         for item in group:
             if not isinstance(item, str):
@@ -218,6 +243,14 @@ def _merge_aliases(*groups: Iterable[str]) -> tuple[str, ...]:
             ):
                 continue
             key = _normalize_alias_key(cleaned)
+            if (
+                backend is BackendKind.ANDROID
+                and _is_android_transient_serial(cleaned)
+                and key != primary_key
+            ):
+                continue
+            if exclude_keys and key in exclude_keys and key != primary_key:
+                continue
             if key not in seen:
                 seen.add(key)
                 merged.append(cleaned)
@@ -426,9 +459,24 @@ class WarmPoolSlot:
         """Return True if cooling must be refused (explicitly leased or active lease)."""
         return self.state == "leased" or self.has_active_lease(now=now)
 
+    def canonical_uuid(self) -> str | None:
+        """Return this slot's canonical lowercase UUID if uniquely known, else None."""
+        direct = _extract_uuid(self.device_name)
+        if direct is not None:
+            return direct
+        uuids = {_extract_uuid(a) for a in self.aliases if _is_uuid(a)}
+        if len(uuids) == 1:
+            return next(iter(uuids))
+        return None
+
     def all_aliases(self) -> tuple[str, ...]:
         """Return deduplicated identifiers for this slot including ``device_name``."""
-        return _merge_aliases((self.device_name,), self.aliases)
+        return _merge_aliases(
+            (self.device_name,),
+            self.aliases,
+            backend=self.backend,
+            preserve_primary=self.device_name,
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -701,6 +749,20 @@ class WarmPoolActionResult:
         )
 
 
+@dataclass(frozen=True)
+class _LiveDeviceProbe:
+    """Normalized live device probe result separating safe persistent vs guard aliases."""
+
+    live_state: str
+    entry: Mapping[str, Any] | None
+    persistent_aliases: tuple[str, ...]
+    guard_aliases: tuple[str, ...]
+    canonical_uuid: str | None
+    ambiguous_display_name: bool
+    ambiguous_names: frozenset[str] = frozenset()
+    probe_error: str | None = None
+
+
 # ---------------------------------------------------------------------------
 # Operation Ownership & Alias Matching Helpers
 # ---------------------------------------------------------------------------
@@ -711,8 +773,8 @@ def _is_pending_op_owner_alive(slot: WarmPoolSlot) -> bool:
     if slot.pending_op is None:
         return False
     pid = slot.pending_op_pid
-    if pid is None:
-        # Legacy/abandoned marker without an owner PID is eligible for recovery.
+    if pid is None or pid < 1 or pid > _MAX_PENDING_OP_PID:
+        # Legacy/abandoned marker without a valid owner PID is eligible for recovery.
         return False
     local_host = socket.gethostname()
     if slot.pending_op_host is not None and slot.pending_op_host != local_host:
@@ -729,6 +791,8 @@ def _is_pending_op_owner_alive(slot: WarmPoolSlot) -> bool:
         return False
     except PermissionError:
         return True
+    except OverflowError:
+        return False
     except OSError as exc:
         return exc.errno != errno.ESRCH
     return True
@@ -738,9 +802,17 @@ def _find_matching_slots(
     snapshot: WarmPoolSnapshot,
     backend: BackendKind,
     aliases: Iterable[str],
+    *,
+    target_uuid: str | None = None,
 ) -> list[WarmPoolSlot]:
-    """Find all slots for ``backend`` matching any normalized alias in ``aliases``."""
-    target_keys = {_normalize_alias_key(a) for a in aliases if isinstance(a, str) and a}
+    """Find slots for ``backend`` matching ``aliases`` while never merging distinct UUIDs."""
+    target_keys: set[str] = set()
+    for alias in aliases:
+        if not isinstance(alias, str) or not alias:
+            continue
+        if backend is BackendKind.ANDROID and _is_android_transient_serial(alias):
+            continue
+        target_keys.add(_normalize_alias_key(alias))
     if not target_keys:
         return []
     exact_matches: list[WarmPoolSlot] = []
@@ -748,10 +820,19 @@ def _find_matching_slots(
     for slot in snapshot.slots:
         if slot.backend is not backend:
             continue
+        # Two slots with distinct canonical UUIDs are guaranteed distinct devices!
+        slot_uuid = slot.canonical_uuid()
+        if target_uuid is not None and slot_uuid is not None and target_uuid != slot_uuid:
+            continue
         if _normalize_alias_key(slot.device_name) in target_keys:
             exact_matches.append(slot)
-        elif any(_normalize_alias_key(a) in target_keys for a in slot.aliases):
-            alias_matches.append(slot)
+            continue
+        for stored_alias in slot.aliases:
+            if backend is BackendKind.ANDROID and _is_android_transient_serial(stored_alias):
+                continue
+            if _normalize_alias_key(stored_alias) in target_keys:
+                alias_matches.append(slot)
+                break
     return [*exact_matches, *alias_matches]
 
 
@@ -1015,26 +1096,66 @@ def _normalize_live_device_state(raw_state: object, *, frozen: bool = False) -> 
     return "unknown"
 
 
-def _extract_entry_aliases(entry: Mapping[str, Any]) -> tuple[str, ...]:
-    raw_values: list[str] = []
-    for key in _ALIAS_ENTRY_KEYS:
+def _extract_entry_identity(
+    entry: Mapping[str, Any],
+    *,
+    backend: BackendKind,
+) -> tuple[str | None, str | None, tuple[str, ...]]:
+    """Return ``(raw_uuid, normalized_uuid, non_uuid_names)`` for an inventory entry."""
+    raw_uuid: str | None = None
+    norm_uuid: str | None = None
+    names: list[str] = []
+
+    if backend is not BackendKind.ANDROID:
+        for uuid_key in ("udid", "id", "device_id"):
+            val = entry.get(uuid_key)
+            if isinstance(val, str) and val.strip() and _is_uuid(val.strip()):
+                raw_uuid = val.strip()
+                norm_uuid = raw_uuid.lower()
+                break
+
+    for key in _NAME_ENTRY_KEYS:
         val = entry.get(key)
-        if isinstance(val, str) and val.strip():
-            raw_values.append(val.strip())
-    return _merge_aliases(raw_values)
+        if not isinstance(val, str):
+            continue
+        cleaned = val.strip()
+        if not cleaned:
+            continue
+        if backend is BackendKind.ANDROID and _is_android_transient_serial(cleaned):
+            continue
+        if _is_uuid(cleaned):
+            if raw_uuid is None and backend is not BackendKind.ANDROID:
+                raw_uuid = cleaned
+                norm_uuid = cleaned.lower()
+            continue
+        names.append(cleaned)
+
+    return raw_uuid, norm_uuid, _merge_aliases(names, backend=backend)
 
 
-def _extract_aliases_from_action_data(data: Mapping[str, Any]) -> tuple[str, ...]:
+def _extract_aliases_from_action_data(
+    data: Mapping[str, Any],
+    *,
+    backend: BackendKind,
+    ambiguous_names: frozenset[str] = frozenset(),
+) -> tuple[str, ...]:
+    """Extract safe persistent aliases from a driver action's ``data`` dict."""
     collected: list[str] = []
-    for key in _ALIAS_ENTRY_KEYS:
-        val = data.get(key)
-        if isinstance(val, str) and val.strip():
-            collected.append(val.strip())
+
+    def _collect_from_mapping(mapping: Mapping[str, Any]) -> None:
+        raw_uuid, _norm_uuid, names = _extract_entry_identity(mapping, backend=backend)
+        if raw_uuid is not None:
+            collected.append(raw_uuid)
+        for name in names:
+            if _normalize_alias_key(name) not in ambiguous_names:
+                collected.append(name)
+
+    _collect_from_mapping(data)
     for nested_key in ("device", "vm", "simulator"):
         nested = data.get(nested_key)
         if isinstance(nested, Mapping):
-            collected.extend(_extract_entry_aliases(nested))
-    return _merge_aliases(collected)
+            _collect_from_mapping(nested)
+    return _merge_aliases(collected, backend=backend)
 
 
 def _inspect_live_device_entries(driver: Any) -> list[Mapping[str, Any]] | None:
@@ -1056,49 +1177,171 @@ def _inspect_live_device_entries(driver: Any) -> list[Mapping[str, Any]] | None:
     return entries
 
 
-def _resolve_live_entry_and_aliases(
+def _entry_live_state(
+    paths: SimboxPaths,
+    backend: BackendKind,
+    entry: Mapping[str, Any],
+    check_names: Iterable[str],
+) -> str:
+    is_frozen_entry = entry.get("frozen") is True
+    raw_state = entry.get("state") or entry.get("status")
+    if raw_state is None and isinstance(entry.get("running"), bool):
+        raw_state = "running" if entry["running"] else "stopped"
+    normalized = _normalize_live_device_state(raw_state, frozen=is_frozen_entry)
+    if backend is BackendKind.LINUX_X86SIM and normalized != "cold":
+        for name in check_names:
+            if _has_x86sim_freeze_record(paths, name):
+                return "frozen"
+    return normalized
+
+
+def _probe_live_device(
     paths: SimboxPaths,
     backend: BackendKind,
     device_name: str,
     driver: Any,
     *,
     entries: Sequence[Mapping[str, Any]] | None = None,
-) -> tuple[str, Mapping[str, Any] | None, tuple[str, ...]]:
-    """Probe live driver inventory for ``device_name`` and return ``(state, entry, aliases)``."""
+    match_aliases: Iterable[str] = (),
+) -> _LiveDeviceProbe:
+    """Probe live driver inventory with disambiguated display-name and Android-serial handling."""
+    direct_uuid = _extract_uuid(device_name) if backend is not BackendKind.ANDROID else None
     raw_entries = entries
     if raw_entries is None and driver is not None:
         try:
             raw_entries = _inspect_live_device_entries(driver)
-        except (SimboxError, OSError):
-            raw_entries = None
+        except (SimboxError, OSError) as exc:
+            return _LiveDeviceProbe(
+                live_state="unknown",
+                entry=None,
+                persistent_aliases=(device_name,),
+                guard_aliases=(device_name,),
+                canonical_uuid=direct_uuid,
+                ambiguous_display_name=False,
+                probe_error=sanitize_detail(str(exc)) or type(exc).__name__,
+            )
 
-    target_key = _normalize_alias_key(device_name)
-    matched_entry: Mapping[str, Any] | None = None
-    discovered_aliases: list[str] = [device_name]
-    if raw_entries is not None:
-        for entry in raw_entries:
-            entry_aliases = _extract_entry_aliases(entry)
-            if any(_normalize_alias_key(a) == target_key for a in entry_aliases):
-                if matched_entry is None:
-                    matched_entry = entry
-                discovered_aliases.extend(entry_aliases)
+    if raw_entries is None:
+        frozen_state = (
+            "frozen"
+            if backend is BackendKind.LINUX_X86SIM and _has_x86sim_freeze_record(paths, device_name)
+            else "unknown"
+        )
+        return _LiveDeviceProbe(
+            live_state=frozen_state,
+            entry=None,
+            persistent_aliases=(device_name,),
+            guard_aliases=(device_name,),
+            canonical_uuid=direct_uuid,
+            ambiguous_display_name=False,
+        )
 
-    aliases = _merge_aliases(discovered_aliases)
-    if matched_entry is None:
-        if backend is BackendKind.LINUX_X86SIM and _has_x86sim_freeze_record(paths, device_name):
-            return "frozen", None, aliases
-        return ("cold" if raw_entries is not None else "unknown"), None, aliases
+    parsed_entries: list[tuple[Mapping[str, Any], str | None, str | None, tuple[str, ...]]] = []
+    name_to_ids: dict[str, set[str]] = {}
+    for idx, entry in enumerate(raw_entries):
+        raw_uuid, norm_uuid, names = _extract_entry_identity(entry, backend=backend)
+        parsed_entries.append((entry, raw_uuid, norm_uuid, names))
+        distinct_id = norm_uuid or f"__entry_{idx}"
+        for name in names:
+            name_to_ids.setdefault(_normalize_alias_key(name), set()).add(distinct_id)
 
-    is_frozen_entry = matched_entry.get("frozen") is True
-    raw_state = matched_entry.get("state") or matched_entry.get("status")
-    if raw_state is None and isinstance(matched_entry.get("running"), bool):
-        raw_state = "running" if matched_entry["running"] else "stopped"
-    normalized = _normalize_live_device_state(raw_state, frozen=is_frozen_entry)
-    if backend is BackendKind.LINUX_X86SIM and normalized != "cold":
-        for alias in aliases:
-            if _has_x86sim_freeze_record(paths, alias):
-                return "frozen", matched_entry, aliases
-    return normalized, matched_entry, aliases
+    ambiguous_names = frozenset(k for k, ids in name_to_ids.items() if len(ids) > 1)
+
+    search_terms = _merge_aliases((device_name,), match_aliases, backend=backend)
+    search_uuids = {_extract_uuid(t) for t in search_terms if _is_uuid(t)}
+    search_keys = {_normalize_alias_key(t) for t in search_terms}
+
+    # Prefer exact UUID match when a canonical UUID is known so duplicate display names never
+    # pull in a sibling device with a different UUID.
+    matched: list[tuple[Mapping[str, Any], str | None, str | None, tuple[str, ...]]] = []
+    if search_uuids and backend is not BackendKind.ANDROID:
+        for item in parsed_entries:
+            if item[2] is not None and item[2] in search_uuids:
+                matched.append(item)
+    if not matched:
+        for item in parsed_entries:
+            _entry, _ruuid, nuuid, names = item
+            if nuuid is not None and nuuid in search_keys:
+                matched.append(item)
+                continue
+            if any(_normalize_alias_key(n) in search_keys for n in names):
+                matched.append(item)
+
+    if not matched:
+        frozen_state = (
+            "frozen"
+            if backend is BackendKind.LINUX_X86SIM and _has_x86sim_freeze_record(paths, device_name)
+            else "cold"
+        )
+        return _LiveDeviceProbe(
+            live_state=frozen_state,
+            entry=None,
+            persistent_aliases=(device_name,),
+            guard_aliases=(device_name,),
+            canonical_uuid=direct_uuid,
+            ambiguous_display_name=False,
+            ambiguous_names=ambiguous_names,
+        )
+
+    if len(matched) == 1:
+        entry, raw_uuid, norm_uuid, names = matched[0]
+        canonical_uuid = norm_uuid or direct_uuid
+        safe_persistent: list[str] = [device_name]
+        if raw_uuid is not None:
+            safe_persistent.append(raw_uuid)
+        for name in names:
+            if _normalize_alias_key(name) not in ambiguous_names:
+                safe_persistent.append(name)
+        persistent_aliases = _merge_aliases(
+            safe_persistent,
+            backend=backend,
+            preserve_primary=device_name,
+        )
+        guard_aliases = _merge_aliases(
+            persistent_aliases,
+            names,
+            backend=backend,
+            preserve_primary=device_name,
+        )
+        live_state = _entry_live_state(paths, backend, entry, guard_aliases)
+        return _LiveDeviceProbe(
+            live_state=live_state,
+            entry=entry,
+            persistent_aliases=persistent_aliases,
+            guard_aliases=guard_aliases,
+            canonical_uuid=canonical_uuid,
+            ambiguous_display_name=False,
+            ambiguous_names=ambiguous_names,
+        )
+
+    # Ambiguous display name matching multiple distinct devices: NEVER merge their UUIDs into
+    # persistent_aliases, while keeping ALL candidate identifiers in guard_aliases so cool /
+    # acquire fail closed if any candidate is leased!
+    all_guard: list[str] = [device_name]
+    observed_states: list[str] = []
+    for entry, raw_uuid, _norm_uuid, names in matched:
+        entry_ids = [*([] if raw_uuid is None else [raw_uuid]), *names]
+        all_guard.extend(entry_ids)
+        observed_states.append(_entry_live_state(paths, backend, entry, entry_ids))
+
+    if "running" in observed_states:
+        agg_state = "running"
+    elif "frozen" in observed_states:
+        agg_state = "frozen"
+    elif "standby" in observed_states:
+        agg_state = "standby"
+    else:
+        agg_state = "cold"
+
+    return _LiveDeviceProbe(
+        live_state=agg_state,
+        entry=matched[0][0],
+        persistent_aliases=(device_name,),
+        guard_aliases=_merge_aliases(all_guard, backend=backend, preserve_primary=device_name),
+        canonical_uuid=None,
+        ambiguous_display_name=True,
+        ambiguous_names=ambiguous_names,
+    )
 
 
 def _interpret_driver_outcome(
@@ -1136,33 +1379,87 @@ def _normalize_simlock_resource_key(resource: str) -> str:
     return _normalize_alias_key(resource)
 
 
-def _find_active_simlock_lease(
-    paths: SimboxPaths,
-    *,
-    aliases: Iterable[str],
-    backend: BackendKind,
-    now: datetime,
-) -> SimlockLease | None:
-    """Return an active non-expired ``simlock`` lease matching any alias or ``backend:alias``."""
-    candidate_keys: set[str] = set()
-    for alias in aliases:
-        if not isinstance(alias, str) or not alias:
-            continue
-        norm = _normalize_alias_key(alias)
-        candidate_keys.add(norm)
-        candidate_keys.add(f"{backend.value}:{norm}")
-    if not candidate_keys:
-        return None
-    leases = list_simlock_leases(paths=paths)
-    for lease in leases:
+def _list_active_simlock_leases(paths: SimboxPaths, *, now: datetime) -> tuple[SimlockLease, ...]:
+    """Return all active, non-expired ``simlock`` leases on ``paths``."""
+    active: list[SimlockLease] = []
+    for lease in list_simlock_leases(paths=paths):
         if lease.expired or not lease.active:
             continue
         exp = _parse_iso_utc(lease.expires_at)
         if exp is not None and exp <= now:
             continue
+        active.append(lease)
+    return tuple(active)
+
+
+def _find_active_simlock_leases(
+    paths: SimboxPaths,
+    *,
+    aliases: Iterable[str],
+    backend: BackendKind,
+    now: datetime,
+    active_leases: Sequence[SimlockLease] | None = None,
+) -> tuple[SimlockLease, ...]:
+    """Return ALL active non-expired ``simlock`` leases matching any alias or ``backend:alias``."""
+    candidate_keys: set[str] = set()
+    for alias in aliases:
+        if not isinstance(alias, str) or not alias:
+            continue
+        if backend is BackendKind.ANDROID and _is_android_transient_serial(alias):
+            continue
+        norm = _normalize_alias_key(alias)
+        candidate_keys.add(norm)
+        candidate_keys.add(f"{backend.value}:{norm}")
+    if not candidate_keys:
+        return ()
+    leases = (
+        active_leases if active_leases is not None else _list_active_simlock_leases(paths, now=now)
+    )
+    matched: list[SimlockLease] = []
+    for lease in leases:
         if _normalize_simlock_resource_key(lease.resource) in candidate_keys:
-            return lease
-    return None
+            matched.append(lease)
+    return tuple(matched)
+
+
+def _cool_guard_slug_resources(aliases: Iterable[str], *, backend: BackendKind) -> tuple[str, ...]:
+    """Return sorted deduplicated valid fabric slugs for built-in simlock cool guarding."""
+    slugs: list[str] = []
+    seen_exact: set[str] = set()
+    for alias in aliases:
+        if not isinstance(alias, str) or not alias:
+            continue
+        if backend is BackendKind.ANDROID and _is_android_transient_serial(alias):
+            continue
+        try:
+            clean = validate_fabric_slug(alias, "resource")
+        except FabricError:
+            continue
+        candidates = (
+            (clean, clean.lower()) if _is_uuid(clean) and clean.lower() != clean else (clean,)
+        )
+        for cand in candidates:
+            if cand not in seen_exact:
+                seen_exact.add(cand)
+                slugs.append(cand)
+    return tuple(sorted(slugs))
+
+
+def _release_cool_simlock_guards(
+    paths: SimboxPaths,
+    guards: Sequence[SimlockLease],
+    owner: str,
+) -> None:
+    """Release built-in simlock cooling guard leases cleanly without masking primary errors."""
+    for lease in reversed(guards):
+        with contextlib.suppress(SimboxError, OSError):
+            release_simlock_lease(
+                paths,
+                lease.resource,
+                lease_id=lease.lease_id,
+                owner=owner,
+                prefer_builtin=True,
+            )
 
 
 def _physical_ios_refusal(
@@ -1232,42 +1529,148 @@ def _busy_pending_refusal(
     )
 
 
-def _check_cool_backend_policy(
+def _select_cool_operation(
     backend: BackendKind,
     *,
-    allow_stop: bool,
     driver: Any | None,
+    is_default_builtin: bool,
+    allow_stop: bool,
     device_name: str,
-) -> tuple[bool, str, str, tuple[str, ...]]:
-    """Return ``(supported, transition, detail, warnings)`` shared by dry-run and real cool."""
-    if backend is BackendKind.EXTERNAL_INTEROP and not allow_stop:
-        warn = sanitize_warning(
-            f"Cooling {backend.value!r} requires allow_stop=True for {device_name!r}."
-        )
-        return (
-            False,
-            "unsupported",
-            f"Cooling is unsupported for backend {backend.value!r} without allow_stop=True.",
-            (warn,),
-        )
-    if (
-        backend is BackendKind.MAC_TART_VM
-        and not allow_stop
-        and driver is not None
-        and not callable(getattr(driver, "suspend_device", None))
-    ):
+) -> tuple[str, str, str, tuple[str, ...]]:
+    """Select the single authoritative cooling operation for BOTH dry-run and real dispatch.
+
+    Returns ``(op_kind, predicted_state, refusal_detail, refusal_warnings)``.
+    ``op_kind`` is one of ``"freeze"``, ``"turbo_freeze"``, ``"standby"``,
+    ``"vm_manager_standby"``, ``"stop_standby"``, ``"suspend"``, ``"stop"``,
+    ``"keep_warm"``, ``"missing_driver"``, ``"noop_no_suspend"``, ``"unsupported"``.
+    """
+    if backend is BackendKind.EXTERNAL_INTEROP:
+        if not allow_stop:
+            warn = sanitize_warning(
+                f"Cooling {backend.value!r} requires allow_stop=True for {device_name!r}."
+            )
+            return (
+                "unsupported",
+                "cold",
+                f"Cooling is unsupported for backend {backend.value!r} without allow_stop=True.",
+                (warn,),
+            )
+        if driver is None:
+            warn = sanitize_warning(f"No driver registered for backend {backend.value!r}.")
+            return (
+                "missing_driver",
+                "cold",
+                f"Cannot cool {device_name!r}: no driver available for backend {backend.value!r}.",
+                (warn,),
+            )
+        return "stop", "cold", "", ()
+
+    if backend is BackendKind.MAC_NATIVE:
+        if not allow_stop:
+            return "keep_warm", "warm", "", ()
+        if driver is None:
+            warn = sanitize_warning(f"No driver registered for backend {backend.value!r}.")
+            return (
+                "missing_driver",
+                "cold",
+                f"Cannot cool {device_name!r}: no driver available for backend {backend.value!r}.",
+                (warn,),
+            )
+        return "stop", "cold", "", ()
+
+    if backend is BackendKind.ANDROID:
+        if driver is None:
+            warn = sanitize_warning(f"No driver registered for backend {backend.value!r}.")
+            return (
+                "missing_driver",
+                "cold",
+                f"Cannot cool {device_name!r}: no driver available for backend {backend.value!r}.",
+                (warn,),
+            )
+        return "stop", "cold", "", ()
+
+    if backend is BackendKind.MAC_TART_VM:
+        if driver is None:
+            if allow_stop:
+                return "missing_driver", "cold", "", ()
+            warn = sanitize_warning(f"No driver registered for backend {backend.value!r}.")
+            return (
+                "missing_driver",
+                "cold",
+                f"Cannot cool {device_name!r}: no driver available for backend {backend.value!r}.",
+                (warn,),
+            )
+        if callable(getattr(driver, "suspend_device", None)):
+            return "suspend", "standby", "", ()
+        if allow_stop:
+            return "stop", "cold", "", ()
         warn = sanitize_warning(
             f"mac-tart-vm driver does not expose suspend_device for {device_name!r}; "
             "pass allow_stop=True to stop instead."
         )
         return (
-            False,
-            "noop",
+            "noop_no_suspend",
+            "cold",
             f"Cannot suspend Tart VM {device_name!r}: driver does not expose suspend_device "
             "(pass allow_stop=True to stop).",
             (warn,),
         )
-    return True, "ok", "", ()
+
+    if backend is BackendKind.LINUX_X86SIM:
+        if driver is None:
+            warn = sanitize_warning(f"No driver registered for backend {backend.value!r}.")
+            return (
+                "missing_driver",
+                "cold",
+                f"Cannot cool {device_name!r}: no driver available for backend {backend.value!r}.",
+                (warn,),
+            )
+        if callable(getattr(driver, "freeze_device", None)):
+            return "freeze", "frozen", "", ()
+        if is_default_builtin or isinstance(driver, LinuxX86SimDriver):
+            return "turbo_freeze", "frozen", "", ()
+        if allow_stop and callable(getattr(driver, "stop_device", None)):
+            return "stop", "cold", "", ()
+        warn = sanitize_warning(f"x86sim driver does not expose freeze_device for {device_name!r}.")
+        return (
+            "unsupported",
+            "cold",
+            f"Cannot freeze x86sim device {device_name!r}: driver does not expose freeze_device.",
+            (warn,),
+        )
+
+    if backend is BackendKind.LINUX_KVM_VM:
+        if driver is None:
+            warn = sanitize_warning(f"No driver registered for backend {backend.value!r}.")
+            return (
+                "missing_driver",
+                "cold",
+                f"Cannot cool {device_name!r}: no driver available for backend {backend.value!r}.",
+                (warn,),
+            )
+        if callable(getattr(driver, "standby_device", None)):
+            return "standby", "standby", "", ()
+        if is_default_builtin and isinstance(driver, LinuxKvmVmDriver):
+            return "vm_manager_standby", "standby", "", ()
+        stop_fn = getattr(driver, "stop_device", None)
+        if callable(stop_fn) and _callable_accepts_kwarg(stop_fn, "standby"):
+            return "stop_standby", "standby", "", ()
+        if allow_stop and callable(stop_fn):
+            return "stop", "cold", "", ()
+        warn = sanitize_warning(
+            f"KVM driver does not expose standby_device for {device_name!r}; pass allow_stop=True "
+            "to stop instead."
+        )
+        return (
+            "unsupported",
+            "cold",
+            f"Cannot place KVM VM {device_name!r} into standby: driver does not expose "
+            "standby_device (pass allow_stop=True to stop).",
+            (warn,),
+        )
+
+    warn = sanitize_warning(f"Cooling is unsupported for backend {backend.value!r}.")
+    return "unsupported", "cold", f"Cooling is unsupported for backend {backend.value!r}", (warn,)
 
 
 # ---------------------------------------------------------------------------
@@ -1292,9 +1695,7 @@ def _execute_backend_warm(
     if backend is BackendKind.LINUX_X86SIM:
         live_state = pre_probed_live_state
         if live_state is None:
-            live_state, _entry, _aliases = _resolve_live_entry_and_aliases(
-                paths, backend, device_name, driver
-            )
+            live_state = _probe_live_device(paths, backend, device_name, driver).live_state
         if live_state == "frozen":
             thaw_fn = getattr(driver, "thaw_device", None)
             if callable(thaw_fn):
@@ -1344,9 +1745,7 @@ def _execute_backend_warm(
     if backend is BackendKind.LINUX_KVM_VM:
         live_state = pre_probed_live_state
         if live_state is None:
-            live_state, _entry, _aliases = _resolve_live_entry_and_aliases(
-                paths, backend, device_name, driver
-            )
+            live_state = _probe_live_device(paths, backend, device_name, driver).live_state
         if live_state == "standby":
             wake_fn = getattr(driver, "wake_device", None)
             if callable(wake_fn):
@@ -1452,239 +1851,113 @@ def _execute_backend_warm(
 def _execute_backend_cool(
     paths: SimboxPaths,
     *,
+    op_kind: str,
     backend: BackendKind,
     device_name: str,
     driver: Any,
-    is_default_builtin: bool,
-    allow_stop: bool,
     previous_state: str,
 ) -> tuple[bool, str, str, str, tuple[str, ...], dict[str, Any]]:
-    """Run backend-specific cool dispatch.
+    """Execute the pre-selected backend cooling operation.
 
     Returns ``(ok, final_state, transition, detail, warnings, data)``.
     """
-    if backend is BackendKind.LINUX_X86SIM:
-        freeze_fn = getattr(driver, "freeze_device", None)
-        if callable(freeze_fn):
-            raw = freeze_fn(device_name)
-            ok, detail, data = _interpret_driver_outcome(
-                raw,
-                default_ok_detail=f"Frozen x86sim device {device_name!r}",
-                default_fail_detail=f"Failed to freeze x86sim device {device_name!r}",
-            )
-            return (
-                ok,
-                ("frozen" if ok else previous_state),
-                ("frozen" if ok else "failed"),
-                detail,
-                (),
-                data,
-            )
-        if is_default_builtin or isinstance(driver, LinuxX86SimDriver):
-            record = NativeTurboClient(paths=paths).freeze_device(device_name)
-            return (
-                True,
-                "frozen",
-                "frozen",
-                f"Frozen x86sim device {device_name!r} via {record.method}",
-                (),
-                {"record": sanitize_json_data(record.to_dict())},
-            )
-        if allow_stop and callable(getattr(driver, "stop_device", None)):
-            raw = driver.stop_device(device_name)
-            ok, detail, data = _interpret_driver_outcome(
-                raw,
-                default_ok_detail=f"Stopped x86sim device {device_name!r}",
-                default_fail_detail=f"Failed to stop x86sim device {device_name!r}",
-            )
-            return (
-                ok,
-                ("cold" if ok else previous_state),
-                ("stopped" if ok else "failed"),
-                detail,
-                (),
-                data,
-            )
-        warn = sanitize_warning(f"x86sim driver does not expose freeze_device for {device_name!r}.")
-        return (
-            False,
-            previous_state,
-            "unsupported",
-            f"Cannot freeze x86sim device {device_name!r}: driver does not expose freeze_device.",
-            (warn,),
-            {},
-        )
-
-    if backend is BackendKind.LINUX_KVM_VM:
-        standby_fn = getattr(driver, "standby_device", None)
-        if callable(standby_fn):
-            raw = standby_fn(device_name)
-            ok, detail, data = _interpret_driver_outcome(
-                raw,
-                default_ok_detail=f"Placed KVM VM {device_name!r} into QMP standby",
-                default_fail_detail=f"Failed to place KVM VM {device_name!r} into QMP standby",
-            )
-            return (
-                ok,
-                ("standby" if ok else previous_state),
-                ("standby" if ok else "failed"),
-                detail,
-                (),
-                data,
-            )
-        if is_default_builtin and isinstance(driver, LinuxKvmVmDriver):
-            res = VmManager(paths).standby_vm(device_name)
-            return (
-                True,
-                "standby",
-                "standby",
-                f"Placed KVM VM {device_name!r} into QMP standby "
-                f"(status={res.get('status', 'paused')})",
-                (),
-                {"result": sanitize_json_data(dict(res))},
-            )
-        stop_fn = getattr(driver, "stop_device", None)
-        if callable(stop_fn) and _callable_accepts_kwarg(stop_fn, "standby"):
-            raw = stop_fn(device_name, standby=True)
-            ok, detail, data = _interpret_driver_outcome(
-                raw,
-                default_ok_detail=f"Placed KVM VM {device_name!r} into QMP standby",
-                default_fail_detail=f"Failed to place KVM VM {device_name!r} into QMP standby",
-            )
-            return (
-                ok,
-                ("standby" if ok else previous_state),
-                ("standby" if ok else "failed"),
-                detail,
-                (),
-                data,
-            )
-        if allow_stop and callable(stop_fn):
-            raw = stop_fn(device_name)
-            ok, detail, data = _interpret_driver_outcome(
-                raw,
-                default_ok_detail=f"Stopped KVM VM {device_name!r}",
-                default_fail_detail=f"Failed to stop KVM VM {device_name!r}",
-            )
-            return (
-                ok,
-                ("cold" if ok else previous_state),
-                ("stopped" if ok else "failed"),
-                detail,
-                (),
-                data,
-            )
-        warn = sanitize_warning(
-            f"KVM driver does not expose standby_device for {device_name!r}; pass allow_stop=True "
-            "to stop instead."
-        )
-        return (
-            False,
-            previous_state,
-            "unsupported",
-            f"Cannot place KVM VM {device_name!r} into standby: driver does not expose "
-            "standby_device (pass allow_stop=True to stop).",
-            (warn,),
-            {},
-        )
-
-    if backend is BackendKind.MAC_NATIVE:
-        if not allow_stop:
-            kept_state = previous_state if previous_state in {"warm", "cold"} else "cold"
-            return (
-                True,
-                kept_state,
-                "noop",
-                f"Keeping mac-native simulator {device_name!r} pre-booted warm "
-                "(pass allow_stop=True to shut down).",
-                (),
-                {"kept_warm": kept_state == "warm", "allow_stop": False},
-            )
-        raw = driver.stop_device(device_name)
+    if op_kind == "freeze":
+        raw = driver.freeze_device(device_name)
         ok, detail, data = _interpret_driver_outcome(
             raw,
-            default_ok_detail=f"Stopped mac-native simulator {device_name!r}",
-            default_fail_detail=f"Failed to stop mac-native simulator {device_name!r}",
+            default_ok_detail=f"Frozen x86sim device {device_name!r}",
+            default_fail_detail=f"Failed to freeze x86sim device {device_name!r}",
         )
         return (
             ok,
-            ("cold" if ok else previous_state),
-            ("stopped" if ok else "failed"),
+            ("frozen" if ok else previous_state),
+            ("frozen" if ok else "failed"),
             detail,
             (),
             data,
         )
 
-    if backend is BackendKind.ANDROID:
-        raw = driver.stop_device(device_name)
+    if op_kind == "turbo_freeze":
+        record = NativeTurboClient(paths=paths).freeze_device(device_name)
+        return (
+            True,
+            "frozen",
+            "frozen",
+            f"Frozen x86sim device {device_name!r} via {record.method}",
+            (),
+            {"record": sanitize_json_data(record.to_dict())},
+        )
+
+    if op_kind == "standby":
+        raw = driver.standby_device(device_name)
         ok, detail, data = _interpret_driver_outcome(
             raw,
-            default_ok_detail=(
-                f"Stopped Android emulator {device_name!r} (Quick Boot snapshot saved)"
-            ),
-            default_fail_detail=f"Failed to stop Android emulator {device_name!r}",
+            default_ok_detail=f"Placed KVM VM {device_name!r} into QMP standby",
+            default_fail_detail=f"Failed to place KVM VM {device_name!r} into QMP standby",
         )
         return (
             ok,
-            ("cold" if ok else previous_state),
-            ("stopped" if ok else "failed"),
+            ("standby" if ok else previous_state),
+            ("standby" if ok else "failed"),
             detail,
             (),
             data,
         )
 
-    if backend is BackendKind.MAC_TART_VM:
-        suspend_fn = getattr(driver, "suspend_device", None)
-        if callable(suspend_fn):
-            raw = suspend_fn(device_name)
-            ok, detail, data = _interpret_driver_outcome(
-                raw,
-                default_ok_detail=f"Suspended Tart VM {device_name!r}",
-                default_fail_detail=f"Failed to suspend Tart VM {device_name!r}",
-            )
-            return (
-                ok,
-                ("standby" if ok else previous_state),
-                ("standby" if ok else "failed"),
-                detail,
-                (),
-                data,
-            )
-        if allow_stop:
-            raw = driver.stop_device(device_name)
-            ok, detail, data = _interpret_driver_outcome(
-                raw,
-                default_ok_detail=f"Stopped Tart VM {device_name!r}",
-                default_fail_detail=f"Failed to stop Tart VM {device_name!r}",
-            )
-            return (
-                ok,
-                ("cold" if ok else previous_state),
-                ("stopped" if ok else "failed"),
-                detail,
-                (),
-                data,
-            )
-        warn = sanitize_warning(
-            f"mac-tart-vm driver does not expose suspend_device for {device_name!r}; "
-            "pass allow_stop=True to stop instead."
-        )
+    if op_kind == "vm_manager_standby":
+        res = VmManager(paths).standby_vm(device_name)
         return (
-            False,
-            previous_state,
-            "noop",
-            f"Cannot suspend Tart VM {device_name!r}: driver does not expose suspend_device "
-            "(pass allow_stop=True to stop).",
-            (warn,),
-            {"allow_stop": False},
+            True,
+            "standby",
+            "standby",
+            f"Placed KVM VM {device_name!r} into QMP standby "
+            f"(status={res.get('status', 'paused')})",
+            (),
+            {"result": sanitize_json_data(dict(res))},
         )
 
-    if backend is BackendKind.EXTERNAL_INTEROP and allow_stop:
-        raw = driver.stop_device(device_name)
+    if op_kind == "stop_standby":
+        raw = driver.stop_device(device_name, standby=True)
         ok, detail, data = _interpret_driver_outcome(
             raw,
-            default_ok_detail=f"Stopped external device {device_name!r}",
-            default_fail_detail=f"Failed to stop external device {device_name!r}",
+            default_ok_detail=f"Placed KVM VM {device_name!r} into QMP standby",
+            default_fail_detail=f"Failed to place KVM VM {device_name!r} into QMP standby",
+        )
+        return (
+            ok,
+            ("standby" if ok else previous_state),
+            ("standby" if ok else "failed"),
+            detail,
+            (),
+            data,
+        )
+
+    if op_kind == "suspend":
+        raw = driver.suspend_device(device_name)
+        ok, detail, data = _interpret_driver_outcome(
+            raw,
+            default_ok_detail=f"Suspended Tart VM {device_name!r}",
+            default_fail_detail=f"Failed to suspend Tart VM {device_name!r}",
+        )
+        return (
+            ok,
+            ("standby" if ok else previous_state),
+            ("standby" if ok else "failed"),
+            detail,
+            (),
+            data,
+        )
+
+    if op_kind == "stop":
+        raw = driver.stop_device(device_name)
+        if backend is BackendKind.ANDROID:
+            ok_msg = f"Stopped Android emulator {device_name!r} (Quick Boot snapshot saved)"
+        else:
+            ok_msg = f"Stopped {backend.value} device {device_name!r}"
+        ok, detail, data = _interpret_driver_outcome(
+            raw,
+            default_ok_detail=ok_msg,
+            default_fail_detail=f"Failed to stop {backend.value} device {device_name!r}",
         )
         return (
             ok,
@@ -1711,6 +1984,239 @@ def _execute_backend_cool(
 # ---------------------------------------------------------------------------
 
 
+def _check_simlock_for_owner(
+    paths: SimboxPaths,
+    *,
+    action: str,
+    slot_id: str,
+    device_name: str,
+    backend: BackendKind,
+    owner: str,
+    aliases: Iterable[str],
+    previous_state: str,
+    existing: WarmPoolSlot | None,
+    now: datetime,
+    started: float,
+    active_leases: Sequence[SimlockLease] | None = None,
+) -> tuple[bool, WarmPoolActionResult | None]:
+    """Fail closed if ANY active simlock lease across ALL aliases belongs to a foreign owner."""
+    try:
+        matching_leases = _find_active_simlock_leases(
+            paths,
+            aliases=aliases,
+            backend=backend,
+            now=now,
+            active_leases=active_leases,
+        )
+    except (SimboxError, OSError) as exc:
+        warn = sanitize_warning(f"Failed to verify simlock leases for {device_name!r}: {exc}")
+        return (
+            True,
+            WarmPoolActionResult(
+                ok=False,
+                action=action,
+                slot_id=slot_id,
+                device_name=device_name,
+                backend=backend,
+                state=previous_state,
+                previous_state=previous_state,
+                transition="refused_simlock",
+                detail=sanitize_detail(
+                    f"Cannot {action} {device_name!r}: failed to verify simlock leases ({exc})."
+                ),
+                slot=existing,
+                duration_ms=_duration_ms(started),
+                warnings=(warn,),
+                data={"error_type": type(exc).__name__},
+            ),
+        )
+
+    # Astra P1 #5: Inspect ALL matching active simlock leases across ALL aliases; NEVER
+    # short-circuit on a same-owner match that could mask a foreign lease on another alias.
+    foreign_lease = next((lease for lease in matching_leases if lease.owner != owner), None)
+    if foreign_lease is not None:
+        warn = sanitize_warning(
+            f"Device {device_name!r} is leased in simlock by {foreign_lease.owner!r} "
+            f"(resource={foreign_lease.resource!r})."
+        )
+        return (
+            True,
+            WarmPoolActionResult(
+                ok=False,
+                action=action,
+                slot_id=slot_id,
+                device_name=device_name,
+                backend=backend,
+                state="leased",
+                previous_state=previous_state,
+                transition="refused_simlock",
+                detail=sanitize_detail(
+                    f"Cannot {action} {device_name!r}: held by active simlock lease "
+                    f"{foreign_lease.lease_id!r} (resource={foreign_lease.resource!r}, "
+                    f"owner={foreign_lease.owner!r}, expires_at={foreign_lease.expires_at!r})."
+                ),
+                slot=existing,
+                duration_ms=_duration_ms(started),
+                warnings=(warn,),
+                data={
+                    "simlock_lease": foreign_lease.to_dict(),
+                    "matching_simlock_leases": [lease.to_dict() for lease in matching_leases],
+                },
+            ),
+        )
+    return False, None
+
+
+def _fail_closed_on_probe_error(
+    paths: SimboxPaths,
+    snapshot: WarmPoolSnapshot,
+    *,
+    action: str,
+    clean_name: str,
+    clean_backend: BackendKind,
+    owner: str | None,
+    existing: WarmPoolSlot | None,
+    probe_error: str | None,
+    now: datetime,
+    started: float,
+) -> WarmPoolActionResult | None:
+    """Fail closed when list_devices() failed while unresolved leases exist on alias backends."""
+    if probe_error is None or clean_backend not in _ALIAS_CAPABLE_BACKENDS:
+        return None
+
+    direct_uuid = _extract_uuid(clean_name) or (
+        existing.canonical_uuid() if existing is not None else None
+    )
+    target_id = (
+        existing.slot_id if existing is not None else canonical_slot_id(clean_backend, clean_name)
+    )
+    target_dev = existing.device_name if existing is not None else clean_name
+    prev_state = existing.state if existing is not None else "cold"
+
+    # Check if any active simlock lease (any owner on cool; foreign owner on acquire/warm)
+    # exists on the host whose alias identity cannot be ruled out because list_devices() failed.
+    try:
+        all_simlocks = _list_active_simlock_leases(paths, now=now)
+    except (SimboxError, OSError) as exc:
+        warn = sanitize_warning(
+            f"Cannot verify alias safety for {clean_name!r}: list_devices() failed and "
+            f"simlock inspection failed ({exc})."
+        )
+        return WarmPoolActionResult(
+            ok=False,
+            action=action,
+            slot_id=target_id,
+            device_name=target_dev,
+            backend=clean_backend,
+            state="leased" if prev_state == "leased" else prev_state,
+            previous_state=prev_state,
+            transition="refused_simlock",
+            detail=sanitize_detail(
+                f"Refusing to {action} {clean_name!r}: device alias probe failed ({probe_error}) "
+                f"and simlock verification failed ({exc})."
+            ),
+            slot=existing,
+            duration_ms=_duration_ms(started),
+            warnings=(warn,),
+            data={"probe_error": probe_error},
+        )
+
+    risky_simlocks = (
+        all_simlocks
+        if action == "cool"
+        else tuple(lease for lease in all_simlocks if owner is not None and lease.owner != owner)
+    )
+    if risky_simlocks:
+        warn = sanitize_warning(
+            f"Refusing to {action} {clean_name!r}: driver.list_devices() failed while active "
+            "simlock lease(s) exist; cannot verify device aliases."
+        )
+        return WarmPoolActionResult(
+            ok=False,
+            action=action,
+            slot_id=target_id,
+            device_name=target_dev,
+            backend=clean_backend,
+            state="leased",
+            previous_state=prev_state,
+            transition="refused_simlock",
+            detail=sanitize_detail(
+                f"Refusing to {action} {clean_name!r}: live device alias discovery failed "
+                f"({probe_error}) while {len(risky_simlocks)} active simlock lease(s) exist."
+            ),
+            slot=existing,
+            duration_ms=_duration_ms(started),
+            warnings=(warn,),
+            data={
+                "probe_error": probe_error,
+                "active_simlock_count": len(risky_simlocks),
+            },
+        )
+
+    # Also fail closed if another warm-pool slot for this backend is actively leased and might
+    # be an alias of clean_name (skip slots proven distinct by a different canonical UUID).
+    for slot in snapshot.slots:
+        if slot.backend is not clean_backend:
+            continue
+        if existing is not None and slot.slot_id == existing.slot_id:
+            continue
+        slot_uuid = slot.canonical_uuid()
+        if direct_uuid is not None and slot_uuid is not None and direct_uuid != slot_uuid:
+            continue
+        if action == "cool" and slot.is_protected_from_cooling(now=now):
+            warn = sanitize_warning(
+                f"Refusing to cool {clean_name!r}: driver.list_devices() failed while leased "
+                f"slot {slot.slot_id!r} exists on {clean_backend.value}."
+            )
+            return WarmPoolActionResult(
+                ok=False,
+                action="cool",
+                slot_id=target_id,
+                device_name=target_dev,
+                backend=clean_backend,
+                state="leased",
+                previous_state=prev_state,
+                transition="refused_leased",
+                detail=sanitize_detail(
+                    f"Refusing to cool {clean_name!r}: live device alias discovery failed "
+                    f"({probe_error}) while leased slot {slot.slot_id!r} exists."
+                ),
+                slot=existing,
+                duration_ms=_duration_ms(started),
+                warnings=(warn,),
+                data={"probe_error": probe_error, "conflicting_slot": slot.slot_id},
+            )
+        if (
+            action != "cool"
+            and owner is not None
+            and slot.is_actively_leased(now=now)
+            and slot.lease_owner != owner
+        ):
+            warn = sanitize_warning(
+                f"Refusing to {action} {clean_name!r}: driver.list_devices() failed while "
+                f"foreign leased slot {slot.slot_id!r} exists."
+            )
+            return WarmPoolActionResult(
+                ok=False,
+                action=action,
+                slot_id=target_id,
+                device_name=target_dev,
+                backend=clean_backend,
+                state="leased",
+                previous_state=prev_state,
+                transition="refused_leased",
+                detail=sanitize_detail(
+                    f"Refusing to {action} {clean_name!r}: live device alias discovery failed "
+                    f"({probe_error}) while foreign leased slot {slot.slot_id!r} exists."
+                ),
+                slot=existing,
+                duration_ms=_duration_ms(started),
+                warnings=(warn,),
+                data={"probe_error": probe_error, "conflicting_slot": slot.slot_id},
+            )
+    return None
+
+
 def _evaluate_warm_or_acquire_locked(
     clean_paths: SimboxPaths,
     snapshot: WarmPoolSnapshot,
@@ -1724,35 +2230,61 @@ def _evaluate_warm_or_acquire_locked(
     clean_reentrant: bool,
     clean_auto_warm: bool,
     clean_dry_run: bool,
-    candidate_aliases: tuple[str, ...],
+    persistent_aliases: tuple[str, ...],
+    guard_aliases: tuple[str, ...],
+    target_uuid: str | None,
+    allow_fast_grant: bool,
+    has_driver: bool,
     started: float,
-) -> tuple[WarmPoolActionResult | None, WarmPoolSlot | None, tuple[str, ...]]:
+    ambiguous_names: frozenset[str] = frozenset(),
+) -> tuple[WarmPoolActionResult | None, WarmPoolSlot | None, tuple[str, ...], tuple[str, ...]]:
     """Evaluate admission/fast-path under lock.
 
-    Returns ``(immediate_result, matched_slot, all_aliases)``. When ``immediate_result``
-    is ``None``, the caller should proceed to reserve and execute warming.
+    Returns ``(immediate_result, matched_slot, merged_persistent_aliases, merged_guard_aliases)``.
+    When ``immediate_result`` is ``None``, the caller proceeds to inventory probe / reservation.
     """
-    now = datetime.now(UTC)
-    matched_slots = _find_matching_slots(snapshot, clean_backend, candidate_aliases)
+    check_now = datetime.now(UTC)
+    matched_slots = _find_matching_slots(
+        snapshot,
+        clean_backend,
+        guard_aliases,
+        target_uuid=target_uuid,
+    )
     primary_slot = matched_slots[0] if matched_slots else None
-    all_aliases = _merge_aliases(
-        candidate_aliases,
+    merged_persistent = _merge_aliases(
+        persistent_aliases,
+        *(
+            slot.all_aliases()
+            for slot in matched_slots
+            if not (target_uuid is None and len(matched_slots) > 1)
+        ),
+        backend=clean_backend,
+        preserve_primary=primary_slot.device_name if primary_slot is not None else clean_name,
+        exclude_keys=ambiguous_names,
+    )
+    merged_guard = _merge_aliases(
+        guard_aliases,
+        merged_persistent,
         *(slot.all_aliases() for slot in matched_slots),
+        backend=clean_backend,
+        preserve_primary=primary_slot.device_name if primary_slot is not None else clean_name,
     )
 
-    # 1. Reject if any alias-matched slot currently has a live in-flight operation.
+    # 1. Reject if ANY alias-matched slot currently has a live in-flight operation.
     for slot in matched_slots:
         if slot.pending_op is not None and _is_pending_op_owner_alive(slot):
             return (
                 _busy_pending_refusal(action=action, slot=slot, started=started),
                 slot,
-                all_aliases,
+                merged_persistent,
+                merged_guard,
             )
 
-    # 2. Enforce warm-pool lease exclusivity when caller requests a lease.
+    # 2. Check EVERY matching slot for lease conflicts BEFORE any renewal (CodeRabbit 1813).
+    renewable_slots: list[WarmPoolSlot] = []
     if clean_owner is not None:
         for slot in matched_slots:
-            if not slot.is_actively_leased(now=now):
+            if not slot.is_actively_leased(now=check_now):
                 continue
             if slot.lease_owner != clean_owner:
                 warn = sanitize_warning(
@@ -1779,7 +2311,8 @@ def _evaluate_warm_or_acquire_locked(
                         data={"lease_owner": slot.lease_owner, "lease_id": slot.lease_id},
                     ),
                     slot,
-                    all_aliases,
+                    merged_persistent,
+                    merged_guard,
                 )
             if not clean_reentrant:
                 warn = sanitize_warning(
@@ -1807,37 +2340,98 @@ def _evaluate_warm_or_acquire_locked(
                         data={"lease_owner": slot.lease_owner, "lease_id": slot.lease_id},
                     ),
                     slot,
-                    all_aliases,
+                    merged_persistent,
+                    merged_guard,
                 )
-            # Same-owner reentrant renewal on acquire_warm_slot (check simlock first).
-            if action == "acquire" and clean_ttl is not None:
-                simlock_err, simlock_res = _check_simlock_for_owner(
-                    clean_paths,
+            renewable_slots.append(slot)
+
+        # 3. Check ALL active simlock leases across ALL guard aliases (Astra P1 #5 & #6).
+        target_name = primary_slot.device_name if primary_slot is not None else clean_name
+        target_slot_id = (
+            primary_slot.slot_id
+            if primary_slot is not None
+            else canonical_slot_id(clean_backend, clean_name)
+        )
+        prev_st = primary_slot.state if primary_slot is not None else "cold"
+        try:
+            all_active_simlocks = _list_active_simlock_leases(clean_paths, now=check_now)
+        except (SimboxError, OSError) as exc:
+            warn = sanitize_warning(f"Failed to verify simlock leases for {target_name!r}: {exc}")
+            return (
+                WarmPoolActionResult(
+                    ok=False,
                     action=action,
-                    slot_id=slot.slot_id,
-                    device_name=slot.device_name,
+                    slot_id=target_slot_id,
+                    device_name=target_name,
                     backend=clean_backend,
-                    owner=clean_owner,
-                    aliases=all_aliases,
-                    previous_state=slot.state,
-                    existing=slot,
-                    now=now,
-                    started=started,
-                )
-                if simlock_err and simlock_res is not None:
-                    return simlock_res, slot, all_aliases
-                expires_at = _format_utc_iso(now + timedelta(seconds=clean_ttl))
+                    state=prev_st,
+                    previous_state=prev_st,
+                    transition="refused_simlock",
+                    detail=sanitize_detail(
+                        f"Cannot {action} {target_name!r}: failed to verify simlock leases ({exc})."
+                    ),
+                    slot=primary_slot,
+                    duration_ms=_duration_ms(started),
+                    warnings=(warn,),
+                    data={"error_type": type(exc).__name__},
+                ),
+                primary_slot,
+                merged_persistent,
+                merged_guard,
+            )
+
+        simlock_err, simlock_res = _check_simlock_for_owner(
+            clean_paths,
+            action=action,
+            slot_id=target_slot_id,
+            device_name=target_name,
+            backend=clean_backend,
+            owner=clean_owner,
+            aliases=merged_guard,
+            previous_state=prev_st,
+            existing=primary_slot,
+            now=check_now,
+            started=started,
+            active_leases=all_active_simlocks,
+        )
+        if simlock_err and simlock_res is not None:
+            return simlock_res, primary_slot, merged_persistent, merged_guard
+
+        # CodeRabbit 2119 + Astra #6: Defer fast-path grant/renewal if this alias-capable slot
+        # lacks a complete resolved identity OR active foreign simlocks / other backend slots exist
+        # that inventory lookup must resolve first (handles missing display names & renamed sims).
+        needs_inventory_before_grant = False
+        if not allow_fast_grant and has_driver and clean_backend in _ALIAS_CAPABLE_BACKENDS:
+            has_foreign_simlocks = any(lease.owner != clean_owner for lease in all_active_simlocks)
+            has_other_backend_slots = any(
+                s.backend is clean_backend
+                and (primary_slot is None or s.slot_id != primary_slot.slot_id)
+                for s in snapshot.slots
+            )
+            is_legacy_empty = primary_slot is None or not primary_slot.aliases
+            if has_foreign_simlocks or is_legacy_empty or has_other_backend_slots:
+                needs_inventory_before_grant = True
+
+        # 4. Same-owner reentrant renewal (only AFTER all matching slots & simlocks passed!).
+        if action == "acquire" and clean_reentrant and renewable_slots and clean_ttl is not None:
+            renew_slot = renewable_slots[0]
+            if renew_slot.state in {"leased", "warm"}:
+                if needs_inventory_before_grant:
+                    return None, primary_slot, merged_persistent, merged_guard
+                # CodeRabbit 1829 + Astra P2 New #3: Read fresh clock AFTER final simlock check!
+                grant_now = datetime.now(UTC)
+                expires_at = _format_utc_iso(grant_now + timedelta(seconds=clean_ttl))
                 renewed = replace(
-                    slot,
+                    renew_slot,
                     state="leased",
                     lease_owner=clean_owner,
-                    lease_id=slot.lease_id or f"wpl-{secrets.token_hex(8)}",
+                    lease_id=renew_slot.lease_id or f"wpl-{secrets.token_hex(8)}",
                     lease_expires_at=expires_at,
-                    updated_at=utc_now_iso(),
+                    updated_at=_format_utc_iso(grant_now),
                     last_error=None,
-                    revision=slot.revision + 1,
-                    lease_generation=slot.lease_generation + 1,
-                    aliases=all_aliases,
+                    revision=renew_slot.revision + 1,
+                    lease_generation=renew_slot.lease_generation + 1,
+                    aliases=merged_persistent,
                 )
                 if not clean_dry_run:
                     _save_snapshot_locked(clean_paths, _upsert_slot(snapshot, renewed))
@@ -1849,11 +2443,11 @@ def _evaluate_warm_or_acquire_locked(
                         device_name=renewed.device_name,
                         backend=clean_backend,
                         state="leased",
-                        previous_state=slot.state,
+                        previous_state=renew_slot.state,
                         transition="dry_run" if clean_dry_run else "renewed",
                         detail=(
-                            f"Renewed warm pool lease {renewed.lease_id} "
-                            f"for {renewed.device_name!r}"
+                            f"Renewed warm pool lease {renewed.lease_id} for "
+                            f"{renewed.device_name!r}"
                         ),
                         slot=renewed,
                         duration_ms=_duration_ms(started),
@@ -1864,189 +2458,99 @@ def _evaluate_warm_or_acquire_locked(
                         },
                     ),
                     renewed,
-                    all_aliases,
+                    merged_persistent,
+                    merged_guard,
                 )
 
-        # 3. Check active simlock leases across ALL known aliases (Astra P1 #5 & #6).
-        target_name = primary_slot.device_name if primary_slot is not None else clean_name
-        target_slot_id = (
-            primary_slot.slot_id
-            if primary_slot is not None
-            else canonical_slot_id(clean_backend, clean_name)
-        )
-        prev_st = primary_slot.state if primary_slot is not None else "cold"
-        simlock_err, simlock_res = _check_simlock_for_owner(
-            clean_paths,
-            action=action,
-            slot_id=target_slot_id,
-            device_name=target_name,
-            backend=clean_backend,
-            owner=clean_owner,
-            aliases=all_aliases,
-            previous_state=prev_st,
-            existing=primary_slot,
-            now=now,
-            started=started,
-        )
-        if simlock_err and simlock_res is not None:
-            return simlock_res, primary_slot, all_aliases
-
-    # 4. Direct acquire on an already-warm slot (clock read under lock!).
-    if action == "acquire" and clean_owner is not None and clean_ttl is not None:
-        if (
-            primary_slot is not None
-            and primary_slot.state == "warm"
-            and primary_slot.pending_op is None
-        ):
-            lease_id = f"wpl-{secrets.token_hex(8)}"
-            expires_at = _format_utc_iso(now + timedelta(seconds=clean_ttl))
-            leased_slot = WarmPoolSlot(
-                slot_id=primary_slot.slot_id,
-                device_name=primary_slot.device_name,
-                backend=clean_backend,
-                preset=clean_preset or primary_slot.preset,
-                state="leased",
-                lease_owner=clean_owner,
-                lease_id=lease_id,
-                lease_expires_at=expires_at,
-                pending_op=None,
-                updated_at=utc_now_iso(),
-                last_error=None,
-                revision=primary_slot.revision + 1,
-                lease_generation=primary_slot.lease_generation + 1,
-                aliases=all_aliases,
-            )
-            if not clean_dry_run:
-                _save_snapshot_locked(clean_paths, _upsert_slot(snapshot, leased_slot))
-            return (
-                WarmPoolActionResult(
-                    ok=True,
-                    action="acquire",
-                    slot_id=leased_slot.slot_id,
-                    device_name=leased_slot.device_name,
+        # 5. Direct acquire on an already-warm slot (with fresh post-simlock clock!).
+        if action == "acquire" and clean_ttl is not None:
+            if (
+                primary_slot is not None
+                and primary_slot.state == "warm"
+                and primary_slot.pending_op is None
+            ):
+                if needs_inventory_before_grant:
+                    return None, primary_slot, merged_persistent, merged_guard
+                # CodeRabbit 1902 + Astra P2 New #3: Read fresh clock AFTER final simlock check!
+                grant_now = datetime.now(UTC)
+                lease_id = f"wpl-{secrets.token_hex(8)}"
+                expires_at = _format_utc_iso(grant_now + timedelta(seconds=clean_ttl))
+                leased_slot = WarmPoolSlot(
+                    slot_id=primary_slot.slot_id,
+                    device_name=primary_slot.device_name,
                     backend=clean_backend,
+                    preset=clean_preset or primary_slot.preset,
                     state="leased",
-                    previous_state=primary_slot.state,
-                    transition="dry_run" if clean_dry_run else "acquired",
-                    detail=(
-                        f"Acquired warm slot {leased_slot.slot_id!r} for {clean_owner!r} "
-                        f"(lease_id={lease_id})"
+                    lease_owner=clean_owner,
+                    lease_id=lease_id,
+                    lease_expires_at=expires_at,
+                    pending_op=None,
+                    updated_at=_format_utc_iso(grant_now),
+                    last_error=None,
+                    revision=primary_slot.revision + 1,
+                    lease_generation=primary_slot.lease_generation + 1,
+                    aliases=merged_persistent,
+                )
+                if not clean_dry_run:
+                    _save_snapshot_locked(clean_paths, _upsert_slot(snapshot, leased_slot))
+                return (
+                    WarmPoolActionResult(
+                        ok=True,
+                        action="acquire",
+                        slot_id=leased_slot.slot_id,
+                        device_name=leased_slot.device_name,
+                        backend=clean_backend,
+                        state="leased",
+                        previous_state=primary_slot.state,
+                        transition="dry_run" if clean_dry_run else "acquired",
+                        detail=(
+                            f"Acquired warm slot {leased_slot.slot_id!r} for {clean_owner!r} "
+                            f"(lease_id={lease_id})"
+                        ),
+                        slot=leased_slot,
+                        duration_ms=_duration_ms(started),
+                        data={
+                            "lease_id": lease_id,
+                            "lease_expires_at": expires_at,
+                            "lease_generation": leased_slot.lease_generation,
+                        },
                     ),
-                    slot=leased_slot,
-                    duration_ms=_duration_ms(started),
-                    data={
-                        "lease_id": lease_id,
-                        "lease_expires_at": expires_at,
-                        "lease_generation": leased_slot.lease_generation,
-                    },
-                ),
-                leased_slot,
-                all_aliases,
-            )
-        if not clean_auto_warm:
-            prev_state = primary_slot.state if primary_slot is not None else "cold"
-            target_id = (
-                primary_slot.slot_id
-                if primary_slot is not None
-                else canonical_slot_id(clean_backend, clean_name)
-            )
-            target_dev = primary_slot.device_name if primary_slot is not None else clean_name
-            return (
-                WarmPoolActionResult(
-                    ok=False,
-                    action="acquire",
-                    slot_id=target_id,
-                    device_name=target_dev,
-                    backend=clean_backend,
-                    state=prev_state,
-                    previous_state=prev_state,
-                    transition="not_warm",
-                    detail=(
-                        f"Slot {target_id!r} is in state {prev_state!r}, not 'warm'. "
-                        "Warm it first or pass auto_warm=True."
+                    leased_slot,
+                    merged_persistent,
+                    merged_guard,
+                )
+            if not clean_auto_warm:
+                prev_state = primary_slot.state if primary_slot is not None else "cold"
+                target_id = (
+                    primary_slot.slot_id
+                    if primary_slot is not None
+                    else canonical_slot_id(clean_backend, clean_name)
+                )
+                target_dev = primary_slot.device_name if primary_slot is not None else clean_name
+                return (
+                    WarmPoolActionResult(
+                        ok=False,
+                        action="acquire",
+                        slot_id=target_id,
+                        device_name=target_dev,
+                        backend=clean_backend,
+                        state=prev_state,
+                        previous_state=prev_state,
+                        transition="not_warm",
+                        detail=(
+                            f"Slot {target_id!r} is in state {prev_state!r}, not 'warm'. "
+                            "Warm it first or pass auto_warm=True."
+                        ),
+                        slot=primary_slot,
+                        duration_ms=_duration_ms(started),
+                        data={"auto_warm": False},
                     ),
-                    slot=primary_slot,
-                    duration_ms=_duration_ms(started),
-                    data={"auto_warm": False},
-                ),
-                primary_slot,
-                all_aliases,
-            )
+                    primary_slot,
+                    merged_persistent,
+                    merged_guard,
+                )
 
-    return None, primary_slot, all_aliases
-
-
-def _check_simlock_for_owner(
-    paths: SimboxPaths,
-    *,
-    action: str,
-    slot_id: str,
-    device_name: str,
-    backend: BackendKind,
-    owner: str,
-    aliases: Iterable[str],
-    previous_state: str,
-    existing: WarmPoolSlot | None,
-    now: datetime,
-    started: float,
-) -> tuple[bool, WarmPoolActionResult | None]:
-    """Fail closed if a different owner holds an active simlock lease or inspection fails."""
-    try:
-        simlock_lease = _find_active_simlock_lease(
-            paths,
-            aliases=aliases,
-            backend=backend,
-            now=now,
-        )
-    except (SimboxError, OSError) as exc:
-        warn = sanitize_warning(f"Failed to verify simlock leases for {device_name!r}: {exc}")
-        return (
-            True,
-            WarmPoolActionResult(
-                ok=False,
-                action=action,
-                slot_id=slot_id,
-                device_name=device_name,
-                backend=backend,
-                state=previous_state,
-                previous_state=previous_state,
-                transition="refused_simlock",
-                detail=sanitize_detail(
-                    f"Cannot {action} {device_name!r}: failed to verify simlock leases ({exc})."
-                ),
-                slot=existing,
-                duration_ms=_duration_ms(started),
-                warnings=(warn,),
-                data={"error_type": type(exc).__name__},
-            ),
-        )
-    if simlock_lease is not None and simlock_lease.owner != owner:
-        warn = sanitize_warning(
-            f"Device {device_name!r} is leased in simlock by {simlock_lease.owner!r}."
-        )
-        return (
-            True,
-            WarmPoolActionResult(
-                ok=False,
-                action=action,
-                slot_id=slot_id,
-                device_name=device_name,
-                backend=backend,
-                state="leased",
-                previous_state=previous_state,
-                transition="refused_simlock",
-                detail=sanitize_detail(
-                    f"Cannot {action} {device_name!r}: held by active simlock lease "
-                    f"{simlock_lease.lease_id!r} (owner={simlock_lease.owner!r}, "
-                    f"expires_at={simlock_lease.expires_at!r})."
-                ),
-                slot=existing,
-                duration_ms=_duration_ms(started),
-                warnings=(warn,),
-                data={"simlock_lease": simlock_lease.to_dict()},
-            ),
-        )
-    return False, None
+    return None, primary_slot, merged_persistent, merged_guard
 
 
 def _warm_or_acquire_slot(
@@ -2099,12 +2603,13 @@ def _warm_or_acquire_slot(
         driver=driver,
         registry=registry,
     )
+    direct_uuid = _extract_uuid(clean_name) if clean_backend is not BackendKind.ANDROID else None
 
-    # Fast-path check under lock: handles already-warm acquire, reentrant renew, active lease
-    # rejection, busy pending_op rejection, and stored-alias matches with zero driver calls.
+    # Fast-path check under lock: handles early refusals and complete-identity direct acquire /
+    # renew with zero driver calls; defers incomplete-identity slots to live inventory lookup.
     with warm_pool_lock(clean_paths):
         initial_snap = _load_snapshot_locked(clean_paths)
-        fast_result, fast_slot, known_aliases = _evaluate_warm_or_acquire_locked(
+        fast_result, fast_slot, known_persistent, known_guard = _evaluate_warm_or_acquire_locked(
             clean_paths,
             initial_snap,
             action=action,
@@ -2116,13 +2621,19 @@ def _warm_or_acquire_slot(
             clean_reentrant=clean_reentrant,
             clean_auto_warm=clean_auto_warm,
             clean_dry_run=clean_dry_run,
-            candidate_aliases=(clean_name,),
+            persistent_aliases=(clean_name,),
+            guard_aliases=(clean_name,),
+            target_uuid=direct_uuid,
+            allow_fast_grant=False,
+            has_driver=resolved_driver is not None,
             started=started,
         )
         if fast_result is not None:
             return fast_result
         if clean_dry_run and not (
-            clean_owner is not None and resolved_driver is not None and fast_slot is None
+            clean_owner is not None
+            and resolved_driver is not None
+            and clean_backend in _ALIAS_CAPABLE_BACKENDS
         ):
             target_id = (
                 fast_slot.slot_id
@@ -2175,15 +2686,25 @@ def _warm_or_acquire_slot(
             data={"missing_driver": clean_backend.value},
         )
 
-    # Probe live aliases + live state OUTSIDE lock before reserving so name/UDID aliases are
-    # caught before mutating anything and flock is never held during driver I/O.
-    pre_live_state, _entry, live_aliases = _resolve_live_entry_and_aliases(
+    # Probe live inventory OUTSIDE lock to resolve aliases and live state safely.
+    probe = _probe_live_device(
         clean_paths,
         clean_backend,
         clean_name,
         resolved_driver,
+        match_aliases=known_persistent,
     )
-    combined_aliases = _merge_aliases(known_aliases, live_aliases)
+    combined_persistent = _merge_aliases(
+        probe.persistent_aliases,
+        backend=clean_backend,
+        preserve_primary=clean_name,
+    )
+    combined_guard = _merge_aliases(
+        known_guard,
+        probe.guard_aliases,
+        backend=clean_backend,
+        preserve_primary=clean_name,
+    )
 
     # Phase 1: Atomic check + exclusive slot reservation under ONE lock acquisition.
     my_op_id = f"wpop-{secrets.token_hex(8)}"
@@ -2195,26 +2716,57 @@ def _warm_or_acquire_slot(
     previous_state: str
     effective_preset: str | None
     reserved_lease_generation: int
+    reserved_had_prior_lease: bool
     reserved_lease_id: str | None
+    reserved_guard_aliases: tuple[str, ...]
 
     try:
         with warm_pool_lock(clean_paths):
             snapshot = _load_snapshot_locked(clean_paths)
-            # Re-evaluate admission atomically with all discovered aliases!
-            check_result, existing_slot, final_aliases = _evaluate_warm_or_acquire_locked(
+            # Astra P1 #6: Fail closed if list_devices() failed while active leases exist.
+            matched_pre = _find_matching_slots(
+                snapshot,
+                clean_backend,
+                combined_guard,
+                target_uuid=probe.canonical_uuid,
+            )
+            probe_refusal = _fail_closed_on_probe_error(
                 clean_paths,
                 snapshot,
                 action=action,
                 clean_name=clean_name,
                 clean_backend=clean_backend,
-                clean_preset=clean_preset,
-                clean_owner=clean_owner,
-                clean_ttl=clean_ttl,
-                clean_reentrant=clean_reentrant,
-                clean_auto_warm=clean_auto_warm,
-                clean_dry_run=clean_dry_run,
-                candidate_aliases=combined_aliases,
+                owner=clean_owner,
+                existing=matched_pre[0] if matched_pre else None,
+                probe_error=probe.probe_error,
+                now=datetime.now(UTC),
                 started=started,
+            )
+            if probe_refusal is not None:
+                return probe_refusal
+
+            # Re-evaluate admission atomically with all discovered aliases!
+            check_result, existing_slot, final_persistent, final_guard = (
+                _evaluate_warm_or_acquire_locked(
+                    clean_paths,
+                    snapshot,
+                    action=action,
+                    clean_name=clean_name,
+                    clean_backend=clean_backend,
+                    clean_preset=clean_preset,
+                    clean_owner=clean_owner,
+                    clean_ttl=clean_ttl,
+                    clean_reentrant=clean_reentrant,
+                    clean_auto_warm=clean_auto_warm,
+                    clean_dry_run=clean_dry_run,
+                    persistent_aliases=combined_persistent,
+                    guard_aliases=combined_guard,
+                    target_uuid=probe.canonical_uuid,
+                    allow_fast_grant=True,
+                    has_driver=True,
+                    started=started,
+                    ambiguous_names=probe.ambiguous_names,
+                )
             )
             if check_result is not None:
                 return check_result
@@ -2268,16 +2820,19 @@ def _warm_or_acquire_slot(
             existing_active_lease = existing_slot is not None and existing_slot.is_actively_leased(
                 now=now
             )
+            # CodeRabbit 2399: Track prior lease reservation even for owner-only (lease_id=None).
+            reserved_had_prior_lease = bool(
+                existing_slot is not None
+                and existing_active_lease
+                and clean_owner is not None
+                and existing_slot.lease_owner == clean_owner
+            )
             reserved_lease_id = (
                 existing_slot.lease_id
-                if (
-                    existing_slot is not None
-                    and existing_active_lease
-                    and clean_owner is not None
-                    and existing_slot.lease_owner == clean_owner
-                )
+                if reserved_had_prior_lease and existing_slot is not None
                 else None
             )
+            reserved_guard_aliases = final_guard
 
             pending_slot = WarmPoolSlot(
                 slot_id=target_slot_id,
@@ -2306,7 +2861,7 @@ def _warm_or_acquire_slot(
                 pending_op_host=my_host,
                 revision=(existing_slot.revision + 1) if existing_slot is not None else 1,
                 lease_generation=reserved_lease_generation,
-                aliases=final_aliases,
+                aliases=final_persistent,
                 updated_at=utc_now_iso(),
                 last_error=None,
             )
@@ -2324,7 +2879,7 @@ def _warm_or_acquire_slot(
                 preset=effective_preset,
                 driver=resolved_driver,
                 is_default_builtin=is_default_builtin,
-                pre_probed_live_state=pre_live_state,
+                pre_probed_live_state=probe.live_state,
             )
         except (SimboxError, OSError) as exc:
             ok = False
@@ -2335,11 +2890,20 @@ def _warm_or_acquire_slot(
             detail = sanitize_detail(str(exc)) or f"Failed to warm {clean_name!r}"
             extra_data = {"error_type": type(exc).__name__}
 
-        post_aliases = _extract_aliases_from_action_data(extra_data)
+        post_aliases = (
+            ()
+            if probe.ambiguous_display_name
+            else _extract_aliases_from_action_data(
+                extra_data,
+                backend=clean_backend,
+                ambiguous_names=probe.ambiguous_names,
+            )
+        )
 
-        # Phase 3: Re-acquire lock, verify reservation & lease_generation, and compute fresh TTL!
+        # Phase 3: Re-acquire lock, verify reservation & lease_generation, check simlock, and
+        # ONLY THEN sample fresh clock for lease_expires_at (Astra P2 New #3 + CodeRabbit 1829)!
         with warm_pool_lock(clean_paths):
-            commit_now = datetime.now(UTC)
+            check_now = datetime.now(UTC)
             current_snapshot = _load_snapshot_locked(clean_paths)
             cur_slot = current_snapshot.get_slot(clean_backend, target_device_name)
             if cur_slot is None or cur_slot.pending_op_id != my_op_id:
@@ -2365,24 +2929,52 @@ def _warm_or_acquire_slot(
                     data={"pending_op_id": my_op_id},
                 )
 
-            merged_post_aliases = _merge_aliases(cur_slot.all_aliases(), post_aliases)
-            cur_has_active_lease = cur_slot.is_actively_leased(now=commit_now)
+            merged_post_persistent = _merge_aliases(
+                cur_slot.all_aliases(),
+                post_aliases,
+                backend=clean_backend,
+                preserve_primary=target_device_name,
+                exclude_keys=probe.ambiguous_names,
+            )
+            merged_post_guard = _merge_aliases(
+                reserved_guard_aliases,
+                merged_post_persistent,
+                backend=clean_backend,
+                preserve_primary=target_device_name,
+            )
+            cur_has_active_lease = cur_slot.is_actively_leased(now=check_now)
             lease_gen_unchanged = cur_slot.lease_generation == reserved_lease_generation
 
             result_ok = ok
             result_transition = "acquired" if (action == "acquire" and ok) else warm_transition
             result_detail = sanitize_detail(detail)
             result_warnings: tuple[str, ...] = ()
+            refusal_extra_data: dict[str, Any] = {}
+            commit_updated_at = utc_now_iso()
+
+            def _preserve_or_clear_lease() -> tuple[str, str | None, str | None, str | None, int]:
+                """Preserve an existing valid active pool lease on failed renewal (Astra New #2)."""
+                if cur_has_active_lease:
+                    return (
+                        "leased",
+                        cur_slot.lease_owner,
+                        cur_slot.lease_id,
+                        cur_slot.lease_expires_at,
+                        cur_slot.lease_generation,
+                    )
+                return final_state, None, None, None, cur_slot.lease_generation
 
             if ok and clean_owner is not None and clean_ttl is not None:
                 if not lease_gen_unchanged:
                     # Another operation released or replaced the lease during driver I/O.
                     if cur_has_active_lease and cur_slot.lease_owner != clean_owner:
-                        committed_state = "leased"
-                        committed_owner: str | None = cur_slot.lease_owner
-                        committed_lease_id: str | None = cur_slot.lease_id
-                        committed_expires: str | None = cur_slot.lease_expires_at
-                        committed_lease_gen = cur_slot.lease_generation
+                        (
+                            committed_state,
+                            committed_owner,
+                            committed_lease_id,
+                            committed_expires,
+                            committed_lease_gen,
+                        ) = _preserve_or_clear_lease()
                         result_ok = False
                         result_transition = "refused_leased"
                         result_detail = sanitize_detail(
@@ -2396,34 +2988,37 @@ def _warm_or_acquire_slot(
                                 f"{cur_slot.lease_owner!r}."
                             ),
                         )
-                    elif reserved_lease_id is not None:
-                        # Prior lease was released or replaced during warming: NEVER restore it!
-                        committed_state = "leased" if cur_has_active_lease else final_state
-                        committed_owner = cur_slot.lease_owner if cur_has_active_lease else None
-                        committed_lease_id = cur_slot.lease_id if cur_has_active_lease else None
-                        committed_expires = (
-                            cur_slot.lease_expires_at if cur_has_active_lease else None
-                        )
-                        committed_lease_gen = cur_slot.lease_generation
+                    elif reserved_had_prior_lease:
+                        # CodeRabbit 1589 & 2399: Prior lease (with or without lease_id) was
+                        # released or replaced during warming: NEVER recreate or restore it!
+                        (
+                            committed_state,
+                            committed_owner,
+                            committed_lease_id,
+                            committed_expires,
+                            committed_lease_gen,
+                        ) = _preserve_or_clear_lease()
                         result_ok = False
                         result_transition = "lease_changed"
                         result_detail = sanitize_detail(
                             f"Device {target_device_name!r} warmed, but prior lease "
-                            f"{reserved_lease_id!r} was concurrently released or replaced "
-                            "and was not restored."
+                            f"({reserved_lease_id or clean_owner!r}) was concurrently released "
+                            "or replaced and was not restored."
                         )
                         result_warnings = (
                             sanitize_warning(
-                                f"Lease {reserved_lease_id!r} on {target_slot_id!r} changed "
-                                "during warming and was not restored."
+                                f"Prior lease on {target_slot_id!r} changed during warming "
+                                "and was not restored."
                             ),
                         )
                     elif cur_has_active_lease and not clean_reentrant:
-                        committed_state = "leased"
-                        committed_owner = cur_slot.lease_owner
-                        committed_lease_id = cur_slot.lease_id
-                        committed_expires = cur_slot.lease_expires_at
-                        committed_lease_gen = cur_slot.lease_generation
+                        (
+                            committed_state,
+                            committed_owner,
+                            committed_lease_id,
+                            committed_expires,
+                            committed_lease_gen,
+                        ) = _preserve_or_clear_lease()
                         result_ok = False
                         result_transition = "refused_leased"
                         result_detail = sanitize_detail(
@@ -2444,33 +3039,39 @@ def _warm_or_acquire_slot(
                             device_name=target_device_name,
                             backend=clean_backend,
                             owner=clean_owner,
-                            aliases=merged_post_aliases,
+                            aliases=merged_post_guard,
                             previous_state=previous_state,
                             existing=cur_slot,
-                            now=commit_now,
+                            now=check_now,
                             started=started,
                         )
                         if sl_err and sl_res is not None:
-                            committed_state = final_state
-                            committed_owner = None
-                            committed_lease_id = None
-                            committed_expires = None
-                            committed_lease_gen = cur_slot.lease_generation
+                            (
+                                committed_state,
+                                committed_owner,
+                                committed_lease_id,
+                                committed_expires,
+                                committed_lease_gen,
+                            ) = _preserve_or_clear_lease()
                             result_ok = False
                             result_transition = sl_res.transition
                             result_detail = sl_res.detail
                             result_warnings = sl_res.warnings
+                            refusal_extra_data = dict(sl_res.data)
                         else:
+                            # Fresh clock AFTER final simlock check!
+                            grant_now = datetime.now(UTC)
+                            commit_updated_at = _format_utc_iso(grant_now)
                             committed_state = "leased"
                             committed_owner = clean_owner
                             committed_lease_id = f"wpl-{secrets.token_hex(8)}"
                             committed_expires = _format_utc_iso(
-                                commit_now + timedelta(seconds=clean_ttl)
+                                grant_now + timedelta(seconds=clean_ttl)
                             )
                             committed_lease_gen = cur_slot.lease_generation + 1
                 else:
-                    # Lease generation unchanged during boot: re-verify simlock with post-boot
-                    # aliases and compute fresh TTL starting NOW at commit time!
+                    # Lease generation unchanged during boot: re-verify simlock across ALL
+                    # aliases BEFORE sampling fresh grant_now for TTL!
                     sl_err, sl_res = _check_simlock_for_owner(
                         clean_paths,
                         action=action,
@@ -2478,23 +3079,30 @@ def _warm_or_acquire_slot(
                         device_name=target_device_name,
                         backend=clean_backend,
                         owner=clean_owner,
-                        aliases=merged_post_aliases,
+                        aliases=merged_post_guard,
                         previous_state=previous_state,
                         existing=cur_slot,
-                        now=commit_now,
+                        now=check_now,
                         started=started,
                     )
                     if sl_err and sl_res is not None:
-                        committed_state = final_state
-                        committed_owner = None
-                        committed_lease_id = None
-                        committed_expires = None
-                        committed_lease_gen = cur_slot.lease_generation
+                        # Astra P1 New #2: Preserve existing active pool lease on failed renewal!
+                        (
+                            committed_state,
+                            committed_owner,
+                            committed_lease_id,
+                            committed_expires,
+                            committed_lease_gen,
+                        ) = _preserve_or_clear_lease()
                         result_ok = False
                         result_transition = sl_res.transition
                         result_detail = sl_res.detail
                         result_warnings = sl_res.warnings
+                        refusal_extra_data = dict(sl_res.data)
                     else:
+                        # Astra P2 New #3 + CodeRabbit 2511: Sample fresh clock AFTER simlock read!
+                        grant_now = datetime.now(UTC)
+                        commit_updated_at = _format_utc_iso(grant_now)
                         reuse_id = (
                             reserved_lease_id
                             if (
@@ -2508,11 +3116,11 @@ def _warm_or_acquire_slot(
                         committed_owner = clean_owner
                         committed_lease_id = reuse_id or f"wpl-{secrets.token_hex(8)}"
                         committed_expires = _format_utc_iso(
-                            commit_now + timedelta(seconds=clean_ttl)
+                            grant_now + timedelta(seconds=clean_ttl)
                         )
                         committed_lease_gen = cur_slot.lease_generation + 1
             elif cur_has_active_lease:
-                committed_state = "leased" if ok else final_state
+                committed_state = "leased" if (ok or previous_state == "leased") else final_state
                 committed_owner = cur_slot.lease_owner
                 committed_lease_id = cur_slot.lease_id
                 committed_expires = cur_slot.lease_expires_at
@@ -2539,8 +3147,8 @@ def _warm_or_acquire_slot(
                 pending_op_host=None,
                 revision=cur_slot.revision + 1,
                 lease_generation=committed_lease_gen,
-                aliases=merged_post_aliases,
-                updated_at=utc_now_iso(),
+                aliases=merged_post_persistent,
+                updated_at=commit_updated_at,
                 last_error=None if ok else sanitize_detail(detail),
             )
             _save_snapshot_locked(clean_paths, _upsert_slot(current_snapshot, final_slot))
@@ -2549,6 +3157,7 @@ def _warm_or_acquire_slot(
             _unregister_local_op(my_op_id)
 
     out_data: dict[str, Any] = dict(extra_data)
+    out_data.update(refusal_extra_data)
     if action == "acquire":
         out_data["warm_transition"] = warm_transition
         out_data["lease_id"] = final_slot.lease_id
@@ -2611,16 +3220,38 @@ def _evaluate_cool_guards_locked(
     *,
     clean_name: str,
     clean_backend: BackendKind,
-    candidate_aliases: tuple[str, ...],
+    persistent_aliases: tuple[str, ...],
+    guard_aliases: tuple[str, ...],
+    target_uuid: str | None,
     started: float,
-) -> tuple[WarmPoolActionResult | None, WarmPoolSlot | None, tuple[str, ...]]:
+    ambiguous_names: frozenset[str] = frozenset(),
+) -> tuple[WarmPoolActionResult | None, WarmPoolSlot | None, tuple[str, ...], tuple[str, ...]]:
     """Verify warm-pool leases, live pending ops, and simlock leases before cooling."""
     now = datetime.now(UTC)
-    matched_slots = _find_matching_slots(snapshot, clean_backend, candidate_aliases)
+    matched_slots = _find_matching_slots(
+        snapshot,
+        clean_backend,
+        guard_aliases,
+        target_uuid=target_uuid,
+    )
     primary_slot = matched_slots[0] if matched_slots else None
-    all_aliases = _merge_aliases(
-        candidate_aliases,
+    merged_persistent = _merge_aliases(
+        persistent_aliases,
+        *(
+            slot.all_aliases()
+            for slot in matched_slots
+            if not (target_uuid is None and len(matched_slots) > 1)
+        ),
+        backend=clean_backend,
+        preserve_primary=primary_slot.device_name if primary_slot is not None else clean_name,
+        exclude_keys=ambiguous_names,
+    )
+    merged_guard = _merge_aliases(
+        guard_aliases,
+        merged_persistent,
         *(slot.all_aliases() for slot in matched_slots),
+        backend=clean_backend,
+        preserve_primary=primary_slot.device_name if primary_slot is not None else clean_name,
     )
 
     # Guard 1: Never cool a device that is leased on ANY matching slot/alias.
@@ -2657,7 +3288,8 @@ def _evaluate_cool_guards_locked(
                     },
                 ),
                 slot,
-                all_aliases,
+                merged_persistent,
+                merged_guard,
             )
 
     # Guard 2: Reject if another live operation currently owns any matching slot.
@@ -2666,10 +3298,11 @@ def _evaluate_cool_guards_locked(
             return (
                 _busy_pending_refusal(action="cool", slot=slot, started=started),
                 slot,
-                all_aliases,
+                merged_persistent,
+                merged_guard,
             )
 
-    # Guard 3: Never cool a device with an active non-expired simlock lease on any alias.
+    # Guard 3: Never cool a device with ANY active non-expired simlock lease on ANY alias.
     target_slot_id = (
         primary_slot.slot_id
         if primary_slot is not None
@@ -2678,9 +3311,9 @@ def _evaluate_cool_guards_locked(
     target_dev = primary_slot.device_name if primary_slot is not None else clean_name
     prev_state = primary_slot.state if primary_slot is not None else "cold"
     try:
-        simlock_lease = _find_active_simlock_lease(
+        matching_simlocks = _find_active_simlock_leases(
             clean_paths,
-            aliases=all_aliases,
+            aliases=merged_guard,
             backend=clean_backend,
             now=now,
         )
@@ -2708,10 +3341,12 @@ def _evaluate_cool_guards_locked(
                 data={"error_type": type(exc).__name__},
             ),
             primary_slot,
-            all_aliases,
+            merged_persistent,
+            merged_guard,
         )
 
-    if simlock_lease is not None:
+    if matching_simlocks:
+        simlock_lease = matching_simlocks[0]
         warn = sanitize_warning(
             f"Refusing to cool {clean_name!r}: active simlock lease "
             f"{simlock_lease.lease_id!r} held by {simlock_lease.owner!r}."
@@ -2728,19 +3363,24 @@ def _evaluate_cool_guards_locked(
                 transition="refused_simlock",
                 detail=sanitize_detail(
                     f"Refusing to cool {clean_name!r}: held by active simlock lease "
-                    f"{simlock_lease.lease_id!r} (owner={simlock_lease.owner!r}, "
-                    f"expires_at={simlock_lease.expires_at!r}). Release the simlock lease first."
+                    f"{simlock_lease.lease_id!r} (resource={simlock_lease.resource!r}, "
+                    f"owner={simlock_lease.owner!r}, expires_at={simlock_lease.expires_at!r}). "
+                    "Release the simlock lease first."
                 ),
                 slot=primary_slot,
                 duration_ms=_duration_ms(started),
                 warnings=(warn,),
-                data={"simlock_lease": simlock_lease.to_dict()},
+                data={
+                    "simlock_lease": simlock_lease.to_dict(),
+                    "matching_simlock_leases": [lease.to_dict() for lease in matching_simlocks],
+                },
             ),
             primary_slot,
-            all_aliases,
+            merged_persistent,
+            merged_guard,
         )
 
-    return None, primary_slot, all_aliases
+    return None, primary_slot, merged_persistent, merged_guard
 
 
 def cool_pool_device(
@@ -2770,24 +3410,34 @@ def cool_pool_device(
         driver=driver,
         registry=registry,
     )
+    direct_uuid = _extract_uuid(clean_name) if clean_backend is not BackendKind.ANDROID else None
 
-    # Fast-path guard check under lock (zero driver calls if already refused or tracked
-    # mac-native allow_stop=False no-op!).
+    # Single authoritative cooling operation selection shared by dry-run and real dispatch!
+    selected_op, predicted_state, policy_detail, policy_warnings = _select_cool_operation(
+        clean_backend,
+        driver=resolved_driver,
+        is_default_builtin=is_default_builtin,
+        allow_stop=clean_allow_stop,
+        device_name=clean_name,
+    )
+
+    # Fast-path guard check under lock (zero driver calls if already refused, policy-rejected,
+    # or tracked mac-native allow_stop=False no-op!).
     with warm_pool_lock(clean_paths):
         initial_snap = _load_snapshot_locked(clean_paths)
-        refusal, initial_slot, known_aliases = _evaluate_cool_guards_locked(
+        refusal, initial_slot, known_persistent, known_guard = _evaluate_cool_guards_locked(
             clean_paths,
             initial_snap,
             clean_name=clean_name,
             clean_backend=clean_backend,
-            candidate_aliases=(clean_name,),
+            persistent_aliases=(clean_name,),
+            guard_aliases=(clean_name,),
+            target_uuid=direct_uuid,
             started=started,
         )
         if refusal is not None:
             return refusal
 
-        # Fail closed immediately on unsupported backend policy (e.g. external-interop or
-        # mac-tart-vm without suspend_device when allow_stop=False) without invoking the driver.
         fast_target_dev = initial_slot.device_name if initial_slot is not None else clean_name
         fast_target_id = (
             initial_slot.slot_id
@@ -2795,13 +3445,8 @@ def cool_pool_device(
             else canonical_slot_id(clean_backend, fast_target_dev)
         )
         fast_prev = initial_slot.state if initial_slot is not None else "cold"
-        policy_ok, policy_transition, policy_detail, policy_warnings = _check_cool_backend_policy(
-            clean_backend,
-            allow_stop=clean_allow_stop,
-            driver=resolved_driver,
-            device_name=fast_target_dev,
-        )
-        if not policy_ok:
+
+        if selected_op in {"unsupported", "noop_no_suspend"}:
             return WarmPoolActionResult(
                 ok=False,
                 action="cool",
@@ -2810,7 +3455,7 @@ def cool_pool_device(
                 backend=clean_backend,
                 state=fast_prev,
                 previous_state=fast_prev,
-                transition=policy_transition,
+                transition="noop" if selected_op == "noop_no_suspend" else "unsupported",
                 detail=sanitize_detail(policy_detail),
                 slot=initial_slot,
                 duration_ms=_duration_ms(started),
@@ -2818,59 +3463,83 @@ def cool_pool_device(
                 data={"allow_stop": clean_allow_stop, "dry_run": clean_dry_run},
             )
 
-        # Already-tracked mac-native simulator cooled with allow_stop=False is a pure no-op
-        # preserving its existing tracked state without touching the driver.
-        if (
-            clean_backend is BackendKind.MAC_NATIVE
-            and not clean_allow_stop
-            and initial_slot is not None
-        ):
-            kept_state = initial_slot.state if initial_slot.state in {"warm", "cold"} else "cold"
-            return WarmPoolActionResult(
-                ok=True,
-                action="cool",
-                slot_id=initial_slot.slot_id,
-                device_name=initial_slot.device_name,
-                backend=clean_backend,
-                state=kept_state,
-                previous_state=initial_slot.state,
-                transition="dry_run" if clean_dry_run else "noop",
-                detail=(
-                    f"Keeping mac-native simulator {initial_slot.device_name!r} pre-booted warm "
-                    "(pass allow_stop=True to shut down)."
-                    if kept_state == "warm"
-                    else (
-                        f"mac-native simulator {initial_slot.device_name!r} is already "
-                        f"{kept_state}; no stop requested."
-                    )
-                ),
-                slot=initial_slot,
-                duration_ms=_duration_ms(started),
-                data={
-                    "kept_warm": kept_state == "warm",
-                    "allow_stop": False,
-                    "dry_run": clean_dry_run,
-                },
-            )
+        if selected_op == "keep_warm" and initial_slot is not None:
+            can_fast_keep_warm = True
+            if resolved_driver is not None and clean_backend in _ALIAS_CAPABLE_BACKENDS:
+                fast_now = datetime.now(UTC)
+                other_leased = any(
+                    s.backend is clean_backend
+                    and s.slot_id != initial_slot.slot_id
+                    and s.is_protected_from_cooling(now=fast_now)
+                    for s in initial_snap.slots
+                )
+                try:
+                    any_simlocks = bool(_list_active_simlock_leases(clean_paths, now=fast_now))
+                except (SimboxError, OSError):
+                    any_simlocks = True
+                if other_leased or any_simlocks:
+                    can_fast_keep_warm = False
+            if can_fast_keep_warm:
+                kept_state = (
+                    initial_slot.state if initial_slot.state in {"warm", "cold"} else "cold"
+                )
+                return WarmPoolActionResult(
+                    ok=True,
+                    action="cool",
+                    slot_id=initial_slot.slot_id,
+                    device_name=initial_slot.device_name,
+                    backend=clean_backend,
+                    state=kept_state,
+                    previous_state=initial_slot.state,
+                    transition="dry_run" if clean_dry_run else "noop",
+                    detail=(
+                        f"Keeping mac-native simulator {initial_slot.device_name!r} "
+                        "pre-booted warm (pass allow_stop=True to shut down)."
+                        if kept_state == "warm"
+                        else (
+                            f"mac-native simulator {initial_slot.device_name!r} is already "
+                            f"{kept_state}; no stop requested."
+                        )
+                    ),
+                    slot=initial_slot,
+                    duration_ms=_duration_ms(started),
+                    data={
+                        "kept_warm": kept_state == "warm",
+                        "allow_stop": False,
+                        "dry_run": clean_dry_run,
+                    },
+                )
 
-    # Probe live aliases + live state OUTSIDE lock before reserving/cooling so UDID/name
-    # aliases cannot bypass warm-pool or simlock lease protection, and untracked mac-native
-    # devices are never fabricated as "warm" without live verification (CodeRabbit 1240).
-    live_state = "unknown"
-    live_aliases: tuple[str, ...] = (clean_name,)
-    if resolved_driver is not None:
-        live_state, _entry, live_aliases = _resolve_live_entry_and_aliases(
-            clean_paths,
-            clean_backend,
-            clean_name,
-            resolved_driver,
-        )
-    combined_aliases = _merge_aliases(known_aliases, live_aliases)
+    # Probe live inventory OUTSIDE lock before reserving/cooling so UDID/name aliases cannot
+    # bypass warm-pool or simlock lease protection, and untracked mac-native devices are never
+    # fabricated as "warm" without live verification (CodeRabbit 1240).
+    probe = _probe_live_device(
+        clean_paths,
+        clean_backend,
+        clean_name,
+        resolved_driver,
+        match_aliases=known_persistent,
+    )
+    combined_persistent = _merge_aliases(
+        probe.persistent_aliases,
+        backend=clean_backend,
+        preserve_primary=clean_name,
+    )
+    combined_guard = _merge_aliases(
+        known_guard,
+        probe.guard_aliases,
+        backend=clean_backend,
+        preserve_primary=clean_name,
+    )
 
-    # Phase 1: Re-verify all guards with live aliases, check backend policy, and reserve slot.
+    # Phase 1: Re-verify all guards with live aliases, acquire built-in simlock cool guard
+    # lease(s) so concurrent simlock grants cannot race with stopping (CodeRabbit 3089), and
+    # persist pending_op="cooling".
     my_op_id = f"wpop-{secrets.token_hex(8)}"
     my_pid = os.getpid()
     my_host = socket.gethostname()
+    guard_owner = f"simbox-cool-{my_op_id}"
+    acquired_simlock_guards: list[SimlockLease] = []
     reserved = False
     target_device_name: str
     target_slot_id: str
@@ -2879,13 +3548,38 @@ def cool_pool_device(
     try:
         with warm_pool_lock(clean_paths):
             snapshot = _load_snapshot_locked(clean_paths)
-            refusal, existing_slot, final_aliases = _evaluate_cool_guards_locked(
+            matched_pre = _find_matching_slots(
+                snapshot,
+                clean_backend,
+                combined_guard,
+                target_uuid=probe.canonical_uuid,
+            )
+            # Astra P1 #6: Fail closed if list_devices() failed while active leases exist!
+            probe_refusal = _fail_closed_on_probe_error(
+                clean_paths,
+                snapshot,
+                action="cool",
+                clean_name=clean_name,
+                clean_backend=clean_backend,
+                owner=None,
+                existing=matched_pre[0] if matched_pre else None,
+                probe_error=probe.probe_error,
+                now=datetime.now(UTC),
+                started=started,
+            )
+            if probe_refusal is not None:
+                return probe_refusal
+
+            refusal, existing_slot, final_persistent, final_guard = _evaluate_cool_guards_locked(
                 clean_paths,
                 snapshot,
                 clean_name=clean_name,
                 clean_backend=clean_backend,
-                candidate_aliases=combined_aliases,
+                persistent_aliases=combined_persistent,
+                guard_aliases=combined_guard,
+                target_uuid=probe.canonical_uuid,
                 started=started,
+                ambiguous_names=probe.ambiguous_names,
             )
             if refusal is not None:
                 return refusal
@@ -2900,35 +3594,8 @@ def cool_pool_device(
             )
             previous_state = existing_slot.state if existing_slot is not None else "cold"
 
-            # Shared backend policy check applies identically to dry-run and real cool (1793).
-            policy_ok, policy_transition, policy_detail, policy_warnings = (
-                _check_cool_backend_policy(
-                    clean_backend,
-                    allow_stop=clean_allow_stop,
-                    driver=resolved_driver,
-                    device_name=target_device_name,
-                )
-            )
-            if not policy_ok:
-                return WarmPoolActionResult(
-                    ok=False,
-                    action="cool",
-                    slot_id=target_slot_id,
-                    device_name=target_device_name,
-                    backend=clean_backend,
-                    state=previous_state,
-                    previous_state=previous_state,
-                    transition=policy_transition,
-                    detail=sanitize_detail(policy_detail),
-                    slot=existing_slot,
-                    duration_ms=_duration_ms(started),
-                    warnings=policy_warnings,
-                    data={"allow_stop": clean_allow_stop, "dry_run": clean_dry_run},
-                )
-
-            # Untracked mac-native device with allow_stop=False (CodeRabbit 1240):
-            # Never fabricate a persisted "warm" record unless live state verified running.
-            if clean_backend is BackendKind.MAC_NATIVE and not clean_allow_stop:
+            # Untracked mac-native device with allow_stop=False (CodeRabbit 1240).
+            if selected_op == "keep_warm":
                 if existing_slot is not None:
                     kept_state = (
                         existing_slot.state if existing_slot.state in {"warm", "cold"} else "cold"
@@ -2959,14 +3626,14 @@ def cool_pool_device(
                             "dry_run": clean_dry_run,
                         },
                     )
-                if live_state == "running":
+                if probe.live_state == "running":
                     verified_slot = WarmPoolSlot(
                         slot_id=target_slot_id,
                         device_name=target_device_name,
                         backend=clean_backend,
                         state="warm",
                         revision=1,
-                        aliases=final_aliases,
+                        aliases=final_persistent,
                         updated_at=utc_now_iso(),
                     )
                     if not clean_dry_run:
@@ -3010,28 +3677,19 @@ def cool_pool_device(
                     data={
                         "kept_warm": False,
                         "allow_stop": False,
-                        "live_state": live_state,
+                        "live_state": probe.live_state,
                         "dry_run": clean_dry_run,
                     },
                 )
 
             if clean_dry_run:
-                target_state = (
-                    "frozen"
-                    if clean_backend is BackendKind.LINUX_X86SIM
-                    else (
-                        "standby"
-                        if clean_backend in {BackendKind.LINUX_KVM_VM, BackendKind.MAC_TART_VM}
-                        else "cold"
-                    )
-                )
                 return WarmPoolActionResult(
                     ok=True,
                     action="cool",
                     slot_id=target_slot_id,
                     device_name=target_device_name,
                     backend=clean_backend,
-                    state=target_state,
+                    state=predicted_state,
                     previous_state=previous_state,
                     transition="dry_run",
                     detail=(
@@ -3039,10 +3697,14 @@ def cool_pool_device(
                     ),
                     slot=existing_slot,
                     duration_ms=_duration_ms(started),
-                    data={"dry_run": True, "allow_stop": clean_allow_stop},
+                    data={
+                        "dry_run": True,
+                        "allow_stop": clean_allow_stop,
+                        "selected_op": selected_op,
+                    },
                 )
 
-            if resolved_driver is None:
+            if selected_op == "missing_driver" or resolved_driver is None:
                 warn = sanitize_warning(
                     f"No driver registered for backend {clean_backend.value!r}."
                 )
@@ -3065,6 +3727,50 @@ def cool_pool_device(
                     data={"missing_driver": clean_backend.value},
                 )
 
+            # CodeRabbit 3089: Acquire process-scoped built-in simlock guard lease(s) BEFORE
+            # releasing warm_pool_lock so no concurrent direct simlock acquire can grant this
+            # device while cooling stops it! Only guard unambiguous device identifiers unless the
+            # cool target itself was an ambiguous display name (never cross-block sibling UUIDs).
+            guard_alias_source = final_guard if probe.ambiguous_display_name else final_persistent
+            guard_resources = _cool_guard_slug_resources(guard_alias_source, backend=clean_backend)
+            try:
+                for res_slug in guard_resources:
+                    acquired_simlock_guards.append(
+                        acquire_simlock_lease(
+                            clean_paths,
+                            res_slug,
+                            owner=guard_owner,
+                            ttl_seconds=DEFAULT_LEASE_TTL_SECONDS,
+                            reentrant=True,
+                            process_scoped=True,
+                            prefer_builtin=True,
+                        )
+                    )
+            except (SimboxError, OSError) as exc:
+                _release_cool_simlock_guards(clean_paths, acquired_simlock_guards, guard_owner)
+                acquired_simlock_guards.clear()
+                warn = sanitize_warning(
+                    f"Refusing to cool {target_device_name!r}: simlock guard rejected ({exc})."
+                )
+                return WarmPoolActionResult(
+                    ok=False,
+                    action="cool",
+                    slot_id=target_slot_id,
+                    device_name=target_device_name,
+                    backend=clean_backend,
+                    state="leased",
+                    previous_state=previous_state,
+                    transition="refused_simlock",
+                    detail=sanitize_detail(
+                        f"Refusing to cool {target_device_name!r}: device is leased in simlock "
+                        f"({exc})."
+                    ),
+                    slot=existing_slot,
+                    duration_ms=_duration_ms(started),
+                    warnings=(warn,),
+                    data={"error_type": type(exc).__name__},
+                )
+
             pending_slot = WarmPoolSlot(
                 slot_id=target_slot_id,
                 device_name=target_device_name,
@@ -3080,7 +3786,7 @@ def cool_pool_device(
                 pending_op_host=my_host,
                 revision=(existing_slot.revision + 1) if existing_slot is not None else 1,
                 lease_generation=existing_slot.lease_generation if existing_slot is not None else 0,
-                aliases=final_aliases,
+                aliases=final_persistent,
                 updated_at=utc_now_iso(),
                 last_error=None,
             )
@@ -3088,16 +3794,15 @@ def cool_pool_device(
             reserved = True
             _save_snapshot_locked(clean_paths, _upsert_slot(snapshot, pending_slot))
 
-        # Phase 2: Execute backend cooling outside lock.
+        # Phase 2: Execute backend cooling outside warm_pool_lock (holding simlock guard leases!).
         fallback_prev = previous_state if previous_state != "cooling" else "warm"
         try:
             ok, final_state, transition, detail, warnings, extra_data = _execute_backend_cool(
                 clean_paths,
+                op_kind=selected_op,
                 backend=clean_backend,
                 device_name=clean_name,
                 driver=resolved_driver,
-                is_default_builtin=is_default_builtin,
-                allow_stop=clean_allow_stop,
                 previous_state=fallback_prev,
             )
         except (SimboxError, OSError) as exc:
@@ -3154,7 +3859,14 @@ def cool_pool_device(
                 last_error=None if ok else sanitize_detail(detail),
             )
             _save_snapshot_locked(clean_paths, _upsert_slot(current_snapshot, final_slot))
+            # Release cool simlock guards before dropping warm_pool_lock so waiting callers
+            # never observe a lingering simbox-cool-* guard after cooling completes.
+            if acquired_simlock_guards:
+                _release_cool_simlock_guards(clean_paths, acquired_simlock_guards, guard_owner)
+                acquired_simlock_guards.clear()
     finally:
+        if acquired_simlock_guards:
+            _release_cool_simlock_guards(clean_paths, acquired_simlock_guards, guard_owner)
         if reserved:
             _unregister_local_op(my_op_id)
 
@@ -3230,6 +3942,13 @@ def release_warm_slot(
     clean_cool_after = _validate_bool(cool_after, "cool_after")
     clean_allow_stop = _validate_bool(allow_stop, "allow_stop")
 
+    # CodeRabbit 3280: Require lease_id, owner, or explicit force=True before mutating state!
+    if clean_lease_id is None and clean_owner is None and not clean_force:
+        raise FabricError(
+            "Refusing to release warm pool lease without lease_id, owner, or force=True",
+            hint="Pass lease_id=..., owner=..., or explicit force=True to release.",
+        )
+
     slot_id = canonical_slot_id(clean_backend, clean_name)
 
     released_now = False
@@ -3242,7 +3961,14 @@ def release_warm_slot(
 
     with warm_pool_lock(clean_paths):
         snapshot = _load_snapshot_locked(clean_paths)
-        matched_slots = _find_matching_slots(snapshot, clean_backend, (clean_name,))
+        matched_slots = _find_matching_slots(
+            snapshot,
+            clean_backend,
+            (clean_name,),
+            target_uuid=_extract_uuid(clean_name)
+            if clean_backend is not BackendKind.ANDROID
+            else None,
+        )
         existing = matched_slots[0] if matched_slots else None
 
         if existing is None or (
@@ -3278,11 +4004,7 @@ def release_warm_slot(
             target_device_name = existing.device_name
             target_slot_id = existing.slot_id
             if not clean_force:
-                if (
-                    clean_lease_id is not None
-                    and existing.lease_id is not None
-                    and existing.lease_id != clean_lease_id
-                ):
+                if clean_lease_id is not None and existing.lease_id != clean_lease_id:
                     return WarmPoolActionResult(
                         ok=False,
                         action="release",
@@ -3300,11 +4022,7 @@ def release_warm_slot(
                         duration_ms=_duration_ms(started),
                         data={"expected_lease_id": existing.lease_id},
                     )
-                if (
-                    clean_owner is not None
-                    and existing.lease_owner is not None
-                    and existing.lease_owner != clean_owner
-                ):
+                if clean_owner is not None and existing.lease_owner != clean_owner:
                     return WarmPoolActionResult(
                         ok=False,
                         action="release",
@@ -3547,28 +4265,15 @@ def reconcile_warm_pool(
                 continue
 
             entries = live_entries_by_backend[slot.backend]
-            live_state = "cold"
-            matched_aliases: list[str] = list(slot.all_aliases())
-            slot_alias_keys = {_normalize_alias_key(a) for a in matched_aliases}
-            matched_entry: Mapping[str, Any] | None = None
-            for entry in entries:
-                entry_aliases = _extract_entry_aliases(entry)
-                if any(_normalize_alias_key(a) in slot_alias_keys for a in entry_aliases):
-                    matched_entry = entry
-                    matched_aliases.extend(entry_aliases)
-                    break
-
-            if matched_entry is not None:
-                is_frozen_entry = matched_entry.get("frozen") is True
-                raw_state = matched_entry.get("state") or matched_entry.get("status")
-                if raw_state is None and isinstance(matched_entry.get("running"), bool):
-                    raw_state = "running" if matched_entry["running"] else "stopped"
-                live_state = _normalize_live_device_state(raw_state, frozen=is_frozen_entry)
-                if slot.backend is BackendKind.LINUX_X86SIM and live_state != "cold":
-                    for alias in matched_aliases:
-                        if _has_x86sim_freeze_record(clean_paths, alias):
-                            live_state = "frozen"
-                            break
+            probe = _probe_live_device(
+                clean_paths,
+                slot.backend,
+                slot.device_name,
+                None,
+                entries=entries,
+                match_aliases=slot.all_aliases(),
+            )
+            live_state = probe.live_state
 
             has_active = slot.has_active_lease(now=now)
             preserve_lease = has_active or (
@@ -3613,7 +4318,11 @@ def reconcile_warm_pool(
             ):
                 next_error = None
 
-            merged_aliases = _merge_aliases(matched_aliases)
+            merged_aliases = _merge_aliases(
+                probe.persistent_aliases,
+                backend=slot.backend,
+                preserve_primary=slot.device_name,
+            )
             slot_mutated = (
                 slot.pending_op is not None
                 or slot.state != target_state

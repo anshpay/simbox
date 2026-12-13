@@ -399,6 +399,53 @@ class TestParseDevicectlDevicesJson:
         assert len(devices) == 1
         assert devices[0]["state"] == expected_state
 
+    def test_ipad_with_generic_ios_platform_normalizes_to_ipados(self) -> None:
+        """CodeRabbit R2: iPad reporting generic platform='iOS' normalizes to 'ipados'."""
+        raw = json.dumps(
+            _devicectl_list_envelope(
+                [
+                    _make_device_entry(
+                        identifier=_COREDEVICE_IPAD_ID,
+                        udid=_UDID_IPAD,
+                        name="Lab iPad Pro",
+                        os_version="18.3",
+                        platform="iOS",
+                        device_type="iPad",
+                        marketing_name="iPad Pro",
+                        product_type="iPad16,3",
+                    ),
+                    _make_device_entry(
+                        identifier=_COREDEVICE_WATCH_ID,
+                        udid=_UDID_WATCH,
+                        name="iPad Without DeviceType",
+                        os_version="18.3",
+                        platform="iOS",
+                        device_type="",
+                        marketing_name="iPad Air",
+                        product_type="iPad14,8",
+                    ),
+                    # iPhone named "iPad" MUST stay ios because hardware deviceType is iPhone.
+                    _make_device_entry(
+                        identifier=_COREDEVICE_IPHONE_ID,
+                        udid=_UDID_IPHONE,
+                        name="iPad",
+                        os_version="18.3",
+                        platform="iOS",
+                        device_type="iPhone",
+                        marketing_name="iPhone 16 Pro",
+                        product_type="iPhone17,1",
+                    ),
+                ]
+            )
+        )
+        by_id = {d["device_id"]: d for d in parse_devicectl_devices_json(raw)}
+        assert by_id[_COREDEVICE_IPAD_ID]["platform"] == "ipados"
+        assert by_id[_COREDEVICE_IPAD_ID]["runtime"] == "iPadOS-18.3"
+        assert by_id[_COREDEVICE_WATCH_ID]["platform"] == "ipados"
+        assert by_id[_COREDEVICE_WATCH_ID]["runtime"] == "iPadOS-18.3"
+        assert by_id[_COREDEVICE_IPHONE_ID]["platform"] == "ios"
+        assert by_id[_COREDEVICE_IPHONE_ID]["runtime"] == "iOS-18.3"
+
     @pytest.mark.parametrize(
         "raw",
         [
@@ -540,6 +587,72 @@ class TestProbeCapabilities:
         assert manifest.provenance is HardwareProvenance.PHYSICAL_DEVICE
         assert manifest.memory_gb == 24.0
         assert "apple-hardware" in manifest.labels
+
+    def test_darwin_memory_probe_distinguishes_real_1gib_from_failed_or_oversized(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Cross-module synergy: probe_darwin_memory_gb_checked distinguishes 1.0 GiB vs failure."""
+        _setup_genuine_darwin(monkeypatch, arch="arm64")
+
+        # 1. Genuine 1.0 GiB measurement -> memory_gb == 1.0 and zero warnings.
+        def _fake_1gib(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            resp = _sysctl_response(argv, mem_bytes=1024**3)
+            if resp is not None:
+                return resp
+            out_path = _extract_json_output_path(argv)
+            out_path.write_text(
+                json.dumps(_devicectl_list_envelope([_make_device_entry()])),
+                encoding="utf-8",
+            )
+            return _completed(argv)
+
+        monkeypatch.setattr(physical_ios, "run_bounded", _fake_1gib)
+        manifest_1gib = PhysicalIosDriver().probe_capabilities()
+        assert manifest_1gib.status is NodeStatus.READY
+        assert manifest_1gib.memory_gb == 1.0
+        assert manifest_1gib.warnings == ()
+
+        # 2. Failed hw.memsize probe -> memory_gb == 0.0 and explicit warning emitted.
+        def _fake_mem_fail(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if argv == ["/usr/sbin/sysctl", "-n", "hw.memsize"]:
+                return _completed(argv, returncode=1, stderr="sysctl failed")
+            resp = _sysctl_response(argv, mem_bytes=None)
+            if resp is not None:
+                return resp
+            out_path = _extract_json_output_path(argv)
+            out_path.write_text(
+                json.dumps(_devicectl_list_envelope([_make_device_entry()])),
+                encoding="utf-8",
+            )
+            return _completed(argv)
+
+        monkeypatch.setattr(physical_ios, "run_bounded", _fake_mem_fail)
+        manifest_failed = PhysicalIosDriver().probe_capabilities()
+        assert manifest_failed.status is NodeStatus.READY
+        assert manifest_failed.memory_gb == 0.0
+        assert any("hw.memsize" in w for w in manifest_failed.warnings)
+
+        # 3. Oversized (> 64-bit) hw.memsize -> memory_gb == 0.0 and explicit warning emitted.
+        def _fake_mem_oversized(
+            argv: list[str], **_kwargs: Any
+        ) -> subprocess.CompletedProcess[str]:
+            if argv == ["/usr/sbin/sysctl", "-n", "hw.memsize"]:
+                return _completed(argv, stdout=f"{1 << 64}\n")
+            resp = _sysctl_response(argv, mem_bytes=None)
+            if resp is not None:
+                return resp
+            out_path = _extract_json_output_path(argv)
+            out_path.write_text(
+                json.dumps(_devicectl_list_envelope([_make_device_entry()])),
+                encoding="utf-8",
+            )
+            return _completed(argv)
+
+        monkeypatch.setattr(physical_ios, "run_bounded", _fake_mem_oversized)
+        manifest_oversized = PhysicalIosDriver().probe_capabilities()
+        assert manifest_oversized.status is NodeStatus.READY
+        assert manifest_oversized.memory_gb == 0.0
+        assert any("hw.memsize" in w for w in manifest_oversized.warnings)
 
     def test_darwin_missing_xcrun_returns_unsupported(
         self, monkeypatch: pytest.MonkeyPatch
@@ -1309,6 +1422,32 @@ class TestLifecycleAndTargetResolution:
             driver.ensure_device(DeviceSpec(name="mac", platform="macos", preset="Mac"))
         assert commands == []
 
+    def test_ensure_device_matches_ipados_spec_for_ipad_reporting_ios_platform(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._mock_devices(
+            monkeypatch,
+            [
+                _make_device_entry(
+                    identifier=_COREDEVICE_IPAD_ID,
+                    udid=_UDID_IPAD,
+                    name="QA iPad",
+                    os_version="18.3",
+                    platform="iOS",
+                    device_type="iPad",
+                    marketing_name="iPad Pro",
+                    product_type="iPad16,3",
+                )
+            ],
+        )
+        res = PhysicalIosDriver().ensure_device(
+            DeviceSpec(name="lab-ipad", platform="ipados", preset="QA iPad", runtime="iPadOS-18.3")
+        )
+        assert res.ok is True
+        assert res.data["device_id"] == _COREDEVICE_IPAD_ID
+        assert res.data["platform"] == "ipados"
+        assert res.data["runtime"] == "iPadOS-18.3"
+
     @pytest.mark.parametrize("dry_run", [False, True])
     def test_stop_device_always_fails_closed_with_zero_subprocesses(
         self, monkeypatch: pytest.MonkeyPatch, dry_run: bool
@@ -1792,12 +1931,14 @@ class TestRouterAndTopologyIntegration:
         monkeypatch.setattr(driver, "stop_device", _spy_stop)
 
         # End-to-end apply_topology -> teardown_topology -> second project apply_topology.
+        # Use distinct project aliases targeting the SAME physical device to verify ownership
+        # enforcement is keyed on the physical CoreDevice ID rather than the alias name.
         paths = SimboxPaths(home=tmp_path / "simbox-home")
         spec_a = SimboxProjectSpec(
             project_name="phys-demo-a",
             devices=(
                 DeviceSpec(
-                    name="lab-iphone",
+                    name="lab-iphone-a",
                     platform="ios",
                     preset="Lab iPhone 16 Pro",
                     runtime="iOS-18.3",
@@ -1809,7 +1950,7 @@ class TestRouterAndTopologyIntegration:
             project_name="phys-demo-b",
             devices=(
                 DeviceSpec(
-                    name="lab-iphone",
+                    name="qa-iphone-b",
                     platform="ios",
                     preset="Lab iPhone 16 Pro",
                     runtime="iOS-18.3",
@@ -1823,9 +1964,13 @@ class TestRouterAndTopologyIntegration:
         assert driver.last_boot_transition is not None
         assert driver.last_boot_transition["did_transition"] is False
 
-        # While project A holds ownership, project B is blocked from claiming the same device.
-        with pytest.raises(FabricError):
+        # While project A holds ownership, project B (with a different alias) is blocked
+        # specifically because the physical CoreDevice ID is already owned by project A.
+        with pytest.raises(FabricError) as exc_info:
             apply_topology(spec_b, paths=paths, registry=registry, record_provenance=False)
+        conflict_msg = str(exc_info.value)
+        assert _COREDEVICE_IPHONE_ID in conflict_msg
+        assert "already owned by project 'phys-demo-a'" in conflict_msg
 
         # Teardown of project A releases ownership non-destructively without calling stop_device.
         down_a = teardown_topology(spec_a, paths=paths, registry=registry)
@@ -1834,7 +1979,7 @@ class TestRouterAndTopologyIntegration:
         state_after_down = load_topology_state(paths)
         assert "phys-demo-a" not in state_after_down.get("projects", {})
 
-        # Project B can now cleanly claim the released physical iOS device.
+        # Project B can now cleanly claim the released physical iOS device under its own alias.
         apply_b = apply_topology(spec_b, paths=paths, registry=registry, record_provenance=False)
         assert apply_b.ok is True, apply_b.errors
         assert stop_calls == []

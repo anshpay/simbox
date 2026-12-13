@@ -43,7 +43,7 @@ from simbox.core.validate import (
 from simbox.errors import FabricError, SimboxError
 from simbox.fabric.darwin_host import (
     probe_darwin_hardware_provenance,
-    probe_darwin_memory_gb,
+    probe_darwin_memory_gb_checked,
 )
 from simbox.fabric.models import (
     BackendKind,
@@ -220,29 +220,36 @@ def _normalize_platform(
     dev_platform: object,
     *,
     device_type: object = None,
+    product_type: object = None,
 ) -> str:
     """Normalize a CoreDevice platform field into canonical fabric platform slugs."""
+    dtype = _clean_optional_text(device_type).lower()
+    ptype = _clean_optional_text(product_type).lower()
+    is_ipad_hw = "ipad" in dtype or (not dtype and ptype.startswith("ipad"))
+
     for candidate in (hw_platform, dev_platform):
         text = _clean_optional_text(candidate).lower()
         if not text:
             continue
         mapped = _PLATFORM_NORMALIZATION.get(text)
+        if mapped == "ios" and is_ipad_hw:
+            return "ipados"
         if mapped is not None:
             return mapped
         if _FABRIC_SLUG_RE.match(text) and ".." not in text:
             return text
 
-    dtype = _clean_optional_text(device_type).lower()
-    if dtype:
-        if "ipad" in dtype:
+    hint_text = dtype or ptype
+    if hint_text:
+        if "ipad" in hint_text:
             return "ipados"
-        if "iphone" in dtype or "ipod" in dtype:
+        if "iphone" in hint_text or "ipod" in hint_text:
             return "ios"
-        if "watch" in dtype:
+        if "watch" in hint_text:
             return "watchos"
-        if "appletv" in dtype or "apple tv" in dtype or dtype == "tv":
+        if "appletv" in hint_text or "apple tv" in hint_text or hint_text == "tv":
             return "tvos"
-        if "vision" in dtype or "reality" in dtype:
+        if "vision" in hint_text or "reality" in hint_text:
             return "visionos"
     return "unknown"
 
@@ -382,6 +389,7 @@ def _parse_devicectl_devices_payload(payload: Mapping[str, Any]) -> list[dict[st
             hw_props.get("platform"),
             dev_props.get("platform"),
             device_type=hw_props.get("deviceType"),
+            product_type=hw_props.get("productType"),
         )
         runtime = _format_runtime_token(plat, os_version)
 
@@ -931,11 +939,18 @@ class PhysicalIosDriver:
         with self._host_check_lock:
             self._verified_apple_hardware = True
 
-        memory_gb = probe_darwin_memory_gb(
+        memory_gb, memory_measured = probe_darwin_memory_gb_checked(
             run_tool=self._darwin_tool_runner,
             timeout=_SYSCTL_TIMEOUT_SECONDS,
             deadline=effective_deadline,
         )
+        probe_warnings: list[str] = []
+        if not memory_measured:
+            memory_gb = 0.0
+            probe_warnings.append(
+                "Host memory could not be determined via 'sysctl -n hw.memsize'; "
+                "reporting unknown memory (0.0 GiB)"
+            )
 
         base_labels = ("local", "physical-ios", "physical-device", "apple-hardware")
         xcrun_bin = shutil.which("xcrun")
@@ -959,6 +974,7 @@ class PhysicalIosDriver:
                 supported_steps=(),
                 labels=merge_labels(base_labels, caller_labels),
                 warnings=(
+                    *probe_warnings,
                     "xcrun not found on PATH; install Xcode 15+ or Command Line Tools "
                     "for physical iOS device orchestration",
                 ),
@@ -986,7 +1002,7 @@ class PhysicalIosDriver:
                 supported_runtimes=(),
                 supported_steps=(),
                 labels=merge_labels(base_labels, caller_labels),
-                warnings=(sanitize_warning(str(exc)),),
+                warnings=(*probe_warnings, sanitize_warning(str(exc))),
                 probed_at=probed_at,
             )
 
@@ -1023,7 +1039,7 @@ class PhysicalIosDriver:
                 supported_runtimes=(),
                 supported_steps=(),
                 labels=merge_labels(base_labels, caller_labels),
-                warnings=(offline_warning,),
+                warnings=(*probe_warnings, offline_warning),
                 probed_at=probed_at,
             )
 
@@ -1065,7 +1081,7 @@ class PhysicalIosDriver:
             supported_runtimes=tuple(runtimes_ordered),
             supported_steps=PHYSICAL_IOS_SUPPORTED_STEPS,
             labels=merge_labels(base_labels, transport_labels, caller_labels),
-            warnings=(),
+            warnings=tuple(probe_warnings),
             probed_at=probed_at,
         )
 

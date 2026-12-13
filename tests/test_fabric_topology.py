@@ -5163,3 +5163,69 @@ class TestAstraReviewFixes:
         )
         with pytest.raises(FabricError, match="macos27-arm64"):
             plan_topology(arm_no_runtime_spec, nodes=[no_qemu_kvm], action="up")
+
+    def test_physical_ios_detach_reports_failure_when_teardown_state_write_fails(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from simbox.fabric import topology as topo_mod
+
+        paths = _make_paths(tmp_path / "phys-detach-fail")
+        sim_driver = _FakeDriver(
+            BackendKind.LINUX_X86SIM,
+            HardwareProvenance.LINUX_EMULATED,
+            node_id="local-linux-x86sim",
+            supported_platforms=("ios",),
+            supported_runtimes=("iOS 27.2",),
+            labels=("local",),
+        )
+        phys_driver = _FakeDriver(
+            BackendKind.PHYSICAL_IOS,
+            HardwareProvenance.PHYSICAL_DEVICE,
+            node_id="local-physical-ios",
+            supported_platforms=("ios",),
+            supported_runtimes=("iOS 18.2",),
+            labels=("local", "physical-ios", "physical-device"),
+        )
+        registry = DriverRegistry()
+        registry.register(sim_driver)
+        registry.register(phys_driver)
+
+        spec = SimboxProjectSpec(
+            project_name="mixed-detach-proj",
+            devices=(
+                DeviceSpec(
+                    name="sim-phone",
+                    platform="ios",
+                    preset="iphone-18-pro",
+                    backend=BackendKind.LINUX_X86SIM,
+                ),
+                DeviceSpec(
+                    name="usb-phone",
+                    platform="ios",
+                    preset="iphone-physical",
+                    backend=BackendKind.PHYSICAL_IOS,
+                ),
+            ),
+        )
+        up_res = apply_topology(spec, paths=paths, registry=registry, record_provenance=False)
+        assert up_res.ok is True
+
+        def _fail_write(*_args: object, **_kwargs: object) -> None:
+            raise OSError("ENOSPC persisting teardown state")
+
+        monkeypatch.setattr(topo_mod, "atomic_write_json", _fail_write)
+        down_res = teardown_topology(
+            spec,
+            paths=paths,
+            registry=registry,
+        )
+        assert down_res.ok is False
+        by_device = {r.device: r for r in down_res.results}
+        # Physical iOS detach must NOT report ok=True when state persistence failed.
+        assert by_device["usb-phone"].ok is False
+        assert by_device["usb-phone"].action == "detach-device"
+        assert by_device["usb-phone"].data["action"] == "release_failed"
+        assert "not confirmed" in by_device["usb-phone"].detail.lower()
+        # Real simulator stop succeeded on the driver even though state persistence failed.
+        assert by_device["sim-phone"].ok is True
+        assert by_device["sim-phone"].action == "stop-device"

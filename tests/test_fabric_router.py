@@ -1536,3 +1536,40 @@ class TestSlice4ARoutingInvariants:
         )
         label_decision = router.select_node([physical], label_req)
         assert label_decision.selected_node.node_id == "local-physical-ios"
+
+    def test_android_minor_api_selector_distinct_and_unknown_memory_scoring(self) -> None:
+        from simbox.fabric.router import normalize_android_api_level, runtime_matches
+
+        # Minor Android API selectors (36.1 / android-36.1) stay distinct from 36.
+        assert normalize_android_api_level("36.1", allow_bare_number=True) == "36.1"
+        assert normalize_android_api_level("36.1", allow_bare_number=False) is None
+        assert normalize_android_api_level("android-36.1") == "36.1"
+        assert normalize_android_api_level("Android API 36.1") == "36.1"
+        assert runtime_matches("36.1", ("android-36.1",), platform="android") is True
+        assert runtime_matches("android-36.1", ("android-36.1",), platform="android") is True
+        assert runtime_matches("36.1", ("android-36",), platform="android") is False
+        assert runtime_matches("36", ("android-36.1",), platform="android") is False
+        # Bare integer API selectors stay scoped to Android, never iOS.
+        assert runtime_matches("36", ("iOS 36.0",), platform="ios") is False
+        assert runtime_matches("36", ("android-36",), platform="ios") is False
+
+        # Unknown host memory (memory_gb=0.0) scores 0 bonus points and reports mem=unknown.
+        router = PolicyRouter(PolicyConfig())
+        unknown_mem = _make_node(
+            "a-unknown-mem",
+            backend=BackendKind.MAC_NATIVE,
+            provenance=HardwareProvenance.APPLE_HARDWARE,
+            cpu_cores=4,
+            memory_gb=0.0,
+        )
+        one_gib_mem = _make_node(
+            "b-one-gib",
+            backend=BackendKind.MAC_NATIVE,
+            provenance=HardwareProvenance.APPLE_HARDWARE,
+            cpu_cores=4,
+            memory_gb=1.0,
+        )
+        decision = router.select_node([unknown_mem], RouteRequirements(step=StepKind.BUILD))
+        assert any("mem=unknown" in r for r in decision.reasons)
+        decision_one = router.select_node([one_gib_mem], RouteRequirements(step=StepKind.BUILD))
+        assert any("mem=1.0GB" in r for r in decision_one.reasons)

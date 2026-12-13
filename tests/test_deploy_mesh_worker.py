@@ -91,6 +91,7 @@ class _FakeDriver:
         screenshot_symlink_target: Path | None = None,
         action_exc: BaseException | None = None,
         action_ok: bool = True,
+        supported_steps: tuple[StepKind, ...] = (StepKind.BOOT, StepKind.DEV_RUN),
     ) -> None:
         self._backend = backend
         self._provenance = provenance
@@ -105,6 +106,7 @@ class _FakeDriver:
         self.screenshot_symlink_target = screenshot_symlink_target
         self.action_exc = action_exc
         self.action_ok = action_ok
+        self.supported_steps = supported_steps
         self.calls: list[tuple[str, Any]] = []
 
     @property
@@ -132,7 +134,7 @@ class _FakeDriver:
             memory_gb=16.0,
             supported_platforms=("ios",),
             supported_runtimes=("iOS 27.2",),
-            supported_steps=(StepKind.BOOT, StepKind.DEV_RUN),
+            supported_steps=self.supported_steps,
             labels=("local", *labels),
             warnings=self.warnings,
             probed_at="2026-01-01T00:00:00+00:00",
@@ -1354,3 +1356,243 @@ class TestPairingResumeAndServeLoop:
             BackendKind.PHYSICAL_IOS,
         ):
             assert "cas-install" in mesh_worker.compute_worker_mesh_features(backend=installable)
+
+    def test_tart_worker_rejects_build_run_step_on_broker_and_worker_and_accepts_oci_boot_preset(
+        self, tmp_path: Path
+    ) -> None:
+        from simbox.deploy.mesh import MeshBroker
+        from simbox.fabric.drivers.remote_mesh import RemoteMeshClient, RemoteMeshDriver
+        from simbox.fabric.mesh_protocol import MESH_PROTOCOL_VERSION, MeshOperationError
+        from simbox.fabric.models import StepKind
+
+        exec_root = tmp_path / "exec-root"
+        exec_root.mkdir()
+        tart_drv = _FakeDriver(
+            BackendKind.MAC_TART_VM,
+            HardwareProvenance.APPLE_HARDWARE,
+            node_id="tart-mac-1",
+            supported_steps=(StepKind.BOOT, StepKind.DEV_RUN),
+        )
+        tart_manifest = tart_drv.probe_capabilities(node_id="tart-mac-1")
+        assert tart_manifest.supported_steps == (StepKind.BOOT, StepKind.DEV_RUN)
+
+        # 1. Broker rejects BUILD run_step for a Tart node advertising only BOOT + DEV_RUN.
+        broker = MeshBroker(tmp_path / "tart-broker")
+        try:
+            issued = broker.issue_join_code(node_id="tart-mac-1")
+            paired = broker.pair(
+                issued["code"],
+                {
+                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "node_id": "tart-mac-1",
+                    "manifest": tart_manifest.to_dict(),
+                    "mesh_features": list(
+                        mesh_worker.compute_worker_mesh_features(
+                            allow_remote_exec=True,
+                            exec_root=exec_root,
+                            backend=BackendKind.MAC_TART_VM,
+                        )
+                    ),
+                },
+            )
+            key = str(paired["key"])
+            est = broker.poll(
+                key,
+                {
+                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "action": "establish",
+                    "session_id": "s-tart-000001",
+                    "manifest": tart_manifest.to_dict(),
+                    "mesh_features": ["run-step"],
+                },
+            )
+            assert est is not None and est["lease_generation"] == 1
+            with pytest.raises(MeshOperationError) as exc_info:
+                broker.submit_job(
+                    MeshJobRequest(
+                        node_id="tart-mac-1",
+                        op="run_step",
+                        params={"step_kind": "build", "command": ["swift", "build"]},
+                    ).to_dict()
+                )
+            assert exc_info.value.code == "unsupported_step"
+
+            # DEV_RUN remains eligible for an opted-in Tart worker and is leased cleanly.
+            dev_result: list[dict[str, Any]] = []
+            dev_errors: list[BaseException] = []
+
+            def _submit_bg(req_obj: MeshJobRequest) -> None:
+                try:
+                    dev_result.append(broker.submit_job(req_obj.to_dict()))
+                except BaseException as exc:  # pragma: no cover - surfaced by test
+                    dev_errors.append(exc)
+
+            dev_req1 = MeshJobRequest(
+                node_id="tart-mac-1",
+                op="run_step",
+                op_id="op-tartdev00001",
+                params={"step_kind": "dev-run", "command": ["swift", "--version"]},
+                timeout_seconds=5.0,
+            )
+            t1 = threading.Thread(target=_submit_bg, args=(dev_req1,), daemon=True)
+            t1.start()
+            leased = broker.poll(
+                key,
+                {
+                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "action": "lease",
+                    "session_id": "s-tart-000001",
+                    "lease_generation": 1,
+                    "manifest": tart_manifest.to_dict(),
+                    "timeout_seconds": 5.0,
+                },
+            )
+            assert leased is not None and leased.get("op_id") == "op-tartdev00001"
+            broker.poll(
+                key,
+                {
+                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "action": "complete",
+                    "session_id": "s-tart-000001",
+                    "lease_generation": 1,
+                    "job_id": leased["job_id"],
+                    "op_id": leased["op_id"],
+                    "op": "run_step",
+                    "request_digest": leased["request_digest"],
+                    "result": {
+                        "ok": True,
+                        "op": "run_step",
+                        "outcome": "completed",
+                        "detail": "ok",
+                        "data": {"step_kind": "dev-run", "exit_code": 0},
+                    },
+                },
+            )
+            t1.join(timeout=5.0)
+            assert not dev_errors
+            assert dev_result and dev_result[0]["ok"] is True
+
+            # Lease revalidation fails a queued run_step if the node drops that step.
+            dev_result2: list[dict[str, Any]] = []
+            dev_errors2: list[BaseException] = []
+
+            def _submit_bg2(req_obj: MeshJobRequest) -> None:
+                try:
+                    dev_result2.append(broker.submit_job(req_obj.to_dict()))
+                except BaseException as exc:  # pragma: no cover - surfaced by test
+                    dev_errors2.append(exc)
+
+            dev_req2 = MeshJobRequest(
+                node_id="tart-mac-1",
+                op="run_step",
+                op_id="op-tartdev00002",
+                params={"step_kind": "dev-run", "command": ["swift", "--version"]},
+                timeout_seconds=5.0,
+            )
+            t2 = threading.Thread(target=_submit_bg2, args=(dev_req2,), daemon=True)
+            t2.start()
+            # Wait briefly for dev_req2 to enter the broker queue before refreshing manifest.
+            import time as _time
+
+            deadline = _time.monotonic() + 2.0
+            while _time.monotonic() < deadline:
+                with broker._cond:
+                    if "op-tartdev00002" in broker._ops:
+                        break
+                _time.sleep(0.01)
+            boot_only_manifest = _FakeDriver(
+                BackendKind.MAC_TART_VM,
+                HardwareProvenance.APPLE_HARDWARE,
+                node_id="tart-mac-1",
+                supported_steps=(StepKind.BOOT,),
+            ).probe_capabilities(node_id="tart-mac-1")
+            revalidated = broker.poll(
+                key,
+                {
+                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "action": "lease",
+                    "session_id": "s-tart-000001",
+                    "lease_generation": 1,
+                    "manifest": boot_only_manifest.to_dict(),
+                    "wait_seconds": 0.05,
+                },
+            )
+            assert revalidated is not None and "job_id" not in revalidated
+            t2.join(timeout=5.0)
+            assert not dev_errors2
+            assert dev_result2 and dev_result2[0]["ok"] is False
+            assert "does not advertise support for step 'dev-run'" in dev_result2[0]["error"]
+
+            # 2. Mesh boot_device accepts Tart OCI reference presets (matching ensure_device).
+            oci_ref = "ghcr.io/cirruslabs/macos-tahoe-base:latest"
+            boot_req = MeshJobRequest(
+                node_id="tart-mac-1",
+                op="boot_device",
+                params={"device_name": "tahoe-ci", "preset": oci_ref, "dry_run": True},
+            )
+            assert MeshJobRequest.from_dict(boot_req.to_dict()).params["preset"] == oci_ref
+
+            submitted_ops: list[dict[str, Any]] = []
+
+            class _StubClient(RemoteMeshClient):
+                def submit_job(self, req: MeshJobRequest) -> MeshJobResult:
+                    submitted_ops.append(req.to_dict())
+                    return MeshJobResult(
+                        ok=True,
+                        op="boot_device",
+                        outcome="completed",
+                        detail="ok",
+                        data={"action": "boot", "device": "tahoe-ci"},
+                    )
+
+            stub_client = _StubClient("https://console.example.com", "a" * 32)
+            remote_tart = RemoteMeshDriver(
+                stub_client,
+                node_id="tart-mac-1",
+                backend=BackendKind.MAC_TART_VM,
+                provenance=HardwareProvenance.APPLE_HARDWARE,
+            )
+            res = remote_tart.boot_device("tahoe-ci", preset=oci_ref, dry_run=True)
+            assert res.ok is True
+            assert submitted_ops[0]["params"]["preset"] == oci_ref
+
+            # Non-Tart RemoteMeshDriver still rejects OCI slash presets on boot_device.
+            remote_sim = RemoteMeshDriver(
+                stub_client,
+                node_id="mac-sim-1",
+                backend=BackendKind.MAC_NATIVE,
+                provenance=HardwareProvenance.APPLE_HARDWARE,
+            )
+            with pytest.raises(FabricError):
+                remote_sim.boot_device("iphone-18", preset=oci_ref, dry_run=True)
+        finally:
+            broker.close()
+
+        # 3. Worker-side defense-in-depth rejects BUILD on Tart worker (both explicit and probed).
+        build_req = MeshJobRequest(
+            node_id="tart-mac-1",
+            op="run_step",
+            params={"step_kind": "build", "command": ["swift", "build"]},
+        )
+        res_explicit = execute_mesh_job(
+            tart_drv,
+            build_req,
+            work_dir=tmp_path / "work",
+            node_id="tart-mac-1",
+            allow_remote_exec=True,
+            exec_root=exec_root,
+            supported_steps=tart_manifest.supported_steps,
+        )
+        assert res_explicit.ok is False
+        assert "does not support step 'build'" in (res_explicit.error or res_explicit.detail)
+
+        res_probed = execute_mesh_job(
+            tart_drv,
+            build_req,
+            work_dir=tmp_path / "work",
+            node_id="tart-mac-1",
+            allow_remote_exec=True,
+            exec_root=exec_root,
+        )
+        assert res_probed.ok is False
+        assert "does not support step 'build'" in (res_probed.error or res_probed.detail)

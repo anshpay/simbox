@@ -854,7 +854,11 @@ def _validate_mesh_op_params(op: str, raw_params: object) -> dict[str, Any]:
             raise FabricError(f"Invalid params for 'boot_device': {sorted(keys)}")
         dev = validate_driver_device_name(raw_params["device_name"])
         preset_raw = raw_params.get("preset")
-        preset = validate_driver_preset(preset_raw) if preset_raw is not None else None
+        preset = (
+            validate_driver_preset(preset_raw, allow_oci_ref=True)
+            if preset_raw is not None
+            else None
+        )
         dry_run = _validate_bool_param(raw_params.get("dry_run", False), "dry_run")
         return {"device_name": dev, "preset": preset, "dry_run": dry_run}
 

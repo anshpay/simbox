@@ -2582,9 +2582,18 @@ def test_start_device_settles_transient_starting_state_after_wait_home(
             )
         ]
 
+    clock = [100.0]
+
+    def fake_monotonic() -> float:
+        return clock[0]
+
+    def fake_sleep(seconds: float) -> None:
+        clock[0] += max(0.0, float(seconds))
+
     monkeypatch.setattr(client, "_run", fake_run)
     monkeypatch.setattr(client, "list_devices", fake_list_devices)
-    monkeypatch.setattr("simbox.native.client.time.sleep", lambda _s: None)
+    monkeypatch.setattr("simbox.native.client.time.monotonic", fake_monotonic)
+    monkeypatch.setattr("simbox.native.client.time.sleep", fake_sleep)
 
     boot = client.start_device("iphone18", wait_home=True, home_timeout=5.0)
     assert boot.reached_home is True
