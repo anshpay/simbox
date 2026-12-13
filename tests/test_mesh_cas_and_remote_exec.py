@@ -2517,12 +2517,13 @@ class TestFeatureGatingAndRemoteExec:
         big_file.write_bytes(os.urandom(3 * 1024 * 1024))
         big_m = w_store.put(big_file)
 
-        def _run_peer(mode: str) -> tuple[int, threading.Thread, socket.socket]:
+        def _run_peer(mode: str) -> tuple[int, threading.Thread, socket.socket, threading.Event]:
             srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             srv_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             srv_sock.bind(("127.0.0.1", 0))
             srv_sock.listen(1)
             port = srv_sock.getsockname()[1]
+            peer_release = threading.Event()
 
             def _serve() -> None:
                 try:
@@ -2547,17 +2548,20 @@ class TestFeatureGatingAndRemoteExec:
                             )
                             with contextlib.suppress(OSError):
                                 conn_sock.shutdown(socket.SHUT_WR)
+                            # Linger until client finishes reading 413 so Linux does not emit a
+                            # TCP RST for unread request-body bytes in the server recv buffer.
+                            peer_release.wait(timeout=5.0)
                         # In "abrupt_drop" mode, close immediately without any HTTP response.
                 except OSError:
                     pass
 
             th = threading.Thread(target=_serve, daemon=True)
             th.start()
-            return port, th, srv_sock
+            return port, th, srv_sock, peer_release
 
         # 1. Peer sends HTTP 413 immediately after headers without reading the 3 MiB body ->
         # upload_worker_artifact MUST raise MeshUploadRejected (NOT transient FabricError)!
-        port_413, th_413, sock_413 = _run_peer("early_413")
+        port_413, th_413, sock_413, release_413 = _run_peer("early_413")
         try:
             with pytest.raises(MeshUploadRejected, match="413"):
                 upload_worker_artifact(
@@ -2571,12 +2575,13 @@ class TestFeatureGatingAndRemoteExec:
                     timeout=10.0,
                 )
         finally:
+            release_413.set()
             th_413.join(timeout=5.0)
             sock_413.close()
 
         # 2. Peer drops connection without sending any HTTP status -> MUST stay transient
         # FabricError (NOT MeshUploadRejected)!
-        port_drop, th_drop, sock_drop = _run_peer("abrupt_drop")
+        port_drop, th_drop, sock_drop, release_drop = _run_peer("abrupt_drop")
         try:
             with pytest.raises(FabricError) as exc_drop:
                 upload_worker_artifact(
@@ -2591,6 +2596,7 @@ class TestFeatureGatingAndRemoteExec:
                 )
             assert not isinstance(exc_drop.value, MeshUploadRejected)
         finally:
+            release_drop.set()
             th_drop.join(timeout=5.0)
             sock_drop.close()
 
@@ -2669,6 +2675,8 @@ class TestFeatureGatingAndRemoteExec:
         ls.listen(3)
         port = ls.getsockname()[1]
         ok_body = json.dumps({"ok": True, "artifact_id": art_m.artifact_id}).encode("utf-8")
+        early_413_sent = threading.Event()
+        early_413_done = threading.Event()
         premature_200_sent = threading.Event()
         premature_200_done = threading.Event()
 
@@ -2709,7 +2717,8 @@ class TestFeatureGatingAndRemoteExec:
                         + ok_body
                     )
 
-                # 2. Early HTTPS TLS 1.3 HTTP 413 right after headers.
+                # 2. Early HTTPS TLS 1.3 HTTP 413 right after headers (linger until client reads it
+                # so Linux does not send a TCP RST for unread request-body bytes).
                 c2, _ = ls.accept()
                 with srv_ctx.wrap_socket(c2, server_side=True) as sc:
                     sc.settimeout(5.0)
@@ -2722,6 +2731,8 @@ class TestFeatureGatingAndRemoteExec:
                         )
                         + err_body
                     )
+                    early_413_sent.set()
+                    early_413_done.wait(timeout=5.0)
 
                 # 3. Premature HTTP 200 right after headers (kept open until client rejects it).
                 c3, _ = ls.accept()
@@ -2786,18 +2797,27 @@ class TestFeatureGatingAndRemoteExec:
             assert tls13_control_probe_seen is True
 
             # 2. Early HTTPS 413 raises MeshUploadRejected without losing first byte 'H'!
-            monkeypatch.setattr(mw, "_probe_early_response", real_probe)
-            with pytest.raises(MeshUploadRejected, match="413"):
-                upload_worker_artifact(
-                    f"https://127.0.0.1:{port}",
-                    "worker-tls-key",
-                    session_id="s-tls-0001",
-                    lease_generation=1,
-                    op_id=generate_op_id(),
-                    artifact_id=art_m.artifact_id,
-                    store=w_store,
-                    timeout=10.0,
-                )
+            def _sync_early_413_probe(sock: Any) -> tuple[bool, bytes]:
+                assert early_413_sent.wait(timeout=5.0)
+                readable, _, _ = select.select([sock], [], [], 2.0)
+                assert readable
+                return real_probe(sock)
+
+            monkeypatch.setattr(mw, "_probe_early_response", _sync_early_413_probe)
+            try:
+                with pytest.raises(MeshUploadRejected, match="413"):
+                    upload_worker_artifact(
+                        f"https://127.0.0.1:{port}",
+                        "worker-tls-key",
+                        session_id="s-tls-0001",
+                        lease_generation=1,
+                        op_id=generate_op_id(),
+                        artifact_id=art_m.artifact_id,
+                        store=w_store,
+                        timeout=10.0,
+                    )
+            finally:
+                early_413_done.set()
 
             # 3. Premature HTTPS 200 before full body is transmitted MUST hit the exact guard!
             def _sync_premature_probe(sock: Any) -> tuple[bool, bytes]:
