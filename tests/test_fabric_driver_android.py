@@ -457,10 +457,22 @@ def test_probe_ready_with_kvm_and_swiftshader_fallback(
             ("ios-27", "default", "x86_64"),  # Must NEVER be advertised!
         ),
     )
-    # Also add an AVD .ini targeting android-33 and a symlink inside system-images (must ignore)
+    # Also add an AVD targeting android-33 with verified boot files (no source.properties so it
+    # is NOT a creatable SDK image) and a symlink inside system-images (must ignore)
     avd_home = tmp_path / "avds"
     avd_home.mkdir()
     (avd_home / "Pixel_8_API_35.ini").write_text("target=android-33\n", encoding="utf-8")
+    avd_33_dir = avd_home / "Pixel_8_API_35.avd"
+    avd_33_dir.mkdir()
+    (avd_33_dir / "config.ini").write_text(
+        "hw.device.name=pixel_8\nimage.sysdir.1=system-images/android-33/\n",
+        encoding="utf-8",
+    )
+    img_33_dir = sdk / "system-images" / "android-33"
+    img_33_dir.mkdir(parents=True)
+    (img_33_dir / "system.img").write_bytes(b"api33-system")
+    (img_33_dir / "ramdisk.img").write_bytes(b"api33-ramdisk")
+    (img_33_dir / "kernel-ranchu").write_bytes(b"api33-kernel")
     monkeypatch.setenv("ANDROID_AVD_HOME", str(avd_home))
     (sdk / "system-images" / "android-99").symlink_to(tmp_path)
 
@@ -1077,9 +1089,11 @@ def test_boot_device_detached_launch_logs_quick_boot_and_poll(tmp_path: Path) ->
                 "pid": os.getpid(),
                 "pgrp": os.getpgrp(),
             }}
-            pathlib.Path({str(launch_meta)!r}).write_text(json.dumps(meta), encoding="utf-8")
             print("fake emulator started", flush=True)
             print("fake emulator stderr line", file=sys.stderr, flush=True)
+            tmp_meta = pathlib.Path({str(launch_meta)!r} + f".{{os.getpid()}}.tmp")
+            tmp_meta.write_text(json.dumps(meta), encoding="utf-8")
+            os.replace(tmp_meta, {str(launch_meta)!r})
             time.sleep(30.0)
         """,
         adb_script=f"""
@@ -1179,13 +1193,15 @@ def test_boot_device_quick_boot_default_omits_no_snapshot_load_and_uses_host_gpu
     _make_sdk_layout(
         sdk,
         emulator_script=f"""
-            import json, pathlib, sys, time
+            import json, os, pathlib, sys, time
             if "-list-avds" in sys.argv:
                 print("pixel-fast")
                 sys.exit(0)
-            pathlib.Path({str(launch_meta)!r}).write_text(
+            tmp_meta = pathlib.Path({str(launch_meta)!r} + f".{{os.getpid()}}.tmp")
+            tmp_meta.write_text(
                 json.dumps({{"argv": sys.argv[1:]}}), encoding="utf-8"
             )
+            os.replace(tmp_meta, {str(launch_meta)!r})
             time.sleep(30.0)
         """,
         adb_script=f"""
@@ -2595,7 +2611,8 @@ def test_ensure_then_boot_across_new_driver_instance_uses_selected_image_sdk_roo
                 for ini in sorted(avd_dir.glob("*.ini")):
                     print(ini.stem)
                 sys.exit(0)
-            pathlib.Path({str(launch_env_file)!r}).write_text(
+            tmp_env = pathlib.Path({str(launch_env_file)!r} + f".{{os.getpid()}}.tmp")
+            tmp_env.write_text(
                 json.dumps({{
                     "argv": sys.argv[1:],
                     "android_home": os.environ.get("ANDROID_HOME"),
@@ -2603,6 +2620,7 @@ def test_ensure_then_boot_across_new_driver_instance_uses_selected_image_sdk_roo
                 }}),
                 encoding="utf-8",
             )
+            os.replace(tmp_env, {str(launch_env_file)!r})
             time.sleep(30.0)
         """,
         adb_script=f"""
@@ -3612,13 +3630,15 @@ def test_saved_sdk_metadata_is_scoped_to_avd_directory(
                     for ini in sorted(avd_dir.glob("*.ini")):
                         print(ini.stem)
                     sys.exit(0)
-                pathlib.Path({str(launch_env_file)!r}).write_text(
+                tmp_env = pathlib.Path({str(launch_env_file)!r} + f".{{os.getpid()}}.tmp")
+                tmp_env.write_text(
                     json.dumps({{
                         "android_home": os.environ.get("ANDROID_HOME"),
                         "android_sdk_root": os.environ.get("ANDROID_SDK_ROOT"),
                     }}),
                     encoding="utf-8",
                 )
+                os.replace(tmp_env, {str(launch_env_file)!r})
                 time.sleep(30.0)
             """,
             adb_script=f"""
@@ -4415,13 +4435,15 @@ def test_boot_files_verified_against_single_sdk_root_for_ensure_sidecar_and_boot
             if "-list-avds" in sys.argv:
                 print("pixel-roots")
                 sys.exit(0)
-            pathlib.Path({str(launch_env_file)!r}).write_text(
+            tmp_env = pathlib.Path({str(launch_env_file)!r} + f".{{os.getpid()}}.tmp")
+            tmp_env.write_text(
                 json.dumps({{
                     "android_home": os.environ.get("ANDROID_HOME"),
                     "android_sdk_root": os.environ.get("ANDROID_SDK_ROOT"),
                 }}),
                 encoding="utf-8",
             )
+            os.replace(tmp_env, {str(launch_env_file)!r})
             time.sleep(30.0)
         """,
         adb_script=f"""
@@ -4664,7 +4686,10 @@ def test_unidentified_boot_files_do_not_fall_back_to_pointer_target(
         )
     )
     assert fallback_res.ok is True, fallback_res.detail
-    assert driver.probe_capabilities().supported_runtimes == ("android-35",)
+    manifest_empty_custom = driver.probe_capabilities()
+    assert manifest_empty_custom.status is NodeStatus.DEGRADED
+    assert manifest_empty_custom.supported_steps == ()
+    assert manifest_empty_custom.supported_runtimes == ()
 
 
 # ---------------------------------------------------------------------------
@@ -4700,13 +4725,15 @@ def test_mixed_absolute_system_and_relative_ramdisk_kernel_preserves_selected_sd
             if "-list-avds" in sys.argv:
                 print("pixel-mixed")
                 sys.exit(0)
-            pathlib.Path({str(launch_env_file)!r}).write_text(
+            tmp_env = pathlib.Path({str(launch_env_file)!r} + f".{{os.getpid()}}.tmp")
+            tmp_env.write_text(
                 json.dumps({{
                     "android_home": os.environ.get("ANDROID_HOME"),
                     "android_sdk_root": os.environ.get("ANDROID_SDK_ROOT"),
                 }}),
                 encoding="utf-8",
             )
+            os.replace(tmp_env, {str(launch_env_file)!r})
             time.sleep(30.0)
         """,
         adb_script=f"""
@@ -4804,9 +4831,22 @@ def test_mixed_absolute_system_and_relative_ramdisk_kernel_preserves_selected_sd
             with contextlib.suppress(OSError):
                 os.killpg(pid_2, signal.SIGKILL)
 
-    # 4. Once every winning boot file is in absolute entry 1, selected_sdk_root stays None.
+    # 4. With relative entry 2 still configured, evaluation remains root-dependent (retains sdk_a);
+    #    once all configured search paths are absolute, selected_sdk_root stays None.
     (abs_34 / "ramdisk.img").write_bytes(b"abs-api34-ramdisk")
     (abs_34 / "kernel-ranchu").write_bytes(b"abs-api34-kernel")
+    meta_still_has_rel = android_mod._read_avd_metadata_from_disk(
+        "pixel-mixed",
+        env={"ANDROID_AVD_HOME": str(avd_home)},
+        sdk_roots=(sdk_a, sdk_b),
+    )
+    assert meta_still_has_rel.runtime == "android-34"
+    assert meta_still_has_rel.selected_sdk_root == sdk_a
+
+    (avd_dir / "config.ini").write_text(
+        f"hw.device.name=pixel_8\nimage.sysdir.1={abs_34}/\n",
+        encoding="utf-8",
+    )
     meta_all_abs = android_mod._read_avd_metadata_from_disk(
         "pixel-mixed",
         env={"ANDROID_AVD_HOME": str(avd_home)},
@@ -4886,8 +4926,10 @@ def test_probe_excludes_incomplete_unverified_avd_from_boot_and_preserves_fallba
     )
     assert any("pixel-incomplete" in w for w in manifest_creatable.warnings)
 
-    # 3. Preserve fallback for an AVD with NO conflicting/incomplete local boot files and NO
-    #    creatable images (e.g. pointer target=android-34 without local image files).
+    # 3. Pointer-only AVD (target=android-34, config.ini without image.sysdir): keep target=
+    #    as a runtime metadata fallback for disk/ensure checks, but do NOT treat it as proof of
+    #    BOOT eligibility when no creatable image exists; independently creatable API 35 still
+    #    supplies BOOT.
     sdk_fallback = tmp_path / "sdk-fallback"
     _make_sdk_layout(
         sdk_fallback,
@@ -4910,8 +4952,195 @@ def test_probe_excludes_incomplete_unverified_avd_from_boot_and_preserves_fallba
     ptr_dir.mkdir()
     (ptr_dir / "config.ini").write_text("hw.device.name=pixel_8\n", encoding="utf-8")
 
+    ptr_meta = android_mod._read_avd_metadata_from_disk(
+        "pixel-pointer-only",
+        env={"ANDROID_AVD_HOME": str(avd_home)},
+        sdk_roots=(sdk_fallback,),
+    )
+    assert ptr_meta.runtime == "android-34"
+    assert ptr_meta.has_verified_boot_files is False
+
     driver_fallback = AndroidDriver(paths=paths, sdk_root=sdk_fallback, kvm_device=kvm_dev)
-    manifest_fallback = driver_fallback.probe_capabilities()
-    assert manifest_fallback.status is NodeStatus.READY
-    assert StepKind.BOOT in manifest_fallback.supported_steps
-    assert manifest_fallback.supported_runtimes == ("android-34",)
+    ensure_ptr_34 = driver_fallback.ensure_device(
+        DeviceSpec(
+            name="pixel-pointer-only",
+            platform="android",
+            preset="pixel_8",
+            runtime="android-34",
+        )
+    )
+    assert ensure_ptr_34.ok is True, ensure_ptr_34.detail
+
+    manifest_ptr_only = driver_fallback.probe_capabilities()
+    assert manifest_ptr_only.status is NodeStatus.DEGRADED
+    assert manifest_ptr_only.supported_steps == ()
+    assert StepKind.BOOT not in manifest_ptr_only.supported_steps
+    assert manifest_ptr_only.supported_runtimes == ()
+    assert any("pixel-pointer-only" in w for w in manifest_ptr_only.warnings)
+
+    _write_exec_script(
+        sdk_fallback / "cmdline-tools" / "latest" / "bin" / "avdmanager",
+        "import sys\nsys.exit(0)\n",
+    )
+    _make_complete_system_image(sdk_fallback, "android-35", "google_apis", "x86_64")
+    manifest_ptr_with_creatable = driver_fallback.probe_capabilities()
+    assert manifest_ptr_with_creatable.status is NodeStatus.READY
+    assert StepKind.BOOT in manifest_ptr_with_creatable.supported_steps
+    assert manifest_ptr_with_creatable.supported_runtimes == (
+        "android-35",
+        "system-images;android-35;google_apis;x86_64",
+    )
+
+
+# ---------------------------------------------------------------------------
+# PR #66 Round 9 Review Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_root_dependent_earlier_relative_sysdir_retains_verified_sdk_root_for_boot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Retain verified SDK B even when all winning boot files came from absolute entry 2."""
+    paths = SimboxPaths(home=tmp_path / "simbox")
+    kvm_dev = tmp_path / "kvm"
+    kvm_dev.touch()
+    avd_home = tmp_path / "avd-home"
+    avd_home.mkdir()
+    monkeypatch.setenv("ANDROID_AVD_HOME", str(avd_home))
+
+    launch_env_file = tmp_path / "launch_env.json"
+    sdk_a = tmp_path / "sdk-a"
+    sdk_b = tmp_path / "sdk-b"
+    sdk_b.mkdir(parents=True)
+
+    # Root A (first in root order): tools + relative entry 1 containing ONLY API 35 system.img.
+    # Root B (second in root order): NO files for relative entry 1.
+    _make_sdk_layout(
+        sdk_a,
+        with_avdmanager=False,
+        emulator_script=f"""
+            import json, os, pathlib, sys, time
+            if "-accel-check" in sys.argv:
+                print("accel:\\n0\\nKVM (version 12) is installed and usable.\\naccel")
+                sys.exit(0)
+            if "-list-avds" in sys.argv:
+                print("pixel-rel-before-abs")
+                sys.exit(0)
+            tmp_env = pathlib.Path({str(launch_env_file)!r} + f".{{os.getpid()}}.tmp")
+            tmp_env.write_text(
+                json.dumps({{
+                    "android_home": os.environ.get("ANDROID_HOME"),
+                    "android_sdk_root": os.environ.get("ANDROID_SDK_ROOT"),
+                }}),
+                encoding="utf-8",
+            )
+            os.replace(tmp_env, {str(launch_env_file)!r})
+            time.sleep(30.0)
+        """,
+        adb_script=f"""
+            import pathlib, sys
+            args = sys.argv[1:]
+            booted = pathlib.Path({str(launch_env_file)!r}).exists()
+            if args == ["devices", "-l"]:
+                print("List of devices attached")
+                if booted:
+                    print("emulator-5554          device transport_id:1")
+                sys.exit(0)
+            if args == ["-s", "emulator-5554", "emu", "avd", "name"]:
+                print("pixel-rel-before-abs")
+                print("OK")
+                sys.exit(0)
+            if args == ["-s", "emulator-5554", "shell", "getprop", "sys.boot_completed"]:
+                print("1")
+                sys.exit(0)
+            sys.exit(1)
+        """,
+        system_images=(),
+    )
+    a_35 = sdk_a / "system-images" / "android-35" / "google_apis" / "x86_64"
+    a_35.mkdir(parents=True)
+    (a_35 / "system.img").write_bytes(b"sdk-a-api35-system-only")
+
+    # Entry 2: complete absolute API 34 directory (all winning boot files under SDK B come here).
+    abs_34 = tmp_path / "ext" / "system-images" / "android-34" / "google_apis" / "x86_64"
+    abs_34.mkdir(parents=True)
+    (abs_34 / "system.img").write_bytes(b"abs-api34-system")
+    (abs_34 / "ramdisk.img").write_bytes(b"abs-api34-ramdisk")
+    (abs_34 / "kernel-ranchu").write_bytes(b"abs-api34-kernel")
+
+    (avd_home / "pixel-rel-before-abs.ini").write_text("target=android-34\n", encoding="utf-8")
+    avd_dir = avd_home / "pixel-rel-before-abs.avd"
+    avd_dir.mkdir()
+    (avd_dir / "config.ini").write_text(
+        "hw.device.name=pixel_8\n"
+        "image.sysdir.1=system-images/android-35/google_apis/x86_64/\n"
+        f"image.sysdir.2={abs_34}/\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("ANDROID_HOME", str(sdk_a))
+    monkeypatch.setenv("ANDROID_SDK_ROOT", str(sdk_b))
+    driver = AndroidDriver(
+        paths=paths,
+        kvm_device=kvm_dev,
+        boot_timeout=10.0,
+        poll_interval=0.05,
+    )
+
+    # 1. Even with no sidecar, boot_device() MUST launch under SDK B (where entry 1 is absent)
+    #    and MUST NOT fall back to SDK A (which would restore API 35 system.img)!
+    boot_no_sidecar = driver.boot_device("pixel-rel-before-abs")
+    pid_1 = boot_no_sidecar.data.get("pid")
+    try:
+        assert boot_no_sidecar.ok is True, boot_no_sidecar.detail
+        assert boot_no_sidecar.data["sdk_root"] == str(sdk_b)
+        env_1 = json.loads(launch_env_file.read_text(encoding="utf-8"))
+        assert env_1["android_home"] == str(sdk_b)
+        assert env_1["android_sdk_root"] == str(sdk_b)
+    finally:
+        if isinstance(pid_1, int):
+            with contextlib.suppress(OSError):
+                os.killpg(pid_1, signal.SIGKILL)
+
+    # 2. ensure_device() accepts API 34 and persists SDK B into the sidecar.
+    launch_env_file.unlink()
+    ensure_34 = driver.ensure_device(
+        DeviceSpec(
+            name="pixel-rel-before-abs",
+            platform="android",
+            preset="pixel_8",
+            runtime="android-34",
+        )
+    )
+    assert ensure_34.ok is True, ensure_34.detail
+    assert ensure_34.data["metadata_repaired"] is True
+    assert ensure_34.data["sdk_root"] == str(sdk_b)
+
+    # 3. With SDK B removed from discovery, boot_device() still launches under SDK B via sidecar.
+    monkeypatch.setenv("ANDROID_SDK_ROOT", str(sdk_a))
+    boot_sidecar = driver.boot_device("pixel-rel-before-abs")
+    pid_2 = boot_sidecar.data.get("pid")
+    try:
+        assert boot_sidecar.ok is True, boot_sidecar.detail
+        assert boot_sidecar.data["sdk_root"] == str(sdk_b)
+        env_2 = json.loads(launch_env_file.read_text(encoding="utf-8"))
+        assert env_2["android_home"] == str(sdk_b)
+        assert env_2["android_sdk_root"] == str(sdk_b)
+    finally:
+        if isinstance(pid_2, int):
+            with contextlib.suppress(OSError):
+                os.killpg(pid_2, signal.SIGKILL)
+
+    # 4. When every configured path is absolute, selected_sdk_root stays omitted (None).
+    (avd_dir / "config.ini").write_text(
+        f"hw.device.name=pixel_8\nimage.sysdir.1={abs_34}/\n",
+        encoding="utf-8",
+    )
+    meta_abs_only = android_mod._read_avd_metadata_from_disk(
+        "pixel-rel-before-abs",
+        env={"ANDROID_AVD_HOME": str(avd_home)},
+        sdk_roots=(sdk_a, sdk_b),
+    )
+    assert meta_abs_only.runtime == "android-34"
+    assert meta_abs_only.selected_sdk_root is None

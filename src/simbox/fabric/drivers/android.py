@@ -229,6 +229,7 @@ class _AvdDiskMetadata:
     pointer_ini: Path | None = None
     runtime_unverified: bool = False
     selected_sdk_root: Path | None = None
+    has_verified_boot_files: bool = False
 
 
 @dataclass(frozen=True)
@@ -1372,6 +1373,10 @@ def _evaluate_sysdir_candidates_for_root(
     sdk_root: Path | None,
 ) -> _SysdirRootEvaluation:
     """Evaluate ordered ``image.sysdir`` candidates against a single launch SDK root."""
+    has_any_relative_candidate = any(
+        cand.configured_path is not None and not cand.configured_path.is_absolute()
+        for cand in candidates
+    )
     resolved_entries: list[tuple[_SysdirCandidate, Path | None]] = [
         (cand, _resolve_configured_sysdir_dir_for_root(cand.configured_path, sdk_root))
         for cand in candidates
@@ -1416,16 +1421,14 @@ def _evaluate_sysdir_candidates_for_root(
                 has_existing_dir=True,
             )
         winner = boot_winners[0][1]
-        uses_relative_winner = any(
-            (cand.configured_path is not None and not cand.configured_path.is_absolute())
-            or cand.sysdir_rel is not None
-            for _, cand in boot_winners
-        )
         winner_sysdir_rel = next(
             (cand.sysdir_rel for _, cand in boot_winners if cand.sysdir_rel is not None),
             winner.sysdir_rel,
         )
-        selected_root = sdk_root if uses_relative_winner else None
+        # Retain sdk_root whenever ANY configured search path is relative, because even an
+        # earlier or optional non-winning relative entry makes the result root-dependent;
+        # omit sdk_root only when every configured search path is absolute.
+        selected_root = sdk_root if has_any_relative_candidate else None
         return _SysdirRootEvaluation(
             sdk_root=selected_root,
             runtime=winner.runtime,
@@ -1439,10 +1442,7 @@ def _evaluate_sysdir_candidates_for_root(
 
     for cand, resolved_dir in resolved_entries:
         if resolved_dir is not None and cand.runtime is not None:
-            uses_relative_cand = (
-                cand.configured_path is not None and not cand.configured_path.is_absolute()
-            ) or cand.sysdir_rel is not None
-            selected_root = sdk_root if uses_relative_cand else None
+            selected_root = sdk_root if has_any_relative_candidate else None
             return _SysdirRootEvaluation(
                 sdk_root=selected_root,
                 runtime=cand.runtime,
@@ -1483,8 +1483,8 @@ def _extract_sysdir_metadata(
     entries: Mapping[str, str],
     *,
     sdk_roots: Sequence[Path] = (),
-) -> tuple[str | None, str | None, str | None, bool, Path | None]:
-    """Extract ``(runtime, package_id, sysdir_rel, unverified, selected_sdk_root)``.
+) -> _SysdirRootEvaluation:
+    """Evaluate ``image.sysdir.<N>`` entries across candidate SDK roots independently.
 
     Evaluates each candidate SDK root independently (never combining boot files across
     separate SDK roots) in priority order, matching the Android Emulator's single-root
@@ -1513,12 +1513,10 @@ def _extract_sysdir_metadata(
             ):
                 runtime = _normalize_android_runtime_request(api_s) or api_s.lower()
                 package_id = f"system-images;{api_s};{tag_s};{abi_s}"
-                if configured_path is not None and configured_path.is_absolute():
-                    sysdir_rel: str | None = None
-                elif configured_path is not None:
-                    sysdir_rel = configured_path.as_posix()
+                if configured_path is not None and not configured_path.is_absolute():
+                    sysdir_rel: str | None = configured_path.as_posix()
                 else:
-                    sysdir_rel = f"system-images/{api_s}/{tag_s}/{abi_s}"
+                    sysdir_rel = None
                 candidates.append(
                     _SysdirCandidate(
                         runtime=runtime,
@@ -1558,7 +1556,16 @@ def _extract_sysdir_metadata(
             )
 
     if not candidates:
-        return None, None, None, False, None
+        return _SysdirRootEvaluation(
+            sdk_root=None,
+            runtime=None,
+            package_id=None,
+            sysdir_rel=None,
+            unverified=False,
+            has_boot_files=False,
+            has_complete_boot_files=False,
+            has_existing_dir=False,
+        )
 
     eval_roots: Sequence[Path | None] = _dedupe_sdk_roots(sdk_roots) if sdk_roots else (None,)
     evaluations = [_evaluate_sysdir_candidates_for_root(candidates, root) for root in eval_roots]
@@ -1566,23 +1573,31 @@ def _extract_sysdir_metadata(
     # Tier 1: first single SDK root providing a complete, consistent, verified boot layout.
     for ev in evaluations:
         if ev.has_complete_boot_files and not ev.unverified:
-            return ev.runtime, ev.package_id, ev.sysdir_rel, False, ev.sdk_root
+            return ev
 
     # Tier 2: boot files exist locally under at least one root, but no single root provides
     # a verified complete layout (conflicting entries, unidentified path, or incomplete files).
     for ev in evaluations:
         if ev.has_boot_files:
-            return None, None, None, True, None
+            return _SysdirRootEvaluation(
+                sdk_root=None,
+                runtime=None,
+                package_id=None,
+                sysdir_rel=None,
+                unverified=True,
+                has_boot_files=True,
+                has_complete_boot_files=False,
+                has_existing_dir=True,
+            )
 
     # Tier 3: no boot files exist locally; prefer the first root with an existing directory.
     for ev in evaluations:
         if ev.has_existing_dir and ev.runtime is not None:
-            return ev.runtime, ev.package_id, ev.sysdir_rel, False, ev.sdk_root
+            return ev
 
     # Tier 4: fall back to the first declared candidate with parsed runtime metadata (or None
     # with unverified=False so pointer target= fallback still works when no boot files won).
-    first = evaluations[0]
-    return first.runtime, first.package_id, first.sysdir_rel, first.unverified, first.sdk_root
+    return evaluations[0]
 
 
 def _read_avd_metadata_from_disk(
@@ -1607,6 +1622,7 @@ def _read_avd_metadata_from_disk(
     found_pointer_ini: Path | None = None
     runtime_unverified = False
     selected_sdk_root: Path | None = None
+    has_verified_boot_files = False
     effective_sdk_roots: Sequence[Path] = (
         sdk_roots if sdk_roots is not None else _default_sdk_roots_from_env(env)
     )
@@ -1669,48 +1685,49 @@ def _read_avd_metadata_from_disk(
         if not has_pointer_ini and not has_config_ini:
             continue
 
-        cfg_rt, cfg_pkg, cfg_sysdir, cfg_unverified, cfg_sdk_root = _extract_sysdir_metadata(
-            config_entries, sdk_roots=effective_sdk_roots
-        )
-        ptr_rt, ptr_pkg, ptr_sysdir, ptr_unverified, ptr_sdk_root = _extract_sysdir_metadata(
-            pointer_entries, sdk_roots=effective_sdk_roots
-        )
+        cfg_eval = _extract_sysdir_metadata(config_entries, sdk_roots=effective_sdk_roots)
+        ptr_eval = _extract_sysdir_metadata(pointer_entries, sdk_roots=effective_sdk_roots)
 
         target_val = pointer_entries.get("target") or config_entries.get("target")
         target_rt: str | None = None
         if target_val and _is_valid_android_runtime_token(target_val):
             target_rt = _normalize_android_runtime_request(target_val) or target_val.lower()
 
-        if cfg_unverified:
+        if cfg_eval.unverified:
             runtime = None
             package_id = None
             sysdir_rel = None
             selected_sdk_root = None
             runtime_unverified = True
-        elif cfg_rt is not None:
-            runtime = cfg_rt
-            package_id = cfg_pkg
-            sysdir_rel = cfg_sysdir
-            selected_sdk_root = cfg_sdk_root
+            has_verified_boot_files = False
+        elif cfg_eval.runtime is not None:
+            runtime = cfg_eval.runtime
+            package_id = cfg_eval.package_id
+            sysdir_rel = cfg_eval.sysdir_rel
+            selected_sdk_root = cfg_eval.sdk_root
             runtime_unverified = False
-        elif ptr_unverified:
+            has_verified_boot_files = cfg_eval.has_complete_boot_files
+        elif ptr_eval.unverified:
             runtime = None
             package_id = None
             sysdir_rel = None
             selected_sdk_root = None
             runtime_unverified = True
-        elif ptr_rt is not None:
-            runtime = ptr_rt
-            package_id = ptr_pkg
-            sysdir_rel = ptr_sysdir
-            selected_sdk_root = ptr_sdk_root
+            has_verified_boot_files = False
+        elif ptr_eval.runtime is not None:
+            runtime = ptr_eval.runtime
+            package_id = ptr_eval.package_id
+            sysdir_rel = ptr_eval.sysdir_rel
+            selected_sdk_root = ptr_eval.sdk_root
             runtime_unverified = False
+            has_verified_boot_files = ptr_eval.has_complete_boot_files
         else:
             runtime = target_rt
             package_id = None
             sysdir_rel = None
             selected_sdk_root = None
             runtime_unverified = False
+            has_verified_boot_files = False
 
         raw_dev_name = config_entries.get("hw.device.name") or pointer_entries.get("hw.device.name")
         if raw_dev_name:
@@ -1728,6 +1745,7 @@ def _read_avd_metadata_from_disk(
         pointer_ini=found_pointer_ini,
         runtime_unverified=runtime_unverified,
         selected_sdk_root=selected_sdk_root,
+        has_verified_boot_files=has_verified_boot_files,
     )
 
 
@@ -3207,21 +3225,24 @@ class AndroidDriver:
                     env=env_snapshot,
                     discovered_roots=tools.sdk_roots,
                 )
-                if avd_meta.runtime_unverified:
+                avd_pkg = avd_meta.package_id
+                parsed_pkg = (
+                    _parse_system_image_package_id(avd_pkg) if avd_pkg is not None else None
+                )
+                if avd_pkg is not None and parsed_pkg is not None:
+                    _api_tok, pkg_major, _pkg_minor, _tag_s, pkg_abi = parsed_pkg
+                    if not _is_abi_compatible_with_host(pkg_abi, host_arch, api_level=pkg_major):
+                        incompatible_avds.append((avd, avd_pkg))
+                        continue
+                if avd_meta.runtime_unverified or not avd_meta.has_verified_boot_files:
                     unverified_avds.append(avd)
                     continue
-                avd_pkg = avd_meta.package_id
-                if avd_pkg is not None:
-                    parsed_pkg = _parse_system_image_package_id(avd_pkg)
-                    if parsed_pkg is not None:
-                        _api_tok, pkg_major, _pkg_minor, _tag_s, pkg_abi = parsed_pkg
-                        if not _is_abi_compatible_with_host(
-                            pkg_abi, host_arch, api_level=pkg_major
-                        ):
-                            incompatible_avds.append((avd, avd_pkg))
-                            continue
-                        if len(avd_pkg) <= _MAX_RUNTIME_TOKEN_LEN:
-                            package_set.setdefault(avd_pkg.lower(), avd_pkg)
+                if (
+                    avd_pkg is not None
+                    and parsed_pkg is not None
+                    and len(avd_pkg) <= _MAX_RUNTIME_TOKEN_LEN
+                ):
+                    package_set.setdefault(avd_pkg.lower(), avd_pkg)
                 runnable_avds.append(avd)
                 avd_rt = avd_meta.runtime
                 if avd_rt is not None and _is_valid_android_runtime_token(avd_rt):
@@ -3240,8 +3261,8 @@ class AndroidDriver:
                 unver_desc = ", ".join(unverified_avds[:4])
                 warnings.append(
                     sanitize_warning(
-                        "Ignoring existing Android AVD(s) with incomplete, conflicting, or "
-                        f"unidentified boot files: {unver_desc}."
+                        "Ignoring existing Android AVD(s) without verified bootable image files: "
+                        f"{unver_desc}."
                     )
                 )
 

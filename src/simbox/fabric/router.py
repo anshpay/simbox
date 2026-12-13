@@ -77,7 +77,7 @@ _ANDROID_API_RE = re.compile(
 )
 _BARE_ANDROID_API_RE = re.compile(r"^([0-9]{1,3}(?:\.[0-9]{1,2})?)\Z", re.ASCII)
 _TART_MACOS_VERSION_CANDIDATE_RE = re.compile(
-    r"(?<![A-Za-z0-9])macos([-_.]*)(v?[0-9]+(?:[-_.]+[0-9]+)*)",
+    r"(?<![A-Za-z0-9])macos([-_.]*)(v?[0-9]+(?:[-_.]+[0-9]+)*[A-Za-z0-9]*(?:\.(?![A-Za-z0-9]))?)",
     re.ASCII | re.IGNORECASE,
 )
 _TART_MACOS_SUPPORTED_VERSION_RE = re.compile(
@@ -640,14 +640,18 @@ def tart_source_satisfies_runtime(
     if not advertised_runtimes or not isinstance(source, str) or "/" not in source:
         return False
     source_runtimes = extract_tart_source_runtimes(source)
-    if not source_runtimes or not runtime_matches(
-        requested_runtime, source_runtimes, platform="macos"
-    ):
+    if not source_runtimes:
+        return False
+    req_parsed = parse_runtime_token(requested_runtime)
+    if req_parsed is None:
+        return False
+    if req_parsed.normalized == "macos":
+        return runtime_matches("macos", advertised_runtimes, platform="macos")
+    if not runtime_matches(requested_runtime, source_runtimes, platform="macos"):
         return False
     if runtime_matches(requested_runtime, advertised_runtimes, platform="macos"):
         return True
-    req_parsed = parse_runtime_token(requested_runtime)
-    if req_parsed is not None and req_parsed.version is not None and "." in req_parsed.version:
+    if req_parsed.version is not None and "." in req_parsed.version:
         major_token = f"macos-{req_parsed.version.split('.', 1)[0]}"
         return runtime_matches(major_token, advertised_runtimes, platform="macos")
     return False

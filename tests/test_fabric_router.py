@@ -1716,9 +1716,49 @@ class TestSlice4ARoutingInvariants:
         assert (
             extract_tart_source_runtimes("registry.example/team/macos-26.2-base:macos-26.2-3") == ()
         )
+        assert extract_tart_source_runtimes("registry.example/team/macos-base:macos-26.3rc1") == ()
+        assert (
+            extract_tart_source_runtimes("registry.example/team/macos-15-base:macos-26.3rc1") == ()
+        )
+        assert extract_tart_source_runtimes("registry.example/team/macos-base:macos-26.3.") == ()
+        assert extract_tart_source_runtimes(
+            "registry.example/team/macos-base:macos-26.3.stable"
+        ) == ("macos-26.3", "macos-26")
+        assert extract_tart_source_runtimes("registry.example/team/macos-26.3-base:stable") == (
+            "macos-26.3",
+            "macos-26",
+        )
+        assert not tart_source_satisfies_runtime(
+            "registry.example/team/macos-base:macos-26.3rc1",
+            "macos-26.3",
+            fresh_tart.supported_runtimes,
+        )
         assert not tart_source_satisfies_runtime(
             "registry.example/team/macos-26.2-base:macos-26-3",
             "macos-26.2",
+            fresh_tart.supported_runtimes,
+        )
+        # Generic "macos" selector agrees with Tart ensure when the OCI source has valid
+        # macOS evidence and the host advertises generic "macos", while still rejecting
+        # contradictory or unverified sources and hosts not advertising generic "macos".
+        assert tart_source_satisfies_runtime(
+            "registry.example/team/macos-26.2-base:stable",
+            "macos",
+            fresh_tart.supported_runtimes,
+        )
+        assert not tart_source_satisfies_runtime(
+            "registry.example/team/macos-26.2-base:stable",
+            "macos",
+            ("macos-26",),
+        )
+        assert not tart_source_satisfies_runtime(
+            "registry.example/team/macos-15-base:macos-26.2",
+            "macos",
+            fresh_tart.supported_runtimes,
+        )
+        assert not tart_source_satisfies_runtime(
+            "registry.example/team/custom-image:stable",
+            "macos",
             fresh_tart.supported_runtimes,
         )
         assert not tart_source_satisfies_runtime(
