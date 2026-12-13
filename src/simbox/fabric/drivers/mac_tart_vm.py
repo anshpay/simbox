@@ -1812,34 +1812,35 @@ class MacTartVmDriver:
 
         last_exc: OSError | None = None
         for candidate, scope in candidates:
-            if os.path.lexists(candidate):
+            try:
+                st = os.lstat(candidate)
+            except FileNotFoundError:
                 try:
+                    candidate.mkdir(mode=0o700, exist_ok=True)
                     st = os.lstat(candidate)
                 except OSError as exc:
                     last_exc = exc
                     continue
-                if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-                    raise FabricError(
-                        f"Refusing symlinked or non-directory commit holding dir: {candidate}"
-                    )
-                if st.st_dev != vms_dev:
-                    continue
-                with contextlib.suppress(OSError):
-                    os.chmod(candidate, 0o700)
-                return candidate, scope
-            try:
-                candidate.mkdir(mode=0o700, exist_ok=True)
-                st = os.lstat(candidate)
-                if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-                    raise FabricError(
-                        f"Refusing symlinked or non-directory commit holding dir: {candidate}"
-                    )
-                os.chmod(candidate, 0o700)
-                _fsync_dir_strict(candidate.parent)
-                return candidate, scope
             except OSError as exc:
                 last_exc = exc
                 continue
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                raise FabricError(
+                    f"Refusing symlinked or non-directory commit holding dir: {candidate}"
+                )
+            if st.st_dev != vms_dev:
+                continue
+            try:
+                os.chmod(candidate, 0o700)
+                # Always sync the holding root's parent strictly — even when reusing an
+                # existing directory — so a prior failed parent sync after `mkdir` cannot
+                # leave a quarantine move without a durable holding-root parent entry.
+                _fsync_dir_strict(candidate.parent)
+            except OSError as exc:
+                raise FabricError(
+                    f"Failed to prepare and sync commit holding directory {candidate}: {exc}"
+                ) from exc
+            return candidate, scope
         raise FabricError(
             f"Unable to prepare same-filesystem commit holding directory for {vms_dir}: {last_exc}"
         )
@@ -3545,6 +3546,11 @@ class MacTartVmDriver:
                 resumed_commit_slot=resumed_commit_slot,
             )
             if pub_status != "ok":
+                post_rename_failure = pub_status in (
+                    "publish_sync_failed",
+                    "publish_verification_failed",
+                    "publish_identity_mismatch",
+                )
                 preserve_published_records = pub_status in (
                     "publish_sync_failed",
                     "publish_verification_failed",
@@ -3554,6 +3560,13 @@ class MacTartVmDriver:
                 stage_retained = pub_status != "publish_identity_mismatch"
                 if not stage_retained:
                     self._remove_vm_staging_record(clean_name, staging_name)
+                dest_confirmed_absent = (
+                    not post_rename_failure
+                    and pub_status != "destination_exists"
+                    and _lstat_presence(vms_dir / clean_name) is False
+                )
+                reported_state = "absent" if dest_confirmed_absent else "unknown"
+                reported_transition = "unconfirmed" if post_rename_failure else "noop"
                 return DriverActionResult(
                     ok=False,
                     backend=self.backend,
@@ -3570,9 +3583,9 @@ class MacTartVmDriver:
                         "staging_name": staging_name,
                         "stage_retained": stage_retained,
                         "retained_unverified_stages": list(retained_unverified_stages),
-                        "lifecycle_transition": "noop",
+                        "lifecycle_transition": reported_transition,
                         "prior_state": "absent",
-                        "state": "absent",
+                        "state": reported_state,
                     },
                 )
 

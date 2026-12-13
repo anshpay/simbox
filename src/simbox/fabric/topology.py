@@ -1678,10 +1678,19 @@ def _is_partial_boot_result(result: DriverActionResult) -> bool:
     return data.get("partial_boot") is True or transition == "partial_boot"
 
 
+def _boot_result_cleaned_up(data: Mapping[str, Any]) -> bool:
+    if data.get("cleanup_succeeded") is True:
+        return True
+    boot_transition = data.get("boot_transition")
+    return isinstance(boot_transition, Mapping) and boot_transition.get("cleanup_succeeded") is True
+
+
 def _should_rollback_boot_result(result: DriverActionResult) -> bool:
     """Return True iff ``result`` indicates this run actually started/thawed/woke/partial-booted."""
     data = result.data if isinstance(result.data, dict) else {}
     if _is_prior_running(data):
+        return False
+    if not result.ok and _boot_result_cleaned_up(data):
         return False
     transition = data.get("lifecycle_transition")
     if isinstance(transition, str) and transition == "already_running":

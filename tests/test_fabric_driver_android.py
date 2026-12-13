@@ -2809,7 +2809,27 @@ def test_existing_avd_custom_pointer_path_and_contradictory_package_runtime_reje
     assert bad_pkg.data["conflict_field"] == "runtime"
     assert bad_pkg.data["actual_runtime"] == "android-34"
 
-    # Matching API runtime selector android-34 succeeds against custom path= AVD
+    # Matching API runtime selector without config.ini image.sysdir fails bootability check
+    # consistently with boot_device() until config.ini declares image.sysdir.1!
+    missing_sysdir_34 = driver.ensure_device(
+        DeviceSpec(
+            name="pixel-custom-34",
+            platform="android",
+            preset="pixel_8",
+            runtime="android-34",
+        )
+    )
+    assert missing_sysdir_34.ok is False
+    assert missing_sysdir_34.data["conflict"] is True
+    assert missing_sysdir_34.data["conflict_field"] == "image.sysdir"
+    assert missing_sysdir_34.data["missing_config_sysdir"] is True
+    assert "image.sysdir" in missing_sysdir_34.detail
+
+    # Once config.ini records matching image.sysdir.1, matching API and package both succeed
+    (custom_34_dir / "config.ini").write_text(
+        "hw.device.name=pixel_8\nimage.sysdir.1=system-images/android-34/google_apis/x86_64/\n",
+        encoding="utf-8",
+    )
     ok_api34 = driver.ensure_device(
         DeviceSpec(
             name="pixel-custom-34",
@@ -2819,12 +2839,6 @@ def test_existing_avd_custom_pointer_path_and_contradictory_package_runtime_reje
         )
     )
     assert ok_api34.ok is True, ok_api34.detail
-
-    # Once config.ini records matching image.sysdir.1, matching package succeeds and 35 still fails
-    (custom_34_dir / "config.ini").write_text(
-        "hw.device.name=pixel_8\nimage.sysdir.1=system-images/android-34/google_apis/x86_64/\n",
-        encoding="utf-8",
-    )
     ok_pkg34 = driver.ensure_device(
         DeviceSpec(
             name="pixel-custom-34",
@@ -4959,6 +4973,7 @@ def test_probe_excludes_incomplete_unverified_avd_from_boot_and_preserves_fallba
     )
     assert ptr_meta.runtime == "android-34"
     assert ptr_meta.has_verified_boot_files is False
+    assert ptr_meta.has_config_sysdir is False
 
     driver_fallback = AndroidDriver(paths=paths, sdk_root=sdk_fallback, kvm_device=kvm_dev)
     ensure_ptr_34 = driver_fallback.ensure_device(
@@ -4969,7 +4984,19 @@ def test_probe_excludes_incomplete_unverified_avd_from_boot_and_preserves_fallba
             runtime="android-34",
         )
     )
-    assert ensure_ptr_34.ok is True, ensure_ptr_34.detail
+    assert ensure_ptr_34.ok is False
+    assert ensure_ptr_34.data["conflict"] is True
+    assert ensure_ptr_34.data["conflict_field"] == "image.sysdir"
+    assert ensure_ptr_34.data["missing_config_sysdir"] is True
+    assert "image.sysdir" in ensure_ptr_34.detail
+
+    boot_ptr_only = driver_fallback.boot_device("pixel-pointer-only")
+    assert boot_ptr_only.ok is False
+    assert boot_ptr_only.data["did_transition"] is False
+    assert boot_ptr_only.data["partial_boot"] is False
+    assert boot_ptr_only.data["conflict_field"] == "image.sysdir"
+    assert boot_ptr_only.data["missing_config_sysdir"] is True
+    assert "image.sysdir" in boot_ptr_only.detail
 
     manifest_ptr_only = driver_fallback.probe_capabilities()
     assert manifest_ptr_only.status is NodeStatus.DEGRADED
@@ -5154,7 +5181,8 @@ def test_root_dependent_earlier_relative_sysdir_retains_verified_sdk_root_for_bo
 @pytest.mark.parametrize(
     ("case_id", "entry1_files", "entry2_api", "entry2_files", "expect_verified"),
     [
-        # Conflict cases: higher-priority filename in entry 2 (API 35) overrides entry 1 (API 34)
+        # Conflict cases: kernel-ranchu-64 (filename-first) or missing vendor.img in entry 2
+        # overrides/splits entry 1 (API 34) with API 35.
         (
             "kernel_ranchu_64_in_entry2",
             ("system.img", "ramdisk.img", "kernel-ranchu"),
@@ -5163,18 +5191,27 @@ def test_root_dependent_earlier_relative_sysdir_retains_verified_sdk_root_for_bo
             False,
         ),
         (
+            "vendor_img_in_entry2",
+            ("system.img", "ramdisk.img", "kernel-ranchu"),
+            "android-35",
+            ("vendor.img",),
+            False,
+        ),
+        # Partition *-qemu.img files live only in the AVD content dir, NOT SDK sysdirs:
+        # an API 35 system-qemu.img or vendor-qemu.img in entry 2 MUST NOT disqualify API 34!
+        (
             "system_qemu_in_entry2",
             ("system.img", "ramdisk.img", "kernel-ranchu"),
             "android-35",
             ("system-qemu.img",),
-            False,
+            True,
         ),
         (
             "vendor_qemu_in_entry2",
             ("system.img", "ramdisk.img", "kernel-ranchu", "vendor.img"),
             "android-35",
             ("vendor-qemu.img",),
-            False,
+            True,
         ),
         # Inverse controls: entry 1 wins every group OR entry 2 matches the exact same API 34 pkg
         (
@@ -5426,6 +5463,7 @@ def test_pointer_ini_sysdir_does_not_establish_bootability_only_config_ini_quali
     assert ptr_only_meta.runtime == "android-35"
     assert ptr_only_meta.package_id == "system-images;android-35;google_apis;x86_64"
     assert ptr_only_meta.has_verified_boot_files is False
+    assert ptr_only_meta.has_config_sysdir is False
     assert ptr_only_meta.selected_sdk_root is None
 
     driver = AndroidDriver(
@@ -5444,17 +5482,6 @@ def test_pointer_ini_sysdir_does_not_establish_bootability_only_config_ini_quali
     assert any("pixel-ptr-sysdir" in w for w in manifest_ptr.warnings)
 
     preset = "pixel_8" if has_config_ini_file else "default"
-    ensure_match = driver.ensure_device(
-        DeviceSpec(
-            name="pixel-ptr-sysdir",
-            platform="android",
-            preset=preset,
-            runtime="android-35",
-        )
-    )
-    assert ensure_match.ok is True, ensure_match.detail
-    assert "metadata_repaired" not in ensure_match.data
-
     ensure_mismatch = driver.ensure_device(
         DeviceSpec(
             name="pixel-ptr-sysdir",
@@ -5465,7 +5492,34 @@ def test_pointer_ini_sysdir_does_not_establish_bootability_only_config_ini_quali
     )
     assert ensure_mismatch.ok is False
     assert ensure_mismatch.data["conflict"] is True
+    assert ensure_mismatch.data["conflict_field"] == "runtime"
     assert ensure_mismatch.data["actual_runtime"] == "android-35"
+
+    # Consistent with probe_capabilities() and boot_device(): ensure_device() and boot_device()
+    # both refuse pointer-only AVDs lacking config.ini image.sysdir entries without spawning.
+    ensure_match = driver.ensure_device(
+        DeviceSpec(
+            name="pixel-ptr-sysdir",
+            platform="android",
+            preset=preset,
+            runtime="android-35",
+        )
+    )
+    assert ensure_match.ok is False
+    assert ensure_match.data["conflict"] is True
+    assert ensure_match.data["conflict_field"] == "image.sysdir"
+    assert ensure_match.data["missing_config_sysdir"] is True
+    assert "image.sysdir" in ensure_match.detail
+    assert "metadata_repaired" not in ensure_match.data
+
+    boot_ptr = driver.boot_device("pixel-ptr-sysdir")
+    assert boot_ptr.ok is False
+    assert boot_ptr.data["did_transition"] is False
+    assert boot_ptr.data["partial_boot"] is False
+    assert boot_ptr.data["conflict_field"] == "image.sysdir"
+    assert boot_ptr.data["missing_config_sysdir"] is True
+    assert "image.sysdir" in boot_ptr.detail
+    assert not launch_env_file.exists()
 
     # 2. Inverse control: once config.ini itself declares the complete image.sysdir.1,
     #    probe advertises READY + BOOT + API 35, ensure repairs sidecar, and boot launches sdk.
@@ -5514,3 +5568,138 @@ def test_pointer_ini_sysdir_does_not_establish_bootability_only_config_ini_quali
         if isinstance(pid, int):
             with contextlib.suppress(OSError):
                 os.killpg(pid, signal.SIGKILL)
+
+
+# ---------------------------------------------------------------------------
+# PR #66 Round 11 Review Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_stop_device_expected_serials_binding_and_validation(tmp_path: Path) -> None:
+    """Bind stop_device() strictly to expected_serials and reject malformed inputs."""
+    paths = SimboxPaths(home=tmp_path / "simbox")
+
+    # 1. Defensive validation of expected_serials (even on dry_run=True)
+    driver_val = AndroidDriver(paths=paths)
+    for bad_expected in (
+        "emulator-5554",
+        b"emulator-5554",
+        {"emulator-5554": True},
+        [123],
+        [""],
+        ["   "],
+        ["emulator-5554;id"],
+    ):
+        with pytest.raises(FabricError):
+            driver_val.stop_device(
+                "pixel-stop",
+                dry_run=True,
+                expected_serials=bad_expected,  # type: ignore[arg-type]
+            )
+    dry_ok = driver_val.stop_device(
+        "pixel-stop",
+        dry_run=True,
+        expected_serials={"EMULATOR-5554"},
+    )
+    assert dry_ok.ok is True
+    assert dry_ok.data["expected_serials"] == ["emulator-5554"]
+
+    # 2. Matching expected_serials stops the bound emulator cleanly (case-insensitive match)
+    state_file = tmp_path / "running.flag"
+    state_file.write_text("1", encoding="utf-8")
+
+    def _mark_stopped() -> None:
+        state_file.unlink(missing_ok=True)
+
+    with _FakeEmulatorConsole(avd_name="pixel-stop", on_kill=_mark_stopped) as console_match:
+        sdk_match = tmp_path / "sdk-match"
+        _make_sdk_layout(
+            sdk_match,
+            adb_script=f"""
+                import pathlib, sys
+                args = sys.argv[1:]
+                serial = {console_match.serial!r}
+                running = pathlib.Path({str(state_file)!r}).exists()
+                if args == ["devices", "-l"]:
+                    print("List of devices attached")
+                    if running:
+                        print(f"{{serial}}          device transport_id:1")
+                    sys.exit(0)
+                if args == ["-s", serial, "emu", "avd", "name"]:
+                    print("pixel-stop\\nOK")
+                    sys.exit(0)
+                sys.exit(1)
+            """,
+        )
+        driver_match = AndroidDriver(
+            paths=paths,
+            sdk_root=sdk_match,
+            stop_timeout=3.0,
+            poll_interval=0.02,
+        )
+        res_ok = driver_match.stop_device(
+            "pixel-stop",
+            expected_serials={console_match.serial.upper()},
+        )
+        assert res_ok.ok is True, res_ok.detail
+        assert console_match.killed is True
+        assert "kill" in console_match.commands
+
+        # 3a. Empty expected_serials=frozenset() returns already_stopped when absent
+        res_empty_absent = driver_match.stop_device("pixel-stop", expected_serials=frozenset())
+        assert res_empty_absent.ok is True
+        assert res_empty_absent.data["already_stopped"] is True
+
+    # 3b. Empty expected_serials=frozenset() refuses with serial_mismatch if an instance appeared
+    # 4. Replacement serial refuses with serial_mismatch and sends ZERO console kill commands
+    with _FakeEmulatorConsole(avd_name="pixel-stop") as console_other:
+        sdk_other = tmp_path / "sdk-other"
+        _make_sdk_layout(
+            sdk_other,
+            adb_script=f"""
+                import sys
+                args = sys.argv[1:]
+                serial = {console_other.serial!r}
+                if args == ["devices", "-l"]:
+                    print("List of devices attached")
+                    print(f"{{serial}}          device transport_id:2")
+                    sys.exit(0)
+                if args == ["-s", serial, "emu", "avd", "name"]:
+                    print("pixel-stop\\nOK")
+                    sys.exit(0)
+                sys.exit(1)
+            """,
+        )
+        driver_other = AndroidDriver(
+            paths=paths,
+            sdk_root=sdk_other,
+            stop_timeout=3.0,
+            poll_interval=0.02,
+        )
+        stale_serial = (
+            "emulator-5554" if console_other.serial != "emulator-5554" else "emulator-5556"
+        )
+        res_mismatch = driver_other.stop_device(
+            "pixel-stop",
+            expected_serials={stale_serial},
+        )
+        assert res_mismatch.ok is False
+        assert res_mismatch.data["action"] == "serial_mismatch"
+        assert res_mismatch.data["device_id"] == "pixel-stop"
+        assert res_mismatch.data["expected_serials"] == [stale_serial]
+        assert res_mismatch.data["unexpected_serials"] == [console_other.serial]
+        assert res_mismatch.data["lifecycle_transition"] == "noop"
+        assert console_other.killed is False
+        assert console_other.commands == []
+
+        res_empty_present = driver_other.stop_device(
+            "pixel-stop",
+            expected_serials=frozenset(),
+        )
+        assert res_empty_present.ok is False
+        assert res_empty_present.data["action"] == "serial_mismatch"
+        assert res_empty_present.data["expected_serials"] == []
+        assert res_empty_present.data["unexpected_serials"] == [console_other.serial]
+        assert res_empty_present.data["lifecycle_transition"] == "noop"
+        assert console_other.killed is False
+        assert console_other.commands == []

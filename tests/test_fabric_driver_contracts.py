@@ -875,3 +875,160 @@ preset = "macos-26-base"
     # Rollback MUST stop mac_a using vm-a's scoped exception ledger instead of skipping it
     # due to vm-b's did_transition=False shared last_boot_transition!
     assert stopped == ["mac_a"]
+
+
+@pytest.mark.parametrize(
+    ("cleanup_succeeded", "nested_only", "expect_stopped"),
+    [
+        (True, False, False),
+        (True, True, False),
+        (False, False, True),
+        (None, False, True),
+    ],
+)
+def test_topology_apply_and_reconcile_honor_cleanup_succeeded_on_failed_partial_boot(
+    tmp_path: Path,
+    cleanup_succeeded: bool | None,
+    nested_only: bool,
+    expect_stopped: bool,
+) -> None:
+    """Failed partial boot with cleanup_succeeded=True skips rollback; uncleaned rolls back."""
+    spec = parse_project_spec_toml(
+        """
+schema_version = 1
+
+[project]
+name = "tart-cleanup-demo"
+
+[devices.mac_a]
+platform = "macos"
+runtime = "macos-26"
+preset = "macos-26-base"
+"""
+    )
+    paths = SimboxPaths(home=tmp_path / "home")
+    stopped: list[str] = []
+
+    class _PartialBootCleanupDriver:
+        node_id = "local-mac-tart-vm"
+        backend = BackendKind.MAC_TART_VM
+        provenance = HardwareProvenance.APPLE_HARDWARE
+
+        def __init__(self) -> None:
+            self.last_boot_transition: dict[str, object] | None = None
+
+        def probe_capabilities(self, *, labels: tuple[str, ...] = ()) -> NodeCapabilityManifest:
+            return NodeCapabilityManifest(
+                node_id=self.node_id,
+                backend=self.backend,
+                provenance=self.provenance,
+                status=NodeStatus.READY,
+                host_os="darwin",
+                host_arch="arm64",
+                cpu_cores=8,
+                memory_gb=16.0,
+                supported_platforms=("macos",),
+                supported_runtimes=("macos", "macos-26"),
+                supported_steps=(StepKind.BOOT,),
+                labels=("local",),
+                probed_at="2026-12-13T00:00:00Z",
+            )
+
+        def list_devices(self) -> list[dict[str, object]]:
+            return []
+
+        def ensure_device(self, device: object, *, dry_run: bool = False) -> DriverActionResult:
+            dev_name = str(getattr(device, "name", device))
+            return DriverActionResult(
+                ok=True,
+                backend=self.backend,
+                node_id=self.node_id,
+                action="ensure-device",
+                device=dev_name,
+                data={"device_id": dev_name, "created": False, "state": "suspended"},
+            )
+
+        def boot_device(
+            self,
+            device_name: str,
+            *,
+            preset: str | None = None,
+            dry_run: bool = False,
+        ) -> DriverActionResult:
+            data: dict[str, object] = {
+                "device_id": device_name,
+                "prior_state": "suspended",
+                "lifecycle_transition": "partial_boot",
+                "partial_boot": True,
+                "cleanup_attempted": True,
+            }
+            if nested_only:
+                data["boot_transition"] = {
+                    "op_id": "op-resume",
+                    "device": device_name,
+                    "prior_state": "suspended",
+                    "did_transition": True,
+                    "partial_boot": True,
+                    "cleanup_attempted": True,
+                    "cleanup_succeeded": cleanup_succeeded,
+                }
+            else:
+                data["cleanup_succeeded"] = cleanup_succeeded
+            return DriverActionResult(
+                ok=False,
+                backend=self.backend,
+                node_id=self.node_id,
+                action="boot-device",
+                device=device_name,
+                detail="resume child exited early; preserved suspended VM",
+                data=data,
+            )
+
+        def stop_device(self, device_name: str, *, dry_run: bool = False) -> DriverActionResult:
+            stopped.append(device_name)
+            return DriverActionResult(
+                ok=True,
+                backend=self.backend,
+                node_id=self.node_id,
+                action="stop-device",
+                device=device_name,
+            )
+
+        def install_app(self, device_name: str, app_path: Path) -> DriverActionResult:
+            raise AssertionError("unused")
+
+        def launch_app(
+            self, device_name: str, bundle_id: str, args: list[str] | None = None
+        ) -> DriverActionResult:
+            raise AssertionError("unused")
+
+        def screenshot(self, device_name: str, output_path: Path) -> DriverActionResult:
+            raise AssertionError("unused")
+
+    drv = _PartialBootCleanupDriver()
+    registry = DriverRegistry()
+    registry.register(drv)  # type: ignore[arg-type]
+    apply_res = apply_topology(spec, paths=paths, registry=registry, dry_run=False)
+    assert apply_res.ok is False
+    assert stopped == (["mac_a"] if expect_stopped else [])
+
+    # Verify reconcile_boot_ownership agrees on returned failure results without did_transition.
+    probe_res = DriverActionResult(
+        ok=False,
+        backend=drv.backend,
+        node_id=drv.node_id,
+        action="boot-device",
+        device="mac_a",
+        data={
+            "lifecycle_transition": "partial_boot",
+            "partial_boot": True,
+            "cleanup_succeeded": cleanup_succeeded,
+        },
+    )
+    drv.last_boot_transition = None
+    assert reconcile_boot_ownership(
+        drv,  # type: ignore[arg-type]
+        boot_res=probe_res,
+        boot_exc=None,
+        created_by_ensure=False,
+    ) == (expect_stopped, False, False, False)

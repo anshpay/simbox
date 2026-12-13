@@ -20,7 +20,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -150,10 +150,10 @@ _SYSTEM_IMAGE_KERNEL_FILES: tuple[str, ...] = (
     "kernel-qemu",
 )
 _EMULATOR_BOOT_FILE_GROUPS: tuple[tuple[str, ...], ...] = (
-    ("system-qemu.img", "system.img"),
+    ("system.img",),
     ("ramdisk.img",),
     _SYSTEM_IMAGE_KERNEL_FILES,
-    ("vendor-qemu.img", "vendor.img"),
+    ("vendor.img",),
 )
 _CORE_BOOT_FILE_GROUP_INDICES: frozenset[int] = frozenset({0, 1, 2})
 _AVD_DUPLICATE_MARKERS: tuple[str, ...] = (
@@ -230,6 +230,7 @@ class _AvdDiskMetadata:
     runtime_unverified: bool = False
     selected_sdk_root: Path | None = None
     has_verified_boot_files: bool = False
+    has_config_sysdir: bool = False
 
 
 @dataclass(frozen=True)
@@ -290,6 +291,31 @@ def _remaining_timeout(default_timeout: float, deadline: float | None) -> float:
 def _check_deadline(deadline: float | None) -> None:
     if deadline is not None and time.monotonic() >= deadline:
         raise _DeadlineExpired("Android operation timed out before completing.")
+
+
+def _validate_expected_serials(expected_serials: object) -> frozenset[str] | None:
+    """Validate optional ``expected_serials`` collection for bound Android stop operations."""
+    if expected_serials is None:
+        return None
+    if isinstance(expected_serials, (str, bytes, bytearray, Mapping)) or not isinstance(
+        expected_serials, Collection
+    ):
+        raise FabricError(
+            "expected_serials must be a collection of non-empty ADB serial strings or None, "
+            f"got {type(expected_serials).__name__}"
+        )
+    normalized: set[str] = set()
+    for item in expected_serials:
+        if not isinstance(item, str):
+            raise FabricError(f"expected_serials items must be strings, got {type(item).__name__}")
+        clean = item.strip()
+        if not clean or not _ADB_SERIAL_RE.match(clean):
+            raise FabricError(
+                f"Invalid ADB serial {item!r} in expected_serials",
+                hint="Provide valid ADB serial tokens such as 'emulator-5554'.",
+            )
+        normalized.add(clean.lower())
+    return frozenset(normalized)
 
 
 def _validate_android_gpu_mode(gpu_mode: object) -> str:
@@ -1293,6 +1319,7 @@ class _SysdirRootEvaluation:
     has_boot_files: bool
     has_complete_boot_files: bool
     has_existing_dir: bool
+    has_sysdir_entries: bool = True
 
 
 def _default_sdk_roots_from_env(env: Mapping[str, str]) -> tuple[Path, ...]:
@@ -1378,10 +1405,11 @@ def _evaluate_sysdir_candidates_for_root(
         for cand in candidates
     ]
 
-    # Resolve each emulator boot file group in filename-precedence order across all search
-    # paths under this single SDK root (matching Android Emulator avd/info.c: e.g.
-    # kernel-ranchu-64 across every image.sysdir.<N> before falling back to kernel-ranchu
-    # or kernel-qemu, and system-qemu.img / vendor-qemu.img before system.img / vendor.img).
+    # Resolve each emulator boot file group across search paths under this single SDK root
+    # (matching Android Emulator avd/info.c): partition images (system.img, ramdisk.img,
+    # vendor.img) are searched in image.sysdir.<N> order (mutable *-qemu.img files live only
+    # in the AVD content dir), while ranchu kernels use filename-first precedence
+    # (kernel-ranchu-64 across all image.sysdir.<N> before kernel-ranchu or kernel-qemu).
     boot_winners: list[tuple[int, _SysdirCandidate]] = []
     for group_idx, file_group in enumerate(_EMULATOR_BOOT_FILE_GROUPS):
         matched_cand: _SysdirCandidate | None = None
@@ -1571,6 +1599,7 @@ def _extract_sysdir_metadata(
             has_boot_files=False,
             has_complete_boot_files=False,
             has_existing_dir=False,
+            has_sysdir_entries=False,
         )
 
     eval_roots: Sequence[Path | None] = _dedupe_sdk_roots(sdk_roots) if sdk_roots else (None,)
@@ -1629,6 +1658,7 @@ def _read_avd_metadata_from_disk(
     runtime_unverified = False
     selected_sdk_root: Path | None = None
     has_verified_boot_files = False
+    has_config_sysdir = False
     effective_sdk_roots: Sequence[Path] = (
         sdk_roots if sdk_roots is not None else _default_sdk_roots_from_env(env)
     )
@@ -1693,6 +1723,7 @@ def _read_avd_metadata_from_disk(
 
         cfg_eval = _extract_sysdir_metadata(config_entries, sdk_roots=effective_sdk_roots)
         ptr_eval = _extract_sysdir_metadata(pointer_entries, sdk_roots=effective_sdk_roots)
+        has_config_sysdir = cfg_eval.has_sysdir_entries
 
         target_val = pointer_entries.get("target") or config_entries.get("target")
         target_rt: str | None = None
@@ -1755,7 +1786,41 @@ def _read_avd_metadata_from_disk(
         runtime_unverified=runtime_unverified,
         selected_sdk_root=selected_sdk_root,
         has_verified_boot_files=has_verified_boot_files,
+        has_config_sysdir=has_config_sysdir,
     )
+
+
+def _avd_bootability_failure_reason(
+    avd_name: str,
+    meta: _AvdDiskMetadata,
+) -> tuple[str, str] | None:
+    """Return ``(conflict_field, detail)`` when disk metadata proves an AVD cannot boot."""
+    if meta.runtime_unverified:
+        return (
+            "runtime",
+            (
+                f"Android AVD {avd_name!r} has incomplete, conflicting, or unidentified "
+                "boot files across its configured image.sysdir paths and cannot boot."
+            ),
+        )
+    if meta.has_config_ini and not meta.has_config_sysdir:
+        return (
+            "image.sysdir",
+            (
+                f"Android AVD {avd_name!r} config.ini is missing image.sysdir entries "
+                "(only pointer INI metadata was found) and cannot boot without a "
+                "system image search path."
+            ),
+        )
+    if meta.has_pointer_ini and not meta.has_config_ini:
+        return (
+            "image.sysdir",
+            (
+                f"Android AVD {avd_name!r} is missing config.ini with image.sysdir entries "
+                "(only pointer INI metadata was found) and cannot boot."
+            ),
+        )
+    return None
 
 
 def _resolve_avd_identity(
@@ -2649,25 +2714,28 @@ class AndroidDriver:
         meta = _read_avd_metadata_from_disk(avd_name, env=env, sdk_roots=candidate_roots)
         return meta, avd_identity, recorded_root
 
-    def _resolve_boot_sdk_root(
+    def _resolve_boot_launch_context(
         self,
         avd_name: str,
         tools: _AndroidTools,
         *,
         base_env: Mapping[str, str],
-    ) -> Path | None:
-        """Resolve the SDK root holding ``avd_name``'s system image for ``emulator`` launch."""
+    ) -> tuple[Path | None, tuple[str, str] | None]:
+        """Resolve launch SDK root and any pre-spawn bootability failure for ``avd_name``."""
         primary_sdk_root = tools.sdk_roots[0] if tools.sdk_roots else None
         meta, _avd_identity, recorded_root = self._resolve_avd_metadata_and_root(
             avd_name,
             env=base_env,
             discovered_roots=tools.sdk_roots,
         )
+        failure = _avd_bootability_failure_reason(avd_name, meta)
+        if failure is not None:
+            return None, failure
         if meta.selected_sdk_root is not None:
-            return meta.selected_sdk_root
+            return meta.selected_sdk_root, None
         if recorded_root is not None:
-            return recorded_root
-        return primary_sdk_root
+            return recorded_root, None
+        return primary_sdk_root, None
 
     def _require_tool(self, tool: Path | None, name: str, *, hint: str) -> Path:
         if tool is None:
@@ -3579,6 +3647,31 @@ class AndroidDriver:
                         "state": prior_state,
                     },
                 )
+
+        boot_failure = _avd_bootability_failure_reason(clean_name, meta)
+        if boot_failure is not None:
+            failure_field, failure_detail = boot_failure
+            return DriverActionResult(
+                ok=False,
+                backend=self.backend,
+                node_id=self._node_id,
+                action="ensure-device",
+                device=clean_name,
+                detail=failure_detail,
+                duration_ms=self._duration_ms(started),
+                data={
+                    "created": False,
+                    "device_id": clean_name,
+                    "serial": serial,
+                    "conflict": True,
+                    "conflict_field": failure_field,
+                    "missing_config_sysdir": failure_field == "image.sysdir",
+                    "actual_runtime": meta.runtime,
+                    "lifecycle_transition": "noop",
+                    "prior_state": prior_state,
+                    "state": prior_state,
+                },
+            )
 
         return None
 
@@ -4613,7 +4706,38 @@ class AndroidDriver:
             prior_state = "stopped"
             self._update_boot_transition(prior_state="stopped")
 
-            # 3. Prepare detached launch command, image SDK root, and private 0o700/0o600 log file.
+            # 3. Verify bootability metadata and resolve image SDK root before spawning emulator.
+            base_env = self._build_env(sdk_root=primary_sdk_root)
+            boot_sdk_root, boot_failure = self._resolve_boot_launch_context(
+                clean_name, tools, base_env=base_env
+            )
+            if boot_failure is not None:
+                failure_field, failure_detail = boot_failure
+                self._update_boot_transition(
+                    prior_state="stopped",
+                    did_transition=False,
+                    attempted=False,
+                    partial_boot=False,
+                )
+                return DriverActionResult(
+                    ok=False,
+                    backend=self.backend,
+                    node_id=self._node_id,
+                    action="boot-device",
+                    device=clean_name,
+                    detail=failure_detail,
+                    duration_ms=self._duration_ms(started),
+                    data={
+                        "device_id": clean_name,
+                        "prior_state": "stopped",
+                        "lifecycle_transition": "noop",
+                        "partial_boot": False,
+                        "did_transition": False,
+                        "conflict_field": failure_field,
+                        "missing_config_sysdir": failure_field == "image.sysdir",
+                    },
+                )
+
             effective_gpu_mode = self._resolve_gpu_mode_for_boot(clean_gpu_mode)
             launch_cmd = [
                 str(emulator_bin),
@@ -4635,8 +4759,6 @@ class AndroidDriver:
             _ensure_private_dir(logs_dir)
             log_path = logs_dir / f"{clean_name}.log"
 
-            base_env = self._build_env(sdk_root=primary_sdk_root)
-            boot_sdk_root = self._resolve_boot_sdk_root(clean_name, tools, base_env=base_env)
             env = self._build_env(
                 sdk_root=boot_sdk_root,
                 force_sdk_root=boot_sdk_root is not None,
@@ -4968,14 +5090,38 @@ class AndroidDriver:
                 _cleanup_spawned()
             raise
 
-    def stop_device(self, device_name: str, *, dry_run: bool = False) -> DriverActionResult:
-        """Stop an Android AVD via a bound emulator console connection and confirm exit."""
+    def stop_device(
+        self,
+        device_name: str,
+        *,
+        dry_run: bool = False,
+        expected_serials: Collection[str] | None = None,
+    ) -> DriverActionResult:
+        """Stop an Android AVD via a bound emulator console connection and confirm exit.
+
+        When ``expected_serials`` is provided (a collection of ADB serial strings, matched
+        case-insensitively), shutdown is strictly bound to those verified serials:
+        - If zero running emulators match ``device_name``, returns already-stopped (``ok=True``).
+        - If any matched running emulator serial is absent from ``expected_serials`` (including
+          when ``expected_serials`` is empty, or when a replacement emulator took over on another
+          port), refuses to send ``emu kill`` and returns ``ok=False`` with
+          ``data["action"] == "serial_mismatch"``.
+        """
         clean_name = validate_driver_device_name(device_name)
         if not isinstance(dry_run, bool):
             raise FabricError(f"dry_run must be a bool, got {type(dry_run).__name__}")
+        allowed_serials = _validate_expected_serials(expected_serials)
 
         started = time.monotonic()
         if dry_run:
+            dry_data: dict[str, Any] = {
+                "dry_run": True,
+                "device_id": clean_name,
+                "lifecycle_transition": "noop",
+                "prior_state": "unknown",
+            }
+            if allowed_serials is not None:
+                dry_data["expected_serials"] = sorted(allowed_serials)
             return DriverActionResult(
                 ok=True,
                 backend=self.backend,
@@ -4984,12 +5130,7 @@ class AndroidDriver:
                 device=clean_name,
                 detail=f"Dry-run: would stop Android AVD {clean_name!r}",
                 duration_ms=self._duration_ms(started),
-                data={
-                    "dry_run": True,
-                    "device_id": clean_name,
-                    "lifecycle_transition": "noop",
-                    "prior_state": "unknown",
-                },
+                data=dry_data,
             )
 
         prior_state = "unknown"
@@ -5045,6 +5186,37 @@ class AndroidDriver:
                         "prior_state": "stopped",
                     },
                 )
+
+            if allowed_serials is not None:
+                unexpected_serials = sorted(
+                    {m.serial for m in matches if m.serial.lower() not in allowed_serials}
+                )
+                if unexpected_serials:
+                    mismatch_prior = (
+                        "running" if any(m.adb_state == "device" for m in matches) else "unknown"
+                    )
+                    expected_desc = ", ".join(sorted(allowed_serials)) or "(none)"
+                    return DriverActionResult(
+                        ok=False,
+                        backend=self.backend,
+                        node_id=self._node_id,
+                        action="stop-device",
+                        device=clean_name,
+                        detail=(
+                            f"Refusing to stop Android AVD {clean_name!r}: running serial(s) "
+                            f"{', '.join(unexpected_serials)} do not match expected serial(s) "
+                            f"{expected_desc}"
+                        ),
+                        duration_ms=self._duration_ms(started),
+                        data={
+                            "action": "serial_mismatch",
+                            "device_id": clean_name,
+                            "expected_serials": sorted(allowed_serials),
+                            "unexpected_serials": unexpected_serials,
+                            "lifecycle_transition": "noop",
+                            "prior_state": mismatch_prior,
+                        },
+                    )
 
             if len(matches) > 1:
                 serials = ", ".join(m.serial for m in matches)

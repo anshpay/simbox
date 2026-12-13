@@ -2071,6 +2071,7 @@ class TestListAndEnsureDevice:
         occ_res = fresh_raced_driver.ensure_device(spec_occupied)
         assert occ_res.ok is False
         assert occ_res.data["action"] == "destination_exists"
+        assert occ_res.data["state"] == "unknown"
         assert occ_res.data["stage_retained"] is True
         occ_stage = str(occ_res.data["staging_name"])
         assert (tart_home / "vms" / occ_stage).is_dir()
@@ -2094,6 +2095,7 @@ class TestListAndEnsureDevice:
         unsup_res = fresh_raced_driver.ensure_device(spec_unsup)
         assert unsup_res.ok is False
         assert unsup_res.data["action"] == "atomic_publish_unsupported"
+        assert unsup_res.data["state"] == "absent"
         assert unsup_res.data["stage_retained"] is True
         unsup_stage = str(unsup_res.data["staging_name"])
         assert (tart_home / "vms" / unsup_stage).is_dir()
@@ -2805,6 +2807,8 @@ class TestListAndEnsureDevice:
         fail_res = driver.ensure_device(spec)
         assert fail_res.ok is False
         assert fail_res.data["action"] == "publish_sync_failed"
+        assert fail_res.data["state"] == "unknown"
+        assert fail_res.data["lifecycle_transition"] == "unconfirmed"
         assert fail_res.data["stage_retained"] is True
         stage_name = str(fail_res.data["staging_name"])
         journal_path = driver._vm_staging_record_path("ci-post-sync", stage_name)
@@ -2895,6 +2899,8 @@ class TestListAndEnsureDevice:
         eio_res = driver.ensure_device(spec_eio)
         assert eio_res.ok is False
         assert eio_res.data["action"] == "publish_verification_failed"
+        assert eio_res.data["state"] == "unknown"
+        assert eio_res.data["lifecycle_transition"] == "unconfirmed"
         assert eio_res.data["stage_retained"] is True
         eio_stage = str(eio_res.data["staging_name"])
         eio_journal = driver._vm_staging_record_path("ci-eio", eio_stage)
@@ -2937,10 +2943,99 @@ class TestListAndEnsureDevice:
         miss_res = driver.ensure_device(spec_missing)
         assert miss_res.ok is False
         assert miss_res.data["action"] == "publish_identity_mismatch"
+        assert miss_res.data["state"] == "unknown"
+        assert miss_res.data["lifecycle_transition"] == "unconfirmed"
         assert not driver._vm_meta_record_path("ci-missing-post").exists()
         assert not driver._vm_staging_record_path(
             "ci-missing-post", str(miss_res.data["staging_name"])
         ).exists()
+
+    def test_holding_root_reuse_syncs_parent_before_quarantine_move(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """CR R11 #1: reusing an existing holding root still syncs its parent before move."""
+        paths = SimboxPaths(home=tmp_path / "home")
+        tart_home = tmp_path / "tart-home"
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+
+        seen_cmds: list[list[str]] = []
+
+        def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            seen_cmds.append(list(argv))
+            if argv[1] == "list":
+                return _completed(argv, stdout=_tart_list_payload(_list_fake_tart_vms(tart_home)))
+            if argv[1] == "clone":
+                _write_fake_tart_vm_config(tart_home, argv[3], ecid="holding-parent-ecid")
+                return _completed(argv, returncode=0)
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
+
+        rename_calls: list[tuple[Path, Path]] = []
+
+        def _spy_rename(src: Path, dst: Path) -> bool | None:
+            rename_calls.append((src, dst))
+            return _deterministic_try_rename_noreplace(src, dst)
+
+        monkeypatch.setattr(mac_tart_vm, "try_rename_noreplace", _spy_rename)
+
+        resolved_tart_home = tart_home.resolve()
+        real_fsync_strict = mac_tart_vm._fsync_dir_strict
+        fail_parent_sync = True
+        parent_sync_attempts = 0
+
+        def _flaky_parent_sync(directory: Path) -> None:
+            nonlocal parent_sync_attempts
+            if directory.resolve() == resolved_tart_home:
+                parent_sync_attempts += 1
+                if fail_parent_sync:
+                    raise OSError(errno.EIO, "simulated tart_home parent sync failure")
+            real_fsync_strict(directory)
+
+        monkeypatch.setattr(mac_tart_vm, "_fsync_dir_strict", _flaky_parent_sync)
+
+        spec = DeviceSpec(
+            name="ci-reuse-root",
+            platform="macos",
+            preset="macos-26-base",
+            runtime="macos-26",
+            backend=BackendKind.MAC_TART_VM,
+        )
+        driver = MacTartVmDriver(paths=paths)
+
+        # Attempt 1: `mkdir` creates `.simbox-commit`, parent sync fails -> no move, state=absent!
+        fail1 = driver.ensure_device(spec)
+        assert fail1.ok is False
+        assert fail1.data["action"] == "publish_failed"
+        assert fail1.data["state"] == "absent"
+        assert fail1.data["lifecycle_transition"] == "noop"
+        assert rename_calls == []
+        assert (tart_home / ".simbox-commit").is_dir()
+        assert parent_sync_attempts == 1
+
+        # Attempt 2: `.simbox-commit` ALREADY exists (reused!), parent sync STILL fails ->
+        # MUST still sync parent and block quarantine move without cloning again!
+        fail2 = MacTartVmDriver(paths=paths).ensure_device(spec)
+        assert fail2.ok is False
+        assert fail2.data["action"] == "publish_failed"
+        assert fail2.data["state"] == "absent"
+        assert rename_calls == []
+        assert parent_sync_attempts == 2
+        assert len([c for c in seen_cmds if c[1] == "clone"]) == 1
+
+        # Attempt 3: parent sync recovers -> reused holding root syncs parent & publishes cleanly!
+        fail_parent_sync = False
+        ok_res = MacTartVmDriver(paths=paths).ensure_device(spec)
+        assert ok_res.ok is True
+        assert ok_res.data["action"] == "cloned"
+        assert ok_res.data["recovered_from_staging"] is True
+        assert parent_sync_attempts == 3
+        assert len([c for c in seen_cmds if c[1] == "clone"]) == 1
+        assert (tart_home / "vms" / "ci-reuse-root").is_dir()
 
     def test_on_disk_public_stage_missing_nvram_absent_from_tart_list_reports_missing_file(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
