@@ -3022,3 +3022,39 @@ def test_simlock_grace_only_with_timeout_flag_lock_expiry_recheck_and_tombstone_
     with pytest.raises(FabricError, match="expired before it was published"):
         acquire_simlock_lease(paths_exp, "iphone18", owner="job-3", ttl_seconds=60)
     assert released_expired == [["/usr/local/bin/simlock", "release", "cs-exp-lock"]]
+
+    # 4. OSError during coord_lease_file.unlink() falls back to tombstone, and _read_lease_file
+    #    preserves the tombstone if removing lease_path raises OSError.
+    from simbox.fabric.interop import _read_lease_file, _released_tombstone_path
+
+    paths_unlink_err = SimboxPaths(home=tmp_path / "unlink-err")
+    monkeypatch.setattr("simbox.fabric.interop.datetime", datetime)
+    monkeypatch.setattr("simbox.fabric.interop.run_argv", _no_timeout_flag_cli)
+    ul_lease = acquire_simlock_lease(paths_unlink_err, "iphone18", owner="job-4", ttl_seconds=60)
+    assert ul_lease.lease_id == "cs-no-to"
+
+    real_unlink = Path.unlink
+    lease_json = paths_unlink_err.home / "interop" / "leases" / "iphone18.json"
+    tomb_path = _released_tombstone_path(lease_json.parent, ul_lease.lease_id)
+
+    def _fail_lease_unlink(self: Path, missing_ok: bool = False) -> None:
+        if self == lease_json:
+            raise OSError("simulated busy unlink")
+        real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", _fail_lease_unlink)
+    rel_err = release_simlock_lease(paths_unlink_err, "iphone18", lease_id=ul_lease.lease_id)
+    assert rel_err["released"] is True
+    assert tomb_path.is_file()
+
+    # While lease_json unlink still fails, _read_lease_file returns None AND preserves tomb_path!
+    assert _read_lease_file(lease_json, datetime.now(UTC)) is None
+    assert tomb_path.is_file()
+    assert _read_lease_file(lease_json, datetime.now(UTC)) is None
+    assert tomb_path.is_file()
+
+    # Once unlink recovers, _read_lease_file removes both lease_json and tomb_path cleanly.
+    monkeypatch.setattr(Path, "unlink", real_unlink)
+    assert _read_lease_file(lease_json, datetime.now(UTC)) is None
+    assert not lease_json.exists()
+    assert not tomb_path.exists()

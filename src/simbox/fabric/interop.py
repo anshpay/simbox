@@ -531,10 +531,15 @@ def _read_lease_file(lease_path: Path, now: datetime) -> SimlockLease | None:
         return None
     tomb = _released_tombstone_path(lease_path.parent, str(lease_id))
     if tomb.is_file() and not tomb.is_symlink():
-        with contextlib.suppress(OSError):
+        removed_lease = False
+        try:
             lease_path.unlink(missing_ok=True)
-        with contextlib.suppress(OSError):
-            tomb.unlink(missing_ok=True)
+            removed_lease = True
+        except OSError:
+            removed_lease = False
+        if removed_lease:
+            with contextlib.suppress(OSError):
+                tomb.unlink(missing_ok=True)
         return None
     if isinstance(ttl, bool) or not isinstance(ttl, int) or ttl < 1:
         return None
@@ -1438,7 +1443,7 @@ def release_simlock_lease(
                         cur = _read_lease_file(coord_lease_file, datetime.now(UTC))
                         if cur is not None and cur.lease_id == tracked_external_lease.lease_id:
                             coord_lease_file.unlink(missing_ok=True)
-                except FabricError:
+                except (FabricError, OSError):
                     # External release already succeeded; record an ID-scoped tombstone (0o600)
                     # so subsequent locked reads immediately unblock this resource without
                     # re-running external release or ever affecting a newer lease ID.
