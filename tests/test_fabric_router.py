@@ -1620,6 +1620,23 @@ class TestSlice4ARoutingInvariants:
             "macos-26.2",
             fresh_tart.supported_runtimes,
         )
+        # Contradictory tag vs repository basename fails closed; compatible refinement succeeds.
+        assert extract_tart_source_runtimes("registry.example/team/macos-15-base:macos-26.2") == ()
+        assert not tart_source_satisfies_runtime(
+            "registry.example/team/macos-15-base:macos-26.2",
+            "macos-26.2",
+            fresh_tart.supported_runtimes,
+        )
+        assert not tart_source_satisfies_runtime(
+            "registry.example/team/macos-15-base:macos-26.2",
+            "macos-15",
+            fresh_tart.supported_runtimes,
+        )
+        assert extract_tart_source_runtimes("registry.example/team/macos-15-base:tahoe") == ()
+        assert extract_tart_source_runtimes("registry.example/team/macos-26-base:macos-26.2") == (
+            "macos-26.2",
+            "macos-26",
+        )
         assert tart_source_satisfies_runtime(
             "registry.example/team/macos-26.2-base:stable",
             "macos-26.2",

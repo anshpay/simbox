@@ -521,10 +521,43 @@ def runtime_matches(
     )
 
 
+def _extract_tart_segment_versions(segment: str) -> list[str]:
+    """Extract raw macOS version strings (e.g. ``'15.7.1'``, ``'26'``) from one OCI segment."""
+    versions: list[str] = []
+    for match in _TART_MACOS_NAME_VERSION_RE.finditer(segment):
+        versions.append(match.group(1))
+    for pattern, version_token in _TART_MACOS_CODENAME_TOKENS:
+        if pattern.search(segment) is not None:
+            versions.append(version_token.removeprefix("macos-"))
+    return versions
+
+
+def _tart_versions_compatible(v1: str, v2: str) -> bool:
+    """Return True if ``v1`` and ``v2`` agree or one is a dotted refinement of the other."""
+    return v1 == v2 or v2.startswith(f"{v1}.") or v1.startswith(f"{v2}.")
+
+
 def extract_tart_source_runtimes(source: str) -> tuple[str, ...]:
-    """Extract canonical macOS runtime tokens evidenced by a Tart OCI ref or template name."""
+    """Extract canonical macOS runtime tokens evidenced by a Tart OCI ref or template name.
+
+    Inspects only the final OCI path segment (ignoring registry/namespace segments) and
+    separates the repository basename from any ``:tag``. Contradictory version evidence
+    between basename and tag (e.g. ``macos-15-base:macos-26.2``) fails closed with ``()``.
+    """
     if not isinstance(source, str) or not source or _has_disallowed_runtime_chars(source):
         return ()
+    final_segment = source.rsplit("/", 1)[-1].split("@", 1)[0]
+    repo_name, has_tag, tag = final_segment.partition(":")
+    versions = _extract_tart_segment_versions(repo_name)
+    if has_tag and tag:
+        versions.extend(_extract_tart_segment_versions(tag))
+    if not versions:
+        return ()
+    for idx, v1 in enumerate(versions):
+        for v2 in versions[idx + 1 :]:
+            if not _tart_versions_compatible(v1, v2):
+                return ()
+
     tokens: list[str] = []
     seen: set[str] = set()
 
@@ -534,16 +567,15 @@ def extract_tart_source_runtimes(source: str) -> tuple[str, ...]:
             seen.add(key)
             tokens.append(tok)
 
-    image_name = source.rsplit("/", 1)[-1].split("@", 1)[0]
-    for match in _TART_MACOS_NAME_VERSION_RE.finditer(image_name):
-        version = match.group(1)
+    # Emit more-specific versions first, then synthesized major-only host compatibility tokens.
+    for version in sorted(
+        set(versions),
+        key=lambda v: (-v.count("."), v),
+    ):
         _add(f"macos-{version}")
         if "." in version:
             major = version.split(".", 1)[0]
             _add(f"macos-{major}")
-    for pattern, version_token in _TART_MACOS_CODENAME_TOKENS:
-        if pattern.search(image_name) is not None:
-            _add(version_token)
     return tuple(tokens)
 
 

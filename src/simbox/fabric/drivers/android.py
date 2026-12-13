@@ -1296,6 +1296,48 @@ def _default_sdk_roots_from_env(env: Mapping[str, str]) -> tuple[Path, ...]:
     return tuple(roots)
 
 
+def _sanitize_sysdir_config_path(raw_val: str) -> Path | None:
+    """Sanitize a configured ``image.sysdir`` value while preserving absolute prefixes."""
+    cleaned = raw_val.strip()
+    if not cleaned or "\x00" in cleaned or has_control_chars(cleaned) or has_surrogates(cleaned):
+        return None
+    if "\\" in cleaned and not cleaned.startswith("/"):
+        cleaned = cleaned.replace("\\", "/")
+    cleaned = cleaned.rstrip("/")
+    if not cleaned or cleaned.startswith("~"):
+        return None
+    cand = Path(cleaned)
+    if ".." in cand.parts:
+        return None
+    return cand
+
+
+def _configured_sysdir_exists(
+    configured_path: Path,
+    sdk_roots: Sequence[Path],
+    *,
+    require_complete: bool,
+) -> bool:
+    """Return True if ``configured_path`` exists directly (if absolute) or under ``sdk_roots``."""
+    if ".." in configured_path.parts:
+        return False
+    if configured_path.is_absolute():
+        try:
+            return (
+                os.path.lexists(configured_path)
+                and not configured_path.is_symlink()
+                and configured_path.is_dir()
+                and (not require_complete or _is_complete_system_image_dir(configured_path))
+            )
+        except OSError:
+            return False
+    if not sdk_roots:
+        return False
+    return _sysdir_exists_in_roots(
+        sdk_roots, configured_path.as_posix(), require_complete=require_complete
+    )
+
+
 def _extract_sysdir_metadata(
     entries: Mapping[str, str],
     *,
@@ -1303,10 +1345,10 @@ def _extract_sysdir_metadata(
 ) -> tuple[str | None, str | None, str | None]:
     """Extract ``(runtime, package_id, sysdir_rel)`` in emulator ``image.sysdir`` search order.
 
-    When ``sdk_roots`` are provided, prefers the first numerically ordered ``image.sysdir``
-    entry whose system-image directory actually exists beneath an SDK root (preferring a
-    complete bootable image, then any existing directory), falling back to the first valid
-    entry in search order if no declared directory is present locally.
+    Preserves each entry's configured path (including absolute prefixes) when checking
+    existence: checks absolute paths at their actual location and relative paths beneath
+    ``sdk_roots`` in numeric search order, preferring complete bootable images first, then
+    any existing directory, falling back to the first valid entry if none exist locally.
     """
     ordered: list[tuple[tuple[int, int, str], str]] = []
     for key_l, val_s in entries.items():
@@ -1316,8 +1358,9 @@ def _extract_sysdir_metadata(
         ordered.append((rank, val_s))
     ordered.sort(key=lambda item: item[0])
 
-    parsed_candidates: list[tuple[str, str | None, str | None]] = []
+    parsed_candidates: list[tuple[str, str | None, str | None, Path | None]] = []
     for _rank, val_s in ordered:
+        configured_path = _sanitize_sysdir_config_path(val_s)
         pkg_match = _SYSDIR_PKG_RE.search(val_s)
         if pkg_match is not None:
             api_s, tag_s, abi_s = pkg_match.groups()
@@ -1328,28 +1371,33 @@ def _extract_sysdir_metadata(
             ):
                 runtime = _normalize_android_runtime_request(api_s) or api_s.lower()
                 package_id = f"system-images;{api_s};{tag_s};{abi_s}"
-                sysdir_rel = f"system-images/{api_s}/{tag_s}/{abi_s}"
-                parsed_candidates.append((runtime, package_id, sysdir_rel))
+                if configured_path is not None and configured_path.is_absolute():
+                    sysdir_rel: str | None = None
+                elif configured_path is not None:
+                    sysdir_rel = configured_path.as_posix()
+                else:
+                    sysdir_rel = f"system-images/{api_s}/{tag_s}/{abi_s}"
+                parsed_candidates.append((runtime, package_id, sysdir_rel, configured_path))
                 continue
         sys_match = _SYSDIR_RUNTIME_RE.search(val_s)
         if sys_match is not None:
             api_tok = sys_match.group(1)
             if _is_valid_android_runtime_token(api_tok):
                 runtime = _normalize_android_runtime_request(api_tok) or api_tok.lower()
-                parsed_candidates.append((runtime, None, None))
+                parsed_candidates.append((runtime, None, None, configured_path))
 
     if not parsed_candidates:
         return None, None, None
 
-    if sdk_roots:
-        for require_complete in (True, False):
-            for cand_rt, cand_pkg, cand_sysdir in parsed_candidates:
-                if cand_sysdir is not None and _sysdir_exists_in_roots(
-                    sdk_roots, cand_sysdir, require_complete=require_complete
-                ):
-                    return cand_rt, cand_pkg, cand_sysdir
+    for require_complete in (True, False):
+        for cand_rt, cand_pkg, cand_rel, cand_path in parsed_candidates:
+            if cand_path is not None and _configured_sysdir_exists(
+                cand_path, sdk_roots, require_complete=require_complete
+            ):
+                return cand_rt, cand_pkg, cand_rel
 
-    return parsed_candidates[0]
+    first_rt, first_pkg, first_rel, _first_path = parsed_candidates[0]
+    return first_rt, first_pkg, first_rel
 
 
 def _read_avd_metadata_from_disk(

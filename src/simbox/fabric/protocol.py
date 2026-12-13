@@ -1926,11 +1926,28 @@ class DriverRegistry:
         fallback_node_id: str | None = None,
         fallback_provenance: HardwareProvenance | None = None,
     ) -> NodeCapabilityManifest:
-        """Probe a single driver defensively with the same error isolation as :meth:`probe_all`."""
+        """Probe a single driver defensively with the same error isolation as :meth:`probe_all`.
+
+        For drivers registered in this registry, fills omitted ``backend`` / fallback metadata
+        from registration-time snapshots so busy/timeout returns never read live driver
+        properties. Unregistered drivers preserve :func:`probe_driver_defensively` semantics.
+        """
+        resolved_backend = backend
+        if resolved_backend is None:
+            for reg_backend, reg_driver in self._drivers.items():
+                if reg_driver is driver:
+                    resolved_backend = reg_backend
+                    break
+        if resolved_backend is not None and self._drivers.get(resolved_backend) is driver:
+            reg_node_id, reg_prov = self._registered_fallback_meta(resolved_backend)
+            if fallback_node_id is None:
+                fallback_node_id = reg_node_id
+            if fallback_provenance is None:
+                fallback_provenance = reg_prov
         return probe_driver_defensively(
             driver,
             labels=labels,
-            backend=backend,
+            backend=resolved_backend,
             deadline=deadline,
             fallback_node_id=fallback_node_id,
             fallback_provenance=fallback_provenance,

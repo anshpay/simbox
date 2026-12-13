@@ -1364,8 +1364,21 @@ class TestProtocolSanitizationAndProbeAll:
         hung_release = _threading.Event()
         hung_exited = _threading.Event()
         hung_calls = 0
+        hung_prop_guard = False
 
         class _HungDriver(_StubProbeDriver):
+            @property
+            def provenance(self) -> HardwareProvenance:
+                if hung_prop_guard:
+                    raise AssertionError("busy probe_driver must not read live provenance")
+                return super().provenance
+
+            @property
+            def node_id(self) -> str:
+                if hung_prop_guard:
+                    raise AssertionError("busy probe_driver must not read live node_id")
+                return f"local-{self._backend.value}"
+
             def probe_capabilities(
                 self, *, node_id: str | None = None, labels: tuple[str, ...] = ()
             ) -> NodeCapabilityManifest:
@@ -1382,6 +1395,7 @@ class TestProtocolSanitizationAndProbeAll:
         hung_drv = _HungDriver(BackendKind.ANDROID, HardwareProvenance.ANDROID_HOST)
         reg_hung = DriverRegistry()
         reg_hung.register(hung_drv)
+        hung_prop_guard = True
         try:
             first = reg_hung.probe_all(timeout=0.05)
             assert hung_entered.wait(timeout=2.0)
@@ -1400,12 +1414,13 @@ class TestProtocolSanitizationAndProbeAll:
             assert any("still running" in w for w in second_sync[0].warnings)
             assert hung_calls == 1
 
-            # Direct probe_driver / probe_driver_defensively also share the in-flight claim.
+            # Direct probe_driver shares the in-flight claim without reading live driver properties.
             direct_res = reg_hung.probe_driver(hung_drv)
             assert direct_res.status is NodeStatus.OFFLINE
             assert any("still running" in w for w in direct_res.warnings)
             assert hung_calls == 1
         finally:
+            hung_prop_guard = False
             hung_release.set()
             assert hung_exited.wait(timeout=5.0)
 

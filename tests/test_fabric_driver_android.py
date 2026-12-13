@@ -3950,11 +3950,43 @@ def test_image_sysdir_prefers_existing_image_directory_in_numeric_order(
 
 def test_boot_device_retries_preexisting_after_duplicate_child_exits_and_transient_error(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Retry transient ADB errors after duplicate spawn exits, but fail fast if ruled out."""
+    """Deterministically enter post-exit branch, retry transient ADB errors, or fail fast."""
     paths = SimboxPaths(home=tmp_path / "simbox")
+    real_popen = subprocess.Popen
 
-    # 1. Duplicate child exits immediately; post-exit inventory fails once, then confirms original!
+    class _ExitedPopen:
+        pid = 737373
+
+        def __init__(self, exit_code: int) -> None:
+            self._rc = exit_code
+
+        def poll(self) -> int:
+            return self._rc
+
+        def terminate(self) -> None:
+            pass
+
+        def kill(self) -> None:
+            pass
+
+        def wait(self, timeout: float | None = None) -> int:
+            del timeout
+            return self._rc
+
+    exit_code_box = [1]
+
+    def _controlled_popen(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(cmd, (list, tuple)) and "-avd" in cmd:
+            return _ExitedPopen(exit_code_box[0])
+        return real_popen(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(android_mod.subprocess, "Popen", _controlled_popen)
+    monkeypatch.setattr(android_mod.os, "killpg", lambda _pid, _sig: None)
+
+    # 1. Duplicate child already exited on first poll(); post-exit recheck hits transient errors
+    # in both _resolve_avd_serial_map and _confirm_preexisting_attachments, then confirms original!
     devices_calls_1 = tmp_path / "devices_calls_1.txt"
     sdk_1 = tmp_path / "sdk-1"
     _make_sdk_layout(
@@ -3964,8 +3996,7 @@ def test_boot_device_retries_preexisting_after_duplicate_child_exits_and_transie
             if "-list-avds" in sys.argv:
                 print("pixel-dup-exit")
                 sys.exit(0)
-            # Duplicate spawn exits immediately because the AVD is already locked by transport 1
-            sys.exit(1)
+            sys.exit(99)
         """,
         adb_script=f"""
             import pathlib, sys
@@ -4005,7 +4036,18 @@ def test_boot_device_retries_preexisting_after_duplicate_child_exits_and_transie
         """,
     )
     driver_1 = AndroidDriver(paths=paths, sdk_root=sdk_1, boot_timeout=10.0, poll_interval=0.02)
+    recheck_calls_1 = 0
+    real_recheck_1 = driver_1._recheck_preexisting_after_child_exit
+
+    def _spy_recheck_1(*args: Any, **kwargs: Any) -> Any:
+        nonlocal recheck_calls_1
+        recheck_calls_1 += 1
+        return real_recheck_1(*args, **kwargs)
+
+    monkeypatch.setattr(driver_1, "_recheck_preexisting_after_child_exit", _spy_recheck_1)
+
     res_1 = driver_1.boot_device("pixel-dup-exit")
+    assert recheck_calls_1 == 1
     assert res_1.ok is True, res_1.detail
     assert res_1.data["serial"] == "emulator-5554"
     assert res_1.data["lifecycle_transition"] == "already_running"
@@ -4014,6 +4056,7 @@ def test_boot_device_retries_preexisting_after_duplicate_child_exits_and_transie
     assert res_1.data["redundant_spawn_cleaned"] is True
 
     # 2. Successful post-exit recheck rules out original attachment -> preserves early-exit error!
+    exit_code_box[0] = 42
     devices_calls_2 = tmp_path / "devices_calls_2.txt"
     sdk_2 = tmp_path / "sdk-2"
     _make_sdk_layout(
@@ -4023,7 +4066,7 @@ def test_boot_device_retries_preexisting_after_duplicate_child_exits_and_transie
             if "-list-avds" in sys.argv:
                 print("pixel-crash")
                 sys.exit(0)
-            sys.exit(42)
+            sys.exit(99)
         """,
         adb_script=f"""
             import pathlib, sys
@@ -4046,8 +4089,114 @@ def test_boot_device_retries_preexisting_after_duplicate_child_exits_and_transie
         """,
     )
     driver_2 = AndroidDriver(paths=paths, sdk_root=sdk_2, boot_timeout=10.0, poll_interval=0.02)
+    recheck_calls_2 = 0
+    real_recheck_2 = driver_2._recheck_preexisting_after_child_exit
+
+    def _spy_recheck_2(*args: Any, **kwargs: Any) -> Any:
+        nonlocal recheck_calls_2
+        recheck_calls_2 += 1
+        return real_recheck_2(*args, **kwargs)
+
+    monkeypatch.setattr(driver_2, "_recheck_preexisting_after_child_exit", _spy_recheck_2)
+
     res_2 = driver_2.boot_device("pixel-crash")
+    assert recheck_calls_2 == 1
     assert res_2.ok is False
     assert res_2.data["partial_boot"] is True
     assert res_2.data["timed_out"] is False
     assert "exited early (exit 42)" in res_2.detail
+
+
+def test_image_sysdir_preserves_configured_absolute_path_precedence_and_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Check absolute image.sysdir.1 at its actual path before falling back to image.sysdir.2."""
+    paths = SimboxPaths(home=tmp_path / "simbox")
+    kvm_dev = tmp_path / "kvm"
+    kvm_dev.touch()
+    avd_home = tmp_path / "avd-home"
+    avd_home.mkdir()
+    monkeypatch.setenv("ANDROID_AVD_HOME", str(avd_home))
+
+    # Separate external SDK holding ONLY android-34 (not in configured sdk_root!)
+    external_sdk = tmp_path / "external-sdk"
+    abs_34_dir = _make_complete_system_image(external_sdk, "android-34", "google_apis", "x86_64")
+
+    # Configured SDK holding ONLY android-35
+    configured_sdk = tmp_path / "configured-sdk"
+    _make_sdk_layout(
+        configured_sdk,
+        with_avdmanager=False,
+        emulator_script="""
+            import sys
+            if "-accel-check" in sys.argv:
+                print("accel:\\n0\\nKVM (version 12) is installed and usable.\\naccel")
+                sys.exit(0)
+            if "-list-avds" in sys.argv:
+                print("pixel-abs")
+                sys.exit(0)
+            sys.exit(1)
+        """,
+        adb_script="import sys; print('List of devices attached'); sys.exit(0)\n",
+        system_images=(("android-35", "google_apis", "x86_64"),),
+    )
+
+    (avd_home / "pixel-abs.ini").write_text("target=android-34\n", encoding="utf-8")
+    avd_dir = avd_home / "pixel-abs.avd"
+    avd_dir.mkdir()
+    # Entry 1 is an EXISTING absolute android-34 path; entry 2 is an existing relative android-35!
+    (avd_dir / "config.ini").write_text(
+        "hw.device.name=pixel_8\n"
+        f"image.sysdir.1={abs_34_dir}/\n"
+        "image.sysdir.2=system-images/android-35/google_apis/x86_64/\n",
+        encoding="utf-8",
+    )
+
+    driver = AndroidDriver(paths=paths, sdk_root=configured_sdk, kvm_device=kvm_dev)
+
+    # Entry 1 (absolute android-34) EXISTS at its configured location -> MUST win over entry 2!
+    conflict_35 = driver.ensure_device(
+        DeviceSpec(name="pixel-abs", platform="android", preset="pixel_8", runtime="android-35")
+    )
+    assert conflict_35.ok is False
+    assert conflict_35.data["conflict"] is True
+    assert conflict_35.data["actual_runtime"] == "android-34"
+
+    ok_34 = driver.ensure_device(
+        DeviceSpec(name="pixel-abs", platform="android", preset="pixel_8", runtime="android-34")
+    )
+    assert ok_34.ok is True, ok_34.detail
+
+    manifest_34 = driver.probe_capabilities()
+    assert manifest_34.supported_runtimes == (
+        "android-34",
+        "system-images;android-34;google_apis;x86_64",
+    )
+
+    # Once absolute entry 1 is actually MISSING, fall back cleanly to relative entry 2 (android-35)!
+    missing_abs_34 = (
+        tmp_path / "missing-sdk" / "system-images" / "android-34" / "google_apis" / "x86_64"
+    )
+    (avd_dir / "config.ini").write_text(
+        "hw.device.name=pixel_8\n"
+        f"image.sysdir.1={missing_abs_34}/\n"
+        "image.sysdir.2=system-images/android-35/google_apis/x86_64/\n",
+        encoding="utf-8",
+    )
+    ok_35 = driver.ensure_device(
+        DeviceSpec(name="pixel-abs", platform="android", preset="pixel_8", runtime="android-35")
+    )
+    assert ok_35.ok is True, ok_35.detail
+
+    # Missing absolute entry 1 + existing absolute entry 2 resolves even with empty sdk_roots!
+    abs_35_dir = configured_sdk / "system-images" / "android-35" / "google_apis" / "x86_64"
+    (avd_dir / "config.ini").write_text(
+        f"hw.device.name=pixel_8\nimage.sysdir.1={missing_abs_34}/\nimage.sysdir.2={abs_35_dir}/\n",
+        encoding="utf-8",
+    )
+    meta_no_roots = android_mod._read_avd_metadata_from_disk(
+        "pixel-abs", env={"ANDROID_AVD_HOME": str(avd_home)}, sdk_roots=()
+    )
+    assert meta_no_roots.runtime == "android-35"
+    assert meta_no_roots.package_id == "system-images;android-35;google_apis;x86_64"
