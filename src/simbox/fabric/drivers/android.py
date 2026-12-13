@@ -149,6 +149,12 @@ _SYSTEM_IMAGE_KERNEL_FILES: tuple[str, ...] = (
     "kernel-ranchu-64",
     "kernel-qemu",
 )
+_EMULATOR_BOOT_FILE_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("system.img", "system-qemu.img"),
+    ("ramdisk.img",),
+    _SYSTEM_IMAGE_KERNEL_FILES,
+    ("vendor.img", "vendor-qemu.img"),
+)
 _AVD_DUPLICATE_MARKERS: tuple[str, ...] = (
     "already exists",
     "use --force",
@@ -220,6 +226,7 @@ class _AvdDiskMetadata:
     has_config_ini: bool = False
     avd_data_dir: Path | None = None
     pointer_ini: Path | None = None
+    runtime_unverified: bool = False
 
 
 @dataclass(frozen=True)
@@ -815,6 +822,19 @@ def _is_complete_system_image_dir(abi_dir: Path) -> bool:
     )
 
 
+def _has_bootable_image_files(abi_dir: Path) -> bool:
+    """Return True if ``abi_dir`` contains emulator boot files (system, ramdisk, kernel).
+
+    Does not require SDK Manager's ``source.properties`` marker, because the emulator
+    resolves boot files directly from ``image.sysdir.<N>``.
+    """
+    return (
+        any(_is_regular_non_symlink_file(abi_dir / f) for f in ("system.img", "system-qemu.img"))
+        and _is_regular_non_symlink_file(abi_dir / "ramdisk.img")
+        and any(_is_regular_non_symlink_file(abi_dir / k) for k in _SYSTEM_IMAGE_KERNEL_FILES)
+    )
+
+
 def _canonical_path_key(path: Path) -> str:
     try:
         return str(path.resolve()) if path.exists() else str(path)
@@ -1251,16 +1271,23 @@ def _sysdir_key_sort_rank(key_l: str) -> tuple[int, int, str] | None:
     return None
 
 
-def _sysdir_exists_in_roots(
+@dataclass(frozen=True)
+class _SysdirCandidate:
+    runtime: str | None
+    package_id: str | None
+    sysdir_rel: str | None
+    configured_path: Path | None
+
+
+def _resolve_sysdir_dirs_in_roots(
     sdk_roots: Sequence[Path],
     sysdir_rel: str,
-    *,
-    require_complete: bool,
-) -> bool:
-    """Return True if ``sysdir_rel`` safely resolves under any root in ``sdk_roots``."""
+) -> list[Path]:
+    """Return all safe non-symlink directories resolving ``sysdir_rel`` under ``sdk_roots``."""
     rel_path = Path(sysdir_rel)
     if rel_path.is_absolute() or ".." in rel_path.parts:
-        return False
+        return []
+    matched: list[Path] = []
     for root in sdk_roots:
         try:
             img_dir = root / rel_path
@@ -1269,12 +1296,11 @@ def _sysdir_exists_in_roots(
                 and not img_dir.is_symlink()
                 and img_dir.is_dir()
                 and img_dir.resolve().is_relative_to(root.resolve())
-                and (not require_complete or _is_complete_system_image_dir(img_dir))
             ):
-                return True
+                matched.append(img_dir)
         except (OSError, RuntimeError, ValueError):
             continue
-    return False
+    return matched
 
 
 def _default_sdk_roots_from_env(env: Mapping[str, str]) -> tuple[Path, ...]:
@@ -1312,29 +1338,32 @@ def _sanitize_sysdir_config_path(raw_val: str) -> Path | None:
     return cand
 
 
-def _configured_sysdir_exists(
-    configured_path: Path,
+def _resolve_configured_sysdir_dirs(
+    configured_path: Path | None,
     sdk_roots: Sequence[Path],
-    *,
-    require_complete: bool,
-) -> bool:
-    """Return True if ``configured_path`` exists directly (if absolute) or under ``sdk_roots``."""
-    if ".." in configured_path.parts:
-        return False
+) -> list[Path]:
+    """Return existing safe directory path(s) for a configured ``image.sysdir`` value."""
+    if configured_path is None or ".." in configured_path.parts:
+        return []
     if configured_path.is_absolute():
         try:
-            return (
+            if (
                 os.path.lexists(configured_path)
                 and not configured_path.is_symlink()
                 and configured_path.is_dir()
-                and (not require_complete or _is_complete_system_image_dir(configured_path))
-            )
+            ):
+                return [configured_path]
         except OSError:
-            return False
+            return []
+        return []
     if not sdk_roots:
-        return False
-    return _sysdir_exists_in_roots(
-        sdk_roots, configured_path.as_posix(), require_complete=require_complete
+        return []
+    return _resolve_sysdir_dirs_in_roots(sdk_roots, configured_path.as_posix())
+
+
+def _dirs_have_any_regular_file(dirs: Sequence[Path], filenames: Sequence[str]) -> bool:
+    return any(
+        _is_regular_non_symlink_file(directory / name) for directory in dirs for name in filenames
     )
 
 
@@ -1342,13 +1371,15 @@ def _extract_sysdir_metadata(
     entries: Mapping[str, str],
     *,
     sdk_roots: Sequence[Path] = (),
-) -> tuple[str | None, str | None, str | None]:
-    """Extract ``(runtime, package_id, sysdir_rel)`` in emulator ``image.sysdir`` search order.
+) -> tuple[str | None, str | None, str | None, bool]:
+    """Extract ``(runtime, package_id, sysdir_rel, unverified)`` in emulator search order.
 
-    Preserves each entry's configured path (including absolute prefixes) when checking
-    existence: checks absolute paths at their actual location and relative paths beneath
-    ``sdk_roots`` in numeric search order, preferring complete bootable images first, then
-    any existing directory, falling back to the first valid entry if none exist locally.
+    Mirrors the Android Emulator's ``image.sysdir.<N>`` per-file search order without
+    requiring SDK Manager's ``source.properties`` marker: resolves each boot image file
+    group across existing configured paths in numeric order, reports the runtime as
+    unverified when resolved boot files provide conflicting or unidentifiable runtime
+    evidence, and falls back to the first declared valid path when no boot files exist
+    locally.
     """
     ordered: list[tuple[tuple[int, int, str], str]] = []
     for key_l, val_s in entries.items():
@@ -1358,7 +1389,7 @@ def _extract_sysdir_metadata(
         ordered.append((rank, val_s))
     ordered.sort(key=lambda item: item[0])
 
-    parsed_candidates: list[tuple[str, str | None, str | None, Path | None]] = []
+    candidates: list[_SysdirCandidate] = []
     for _rank, val_s in ordered:
         configured_path = _sanitize_sysdir_config_path(val_s)
         pkg_match = _SYSDIR_PKG_RE.search(val_s)
@@ -1377,27 +1408,81 @@ def _extract_sysdir_metadata(
                     sysdir_rel = configured_path.as_posix()
                 else:
                     sysdir_rel = f"system-images/{api_s}/{tag_s}/{abi_s}"
-                parsed_candidates.append((runtime, package_id, sysdir_rel, configured_path))
+                candidates.append(
+                    _SysdirCandidate(
+                        runtime=runtime,
+                        package_id=package_id,
+                        sysdir_rel=sysdir_rel,
+                        configured_path=configured_path,
+                    )
+                )
                 continue
         sys_match = _SYSDIR_RUNTIME_RE.search(val_s)
         if sys_match is not None:
             api_tok = sys_match.group(1)
             if _is_valid_android_runtime_token(api_tok):
                 runtime = _normalize_android_runtime_request(api_tok) or api_tok.lower()
-                parsed_candidates.append((runtime, None, None, configured_path))
+                candidates.append(
+                    _SysdirCandidate(
+                        runtime=runtime,
+                        package_id=None,
+                        sysdir_rel=None,
+                        configured_path=configured_path,
+                    )
+                )
+                continue
+        if configured_path is not None:
+            candidates.append(
+                _SysdirCandidate(
+                    runtime=None,
+                    package_id=None,
+                    sysdir_rel=None,
+                    configured_path=configured_path,
+                )
+            )
 
-    if not parsed_candidates:
-        return None, None, None
+    if not candidates:
+        return None, None, None, False
 
-    for require_complete in (True, False):
-        for cand_rt, cand_pkg, cand_rel, cand_path in parsed_candidates:
-            if cand_path is not None and _configured_sysdir_exists(
-                cand_path, sdk_roots, require_complete=require_complete
-            ):
-                return cand_rt, cand_pkg, cand_rel
+    resolved_entries: list[tuple[_SysdirCandidate, list[Path]]] = [
+        (cand, _resolve_configured_sysdir_dirs(cand.configured_path, sdk_roots))
+        for cand in candidates
+    ]
 
-    first_rt, first_pkg, first_rel, _first_path = parsed_candidates[0]
-    return first_rt, first_pkg, first_rel
+    # Resolve each emulator boot file group across existing search paths in strict
+    # numeric order (matching Android Emulator's avd/info.c searchPaths behavior).
+    boot_winners: list[_SysdirCandidate] = []
+    for file_group in _EMULATOR_BOOT_FILE_GROUPS:
+        for cand, dirs in resolved_entries:
+            if dirs and _dirs_have_any_regular_file(dirs, file_group):
+                boot_winners.append(cand)
+                break
+
+    if boot_winners:
+        has_any_parsed = any(c.runtime is not None for c in candidates)
+        if any(w.runtime is None for w in boot_winners):
+            return None, None, None, has_any_parsed
+        distinct_identities = {
+            (w.runtime, w.package_id.lower() if w.package_id is not None else None)
+            for w in boot_winners
+        }
+        if len(distinct_identities) > 1:
+            return None, None, None, True
+        winner = boot_winners[0]
+        return winner.runtime, winner.package_id, winner.sysdir_rel, False
+
+    # No boot image files exist locally under any configured path: check existing
+    # configured directories in numeric order, then fall back to the first declared
+    # candidate with parsed runtime metadata.
+    for cand, dirs in resolved_entries:
+        if dirs and cand.runtime is not None:
+            return cand.runtime, cand.package_id, cand.sysdir_rel, False
+
+    for cand in candidates:
+        if cand.runtime is not None:
+            return cand.runtime, cand.package_id, cand.sysdir_rel, False
+
+    return None, None, None, False
 
 
 def _read_avd_metadata_from_disk(
@@ -1420,6 +1505,7 @@ def _read_avd_metadata_from_disk(
     has_config_ini = False
     found_data_dir: Path | None = None
     found_pointer_ini: Path | None = None
+    runtime_unverified = False
     effective_sdk_roots: Sequence[Path] = (
         sdk_roots if sdk_roots is not None else _default_sdk_roots_from_env(env)
     )
@@ -1482,10 +1568,10 @@ def _read_avd_metadata_from_disk(
         if not has_pointer_ini and not has_config_ini:
             continue
 
-        cfg_rt, cfg_pkg, cfg_sysdir = _extract_sysdir_metadata(
+        cfg_rt, cfg_pkg, cfg_sysdir, cfg_unverified = _extract_sysdir_metadata(
             config_entries, sdk_roots=effective_sdk_roots
         )
-        ptr_rt, ptr_pkg, ptr_sysdir = _extract_sysdir_metadata(
+        ptr_rt, ptr_pkg, ptr_sysdir, ptr_unverified = _extract_sysdir_metadata(
             pointer_entries, sdk_roots=effective_sdk_roots
         )
 
@@ -1494,9 +1580,16 @@ def _read_avd_metadata_from_disk(
         if target_val and _is_valid_android_runtime_token(target_val):
             target_rt = _normalize_android_runtime_request(target_val) or target_val.lower()
 
-        runtime = cfg_rt or target_rt or ptr_rt
-        package_id = cfg_pkg or ptr_pkg
-        sysdir_rel = cfg_sysdir or ptr_sysdir
+        if cfg_unverified or (cfg_rt is None and ptr_unverified):
+            runtime = None
+            package_id = None
+            sysdir_rel = None
+            runtime_unverified = True
+        else:
+            runtime = cfg_rt or target_rt or ptr_rt
+            package_id = cfg_pkg or ptr_pkg
+            sysdir_rel = cfg_sysdir or ptr_sysdir
+            runtime_unverified = False
 
         raw_dev_name = config_entries.get("hw.device.name") or pointer_entries.get("hw.device.name")
         if raw_dev_name:
@@ -1512,6 +1605,7 @@ def _read_avd_metadata_from_disk(
         has_config_ini=has_config_ini,
         avd_data_dir=found_data_dir,
         pointer_ini=found_pointer_ini,
+        runtime_unverified=runtime_unverified,
     )
 
 
@@ -2393,7 +2487,7 @@ class AndroidDriver:
         rel_path = Path(sysdir_rel)
         if rel_path.is_absolute() or ".." in rel_path.parts:
             return None
-        for require_complete in (True, False):
+        for require_bootable in (True, False):
             for root in candidate_roots:
                 try:
                     img_dir = root / rel_path
@@ -2402,7 +2496,7 @@ class AndroidDriver:
                         and not img_dir.is_symlink()
                         and img_dir.is_dir()
                         and img_dir.resolve().is_relative_to(root.resolve())
-                        and (not require_complete or _is_complete_system_image_dir(img_dir))
+                        and (not require_bootable or _has_bootable_image_files(img_dir))
                     ):
                         return root
                 except (OSError, RuntimeError, ValueError):
@@ -3275,7 +3369,11 @@ class AndroidDriver:
                 detail_actual = (
                     f"targets runtime {actual_rt_desc!r}"
                     if actual_rt_desc is not None
-                    else "has no verifiable runtime metadata"
+                    else (
+                        "has conflicting runtime evidence across configured image.sysdir paths"
+                        if meta.runtime_unverified
+                        else "has no verifiable runtime metadata"
+                    )
                 )
                 return DriverActionResult(
                     ok=False,

@@ -229,6 +229,8 @@ def _merge_aliases(
     preserve_primary: str | None = None,
     exclude_keys: frozenset[str] = frozenset(),
     max_items: int | None = _MAX_ALIASES_PER_SLOT,
+    preferred_uuid: str | None = None,
+    strict_priority_limit: bool = True,
 ) -> tuple[str, ...]:
     merged: list[str] = []
     seen: set[str] = set()
@@ -261,8 +263,10 @@ def _merge_aliases(
     if max_items is None or len(merged) <= max_items:
         return tuple(merged)
 
-    # CodeRabbit R5 #2: Reserve space for preserve_primary and canonical UUID(s) BEFORE trimming
-    # secondary aliases to the 32-entry storage limit so a canonical UUID is NEVER dropped!
+    # CodeRabbit R5 #2 & R6 #2: Reserve space for preserve_primary and canonical UUID(s) BEFORE
+    # trimming secondary aliases to the 32-entry storage limit. If the required priority set
+    # itself exceeds max_items, narrow to the verified preferred_uuid when known, or refuse the
+    # mutation with FabricError instead of silently discarding a UUID alias!
     priority_indices: set[int] = set()
     for idx, val in enumerate(merged):
         key = _normalize_alias_key(val)
@@ -270,6 +274,25 @@ def _merge_aliases(
             backend is not BackendKind.ANDROID and _is_uuid(val)
         ):
             priority_indices.add(idx)
+
+    if len(priority_indices) > max_items:
+        norm_pref = _extract_uuid(preferred_uuid) if preferred_uuid else None
+        if norm_pref is not None and backend is not BackendKind.ANDROID:
+            narrowed: set[int] = set()
+            for idx, val in enumerate(merged):
+                key = _normalize_alias_key(val)
+                if (primary_key is not None and key == primary_key) or (
+                    _extract_uuid(val) == norm_pref
+                ):
+                    narrowed.add(idx)
+            priority_indices = narrowed
+        elif strict_priority_limit:
+            raise FabricError(
+                f"Cannot persist warm pool aliases for {preserve_primary or 'slot'!r}: "
+                f"{len(priority_indices)} required identifiers exceed maximum of {max_items} "
+                "stored aliases without a resolved canonical UUID.",
+                hint="Resolve live device inventory or prune stale UUID aliases before retrying.",
+            )
 
     selected: list[str] = []
     remaining_secondary = max(0, max_items - len(priority_indices))
@@ -1345,12 +1368,6 @@ def _probe_live_device(
     stored_raw_unique_uuid = raw_direct_uuid or (
         raw_search_uuids[0] if len(search_uuids) == 1 and raw_search_uuids else None
     )
-    error_persistent = _merge_aliases(
-        (device_name,),
-        raw_search_uuids,
-        backend=backend,
-        preserve_primary=device_name,
-    )
     error_guard = _merge_aliases(
         (device_name,),
         raw_search_uuids,
@@ -1364,6 +1381,14 @@ def _probe_live_device(
         try:
             raw_entries = _inspect_live_device_entries(driver)
         except (SimboxError, OSError) as exc:
+            error_persistent = _merge_aliases(
+                (device_name,),
+                raw_search_uuids,
+                backend=backend,
+                preserve_primary=device_name,
+                preferred_uuid=stored_unique_uuid,
+                strict_priority_limit=False,
+            )
             return _LiveDeviceProbe(
                 live_state="unknown",
                 entry=None,
@@ -1381,6 +1406,17 @@ def _probe_live_device(
             if backend is BackendKind.LINUX_X86SIM and _has_x86sim_freeze_record(paths, device_name)
             else "unknown"
         )
+        error_persistent = _merge_aliases(
+            (device_name,),
+            raw_search_uuids,
+            backend=backend,
+            preserve_primary=device_name,
+            preferred_uuid=stored_unique_uuid,
+            strict_priority_limit=False,
+        )
+        # CodeRabbit R6 verification reply (PRRC_kwDOWLcHvc8AAAABJGjVSg): When list_devices() is
+        # missing or returns a non-sequence, mark probe_error so mac-native fails closed without a
+        # verified UUID instead of falling back to display-name dispatch!
         return _LiveDeviceProbe(
             live_state=frozen_state,
             entry=None,
@@ -1389,6 +1425,7 @@ def _probe_live_device(
             canonical_uuid=stored_unique_uuid,
             ambiguous_display_name=False,
             raw_canonical_uuid=stored_raw_unique_uuid,
+            probe_error="inventory unavailable (driver does not expose a usable list_devices())",
         )
 
     parsed_entries: list[tuple[Mapping[str, Any], str | None, str | None, tuple[str, ...]]] = []
@@ -1446,6 +1483,8 @@ def _probe_live_device(
             preserved_uuids,
             backend=backend,
             preserve_primary=device_name,
+            preferred_uuid=stored_unique_uuid,
+            strict_priority_limit=False,
         )
         # If caller addressed a display name (not a UUID) whose old UUID vanished, include any
         # live device currently reusing that display name ONLY in guard_aliases so cooling by
@@ -1788,6 +1827,7 @@ class _CoolGuardHeartbeat:
         owner: str,
         ttl_seconds: int,
         interval_seconds: float,
+        initial_deadlines: Mapping[str, datetime] | None = None,
     ) -> None:
         self._paths = paths
         self._resources = tuple(lease.resource for lease in initial_leases)
@@ -1804,8 +1844,13 @@ class _CoolGuardHeartbeat:
         self._deadlines: dict[str, datetime] = {}
         fallback_deadline = datetime.now(UTC) + timedelta(seconds=ttl_seconds)
         for lease in initial_leases:
-            parsed_exp = _parse_iso_utc(lease.expires_at)
-            self._deadlines[lease.resource] = parsed_exp or fallback_deadline
+            # CodeRabbit R6 #3: Prefer deadlines refreshed during pre-dispatch verification while
+            # retaining original lease IDs for continuity verification.
+            if initial_deadlines is not None and lease.resource in initial_deadlines:
+                self._deadlines[lease.resource] = initial_deadlines[lease.resource]
+            else:
+                parsed_exp = _parse_iso_utc(lease.expires_at)
+                self._deadlines[lease.resource] = parsed_exp or fallback_deadline
         self.renew_count = 0
         self._renewal_failures: list[str] = []
         self._exclusivity_lost = False
@@ -2799,6 +2844,29 @@ def _evaluate_warm_or_acquire_locked(
         target_uuid=target_uuid,
     )
     primary_slot = matched_slots[0] if matched_slots else None
+    # On the pre-probe fast path when a driver is available, defer priority-overflow enforcement
+    # until live inventory has a chance to identify the single canonical UUID (CodeRabbit R6 #2).
+    defer_priority_error = (
+        not allow_fast_grant and has_driver and clean_backend in _ALIAS_CAPABLE_BACKENDS
+    )
+    merged_guard = _merge_aliases(
+        guard_aliases,
+        persistent_aliases,
+        *(slot.all_aliases() for slot in matched_slots),
+        backend=clean_backend,
+        preserve_primary=primary_slot.device_name if primary_slot is not None else clean_name,
+        max_items=None,
+    )
+    primary_key_name = primary_slot.device_name if primary_slot is not None else clean_name
+    priority_overflow = (
+        clean_backend is not BackendKind.ANDROID
+        and sum(
+            1
+            for a in merged_guard
+            if _normalize_alias_key(a) == _normalize_alias_key(primary_key_name) or _is_uuid(a)
+        )
+        > _MAX_ALIASES_PER_SLOT
+    )
     merged_persistent = _merge_aliases(
         persistent_aliases,
         *(
@@ -2807,17 +2875,10 @@ def _evaluate_warm_or_acquire_locked(
             if not (target_uuid is None and len(matched_slots) > 1)
         ),
         backend=clean_backend,
-        preserve_primary=primary_slot.device_name if primary_slot is not None else clean_name,
+        preserve_primary=primary_key_name,
         exclude_keys=ambiguous_names,
-    )
-    # CodeRabbit R3 #3: Never truncate lease/simlock check identifiers to the 32-entry storage cap!
-    merged_guard = _merge_aliases(
-        guard_aliases,
-        merged_persistent,
-        *(slot.all_aliases() for slot in matched_slots),
-        backend=clean_backend,
-        preserve_primary=primary_slot.device_name if primary_slot is not None else clean_name,
-        max_items=None,
+        preferred_uuid=target_uuid,
+        strict_priority_limit=not defer_priority_error,
     )
 
     # 1. Reject if ANY alias-matched slot currently has a live in-flight operation.
@@ -2966,7 +3027,12 @@ def _evaluate_warm_or_acquire_locked(
                     for s in snapshot.slots
                 )
                 is_legacy_empty = primary_slot is None or not primary_slot.aliases
-                if has_foreign_simlocks or is_legacy_empty or has_other_backend_slots:
+                if (
+                    has_foreign_simlocks
+                    or is_legacy_empty
+                    or has_other_backend_slots
+                    or priority_overflow
+                ):
                     needs_inventory_before_grant = True
             elif clean_backend is BackendKind.ANDROID and any(
                 lease.owner != clean_owner and _simlock_resource_is_android_serial(lease.resource)
@@ -2974,11 +3040,19 @@ def _evaluate_warm_or_acquire_locked(
             ):
                 needs_inventory_before_grant = True
 
+        # CodeRabbit R5 #4 & R6 #1: Apply the live-state check to BOTH reentrant renewals AND
+        # new warm-slot grants so a Shutdown/stopped device is never renewed or leased as warm!
+        live_confirms_not_warm = probed_live_state in {"cold", "frozen", "standby"}
+
         # 4. Same-owner reentrant renewal (only AFTER all matching slots & simlocks passed!).
         if action == "acquire" and clean_reentrant and renewable_slots and clean_ttl is not None:
-            renew_slot = next(
-                (s for s in renewable_slots if s.state in {"leased", "warm"}),
-                None,
+            renew_slot = (
+                None
+                if live_confirms_not_warm
+                else next(
+                    (s for s in renewable_slots if s.state in {"leased", "warm"}),
+                    None,
+                )
             )
             if renew_slot is not None:
                 if needs_inventory_before_grant:
@@ -3027,11 +3101,16 @@ def _evaluate_warm_or_acquire_locked(
                     merged_guard,
                 )
 
-            # CodeRabbit R5 #3: An alias-matched row ALREADY holds an active lease for this owner
-            # (e.g. cold row retained after reconciliation), so NEVER fall through to Step 5 and
-            # issue a second active lease on a sibling row!
+            # CodeRabbit R5 #3 & R6 #1: An alias-matched row ALREADY holds an active lease for
+            # this owner, but cannot immediately renew (cold row or live inventory reported
+            # stopped/frozen/standby). NEVER fall through to Step 5 and issue a second lease!
             active_leased_slot = renewable_slots[0]
             if not clean_auto_warm:
+                reported_state = (
+                    probed_live_state
+                    if live_confirms_not_warm and probed_live_state is not None
+                    else active_leased_slot.state
+                )
                 return (
                     WarmPoolActionResult(
                         ok=False,
@@ -3039,13 +3118,13 @@ def _evaluate_warm_or_acquire_locked(
                         slot_id=active_leased_slot.slot_id,
                         device_name=active_leased_slot.device_name,
                         backend=clean_backend,
-                        state=active_leased_slot.state,
-                        previous_state=active_leased_slot.state,
+                        state=reported_state,
+                        previous_state=reported_state,
                         transition="not_warm",
                         detail=(
                             f"Active leased slot {active_leased_slot.slot_id!r} "
                             f"(lease_id={active_leased_slot.lease_id!r}) is in state "
-                            f"{active_leased_slot.state!r}, not 'warm'. Pass auto_warm=True to "
+                            f"{reported_state!r}, not 'warm'. Pass auto_warm=True to "
                             "recover it while retaining the existing lease."
                         ),
                         slot=active_leased_slot,
@@ -3054,6 +3133,11 @@ def _evaluate_warm_or_acquire_locked(
                             "auto_warm": False,
                             "lease_id": active_leased_slot.lease_id,
                             "lease_owner": active_leased_slot.lease_owner,
+                            **(
+                                {"live_state": probed_live_state}
+                                if probed_live_state is not None
+                                else {}
+                            ),
                         },
                     ),
                     active_leased_slot,
@@ -3068,7 +3152,6 @@ def _evaluate_warm_or_acquire_locked(
         # Steps 1-3 checked ALL matching rows & simlocks for conflicts!), EXCEPT when live
         # inventory already confirmed the device is stopped/frozen/standby!
         if action == "acquire" and clean_ttl is not None:
-            live_confirms_not_warm = probed_live_state in {"cold", "frozen", "standby"}
             warm_slot = (
                 None
                 if live_confirms_not_warm
@@ -3652,6 +3735,7 @@ def _warm_or_acquire_slot(
                 backend=clean_backend,
                 preserve_primary=target_device_name,
                 exclude_keys=probe.ambiguous_names,
+                preferred_uuid=probe.canonical_uuid or cur_slot.canonical_uuid(),
             )
             merged_post_guard = _merge_aliases(
                 reserved_guard_aliases,
@@ -3954,6 +4038,7 @@ def _evaluate_cool_guards_locked(
     started: float,
     ambiguous_names: frozenset[str] = frozenset(),
     extra_live_aliases: tuple[str, ...] = (),
+    strict_priority_limit: bool = True,
 ) -> tuple[WarmPoolActionResult | None, WarmPoolSlot | None, tuple[str, ...], tuple[str, ...]]:
     """Verify warm-pool leases, live pending ops, and simlock leases before cooling."""
     now = datetime.now(UTC)
@@ -3974,6 +4059,8 @@ def _evaluate_cool_guards_locked(
         backend=clean_backend,
         preserve_primary=primary_slot.device_name if primary_slot is not None else clean_name,
         exclude_keys=ambiguous_names,
+        preferred_uuid=target_uuid,
+        strict_priority_limit=strict_priority_limit,
     )
     merged_guard = _merge_aliases(
         guard_aliases,
@@ -4165,6 +4252,7 @@ def cool_pool_device(
             guard_aliases=(clean_name,),
             target_uuid=direct_uuid,
             started=started,
+            strict_priority_limit=False,
         )
         if refusal is not None:
             return refusal
@@ -4730,6 +4818,7 @@ def cool_pool_device(
                 owner=guard_owner,
                 ttl_seconds=guard_ttl,
                 interval_seconds=renew_interval,
+                initial_deadlines=initial_guard_deadlines,
             )
             heartbeat.start()
 
@@ -5355,11 +5444,19 @@ def reconcile_warm_pool(
             ):
                 next_error = None
 
-            merged_aliases = _merge_aliases(
-                probe.persistent_aliases,
-                backend=slot.backend,
-                preserve_primary=slot.device_name,
-            )
+            if (
+                probe.canonical_uuid is None
+                and slot.backend is not BackendKind.ANDROID
+                and len(slot.all_aliases()) > _MAX_ALIASES_PER_SLOT
+            ):
+                merged_aliases = slot.aliases
+            else:
+                merged_aliases = _merge_aliases(
+                    probe.persistent_aliases,
+                    backend=slot.backend,
+                    preserve_primary=slot.device_name,
+                    preferred_uuid=probe.canonical_uuid,
+                )
             slot_mutated = (
                 slot.pending_op is not None
                 or slot.state != target_state

@@ -273,7 +273,7 @@ def _make_sdk_layout(
 
 @pytest.fixture(autouse=True)
 def _isolate_android_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Ensure AndroidDriver tests never depend on real host SDK, PATH, /dev/kvm, or Vulkan."""
+    """Isolate AndroidDriver tests from host SDK, PATH, /dev/kvm, /proc, CPU, and Vulkan."""
     for env_var in (
         "ANDROID_HOME",
         "ANDROID_SDK_ROOT",
@@ -283,6 +283,8 @@ def _isolate_android_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
         monkeypatch.delenv(env_var, raising=False)
     monkeypatch.setattr(android_mod, "_DEV_KVM", tmp_path / "_isolated_no_kvm")
     monkeypatch.setattr(android_mod.shutil, "which", lambda _name, path=None: None)
+    monkeypatch.setattr(android_mod, "host_cpu_cores", lambda: 8)
+    monkeypatch.setattr(android_mod, "host_memory_gb", lambda: 16.0)
     monkeypatch.setattr(
         android_mod,
         "probe_host_vulkan_gpu",
@@ -4200,3 +4202,181 @@ def test_image_sysdir_preserves_configured_absolute_path_precedence_and_fallback
     )
     assert meta_no_roots.runtime == "android-35"
     assert meta_no_roots.package_id == "system-images;android-35;google_apis;x86_64"
+
+
+# ---------------------------------------------------------------------------
+# PR #66 Round 6 Review Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_image_sysdir_resolves_boot_files_without_source_properties_and_flags_split_conflict(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ignore source.properties for AVD runtime precedence; flag split boot files as unverified."""
+    paths = SimboxPaths(home=tmp_path / "simbox")
+    kvm_dev = tmp_path / "kvm"
+    kvm_dev.touch()
+    avd_home = tmp_path / "avd-home"
+    avd_home.mkdir()
+    monkeypatch.setenv("ANDROID_AVD_HOME", str(avd_home))
+
+    configured_sdk = tmp_path / "configured-sdk"
+    _make_sdk_layout(
+        configured_sdk,
+        with_avdmanager=False,
+        emulator_script="""
+            import sys
+            if "-accel-check" in sys.argv:
+                print("accel:\\n0\\nKVM (version 12) is installed and usable.\\naccel")
+                sys.exit(0)
+            if "-list-avds" in sys.argv:
+                print("pixel-boot-order")
+                sys.exit(0)
+            sys.exit(1)
+        """,
+        adb_script="import sys; print('List of devices attached'); sys.exit(0)\n",
+        system_images=(("android-35", "google_apis", "x86_64"),),
+    )
+
+    avd_dir = avd_home / "pixel-boot-order.avd"
+    avd_dir.mkdir()
+    driver = AndroidDriver(paths=paths, sdk_root=configured_sdk, kvm_device=kvm_dev)
+
+    # 1. image.sysdir.1 has all boot files (system.img, ramdisk.img, kernel-ranchu) WITHOUT
+    #    source.properties; image.sysdir.2 is a complete API 35 SDK package.
+    #    The emulator boots API 34, so Simbox MUST select API 34 and reject API 35.
+    no_props_34 = (
+        tmp_path / "external-no-props" / "system-images" / "android-34" / "google_apis" / "x86_64"
+    )
+    no_props_34.mkdir(parents=True)
+    (no_props_34 / "system.img").write_bytes(b"api34-system")
+    (no_props_34 / "ramdisk.img").write_bytes(b"api34-ramdisk")
+    (no_props_34 / "kernel-ranchu").write_bytes(b"api34-kernel")
+
+    (avd_home / "pixel-boot-order.ini").write_text("target=android-35\n", encoding="utf-8")
+    (avd_dir / "config.ini").write_text(
+        "hw.device.name=pixel_8\n"
+        f"image.sysdir.1={no_props_34}/\n"
+        "image.sysdir.2=system-images/android-35/google_apis/x86_64/\n",
+        encoding="utf-8",
+    )
+
+    conflict_35 = driver.ensure_device(
+        DeviceSpec(
+            name="pixel-boot-order",
+            platform="android",
+            preset="pixel_8",
+            runtime="android-35",
+        )
+    )
+    assert conflict_35.ok is False
+    assert conflict_35.data["conflict"] is True
+    assert conflict_35.data["actual_runtime"] == "android-34"
+
+    ok_34 = driver.ensure_device(
+        DeviceSpec(
+            name="pixel-boot-order",
+            platform="android",
+            preset="pixel_8",
+            runtime="android-34",
+        )
+    )
+    assert ok_34.ok is True, ok_34.detail
+
+    manifest_34 = driver.probe_capabilities()
+    assert manifest_34.supported_runtimes == (
+        "android-34",
+        "system-images;android-34;google_apis;x86_64",
+    )
+    assert manifest_34.memory_gb == 16.0
+    assert manifest_34.cpu_cores == 8
+
+    # 2. Split boot files: image.sysdir.1 has ONLY system.img (API 34, no source.properties,
+    #    no ramdisk/kernel) while image.sysdir.2 provides ramdisk.img + kernel-ranchu (API 35).
+    #    Even with target=android-35 in pointer .ini, conflicting boot files MUST be unverified.
+    split_34 = (
+        tmp_path / "external-split" / "system-images" / "android-34" / "google_apis" / "x86_64"
+    )
+    split_34.mkdir(parents=True)
+    (split_34 / "system.img").write_bytes(b"api34-system-only")
+
+    (avd_dir / "config.ini").write_text(
+        "hw.device.name=pixel_8\n"
+        f"image.sysdir.1={split_34}/\n"
+        "image.sysdir.2=system-images/android-35/google_apis/x86_64/\n",
+        encoding="utf-8",
+    )
+
+    split_35 = driver.ensure_device(
+        DeviceSpec(
+            name="pixel-boot-order",
+            platform="android",
+            preset="pixel_8",
+            runtime="android-35",
+        )
+    )
+    assert split_35.ok is False
+    assert split_35.data["conflict"] is True
+    assert split_35.data["actual_runtime"] is None
+    assert "conflicting runtime evidence" in split_35.detail
+
+    split_34_res = driver.ensure_device(
+        DeviceSpec(
+            name="pixel-boot-order",
+            platform="android",
+            preset="pixel_8",
+            runtime="android-34",
+        )
+    )
+    assert split_34_res.ok is False
+    assert split_34_res.data["conflict"] is True
+    assert split_34_res.data["actual_runtime"] is None
+
+    manifest_split = driver.probe_capabilities()
+    assert manifest_split.supported_runtimes == ()
+
+    # 3. Missing (or empty) first path still falls back cleanly to complete image.sysdir.2 (API 35).
+    empty_34 = (
+        tmp_path / "external-empty" / "system-images" / "android-34" / "google_apis" / "x86_64"
+    )
+    empty_34.mkdir(parents=True)
+    (avd_dir / "config.ini").write_text(
+        "hw.device.name=pixel_8\n"
+        f"image.sysdir.1={empty_34}/\n"
+        "image.sysdir.2=system-images/android-35/google_apis/x86_64/\n",
+        encoding="utf-8",
+    )
+    ok_empty_fallback = driver.ensure_device(
+        DeviceSpec(
+            name="pixel-boot-order",
+            platform="android",
+            preset="pixel_8",
+            runtime="android-35",
+        )
+    )
+    assert ok_empty_fallback.ok is True, ok_empty_fallback.detail
+
+    missing_34 = (
+        tmp_path / "external-missing" / "system-images" / "android-34" / "google_apis" / "x86_64"
+    )
+    (avd_dir / "config.ini").write_text(
+        "hw.device.name=pixel_8\n"
+        f"image.sysdir.1={missing_34}/\n"
+        "image.sysdir.2=system-images/android-35/google_apis/x86_64/\n",
+        encoding="utf-8",
+    )
+    ok_missing_fallback = driver.ensure_device(
+        DeviceSpec(
+            name="pixel-boot-order",
+            platform="android",
+            preset="pixel_8",
+            runtime="android-35",
+        )
+    )
+    assert ok_missing_fallback.ok is True, ok_missing_fallback.detail
+    manifest_35 = driver.probe_capabilities()
+    assert manifest_35.supported_runtimes == (
+        "android-35",
+        "system-images;android-35;google_apis;x86_64",
+    )

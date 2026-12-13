@@ -11,6 +11,7 @@ import secrets
 import shutil
 import stat
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Iterator
@@ -57,6 +58,8 @@ class _FakeDiskUsage(NamedTuple):
     free: int
 
 
+_REAL_HOST_PLATFORM = sys.platform
+
 _PLENTY_DISK_USAGE = _FakeDiskUsage(
     total=200 * 1024**3,
     used=50 * 1024**3,
@@ -73,6 +76,22 @@ def _isolate_tart_host_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> P
     (tart_home / "cache").mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("TART_HOME", str(tart_home))
     monkeypatch.setattr(core_fs.shutil, "disk_usage", lambda _path: _PLENTY_DISK_USAGE)
+
+    real_try_rename = core_fs.try_rename_noreplace
+
+    def _host_try_rename_noreplace(src: Path, dst: Path) -> bool | None:
+        # Tests that mock `sys.platform = "darwin"` on Linux still run on a Linux kernel;
+        # invoke the real host atomic no-replace primitive without touching libSystem.B.dylib.
+        saved_platform = sys.platform
+        if saved_platform != _REAL_HOST_PLATFORM:
+            sys.platform = _REAL_HOST_PLATFORM
+        try:
+            return real_try_rename(src, dst)
+        finally:
+            if sys.platform != saved_platform:
+                sys.platform = saved_platform
+
+    monkeypatch.setattr(mac_tart_vm, "try_rename_noreplace", _host_try_rename_noreplace)
     return tart_home
 
 
@@ -111,27 +130,29 @@ def _write_fake_tart_vm_config(
     return config_path
 
 
-def _rename_fake_tart_vm(
+def _list_fake_tart_vms(
     tart_home: Path,
-    local_vms: list[dict[str, Any]],
-    old_name: str,
-    new_name: str,
-) -> subprocess.CompletedProcess[str]:
-    """Simulate upstream Tart ``tart rename`` (uses OS rename; refuses to overwrite target)."""
-    argv = ["/opt/homebrew/bin/tart", "rename", old_name, new_name]
-    if any(vm["Name"] == new_name for vm in local_vms):
-        return _completed(argv, returncode=1, stderr=f"VM {new_name!r} already exists")
-    old_dir = tart_home / "vms" / old_name
-    new_dir = tart_home / "vms" / new_name
-    if old_dir.exists():
-        if new_dir.exists():
-            return _completed(argv, returncode=1, stderr=f"VM dir {new_name!r} already exists")
-        old_dir.rename(new_dir)
-    for vm in local_vms:
-        if vm["Name"] == old_name:
-            vm["Name"] = new_name
-            break
-    return _completed(argv, returncode=0)
+    *,
+    running_names: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Build a Tart ``list --source local --format json`` payload from ``$TART_HOME/vms``."""
+    vms_dir = tart_home / "vms"
+    if not vms_dir.is_dir():
+        return []
+    running = running_names or set()
+    out: list[dict[str, Any]] = []
+    for entry in sorted(vms_dir.iterdir(), key=lambda p: p.name):
+        if entry.is_dir():
+            is_running = entry.name in running
+            out.append(
+                {
+                    "Source": "local",
+                    "Name": entry.name,
+                    "State": "running" if is_running else "stopped",
+                    "Running": is_running,
+                }
+            )
+    return out
 
 
 def _completed(
@@ -907,12 +928,11 @@ class TestProbeCapabilities:
         )
 
         oci_ref = "ghcr.io/cirruslabs/macos-tahoe-base:latest"
-        cloned = False
+        tart_home = tmp_path / "tart-home"
         running = False
         seen_cmds: list[list[str]] = []
 
         def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
-            nonlocal cloned, running
             seen_cmds.append(list(argv))
             resp = _sysctl_response(argv)
             if resp is not None:
@@ -920,23 +940,15 @@ class TestProbeCapabilities:
             if argv[1] == "--version":
                 return _completed(argv, stdout="2.24.0\n")
             if argv[1] == "list":
-                entries = (
-                    [
-                        {
-                            "Source": "local",
-                            "Name": "macos-26-oci",
-                            "State": "running" if running else "stopped",
-                            "Running": running,
-                        }
-                    ]
-                    if cloned
-                    else []
+                running_set = {"macos-26-oci"} if running else set()
+                return _completed(
+                    argv,
+                    stdout=_tart_list_payload(
+                        _list_fake_tart_vms(tart_home, running_names=running_set)
+                    ),
                 )
-                return _completed(argv, stdout=_tart_list_payload(entries))
             if argv[1] == "clone":
-                return _completed(argv, returncode=0)
-            if argv[1] == "rename":
-                cloned = True
+                _write_fake_tart_vm_config(tart_home, argv[3])
                 return _completed(argv, returncode=0)
             if argv[1] == "ip":
                 return _completed(argv, stdout="192.168.64.88\n")
@@ -974,12 +986,9 @@ class TestProbeCapabilities:
         apply_res = apply_topology(spec, paths=paths, registry=registry, dry_run=False)
         assert apply_res.ok is True, apply_res.errors
         clone_cmds = [c for c in seen_cmds if len(c) == 4 and c[1] == "clone"]
-        rename_cmds = [c for c in seen_cmds if len(c) == 4 and c[1] == "rename"]
         assert len(clone_cmds) == 1
         assert clone_cmds[0][2] == oci_ref
-        assert rename_cmds == [
-            ["/opt/homebrew/bin/tart", "rename", clone_cmds[0][3], "macos-26-oci"]
-        ]
+        assert (tart_home / "vms" / "macos-26-oci" / "config.json").is_file()
 
         # Mismatched OCI source runtime MUST still fail closed inside ensure_device().
         bad_spec = DeviceSpec(
@@ -1010,12 +1019,10 @@ class TestProbeCapabilities:
         )
 
         minor_oci = "registry.example/team/macos-26.2-base:stable"
-        cloned = False
         running = False
         seen_cmds: list[list[str]] = []
 
         def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
-            nonlocal cloned, running
             seen_cmds.append(list(argv))
             resp = _sysctl_response(argv)
             if resp is not None:
@@ -1023,25 +1030,15 @@ class TestProbeCapabilities:
             if argv[1] == "--version":
                 return _completed(argv, stdout="2.24.0\n")
             if argv[1] == "list":
-                entries = (
-                    [
-                        {
-                            "Source": "local",
-                            "Name": "macos-26-2-oci",
-                            "State": "running" if running else "stopped",
-                            "Running": running,
-                        }
-                    ]
-                    if cloned
-                    else []
+                running_set = {"macos-26-2-oci"} if running else set()
+                return _completed(
+                    argv,
+                    stdout=_tart_list_payload(
+                        _list_fake_tart_vms(tart_home, running_names=running_set)
+                    ),
                 )
-                return _completed(argv, stdout=_tart_list_payload(entries))
             if argv[1] == "clone":
                 _write_fake_tart_vm_config(tart_home, argv[3])
-                return _completed(argv, returncode=0)
-            if argv[1] == "rename":
-                cloned = True
-                (tart_home / "vms" / argv[2]).rename(tart_home / "vms" / argv[3])
                 return _completed(argv, returncode=0)
             if argv[1] == "ip":
                 return _completed(argv, stdout="192.168.64.91\n")
@@ -1108,12 +1105,9 @@ class TestProbeCapabilities:
         apply_res = apply_topology(spec, paths=paths, registry=registry, dry_run=False)
         assert apply_res.ok is True, apply_res.errors
         clone_cmds = [cmd for cmd in seen_cmds if len(cmd) >= 2 and cmd[1] == "clone"]
-        rename_cmds = [cmd for cmd in seen_cmds if len(cmd) >= 2 and cmd[1] == "rename"]
         assert len(clone_cmds) == 1
         assert clone_cmds[0][2] == minor_oci
-        assert rename_cmds == [
-            ["/opt/homebrew/bin/tart", "rename", clone_cmds[0][3], "macos-26-2-oci"]
-        ]
+        assert (tart_home / "vms" / "macos-26-2-oci" / "config.json").is_file()
 
         # Disagreeing OCI source is rejected at plan & apply without cloning.
         bad_spec = SimboxProjectSpec(
@@ -1237,15 +1231,15 @@ class TestListAndEnsureDevice:
             "which",
             lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
         )
+        tart_home = tmp_path / "tart-home"
         seen_cmds: list[list[str]] = []
 
         def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
             seen_cmds.append(list(argv))
             if argv[1] == "list":
-                return _completed(argv, stdout="[]")
+                return _completed(argv, stdout=_tart_list_payload(_list_fake_tart_vms(tart_home)))
             if argv[1] == "clone":
-                return _completed(argv, returncode=0)
-            if argv[1] == "rename":
+                _write_fake_tart_vm_config(tart_home, argv[3])
                 return _completed(argv, returncode=0)
             raise AssertionError(f"Unexpected tart command: {argv}")
 
@@ -1257,7 +1251,7 @@ class TestListAndEnsureDevice:
         assert res.ok is True
         assert res.data["action"] == "cloned"
         assert res.data["created"] is True
-        assert len(seen_cmds) == 3
+        assert len(seen_cmds) == 2
         assert seen_cmds[0] == [
             "/opt/homebrew/bin/tart",
             "list",
@@ -1267,9 +1261,8 @@ class TestListAndEnsureDevice:
             "json",
         ]
         assert seen_cmds[1][:3] == ["/opt/homebrew/bin/tart", "clone", "macos-26-template"]
-        staging_vm = seen_cmds[1][3]
-        assert staging_vm.startswith("simbox-stage-")
-        assert seen_cmds[2] == ["/opt/homebrew/bin/tart", "rename", staging_vm, "ci-runner-1"]
+        assert seen_cmds[1][3].startswith("simbox-stage-")
+        assert (tart_home / "vms" / "ci-runner-1" / "config.json").is_file()
         assert all("delete" not in cmd for cmd in seen_cmds)
 
     def test_ensure_device_rejects_non_macos_and_invalid_inputs(self, tmp_path: Path) -> None:
@@ -1312,15 +1305,15 @@ class TestListAndEnsureDevice:
             "which",
             lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
         )
+        tart_home = tmp_path / "tart-home"
         seen_cmds: list[list[str]] = []
 
         def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
             seen_cmds.append(list(argv))
             if argv[1] == "list":
-                return _completed(argv, stdout="[]")
+                return _completed(argv, stdout=_tart_list_payload(_list_fake_tart_vms(tart_home)))
             if argv[1] == "clone":
-                return _completed(argv, returncode=0)
-            if argv[1] == "rename":
+                _write_fake_tart_vm_config(tart_home, argv[3])
                 return _completed(argv, returncode=0)
             raise AssertionError(f"Unexpected cmd: {argv}")
 
@@ -1331,12 +1324,9 @@ class TestListAndEnsureDevice:
         assert res.data["action"] == "cloned"
         assert res.data["source"] == oci_ref
         clone_cmds = [c for c in seen_cmds if len(c) == 4 and c[1] == "clone"]
-        rename_cmds = [c for c in seen_cmds if len(c) == 4 and c[1] == "rename"]
         assert len(clone_cmds) == 1
         assert clone_cmds[0][2] == oci_ref
-        assert rename_cmds == [
-            ["/opt/homebrew/bin/tart", "rename", clone_cmds[0][3], "macos-26-oci"]
-        ]
+        assert (tart_home / "vms" / "macos-26-oci" / "config.json").is_file()
 
     def test_ensure_device_validates_runtime_against_source_and_existing_vm(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1434,34 +1424,16 @@ class TestListAndEnsureDevice:
             lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
         )
 
-        local_vms: list[dict[str, Any]] = [
-            {
-                "Source": "local",
-                "Name": "preexisting-runner",
-                "State": "stopped",
-                "Running": False,
-            }
-        ]
         _write_fake_tart_vm_config(tart_home, "preexisting-runner")
         clone_cmds: list[list[str]] = []
 
         def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
             if argv[1] == "list":
-                return _completed(argv, stdout=_tart_list_payload(local_vms))
+                return _completed(argv, stdout=_tart_list_payload(_list_fake_tart_vms(tart_home)))
             if argv[1] == "clone":
                 clone_cmds.append(list(argv))
                 _write_fake_tart_vm_config(tart_home, argv[3])
-                local_vms.append(
-                    {
-                        "Source": "local",
-                        "Name": argv[3],
-                        "State": "stopped",
-                        "Running": False,
-                    }
-                )
                 return _completed(argv, returncode=0)
-            if argv[1] == "rename":
-                return _rename_fake_tart_vm(tart_home, local_vms, argv[2], argv[3])
             raise AssertionError(f"Unexpected cmd: {argv}")
 
         monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
@@ -1545,7 +1517,7 @@ class TestListAndEnsureDevice:
             if argv == ["/opt/homebrew/bin/tart", "--version"]:
                 return _completed(argv, stdout="2.24.0\n")
             if argv[1] == "list":
-                return _completed(argv, stdout=_tart_list_payload(local_vms))
+                return _completed(argv, stdout=_tart_list_payload(_list_fake_tart_vms(tart_home)))
             raise AssertionError(f"Unexpected cmd: {argv}")
 
         monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_probe_run)
@@ -1555,7 +1527,7 @@ class TestListAndEnsureDevice:
         assert "macos-26.2" in manifest_with_minor.supported_runtimes
 
         # Remove minor-runner from live inventory: stale metadata entry must NOT be advertised.
-        local_vms[:] = [vm for vm in local_vms if vm["Name"] != "minor-runner"]
+        shutil.rmtree(tart_home / "vms" / "minor-runner")
         manifest_after_delete = driver.probe_capabilities()
         assert "macos-26.2" not in manifest_after_delete.supported_runtimes
 
@@ -1571,24 +1543,12 @@ class TestListAndEnsureDevice:
             lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
         )
 
-        local_vms: list[dict[str, Any]] = []
-
         def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
             if argv[1] == "list":
-                return _completed(argv, stdout=_tart_list_payload(local_vms))
+                return _completed(argv, stdout=_tart_list_payload(_list_fake_tart_vms(tart_home)))
             if argv[1] == "clone":
                 _write_fake_tart_vm_config(tart_home, argv[3])
-                local_vms.append(
-                    {
-                        "Source": "local",
-                        "Name": argv[3],
-                        "State": "stopped",
-                        "Running": False,
-                    }
-                )
                 return _completed(argv, returncode=0)
-            if argv[1] == "rename":
-                return _rename_fake_tart_vm(tart_home, local_vms, argv[2], argv[3])
             raise AssertionError(f"Unexpected cmd: {argv}")
 
         monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
@@ -1650,7 +1610,7 @@ class TestListAndEnsureDevice:
             if argv[1] == "--version":
                 return _completed(argv, stdout="2.24.0\n")
             if argv[1] == "list":
-                return _completed(argv, stdout=_tart_list_payload(local_vms))
+                return _completed(argv, stdout=_tart_list_payload(_list_fake_tart_vms(tart_home)))
             raise AssertionError(f"Unexpected cmd: {argv}")
 
         monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_probe_run)
@@ -1669,8 +1629,6 @@ class TestListAndEnsureDevice:
             lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
         )
 
-        local_vms: list[dict[str, Any]] = []
-
         def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
             sys_res = _sysctl_response(argv)
             if sys_res is not None:
@@ -1678,7 +1636,7 @@ class TestListAndEnsureDevice:
             if argv[1] == "--version":
                 return _completed(argv, stdout="2.24.0\n")
             if argv[1] == "list":
-                return _completed(argv, stdout=_tart_list_payload(local_vms))
+                return _completed(argv, stdout=_tart_list_payload(_list_fake_tart_vms(tart_home)))
             if argv[1] == "clone":
                 _write_fake_tart_vm_config(
                     tart_home,
@@ -1686,17 +1644,7 @@ class TestListAndEnsureDevice:
                     ecid="orig-ecid-26-2",
                     mac_address="52:54:00:aa:bb:01",
                 )
-                local_vms.append(
-                    {
-                        "Source": "local",
-                        "Name": argv[3],
-                        "State": "stopped",
-                        "Running": False,
-                    }
-                )
                 return _completed(argv, returncode=0)
-            if argv[1] == "rename":
-                return _rename_fake_tart_vm(tart_home, local_vms, argv[2], argv[3])
             raise AssertionError(f"Unexpected cmd: {argv}")
 
         monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
@@ -1773,8 +1721,6 @@ class TestListAndEnsureDevice:
             }.get(name),
         )
 
-        local_vms: list[dict[str, Any]] = []
-
         def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
             sys_res = _sysctl_response(argv)
             if sys_res is not None:
@@ -1782,7 +1728,7 @@ class TestListAndEnsureDevice:
             if argv[1] == "--version":
                 return _completed(argv, stdout="2.24.0\n")
             if argv[1] == "list":
-                return _completed(argv, stdout=_tart_list_payload(local_vms))
+                return _completed(argv, stdout=_tart_list_payload(_list_fake_tart_vms(tart_home)))
             if argv[1] == "clone":
                 _write_fake_tart_vm_config(
                     tart_home,
@@ -1790,17 +1736,7 @@ class TestListAndEnsureDevice:
                     ecid="stable-ecid-26",
                     mac_address="52:54:00:11:22:33",
                 )
-                local_vms.append(
-                    {
-                        "Source": "local",
-                        "Name": argv[3],
-                        "State": "stopped",
-                        "Running": False,
-                    }
-                )
                 return _completed(argv, returncode=0)
-            if argv[1] == "rename":
-                return _rename_fake_tart_vm(tart_home, local_vms, argv[2], argv[3])
             raise AssertionError(f"Unexpected cmd: {argv}")
 
         monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
@@ -1865,10 +1801,10 @@ class TestListAndEnsureDevice:
             lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
         )
 
-        vms_by_store: dict[Path, list[dict[str, Any]]] = {
-            inherited_store.resolve(): [],
-            store_a.resolve(): [],
-            store_b.resolve(): [],
+        running_by_store: dict[Path, set[str]] = {
+            inherited_store.resolve(): set(),
+            store_a.resolve(): set(),
+            store_b.resolve(): set(),
         }
         seen_env_stores: list[Path] = []
 
@@ -1879,20 +1815,15 @@ class TestListAndEnsureDevice:
             seen_env_stores.append(store)
             assert store != inherited_store.resolve(), "must not leak inherited TART_HOME"
             if argv[1] == "list":
-                return _completed(argv, stdout=_tart_list_payload(vms_by_store[store]))
+                return _completed(
+                    argv,
+                    stdout=_tart_list_payload(
+                        _list_fake_tart_vms(store, running_names=running_by_store[store])
+                    ),
+                )
             if argv[1] == "clone":
                 _write_fake_tart_vm_config(store, argv[3])
-                vms_by_store[store].append(
-                    {
-                        "Source": "local",
-                        "Name": argv[3],
-                        "State": "stopped",
-                        "Running": False,
-                    }
-                )
                 return _completed(argv, returncode=0)
-            if argv[1] == "rename":
-                return _rename_fake_tart_vm(store, vms_by_store[store], argv[2], argv[3])
             if argv[1] == "ip":
                 return _completed(argv, stdout="192.168.64.61\n")
             raise AssertionError(f"Unexpected cmd: {argv}")
@@ -1938,10 +1869,7 @@ class TestListAndEnsureDevice:
 
         def _fake_popen(argv: list[str], **kw: Any) -> _FakePopen:
             spawn_envs.append(dict(kw["env"]))
-            for vm in vms_by_store[store_a.resolve()]:
-                if vm["Name"] == "ci-runner":
-                    vm["State"] = "running"
-                    vm["Running"] = True
+            running_by_store[store_a.resolve()].add("ci-runner")
             return _FakePopen(argv)
 
         monkeypatch.setattr(mac_tart_vm.subprocess, "Popen", _fake_popen)
@@ -1952,7 +1880,8 @@ class TestListAndEnsureDevice:
 
         # 5. Deleting ci-runner from store A and running ensure in store A DOES prune record_a,
         #    while store B's record_b remains untouched!
-        vms_by_store[store_a.resolve()].clear()
+        shutil.rmtree(store_a / "vms" / "ci-runner")
+        running_by_store[store_a.resolve()].discard("ci-runner")
         other_a = DeviceSpec(
             name="other-a",
             platform="macos",
@@ -1968,7 +1897,7 @@ class TestListAndEnsureDevice:
     def test_clone_metadata_write_failure_recovers_across_fresh_process_without_delete(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """CR R3 #4 + R4 PRRC + R5 #2: staging transaction recovers in a fresh process."""
+        """CR R3 #4 + R4 PRRC + R5 #2 + R6 #2/#3/#5: identity-verified recovery & atomic publish."""
         paths = SimboxPaths(home=tmp_path / "home")
         tart_home = tmp_path / "tart-home"
         monkeypatch.setattr(
@@ -1977,38 +1906,17 @@ class TestListAndEnsureDevice:
             lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
         )
 
-        local_vms: list[dict[str, Any]] = [
-            {
-                "Source": "local",
-                "Name": "existing-other",
-                "State": "stopped",
-                "Running": False,
-            }
-        ]
         _write_fake_tart_vm_config(tart_home, "existing-other")
         seen_cmds: list[list[str]] = []
-        force_rename_fail = False
 
         def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
             seen_cmds.append(list(argv))
             if argv[1] == "list":
-                return _completed(argv, stdout=_tart_list_payload(local_vms))
+                return _completed(argv, stdout=_tart_list_payload(_list_fake_tart_vms(tart_home)))
             if argv[1] == "clone":
                 _write_fake_tart_vm_config(tart_home, argv[3])
-                local_vms.append(
-                    {
-                        "Source": "local",
-                        "Name": argv[3],
-                        "State": "stopped",
-                        "Running": False,
-                    }
-                )
                 return _completed(argv, returncode=0)
-            if argv[1] == "rename":
-                if force_rename_fail:
-                    return _completed(argv, returncode=1, stderr="destination already exists")
-                return _rename_fake_tart_vm(tart_home, local_vms, argv[2], argv[3])
-            raise AssertionError(f"Unexpected cmd (must never call delete): {argv}")
+            raise AssertionError(f"Unexpected cmd (must never call delete or rename): {argv}")
 
         monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
         driver = MacTartVmDriver(paths=paths)
@@ -2017,7 +1925,7 @@ class TestListAndEnsureDevice:
         real_atomic_write_bytes = mac_tart_vm.atomic_write_bytes
 
         def _flaky_write(path: Path, content: bytes, *, mode: int | None = None) -> None:
-            # Fail ONLY the final provenance record write (NOT the pre-clone staging journal).
+            # Fail ONLY the final provenance record write (NOT the per-transaction staging journal).
             if (
                 fail_final_meta_write
                 and "tart-vm-meta" in str(path)
@@ -2029,7 +1937,8 @@ class TestListAndEnsureDevice:
         monkeypatch.setattr(mac_tart_vm, "atomic_write_bytes", _flaky_write)
 
         # Part A: Metadata write fails with ENOSPC -> NO `tart delete`, `ci-runner` not yet
-        # published, staging clone + durable staging journal preserved -> FRESH process recovers!
+        # published, staging clone + durable staging journal (with clone_completed=True and
+        # staged_identity) preserved -> FRESH process verifies identity and publishes atomically!
         spec = DeviceSpec(
             name="ci-runner",
             platform="macos",
@@ -2040,12 +1949,17 @@ class TestListAndEnsureDevice:
         with pytest.raises(FabricError, match="Preserved staged clone"):
             driver.ensure_device(spec)
 
-        assert all(cmd[1] != "delete" for cmd in seen_cmds)
+        assert all(cmd[1] not in ("delete", "rename") for cmd in seen_cmds)
         assert not driver._vm_meta_record_path("ci-runner").exists()
-        assert driver._vm_staging_record_path("ci-runner").is_file()
-        assert not any(vm["Name"] == "ci-runner" for vm in local_vms)
         clones_before_retry = [c for c in seen_cmds if c[1] == "clone"]
         assert len(clones_before_retry) == 1
+        stage_runner = clones_before_retry[0][3]
+        stage_journal = driver._vm_staging_record_path(stage_runner)
+        assert stage_journal.is_file()
+        stage_doc = json.loads(stage_journal.read_text(encoding="utf-8"))
+        assert stage_doc["clone_completed"] is True
+        assert isinstance(stage_doc["staged_identity"], dict)
+        assert not (tart_home / "vms" / "ci-runner").exists()
 
         # Operator frees space and starts a BRAND-NEW `simbox up` process (fresh driver instance)!
         fail_final_meta_write = False
@@ -2054,14 +1968,44 @@ class TestListAndEnsureDevice:
         assert recovered.ok is True
         assert recovered.data["action"] == "cloned"
         assert recovered.data["recovered_from_staging"] is True
-        # Did NOT re-clone — reused the staged VM and renamed it after writing provenance!
+        # Did NOT re-clone — verified staged identity and published atomically!
         assert len([c for c in seen_cmds if c[1] == "clone"]) == 1
+        assert (tart_home / "vms" / "ci-runner").is_dir()
+        assert not (tart_home / "vms" / stage_runner).exists()
         assert fresh_driver._vm_meta_record_path("ci-runner").is_file()
-        assert not fresh_driver._vm_staging_record_path("ci-runner").exists()
+        assert not fresh_driver._vm_staging_record_path(stage_runner).exists()
 
         # Third process cleanly reuses published ci-runner with verified provenance!
         third_driver = MacTartVmDriver(paths=paths)
         assert third_driver.ensure_device(spec).data["action"] == "exists"
+
+        # Part A2 (CR R6 PRRC_kwDOWLcHvc8AAAABJGjPLQ): Replacing the STAGED VM between
+        # final metadata ENOSPC and fresh-process retry MUST fail closed without promoting!
+        fail_final_meta_write = True
+        spec_tampered = DeviceSpec(
+            name="ci-tampered-stage",
+            platform="macos",
+            preset="macos-26-base",
+            runtime="macos-26",
+            backend=BackendKind.MAC_TART_VM,
+        )
+        with pytest.raises(FabricError, match="Preserved staged clone"):
+            driver.ensure_device(spec_tampered)
+
+        tampered_stage = [c for c in seen_cmds if c[1] == "clone"][-1][3]
+        shutil.rmtree(tart_home / "vms" / tampered_stage)
+        _write_fake_tart_vm_config(
+            tart_home,
+            tampered_stage,
+            ecid="attacker-replaced-stage-ecid",
+        )
+
+        fail_final_meta_write = False
+        with pytest.raises(FabricError, match="failed identity verification"):
+            MacTartVmDriver(paths=paths).ensure_device(spec_tampered)
+        assert not (tart_home / "vms" / "ci-tampered-stage").exists()
+        assert not driver._vm_meta_record_path("ci-tampered-stage").exists()
+        assert all(cmd[1] not in ("delete", "rename") for cmd in seen_cmds)
 
         # Part B: Out-of-band VM created at `ci-raced` between ENOSPC and fresh-process retry!
         # The out-of-band VM MUST NEVER be deleted or overwritten, and retry MUST fail closed!
@@ -2082,14 +2026,6 @@ class TestListAndEnsureDevice:
             "ci-raced",
             ecid="out-of-band-replacement-ecid",
         )
-        local_vms.append(
-            {
-                "Source": "local",
-                "Name": "ci-raced",
-                "State": "stopped",
-                "Running": False,
-            }
-        )
 
         fail_final_meta_write = False
         fresh_raced_driver = MacTartVmDriver(paths=paths)
@@ -2101,27 +2037,71 @@ class TestListAndEnsureDevice:
             (tart_home / "vms" / "ci-raced" / "config.json").read_text(encoding="utf-8")
         )
         assert raced_cfg["ecid"] == "out-of-band-replacement-ecid"
-        assert all(cmd[1] != "delete" for cmd in seen_cmds)
+        assert all(cmd[1] not in ("delete", "rename") for cmd in seen_cmds)
 
-        # Part C: Out-of-band creation racing right before `tart rename`: rename fails cleanly,
-        # removes unpublished metadata record, and NEVER calls `tart delete`!
-        force_rename_fail = True
-        spec_rename_race = DeviceSpec(
-            name="ci-rename-race",
+        # Part C (CR R6 #2): Out-of-band VM created concurrently right before atomic no-replace
+        # commit MUST NOT be overwritten; unpublished metadata is removed and stage+journal kept!
+        real_try_rename = mac_tart_vm.try_rename_noreplace
+
+        def _racy_external_destination_publish(src: Path, dst: Path) -> bool | None:
+            if dst.name == "ci-occupied":
+                _write_fake_tart_vm_config(
+                    tart_home,
+                    "ci-occupied",
+                    ecid="concurrent-external-vm-ecid",
+                )
+            return real_try_rename(src, dst)
+
+        monkeypatch.setattr(mac_tart_vm, "try_rename_noreplace", _racy_external_destination_publish)
+        spec_occupied = DeviceSpec(
+            name="ci-occupied",
             platform="macos",
             preset="macos-26-base",
             runtime="macos-26",
             backend=BackendKind.MAC_TART_VM,
         )
-        rename_res = fresh_raced_driver.ensure_device(spec_rename_race)
-        assert rename_res.ok is False
-        assert rename_res.data["action"] == "rename_failed"
-        assert not fresh_raced_driver._vm_meta_record_path("ci-rename-race").exists()
-        assert all(cmd[1] != "delete" for cmd in seen_cmds)
-        force_rename_fail = False
+        occ_res = fresh_raced_driver.ensure_device(spec_occupied)
+        assert occ_res.ok is False
+        assert occ_res.data["action"] == "destination_exists"
+        assert occ_res.data["stage_retained"] is True
+        occ_stage = str(occ_res.data["staging_name"])
+        assert (tart_home / "vms" / occ_stage).is_dir()
+        assert fresh_raced_driver._vm_staging_record_path(occ_stage).is_file()
+        assert not fresh_raced_driver._vm_meta_record_path("ci-occupied").exists()
+        # External destination VM was NEVER overwritten!
+        occ_cfg = json.loads(
+            (tart_home / "vms" / "ci-occupied" / "config.json").read_text(encoding="utf-8")
+        )
+        assert occ_cfg["ecid"] == "concurrent-external-vm-ecid"
 
-        # Part D: Fresh retry with a DIFFERENT source/runtime does NOT promote a mismatched
-        # staging clone under the new runtime!
+        # When atomic no-replace rename is unavailable (`None`), fail closed preserving stage.
+        monkeypatch.setattr(mac_tart_vm, "try_rename_noreplace", lambda _s, _d: None)
+        spec_unsup = DeviceSpec(
+            name="ci-unsup",
+            platform="macos",
+            preset="macos-26-base",
+            runtime="macos-26",
+            backend=BackendKind.MAC_TART_VM,
+        )
+        unsup_res = fresh_raced_driver.ensure_device(spec_unsup)
+        assert unsup_res.ok is False
+        assert unsup_res.data["action"] == "atomic_publish_unsupported"
+        assert unsup_res.data["stage_retained"] is True
+        unsup_stage = str(unsup_res.data["staging_name"])
+        assert (tart_home / "vms" / unsup_stage).is_dir()
+        assert fresh_raced_driver._vm_staging_record_path(unsup_stage).is_file()
+        assert not fresh_raced_driver._vm_meta_record_path("ci-unsup").exists()
+        monkeypatch.setattr(mac_tart_vm, "try_rename_noreplace", real_try_rename)
+
+        # Missing staged source directory in `_publish_staged_vm_noreplace` MUST fail cleanly!
+        missing_status, missing_detail = fresh_raced_driver._publish_staged_vm_noreplace(
+            "simbox-stage-nonexistent", "ci-missing-target"
+        )
+        assert missing_status == "publish_failed"
+        assert "missing" in missing_detail.lower()
+
+        # Part D (CR R6 #5): Fresh retry with a DIFFERENT source/runtime does NOT promote a
+        # mismatched staging clone AND retains the old macOS 26 stage + per-transaction journal!
         fail_final_meta_write = True
         spec_26 = DeviceSpec(
             name="ci-switch",
@@ -2132,6 +2112,8 @@ class TestListAndEnsureDevice:
         )
         with pytest.raises(FabricError, match="Preserved staged clone"):
             driver.ensure_device(spec_26)
+        stage_26 = [c for c in seen_cmds if c[1] == "clone"][-1][3]
+        assert driver._vm_staging_record_path(stage_26).is_file()
 
         fail_final_meta_write = False
         spec_15 = DeviceSpec(
@@ -2146,7 +2128,225 @@ class TestListAndEnsureDevice:
         assert switch_res.data["recovered_from_staging"] is False
         assert "macos-15" in switch_res.data["verified_runtimes"]
         assert "macos-26" not in switch_res.data["verified_runtimes"]
-        assert all(cmd[1] != "delete" for cmd in seen_cmds)
+        # Old macOS 26 staging VM AND its per-transaction journal remain intact for cleanup/retry!
+        assert (tart_home / "vms" / stage_26).is_dir()
+        assert driver._vm_staging_record_path(stage_26).is_file()
+        assert all(cmd[1] not in ("delete", "rename") for cmd in seen_cmds)
+
+    def test_failed_clone_reconciles_stage_retaining_journal_when_stage_exists(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """CR R6 #1: failed `tart clone` retains journal when stage exists and fails closed."""
+        paths = SimboxPaths(home=tmp_path / "home")
+        tart_home = tmp_path / "tart-home"
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+
+        clone_mode = "create_then_fail"
+        seen_cmds: list[list[str]] = []
+
+        def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            seen_cmds.append(list(argv))
+            if argv[1] == "list":
+                # Simulate real Tart: only directories containing config.json appear in `tart list`.
+                vms = [
+                    entry
+                    for entry in _list_fake_tart_vms(tart_home)
+                    if (tart_home / "vms" / entry["Name"] / "config.json").is_file()
+                ]
+                return _completed(argv, stdout=_tart_list_payload(vms))
+            if argv[1] == "clone":
+                stage = argv[3]
+                if clone_mode == "create_then_fail":
+                    # Tart 2.24.0 moved the clone into local storage, then failed reclamation.
+                    _write_fake_tart_vm_config(tart_home, stage)
+                    return _completed(argv, returncode=1, stderr="disk space reclamation failed")
+                if clone_mode == "partial_dir_then_fail":
+                    # Partial VM dir created without config.json (not visible in `tart list`).
+                    (tart_home / "vms" / stage).mkdir(parents=True, exist_ok=True)
+                    (tart_home / "vms" / stage / "disk.img").write_bytes(b"partial")
+                    return _completed(argv, returncode=1, stderr="interrupted clone")
+                if clone_mode == "fail_cleanly":
+                    return _completed(argv, returncode=1, stderr="network error before create")
+                if clone_mode == "succeed":
+                    _write_fake_tart_vm_config(tart_home, stage)
+                    return _completed(argv, returncode=0)
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
+        driver = MacTartVmDriver(paths=paths)
+
+        # Case 1: `tart clone` creates staged VM then exits non-zero -> journal retained with
+        # `clone_completed=False` and retry refuses to promote or start a duplicate clone!
+        spec_a = DeviceSpec(
+            name="ci-reclaim-fail",
+            platform="macos",
+            preset="macos-26-base",
+            runtime="macos-26",
+            backend=BackendKind.MAC_TART_VM,
+        )
+        res_a = driver.ensure_device(spec_a)
+        assert res_a.ok is False
+        assert res_a.data["action"] == "clone_failed"
+        assert res_a.data["stage_retained"] is True
+        stage_a = str(res_a.data["staging_name"])
+        journal_a = driver._vm_staging_record_path(stage_a)
+        assert journal_a.is_file()
+        doc_a = json.loads(journal_a.read_text(encoding="utf-8"))
+        assert doc_a["clone_completed"] is False
+        assert doc_a["staged_identity"] is None
+
+        clones_before = len([c for c in seen_cmds if c[1] == "clone"])
+        with pytest.raises(FabricError, match="lacks verified clone completion or identity"):
+            MacTartVmDriver(paths=paths).ensure_device(spec_a)
+        assert len([c for c in seen_cmds if c[1] == "clone"]) == clones_before
+        assert journal_a.is_file()
+        assert not (tart_home / "vms" / "ci-reclaim-fail").exists()
+
+        # Case 2: Partial stage dir (without config.json, invisible to `tart list`) ALSO retains
+        # its journal across `_prune_absent_vm_meta` and fails closed on retry!
+        clone_mode = "partial_dir_then_fail"
+        spec_partial = DeviceSpec(
+            name="ci-partial-fail",
+            platform="macos",
+            preset="macos-26-base",
+            runtime="macos-26",
+            backend=BackendKind.MAC_TART_VM,
+        )
+        res_partial = driver.ensure_device(spec_partial)
+        assert res_partial.ok is False
+        assert res_partial.data["stage_retained"] is True
+        stage_partial = str(res_partial.data["staging_name"])
+        assert driver._vm_staging_record_path(stage_partial).is_file()
+        with pytest.raises(FabricError, match="lacks verified clone completion or identity"):
+            MacTartVmDriver(paths=paths).ensure_device(spec_partial)
+        assert driver._vm_staging_record_path(stage_partial).is_file()
+
+        # Case 3: `tart clone` fails BEFORE creating any stage -> absence confirmed, retired!
+        clone_mode = "fail_cleanly"
+        spec_clean = DeviceSpec(
+            name="ci-clean-fail",
+            platform="macos",
+            preset="macos-26-base",
+            runtime="macos-26",
+            backend=BackendKind.MAC_TART_VM,
+        )
+        res_clean = driver.ensure_device(spec_clean)
+        assert res_clean.ok is False
+        assert res_clean.data["action"] == "clone_failed"
+        assert res_clean.data["stage_retained"] is False
+        stage_clean = str(res_clean.data["staging_name"])
+        assert not driver._vm_staging_record_path(stage_clean).exists()
+
+        # Subsequent retry after clean failure succeeds!
+        clone_mode = "succeed"
+        ok_clean = MacTartVmDriver(paths=paths).ensure_device(spec_clean)
+        assert ok_clean.ok is True
+        assert ok_clean.data["action"] == "cloned"
+        assert all(cmd[1] not in ("delete", "rename") for cmd in seen_cmds)
+
+    def test_invalid_tart_home_symlink_loop_fails_closed_before_subprocess(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """CR R6 #4: symlink-loop TART_HOME raises FabricError before starting any tart command."""
+        paths = SimboxPaths(home=tmp_path / "home")
+        loop_a = tmp_path / "tart-loop-a"
+        loop_b = tmp_path / "tart-loop-b"
+        loop_a.symlink_to(loop_b)
+        loop_b.symlink_to(loop_a)
+
+        tart_cmds: list[list[str]] = []
+
+        def _spy_run(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+            sys_res = _sysctl_response(argv)
+            if sys_res is not None:
+                return sys_res
+            tart_cmds.append(list(argv))
+            if argv[1] == "list":
+                child_env = kw.get("env")
+                assert isinstance(child_env, dict) and "TART_HOME" in child_env
+                return _completed(
+                    argv,
+                    stdout=_tart_list_payload(_list_fake_tart_vms(Path(child_env["TART_HOME"]))),
+                )
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _spy_run)
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: {
+                "sysctl": "/usr/sbin/sysctl",
+                "tart": "/opt/homebrew/bin/tart",
+            }.get(name),
+        )
+
+        # 1. Symlink loop via TART_HOME env var fails closed with FabricError naming TART_HOME
+        #    and ZERO tart subprocesses started.
+        monkeypatch.setenv("TART_HOME", str(loop_a))
+        env_driver = MacTartVmDriver(paths=paths)
+        with pytest.raises(FabricError, match="TART_HOME"):
+            env_driver.list_devices()
+        assert tart_cmds == []
+
+        with pytest.raises(FabricError, match="TART_HOME"):
+            env_driver.ensure_device(
+                DeviceSpec(
+                    name="ci-loop",
+                    platform="macos",
+                    preset="macos-26-base",
+                    runtime="macos-26",
+                    backend=BackendKind.MAC_TART_VM,
+                )
+            )
+        assert tart_cmds == []
+
+        # 2. Explicit `tart_home=loop_a` behaves identically; `probe_capabilities()` reports
+        #    OFFLINE (no steps/platforms) with TART_HOME warnings instead of crashing!
+        explicit_driver = MacTartVmDriver(paths=paths, tart_home=loop_a)
+        with pytest.raises(FabricError, match="TART_HOME"):
+            explicit_driver.list_devices()
+        assert tart_cmds == []
+
+        monkeypatch.setattr(mac_tart_vm.sys, "platform", "darwin")
+        monkeypatch.setattr(mac_tart_vm, "normalize_host_arch", lambda: "arm64")
+        manifest = explicit_driver.probe_capabilities()
+        assert manifest.status is NodeStatus.OFFLINE
+        assert manifest.supported_steps == ()
+        assert manifest.supported_platforms == ()
+        assert any("TART_HOME" in w for w in manifest.warnings)
+        assert tart_cmds == []
+
+        # 3. Valid symlink to a real Tart store resolves consistently for subprocesses & provenance!
+        real_store = tmp_path / "real-tart-store"
+        (real_store / "vms").mkdir(parents=True)
+        _write_fake_tart_vm_config(real_store, "macos-26-linked")
+        valid_link = tmp_path / "tart-store-link"
+        valid_link.symlink_to(real_store)
+
+        seen_resolved_envs: list[str] = []
+
+        def _capture_run(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+            child_env = kw.get("env")
+            assert isinstance(child_env, dict) and "TART_HOME" in child_env
+            seen_resolved_envs.append(child_env["TART_HOME"])
+            return _completed(
+                argv,
+                stdout=_tart_list_payload(_list_fake_tart_vms(Path(child_env["TART_HOME"]))),
+            )
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _capture_run)
+        linked_driver = MacTartVmDriver(paths=paths, tart_home=valid_link)
+        listed = linked_driver.list_devices()
+        assert [vm["name"] for vm in listed] == ["macos-26-linked"]
+        assert seen_resolved_envs == [str(real_store.resolve())]
+        assert (
+            linked_driver._tart_store_key()
+            == MacTartVmDriver(paths=paths, tart_home=real_store)._tart_store_key()
+        )
 
     def test_ensure_device_oci_clone_enforces_disk_space_guard_on_staging_cache_and_vms(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -2161,25 +2361,14 @@ class TestListAndEnsureDevice:
         )
 
         clone_cmds: list[list[str]] = []
-        local_vms: list[dict[str, Any]] = []
 
         def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
             if argv[1] == "list":
-                return _completed(argv, stdout=_tart_list_payload(local_vms))
+                return _completed(argv, stdout=_tart_list_payload(_list_fake_tart_vms(tart_home)))
             if argv[1] == "clone":
                 clone_cmds.append(list(argv))
                 _write_fake_tart_vm_config(tart_home, argv[3])
-                local_vms.append(
-                    {
-                        "Source": "local",
-                        "Name": argv[3],
-                        "State": "stopped",
-                        "Running": False,
-                    }
-                )
                 return _completed(argv, returncode=0)
-            if argv[1] == "rename":
-                return _rename_fake_tart_vm(tart_home, local_vms, argv[2], argv[3])
             raise AssertionError(f"Unexpected cmd: {argv}")
 
         monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
@@ -2385,6 +2574,7 @@ class TestListAndEnsureDevice:
     ) -> None:
         """CR R2 test 1075: verify lock held in both list & clone via deterministic events."""
         paths = SimboxPaths(home=tmp_path / "home")
+        tart_home = tmp_path / "tart-home"
         monkeypatch.setattr(
             mac_tart_vm.shutil,
             "which",
@@ -2395,9 +2585,9 @@ class TestListAndEnsureDevice:
         second_blocked_on_lock = threading.Event()
         allow_clone_finish = threading.Event()
         clone_count = 0
-        cloned_exists = False
         list_lock_verified_count = 0
         clone_lock_verified = False
+        publish_lock_verified = False
         list_calls_while_clone_active = 0
         clone_active = False
 
@@ -2423,27 +2613,25 @@ class TestListAndEnsureDevice:
 
         monkeypatch.setattr(mac_tart_vm.fcntl, "flock", _spy_flock)
 
+        real_try_rename = mac_tart_vm.try_rename_noreplace
+
+        def _spy_publish(src: Path, dst: Path) -> bool | None:
+            nonlocal publish_lock_verified
+            _assert_ensure_lock_held()
+            publish_lock_verified = True
+            return real_try_rename(src, dst)
+
+        monkeypatch.setattr(mac_tart_vm, "try_rename_noreplace", _spy_publish)
+
         def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
-            nonlocal clone_count, cloned_exists, list_lock_verified_count
+            nonlocal clone_count, list_lock_verified_count
             nonlocal clone_lock_verified, list_calls_while_clone_active, clone_active
             if argv[1] == "list":
                 if clone_active:
                     list_calls_while_clone_active += 1
                 _assert_ensure_lock_held()
                 list_lock_verified_count += 1
-                entries = (
-                    [
-                        {
-                            "Source": "local",
-                            "Name": "shared-vm",
-                            "State": "stopped",
-                            "Running": False,
-                        }
-                    ]
-                    if cloned_exists
-                    else []
-                )
-                return _completed(argv, stdout=_tart_list_payload(entries))
+                return _completed(argv, stdout=_tart_list_payload(_list_fake_tart_vms(tart_home)))
             if argv[1] == "clone":
                 _assert_ensure_lock_held()
                 clone_lock_verified = True
@@ -2451,11 +2639,8 @@ class TestListAndEnsureDevice:
                 clone_active = True
                 clone_started.set()
                 assert allow_clone_finish.wait(timeout=5.0)
+                _write_fake_tart_vm_config(tart_home, argv[3])
                 clone_active = False
-                return _completed(argv, returncode=0)
-            if argv[1] == "rename":
-                _assert_ensure_lock_held()
-                cloned_exists = True
                 return _completed(argv, returncode=0)
             raise AssertionError(f"Unexpected cmd: {argv}")
 
@@ -2488,6 +2673,7 @@ class TestListAndEnsureDevice:
         assert errors == []
         assert list_lock_verified_count == 2
         assert clone_lock_verified is True
+        assert publish_lock_verified is True
         assert list_calls_while_clone_active == 0
         assert clone_count == 1
         assert sorted(r.data["action"] for r in results) == ["cloned", "exists"]

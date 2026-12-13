@@ -1622,6 +1622,10 @@ class TestSlice4ARoutingInvariants:
         )
         # Contradictory tag vs repository basename fails closed; compatible refinement succeeds.
         assert extract_tart_source_runtimes("registry.example/team/macos-15-base:macos-26.2") == ()
+        assert (
+            extract_tart_source_runtimes("registry.example/team/macos-15-base:macos-26.2.stable")
+            == ()
+        )
         assert not tart_source_satisfies_runtime(
             "registry.example/team/macos-15-base:macos-26.2",
             "macos-26.2",
@@ -1632,6 +1636,17 @@ class TestSlice4ARoutingInvariants:
             "macos-15",
             fresh_tart.supported_runtimes,
         )
+        assert not tart_source_satisfies_runtime(
+            "registry.example/team/macos-15-base:macos-26.2.stable",
+            "macos-15",
+            fresh_tart.supported_runtimes,
+        )
+        # Dot-separated nonnumeric suffix works; truncated numeric prefixes are still rejected.
+        assert extract_tart_source_runtimes("registry.example/team/macos-26.2.stable:latest") == (
+            "macos-26.2",
+            "macos-26",
+        )
+        assert extract_tart_source_runtimes("registry.example/team/macos-15.7.1.2.3:latest") == ()
         assert extract_tart_source_runtimes("registry.example/team/macos-15-base:tahoe") == ()
         assert extract_tart_source_runtimes("registry.example/team/macos-26-base:macos-26.2") == (
             "macos-26.2",
