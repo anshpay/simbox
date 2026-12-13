@@ -1249,6 +1249,7 @@ class _PrefixedRawIO(io.RawIOBase):
 
     def __init__(self, raw_fp: Any, prefix: bytes) -> None:
         self._raw_fp = raw_fp
+        self._sock = getattr(raw_fp, "_sock", None)
         self._buf = prefix
 
     def readable(self) -> bool:
@@ -1420,11 +1421,12 @@ def upload_worker_artifact(
         rem_resp = deadline - time.monotonic()
         if rem_resp <= 0.0:
             raise FabricError(f"Timed out waiting for CAS upload acknowledgement for {aid}")
+        underlying_sock = conn.sock
         if early_prefix and conn.sock is not None:
             conn.sock = _PrefixedResponseSocket(conn.sock, early_prefix)
-        if conn.sock is not None:
+        if underlying_sock is not None:
             with contextlib.suppress(OSError):
-                conn.sock.settimeout(max(0.05, rem_resp))
+                underlying_sock.settimeout(max(0.05, rem_resp))
         try:
             resp = conn.getresponse()
         except (OSError, http.client.HTTPException) as resp_exc:
@@ -1433,7 +1435,11 @@ def upload_worker_artifact(
             raise
         with resp:
             raw = read_bounded_stream(
-                resp, max_bytes=_MAX_RESPONSE_BYTES, deadline=deadline, url=canonical
+                resp,
+                max_bytes=_MAX_RESPONSE_BYTES,
+                deadline=deadline,
+                url=canonical,
+                sock=underlying_sock,
             )
             if resp.status == 401:
                 raise MeshWorkerRejected("Worker credential rejected during CAS upload")

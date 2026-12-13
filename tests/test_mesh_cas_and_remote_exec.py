@@ -2598,11 +2598,15 @@ class TestFeatureGatingAndRemoteExec:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         import http.client
+        import select
         import socket
         import ssl
 
         from simbox.deploy import mesh_worker as mw
         from simbox.deploy.mesh_worker import MeshUploadRejected
+
+        if not getattr(ssl, "HAS_TLSv1_3", False):
+            pytest.skip("TLS 1.3 not supported by local OpenSSL build")
 
         worker_paths = SimboxPaths(home=tmp_path / "w-tls")
         w_store = ArtifactStore(worker_paths)
@@ -2610,7 +2614,8 @@ class TestFeatureGatingAndRemoteExec:
         blob.write_bytes(os.urandom(200 * 1024))
         art_m = w_store.put(blob)
 
-        # Locate openssl directly (conftest stubs shutil.which for host isolation).
+        # Locate openssl directly (conftest stubs shutil.which) with a self-contained config
+        # and scrubbed env so host OPENSSL_CONF cannot interfere.
         openssl_bin = next(
             (
                 p
@@ -2623,6 +2628,11 @@ class TestFeatureGatingAndRemoteExec:
             pytest.skip("openssl CLI not available for loopback TLS 1.3 test")
         cert_path = tmp_path / "loopback.crt"
         key_path = tmp_path / "loopback.key"
+        openssl_cnf = tmp_path / "openssl.cnf"
+        openssl_cnf.write_text(
+            "[req]\ndistinguished_name = dn\nprompt = no\n[dn]\nCN = 127.0.0.1\n",
+            encoding="utf-8",
+        )
         subprocess.run(
             [
                 openssl_bin,
@@ -2637,15 +2647,20 @@ class TestFeatureGatingAndRemoteExec:
                 "-days",
                 "1",
                 "-nodes",
-                "-subj",
-                "/CN=127.0.0.1",
+                "-config",
+                str(openssl_cnf),
             ],
+            env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"},
             check=True,
             capture_output=True,
         )
         srv_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        srv_ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+        srv_ctx.maximum_version = ssl.TLSVersion.TLSv1_3
         srv_ctx.load_cert_chain(str(cert_path), str(key_path))
         cli_ctx = ssl.create_default_context(cafile=str(cert_path))
+        cli_ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+        cli_ctx.maximum_version = ssl.TLSVersion.TLSv1_3
         cli_ctx.check_hostname = False
 
         ls = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -2654,6 +2669,8 @@ class TestFeatureGatingAndRemoteExec:
         ls.listen(3)
         port = ls.getsockname()[1]
         ok_body = json.dumps({"ok": True, "artifact_id": art_m.artifact_id}).encode("utf-8")
+        premature_200_sent = threading.Event()
+        premature_200_done = threading.Event()
 
         def _read_headers(sock: Any) -> tuple[int, bytes]:
             buf = b""
@@ -2706,7 +2723,7 @@ class TestFeatureGatingAndRemoteExec:
                         + err_body
                     )
 
-                # 3. Premature HTTP 200 before full body sent -> client MUST reject!
+                # 3. Premature HTTP 200 right after headers (kept open until client rejects it).
                 c3, _ = ls.accept()
                 with srv_ctx.wrap_socket(c3, server_side=True) as sc:
                     sc.settimeout(5.0)
@@ -2718,6 +2735,8 @@ class TestFeatureGatingAndRemoteExec:
                         )
                         + ok_body
                     )
+                    premature_200_sent.set()
+                    premature_200_done.wait(timeout=5.0)
             except OSError:
                 pass
             finally:
@@ -2733,8 +2752,26 @@ class TestFeatureGatingAndRemoteExec:
                 "127.0.0.1", port, context=cli_ctx, timeout=timeout
             ),
         )
+        real_probe = mw._probe_early_response
+        tls13_control_probe_seen = False
+
+        def _wait_for_tls13_ticket_probe(sock: Any) -> tuple[bool, bytes]:
+            nonlocal tls13_control_probe_seen
+            if not tls13_control_probe_seen and isinstance(sock, ssl.SSLSocket):
+                assert sock.version() == "TLSv1.3"
+                # Wait briefly for TLS 1.3 post-handshake NewSessionTicket to arrive on the socket
+                # so we deterministically exercise probing readable TLS control traffic!
+                readable, _, _ = select.select([sock], [], [], 2.0)
+                assert readable, "Expected readable TLS 1.3 post-handshake control traffic"
+                has_early, prefix = real_probe(sock)
+                assert (has_early, prefix) == (False, b"")
+                tls13_control_probe_seen = True
+                return has_early, prefix
+            return real_probe(sock)
+
         try:
-            # 1. Normal HTTPS upload succeeds despite TLS 1.3 control traffic + immediate 200!
+            # 1. Normal HTTPS TLS 1.3 upload continues after probing readable TLS control traffic!
+            monkeypatch.setattr(mw, "_probe_early_response", _wait_for_tls13_ticket_probe)
             confirmed = upload_worker_artifact(
                 f"https://127.0.0.1:{port}",
                 "worker-tls-key",
@@ -2746,8 +2783,10 @@ class TestFeatureGatingAndRemoteExec:
                 timeout=10.0,
             )
             assert confirmed.artifact_id == art_m.artifact_id
+            assert tls13_control_probe_seen is True
 
             # 2. Early HTTPS 413 raises MeshUploadRejected without losing first byte 'H'!
+            monkeypatch.setattr(mw, "_probe_early_response", real_probe)
             with pytest.raises(MeshUploadRejected, match="413"):
                 upload_worker_artifact(
                     f"https://127.0.0.1:{port}",
@@ -2760,21 +2799,27 @@ class TestFeatureGatingAndRemoteExec:
                     timeout=10.0,
                 )
 
-            # 3. Premature HTTPS 200 before full body is transmitted MUST be rejected!
-            big2 = tmp_path / "BigPremature.bin"
-            big2.write_bytes(os.urandom(3 * 1024 * 1024))
-            big2_m = w_store.put(big2)
-            with pytest.raises(FabricError) as exc_premature:
-                upload_worker_artifact(
-                    f"https://127.0.0.1:{port}",
-                    "worker-tls-key",
-                    session_id="s-tls-0001",
-                    lease_generation=1,
-                    op_id=generate_op_id(),
-                    artifact_id=big2_m.artifact_id,
-                    store=w_store,
-                    timeout=10.0,
-                )
-            assert not isinstance(exc_premature.value, MeshUploadRejected)
+            # 3. Premature HTTPS 200 before full body is transmitted MUST hit the exact guard!
+            def _sync_premature_probe(sock: Any) -> tuple[bool, bytes]:
+                assert premature_200_sent.wait(timeout=5.0)
+                readable, _, _ = select.select([sock], [], [], 2.0)
+                assert readable
+                return real_probe(sock)
+
+            monkeypatch.setattr(mw, "_probe_early_response", _sync_premature_probe)
+            try:
+                with pytest.raises(FabricError, match="before upload completed"):
+                    upload_worker_artifact(
+                        f"https://127.0.0.1:{port}",
+                        "worker-tls-key",
+                        session_id="s-tls-0001",
+                        lease_generation=1,
+                        op_id=generate_op_id(),
+                        artifact_id=art_m.artifact_id,
+                        store=w_store,
+                        timeout=10.0,
+                    )
+            finally:
+                premature_200_done.set()
         finally:
             th.join(timeout=5.0)
