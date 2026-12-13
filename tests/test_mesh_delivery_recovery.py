@@ -3041,6 +3041,15 @@ def test_coderabbit_post_replace_fsync_and_active_lease_takeover_fencing(
         assert post_err.value.http_status == 507
         monkeypatch.setattr(mesh_mod, "_fsync_dir_strict", orig_fsync)
         # Retry with the same code recovers the exact committed enrollment + key ONCE!
+        # Also verify unsupported protocol_version is rejected during recovery!
+        with pytest.raises(FabricError):
+            b_p.pair(
+                inv_post["code"],
+                {
+                    "protocol_version": 999,
+                    "manifest": d_p.probe_capabilities().to_dict(),
+                },
+            )
         rec_pair = b_p.pair(
             inv_post["code"],
             {
@@ -3083,6 +3092,19 @@ def test_coderabbit_post_replace_fsync_and_active_lease_takeover_fencing(
         # Key MUST ALREADY be fenced in memory!
         assert b_r.authenticate_worker(w_r["key"]) is None
         assert b_r.list_nodes() == []
+        # Retrying revoke_node() while fsync is still failing MUST raise 507 (not return False!),
+        # and once fsync succeeds it returns True, then a subsequent call returns False.
+        monkeypatch.setattr(
+            mesh_mod,
+            "_fsync_dir_strict",
+            lambda _d: (_ for _ in ()).throw(OSError("dir fsync EIO 2")),
+        )
+        with pytest.raises(MeshOperationError) as rev_err2:
+            b_r.revoke_node("n-rev-fs")
+        assert rev_err2.value.http_status == 507
+        monkeypatch.setattr(mesh_mod, "_fsync_dir_strict", orig_fsync)
+        assert b_r.revoke_node("n-rev-fs") is True
+        assert b_r.revoke_node("n-rev-fs") is False
     finally:
         b_r.close()
 
@@ -3105,16 +3127,22 @@ def test_coderabbit_post_replace_fsync_and_active_lease_takeover_fencing(
                     "timeout_seconds": 3.0,
                 },
             )
-            l_t4 = b_t4.poll(
-                w_t4["key"],
-                {
-                    "protocol_version": MESH_PROTOCOL_VERSION,
-                    "action": "lease",
-                    "session_id": w_t4["session_id"],
-                    "lease_generation": w_t4["lease_generation"],
-                },
-            )
-            assert l_t4 is not None
+            l_t4: dict[str, Any] | None = None
+            lease_deadline = time.monotonic() + 3.0
+            while time.monotonic() < lease_deadline:
+                cand = b_t4.poll(
+                    w_t4["key"],
+                    {
+                        "protocol_version": MESH_PROTOCOL_VERSION,
+                        "action": "lease",
+                        "session_id": w_t4["session_id"],
+                        "lease_generation": w_t4["lease_generation"],
+                    },
+                )
+                if cand is not None and "job" in cand:
+                    l_t4 = cand
+                    break
+            assert l_t4 is not None and l_t4["op_id"] == oid_t4
             # Expire worker 1's lease offline so takeover is eligible, then fail dir fsync.
             b_t4._nodes["n-tk-fs"].last_seen = time.monotonic() - (
                 mesh_mod.MESH_OFFLINE_SECONDS + 10.0
@@ -3136,8 +3164,20 @@ def test_coderabbit_post_replace_fsync_and_active_lease_takeover_fencing(
                     },
                 )
             assert tk_err.value.http_status == 507
+            # While dir fsync still fails, same-session retry MUST NOT report success yet!
+            with pytest.raises(MeshOperationError) as tk_retry_err:
+                b_t4.poll(
+                    w_t4["key"],
+                    {
+                        "protocol_version": MESH_PROTOCOL_VERSION,
+                        "action": "establish",
+                        "session_id": "sess-t4-gen2",
+                        "expected_generation": w_t4["lease_generation"],
+                    },
+                )
+            assert tk_retry_err.value.http_status == 507
             monkeypatch.setattr(mesh_mod, "_fsync_dir_strict", orig_fsync)
-            # Same-session establish retry MUST reconcile stale gen-1 dispatched op!
+            # Same-session establish retry now syncs registry & reconciles stale gen-1 op!
             est_retry = b_t4.poll(
                 w_t4["key"],
                 {
@@ -3179,16 +3219,22 @@ def test_coderabbit_post_replace_fsync_and_active_lease_takeover_fencing(
                     "timeout_seconds": 5.0,
                 },
             )
-            leased_a = b_t8.poll(
-                w_t8["key"],
-                {
-                    "protocol_version": MESH_PROTOCOL_VERSION,
-                    "action": "lease",
-                    "session_id": "sess-worker-A",
-                    "lease_generation": w_t8["lease_generation"],
-                },
-            )
-            assert leased_a is not None
+            leased_a: dict[str, Any] | None = None
+            lease_deadline = time.monotonic() + 3.0
+            while time.monotonic() < lease_deadline:
+                cand_a = b_t8.poll(
+                    w_t8["key"],
+                    {
+                        "protocol_version": MESH_PROTOCOL_VERSION,
+                        "action": "lease",
+                        "session_id": "sess-worker-A",
+                        "lease_generation": w_t8["lease_generation"],
+                    },
+                )
+                if cand_a is not None and "job" in cand_a:
+                    leased_a = cand_a
+                    break
+            assert leased_a is not None and leased_a["op_id"] == oid_boot
             # Run Worker A's boot in a background thread so it blocks mid-boot!
             work_dir = tmp_path / "work-t8"
             work_dir.mkdir()

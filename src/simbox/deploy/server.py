@@ -388,7 +388,7 @@ class SimboxDeployServer(http.server.ThreadingHTTPServer):
         if self.auth.enabled:
             try:
                 self.mesh = MeshBroker(paths.home)
-            except (FabricError, OSError) as exc:
+            except (FabricError, OSError, RecursionError) as exc:
                 self.mesh_init_error = str(exc)
                 logger.error("Mesh broker unavailable at startup (gateway remains online): %s", exc)
         self.trusted_proxy_networks = tuple(
@@ -1390,7 +1390,7 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
                     {
                         "ok": False,
                         "code": "mesh_unavailable",
-                        "error": f"Mesh broker unavailable: {self.server.mesh_init_error}",
+                        "error": "Mesh broker unavailable",
                     },
                 )
             else:

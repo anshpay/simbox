@@ -915,7 +915,20 @@ def test_corrupt_mesh_state_keeps_authenticated_gateway_and_legacy_relay_online(
             headers={"Authorization": f"Mesh {'A' * 32}"},
         )
         assert st_mp == 503 and body_mp["code"] == "mesh_unavailable"
+        # Unauthenticated /mesh/* error must NOT leak internal exception details or file paths!
+        assert body_mp["error"] == "Mesh broker unavailable"
+        assert str(corrupt_nodes) not in json.dumps(body_mp)
         assert corrupt_nodes.read_bytes() == corrupt_bytes
+
+    # Also verify deeply nested JSON (RecursionError) keeps gateway online cleanly!
+    deep_dir = tmp_path / "deep-test" / "control-plane" / "mesh"
+    deep_dir.mkdir(mode=0o700, parents=True)
+    deep_nodes = deep_dir / "nodes.json"
+    deep_nodes.write_bytes((b"[" * 5000) + (b"]" * 5000))
+    with _live_deploy_server(tmp_path / "deep-test", auth_token=auth_token) as (srv2, _orig2):
+        assert srv2.mesh is None and srv2.mesh_init_error is not None
+        st_h2, body_h2 = _http_json(srv2.server_port, "GET", "/healthz")
+        assert st_h2 == 200 and body_h2["ok"] is True
 
 
 def test_dropped_pair_reply_recoverable_with_same_pair_attempt_id_only(tmp_path: Path) -> None:

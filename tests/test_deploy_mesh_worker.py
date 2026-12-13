@@ -1225,3 +1225,65 @@ class TestPairingResumeAndServeLoop:
             assert j_check.unacked_entries() == []
         finally:
             j_check.close()
+
+    def test_orphan_frame_reclaimed_on_startup_and_pair_attempt_id_persisted_across_cred_write_fail(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # 1. Orphan frame left after post-replace compaction is reclaimed on startup reconcile.
+        paths = _make_paths(tmp_path / "orphan")
+        j = mesh_worker.WorkerOpJournal(
+            paths, origin="https://console.example.com", node_id="orphan-node"
+        )
+        try:
+            orphan_dir = j.frames_dir / "orphan-node"
+            orphan_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            orphan_file = orphan_dir / "op-orphan0001.png"
+            orphan_file.write_bytes(_make_valid_png())
+            j.reconcile_startup()
+            assert not orphan_file.exists()
+        finally:
+            j.close()
+
+        # 2. Failed credential write retains persisted pair_attempt_id for next join retry,
+        #    and cleans it up once credential write succeeds!
+        p_paths = _make_paths(tmp_path / "pair-retry")
+        driver = _FakeDriver(BackendKind.LINUX_X86SIM, HardwareProvenance.LINUX_EMULATED)
+        manifest = driver.probe_capabilities(node_id="retry-pair")
+        seen_attempts: list[str] = []
+
+        def _fake_pair(
+            _origin: str, _route: str, _token: str, payload: dict[str, Any], **_kw: Any
+        ) -> dict[str, Any]:
+            seen_attempts.append(str(payload["pair_attempt_id"]))
+            return {"key": _VALID_WORKER_KEY, "node_id": "retry-pair", "labels": ["remote"]}
+
+        monkeypatch.setattr(mesh_worker, "mesh_exchange", _fake_pair)
+        orig_atomic = mesh_worker.atomic_write_json
+
+        def _fail_cred_only(path: Path, data: Any, *, mode: int = 0o600) -> None:
+            if path.name.startswith("worker-"):
+                raise OSError("ENOSPC writing credentials")
+            orig_atomic(path, data, mode=mode)
+
+        monkeypatch.setattr(mesh_worker, "atomic_write_json", _fail_cred_only)
+        with pytest.raises(FabricError, match="Failed to persist mesh worker credentials"):
+            pair_mesh_worker(
+                p_paths,
+                origin="https://console.example.com",
+                code=_VALID_JOIN_CODE,
+                driver=driver,
+                manifest=manifest,
+                node_id="retry-pair",
+            )
+        monkeypatch.setattr(mesh_worker, "atomic_write_json", orig_atomic)
+        saved = pair_mesh_worker(
+            p_paths,
+            origin="https://console.example.com",
+            code=_VALID_JOIN_CODE,
+            driver=driver,
+            manifest=manifest,
+            node_id="retry-pair",
+        )
+        assert saved["node_id"] == "retry-pair"
+        assert len(seen_attempts) == 2 and seen_attempts[0] == seen_attempts[1]
+        assert list((p_paths.home / "mesh").glob(".pair-attempt-*.json")) == []

@@ -99,6 +99,7 @@ class _PendingPairRecovery:
     pair_attempt_id: str | None
     node_id: str
     enrollment_id: str
+    initial_session: str | None
     response: dict[str, Any]
     needs_dir_fsync: bool
     expires_at: float
@@ -552,6 +553,8 @@ class MeshBroker:
         self._cond = threading.Condition()
         self._codes: dict[str, _JoinCodeEntry] = {}
         self._pending_pair_recoveries: dict[str, _PendingPairRecovery] = {}
+        self._pending_revocations: set[str] = set()
+        self._nodes_dir_fsync_needed = False
         self._ops: dict[str, _OpRecord] = {}
         self._tombstones: dict[str, _OpTombstone] = {}
         self._session_receipts: dict[str, _SessionReceipt] = {}
@@ -661,7 +664,7 @@ class MeshBroker:
 
         try:
             parsed = strict_json_loads(raw_bytes.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError) as exc:
+        except (UnicodeDecodeError, ValueError, RecursionError) as exc:
             raise FabricError(
                 f"Corrupt mesh node registry {self.registry_path}: {exc}",
                 hint="Repair or remove the corrupted nodes.json file before restarting.",
@@ -718,7 +721,7 @@ class MeshBroker:
 
         try:
             parsed = strict_json_loads(raw_bytes.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError) as exc:
+        except (UnicodeDecodeError, ValueError, RecursionError) as exc:
             raise FabricError(
                 f"Corrupt mesh op journal {self.ops_path}: {exc}",
                 hint="Repair or remove the corrupted ops.json file before restarting.",
@@ -801,12 +804,33 @@ class MeshBroker:
                 for node_id, node in sorted(nodes.items())
             },
         }
-        _persist_json_strict(
-            self.registry_path,
-            payload,
-            max_bytes=MAX_REGISTRY_BYTES,
-            label="mesh node registry",
-        )
+        try:
+            _persist_json_strict(
+                self.registry_path,
+                payload,
+                max_bytes=MAX_REGISTRY_BYTES,
+                label="mesh node registry",
+            )
+        except _PostReplaceFsyncError:
+            self._nodes_dir_fsync_needed = True
+            raise
+        self._nodes_dir_fsync_needed = False
+        self._pending_revocations.clear()
+
+    def _sync_nodes_dir_unlocked(self) -> None:
+        """Retry directory fsync after an earlier post-replace nodes.json fsync failure."""
+        self._ensure_broker_lock_unlocked()
+        try:
+            _fsync_dir_strict(self.mesh_dir)
+        except OSError as exc:
+            raise MeshOperationError(
+                f"Failed to fsync mesh state directory {self.mesh_dir}: {exc}",
+                code="journal_unavailable",
+                http_status=507,
+                hint="Check disk space and filesystem health for SIMBOX_HOME/mesh.",
+            ) from exc
+        self._nodes_dir_fsync_needed = False
+        self._pending_revocations.clear()
 
     def _build_ops_payload(
         self,
@@ -1257,17 +1281,13 @@ class MeshBroker:
                 if (
                     enrolled is not None
                     and enrolled.enrollment_id == recovered.enrollment_id
-                    and enrolled.session_id is None
+                    and enrolled.session_id == recovered.initial_session
                 ):
+                    validate_mesh_protocol_version(
+                        payload.get("protocol_version") if isinstance(payload, Mapping) else None
+                    )
                     if recovered.needs_dir_fsync:
-                        try:
-                            _fsync_dir_strict(self.mesh_dir)
-                        except OSError as exc:
-                            raise MeshOperationError(
-                                f"Failed to fsync mesh state directory {self.mesh_dir}: {exc}",
-                                code="journal_unavailable",
-                                http_status=507,
-                            ) from exc
+                        self._sync_nodes_dir_unlocked()
                         recovered.needs_dir_fsync = False
                     reply = dict(recovered.response)
                     if recovered.pair_attempt_id is None:
@@ -1361,14 +1381,13 @@ class MeshBroker:
             self._codes.pop(matched.code, None)
             self._nodes[target_id] = new_node
             self._next_lease_generation = next_gen
-            if (pair_attempt_id is not None or post_replace_err is not None) and (
-                initial_session is None
-            ):
+            if pair_attempt_id is not None or post_replace_err is not None:
                 self._pending_pair_recoveries[target_id] = _PendingPairRecovery(
                     code=matched.code,
                     pair_attempt_id=pair_attempt_id,
                     node_id=target_id,
                     enrollment_id=enrollment_id,
+                    initial_session=initial_session,
                     response=dict(response_payload),
                     needs_dir_fsync=post_replace_err is not None,
                     expires_at=matched.expires_at,
@@ -1394,16 +1413,20 @@ class MeshBroker:
                     http_status=503,
                 )
             if clean_id not in self._nodes:
+                if clean_id in self._pending_revocations:
+                    self._sync_nodes_dir_unlocked()
+                    return True
                 return False
             remaining = {nid: entry for nid, entry in self._nodes.items() if nid != clean_id}
             # Persist registry deletion FIRST so restart reconciliation stays authoritative.
             # If registry replacement succeeded and only dir fsync failed, STILL fence the
-            # revoked key in memory and reconcile its ops before surfacing the durability error.
+            # revoked key in memory and mark revocation pending until directory fsync succeeds.
             post_replace_err: _PostReplaceFsyncError | None = None
             try:
                 self._save_nodes_unlocked(remaining, self._next_lease_generation)
             except _PostReplaceFsyncError as exc:
                 post_replace_err = exc
+                self._pending_revocations.add(clean_id)
             del self._nodes[clean_id]
             self._pending_pair_recoveries.pop(clean_id, None)
 
@@ -1802,6 +1825,10 @@ class MeshBroker:
                 entry.labels = candidate_manifest.labels
             entry.last_seen = time.monotonic()
             self._pending_pair_recoveries.pop(node_id, None)
+            # If an earlier takeover replaced nodes.json before failing directory fsync,
+            # ensure the registry directory is durable before acknowledging the recovered lease.
+            if self._nodes_dir_fsync_needed:
+                self._sync_nodes_dir_unlocked()
             # Reconcile any stale dispatches left over if a prior takeover replaced nodes.json
             # before failing on directory fsync; valid current-session dispatches stay intact.
             self._reconcile_ops_against_nodes_unlocked(startup=False)
@@ -2177,6 +2204,8 @@ class MeshBroker:
                 return self._handle_establish_unlocked(entry, node_id, payload)
 
             session_id, lease_gen = self._require_active_lease_unlocked(entry, node_id, payload)
+            # Worker authenticated with its issued key & active lease -> wipe any pair recovery.
+            self._pending_pair_recoveries.pop(node_id, None)
 
             if action == "heartbeat":
                 self._update_manifest_unlocked(entry, payload.get("manifest"), node_id)

@@ -6,6 +6,7 @@ import base64
 import contextlib
 import errno
 import fcntl
+import hashlib
 import http.client
 import json
 import logging
@@ -589,7 +590,29 @@ class WorkerOpJournal:
                 changed = True
         if changed:
             self._save()
+        # Journal is loaded and durable: reclaim any orphaned frames in this node's frame dir
+        # that are no longer referenced by an entry with frame_stored=True (e.g., after a
+        # recovered post-replace dir-fsync compaction).
+        self._reclaim_orphan_frames()
         return self.unacked_entries()
+
+    def _reclaim_orphan_frames(self) -> None:
+        node_frames_dir = self.frames_dir / self.node_id
+        if node_frames_dir.is_symlink() or not node_frames_dir.is_dir():
+            return
+        referenced = {
+            f"{entry.op_id}.png" for entry in self._entries.values() if entry.frame_stored
+        }
+        try:
+            children = list(node_frames_dir.iterdir())
+        except OSError:
+            return
+        for child in children:
+            if child.is_symlink() or not child.name.endswith(".png"):
+                continue
+            if child.name not in referenced:
+                with contextlib.suppress(OSError):
+                    child.unlink(missing_ok=True)
 
     def unacked_entries(self) -> list[_WorkerOpEntry]:
         return sorted(
@@ -1237,6 +1260,47 @@ def load_mesh_worker_credentials(
     return records[0]
 
 
+def _pair_attempt_state_path(paths: SimboxPaths, origin: str, code: str) -> Path:
+    digest = hashlib.sha256(f"{origin}\n{code}".encode()).hexdigest()[:16]
+    return paths.home / "mesh" / f".pair-attempt-{digest}.json"
+
+
+def _load_or_create_pair_attempt_id(
+    paths: SimboxPaths, *, origin: str, code: str, explicit_attempt_id: str | None
+) -> tuple[str, Path | None]:
+    if explicit_attempt_id is not None:
+        return validate_job_id(explicit_attempt_id), None
+    state_path = _pair_attempt_state_path(paths, origin, code)
+    try:
+        raw = read_bounded_regular_bytes(state_path, 4096)
+        parsed = strict_json_loads(raw.decode("utf-8"))
+        if (
+            isinstance(parsed, Mapping)
+            and parsed.get("origin") == origin
+            and parsed.get("code_sha256") == hashlib.sha256(code.encode("ascii")).hexdigest()
+        ):
+            return validate_job_id(parsed.get("pair_attempt_id")), state_path
+    except (FileNotFoundError, OSError, UnicodeDecodeError, ValueError, FabricError):
+        pass
+    attempt_id = secrets.token_hex(16)
+    try:
+        state_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(state_path.parent, 0o700)
+        atomic_write_json(
+            state_path,
+            {
+                "origin": origin,
+                "code_sha256": hashlib.sha256(code.encode("ascii")).hexdigest(),
+                "pair_attempt_id": attempt_id,
+            },
+            mode=0o600,
+        )
+    except OSError:
+        # Best-effort persistence: still proceed with the generated attempt_id if dir is tight.
+        return attempt_id, None
+    return attempt_id, state_path
+
+
 def pair_mesh_worker(
     paths: SimboxPaths,
     *,
@@ -1261,8 +1325,8 @@ def pair_mesh_worker(
     remote_manifest = normalize_remote_manifest(
         manifest.to_dict(), node_id=req_id, forced_labels=clean_labels
     )
-    attempt_id = (
-        validate_job_id(pair_attempt_id) if pair_attempt_id is not None else secrets.token_hex(16)
+    attempt_id, attempt_state_path = _load_or_create_pair_attempt_id(
+        paths, origin=canonical, code=clean_code, explicit_attempt_id=pair_attempt_id
     )
     pair_payload: dict[str, Any] = {
         "protocol_version": MESH_PROTOCOL_VERSION,
@@ -1277,7 +1341,12 @@ def pair_mesh_worker(
         try:
             resp = mesh_exchange(canonical, "pair", clean_code, pair_payload)
             break
-        except (MeshWorkerRejected, MeshUploadRejected, MeshLeaseSuperseded):
+        except MeshWorkerRejected:
+            if attempt_state_path is not None:
+                with contextlib.suppress(OSError):
+                    attempt_state_path.unlink(missing_ok=True)
+            raise
+        except (MeshUploadRejected, MeshLeaseSuperseded):
             raise
         except MeshOperationError as exc:
             if exc.http_status < 500:
@@ -1314,6 +1383,9 @@ def pair_mesh_worker(
         atomic_write_json(cred_path, record, mode=0o600)
     except OSError as exc:
         raise FabricError(f"Failed to persist mesh worker credentials: {exc}") from exc
+    if attempt_state_path is not None:
+        with contextlib.suppress(OSError):
+            attempt_state_path.unlink(missing_ok=True)
     return record
 
 
