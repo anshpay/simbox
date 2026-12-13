@@ -2656,9 +2656,16 @@ def _execute_backend_cool(
             default_ok_detail=ok_msg,
             default_fail_detail=f"Failed to stop {backend.value} device {device_name!r}",
         )
+        failed_state = previous_state
+        if (
+            not ok
+            and backend is BackendKind.ANDROID
+            and (data.get("action") == "serial_mismatch" or bool(data.get("unexpected_serials")))
+        ):
+            failed_state = "cold"
         return (
             ok,
-            ("cold" if ok else previous_state),
+            ("cold" if ok else failed_state),
             ("stopped" if ok else "failed"),
             detail,
             (),
@@ -2978,6 +2985,7 @@ def _evaluate_warm_or_acquire_locked(
     has_driver: bool,
     started: float,
     ambiguous_names: frozenset[str] = frozenset(),
+    ambiguous_display_name: bool = False,
     extra_live_aliases: tuple[str, ...] = (),
     probed_live_state: str | None = None,
     inventory_confirmed_uuid: str | None = None,
@@ -3492,8 +3500,68 @@ def _evaluate_warm_or_acquire_locked(
                 )
             )
             if warm_slot is not None:
-                if needs_inventory_before_grant:
+                direct_lease_aliases = (warm_slot.device_name, *merged_persistent)
+                direct_guard_aliases = (warm_slot.device_name, *merged_guard)
+                direct_identity_ambiguous = (
+                    ambiguous_display_name
+                    or _slot_aliases_have_multiple_uuids(clean_backend, direct_lease_aliases)
+                    or (
+                        _slot_aliases_have_multiple_uuids(clean_backend, direct_guard_aliases)
+                        and not _slot_aliases_uniquely_identify_uuid(
+                            clean_backend,
+                            direct_lease_aliases,
+                            inventory_confirmed_uuid,
+                            ambiguous_display_name=ambiguous_display_name,
+                        )
+                    )
+                    or (
+                        warm_slot.identity_unresolved
+                        and not _slot_aliases_uniquely_identify_uuid(
+                            clean_backend,
+                            direct_lease_aliases,
+                            inventory_confirmed_uuid,
+                            ambiguous_display_name=ambiguous_display_name,
+                        )
+                    )
+                )
+                # CodeRabbit R13 #1: Defer to live inventory when a driver can still disambiguate,
+                # and refuse a direct lease BEFORE mutating or saving any row whenever merged
+                # candidate identities remain ambiguous!
+                if needs_inventory_before_grant and (has_driver or not direct_identity_ambiguous):
                     return None, warm_slot, merged_persistent, merged_guard
+                if direct_identity_ambiguous:
+                    warn = sanitize_warning(
+                        f"Cannot grant cached lease for {clean_name!r}: identity matches "
+                        "multiple candidate devices and could not be uniquely verified."
+                    )
+                    return (
+                        WarmPoolActionResult(
+                            ok=False,
+                            action="acquire",
+                            slot_id=warm_slot.slot_id,
+                            device_name=warm_slot.device_name,
+                            backend=clean_backend,
+                            state=warm_slot.state,
+                            previous_state=warm_slot.state,
+                            transition="identity_unresolved",
+                            detail=sanitize_detail(
+                                f"Refusing direct lease for {clean_name!r}: merged identity "
+                                "remains ambiguous across multiple candidate devices; resolve "
+                                "via unique device UUID or live inventory first."
+                            ),
+                            slot=warm_slot,
+                            duration_ms=_duration_ms(started),
+                            warnings=(warn,),
+                            data={
+                                "identity_unresolved": True,
+                                "ambiguous_display_name": ambiguous_display_name,
+                                "candidate_slots": [s.slot_id for s in matched_slots],
+                            },
+                        ),
+                        warm_slot,
+                        merged_persistent,
+                        merged_guard,
+                    )
                 # CodeRabbit 1902 + Astra P2 New #3: Read fresh clock AFTER final simlock check!
                 grant_now = datetime.now(UTC)
                 lease_id = f"wpl-{secrets.token_hex(8)}"
@@ -3513,20 +3581,7 @@ def _evaluate_warm_or_acquire_locked(
                     revision=warm_slot.revision + 1,
                     lease_generation=warm_slot.lease_generation + 1,
                     aliases=merged_persistent,
-                    identity_unresolved=(
-                        _slot_aliases_have_multiple_uuids(
-                            clean_backend,
-                            (warm_slot.device_name, *merged_persistent),
-                        )
-                        or (
-                            warm_slot.identity_unresolved
-                            and not _slot_aliases_uniquely_identify_uuid(
-                                clean_backend,
-                                (warm_slot.device_name, *merged_persistent),
-                                inventory_confirmed_uuid,
-                            )
-                        )
-                    ),
+                    identity_unresolved=False,
                 )
                 if not clean_dry_run:
                     _save_snapshot_locked(clean_paths, _upsert_slot(snapshot, leased_slot))
@@ -3848,6 +3903,7 @@ def _warm_or_acquire_slot(
                     has_driver=True,
                     started=started,
                     ambiguous_names=probe.ambiguous_names,
+                    ambiguous_display_name=probe.ambiguous_display_name,
                     extra_live_aliases=probe.live_ephemeral_aliases,
                     probed_live_state=probe.live_state,
                     inventory_confirmed_uuid=probe.inventory_confirmed_uuid,
@@ -4815,6 +4871,40 @@ def _compute_cool_abort_fallback_state(
     return previous_state
 
 
+def _android_failed_stop_invalidates_warm_cache(
+    paths: SimboxPaths,
+    *,
+    device_name: str,
+    driver: Any | None,
+    final_guard: tuple[str, ...],
+    validated_android_serials: frozenset[str],
+    stop_data: Mapping[str, Any],
+) -> bool:
+    """Return True if a failed Android stop must invalidate cached ``warm`` state (R13 #2).
+
+    A serial-mismatch rejection (``data["action"] == "serial_mismatch"`` or
+    ``unexpected_serials``) proves the previously validated instance was replaced and MUST
+    invalidate cached readiness unconditionally. Any other Android stop failure also invalidates
+    ``warm`` unless a fresh inventory read confirms the exact same validated serial(s) are still
+    running.
+    """
+    if stop_data.get("action") == "serial_mismatch" or bool(stop_data.get("unexpected_serials")):
+        return True
+    if driver is None:
+        return True
+    post_probe = _probe_live_device(
+        paths,
+        BackendKind.ANDROID,
+        device_name,
+        driver,
+        match_aliases=final_guard,
+    )
+    if post_probe.probe_error is not None or post_probe.live_state != "running":
+        return True
+    post_serials = frozenset(s.lower() for s in post_probe.live_ephemeral_aliases)
+    return post_serials != validated_android_serials
+
+
 def _verify_cool_pre_dispatch_state(
     paths: SimboxPaths,
     *,
@@ -5713,6 +5803,23 @@ def cool_pool_device(
             warnings = ()
             extra_data = {"error_type": type(exc).__name__}
 
+        # CodeRabbit R13 #2: Never inherit 'warm' readiness from the previous Android instance
+        # when a bound stop rejects a replacement or fails without confirming the same serial(s).
+        if (
+            not ok
+            and clean_backend is BackendKind.ANDROID
+            and final_state == "warm"
+            and _android_failed_stop_invalidates_warm_cache(
+                clean_paths,
+                device_name=clean_name,
+                driver=resolved_driver,
+                final_guard=final_guard,
+                validated_android_serials=validated_android_serials,
+                stop_data=extra_data,
+            )
+        ):
+            final_state = "cold"
+
         # Phase 3: Re-acquire lock, stop heartbeat, verify unbroken guard ownership BEFORE
         # releasing guards, and commit final slot state.
         result_ok = ok
@@ -6286,7 +6393,14 @@ def reconcile_warm_pool(
                 slot.state == "leased" and not slot.is_lease_expired(now=now)
             )
             if live_state == "running":
-                target_state = "leased" if preserve_lease else "warm"
+                if preserve_lease:
+                    target_state = "leased"
+                elif probe.ambiguous_display_name:
+                    # CodeRabbit R13 #3: Never cache an ambiguous simulator display name as
+                    # 'warm' from an aggregate running state across multiple simulators!
+                    target_state = "cold"
+                else:
+                    target_state = "warm"
             elif live_state in {"frozen", "standby", "cold"}:
                 target_state = live_state
             else:
@@ -6350,7 +6464,14 @@ def reconcile_warm_pool(
                 )
             ):
                 merged_aliases = slot.aliases
-                next_identity_unresolved = slot.identity_unresolved
+                # CodeRabbit R13 #3: Mark an unleased ambiguous simulator display name unresolved
+                # so it stays ineligible for cached acquisition while preserving aliases for
+                # conflict checks until inventory confirms a unique device.
+                next_identity_unresolved = (
+                    True
+                    if (probe.ambiguous_display_name and not preserve_lease)
+                    else slot.identity_unresolved
+                )
             else:
                 merged_aliases = _merge_aliases(
                     probe.persistent_aliases,

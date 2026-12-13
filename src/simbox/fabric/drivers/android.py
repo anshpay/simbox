@@ -170,7 +170,6 @@ _MAX_RUNTIME_TOKEN_LEN = 128
 _MAX_CONSOLE_RESPONSE_BYTES = 16 * 1024
 _MAX_CONSOLE_AUTH_TOKEN_BYTES = 4096
 _EMULATOR_CONSOLE_HOST = "127.0.0.1"
-_X86_ARM_INCOMPATIBLE_MIN_API = 28
 
 _LAUNCH_FAILURE_MARKERS: tuple[str, ...] = (
     "error:",
@@ -1096,39 +1095,30 @@ def _scan_system_images(
     return _scan_system_images_with_status(sdk_roots, deadline=deadline).images
 
 
-def _is_abi_compatible_with_host(
-    abi: str,
-    host_arch: str,
-    *,
-    api_level: int | None = None,
-) -> bool:
-    """Return True if the Android Emulator on ``host_arch`` can run ``abi`` at ``api_level``.
+def _is_abi_compatible_with_host(abi: str, host_arch: str) -> bool:
+    """Return True if Android Emulator 35.3+ on ``host_arch`` has a target mapping for ``abi``.
 
-    Matches Android Emulator 35.3+ launcher rules:
+    Matches Android Emulator 35.3 ``main-emulator.cpp`` host-to-guest target mapping:
     - On ``x86_64``/``amd64`` hosts, ``x86_64`` and ``x86`` are runnable; ARM images
-      (``arm64-v8a``, ``arm64``, ``armeabi-v7a``, ``armeabi``) are rejected at API >= 28
-      (and preview/non-numeric APIs).
-    - On ``arm64``/``aarch64`` hosts (Apple Silicon / Linux aarch64), ARM ABIs are runnable
-      while ``x86_64``/``x86`` images cannot be executed.
+      (``arm64-v8a``, ``arm64``, ``armeabi-v7a``, ``armeabi``) have no x86_64 target
+      mapping and are rejected at every API level.
+    - On ``arm64``/``aarch64`` hosts (Apple Silicon / Linux aarch64), 64-bit ARM ABIs
+      (``arm64-v8a``, ``arm64``) are runnable while x86 and 32-bit ARM images are rejected.
     """
     host_lower = host_arch.strip().lower()
     abi_lower = abi.strip().lower()
     if not abi_lower:
         return False
     is_x86_abi = abi_lower in {"x86_64", "x86"}
-    is_arm_abi = abi_lower in {"arm64-v8a", "arm64", "armeabi-v7a", "armeabi"}
+    is_arm64_abi = abi_lower in {"arm64-v8a", "arm64"}
 
     if host_lower in _X86_64_ARCHES:
-        if is_x86_abi:
-            return True
-        if is_arm_abi:
-            return api_level is not None and api_level < _X86_ARM_INCOMPATIBLE_MIN_API
-        return False
+        return is_x86_abi
 
     if host_lower in _APPLE_SILICON_ARCHES:
-        return is_arm_abi
+        return is_arm64_abi
 
-    return is_x86_abi or is_arm_abi
+    return is_x86_abi or is_arm64_abi
 
 
 def _parse_system_image_package_id(
@@ -1167,11 +1157,7 @@ def _select_system_image(
     host_arch: str,
 ) -> AndroidSystemImage | None:
     """Select the best host-compatible system image honoring ``requested_runtime`` and ABI."""
-    compatible_images = [
-        img
-        for img in images
-        if _is_abi_compatible_with_host(img.abi, host_arch, api_level=img.api_level)
-    ]
+    compatible_images = [img for img in images if _is_abi_compatible_with_host(img.abi, host_arch)]
     if not compatible_images:
         return None
     if requested_runtime is not None:
@@ -1799,8 +1785,8 @@ def _avd_bootability_failure_reason(
     if host_arch is not None and meta.package_id is not None:
         parsed_pkg = _parse_system_image_package_id(meta.package_id)
         if parsed_pkg is not None:
-            _api_tok, pkg_major, _pkg_minor, _tag_s, pkg_abi = parsed_pkg
-            if not _is_abi_compatible_with_host(pkg_abi, host_arch, api_level=pkg_major):
+            _api_tok, _pkg_major, _pkg_minor, _tag_s, pkg_abi = parsed_pkg
+            if not _is_abi_compatible_with_host(pkg_abi, host_arch):
                 return (
                     "abi",
                     (
@@ -2452,12 +2438,20 @@ class AndroidDriver:
                 record = self._completed_boot_transitions.get(op_id)
             return dict(record) if record is not None else {"op_id": op_id}
 
-    def _finish_boot_transition(self, op_id: str) -> dict[str, Any]:
+    def _finish_boot_transition(
+        self,
+        op_id: str,
+        *,
+        clear_latest_if_owner: bool = False,
+    ) -> dict[str, Any]:
         """Move ``op_id`` from active tracking into bounded completed history."""
         with self._boot_transition_lock:
             record = self._active_boot_transitions.pop(op_id, None)
             if record is None:
                 existing = self._completed_boot_transitions.get(op_id)
+                if clear_latest_if_owner and self._last_boot_op_id == op_id:
+                    self._last_boot_op_id = None
+                    self._last_boot_transition = None
                 return dict(existing) if existing is not None else {"op_id": op_id}
             self._completed_boot_transitions[op_id] = record
             while len(self._completed_boot_transitions) > _MAX_TRACKED_BOOT_OPS:
@@ -2466,7 +2460,11 @@ class AndroidDriver:
                     break
                 self._completed_boot_transitions.pop(oldest_key, None)
             if self._last_boot_op_id == op_id:
-                self._last_boot_transition = record
+                if clear_latest_if_owner:
+                    self._last_boot_op_id = None
+                    self._last_boot_transition = None
+                else:
+                    self._last_boot_transition = record
             return dict(record)
 
     def _attach_exception_boot_context(self, exc: BaseException, op_id: str) -> None:
@@ -2663,9 +2661,10 @@ class AndroidDriver:
         """Scan system images, filter by host ABI and ``avdmanager``, and deduplicate.
 
         Resolves ``avdmanager`` once per unique SDK root. Filters out system images whose ABI
-        cannot be executed by the emulator on ``host_arch`` (for example ``arm64-v8a`` at
-        API >= 28 on ``x86_64``). When the same package exists in multiple SDK roots, prefers
-        the first root in ``tools.sdk_roots`` priority order with a usable ``avdmanager``.
+        cannot be executed by the emulator on ``host_arch`` (for example ``arm64-v8a`` on
+        ``x86_64`` or ``x86_64`` on ``arm64``). When the same package exists in multiple SDK
+        roots, prefers the first root in ``tools.sdk_roots`` priority order with a usable
+        ``avdmanager``.
         """
         scan_result = _scan_system_images_with_status(tools.sdk_roots, deadline=deadline)
         all_candidates = scan_result.images
@@ -2688,7 +2687,7 @@ class AndroidDriver:
             if mgr_by_root[rkey] is None:
                 continue
             pkg_lower = img.package_id.lower()
-            if not _is_abi_compatible_with_host(img.abi, host_arch, api_level=img.api_level):
+            if not _is_abi_compatible_with_host(img.abi, host_arch):
                 if pkg_lower not in seen_incompat_pkgs:
                     seen_incompat_pkgs.add(pkg_lower)
                     incompatible_abi.append(img)
@@ -3393,8 +3392,8 @@ class AndroidDriver:
                     _parse_system_image_package_id(avd_pkg) if avd_pkg is not None else None
                 )
                 if avd_pkg is not None and parsed_pkg is not None:
-                    _api_tok, pkg_major, _pkg_minor, _tag_s, pkg_abi = parsed_pkg
-                    if not _is_abi_compatible_with_host(pkg_abi, host_arch, api_level=pkg_major):
+                    _api_tok, _pkg_major, _pkg_minor, _tag_s, pkg_abi = parsed_pkg
+                    if not _is_abi_compatible_with_host(pkg_abi, host_arch):
                         incompatible_avds.append((avd, avd_pkg))
                         continue
                 if avd_meta.runtime_unverified or not avd_meta.has_verified_boot_files:
@@ -3612,8 +3611,8 @@ class AndroidDriver:
         if meta.package_id is not None:
             parsed_pkg = _parse_system_image_package_id(meta.package_id)
             if parsed_pkg is not None:
-                _api_tok, pkg_major, _pkg_minor, _tag_s, pkg_abi = parsed_pkg
-                if not _is_abi_compatible_with_host(pkg_abi, host_arch, api_level=pkg_major):
+                _api_tok, _pkg_major, _pkg_minor, _tag_s, pkg_abi = parsed_pkg
+                if not _is_abi_compatible_with_host(pkg_abi, host_arch):
                     return DriverActionResult(
                         ok=False,
                         backend=self.backend,
@@ -4682,17 +4681,38 @@ class AndroidDriver:
         boot_op_id = uuid.uuid4().hex
         self._begin_boot_transition(boot_op_id, device_name)
         try:
-            clean_name = validate_driver_device_name(device_name)
-            self._update_boot_transition(boot_op_id, device=clean_name)
-            clean_preset = validate_driver_preset(preset) if preset is not None else None
-            if not isinstance(dry_run, bool):
-                raise FabricError(f"dry_run must be a bool, got {type(dry_run).__name__}")
-            if not isinstance(quick_boot, bool):
-                raise FabricError(f"quick_boot must be a bool, got {type(quick_boot).__name__}")
-            clean_gpu_mode = _validate_android_gpu_mode(gpu_mode) if gpu_mode is not None else None
+            return self._boot_device_impl(
+                boot_op_id=boot_op_id,
+                device_name=device_name,
+                preset=preset,
+                dry_run=dry_run,
+                gpu_mode=gpu_mode,
+                quick_boot=quick_boot,
+            )
         except BaseException as exc:
             self._attach_exception_boot_context(exc, boot_op_id)
             raise
+        finally:
+            self._finish_boot_transition(boot_op_id)
+
+    def _boot_device_impl(
+        self,
+        *,
+        boot_op_id: str,
+        device_name: str,
+        preset: str | None,
+        dry_run: bool,
+        gpu_mode: str | None,
+        quick_boot: bool,
+    ) -> DriverActionResult:
+        clean_name = validate_driver_device_name(device_name)
+        self._update_boot_transition(boot_op_id, device=clean_name)
+        clean_preset = validate_driver_preset(preset) if preset is not None else None
+        if not isinstance(dry_run, bool):
+            raise FabricError(f"dry_run must be a bool, got {type(dry_run).__name__}")
+        if not isinstance(quick_boot, bool):
+            raise FabricError(f"quick_boot must be a bool, got {type(quick_boot).__name__}")
+        clean_gpu_mode = _validate_android_gpu_mode(gpu_mode) if gpu_mode is not None else None
 
         def _finalize_boot_result(result: DriverActionResult) -> DriverActionResult:
             snapshot = self._finish_boot_transition(boot_op_id)
@@ -4713,8 +4733,7 @@ class AndroidDriver:
 
         started = time.monotonic()
         if dry_run:
-            snapshot = self._finish_boot_transition(boot_op_id)
-            self.last_boot_transition = None
+            snapshot = self._finish_boot_transition(boot_op_id, clear_latest_if_owner=True)
             return DriverActionResult(
                 ok=True,
                 backend=self.backend,
@@ -4742,16 +4761,20 @@ class AndroidDriver:
         log_path: Path | None = None
 
         def _cleanup_spawned() -> bool:
+            nonlocal spawned_proc
+            proc = spawned_proc
+            spawned_proc = None
             self._update_boot_transition(
                 boot_op_id,
+                attempted=True,
                 did_transition=True,
                 partial_boot=True,
                 cleanup_attempted=True,
                 cleanup_succeeded=False,
             )
             cleaned = True
-            if spawned_proc is not None:
-                cleaned = _terminate_process_group(spawned_proc)
+            if proc is not None:
+                cleaned = _terminate_process_group(proc)
             self._update_boot_transition(boot_op_id, cleanup_succeeded=cleaned)
             return cleaned
 
@@ -4890,7 +4913,6 @@ class AndroidDriver:
             )
             log_fd = _open_private_log_fd(log_path)
             try:
-                self._update_boot_transition(boot_op_id, attempted=True)
                 spawned_proc = subprocess.Popen(
                     launch_cmd,
                     stdin=subprocess.DEVNULL,
@@ -4899,7 +4921,11 @@ class AndroidDriver:
                     env=env,
                     start_new_session=True,
                 )
-                self._update_boot_transition(boot_op_id, did_transition=True)
+                self._update_boot_transition(
+                    boot_op_id,
+                    attempted=True,
+                    did_transition=True,
+                )
             finally:
                 with contextlib.suppress(OSError):
                     os.close(log_fd)
@@ -5014,8 +5040,17 @@ class AndroidDriver:
                 if pre_matches:
                     # The same pre-spawn unresolved emulator attachment just resolved to
                     # clean_name: terminate our redundant duplicate spawn and preserve ownership.
-                    redundant_cleaned = _terminate_process_group(spawned_proc)
+                    dup_proc = spawned_proc
                     spawned_proc = None
+                    self._update_boot_transition(
+                        boot_op_id,
+                        attempted=True,
+                        did_transition=True,
+                        partial_boot=True,
+                        cleanup_attempted=True,
+                        cleanup_succeeded=False,
+                    )
+                    redundant_cleaned = _terminate_process_group(dup_proc)
                     return _finalize_boot_result(
                         self._handle_preexisting_boot_matches(
                             adb_bin,
@@ -5205,6 +5240,7 @@ class AndroidDriver:
             self._update_boot_transition(
                 boot_op_id,
                 prior_state=prior_state,
+                attempted=False,
                 did_transition=False,
                 partial_boot=False,
             )
@@ -5227,10 +5263,9 @@ class AndroidDriver:
                     },
                 )
             )
-        except BaseException as exc:
+        except BaseException:
             if spawned_proc is not None:
                 _cleanup_spawned()
-            self._attach_exception_boot_context(exc, boot_op_id)
             raise
 
     def stop_device(

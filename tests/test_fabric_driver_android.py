@@ -6271,3 +6271,552 @@ def test_boot_device_operation_scoped_ledgers_isolate_concurrent_exceptions_and_
         if isinstance(pid_b, int):
             with contextlib.suppress(OSError):
                 os.killpg(pid_b, signal.SIGKILL)
+
+
+# ---------------------------------------------------------------------------
+# PR #66 Round 13 Review & Oversight Regression Tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("host_arch", "abi", "expected"),
+    [
+        ("x86_64", "x86_64", True),
+        ("x86_64", "x86", True),
+        ("x86_64", "arm64-v8a", False),
+        ("x86_64", "arm64", False),
+        ("x86_64", "armeabi-v7a", False),
+        ("x86_64", "armeabi", False),
+        ("amd64", "x86_64", True),
+        ("amd64", "arm64-v8a", False),
+        ("arm64", "arm64-v8a", True),
+        ("arm64", "arm64", True),
+        ("arm64", "armeabi-v7a", False),
+        ("arm64", "armeabi", False),
+        ("arm64", "x86_64", False),
+        ("arm64", "x86", False),
+        ("aarch64", "arm64-v8a", True),
+        ("aarch64", "x86_64", False),
+    ],
+)
+def test_abi_compatibility_helper_matches_emulator_35_3_target_mapping(
+    host_arch: str,
+    abi: str,
+    expected: bool,
+) -> None:
+    """Emulator 35.3 target mapping rejects cross-family and unsupported ABIs at every API level."""
+    assert android_mod._is_abi_compatible_with_host(abi, host_arch) is expected
+
+
+@pytest.mark.parametrize("api_level", ["android-27", "android-35"])
+@pytest.mark.parametrize("bad_abi", ["arm64-v8a", "armeabi-v7a"])
+def test_older_and_modern_arm_images_rejected_on_x86_64_before_popen(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    api_level: str,
+    bad_abi: str,
+) -> None:
+    """Reject arm64-v8a/armeabi-v7a on x86_64 at API 27 and 35; preserve attached & x86_64."""
+    paths = SimboxPaths(home=tmp_path / "simbox")
+    kvm_dev = tmp_path / "kvm"
+    kvm_dev.touch()
+    avd_home = tmp_path / "avd-home"
+    avd_home.mkdir()
+    monkeypatch.setenv("ANDROID_AVD_HOME", str(avd_home))
+
+    attached_flag = tmp_path / "arm_attached.flag"
+    spawned_flag = tmp_path / "emu_spawned.json"
+
+    sdk = tmp_path / "sdk"
+    _make_sdk_layout(
+        sdk,
+        with_avdmanager=False,
+        emulator_script=f"""
+            import json, os, pathlib, sys, time
+            if "-accel-check" in sys.argv:
+                print("accel:\\n0\\nKVM (version 12) is installed and usable.\\naccel")
+                sys.exit(0)
+            if "-list-avds" in sys.argv:
+                print("legacy-arm")
+                print("compat-x86")
+                sys.exit(0)
+            avd = sys.argv[sys.argv.index("-avd") + 1]
+            tmp_f = pathlib.Path({str(spawned_flag)!r} + f".{{os.getpid()}}.tmp")
+            tmp_f.write_text(json.dumps({{"avd": avd}}), encoding="utf-8")
+            os.replace(tmp_f, {str(spawned_flag)!r})
+            time.sleep(30.0)
+        """,
+        adb_script=f"""
+            import json, pathlib, sys
+            args = sys.argv[1:]
+            attached_arm = pathlib.Path({str(attached_flag)!r}).exists()
+            spawned = pathlib.Path({str(spawned_flag)!r}).exists()
+            if args == ["devices", "-l"]:
+                print("List of devices attached")
+                if attached_arm or spawned:
+                    print("emulator-5554          device transport_id:1")
+                sys.exit(0)
+            if args == ["-s", "emulator-5554", "emu", "avd", "name"]:
+                if attached_arm:
+                    print("legacy-arm\\nOK")
+                else:
+                    meta = json.loads(pathlib.Path({str(spawned_flag)!r}).read_text())
+                    print(meta["avd"] + "\\nOK")
+                sys.exit(0)
+            if args == ["-s", "emulator-5554", "shell", "getprop", "sys.boot_completed"]:
+                print("1")
+                sys.exit(0)
+            sys.exit(1)
+        """,
+        system_images=((api_level, "google_apis", bad_abi),),
+    )
+
+    (avd_home / "legacy-arm.ini").write_text(f"target={api_level}\n", encoding="utf-8")
+    arm_dir = avd_home / "legacy-arm.avd"
+    arm_dir.mkdir()
+    (arm_dir / "config.ini").write_text(
+        f"hw.device.name=pixel_8\nimage.sysdir.1=system-images/{api_level}/google_apis/{bad_abi}/\n",
+        encoding="utf-8",
+    )
+
+    driver = AndroidDriver(
+        paths=paths,
+        sdk_root=sdk,
+        kvm_device=kvm_dev,
+        boot_timeout=10.0,
+        poll_interval=0.05,
+    )
+
+    # 1. Probe must NOT advertise the incompatible ARM image at API 27 or API 35
+    manifest_arm_only = driver.probe_capabilities()
+    assert manifest_arm_only.status is NodeStatus.DEGRADED
+    assert manifest_arm_only.supported_steps == ()
+    assert manifest_arm_only.supported_runtimes == ()
+
+    # 2. ensure_device and direct cold boot_device reject before Popen
+    ensure_arm = driver.ensure_device(
+        DeviceSpec(name="legacy-arm", platform="android", preset="pixel_8", runtime=api_level)
+    )
+    assert ensure_arm.ok is False
+    assert ensure_arm.data["conflict_field"] == "abi"
+
+    cold_arm = driver.boot_device("legacy-arm")
+    assert cold_arm.ok is False
+    assert cold_arm.data["conflict_field"] == "abi"
+    assert cold_arm.data["did_transition"] is False
+    assert not spawned_flag.exists()
+
+    # 3. Already-attached ARM emulator still takes the no-spawn already_running path
+    attached_flag.write_text("1", encoding="utf-8")
+    live_arm = driver.boot_device("legacy-arm")
+    assert live_arm.ok is True, live_arm.detail
+    assert live_arm.data["lifecycle_transition"] == "already_running"
+    assert not spawned_flag.exists()
+    attached_flag.unlink()
+
+    # 4. Inverse control: compatible x86_64 image at the same API level probes and boots cleanly
+    _make_complete_system_image(sdk, api_level, "google_apis", "x86_64")
+    (avd_home / "compat-x86.ini").write_text(f"target={api_level}\n", encoding="utf-8")
+    x86_dir = avd_home / "compat-x86.avd"
+    x86_dir.mkdir()
+    (x86_dir / "config.ini").write_text(
+        f"hw.device.name=pixel_8\nimage.sysdir.1=system-images/{api_level}/google_apis/x86_64/\n",
+        encoding="utf-8",
+    )
+
+    manifest_ok = driver.probe_capabilities()
+    assert manifest_ok.status is NodeStatus.READY
+    assert StepKind.BOOT in manifest_ok.supported_steps
+    assert f"system-images;{api_level};google_apis;x86_64" in manifest_ok.supported_runtimes
+    assert f"system-images;{api_level};google_apis;{bad_abi}" not in manifest_ok.supported_runtimes
+
+    boot_x86 = driver.boot_device("compat-x86")
+    pid = boot_x86.data.get("pid")
+    try:
+        assert boot_x86.ok is True, boot_x86.detail
+        assert boot_x86.data["did_transition"] is True
+        assert spawned_flag.exists()
+    finally:
+        if isinstance(pid, int):
+            with contextlib.suppress(OSError):
+                os.killpg(pid, signal.SIGKILL)
+
+
+def test_boot_device_dry_run_clears_only_own_latest_transition(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Dry-run clears last_boot_transition when isolated, but never clobbers a concurrent boot."""
+    driver = AndroidDriver(paths=SimboxPaths(home=tmp_path / "simbox"))
+
+    # 1. Isolated dry run clears any stale previous last_boot_transition
+    driver.last_boot_transition = {"device": "stale", "did_transition": True}
+    isolated = driver.boot_device("pixel-dry", dry_run=True)
+    assert isolated.ok is True
+    assert driver.last_boot_transition is None
+    assert driver.get_boot_transition() is None
+    isolated_op = isolated.data["boot_op_id"]
+    assert isolated_op not in driver._active_boot_transitions
+    assert driver.get_boot_transition(isolated_op) is not None
+
+    # 2. If a concurrent real boot begins before dry-run finishes, dry-run MUST NOT clear it
+    real_finish = driver._finish_boot_transition
+    interleaved_op = "real-boot-op-1"
+    injected = [False]
+
+    def _finish_with_interleaved_real_boot(
+        op_id: str,
+        *,
+        clear_latest_if_owner: bool = False,
+    ) -> dict[str, Any]:
+        if clear_latest_if_owner and not injected[0]:
+            injected[0] = True
+            driver._begin_boot_transition(interleaved_op, "pixel-real")
+            driver._update_boot_transition(
+                interleaved_op,
+                prior_state="stopped",
+                attempted=True,
+                did_transition=True,
+            )
+        return real_finish(op_id, clear_latest_if_owner=clear_latest_if_owner)
+
+    monkeypatch.setattr(driver, "_finish_boot_transition", _finish_with_interleaved_real_boot)
+    dry_res = driver.boot_device("pixel-dry", dry_run=True)
+    assert dry_res.ok is True
+    assert injected[0] is True
+
+    # Real boot's latest transition and subsequent updates remain completely intact
+    latest = driver.last_boot_transition
+    assert latest is not None
+    assert latest["op_id"] == interleaved_op
+    assert latest["device"] == "pixel-real"
+    assert latest["did_transition"] is True
+    assert driver.get_boot_transition() == latest
+
+    driver._update_boot_transition(interleaved_op, serial="emulator-5554")
+    updated = driver.last_boot_transition
+    assert updated is not None
+    assert updated["serial"] == "emulator-5554"
+    driver._finish_boot_transition(interleaved_op)
+
+
+def test_boot_device_popen_failure_clears_attempted_and_avoids_false_ownership(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Confirmed Popen failure leaves attempted=False so created_by_ensure never claims start."""
+    driver = AndroidDriver(paths=SimboxPaths(home=tmp_path / "simbox"))
+    tools = android_mod._AndroidTools(tmp_path / "adb", tmp_path / "emulator", None, ())
+    monkeypatch.setattr(driver, "_discover_tools", lambda: tools)
+    monkeypatch.setattr(driver, "_list_avds", lambda *_a, **_kw: ["pixel-vanish"])
+    monkeypatch.setattr(driver, "_resolve_boot_launch_context", lambda *_a, **_kw: (None, None))
+    monkeypatch.setattr(driver, "_resolve_avd_serial_map", lambda *_a, **_kw: ({}, []))
+
+    def _missing_binary(*_a: Any, **_kw: Any) -> Any:
+        raise FileNotFoundError("emulator binary disappeared after discovery")
+
+    monkeypatch.setattr(android_mod.subprocess, "Popen", _missing_binary)
+    res = driver.boot_device("pixel-vanish", gpu_mode="host")
+
+    assert res.ok is False
+    assert res.data["did_transition"] is False
+    assert res.data["partial_boot"] is False
+    bt = res.data["boot_transition"]
+    assert bt["attempted"] is False
+    assert bt["did_transition"] is False
+    assert res.data["boot_op_id"] not in driver._active_boot_transitions
+    assert reconcile_boot_ownership(
+        driver,
+        boot_res=res,
+        boot_exc=None,
+        created_by_ensure=True,
+    ) == (False, False, False, False)
+
+    # Inverse control: once Popen returns a child, a post-spawn OSError keeps attempted=True
+    class _StuckChild:
+        pid = None
+
+        def poll(self) -> None:
+            return None
+
+        def terminate(self) -> None:
+            pass
+
+        def kill(self) -> None:
+            pass
+
+        def wait(self, timeout: float | None = None) -> None:
+            raise subprocess.TimeoutExpired("fake child", timeout or 0.0)
+
+    def _fail_post_spawn(*_a: Any, **kw: Any) -> tuple[dict[str, list[Any]], list[Any]]:
+        if "deadline" in kw:
+            raise OSError("post-spawn I/O failure")
+        return {}, []
+
+    monkeypatch.setattr(android_mod.subprocess, "Popen", lambda *_a, **_kw: _StuckChild())
+    monkeypatch.setattr(driver, "_resolve_avd_serial_map", _fail_post_spawn)
+    post_res = driver.boot_device("pixel-vanish", gpu_mode="host")
+    assert post_res.ok is False
+    assert post_res.data["boot_transition"]["attempted"] is True
+    assert post_res.data["boot_transition"]["did_transition"] is True
+    assert post_res.data["boot_transition"]["cleanup_succeeded"] is False
+    assert reconcile_boot_ownership(
+        driver,
+        boot_res=post_res,
+        boot_exc=None,
+        created_by_ensure=True,
+    ) == (True, False, False, False)
+
+
+@pytest.mark.parametrize("trigger", ["oserror", "keyboard_interrupt"])
+@pytest.mark.parametrize("cancel_during_cleanup", [False, True])
+@pytest.mark.parametrize("interleave", [False, True])
+def test_boot_device_cleanup_cancellation_and_interleaving_retains_scoped_context(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    trigger: str,
+    cancel_during_cleanup: bool,
+    interleave: bool,
+) -> None:
+    """Cleanup cancellation never leaks active ops, runs once, and preserves scoped ownership."""
+    driver = AndroidDriver(paths=SimboxPaths(home=tmp_path / "simbox"))
+    tools = android_mod._AndroidTools(tmp_path / "adb", tmp_path / "emulator", None, ())
+    monkeypatch.setattr(driver, "_discover_tools", lambda: tools)
+    monkeypatch.setattr(driver, "_list_avds", lambda *_a, **_kw: ["pixel-a"])
+    monkeypatch.setattr(driver, "_resolve_boot_launch_context", lambda *_a, **_kw: (None, None))
+    state: dict[str, str] = {}
+
+    def _inventory(*_a: Any, **kw: Any) -> tuple[dict[str, list[Any]], list[Any]]:
+        if "deadline" in kw:
+            record = driver.last_boot_transition
+            assert record is not None
+            assert record["device"] == "pixel-a" and record["did_transition"] is True
+            state["a"] = str(record["op_id"])
+            if trigger == "keyboard_interrupt":
+                raise KeyboardInterrupt("cancel during boot poll")
+            raise OSError("host I/O error after spawn")
+        return {}, []
+
+    monkeypatch.setattr(driver, "_resolve_avd_serial_map", _inventory)
+
+    class _PendingChild:
+        pid = None
+        waits = 0
+
+        def poll(self) -> None:
+            return None
+
+        def terminate(self) -> None:
+            pass
+
+        def kill(self) -> None:
+            pass
+
+        def wait(self, timeout: float | None = None) -> None:
+            self.waits += 1
+            if self.waits == 1:
+                if interleave:
+                    with pytest.raises(FabricError):
+                        driver.boot_device("pixel-b", gpu_mode="invalid-gpu")
+                    latest = driver.last_boot_transition
+                    assert latest is not None and latest["device"] == "pixel-b"
+                if cancel_during_cleanup:
+                    raise KeyboardInterrupt("cancel pending cleanup")
+            raise subprocess.TimeoutExpired("fake child", timeout or 0.0)
+
+    child = _PendingChild()
+    monkeypatch.setattr(android_mod.subprocess, "Popen", lambda *_a, **_kw: child)
+    monkeypatch.setattr(android_mod.os, "killpg", lambda *_: pytest.fail("no real signals"))
+
+    result = None
+    err: KeyboardInterrupt | None = None
+    try:
+        result = driver.boot_device("pixel-a", gpu_mode="host")
+    except KeyboardInterrupt as exc:
+        err = exc
+
+    expect_exc = trigger == "keyboard_interrupt" or cancel_during_cleanup
+    assert (err is not None) is expect_exc
+    assert child.waits == 2
+    op_a = state["a"]
+    assert op_a not in driver._active_boot_transitions
+    rec_a = driver.get_boot_transition(op_a)
+    assert rec_a is not None
+    assert rec_a["did_transition"] is True
+    assert rec_a["attempted"] is True
+    assert rec_a["cleanup_attempted"] is True
+    assert rec_a["cleanup_succeeded"] is False
+    assert reconcile_boot_ownership(
+        driver,
+        boot_res=result,
+        boot_exc=err,
+        created_by_ensure=False,
+    ) == (True, False, False, False)
+    if err is not None:
+        assert getattr(err, "boot_op_id", None) == op_a
+        err_bt = getattr(err, "boot_transition", None)
+        assert isinstance(err_bt, dict)
+        assert err_bt["device"] == "pixel-a"
+        assert err_bt["cleanup_succeeded"] is False
+
+
+def test_boot_device_true_concurrent_active_boots_isolate_cleanup_and_exceptions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two genuinely simultaneous active boots keep cleanup and exception state isolated."""
+    driver = AndroidDriver(
+        paths=SimboxPaths(home=tmp_path / "simbox"),
+        boot_timeout=10.0,
+        poll_interval=0.02,
+    )
+    tools = android_mod._AndroidTools(tmp_path / "adb", tmp_path / "emulator", None, ())
+    monkeypatch.setattr(driver, "_discover_tools", lambda: tools)
+    monkeypatch.setattr(driver, "_list_avds", lambda *_a, **_kw: ["pixel-a", "pixel-b"])
+    monkeypatch.setattr(driver, "_resolve_boot_launch_context", lambda *_a, **_kw: (None, None))
+
+    a_spawned = threading.Event()
+    b_active_with_a = threading.Event()
+    release_a = threading.Event()
+
+    class _FakeChild:
+        def __init__(self, avd_name: str) -> None:
+            self.avd_name = avd_name
+            self.pid = None
+            self.terminated = False
+            self.killed = False
+            self._exited = False
+
+        def poll(self) -> int | None:
+            return 0 if self._exited else None
+
+        def terminate(self) -> None:
+            self.terminated = True
+            self._exited = True
+
+        def kill(self) -> None:
+            self.killed = True
+            self._exited = True
+
+        def wait(self, timeout: float | None = None) -> int:
+            _ = timeout
+            return 0
+
+    children: dict[str, _FakeChild] = {}
+    b_ready = threading.Event()
+    active_snapshot_count = [0]
+
+    def _fake_popen(cmd: list[str], **_kw: Any) -> _FakeChild:
+        avd_name = cmd[cmd.index("-avd") + 1]
+        child = _FakeChild(avd_name)
+        children[avd_name] = child
+        if avd_name == "pixel-b":
+            b_ready.set()
+        return child
+
+    def _fake_inventory(*_a: Any, **kw: Any) -> tuple[dict[str, list[Any]], list[Any]]:
+        is_poll = "deadline" in kw
+        if is_poll:
+            if threading.current_thread().name == "boot-a":
+                a_spawned.set()
+                assert release_a.wait(timeout=5.0), "timed out waiting to resume boot-a"
+                raise KeyboardInterrupt("cancel boot-a while boot-b ran")
+            with driver._boot_transition_lock:
+                active_snapshot_count[0] = len(driver._active_boot_transitions)
+            b_active_with_a.set()
+            if b_ready.is_set():
+                return (
+                    {
+                        "pixel-b": [
+                            android_mod._AdbDevice(
+                                serial="emulator-5554",
+                                adb_state="device",
+                                properties={"transport_id": "1"},
+                            )
+                        ]
+                    },
+                    [],
+                )
+        return {}, []
+
+    monkeypatch.setattr(android_mod.subprocess, "Popen", _fake_popen)
+    monkeypatch.setattr(driver, "_resolve_avd_serial_map", _fake_inventory)
+    monkeypatch.setattr(driver, "_is_boot_completed", lambda *_a, **_kw: True)
+    monkeypatch.setattr(driver, "_query_emulator_avd_name", lambda *_a, **_kw: "pixel-b")
+    monkeypatch.setattr(
+        driver,
+        "_verify_serial_attachment",
+        lambda *_a, **_kw: ("matched", "1"),
+    )
+
+    exc_a_holder: list[BaseException] = []
+    res_b_holder: list[Any] = []
+
+    def _run_a() -> None:
+        try:
+            driver.boot_device("pixel-a", gpu_mode="host")
+        except BaseException as exc:
+            exc_a_holder.append(exc)
+
+    def _run_b() -> None:
+        res_b_holder.append(driver.boot_device("pixel-b", gpu_mode="host"))
+
+    thread_a = threading.Thread(target=_run_a, name="boot-a")
+    thread_b = threading.Thread(target=_run_b, name="boot-b")
+    try:
+        thread_a.start()
+        assert a_spawned.wait(timeout=5.0), "boot-a did not reach post-spawn pause"
+
+        thread_b.start()
+        assert b_active_with_a.wait(timeout=5.0), "boot-b did not run while boot-a was active"
+        thread_b.join(timeout=5.0)
+        assert not thread_b.is_alive()
+
+        release_a.set()
+        thread_a.join(timeout=5.0)
+        assert not thread_a.is_alive()
+    finally:
+        release_a.set()
+        if thread_a.is_alive():
+            thread_a.join(timeout=5.0)
+        if thread_b.is_alive():
+            thread_b.join(timeout=5.0)
+
+    assert active_snapshot_count[0] == 2
+    assert not driver._active_boot_transitions
+
+    assert len(res_b_holder) == 1
+    res_b = res_b_holder[0]
+    assert res_b.ok is True, res_b.detail
+    op_b = res_b.data["boot_op_id"]
+
+    assert len(exc_a_holder) == 1
+    exc_a = exc_a_holder[0]
+    assert isinstance(exc_a, KeyboardInterrupt)
+    op_a = getattr(exc_a, "boot_op_id", None)
+    assert isinstance(op_a, str) and op_a != op_b
+
+    # Only pixel-a's child was cleaned up; pixel-b's child was untouched
+    assert children["pixel-a"].terminated is True
+    assert children["pixel-b"].terminated is False
+    assert children["pixel-b"].killed is False
+
+    # Scoped ledgers and reconciliation stay strictly isolated between A and B
+    rec_a = driver.get_boot_transition(op_a)
+    rec_b = driver.get_boot_transition(op_b)
+    assert rec_a is not None
+    assert rec_b is not None
+    assert rec_a["device"] == "pixel-a"
+    assert rec_a["partial_boot"] is True
+    assert rec_a["cleanup_attempted"] is True
+    assert rec_a["cleanup_succeeded"] is True
+    assert rec_b["device"] == "pixel-b"
+    assert rec_b["partial_boot"] is False
+    assert rec_b["cleanup_attempted"] is False
+    assert rec_b["did_transition"] is True
+    assert reconcile_boot_ownership(
+        driver, boot_res=None, boot_exc=exc_a, created_by_ensure=False
+    ) == (False, False, False, False)
+    assert reconcile_boot_ownership(
+        driver, boot_res=res_b, boot_exc=None, created_by_ensure=False
+    ) == (True, False, False, False)
