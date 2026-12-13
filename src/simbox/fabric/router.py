@@ -77,7 +77,7 @@ _ANDROID_API_RE = re.compile(
 )
 _BARE_ANDROID_API_RE = re.compile(r"^([0-9]{1,3}(?:\.[0-9]{1,2})?)\Z", re.ASCII)
 _TART_MACOS_VERSION_CANDIDATE_RE = re.compile(
-    r"(?<![A-Za-z0-9])macos([-_.]*)(v?[0-9]+(?:\.+[0-9]+)*)",
+    r"(?<![A-Za-z0-9])macos([-_.]*)(v?[0-9]+(?:[-_.]+[0-9]+)*)",
     re.ASCII | re.IGNORECASE,
 )
 _TART_MACOS_SUPPORTED_VERSION_RE = re.compile(

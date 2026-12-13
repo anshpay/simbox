@@ -1707,6 +1707,20 @@ class TestSlice4ARoutingInvariants:
         )
         assert extract_tart_source_runtimes("registry.example/team/macos-15-base:macos-v26.2") == ()
         assert extract_tart_source_runtimes("registry.example/team/macos-15-base:macos--26.2") == ()
+        assert (
+            extract_tart_source_runtimes("registry.example/team/macos-26.2-base:macos-26-3") == ()
+        )
+        assert (
+            extract_tart_source_runtimes("registry.example/team/macos-26.2-base:macos-26_3") == ()
+        )
+        assert (
+            extract_tart_source_runtimes("registry.example/team/macos-26.2-base:macos-26.2-3") == ()
+        )
+        assert not tart_source_satisfies_runtime(
+            "registry.example/team/macos-26.2-base:macos-26-3",
+            "macos-26.2",
+            fresh_tart.supported_runtimes,
+        )
         assert not tart_source_satisfies_runtime(
             "registry.example/team/macos-15-base:macos-26.2.1.2.3",
             "macos-15",

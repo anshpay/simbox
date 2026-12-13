@@ -1416,12 +1416,21 @@ def _evaluate_sysdir_candidates_for_root(
                 has_existing_dir=True,
             )
         winner = boot_winners[0][1]
-        selected_root = sdk_root if winner.sysdir_rel is not None else None
+        uses_relative_winner = any(
+            (cand.configured_path is not None and not cand.configured_path.is_absolute())
+            or cand.sysdir_rel is not None
+            for _, cand in boot_winners
+        )
+        winner_sysdir_rel = next(
+            (cand.sysdir_rel for _, cand in boot_winners if cand.sysdir_rel is not None),
+            winner.sysdir_rel,
+        )
+        selected_root = sdk_root if uses_relative_winner else None
         return _SysdirRootEvaluation(
             sdk_root=selected_root,
             runtime=winner.runtime,
             package_id=winner.package_id,
-            sysdir_rel=winner.sysdir_rel,
+            sysdir_rel=winner_sysdir_rel,
             unverified=False,
             has_boot_files=True,
             has_complete_boot_files=True,
@@ -1430,7 +1439,10 @@ def _evaluate_sysdir_candidates_for_root(
 
     for cand, resolved_dir in resolved_entries:
         if resolved_dir is not None and cand.runtime is not None:
-            selected_root = sdk_root if cand.sysdir_rel is not None else None
+            uses_relative_cand = (
+                cand.configured_path is not None and not cand.configured_path.is_absolute()
+            ) or cand.sysdir_rel is not None
+            selected_root = sdk_root if uses_relative_cand else None
             return _SysdirRootEvaluation(
                 sdk_root=selected_root,
                 runtime=cand.runtime,
@@ -1521,11 +1533,16 @@ def _extract_sysdir_metadata(
             api_tok = sys_match.group(1)
             if _is_valid_android_runtime_token(api_tok):
                 runtime = _normalize_android_runtime_request(api_tok) or api_tok.lower()
+                sysdir_rel_rt = (
+                    configured_path.as_posix()
+                    if (configured_path is not None and not configured_path.is_absolute())
+                    else None
+                )
                 candidates.append(
                     _SysdirCandidate(
                         runtime=runtime,
                         package_id=None,
-                        sysdir_rel=None,
+                        sysdir_rel=sysdir_rel_rt,
                         configured_path=configured_path,
                     )
                 )
@@ -3182,6 +3199,7 @@ class AndroidDriver:
             env_snapshot = self._build_env(sdk_root=primary_sdk_root)
             runnable_avds: list[str] = []
             incompatible_avds: list[tuple[str, str]] = []
+            unverified_avds: list[str] = []
             for avd in avds:
                 _check_deadline(clean_deadline)
                 avd_meta, _avd_identity, _avd_recorded_root = self._resolve_avd_metadata_and_root(
@@ -3189,6 +3207,9 @@ class AndroidDriver:
                     env=env_snapshot,
                     discovered_roots=tools.sdk_roots,
                 )
+                if avd_meta.runtime_unverified:
+                    unverified_avds.append(avd)
+                    continue
                 avd_pkg = avd_meta.package_id
                 if avd_pkg is not None:
                     parsed_pkg = _parse_system_image_package_id(avd_pkg)
@@ -3213,6 +3234,14 @@ class AndroidDriver:
                     sanitize_warning(
                         f"Ignoring existing Android AVD(s) incompatible with host architecture "
                         f"{host_arch!r}: {bad_desc}."
+                    )
+                )
+            if unverified_avds:
+                unver_desc = ", ".join(unverified_avds[:4])
+                warnings.append(
+                    sanitize_warning(
+                        "Ignoring existing Android AVD(s) with incomplete, conflicting, or "
+                        f"unidentified boot files: {unver_desc}."
                     )
                 )
 

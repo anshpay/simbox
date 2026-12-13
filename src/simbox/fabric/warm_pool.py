@@ -231,6 +231,7 @@ def _merge_aliases(
     max_items: int | None = _MAX_ALIASES_PER_SLOT,
     preferred_uuid: str | None = None,
     strict_priority_limit: bool = True,
+    prune_other_uuids: bool = False,
 ) -> tuple[str, ...]:
     merged: list[str] = []
     seen: set[str] = set()
@@ -260,6 +261,20 @@ def _merge_aliases(
             if key not in seen:
                 seen.add(key)
                 merged.append(cleaned)
+    norm_pref = _extract_uuid(preferred_uuid) if preferred_uuid else None
+    if (
+        prune_other_uuids
+        and norm_pref is not None
+        and backend is not BackendKind.ANDROID
+        and any(_extract_uuid(val) == norm_pref for val in merged)
+    ):
+        merged = [
+            val
+            for val in merged
+            if (primary_key is not None and _normalize_alias_key(val) == primary_key)
+            or not _is_uuid(val)
+            or _extract_uuid(val) == norm_pref
+        ]
     if max_items is None or len(merged) <= max_items:
         return tuple(merged)
 
@@ -449,6 +464,7 @@ class WarmPoolSlot:
     revision: int = 0
     lease_generation: int = 0
     aliases: tuple[str, ...] = ()
+    identity_unresolved: bool = False
 
     def __post_init__(self) -> None:
         _validate_backend(self.backend)
@@ -495,6 +511,7 @@ class WarmPoolSlot:
             _validate_alias(alias, f"aliases[{idx}]")
         _validate_iso_timestamp(self.updated_at, "updated_at")
         _validate_optional_detail(self.last_error, "last_error")
+        _validate_bool(self.identity_unresolved, "identity_unresolved")
 
     def is_lease_expired(self, *, now: datetime | None = None) -> bool:
         """Return True if ``lease_expires_at`` is set and at or before ``now``."""
@@ -559,6 +576,7 @@ class WarmPoolSlot:
             "revision": self.revision,
             "lease_generation": self.lease_generation,
             "aliases": list(self.aliases),
+            "identity_unresolved": self.identity_unresolved,
             "updated_at": self.updated_at,
             "last_error": self.last_error,
         }
@@ -605,6 +623,10 @@ class WarmPoolSlot:
                 data.get("lease_generation", 0), "lease_generation"
             ),
             aliases=tuple(raw_aliases),
+            identity_unresolved=_validate_bool(
+                data.get("identity_unresolved", False),
+                "identity_unresolved",
+            ),
         )
 
 
@@ -2897,6 +2919,7 @@ def _evaluate_warm_or_acquire_locked(
         )
         > _MAX_ALIASES_PER_SLOT
     )
+    slot_has_unresolved_identity = any(s.identity_unresolved for s in matched_slots)
     merged_persistent = _merge_aliases(
         persistent_aliases,
         *(
@@ -2909,6 +2932,7 @@ def _evaluate_warm_or_acquire_locked(
         exclude_keys=ambiguous_names,
         preferred_uuid=target_uuid,
         strict_priority_limit=not defer_priority_error,
+        prune_other_uuids=(slot_has_unresolved_identity and target_uuid is not None),
     )
 
     # 1. Reject if ANY alias-matched slot currently has a live in-flight operation.
@@ -3042,9 +3066,10 @@ def _evaluate_warm_or_acquire_locked(
         if simlock_err and simlock_res is not None:
             return simlock_res, primary_slot, merged_persistent, merged_guard
 
-        # CodeRabbit 2119 + Astra #6 + R3 #4: Defer fast-path grant/renewal if this alias-capable
-        # slot lacks aliases or active foreign simlocks / other backend slots exist, OR for Android
-        # when an active foreign simlock targets a live transient serial (emulator-*).
+        # CodeRabbit 2119 + Astra #6 + R3 #4 + R8 #5: Defer fast-path grant/renewal if this
+        # alias-capable slot lacks aliases, has unresolved post-boot overflow identity, or active
+        # foreign simlocks / other backend slots exist, OR for Android when an active foreign
+        # simlock targets a live transient serial (emulator-*).
         needs_inventory_before_grant = False
         if not allow_fast_grant and has_driver:
             if clean_backend in _ALIAS_CAPABLE_BACKENDS:
@@ -3062,13 +3087,60 @@ def _evaluate_warm_or_acquire_locked(
                     or is_legacy_empty
                     or has_other_backend_slots
                     or priority_overflow
+                    or slot_has_unresolved_identity
                 ):
                     needs_inventory_before_grant = True
-            elif clean_backend is BackendKind.ANDROID and any(
-                lease.owner != clean_owner and _simlock_resource_is_android_serial(lease.resource)
-                for lease in all_active_simlocks
-            ):
+            elif (
+                clean_backend is BackendKind.ANDROID
+                and any(
+                    lease.owner != clean_owner
+                    and _simlock_resource_is_android_serial(lease.resource)
+                    for lease in all_active_simlocks
+                )
+            ) or slot_has_unresolved_identity:
                 needs_inventory_before_grant = True
+
+        # CodeRabbit R8 #5: Never grant a cached lease on a row whose post-boot alias overflow
+        # left its identity unresolved until live inventory (or a fresh cold boot) establishes a
+        # unique verified UUID!
+        if slot_has_unresolved_identity and (
+            (allow_fast_grant and target_uuid is None) or not has_driver
+        ):
+            unresolved_slot = next(
+                (s for s in matched_slots if s.identity_unresolved),
+                primary_slot,
+            )
+            if unresolved_slot is not None and (
+                unresolved_slot.state == "warm" or not clean_auto_warm or not has_driver
+            ):
+                warn = sanitize_warning(
+                    f"Slot {unresolved_slot.slot_id!r} has unresolved alias overflow identity "
+                    "and cannot be leased until live inventory establishes its canonical UUID."
+                )
+                return (
+                    WarmPoolActionResult(
+                        ok=False,
+                        action=action,
+                        slot_id=unresolved_slot.slot_id,
+                        device_name=unresolved_slot.device_name,
+                        backend=clean_backend,
+                        state=unresolved_slot.state,
+                        previous_state=unresolved_slot.state,
+                        transition="identity_unresolved",
+                        detail=sanitize_detail(
+                            f"Refusing to lease {unresolved_slot.slot_id!r}: prior post-boot "
+                            "alias overflow left device identity unresolved; resolve live "
+                            "inventory identity before retrying."
+                        ),
+                        slot=unresolved_slot,
+                        duration_ms=_duration_ms(started),
+                        warnings=(warn,),
+                        data={"identity_unresolved": True},
+                    ),
+                    unresolved_slot,
+                    merged_persistent,
+                    merged_guard,
+                )
 
         # CodeRabbit R5 #4 & R6 #1: Apply the live-state check to BOTH reentrant renewals AND
         # new warm-slot grants so a Shutdown/stopped device is never renewed or leased as warm!
@@ -3080,7 +3152,16 @@ def _evaluate_warm_or_acquire_locked(
                 None
                 if live_confirms_not_warm
                 else next(
-                    (s for s in renewable_slots if s.state in {"leased", "warm"}),
+                    (
+                        s
+                        for s in renewable_slots
+                        if s.state in {"leased", "warm"}
+                        and (
+                            not s.identity_unresolved
+                            or target_uuid is not None
+                            or not allow_fast_grant
+                        )
+                    ),
                     None,
                 )
             )
@@ -3101,6 +3182,9 @@ def _evaluate_warm_or_acquire_locked(
                     revision=renew_slot.revision + 1,
                     lease_generation=renew_slot.lease_generation + 1,
                     aliases=merged_persistent,
+                    identity_unresolved=(
+                        False if target_uuid is not None else renew_slot.identity_unresolved
+                    ),
                 )
                 if not clean_dry_run:
                     _save_snapshot_locked(clean_paths, _upsert_slot(snapshot, renewed))
@@ -3212,6 +3296,7 @@ def _evaluate_warm_or_acquire_locked(
                     revision=warm_slot.revision + 1,
                     lease_generation=warm_slot.lease_generation + 1,
                     aliases=merged_persistent,
+                    identity_unresolved=False,
                 )
                 if not clean_dry_run:
                     _save_snapshot_locked(clean_paths, _upsert_slot(snapshot, leased_slot))
@@ -3691,6 +3776,11 @@ def _warm_or_acquire_slot(
                 revision=(existing_slot.revision + 1) if existing_slot is not None else 1,
                 lease_generation=reserved_lease_generation,
                 aliases=final_persistent,
+                identity_unresolved=(
+                    existing_slot.identity_unresolved
+                    if existing_slot is not None and probe.canonical_uuid is None
+                    else False
+                ),
                 updated_at=utc_now_iso(),
                 last_error=None,
             )
@@ -3773,9 +3863,10 @@ def _warm_or_acquire_slot(
                     data={"pending_op_id": my_op_id},
                 )
 
-            # CodeRabbit R7 #3: Use a unique verified identity from the boot result to resolve
-            # post-boot alias overflow. If overflow still cannot establish one identity, clear
-            # the pending reservation without granting a lease or discarding stored aliases!
+            # CodeRabbit R7 #3 & R8 #5: Use a unique verified identity from the boot result to
+            # resolve post-boot alias overflow. If overflow still cannot establish one identity,
+            # clear the pending reservation without granting a lease or discarding stored aliases
+            # AND mark identity_unresolved=True so retries cannot fast-path lease it!
             resolved_post_uuid = (
                 probe.canonical_uuid
                 or cur_slot.canonical_uuid()
@@ -3790,6 +3881,9 @@ def _warm_or_acquire_slot(
                     preserve_primary=target_device_name,
                     exclude_keys=probe.ambiguous_names,
                     preferred_uuid=resolved_post_uuid,
+                    prune_other_uuids=(
+                        cur_slot.identity_unresolved and resolved_post_uuid is not None
+                    ),
                 )
             except FabricError as alias_exc:
                 merged_post_persistent = cur_slot.aliases
@@ -3805,6 +3899,11 @@ def _warm_or_acquire_slot(
             )
             cur_has_active_lease = cur_slot.is_actively_leased(now=check_now)
             lease_gen_unchanged = cur_slot.lease_generation == reserved_lease_generation
+            next_identity_unresolved = (
+                True
+                if alias_overflow_error is not None
+                else (False if resolved_post_uuid is not None else cur_slot.identity_unresolved)
+            )
 
             result_ok = ok
             result_transition = "acquired" if (action == "acquire" and ok) else warm_transition
@@ -3853,12 +3952,91 @@ def _warm_or_acquire_slot(
                 refusal_extra_data = {
                     "device_started": ok,
                     "alias_overflow": True,
+                    "identity_unresolved": True,
                     "warm_transition": warm_transition,
                 }
             elif ok and clean_owner is not None and clean_ttl is not None:
-                if not lease_gen_unchanged:
-                    # Another operation released or replaced the lease during driver I/O.
-                    if cur_has_active_lease and cur_slot.lease_owner != clean_owner:
+                # CodeRabbit R8 #5: If slot entered Phase 2 with unresolved overflow identity and
+                # boot still did not establish a unique verified UUID, refuse to grant a lease!
+                if next_identity_unresolved:
+                    (
+                        committed_state,
+                        committed_owner,
+                        committed_lease_id,
+                        committed_expires,
+                        committed_lease_gen,
+                    ) = _preserve_or_clear_lease()
+                    result_ok = False
+                    result_transition = "identity_unresolved"
+                    result_detail = sanitize_detail(
+                        f"Device {target_device_name!r} started ({warm_transition}), but its "
+                        "identity remains unresolved; reservation cleared without granting a lease."
+                    )
+                    result_warnings = (
+                        sanitize_warning(
+                            f"Slot {target_slot_id!r} still has unresolved identity after boot."
+                        ),
+                    )
+                    refusal_extra_data = {
+                        "device_started": True,
+                        "identity_unresolved": True,
+                        "warm_transition": warm_transition,
+                    }
+                else:
+                    # CodeRabbit R8 #6: Before EITHER commit branch grants a lease, recheck ALL
+                    # other warm-pool rows for an active lease or live reservation matching the
+                    # post-boot guard aliases / boot-verified UUID under warm_pool_lock!
+                    other_matching_slots = [
+                        s
+                        for s in _find_matching_slots(
+                            current_snapshot,
+                            clean_backend,
+                            merged_post_guard,
+                            target_uuid=resolved_post_uuid,
+                        )
+                        if s.slot_id != cur_slot.slot_id
+                    ]
+                    other_pending_conflict = next(
+                        (
+                            s
+                            for s in other_matching_slots
+                            if s.pending_op is not None and _is_pending_op_owner_alive(s)
+                        ),
+                        None,
+                    )
+                    other_lease_conflict = next(
+                        (s for s in other_matching_slots if s.is_actively_leased(now=check_now)),
+                        None,
+                    )
+                    if other_pending_conflict is not None:
+                        (
+                            committed_state,
+                            committed_owner,
+                            committed_lease_id,
+                            committed_expires,
+                            committed_lease_gen,
+                        ) = _preserve_or_clear_lease()
+                        result_ok = False
+                        result_transition = "busy"
+                        result_detail = sanitize_detail(
+                            f"Device {target_device_name!r} started ({warm_transition}), but "
+                            f"lease was refused because slot {other_pending_conflict.slot_id!r} "
+                            f"already holds an active {other_pending_conflict.pending_op!r} "
+                            "reservation."
+                        )
+                        result_warnings = (
+                            sanitize_warning(
+                                "Post-boot reservation conflict on "
+                                f"{other_pending_conflict.slot_id!r}."
+                            ),
+                        )
+                        refusal_extra_data = {
+                            "device_started": True,
+                            "conflicting_slot": other_pending_conflict.slot_id,
+                            "pending_op": other_pending_conflict.pending_op,
+                            "pending_op_id": other_pending_conflict.pending_op_id,
+                        }
+                    elif other_lease_conflict is not None:
                         (
                             committed_state,
                             committed_owner,
@@ -3869,60 +4047,136 @@ def _warm_or_acquire_slot(
                         result_ok = False
                         result_transition = "refused_leased"
                         result_detail = sanitize_detail(
-                            f"Cannot lease {target_device_name!r} to {clean_owner!r}: slot was "
-                            f"concurrently leased by {cur_slot.lease_owner!r} "
-                            f"(lease_id={cur_slot.lease_id})."
+                            f"Device {target_device_name!r} started ({warm_transition}), but "
+                            f"lease was refused because slot {other_lease_conflict.slot_id!r} "
+                            f"already holds an active lease "
+                            f"(owner={other_lease_conflict.lease_owner!r}, "
+                            f"lease_id={other_lease_conflict.lease_id!r})."
                         )
                         result_warnings = (
                             sanitize_warning(
-                                f"Slot {target_slot_id!r} was concurrently leased by "
-                                f"{cur_slot.lease_owner!r}."
+                                f"Post-boot lease conflict: {other_lease_conflict.slot_id!r} "
+                                f"is already leased by {other_lease_conflict.lease_owner!r}."
                             ),
                         )
-                    elif reserved_had_prior_lease:
-                        # CodeRabbit 1589 & 2399: Prior lease (with or without lease_id) was
-                        # released or replaced during warming: NEVER recreate or restore it!
-                        (
-                            committed_state,
-                            committed_owner,
-                            committed_lease_id,
-                            committed_expires,
-                            committed_lease_gen,
-                        ) = _preserve_or_clear_lease()
-                        result_ok = False
-                        result_transition = "lease_changed"
-                        result_detail = sanitize_detail(
-                            f"Device {target_device_name!r} warmed, but prior lease "
-                            f"({reserved_lease_id or clean_owner!r}) was concurrently released "
-                            "or replaced and was not restored."
-                        )
-                        result_warnings = (
-                            sanitize_warning(
-                                f"Prior lease on {target_slot_id!r} changed during warming "
-                                "and was not restored."
-                            ),
-                        )
-                    elif cur_has_active_lease and not clean_reentrant:
-                        (
-                            committed_state,
-                            committed_owner,
-                            committed_lease_id,
-                            committed_expires,
-                            committed_lease_gen,
-                        ) = _preserve_or_clear_lease()
-                        result_ok = False
-                        result_transition = "refused_leased"
-                        result_detail = sanitize_detail(
-                            f"Slot {target_slot_id!r} already acquired an active lease "
-                            f"({cur_slot.lease_id!r}) during warming."
-                        )
-                        result_warnings = (
-                            sanitize_warning(
-                                f"Slot {target_slot_id!r} was concurrently leased during warming."
-                            ),
-                        )
+                        refusal_extra_data = {
+                            "device_started": True,
+                            "conflicting_slot": other_lease_conflict.slot_id,
+                            "lease_owner": other_lease_conflict.lease_owner,
+                            "conflicting_lease_id": other_lease_conflict.lease_id,
+                        }
+                    elif not lease_gen_unchanged:
+                        # Another operation released or replaced the lease during driver I/O.
+                        if cur_has_active_lease and cur_slot.lease_owner != clean_owner:
+                            (
+                                committed_state,
+                                committed_owner,
+                                committed_lease_id,
+                                committed_expires,
+                                committed_lease_gen,
+                            ) = _preserve_or_clear_lease()
+                            result_ok = False
+                            result_transition = "refused_leased"
+                            result_detail = sanitize_detail(
+                                f"Cannot lease {target_device_name!r} to {clean_owner!r}: slot "
+                                f"was concurrently leased by {cur_slot.lease_owner!r} "
+                                f"(lease_id={cur_slot.lease_id})."
+                            )
+                            result_warnings = (
+                                sanitize_warning(
+                                    f"Slot {target_slot_id!r} was concurrently leased by "
+                                    f"{cur_slot.lease_owner!r}."
+                                ),
+                            )
+                        elif reserved_had_prior_lease:
+                            # CodeRabbit 1589 & 2399: Prior lease (with or without lease_id) was
+                            # released or replaced during warming: NEVER recreate or restore it!
+                            (
+                                committed_state,
+                                committed_owner,
+                                committed_lease_id,
+                                committed_expires,
+                                committed_lease_gen,
+                            ) = _preserve_or_clear_lease()
+                            result_ok = False
+                            result_transition = "lease_changed"
+                            result_detail = sanitize_detail(
+                                f"Device {target_device_name!r} warmed, but prior lease "
+                                f"({reserved_lease_id or clean_owner!r}) was concurrently "
+                                "released or replaced and was not restored."
+                            )
+                            result_warnings = (
+                                sanitize_warning(
+                                    f"Prior lease on {target_slot_id!r} changed during warming "
+                                    "and was not restored."
+                                ),
+                            )
+                        elif cur_has_active_lease and not clean_reentrant:
+                            (
+                                committed_state,
+                                committed_owner,
+                                committed_lease_id,
+                                committed_expires,
+                                committed_lease_gen,
+                            ) = _preserve_or_clear_lease()
+                            result_ok = False
+                            result_transition = "refused_leased"
+                            result_detail = sanitize_detail(
+                                f"Slot {target_slot_id!r} already acquired an active lease "
+                                f"({cur_slot.lease_id!r}) during warming."
+                            )
+                            result_warnings = (
+                                sanitize_warning(
+                                    f"Slot {target_slot_id!r} was concurrently leased during "
+                                    "warming."
+                                ),
+                            )
+                        else:
+                            # Concurrent release cleared an unrelated stale lease; re-check simlock.
+                            sl_err, sl_res = _check_simlock_for_owner(
+                                clean_paths,
+                                action=action,
+                                slot_id=target_slot_id,
+                                device_name=target_device_name,
+                                backend=clean_backend,
+                                owner=clean_owner,
+                                aliases=merged_post_guard,
+                                previous_state=previous_state,
+                                existing=cur_slot,
+                                now=check_now,
+                                started=started,
+                                extra_live_aliases=merged_post_live_ephemeral,
+                                snapshot=current_snapshot,
+                                target_uuid=resolved_post_uuid,
+                                ambiguous_names=probe.ambiguous_names,
+                            )
+                            if sl_err and sl_res is not None:
+                                (
+                                    committed_state,
+                                    committed_owner,
+                                    committed_lease_id,
+                                    committed_expires,
+                                    committed_lease_gen,
+                                ) = _preserve_or_clear_lease()
+                                result_ok = False
+                                result_transition = sl_res.transition
+                                result_detail = sl_res.detail
+                                result_warnings = sl_res.warnings
+                                refusal_extra_data = dict(sl_res.data)
+                            else:
+                                # Fresh clock AFTER final simlock check!
+                                grant_now = datetime.now(UTC)
+                                commit_updated_at = _format_utc_iso(grant_now)
+                                committed_state = "leased"
+                                committed_owner = clean_owner
+                                committed_lease_id = f"wpl-{secrets.token_hex(8)}"
+                                committed_expires = _format_utc_iso(
+                                    grant_now + timedelta(seconds=clean_ttl)
+                                )
+                                committed_lease_gen = cur_slot.lease_generation + 1
                     else:
-                        # Concurrent release cleared an unrelated stale lease; re-check simlock.
+                        # Lease generation unchanged during boot: re-verify simlock across ALL
+                        # aliases BEFORE sampling fresh grant_now for TTL!
                         sl_err, sl_res = _check_simlock_for_owner(
                             clean_paths,
                             action=action,
@@ -3941,6 +4195,7 @@ def _warm_or_acquire_slot(
                             ambiguous_names=probe.ambiguous_names,
                         )
                         if sl_err and sl_res is not None:
+                            # Astra P1 New #2: Preserve active pool lease on failed renewal!
                             (
                                 committed_state,
                                 committed_owner,
@@ -3954,70 +4209,25 @@ def _warm_or_acquire_slot(
                             result_warnings = sl_res.warnings
                             refusal_extra_data = dict(sl_res.data)
                         else:
-                            # Fresh clock AFTER final simlock check!
+                            # Astra P2 New #3 + CodeRabbit 2511: Sample fresh clock AFTER simlock!
                             grant_now = datetime.now(UTC)
                             commit_updated_at = _format_utc_iso(grant_now)
+                            reuse_id = (
+                                reserved_lease_id
+                                if (
+                                    reserved_lease_id is not None
+                                    and cur_slot.lease_id == reserved_lease_id
+                                    and cur_slot.lease_owner == clean_owner
+                                )
+                                else None
+                            )
                             committed_state = "leased"
                             committed_owner = clean_owner
-                            committed_lease_id = f"wpl-{secrets.token_hex(8)}"
+                            committed_lease_id = reuse_id or f"wpl-{secrets.token_hex(8)}"
                             committed_expires = _format_utc_iso(
                                 grant_now + timedelta(seconds=clean_ttl)
                             )
                             committed_lease_gen = cur_slot.lease_generation + 1
-                else:
-                    # Lease generation unchanged during boot: re-verify simlock across ALL
-                    # aliases BEFORE sampling fresh grant_now for TTL!
-                    sl_err, sl_res = _check_simlock_for_owner(
-                        clean_paths,
-                        action=action,
-                        slot_id=target_slot_id,
-                        device_name=target_device_name,
-                        backend=clean_backend,
-                        owner=clean_owner,
-                        aliases=merged_post_guard,
-                        previous_state=previous_state,
-                        existing=cur_slot,
-                        now=check_now,
-                        started=started,
-                        extra_live_aliases=merged_post_live_ephemeral,
-                        snapshot=current_snapshot,
-                        target_uuid=resolved_post_uuid,
-                        ambiguous_names=probe.ambiguous_names,
-                    )
-                    if sl_err and sl_res is not None:
-                        # Astra P1 New #2: Preserve existing active pool lease on failed renewal!
-                        (
-                            committed_state,
-                            committed_owner,
-                            committed_lease_id,
-                            committed_expires,
-                            committed_lease_gen,
-                        ) = _preserve_or_clear_lease()
-                        result_ok = False
-                        result_transition = sl_res.transition
-                        result_detail = sl_res.detail
-                        result_warnings = sl_res.warnings
-                        refusal_extra_data = dict(sl_res.data)
-                    else:
-                        # Astra P2 New #3 + CodeRabbit 2511: Sample fresh clock AFTER simlock read!
-                        grant_now = datetime.now(UTC)
-                        commit_updated_at = _format_utc_iso(grant_now)
-                        reuse_id = (
-                            reserved_lease_id
-                            if (
-                                reserved_lease_id is not None
-                                and cur_slot.lease_id == reserved_lease_id
-                                and cur_slot.lease_owner == clean_owner
-                            )
-                            else None
-                        )
-                        committed_state = "leased"
-                        committed_owner = clean_owner
-                        committed_lease_id = reuse_id or f"wpl-{secrets.token_hex(8)}"
-                        committed_expires = _format_utc_iso(
-                            grant_now + timedelta(seconds=clean_ttl)
-                        )
-                        committed_lease_gen = cur_slot.lease_generation + 1
             elif cur_has_active_lease:
                 committed_state = "leased" if (ok or previous_state == "leased") else final_state
                 committed_owner = cur_slot.lease_owner
@@ -4047,6 +4257,7 @@ def _warm_or_acquire_slot(
                 revision=cur_slot.revision + 1,
                 lease_generation=committed_lease_gen,
                 aliases=merged_post_persistent,
+                identity_unresolved=next_identity_unresolved,
                 updated_at=commit_updated_at,
                 last_error=(
                     result_detail
@@ -4795,6 +5006,11 @@ def cool_pool_device(
                 revision=(existing_slot.revision + 1) if existing_slot is not None else 1,
                 lease_generation=existing_slot.lease_generation if existing_slot is not None else 0,
                 aliases=final_persistent,
+                identity_unresolved=(
+                    existing_slot.identity_unresolved
+                    if existing_slot is not None and probe.canonical_uuid is None
+                    else False
+                ),
                 updated_at=utc_now_iso(),
                 last_error=None,
             )
@@ -4802,7 +5018,17 @@ def cool_pool_device(
             reserved = True
             _save_snapshot_locked(clean_paths, _upsert_slot(snapshot, pending_slot))
 
-        fallback_prev = previous_state if previous_state != "cooling" else "warm"
+        # CodeRabbit R8 #9: Never map an abandoned 'cooling' row back to 'warm' when live
+        # inventory reports it stopped/frozen/standby or unknown! Keep confirmed-running devices
+        # as 'warm'; keep unknown abandoned-cooling rows ineligible ('cold') until reconciled.
+        if probe.live_state == "running":
+            fallback_prev = "warm"
+        elif probe.live_state in {"cold", "frozen", "standby"}:
+            fallback_prev = probe.live_state
+        elif previous_state == "cooling":
+            fallback_prev = "cold"
+        else:
+            fallback_prev = previous_state
 
         # CodeRabbit R5 #6 & R7 #4: Re-verify & renew cooling simlock guard(s) under
         # warm_pool_lock, and check EVERY refreshed deadline against current time after the
@@ -4837,6 +5063,7 @@ def cool_pool_device(
                     revision=abort_slot.revision + 1,
                     lease_generation=abort_slot.lease_generation,
                     aliases=abort_slot.aliases,
+                    identity_unresolved=abort_slot.identity_unresolved,
                     updated_at=utc_now_iso(),
                     last_error=pre_detail,
                 )
@@ -5058,6 +5285,7 @@ def cool_pool_device(
                 revision=cur_slot.revision + 1,
                 lease_generation=cur_slot.lease_generation,
                 aliases=cur_slot.aliases,
+                identity_unresolved=cur_slot.identity_unresolved,
                 updated_at=utc_now_iso(),
                 last_error=None if result_ok else result_detail,
             )
@@ -5312,6 +5540,7 @@ def release_warm_slot(
                 revision=existing.revision + 1,
                 lease_generation=existing.lease_generation + 1,
                 aliases=existing.aliases,
+                identity_unresolved=existing.identity_unresolved,
                 updated_at=utc_now_iso(),
                 last_error=existing.last_error,
             )
@@ -5573,21 +5802,43 @@ def reconcile_warm_pool(
             ):
                 next_error = None
 
-            # CodeRabbit R7 #5: Preserve stored aliases whenever live inventory matches multiple
-            # candidate devices (ambiguous_display_name=True, even when alias count <= 32!), or
-            # when an overflow row has no resolved canonical UUID; replace only on unique match.
-            if probe.ambiguous_display_name or (
-                probe.canonical_uuid is None
-                and slot.backend is not BackendKind.ANDROID
-                and len(slot.all_aliases()) > _MAX_ALIASES_PER_SLOT
+            # CodeRabbit R7 #5 & R8 #7: Preserve stored aliases whenever:
+            # 1. Live inventory matches multiple candidate devices (ambiguous_display_name),
+            # 2. This is an ACTIVE ambiguous lease with >1 stored UUID (one inventory read showing
+            #    only a single visible UUID does NOT prove the lease belongs to that UUID; keep all
+            #    stored UUIDs protected until the lease ends or authoritative evidence resolves it),
+            # 3. An overflow row has no resolved canonical UUID.
+            # Rows with an already verified unique UUID (or unleased/ended rows with a unique match)
+            # refresh their names and aliases normally!
+            slot_stored_uuids = (
+                {_extract_uuid(a) for a in slot.all_aliases() if _is_uuid(a)}
+                if slot.backend is not BackendKind.ANDROID
+                else set()
+            )
+            active_ambiguous_lease = preserve_lease and len(slot_stored_uuids) > 1
+            if (
+                probe.ambiguous_display_name
+                or active_ambiguous_lease
+                or (
+                    probe.canonical_uuid is None
+                    and slot.backend is not BackendKind.ANDROID
+                    and len(slot.all_aliases()) > _MAX_ALIASES_PER_SLOT
+                )
             ):
                 merged_aliases = slot.aliases
+                next_identity_unresolved = slot.identity_unresolved
             else:
                 merged_aliases = _merge_aliases(
                     probe.persistent_aliases,
                     backend=slot.backend,
                     preserve_primary=slot.device_name,
                     preferred_uuid=probe.canonical_uuid,
+                    prune_other_uuids=(
+                        slot.identity_unresolved and probe.canonical_uuid is not None
+                    ),
+                )
+                next_identity_unresolved = (
+                    False if probe.canonical_uuid is not None else slot.identity_unresolved
                 )
             slot_mutated = (
                 slot.pending_op is not None
@@ -5597,6 +5848,7 @@ def reconcile_warm_pool(
                 or slot.lease_id != next_lease_id
                 or slot.lease_expires_at != next_expires
                 or slot.aliases != merged_aliases
+                or slot.identity_unresolved != next_identity_unresolved
             )
             updated_slot = WarmPoolSlot(
                 slot_id=slot.slot_id,
@@ -5614,6 +5866,7 @@ def reconcile_warm_pool(
                 revision=(slot.revision + 1) if slot_mutated else slot.revision,
                 lease_generation=next_lease_gen,
                 aliases=merged_aliases,
+                identity_unresolved=next_identity_unresolved,
                 updated_at=utc_now_iso() if slot_mutated else slot.updated_at,
                 last_error=next_error,
             )

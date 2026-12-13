@@ -2354,8 +2354,133 @@ class TestListAndEnsureDevice:
             with pytest.raises(FabricError, match="Failed to commit verified staging identity"):
                 MacTartVmDriver(paths=paths).ensure_device(cap_spec)
         fail_completion_commit = False
+        clones_at_cap = len([c for c in seen_cmds if c[1] == "clone"])
         with pytest.raises(FabricError, match="unverified staged VMs are already retained"):
             MacTartVmDriver(paths=paths).ensure_device(cap_spec)
+        # CR R8 #8: Changing source/runtime MUST NOT bypass `_MAX_RETAINED_UNVERIFIED_STAGES`!
+        alt_source_cap_spec = DeviceSpec(
+            name="ci-cap-stages",
+            platform="macos",
+            preset="macos-15-base",
+            runtime="macos-15",
+            backend=BackendKind.MAC_TART_VM,
+        )
+        with pytest.raises(FabricError, match="unverified staged VMs are already retained"):
+            MacTartVmDriver(paths=paths).ensure_device(alt_source_cap_spec)
+        assert len([c for c in seen_cmds if c[1] == "clone"]) == clones_at_cap
+
+    def test_interrupted_publication_resumes_from_journaled_holding_path_without_reclone(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """CR R8 #3: crash after quarantine move resumes publication without a second clone."""
+        paths = SimboxPaths(home=tmp_path / "home")
+        tart_home = tmp_path / "tart-home"
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+
+        seen_cmds: list[list[str]] = []
+
+        def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            seen_cmds.append(list(argv))
+            if argv[1] == "list":
+                return _completed(argv, stdout=_tart_list_payload(_list_fake_tart_vms(tart_home)))
+            if argv[1] == "clone":
+                _write_fake_tart_vm_config(tart_home, argv[3], ecid="interrupted-verified-ecid")
+                return _completed(argv, returncode=0)
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
+
+        # Case A: Interrupt process right AFTER Phase 1 moves stage into `.simbox-commit/tx-...`
+        # and right BEFORE Phase 3 renames it to `ci-interrupted`!
+        def _interrupt_before_final_rename(src: Path, dst: Path) -> bool | None:
+            if dst.name == "ci-interrupted":
+                raise KeyboardInterrupt("simulated process stop after quarantine move")
+            return _deterministic_try_rename_noreplace(src, dst)
+
+        monkeypatch.setattr(mac_tart_vm, "try_rename_noreplace", _interrupt_before_final_rename)
+        spec = DeviceSpec(
+            name="ci-interrupted",
+            platform="macos",
+            preset="macos-26-base",
+            runtime="macos-26",
+            backend=BackendKind.MAC_TART_VM,
+        )
+        driver = MacTartVmDriver(paths=paths)
+        with pytest.raises(KeyboardInterrupt, match="simulated process stop"):
+            driver.ensure_device(spec)
+
+        stage_name = next(c for c in seen_cmds if c[1] == "clone")[3]
+        assert not (tart_home / "vms" / stage_name).exists()
+        assert not (tart_home / "vms" / "ci-interrupted").exists()
+        journal_path = driver._vm_staging_record_path("ci-interrupted", stage_name)
+        assert journal_path.is_file()
+        journal_doc = json.loads(journal_path.read_text(encoding="utf-8"))
+        assert journal_doc["clone_completed"] is True
+        assert journal_doc["commit_scope"] == "tart_home"
+        commit_slot = journal_doc["commit_slot"]
+        assert isinstance(commit_slot, str) and commit_slot.startswith("tx-")
+        holding_dir = tart_home / ".simbox-commit" / commit_slot
+        assert holding_dir.is_dir()
+
+        # Fresh `simbox up` process resumes directly from holding_dir with ZERO second clone!
+        monkeypatch.setattr(
+            mac_tart_vm, "try_rename_noreplace", _deterministic_try_rename_noreplace
+        )
+        fresh = MacTartVmDriver(paths=paths)
+        resumed = fresh.ensure_device(spec)
+        assert resumed.ok is True
+        assert resumed.data["action"] == "cloned"
+        assert resumed.data["recovered_from_staging"] is True
+        assert len([c for c in seen_cmds if c[1] == "clone"]) == 1
+        assert (tart_home / "vms" / "ci-interrupted").is_dir()
+        assert not holding_dir.exists()
+        assert not journal_path.exists()
+        published_cfg = json.loads(
+            (tart_home / "vms" / "ci-interrupted" / "config.json").read_text(encoding="utf-8")
+        )
+        assert published_cfg["ecid"] == "interrupted-verified-ecid"
+        # Subsequent ensure reuses published VM with verified provenance!
+        assert MacTartVmDriver(paths=paths).ensure_device(spec).data["action"] == "exists"
+
+        # Case B: Tampering with the quarantined holding directory before retry MUST fail closed!
+        def _interrupt_tampered(src: Path, dst: Path) -> bool | None:
+            if dst.name == "ci-interrupted-tampered":
+                raise KeyboardInterrupt("simulated process stop")
+            return _deterministic_try_rename_noreplace(src, dst)
+
+        monkeypatch.setattr(mac_tart_vm, "try_rename_noreplace", _interrupt_tampered)
+        spec_tampered = DeviceSpec(
+            name="ci-interrupted-tampered",
+            platform="macos",
+            preset="macos-26-base",
+            runtime="macos-26",
+            backend=BackendKind.MAC_TART_VM,
+        )
+        with pytest.raises(KeyboardInterrupt):
+            driver.ensure_device(spec_tampered)
+        tampered_stage = [c for c in seen_cmds if c[1] == "clone"][-1][3]
+        t_journal = driver._vm_staging_record_path("ci-interrupted-tampered", tampered_stage)
+        t_slot = json.loads(t_journal.read_text(encoding="utf-8"))["commit_slot"]
+        t_holding = tart_home / ".simbox-commit" / t_slot
+        shutil.rmtree(t_holding)
+        t_holding.mkdir(parents=True)
+        (t_holding / "disk.img").write_bytes(b"tampered-disk")
+        (t_holding / "config.json").write_text(
+            json.dumps({"ecid": "attacker-tampered-holding-ecid", "hardwareModel": "hwmodel-v1"}),
+            encoding="utf-8",
+        )
+
+        monkeypatch.setattr(
+            mac_tart_vm, "try_rename_noreplace", _deterministic_try_rename_noreplace
+        )
+        with pytest.raises(FabricError, match="failed identity verification"):
+            MacTartVmDriver(paths=paths).ensure_device(spec_tampered)
+        assert not (tart_home / "vms" / "ci-interrupted-tampered").exists()
+        assert all(cmd[1] not in ("delete", "rename") for cmd in seen_cmds)
 
     def test_corrupt_staging_journal_for_one_vm_never_blocks_unrelated_vm(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -2387,13 +2512,42 @@ class TestListAndEnsureDevice:
         alpha_journal.parent.mkdir(parents=True, exist_ok=True)
         alpha_journal.write_text("{corrupt json", encoding="utf-8")
 
+        # CR R8 #4: Deeply nested JSON (fits within 16 KiB limit, triggers RecursionError in
+        # CPython `_json.c`) for `vm-deep` MUST be skipped during store-wide pruning without
+        # blocking unrelated VMs, while failing closed as FabricError for `vm-deep`!
+        # Deterministically inject RecursionError for `deep_json` regardless of host Python's
+        # compiled C recursion limit so the handler is always exercised.
+        deep_stage = "simbox-stage-deadbeef00000002"
+        _write_fake_tart_vm_config(tart_home, deep_stage, ecid="deep-stage-ecid")
+        deep_journal = driver._vm_staging_record_path("vm-deep", deep_stage)
+        deep_journal.parent.mkdir(parents=True, exist_ok=True)
+        deep_json = "[" * 4000 + "]" * 4000
+        deep_journal.write_text(deep_json, encoding="utf-8")
+
+        real_strict_json_loads = mac_tart_vm.strict_json_loads
+        recursion_triggers = 0
+
+        def _deep_json_loads(raw_text: str) -> Any:
+            nonlocal recursion_triggers
+            if raw_text == deep_json:
+                recursion_triggers += 1
+                raise RecursionError("maximum recursion depth exceeded while decoding JSON")
+            return real_strict_json_loads(raw_text)
+
+        monkeypatch.setattr(mac_tart_vm, "strict_json_loads", _deep_json_loads)
+
+        # Also verify sibling parsers translate RecursionError cleanly instead of leaking it!
+        with pytest.raises(FabricError, match="Malformed JSON"):
+            parse_tart_list_json(deep_json)
+        assert recursion_triggers == 1
+
         # Also plant a symlinked staging subdir for `vm-gamma` to confirm sibling isolation.
         gamma_dir = driver._vm_staging_dir_for("vm-gamma")
         outside = tmp_path / "outside-stage-dir"
         outside.mkdir()
         gamma_dir.symlink_to(outside)
 
-        # Ensuring unrelated `vm-beta` MUST succeed without touching `vm-alpha`'s journal or stage!
+        # Ensuring unrelated `vm-beta` MUST succeed without touching alpha/deep journals or stages!
         beta_res = driver.ensure_device(
             DeviceSpec(
                 name="vm-beta",
@@ -2408,6 +2562,9 @@ class TestListAndEnsureDevice:
         assert (tart_home / "vms" / "vm-beta").is_dir()
         assert alpha_journal.is_file()
         assert (tart_home / "vms" / alpha_stage).is_dir()
+        assert deep_journal.is_file()
+        assert (tart_home / "vms" / deep_stage).is_dir()
+        assert recursion_triggers == 2
 
         # Ensuring `vm-alpha` MUST still fail closed without discarding `alpha_stage`!
         with pytest.raises(FabricError, match="Corrupt Tart VM staging record"):
@@ -2422,6 +2579,21 @@ class TestListAndEnsureDevice:
             )
         assert alpha_journal.is_file()
         assert (tart_home / "vms" / alpha_stage).is_dir()
+
+        # Ensuring `vm-deep` MUST fail closed with FabricError (NOT raw RecursionError)!
+        with pytest.raises(FabricError, match="Corrupt Tart VM staging record"):
+            driver.ensure_device(
+                DeviceSpec(
+                    name="vm-deep",
+                    platform="macos",
+                    preset="macos-26-base",
+                    runtime="macos-26",
+                    backend=BackendKind.MAC_TART_VM,
+                )
+            )
+        assert deep_journal.is_file()
+        assert (tart_home / "vms" / deep_stage).is_dir()
+        assert recursion_triggers >= 3
 
         # Ensuring `vm-gamma` MUST still fail closed on its symlinked staging dir!
         with pytest.raises(FabricError, match="Refusing symlinked"):
@@ -2646,10 +2818,20 @@ class TestListAndEnsureDevice:
         assert any("TART_HOME" in w for w in manifest.warnings)
         assert tart_cmds == []
 
-        # 2b. CR R7 #1: Unknown `~user` home expansion failure (`RuntimeError` from expanduser)
-        #     MUST be translated into FabricError naming TART_HOME and yield an OFFLINE manifest
-        #     with a TART_HOME warning in `probe_capabilities()`, with ZERO tart commands started!
-        bad_tilde = "~simbox_nonexistent_user_9f8e7d6c/tart"
+        # 2b. CR R7 #1 + R8 #10: Unknown `~user` home expansion failure (`RuntimeError` from
+        #     expanduser) MUST be translated into FabricError naming TART_HOME and yield an OFFLINE
+        #     manifest with a TART_HOME warning in `probe_capabilities()`, with ZERO tart commands!
+        #     Stub ONLY the failed named-home lookup deterministically (never querying host
+        #     `/etc/passwd`), keeping real expansion active for valid paths.
+        bad_tilde = "~missing-tart-user/tart"
+        real_expanduser = Path.expanduser
+
+        def _stub_expanduser(path_self: Path) -> Path:
+            if str(path_self) == bad_tilde:
+                raise RuntimeError("Could not determine home directory.")
+            return real_expanduser(path_self)
+
+        monkeypatch.setattr(Path, "expanduser", _stub_expanduser)
         monkeypatch.setenv("TART_HOME", bad_tilde)
         bad_tilde_env_driver = MacTartVmDriver(paths=paths)
         with pytest.raises(FabricError, match="TART_HOME"):
@@ -2677,6 +2859,16 @@ class TestListAndEnsureDevice:
         assert explicit_tilde_manifest.status is NodeStatus.OFFLINE
         assert any("TART_HOME" in w for w in explicit_tilde_manifest.warnings)
         assert tart_cmds == []
+
+        # Valid `~` expansion control (isolated via HOME) still works via real expanduser!
+        fake_home = tmp_path / "isolated-home"
+        (fake_home / "custom-tart" / "vms").mkdir(parents=True)
+        monkeypatch.setenv("HOME", str(fake_home))
+        monkeypatch.setenv("TART_HOME", "~/custom-tart")
+        assert (
+            MacTartVmDriver(paths=paths)._resolved_tart_home()
+            == (fake_home / "custom-tart").resolve()
+        )
 
         # 2c. Regular file (non-directory) TART_HOME fails closed before starting tart.
         regular_file = tmp_path / "tart-home-is-a-file"
