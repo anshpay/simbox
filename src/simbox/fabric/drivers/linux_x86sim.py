@@ -1797,17 +1797,46 @@ class LinuxX86SimDriver:
                 duration_ms=self._duration_ms(started),
                 data={"elements": [], "parse_failed": True},
             )
+
+        def _normalize_a11y_frames(obj: Any, *, depth: int = 0) -> Any:
+            if depth > 64:
+                return obj
+            if isinstance(obj, Mapping):
+                out: dict[str, Any] = {}
+                for k, v in obj.items():
+                    if k == "frame" and isinstance(v, list) and len(v) == 4:
+                        out[k] = {
+                            "x": v[0],
+                            "y": v[1],
+                            "width": v[2],
+                            "height": v[3],
+                        }
+                    elif k in ("children", "elements", "subviews") and isinstance(v, list):
+                        out[k] = [_normalize_a11y_frames(child, depth=depth + 1) for child in v]
+                    else:
+                        out[k] = v
+                return out
+            if isinstance(obj, list):
+                return [_normalize_a11y_frames(item, depth=depth + 1) for item in obj]
+            return obj
+
         elements: list[dict[str, Any]] = []
         if isinstance(raw_snap, list):
-            elements = [sanitize_json_data(item) for item in raw_snap if isinstance(item, Mapping)]
+            elements = [
+                _normalize_a11y_frames(sanitize_json_data(item))
+                for item in raw_snap
+                if isinstance(item, Mapping)
+            ]
         else:
             raw_els = raw_snap.get("elements")
             if isinstance(raw_els, list):
                 elements = [
-                    sanitize_json_data(item) for item in raw_els if isinstance(item, Mapping)
+                    _normalize_a11y_frames(sanitize_json_data(item))
+                    for item in raw_els
+                    if isinstance(item, Mapping)
                 ]
             else:
-                elements = [sanitize_json_data(dict(raw_snap))]
+                elements = [_normalize_a11y_frames(sanitize_json_data(dict(raw_snap)))]
         return DriverActionResult(
             ok=True,
             backend=self.backend,
@@ -1818,6 +1847,7 @@ class LinuxX86SimDriver:
             duration_ms=self._duration_ms(started),
             data={
                 "supported": True,
+                "frame_units": "points",
                 "elements": elements,
                 "raw_snapshot": sanitize_json_data(raw_snap),
             },

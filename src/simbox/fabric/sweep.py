@@ -988,31 +988,58 @@ def _parse_element_frame(
 ) -> tuple[dict[str, float] | None, str | None]:
     """Parse element frame geometry, flagging invalid supplied coordinates as malformed.
 
-    Only absent ``x``/``y`` keys default to ``0.0`` when valid ``width`` and ``height`` are
-    provided; any present coordinate key whose value is ``None``, ``bool``, non-numeric,
-    non-finite (such as ``inf`` or ``nan``), or an overflowing integer returns a safe error
-    reason without formatting the raw value.
+    Supports both object frames (``{"x", "y", "width", "height"}``) and 4-element sequence
+    frames (``[x, y, width, height]``, as emitted by ``x86sim snapshot --json --all``).
+    Only absent ``x``/``y`` keys in object/top-level frames default to ``0.0`` when valid
+    ``width`` and ``height`` are provided; any present coordinate whose value is ``None``,
+    ``bool``, non-numeric, non-finite (such as ``inf`` or ``nan``), or an overflowing integer
+    returns a safe error reason without formatting the raw value.
     """
     coords: dict[str, float] | None = None
     frame_obj = raw.get("frame")
     if frame_obj is not None:
-        if not isinstance(frame_obj, Mapping):
-            return None, f"frame must be an object, got {type(frame_obj).__name__}"
-        parsed_coords: dict[str, float] = {}
-        for k in ("x", "y", "width", "height"):
-            if k in frame_obj:
-                val = frame_obj[k]
+        if isinstance(frame_obj, Mapping):
+            parsed_coords: dict[str, float] = {}
+            for k in ("x", "y", "width", "height"):
+                if k in frame_obj:
+                    val = frame_obj[k]
+                    parsed = _as_finite_float(val)
+                    if parsed is None:
+                        return (
+                            None,
+                            f"invalid frame.{k} coordinate ({_describe_invalid_coord(val)})",
+                        )
+                    parsed_coords[k] = parsed
+            if "width" in parsed_coords and "height" in parsed_coords:
+                parsed_coords.setdefault("x", 0.0)
+                parsed_coords.setdefault("y", 0.0)
+                coords = parsed_coords
+            elif parsed_coords:
+                missing = [k for k in ("width", "height") if k not in parsed_coords]
+                return None, f"incomplete frame geometry (missing {', '.join(missing)})"
+        elif isinstance(frame_obj, Sequence) and not isinstance(frame_obj, (str, bytes, bytearray)):
+            if len(frame_obj) != 4:
+                return (
+                    None,
+                    "frame list must contain 4 coordinates [x, y, width, height], "
+                    f"got {len(frame_obj)}",
+                )
+            seq_coords: dict[str, float] = {}
+            for idx, k in enumerate(("x", "y", "width", "height")):
+                val = frame_obj[idx]
                 parsed = _as_finite_float(val)
                 if parsed is None:
-                    return None, f"invalid frame.{k} coordinate ({_describe_invalid_coord(val)})"
-                parsed_coords[k] = parsed
-        if "width" in parsed_coords and "height" in parsed_coords:
-            parsed_coords.setdefault("x", 0.0)
-            parsed_coords.setdefault("y", 0.0)
-            coords = parsed_coords
-        elif parsed_coords:
-            missing = [k for k in ("width", "height") if k not in parsed_coords]
-            return None, f"incomplete frame geometry (missing {', '.join(missing)})"
+                    return (
+                        None,
+                        f"invalid frame[{idx}] ({k}) coordinate ({_describe_invalid_coord(val)})",
+                    )
+                seq_coords[k] = parsed
+            coords = seq_coords
+        else:
+            return (
+                None,
+                f"frame must be an object or 4-element list, got {type(frame_obj).__name__}",
+            )
     if coords is None:
         top_coords: dict[str, float] = {}
         for k in ("x", "y", "width", "height"):

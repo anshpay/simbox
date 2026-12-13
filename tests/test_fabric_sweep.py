@@ -2096,3 +2096,124 @@ def test_audit_accessibility_tree_flags_malformed_geometry_and_defaults_omitted_
     )
     assert omitted_origin_rep.passed is True
     assert omitted_origin_rep.violations == ()
+
+
+def test_audit_accessibility_tree_and_x86sim_support_4_element_list_frames(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Valid x86sim 0.12.6 4-element [x, y, width, height] list frames in logical points pass
+    valid_list_rep = audit_accessibility_tree(
+        [
+            {
+                "role": "button",
+                "label": "General",
+                "identifier": "com.apple.settings.general",
+                "frame": [26.0, 88.0, 350.0, 48.0],
+            },
+            {
+                "role": "button",
+                "label": "Search",
+                "identifier": "com.apple.settings.search",
+                "frame": [26.0, 148.0, 72.0, 90.7],
+            },
+        ],
+        viewport=(402.0, 874.0),
+    )
+    assert valid_list_rep.passed is True
+    assert valid_list_rep.interactive_count == 2
+    assert valid_list_rep.violations == ()
+
+    # 2. List frames still enforce clipping, small touch targets, and pixel scaling
+    clipped_and_small = audit_accessibility_tree(
+        [
+            {
+                "role": "button",
+                "label": "Tiny",
+                "identifier": "btn-tiny",
+                "frame": [10.0, 10.0, 30.0, 30.0],
+            },
+            {
+                "role": "button",
+                "label": "Offscreen",
+                "identifier": "btn-off",
+                "frame": [450.0, 10.0, 60.0, 60.0],
+            },
+        ],
+        viewport=(402.0, 874.0),
+    )
+    assert clipped_and_small.passed is False
+    kinds = {v.kind for v in clipped_and_small.violations}
+    assert "small_touch_target" in kinds
+    assert "zero_or_clipped_frame" in kinds
+
+    # 3. Malformed list frames (wrong length, None, bool, inf, huge int, string) fail cleanly
+    for bad_frame in (
+        [10.0, 20.0, 50.0],
+        [10.0, 20.0, 50.0, 50.0, 1.0],
+        [None, 20.0, 50.0, 50.0],
+        [True, 20.0, 50.0, 50.0],
+        [float("inf"), 20.0, 50.0, 50.0],
+        [10**5000, 20.0, 50.0, 50.0],
+        "1234",
+    ):
+        bad_rep = audit_accessibility_tree(
+            [{"role": "button", "label": "Bad", "identifier": "btn-bad", "frame": bad_frame}],
+            viewport=(402.0, 874.0),
+        )
+        assert bad_rep.passed is False
+        assert any(v.kind == "malformed_geometry" for v in bad_rep.violations)
+
+    # 4. LinuxX86SimDriver.capture_accessibility_tree normalizes 4-element list frames into dicts
+    #    (preserving invalid/None entries & wrong-length lists) and advertises frame_units="points"
+    paths = SimboxPaths(home=tmp_path / "simbox-home")
+    x86_drv = LinuxX86SimDriver(paths=paths)
+
+    class _ListFrameClient:
+        def snapshot(self, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            return {
+                "snapshot": {
+                    "elements": [
+                        {
+                            "role": "button",
+                            "label": "General",
+                            "identifier": "com.apple.settings.general",
+                            "frame": [26.0, 88.0, 72.0, 90.7],
+                            "children": [
+                                {
+                                    "role": "staticText",
+                                    "label": "General",
+                                    "frame": [30.0, 92.0, 60.0, 44.0],
+                                }
+                            ],
+                        },
+                        {
+                            "role": "button",
+                            "label": "BadInf",
+                            "frame": [float("inf"), 10.0, 50.0, 50.0],
+                        },
+                        {
+                            "role": "button",
+                            "label": "ShortList",
+                            "frame": [10.0, 20.0, 50.0],
+                        },
+                    ]
+                }
+            }
+
+    monkeypatch.setattr(x86_drv, "_get_client", lambda: _ListFrameClient())
+    cap = x86_drv.capture_accessibility_tree("iphone18")
+    assert cap.ok is True
+    assert cap.data["frame_units"] == "points"
+    els = cap.data["elements"]
+    assert els[0]["frame"] == {"x": 26.0, "y": 88.0, "width": 72.0, "height": 90.7}
+    assert els[0]["children"][0]["frame"] == {"x": 30.0, "y": 92.0, "width": 60.0, "height": 44.0}
+    # Sanitized inf -> None is preserved inside dict and caught by audit_accessibility_tree
+    assert els[1]["frame"]["x"] is None
+    # Wrong-length list stays a list and is caught by audit_accessibility_tree
+    assert els[2]["frame"] == [10.0, 20.0, 50.0]
+
+    # Auditing the valid element from x86sim passes cleanly; auditing the malformed ones fails
+    assert audit_accessibility_tree([els[0]], viewport=(402.0, 874.0)).passed is True
+    bad_driver_audit = audit_accessibility_tree([els[1], els[2]], viewport=(402.0, 874.0))
+    assert bad_driver_audit.passed is False
+    assert sum(1 for v in bad_driver_audit.violations if v.kind == "malformed_geometry") == 2
