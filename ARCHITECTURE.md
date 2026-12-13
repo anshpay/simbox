@@ -32,6 +32,7 @@ flowchart TD
     DOCTOR --> ENGINE
     DOCTOR --> NATIVE
     DOCTOR --> PROFILES["simbox.profiles"]
+    DEPLOY --> FABRIC
     DEPLOY --> TURBO
     DEPLOY --> NATIVE
     FABRIC --> TURBO
@@ -109,12 +110,14 @@ flowchart TD
 - `protocol.py` — `SimboxDriver` structural protocol defining uniform backend lifecycle operations (`probe`, `prepare`, `boot`, `install`, `run`, `screenshot`, `teardown`).
 - `topology.py` — Local and declared host/backend topology discovery and capability aggregation.
 - `router.py` — Policy & capability router matching target requirements and Apple-hardware provenance rules against available drivers with fail-closed diagnostics.
-- `drivers/` — Pluggable driver adapters (`linux_x86sim.py`, `linux_kvm_vm.py`, `mac_native.py`) bridging Layer 4 execution backends (`simbox.native`, `simbox.turbo`, `simbox.vm`, `simbox.iphone`) and native macOS `xcrun simctl`/`xcodebuild` into `SimboxDriver`.
+- `mesh_protocol.py` — Wire schemas, validators, and security boundaries for the outbound multi-node mesh (`MeshJobRequest`, `MeshJobResult`, `MeshNodeRecord`, console origin TLS enforcement, RFC 2083 PNG decoding).
+- `drivers/` — Pluggable driver adapters (`linux_x86sim.py`, `linux_kvm_vm.py`, `mac_native.py`, `remote_mesh.py`) bridging Layer 4 execution backends (`simbox.native`, `simbox.turbo`, `simbox.vm`, `simbox.iphone`), native macOS `xcrun simctl`/`xcodebuild`, and remote outbound mesh workers (`RemoteMeshClient`, `RemoteMeshDriver`, `collect_remote_mesh_manifests`) into `SimboxDriver`.
 
 ### Layer 5 — Diagnostics, Verification & Workflows
 - `simbox/doctor.py` — Multi-backend host readiness checks (kernel, `/dev/kvm`, `/dev/udmabuf`, Vulkan, disk, libs, engine, MGLRU, KVM tuning, VM storage, ARM64 TCG, native iOS).
 - `simbox/deploy/` — Clean-room cloud deployment gateway (`models.py`, `probe.py`, `onboarding.py`, `ui.py`, `server.py`) powering `simbox serve` (capability probing, fail-closed Bearer/HttpOnly session auth, SSRF-hardened BYO onboarding, loopback simulator proxy).
 - `simbox/deploy/relay.py` holds the authenticated console’s single-worker registration and bounded, in-memory request queue. `worker.py` polls outbound and dispatches validated simulator commands through onboarding and the native client. No worker listener is required.
+- `simbox/deploy/mesh.py` (`MeshBroker`) and `simbox/deploy/mesh_worker.py` (`MeshWorkerConfig`, `run_mesh_worker`) implement the multi-node outbound heterogeneous mesh broker (digest-only `0o600` persistence, one-time join codes, job leasing) and outbound worker daemon powering `simbox join`.
 - `simbox/smoke.py` — End-to-end iOS Simulator smoke test with RFC 2083 non-blank screenshot verification.
 - `simbox/benchmark.py` — VM boot, SSH, and `simctl` latency benchmark suite.
 - `simbox/macos27.py` — ARM64 macOS 27 `finish-eacs` first-boot monitor and orchestrator.
@@ -125,4 +128,4 @@ flowchart TD
 - `common.py` — Shared parent parsers (`--json`, `-v`/`--verbose`, `--debug`, `-q`/`--quiet`, SSH options, path/int validators).
 - `formatting.py` — Human-readable report formatters across all domains.
 - `completion.py` — Zero-dependency `bash`/`zsh`/`fish` completion script generator introspecting the `argparse` parser tree.
-- Per-namespace command modules: `fabric.py` (`simbox fabric`, `simbox up`), `vm.py`, `iphone.py`, `native.py`, `turbo.py`, `dev.py`, `engine.py`, `doctor.py`, `drivers.py`, `profiles.py`, `serve.py`.
+- Per-namespace command modules: `fabric.py` (`simbox fabric`, `simbox up`), `mesh.py` (`simbox join`, `simbox mesh`), `vm.py`, `iphone.py`, `native.py`, `turbo.py`, `dev.py`, `engine.py`, `doctor.py`, `drivers.py`, `profiles.py`, `serve.py`.

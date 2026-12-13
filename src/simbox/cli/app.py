@@ -22,6 +22,7 @@ from simbox.cli.fabric import (
     register_topology_parsers,
 )
 from simbox.cli.iphone import handle_iphone_command, register_iphone_parsers
+from simbox.cli.mesh import handle_mesh_command, register_mesh_parsers
 from simbox.cli.native import handle_native_command, register_native_parsers
 from simbox.cli.profiles import handle_profiles_command, register_profiles_parsers
 from simbox.cli.serve import handle_serve_command, register_serve_parsers
@@ -120,6 +121,7 @@ def build_parser() -> argparse.ArgumentParser:
     register_serve_parsers(subparsers, json_parent)
     register_fabric_parsers(subparsers, json_parent)
     register_topology_parsers(subparsers, json_parent)
+    register_mesh_parsers(subparsers, json_parent)
 
     return parser
 
@@ -168,6 +170,9 @@ def _handle_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
 
     if args.command in {"up", "down"}:
         return handle_topology_command(paths, args, config=config)
+
+    if args.command in {"join", "mesh"}:
+        return handle_mesh_command(paths, args, config=config)
 
     if args.command == "doctor":
         rc = handle_doctor_command(paths, args, config=config)

@@ -2,6 +2,17 @@
 
 from __future__ import annotations
 
+from simbox.deploy.mesh import MeshBroker
+from simbox.deploy.mesh_worker import (
+    MeshUploadRejected,
+    MeshWorkerConfig,
+    MeshWorkerRejected,
+    execute_mesh_job,
+    pair_mesh_worker,
+    run_mesh_worker,
+    select_local_worker_driver,
+    serve_mesh_worker,
+)
 from simbox.deploy.models import (
     DEFAULT_DEVICE_NAME,
     DEFAULT_DEVICE_PRESET,
@@ -50,6 +61,10 @@ __all__ = [
     "PUBLIC_LISTEN_HOST",
     "DeployConfig",
     "HostCapabilityReport",
+    "MeshBroker",
+    "MeshUploadRejected",
+    "MeshWorkerConfig",
+    "MeshWorkerRejected",
     "OnboardingJob",
     "OnboardingManager",
     "SimboxDeployServer",
@@ -58,12 +73,17 @@ __all__ = [
     "detect_platform_hint",
     "download_user_xcode_url",
     "ensure_runtime_dirs",
+    "execute_mesh_job",
     "is_ipv6_host",
     "is_loopback_host",
+    "pair_mesh_worker",
     "probe_darling_namespaces",
     "probe_host_capabilities",
     "resolve_or_create_deploy_token",
     "run_deploy_server",
+    "run_mesh_worker",
+    "select_local_worker_driver",
+    "serve_mesh_worker",
     "validate_auth_token",
     "validate_listen_host",
     "validate_preset_slug",

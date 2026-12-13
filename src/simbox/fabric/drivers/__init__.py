@@ -6,6 +6,11 @@ from simbox.errors import FabricError
 from simbox.fabric.drivers.linux_kvm_vm import LinuxKvmVmDriver
 from simbox.fabric.drivers.linux_x86sim import LinuxX86SimDriver
 from simbox.fabric.drivers.mac_native import MacNativeDriver
+from simbox.fabric.drivers.remote_mesh import (
+    RemoteMeshClient,
+    RemoteMeshDriver,
+    collect_remote_mesh_manifests,
+)
 from simbox.fabric.protocol import DriverRegistry
 from simbox.paths import SimboxPaths
 
@@ -26,5 +31,8 @@ __all__ = [
     "LinuxKvmVmDriver",
     "LinuxX86SimDriver",
     "MacNativeDriver",
+    "RemoteMeshClient",
+    "RemoteMeshDriver",
     "build_default_registry",
+    "collect_remote_mesh_manifests",
 ]

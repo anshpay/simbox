@@ -30,6 +30,7 @@ from typing import Any
 from simbox import get_version
 from simbox.core.fs import fsync_dir
 from simbox.core.validate import has_control_chars, strict_json_loads
+from simbox.deploy.mesh import MeshBroker
 from simbox.deploy.models import (
     DeployConfig,
     is_ipv6_host,
@@ -46,7 +47,8 @@ from simbox.deploy.onboarding import (
 )
 from simbox.deploy.relay import MAX_FRAME, Relay
 from simbox.deploy.ui import CONSOLE_HTML
-from simbox.errors import DiskSpaceError, HostCheckError, SimboxError
+from simbox.errors import DiskSpaceError, FabricError, HostCheckError, SimboxError
+from simbox.fabric.mesh_protocol import DEFAULT_JOIN_CODE_TTL_SECONDS, MAX_MESH_BODY_BYTES
 from simbox.paths import SimboxPaths
 
 logger = logging.getLogger("simbox.deploy")
@@ -75,6 +77,7 @@ _WS_IDLE_TIMEOUT_SECONDS = 300.0
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 _WS_KEY_RE = re.compile(r"^[A-Za-z0-9+/]{22}==\Z")
 _HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+\Z")
+_QUOTED_TOKEN_RE = re.compile(r"'[^']*'")
 _WS_FORBIDDEN_RESP_HEADERS = frozenset({"content-length", "transfer-encoding"})
 _WS_ALLOWLIST_RESP_HEADERS = frozenset(
     {
@@ -375,6 +378,7 @@ class SimboxDeployServer(http.server.ThreadingHTTPServer):
         self.manager = manager
         self.auth = _AuthManager(auth_token)
         self.relay = Relay(paths.home) if self.auth.enabled else None
+        self.mesh = MeshBroker(paths.home) if self.auth.enabled else None
         self.trusted_proxy_networks = tuple(
             normalize_trusted_proxy_network(cidr) for cidr in config.trusted_proxies
         )
@@ -433,6 +437,8 @@ class SimboxDeployServer(http.server.ThreadingHTTPServer):
                         os.write(self._shutdown_w_fd, b"x")
             if self.relay:
                 self.relay.close()
+            if self.mesh:
+                self.mesh.close()
             # Call shutdown(SHUT_RDWR) under lock so the owner thread cannot concurrently
             # unregister & close the FD; FD closing stays strictly owned by the handler thread.
             for sock in list(self._active_uploads.values()):
@@ -489,6 +495,20 @@ class SimboxDeployServer(http.server.ThreadingHTTPServer):
             super().process_request_thread(request, client_address)
         finally:
             self._conn_semaphore.release()
+
+
+def _classify_fabric_error_status(message: str) -> int:
+    """Map a ``FabricError`` message to an appropriate HTTP status code."""
+    lower = _QUOTED_TOKEN_RE.sub("", message).lower()
+    if "busy" in lower or "already enrolled" in lower:
+        return 409
+    if "not enrolled" in lower or "unknown" in lower:
+        return 404
+    if "offline" in lower or "restarting" in lower or "disconnected" in lower or "closed" in lower:
+        return 503
+    if "timed out" in lower:
+        return 504
+    return 400
 
 
 def _get_all_headers(headers: Any, name: str) -> list[str]:
@@ -970,6 +990,16 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(200, {"enabled": bool(relay), **(relay.status() if relay else {})})
             return
 
+        if path == "/api/mesh/nodes":
+            if not self._check_auth():
+                return
+            mesh = self.server.mesh
+            if mesh is None:
+                self._send_json(200, {"ok": True, "enabled": False, "nodes": []})
+            else:
+                self._send_json(200, {"ok": True, "enabled": True, "nodes": mesh.list_nodes()})
+            return
+
         if path == "/api/status":
             if not self._check_auth():
                 return
@@ -1046,6 +1076,10 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
             self._worker_exchange(path)
             return
 
+        if path in {"/mesh/pair", "/mesh/poll"}:
+            self._mesh_worker_exchange(path)
+            return
+
         if path == "/api/auth/login":
             self._handle_login()
             return
@@ -1095,6 +1129,40 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
                     self._send_json(200, {"ok": True})
                 else:
                     self._send_json(200, relay.submit(data))
+                return
+            if path in {"/api/mesh/join-code", "/api/mesh/revoke", "/api/mesh/jobs"}:
+                mesh = self.server.mesh
+                if mesh is None:
+                    raise HostCheckError("Enable console authentication to use the multi-node mesh")
+                data = self._read_json_body()
+                if path == "/api/mesh/join-code":
+                    raw_node_id = data.get("node_id")
+                    if raw_node_id is not None and not isinstance(raw_node_id, str):
+                        raise FabricError("'node_id' must be a string or null")
+                    raw_labels = data.get("labels", ())
+                    if not isinstance(raw_labels, (list, tuple)):
+                        raise FabricError("'labels' must be a list of strings")
+                    raw_ttl = data.get("ttl_seconds", DEFAULT_JOIN_CODE_TTL_SECONDS)
+                    if isinstance(raw_ttl, bool) or not isinstance(raw_ttl, int):
+                        raise FabricError("'ttl_seconds' must be an integer")
+                    issued = mesh.issue_join_code(
+                        node_id=raw_node_id,
+                        labels=raw_labels,
+                        ttl_seconds=raw_ttl,
+                    )
+                    self._send_json(200, {"ok": True, **issued})
+                elif path == "/api/mesh/revoke":
+                    raw_node_id = data.get("node_id")
+                    if not isinstance(raw_node_id, str) or not raw_node_id:
+                        raise FabricError("Missing required 'node_id' string")
+                    revoked = mesh.revoke_node(raw_node_id)
+                    self._send_json(
+                        200,
+                        {"ok": True, "node_id": raw_node_id, "revoked": revoked},
+                    )
+                else:
+                    result = mesh.submit_job(data)
+                    self._send_json(200, result)
                 return
             if path == "/api/actions/install-engine":
                 self._read_json_body()
@@ -1174,6 +1242,31 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
         except DiskSpaceError as exc:
             with contextlib.suppress(OSError):
                 self._send_json(507, {"ok": False, "error": exc.message, "hint": exc.hint})
+        except FabricError as exc:
+            if self.server._shutdown_signaled or self.server.manager.stop_event.is_set():
+                self.close_connection = True
+                with contextlib.suppress(OSError):
+                    self._send_json(
+                        503,
+                        {
+                            "ok": False,
+                            "error": exc.message or "Server is restarting",
+                            "hint": exc.hint,
+                            "type": type(exc).__name__,
+                        },
+                    )
+                return
+            status = _classify_fabric_error_status(exc.message)
+            with contextlib.suppress(OSError):
+                self._send_json(
+                    status,
+                    {
+                        "ok": False,
+                        "error": exc.message,
+                        "hint": exc.hint,
+                        "type": type(exc).__name__,
+                    },
+                )
         except SimboxError as exc:
             if self.server._shutdown_signaled or self.server.manager.stop_event.is_set():
                 self.close_connection = True
@@ -1218,6 +1311,114 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
             self.close_connection = True
         except OSError:
             self._send_json(500, {"error": "Worker registration or transport failed"})
+
+    def _mesh_worker_exchange(self, path: str) -> None:
+        mesh = self.server.mesh
+        auth = self.headers.get("Authorization", "")
+        has_mesh_scheme = auth.startswith("Mesh ")
+        token = auth.removeprefix("Mesh ") if has_mesh_scheme else ""
+        valid_token = has_mesh_scheme and bool(token) and token.isascii()
+
+        if mesh is None:
+            if self.server._shutdown_signaled:
+                self._send_json(503, {"ok": False, "error": "Restarting"})
+            else:
+                self.close_connection = True
+                self._send_json(401, {"ok": False, "error": "Mesh broker is not enabled"})
+            return
+
+        try:
+            if path == "/mesh/pair":
+                if not valid_token:
+                    if self.server._shutdown_signaled:
+                        self._send_json(503, {"ok": False, "error": "Restarting"})
+                    else:
+                        self.close_connection = True
+                        self._send_json(
+                            401, {"ok": False, "error": "Invalid or expired mesh join code"}
+                        )
+                    return
+                declared = getattr(self, "_declared_body_len", 0)
+                if declared > _MAX_JSON_BODY_BYTES:
+                    self.close_connection = True
+                    self._send_json(
+                        413,
+                        {
+                            "ok": False,
+                            "error": (
+                                f"Mesh pair payload ({declared} bytes) exceeds "
+                                f"{_MAX_JSON_BODY_BYTES} byte limit"
+                            ),
+                        },
+                    )
+                    return
+                data = self._read_json_body(_MAX_JSON_BODY_BYTES)
+                with self.server._shutdown_lock:
+                    shutting_down = self.server._shutdown_signaled
+                if shutting_down:
+                    self._send_json(503, {"ok": False, "error": "Restarting"})
+                    return
+                paired = mesh.pair(token, data)
+                if paired is None:
+                    if self.server._shutdown_signaled:
+                        self._send_json(503, {"ok": False, "error": "Restarting"})
+                    else:
+                        self.close_connection = True
+                        self._send_json(
+                            401, {"ok": False, "error": "Invalid or expired mesh join code"}
+                        )
+                    return
+                self._send_json(200, {"ok": True, **paired})
+                return
+
+            if not valid_token or mesh.authenticate_worker(token) is None:
+                if self.server._shutdown_signaled:
+                    self._send_json(503, {"ok": False, "error": "Restarting"})
+                else:
+                    self.close_connection = True
+                    self._send_json(
+                        401, {"ok": False, "error": "Invalid or revoked mesh credential"}
+                    )
+                return
+
+            declared = getattr(self, "_declared_body_len", 0)
+            if declared > MAX_MESH_BODY_BYTES:
+                self.close_connection = True
+                self._send_json(
+                    413,
+                    {
+                        "ok": False,
+                        "error": (
+                            f"Mesh poll payload ({declared} bytes) exceeds "
+                            f"{MAX_MESH_BODY_BYTES} byte limit"
+                        ),
+                    },
+                )
+                return
+
+            data = self._read_json_body(MAX_MESH_BODY_BYTES)
+            response = mesh.poll(token, data)
+            if response is None:
+                if self.server._shutdown_signaled:
+                    self._send_json(503, {"ok": False, "error": "Restarting"})
+                else:
+                    self.close_connection = True
+                    self._send_json(
+                        401, {"ok": False, "error": "Invalid or revoked mesh credential"}
+                    )
+                return
+            self._send_json(200, response)
+        except (SimboxError, ValueError, RecursionError) as exc:
+            msg = exc.message if isinstance(exc, SimboxError) else (str(exc) or type(exc).__name__)
+            with contextlib.suppress(OSError):
+                self._send_json(400, {"ok": False, "error": msg})
+        except ConnectionError:
+            self.close_connection = True
+        except OSError:
+            with contextlib.suppress(OSError):
+                self._send_json(
+                    500, {"ok": False, "error": "Mesh worker registration or transport failed"}
+                )
 
     def _handle_login(self) -> None:
         client_key = self._client_key()
