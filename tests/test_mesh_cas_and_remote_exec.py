@@ -1744,7 +1744,17 @@ class TestFeatureGatingAndRemoteExec:
                 monkeypatch.setattr(mw, "upload_worker_artifact", _flaky_upload)
                 monkeypatch.setattr(mw, "mesh_exchange", _spy_exchange)
                 stop = threading.Event()
-                monkeypatch.setattr(stop, "wait", lambda _t=None: False)
+                waits = 0
+
+                def _bounded_wait(_t: float | None = None) -> bool:
+                    nonlocal waits
+                    waits += 1
+                    if waits > 8:
+                        stop.set()
+                        raise AssertionError("Transient upload retry loop exceeded attempt budget")
+                    return False
+
+                monkeypatch.setattr(stop, "wait", _bounded_wait)
 
                 acked = _deliver_completion(
                     journal,
@@ -1881,7 +1891,17 @@ class TestFeatureGatingAndRemoteExec:
 
                 monkeypatch.setattr(mw, "upload_worker_artifact", _flaky_repair)
                 stop = threading.Event()
-                monkeypatch.setattr(stop, "wait", lambda _t=None: False)
+                waits = 0
+
+                def _bounded_repair_wait(_t: float | None = None) -> bool:
+                    nonlocal waits
+                    waits += 1
+                    if waits > 8:
+                        stop.set()
+                        raise AssertionError("Repair upload retry loop exceeded attempt budget")
+                    return False
+
+                monkeypatch.setattr(stop, "wait", _bounded_repair_wait)
 
                 acked = _deliver_completion(
                     journal, entry, origin=origin, key=w_key, stop_event=stop, once=False
@@ -2099,3 +2119,306 @@ class TestFeatureGatingAndRemoteExec:
             assert exc_closed.value.code == "broker_restarting"
             t_sub.join(timeout=2.0)
             t2.join(timeout=2.0)
+
+    def test_deliver_completion_heartbeat_413_report_ops_fsync_retry_and_slot_ownership(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from simbox.deploy import mesh as mesh_mod
+        from simbox.deploy import mesh_worker as mw
+        from simbox.deploy.mesh_worker import MeshUploadRejected
+
+        with _live_console(tmp_path) as (srv, origin, _console_paths):
+            mesh = srv.mesh
+            assert mesh is not None
+            worker_paths = SimboxPaths(home=tmp_path / "w-r3")
+            w_store = ArtifactStore(worker_paths)
+            app = tmp_path / "R3.app"
+            app.mkdir()
+            (app / "Info.plist").write_text("<plist/>", encoding="utf-8")
+            art_m = w_store.put(app)
+
+            issued = mesh.issue_join_code(node_id="w-r3")
+            drv = _RecordingDriver(node_id="w-r3")
+            manifest = drv.probe_capabilities()
+            paired = mesh.pair(
+                issued["code"],
+                {
+                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "node_id": "w-r3",
+                    "manifest": manifest.to_dict(),
+                    "mesh_features": ["cas-install", "run-step"],
+                },
+            )
+            assert paired is not None
+            w_key = paired["key"]
+            sess = "s-r3-0001"
+            est = mesh.poll(
+                w_key,
+                {
+                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "action": "establish",
+                    "session_id": sess,
+                    "manifest": manifest.to_dict(),
+                    "mesh_features": ["cas-install", "run-step"],
+                },
+            )
+            assert est is not None
+            gen = est["lease_generation"]
+
+            # 1. Thread #3 + Thread #4: Post-replace ops.json dir fsync failure -> HTTP 507,
+            # handler MUST NOT double-release slot in finally, and same-artifact retry MUST retry
+            # dir fsync (failing with 507 until fsync succeeds, then fast-pathing once durable)!
+            op1 = generate_op_id()
+            req1 = MeshJobRequest(
+                node_id="w-r3",
+                op="run_step",
+                op_id=op1,
+                timeout_seconds=15.0,
+                params={
+                    "step_kind": "build",
+                    "command": ["swift", "build"],
+                    "output_artifact": "build/R3.app",
+                },
+            )
+            res1_box: list[dict[str, Any]] = []
+            t1 = threading.Thread(
+                target=lambda: res1_box.append(mesh.submit_job(req1.to_dict())), daemon=True
+            )
+            t1.start()
+            leased1 = mesh.poll(
+                w_key,
+                {
+                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "action": "lease",
+                    "session_id": sess,
+                    "lease_generation": gen,
+                },
+            )
+            assert leased1 is not None and leased1.get("job_id") is not None
+
+            real_fsync = mesh_mod._fsync_dir_strict
+            fsync_fail_remaining = 2
+            fsync_calls = 0
+
+            def _flaky_fsync(directory: Path) -> None:
+                nonlocal fsync_fail_remaining, fsync_calls
+                if directory == mesh.mesh_dir:
+                    fsync_calls += 1
+                    if fsync_fail_remaining > 0:
+                        fsync_fail_remaining -= 1
+                        raise OSError(5, "simulated dir fsync EIO")
+                real_fsync(directory)
+
+            finish_calls: list[str | None] = []
+            real_finish = mesh.finish_worker_artifact_upload
+
+            def _spy_finish(**kwargs: Any) -> None:
+                if kwargs.get("op_id") == op1:
+                    finish_calls.append(kwargs.get("committed_artifact_id"))
+                real_finish(**kwargs)
+
+            monkeypatch.setattr(mesh_mod, "_fsync_dir_strict", _flaky_fsync)
+            monkeypatch.setattr(mesh, "finish_worker_artifact_upload", _spy_finish)
+
+            # First PUT replaces ops.json, fails dir fsync -> 507, and MUST call finish ONCE (no
+            # extra committed_artifact_id=None cleanup in finally!).
+            with pytest.raises(MeshOperationError) as exc_507_a:
+                upload_worker_artifact(
+                    origin,
+                    w_key,
+                    session_id=sess,
+                    lease_generation=gen,
+                    op_id=op1,
+                    artifact_id=art_m.artifact_id,
+                    store=w_store,
+                )
+            assert exc_507_a.value.http_status == 507
+            assert finish_calls == [art_m.artifact_id]
+            assert mesh._ops_dir_fsync_needed is True
+
+            # Second PUT for the SAME artifact MUST retry dir fsync (and still return 507)!
+            with pytest.raises(MeshOperationError) as exc_507_b:
+                upload_worker_artifact(
+                    origin,
+                    w_key,
+                    session_id=sess,
+                    lease_generation=gen,
+                    op_id=op1,
+                    artifact_id=art_m.artifact_id,
+                    store=w_store,
+                )
+            assert exc_507_b.value.http_status == 507
+            assert mesh._ops_dir_fsync_needed is True
+
+            # Third PUT succeeds when fsync recovers, clearing _ops_dir_fsync_needed!
+            upload_worker_artifact(
+                origin,
+                w_key,
+                session_id=sess,
+                lease_generation=gen,
+                op_id=op1,
+                artifact_id=art_m.artifact_id,
+                store=w_store,
+            )
+            assert mesh._ops_dir_fsync_needed is False
+            # Fast path: fourth same-ID retry performs ZERO additional dir fsyncs!
+            calls_before_fast = fsync_calls
+            upload_worker_artifact(
+                origin,
+                w_key,
+                session_id=sess,
+                lease_generation=gen,
+                op_id=op1,
+                artifact_id=art_m.artifact_id,
+                store=w_store,
+            )
+            assert fsync_calls == calls_before_fast
+            monkeypatch.setattr(mesh_mod, "_fsync_dir_strict", real_fsync)
+            monkeypatch.setattr(mesh, "finish_worker_artifact_upload", real_finish)
+
+            # 2. Thread #1: _deliver_completion emits lease heartbeats during slow upload!
+            journal = WorkerOpJournal(
+                worker_paths,
+                origin=origin,
+                node_id="w-r3",
+                enrollment_id=paired["enrollment_id"],
+            )
+            try:
+                journal.record_running(
+                    op_id=op1,
+                    job_id=leased1["job_id"],
+                    op="run_step",
+                    request_digest=req1.request_digest,
+                    session_id=sess,
+                    lease_generation=gen,
+                )
+                entry1 = journal.record_finished(
+                    op1,
+                    result=MeshJobResult(
+                        ok=True,
+                        op="run_step",
+                        outcome="completed",
+                        detail="built",
+                        data={"artifact_id": art_m.artifact_id, "exit_code": 0},
+                    ),
+                    exec_ms=12.0,
+                    artifact_upload_pending=True,
+                )
+                real_upload = mw.upload_worker_artifact
+                real_exchange = mw.mesh_exchange
+                hb_count = 0
+
+                def _count_hb(*args: Any, **kwargs: Any) -> Any:
+                    nonlocal hb_count
+                    payload = args[3] if len(args) > 3 else kwargs.get("payload", {})
+                    if isinstance(payload, dict) and payload.get("action") == "heartbeat":
+                        hb_count += 1
+                    return real_exchange(*args, **kwargs)
+
+                def _slow_upload(*args: Any, **kwargs: Any) -> Any:
+                    time.sleep(0.18)
+                    return real_upload(*args, **kwargs)
+
+                monkeypatch.setattr(mw, "mesh_exchange", _count_hb)
+                monkeypatch.setattr(mw, "upload_worker_artifact", _slow_upload)
+                acked1 = _deliver_completion(
+                    journal,
+                    entry1,
+                    origin=origin,
+                    key=w_key,
+                    stop_event=threading.Event(),
+                    once=False,
+                    heartbeat_interval=0.05,
+                    raise_on_superseded=True,
+                )
+                assert acked1 is True
+                assert hb_count >= 2
+                t1.join(timeout=5.0)
+                assert len(res1_box) == 1 and res1_box[0]["ok"] is True
+
+                # 3. Thread #2: HTTP 413 on archive PUT preserves completed build in local journal
+                # AND immediately reports failed artifact_transfer completion to the operator!
+                monkeypatch.setattr(mw, "mesh_exchange", real_exchange)
+                op2 = generate_op_id()
+                req2 = MeshJobRequest(
+                    node_id="w-r3",
+                    op="run_step",
+                    op_id=op2,
+                    timeout_seconds=15.0,
+                    params={
+                        "step_kind": "build",
+                        "command": ["swift", "build"],
+                        "output_artifact": "build/R3.app",
+                    },
+                )
+                res2_box: list[dict[str, Any]] = []
+                t2 = threading.Thread(
+                    target=lambda: res2_box.append(mesh.submit_job(req2.to_dict())), daemon=True
+                )
+                t2.start()
+                leased2 = mesh.poll(
+                    w_key,
+                    {
+                        "protocol_version": MESH_PROTOCOL_VERSION,
+                        "action": "lease",
+                        "session_id": sess,
+                        "lease_generation": gen,
+                    },
+                )
+                assert leased2 is not None and leased2.get("job_id") is not None
+
+                journal.record_running(
+                    op_id=op2,
+                    job_id=leased2["job_id"],
+                    op="run_step",
+                    request_digest=req2.request_digest,
+                    session_id=sess,
+                    lease_generation=gen,
+                )
+                entry2 = journal.record_finished(
+                    op2,
+                    result=MeshJobResult(
+                        ok=True,
+                        op="run_step",
+                        outcome="completed",
+                        detail="built",
+                        data={"artifact_id": art_m.artifact_id, "exit_code": 0},
+                    ),
+                    exec_ms=10.0,
+                    artifact_upload_pending=True,
+                )
+                monkeypatch.setattr(
+                    mw,
+                    "upload_worker_artifact",
+                    lambda *_a, **_kw: (_ for _ in ()).throw(
+                        MeshUploadRejected("proxy rejected archive (HTTP 413)")
+                    ),
+                )
+                acked2 = _deliver_completion(
+                    journal,
+                    entry2,
+                    origin=origin,
+                    key=w_key,
+                    stop_event=threading.Event(),
+                    once=False,
+                    heartbeat_interval=5.0,
+                    raise_on_superseded=True,
+                )
+                assert acked2 is True
+                t2.join(timeout=5.0)
+                assert len(res2_box) == 1
+                assert res2_box[0]["ok"] is False
+                assert res2_box[0]["outcome"] == "failed"
+                assert res2_box[0]["error_type"] == "MeshUploadRejected"
+                assert res2_box[0]["data"]["error_domain"] == "artifact_transfer"
+                assert res2_box[0]["data"]["artifact_id"] == art_m.artifact_id
+                assert "413" in res2_box[0]["error"]
+                # Local worker journal STILL preserves the completed build + artifact_id!
+                saved2 = journal.get(op2)
+                assert saved2 is not None
+                assert saved2.state == "completed"
+                assert saved2.result_ok is True
+                assert saved2.data["artifact_id"] == art_m.artifact_id
+                assert saved2.acked is True
+            finally:
+                journal.close()

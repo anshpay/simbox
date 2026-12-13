@@ -658,6 +658,7 @@ class MeshBroker:
         self._pending_revocations: set[str] = set()
         self._in_flight_artifact_uploads: set[str] = set()
         self._nodes_dir_fsync_needed = False
+        self._ops_dir_fsync_needed = False
         self._ops: dict[str, _OpRecord] = {}
         self._tombstones: dict[str, _OpTombstone] = {}
         self._session_receipts: dict[str, _SessionReceipt] = {}
@@ -1129,16 +1130,32 @@ class MeshBroker:
         except _PostReplaceFsyncError:
             # ops.json was already replaced on disk; keep in-memory state synchronized
             # with the committed file while still surfacing 507 to the caller.
+            self._ops_dir_fsync_needed = True
             self._ops = ops_copy
             self._tombstones = tombs_copy
             self._session_receipts = receipts_copy
             raise
+        self._ops_dir_fsync_needed = False
         self._ops = ops_copy
         self._tombstones = tombs_copy
         self._session_receipts = receipts_copy
         for op_id in evicted_frames:
             with contextlib.suppress(OSError):
                 self._frame_path(op_id).unlink(missing_ok=True)
+
+    def _sync_ops_dir_unlocked(self) -> None:
+        """Retry directory fsync after an earlier post-replace ops.json fsync failure."""
+        self._ensure_broker_lock_unlocked()
+        try:
+            _fsync_dir_strict(self.mesh_dir)
+        except OSError as exc:
+            raise MeshOperationError(
+                f"Failed to fsync mesh state directory {self.mesh_dir}: {exc}",
+                code="journal_unavailable",
+                http_status=507,
+                hint="Check disk space and filesystem health for SIMBOX_HOME/mesh.",
+            ) from exc
+        self._ops_dir_fsync_needed = False
 
     def _reconcile_ops_against_nodes_unlocked(self, *, startup: bool = False) -> bool:
         """Reconcile non-terminal op records against authoritative ``nodes.json``."""
@@ -2946,6 +2963,8 @@ class MeshBroker:
                 except BaseException:
                     rec.uploaded_artifact_id = prev_aid
                     raise
+            elif self._ops_dir_fsync_needed:
+                self._sync_ops_dir_unlocked()
             entry.last_seen = time.monotonic()
 
     def close(self) -> None:

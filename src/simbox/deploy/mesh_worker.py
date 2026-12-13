@@ -2202,6 +2202,23 @@ def _validate_completion_ack(resp: Mapping[str, Any], entry: _WorkerOpEntry) -> 
         )
 
 
+def _build_artifact_transfer_failed_result(
+    entry: _WorkerOpEntry, *, message: str, error_type: str
+) -> MeshJobResult:
+    """Build a compact failed completion reporting permanent CAS transfer failure."""
+    preserved = {k: entry.data[k] for k in _COMPACT_LIFECYCLE_KEYS if k in entry.data}
+    preserved["error_domain"] = "artifact_transfer"
+    return MeshJobResult(
+        ok=False,
+        op=entry.op,
+        outcome="failed",
+        detail=message,
+        data=preserved,
+        error=message,
+        error_type=error_type,
+    )
+
+
 def _deliver_completion(
     journal: WorkerOpJournal,
     entry: _WorkerOpEntry,
@@ -2210,72 +2227,197 @@ def _deliver_completion(
     key: str,
     stop_event: threading.Event,
     once: bool,
+    heartbeat_interval: float = _DEFAULT_HEARTBEAT_INTERVAL,
+    raise_on_superseded: bool = False,
 ) -> bool:
     """Deliver one durable completion via ``action='complete'`` until acked or superseded.
 
+    Keeps a lease heartbeat active across CAS artifact upload, retry backoff, and completion
+    acknowledgement so large uploads or transient retries never expire the worker lease.
     For completed ``run_step`` entries with ``artifact_upload_pending=True``, uploads the
-    locally cached CAS output artifact first with backoff on transient errors before
-    sending ``action='complete'``, preserving the completed build outcome across transient
-    network/console failures.
+    locally cached CAS output artifact first with backoff on transient errors before sending
+    ``action='complete'``. If the console rejects the archive with HTTP 413, keeps the
+    completed build and ``artifact_id`` in the local journal and sends a compact failed
+    ``artifact_transfer`` completion so the operator receives an immediate explanation.
 
-    Returns ``True`` if the entry was acknowledged (or superseded by a newer lease),
-    or ``False`` if ``stop_event`` interrupted delivery or delivery was permanently abandoned.
+    Returns ``True`` if the entry was acknowledged (or superseded when
+    ``raise_on_superseded=False``), or ``False`` if ``stop_event`` interrupted delivery or
+    delivery was permanently abandoned.
     """
-    delay = 1.0
-    reupload_confirmed = False
-    pending_is_repair = False
-    while not stop_event.is_set():
-        raw_aid = entry.data.get("artifact_id")
-        if (
-            entry.artifact_upload_pending
-            and entry.op == "run_step"
-            and entry.result_ok is True
-            and isinstance(raw_aid, str)
-        ):
-            store = ArtifactStore(journal.paths)
-            if not store.verify(raw_aid):
-                msg = f"Cached build output artifact {raw_aid!r} is missing from worker CAS"
-                if once:
-                    raise FabricError(msg)
-                logger.error(
-                    "Cannot deliver %s: %s; marking delivery abandoned in local journal.",
-                    entry.op_id,
-                    msg,
-                )
-                journal.mark_delivery_abandoned(entry.op_id)
-                return False
+    hb_abort = threading.Event()
+
+    def _deliver_loop() -> bool:
+        nonlocal entry
+        delay = 1.0
+        reupload_confirmed = False
+        pending_is_repair = False
+        transfer_failure_result: MeshJobResult | None = None
+        while not stop_event.is_set() and not hb_abort.is_set():
+            raw_aid = entry.data.get("artifact_id")
+            if (
+                transfer_failure_result is None
+                and entry.artifact_upload_pending
+                and entry.op == "run_step"
+                and entry.result_ok is True
+                and isinstance(raw_aid, str)
+            ):
+                store = ArtifactStore(journal.paths)
+                if not store.verify(raw_aid):
+                    msg = f"Cached build output artifact {raw_aid!r} is missing from worker CAS"
+                    if once:
+                        raise FabricError(msg)
+                    logger.error(
+                        "Cannot deliver %s: %s; marking delivery abandoned in local journal.",
+                        entry.op_id,
+                        msg,
+                    )
+                    journal.mark_delivery_abandoned(entry.op_id)
+                    return False
+                try:
+                    upload_worker_artifact(
+                        origin,
+                        key,
+                        session_id=entry.session_id,
+                        lease_generation=entry.lease_generation,
+                        op_id=entry.op_id,
+                        artifact_id=raw_aid,
+                        store=store,
+                    )
+                except MeshWorkerRejected:
+                    raise
+                except MeshLeaseSuperseded:
+                    journal.mark_acked(entry.op_id)
+                    if raise_on_superseded:
+                        raise
+                    return True
+                except MeshUploadRejected as exc:
+                    logger.error(
+                        "CAS artifact upload for %s rejected with HTTP 413; keeping completed "
+                        "build %s in local journal and reporting artifact_transfer failure.",
+                        entry.op_id,
+                        raw_aid[:12],
+                    )
+                    transfer_failure_result = _build_artifact_transfer_failed_result(
+                        entry,
+                        message=(
+                            f"Build succeeded locally (artifact {raw_aid[:12]} cached on worker) "
+                            f"but CAS artifact upload was rejected (HTTP 413): {exc}. "
+                            "Check proxy upload limits."
+                        ),
+                        error_type="MeshUploadRejected",
+                    )
+                except MeshOperationError as exc:
+                    if _is_permanent_upload_error(exc):
+                        if once:
+                            raise
+                        logger.error(
+                            "CAS artifact upload for %s permanently rejected (%s: %s); marking "
+                            "delivery abandoned in local journal and resuming lease polling.",
+                            entry.op_id,
+                            exc.code,
+                            exc,
+                        )
+                        journal.mark_delivery_abandoned(entry.op_id)
+                        return False
+                    if once:
+                        raise
+                    logger.warning(
+                        "CAS artifact upload failed transiently for %s (%s). Retrying in %.0fs.",
+                        entry.op_id,
+                        exc,
+                        delay,
+                    )
+                    if hb_abort.is_set():
+                        break
+                    stop_event.wait(delay)
+                    delay = min(delay * 2.0, _MAX_BACKOFF_SECONDS)
+                    continue
+                except (FabricError, OSError) as exc:
+                    if once:
+                        raise
+                    logger.warning(
+                        "CAS artifact upload failed transiently for %s (%s). Retrying in %.0fs.",
+                        entry.op_id,
+                        exc,
+                        delay,
+                    )
+                    if hb_abort.is_set():
+                        break
+                    stop_event.wait(delay)
+                    delay = min(delay * 2.0, _MAX_BACKOFF_SECONDS)
+                    continue
+                else:
+                    journal.mark_artifact_uploaded(entry.op_id)
+                    if pending_is_repair:
+                        reupload_confirmed = True
+                        pending_is_repair = False
+                    delay = 1.0
+
+            if hb_abort.is_set() or stop_event.is_set():
+                break
+
+            result = (
+                transfer_failure_result
+                if transfer_failure_result is not None
+                else journal.build_completion_result(entry)
+            )
+            payload = _build_complete_payload(entry, result)
             try:
-                upload_worker_artifact(
-                    origin,
-                    key,
-                    session_id=entry.session_id,
-                    lease_generation=entry.lease_generation,
-                    op_id=entry.op_id,
-                    artifact_id=raw_aid,
-                    store=store,
-                )
+                resp = mesh_exchange(origin, "poll", key, payload)
+                _validate_completion_ack(resp, entry)
             except MeshWorkerRejected:
                 raise
             except MeshLeaseSuperseded:
+                # Superseded by a newer lease generation; stop retrying this old lease.
                 journal.mark_acked(entry.op_id)
+                if raise_on_superseded:
+                    raise
                 return True
             except MeshUploadRejected:
+                if transfer_failure_result is None and not entry.compacted:
+                    compact = _compact_413_result(entry)
+                    entry = journal.record_finished(
+                        entry.op_id,
+                        result=compact,
+                        exec_ms=entry.exec_ms,
+                        compacted=True,
+                        artifact_upload_pending=entry.artifact_upload_pending,
+                    )
+                    continue
                 if once:
                     raise
+                # Proxy persistently rejects even the compacted completion with HTTP 413:
+                # record a terminal delivery-abandoned state while preserving the result in the
+                # local journal for deduplication/recovery so startup and lease polling can resume.
                 logger.error(
-                    "CAS artifact upload for %s permanently rejected with HTTP 413; preserving "
-                    "completed build in local journal and resuming lease polling.",
+                    "Mesh completion for %s persistently rejected with HTTP 413 even after "
+                    "compaction; preserving outcome in local journal and resuming lease polling.",
                     entry.op_id,
                 )
                 journal.mark_delivery_abandoned(entry.op_id)
                 return False
             except MeshOperationError as exc:
-                if _is_permanent_upload_error(exc):
+                # If the broker evicted the prior op record and created a fresh one with no
+                # committed uploaded_artifact_id, schedule a CAS artifact upload through the
+                # same transient-retry upload path above before retrying completion.
+                if (
+                    transfer_failure_result is None
+                    and not reupload_confirmed
+                    and exc.http_status == 400
+                    and exc.code == "invalid_completion"
+                    and entry.op == "run_step"
+                    and entry.result_ok is True
+                    and isinstance(raw_aid, str)
+                ):
+                    pending_is_repair = True
+                    journal.mark_artifact_upload_pending(entry.op_id)
+                    continue
+                if exc.http_status == 400 and exc.code in _PERMANENT_COMPLETION_ERROR_CODES:
                     if once:
                         raise
                     logger.error(
-                        "CAS artifact upload for %s permanently rejected (%s: %s); marking "
-                        "delivery abandoned in local journal and resuming lease polling.",
+                        "Mesh completion for %s permanently rejected (%s: %s); marking delivery "
+                        "abandoned in local journal and resuming lease polling.",
                         entry.op_id,
                         exc.code,
                         exc,
@@ -2285,120 +2427,53 @@ def _deliver_completion(
                 if once:
                     raise
                 logger.warning(
-                    "CAS artifact upload failed transiently for %s (%s). Retrying in %.0fs.",
+                    "Mesh completion ack failed for %s (%s). Retrying in %.0fs.",
                     entry.op_id,
                     exc,
                     delay,
                 )
+                if hb_abort.is_set():
+                    break
                 stop_event.wait(delay)
                 delay = min(delay * 2.0, _MAX_BACKOFF_SECONDS)
                 continue
-            except (FabricError, OSError) as exc:
+            except FabricError as exc:
                 if once:
                     raise
                 logger.warning(
-                    "CAS artifact upload failed transiently for %s (%s). Retrying in %.0fs.",
+                    "Mesh completion ack failed for %s (%s). Retrying in %.0fs.",
                     entry.op_id,
                     exc,
                     delay,
                 )
+                if hb_abort.is_set():
+                    break
                 stop_event.wait(delay)
                 delay = min(delay * 2.0, _MAX_BACKOFF_SECONDS)
                 continue
-            journal.mark_artifact_uploaded(entry.op_id)
-            if pending_is_repair:
-                reupload_confirmed = True
-                pending_is_repair = False
-            delay = 1.0
 
-        result = journal.build_completion_result(entry)
-        payload = _build_complete_payload(entry, result)
-        try:
-            resp = mesh_exchange(origin, "poll", key, payload)
-            _validate_completion_ack(resp, entry)
-        except MeshWorkerRejected:
-            raise
-        except MeshLeaseSuperseded:
-            # Superseded by a newer lease generation; stop retrying this old lease.
             journal.mark_acked(entry.op_id)
             return True
-        except MeshUploadRejected:
-            if not entry.compacted:
-                compact = _compact_413_result(entry)
-                entry = journal.record_finished(
-                    entry.op_id,
-                    result=compact,
-                    exec_ms=entry.exec_ms,
-                    compacted=True,
-                    artifact_upload_pending=entry.artifact_upload_pending,
-                )
-                continue
-            if once:
-                raise
-            # Proxy persistently rejects even the compacted completion with HTTP 413:
-            # record a terminal delivery-abandoned state while preserving the result in the
-            # local journal for deduplication/recovery so startup and lease polling can resume.
-            logger.error(
-                "Mesh completion for %s persistently rejected with HTTP 413 even after "
-                "compaction; preserving outcome in local journal and resuming lease polling.",
-                entry.op_id,
-            )
-            journal.mark_delivery_abandoned(entry.op_id)
-            return False
-        except MeshOperationError as exc:
-            # If the broker evicted the prior op record and created a fresh one with no
-            # committed uploaded_artifact_id, schedule a CAS artifact upload through the
-            # same transient-retry upload path above before retrying completion.
-            if (
-                not reupload_confirmed
-                and exc.http_status == 400
-                and exc.code == "invalid_completion"
-                and entry.op == "run_step"
-                and entry.result_ok is True
-                and isinstance(raw_aid, str)
-            ):
-                pending_is_repair = True
-                journal.mark_artifact_upload_pending(entry.op_id)
-                continue
-            if exc.http_status == 400 and exc.code in _PERMANENT_COMPLETION_ERROR_CODES:
-                if once:
-                    raise
-                logger.error(
-                    "Mesh completion for %s permanently rejected (%s: %s); marking delivery "
-                    "abandoned in local journal and resuming lease polling.",
-                    entry.op_id,
-                    exc.code,
-                    exc,
-                )
-                journal.mark_delivery_abandoned(entry.op_id)
-                return False
-            if once:
-                raise
-            logger.warning(
-                "Mesh completion ack failed for %s (%s). Retrying in %.0fs.",
-                entry.op_id,
-                exc,
-                delay,
-            )
-            stop_event.wait(delay)
-            delay = min(delay * 2.0, _MAX_BACKOFF_SECONDS)
-            continue
-        except FabricError as exc:
-            if once:
-                raise
-            logger.warning(
-                "Mesh completion ack failed for %s (%s). Retrying in %.0fs.",
-                entry.op_id,
-                exc,
-                delay,
-            )
-            stop_event.wait(delay)
-            delay = min(delay * 2.0, _MAX_BACKOFF_SECONDS)
-            continue
+        return False
 
+    delivered, hb_exc = _run_with_heartbeat(
+        origin=origin,
+        key=key,
+        session_id=entry.session_id,
+        lease_generation=entry.lease_generation,
+        stop_event=stop_event,
+        interval=heartbeat_interval,
+        on_fatal=lambda _exc: hb_abort.set(),
+        fn=_deliver_loop,
+    )
+    if isinstance(hb_exc, MeshWorkerRejected):
+        raise hb_exc
+    if isinstance(hb_exc, MeshLeaseSuperseded):
         journal.mark_acked(entry.op_id)
+        if raise_on_superseded:
+            raise hb_exc
         return True
-    return False
+    return bool(delivered)
 
 
 def _run_with_heartbeat(
@@ -2410,6 +2485,7 @@ def _run_with_heartbeat(
     stop_event: threading.Event,
     interval: float,
     fn: Any,
+    on_fatal: Any = None,
 ) -> tuple[Any, Exception | None]:
     """Run ``fn()`` while emitting periodic ``action='heartbeat'`` keepalives."""
     done = threading.Event()
@@ -2431,6 +2507,9 @@ def _run_with_heartbeat(
                 )
             except (MeshWorkerRejected, MeshLeaseSuperseded) as exc:
                 fatal_exc.append(exc)
+                if on_fatal is not None:
+                    with contextlib.suppress(Exception):
+                        on_fatal(exc)
                 return
             except FabricError:
                 # Transient network blip during execution: keep waiting for completion ack.
@@ -2717,6 +2796,8 @@ def serve_mesh_worker(
                 key=clean_key,
                 stop_event=active_stop,
                 once=once,
+                heartbeat_interval=exec_hb_interval,
+                raise_on_superseded=False,
             )
 
         # Step 2: Explicitly establish this worker session and fetch lease_generation.
@@ -2881,6 +2962,8 @@ def serve_mesh_worker(
                 key=clean_key,
                 stop_event=active_stop,
                 once=once,
+                heartbeat_interval=exec_hb_interval,
+                raise_on_superseded=True,
             )
             if once:
                 # Never poll for a second lease in --once mode after completing one job.
