@@ -1290,6 +1290,7 @@ class TestProtocolSanitizationAndProbeAll:
 
         entered = _threading.Event()
         blocker = _threading.Event()
+        exited = _threading.Event()
 
         class _TypeErrorDriver(_StubProbeDriver):
             def probe_capabilities(
@@ -1303,8 +1304,11 @@ class TestProtocolSanitizationAndProbeAll:
                 self, *, node_id: str | None = None, labels: tuple[str, ...] = ()
             ) -> NodeCapabilityManifest:
                 entered.set()
-                blocker.wait(timeout=10.0)
-                return super().probe_capabilities(node_id=node_id, labels=labels)
+                try:
+                    blocker.wait(timeout=10.0)
+                    return super().probe_capabilities(node_id=node_id, labels=labels)
+                finally:
+                    exited.set()
 
         reg = DriverRegistry()
         reg.register(_TypeErrorDriver(BackendKind.LINUX_X86SIM, HardwareProvenance.LINUX_EMULATED))
@@ -1313,9 +1317,162 @@ class TestProtocolSanitizationAndProbeAll:
             with pytest.raises(TypeError, match="unexpected probe bug"):
                 reg.probe_all(timeout=5.0)
             assert entered.is_set()
-            assert not blocker.is_set()
+            assert not exited.is_set()
         finally:
             blocker.set()
+            assert exited.wait(timeout=5.0)
+
+    def test_probe_all_setup_avoids_driver_properties_dedups_hung_driver_and_rejects_late_results(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import threading as _threading
+        import time as _time
+
+        from simbox.fabric import protocol as proto_mod
+
+        # 1. Registration captures fallback metadata; probe_all setup never reads driver.provenance.
+        prop_calls = 0
+
+        class _PostRegExplodingPropDriver(_StubProbeDriver):
+            @property
+            def provenance(self) -> HardwareProvenance:
+                nonlocal prop_calls
+                prop_calls += 1
+                if prop_calls > 1:
+                    raise AssertionError("provenance must not be read after register()")
+                return super().provenance
+
+        reg_prop = DriverRegistry()
+        reg_prop.register(
+            _PostRegExplodingPropDriver(
+                BackendKind.MAC_TART_VM, HardwareProvenance.EXTERNAL_PROVIDER
+            )
+        )
+        res_prop = reg_prop.probe_all(timeout=5.0)
+        assert len(res_prop) == 1
+        assert res_prop[0].status is NodeStatus.READY
+        assert prop_calls == 1
+
+        # 2. Hung driver is not re-entered while previous probe is running, and recovers once done.
+        hung_entered = _threading.Event()
+        hung_release = _threading.Event()
+        hung_exited = _threading.Event()
+        hung_calls = 0
+
+        class _HungDriver(_StubProbeDriver):
+            def probe_capabilities(
+                self, *, node_id: str | None = None, labels: tuple[str, ...] = ()
+            ) -> NodeCapabilityManifest:
+                nonlocal hung_calls
+                hung_calls += 1
+                if hung_calls == 1:
+                    hung_entered.set()
+                    try:
+                        hung_release.wait(timeout=10.0)
+                    finally:
+                        hung_exited.set()
+                return super().probe_capabilities(node_id=node_id, labels=labels)
+
+        hung_drv = _HungDriver(BackendKind.ANDROID, HardwareProvenance.ANDROID_HOST)
+        reg_hung = DriverRegistry()
+        reg_hung.register(hung_drv)
+        try:
+            first = reg_hung.probe_all(timeout=0.05)
+            assert hung_entered.wait(timeout=2.0)
+            assert first[0].status is NodeStatus.OFFLINE
+            assert hung_calls == 1
+
+            # Second probe while still hung skips starting a duplicate probe immediately.
+            second = reg_hung.probe_all(timeout=0.5)
+            assert second[0].status is NodeStatus.OFFLINE
+            assert any("still running" in w for w in second[0].warnings)
+            assert hung_calls == 1
+
+            # Synchronous single-driver path (timeout=None) also respects in-flight guard.
+            second_sync = reg_hung.probe_all(timeout=None)
+            assert second_sync[0].status is NodeStatus.OFFLINE
+            assert any("still running" in w for w in second_sync[0].warnings)
+            assert hung_calls == 1
+        finally:
+            hung_release.set()
+            assert hung_exited.wait(timeout=5.0)
+
+        # Wait briefly for worker finally block to release in-flight tracking, then probe succeeds.
+        deadline_wait = _time.monotonic() + 2.0
+        third: list[NodeCapabilityManifest] = []
+        while _time.monotonic() < deadline_wait:
+            third = reg_hung.probe_all(timeout=5.0)
+            if third[0].status is NodeStatus.READY:
+                break
+            _time.sleep(0.01)
+        assert third and third[0].status is NodeStatus.READY
+        assert hung_calls == 2
+
+        # 3. Slot 2 finishing AFTER deadline while slot 1 builds offline manifest is rejected.
+        slot1_release = _threading.Event()
+        slot2_allow_finish = _threading.Event()
+        slot2_done = _threading.Event()
+
+        class _SlowSlot1(_StubProbeDriver):
+            def probe_capabilities(
+                self, *, node_id: str | None = None, labels: tuple[str, ...] = ()
+            ) -> NodeCapabilityManifest:
+                slot1_release.wait(timeout=5.0)
+                return super().probe_capabilities(node_id=node_id, labels=labels)
+
+        class _LateSlot2(_StubProbeDriver):
+            def probe_capabilities(
+                self, *, node_id: str | None = None, labels: tuple[str, ...] = ()
+            ) -> NodeCapabilityManifest:
+                slot2_allow_finish.wait(timeout=5.0)
+                try:
+                    return super().probe_capabilities(node_id=node_id, labels=labels)
+                finally:
+                    slot2_done.set()
+
+        orig_offline = proto_mod._offline_probe_manifest
+
+        def _release_slot2_after_deadline(
+            driver: Any,
+            backend: BackendKind,
+            labels: tuple[str, ...],
+            warning: str,
+            **kwargs: Any,
+        ) -> NodeCapabilityManifest:
+            if backend is BackendKind.LINUX_X86SIM and not slot2_allow_finish.is_set():
+                slot2_allow_finish.set()
+                assert slot2_done.wait(timeout=5.0)
+                # Give worker thread a moment to record completed_at and signal done.set().
+                _time.sleep(0.02)
+            return orig_offline(driver, backend, labels, warning, **kwargs)
+
+        monkeypatch.setattr(proto_mod, "_offline_probe_manifest", _release_slot2_after_deadline)
+        reg_late = DriverRegistry()
+        reg_late.register(_SlowSlot1(BackendKind.LINUX_X86SIM, HardwareProvenance.LINUX_EMULATED))
+        reg_late.register(_LateSlot2(BackendKind.MAC_NATIVE, HardwareProvenance.APPLE_HARDWARE))
+        try:
+            late_res = reg_late.probe_all(timeout=0.05)
+            assert late_res[0].status is NodeStatus.OFFLINE
+            assert late_res[1].status is NodeStatus.OFFLINE
+        finally:
+            slot1_release.set()
+            slot2_allow_finish.set()
+
+        # 4. RouteRequirements.source_preset round-trip validation.
+        oci_req = RouteRequirements(
+            step=StepKind.BOOT,
+            platform="macos",
+            runtime="macos-26.2",
+            required_backends=(BackendKind.MAC_TART_VM,),
+            source_preset="registry.example/team/macos-26.2-base:stable",
+        )
+        assert RouteRequirements.from_dict(oci_req.to_dict()) == oci_req
+        with pytest.raises(FabricError):
+            RouteRequirements(
+                step=StepKind.BOOT,
+                platform="macos",
+                source_preset="bad/../oci/ref",
+            )
 
     def test_probe_all_huge_timeout_and_timeout_path_never_reprobes_provenance(self) -> None:
         import threading as _threading

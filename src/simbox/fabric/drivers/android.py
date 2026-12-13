@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import fcntl
+import hashlib
 import inspect
 import math
 import os
@@ -13,6 +14,7 @@ import selectors
 import shlex
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -131,6 +133,8 @@ _SYSDIR_PKG_RE = re.compile(
     r"([A-Za-z0-9][A-Za-z0-9._-]{0,63})[/\\]([A-Za-z0-9][A-Za-z0-9._-]{0,63})(?:[/\\]|\Z)",
     re.ASCII | re.IGNORECASE,
 )
+_SYSDIR_KEY_INDEX_RE = re.compile(r"^image\.sysdir\.([1-9][0-9]*)\Z", re.ASCII)
+_EMULATOR_SERIAL_PORT_RE = re.compile(r"^emulator-([0-9]{1,5})\Z", re.ASCII)
 _PRESET_SEP_RE = re.compile(r"[\s_-]+")
 _ASCII_INT_RE = re.compile(r"^[+-]?[0-9]{1,10}\Z", re.ASCII)
 _MONKEY_ARG_ECHO_RE = re.compile(r"^[ \t]*(?:bash arg:|arg:|args:|data=)", re.ASCII)
@@ -152,6 +156,11 @@ _AVD_DUPLICATE_MARKERS: tuple[str, ...] = (
 _AVD_CREATE_LOCK_FILENAME = "avd-create.lock"
 _AVD_META_DIRNAME = "avd-meta"
 _MAX_AVD_META_BYTES = 16 * 1024
+_MAX_RUNTIME_TOKEN_LEN = 128
+_MAX_CONSOLE_RESPONSE_BYTES = 16 * 1024
+_MAX_CONSOLE_AUTH_TOKEN_BYTES = 4096
+_EMULATOR_CONSOLE_HOST = "127.0.0.1"
+_X86_ARM_INCOMPATIBLE_MIN_API = 28
 
 _LAUNCH_FAILURE_MARKERS: tuple[str, ...] = (
     "error:",
@@ -208,6 +217,23 @@ class _AvdDiskMetadata:
     device_name: str | None = None
     has_pointer_ini: bool = False
     has_config_ini: bool = False
+    avd_data_dir: Path | None = None
+    pointer_ini: Path | None = None
+
+
+@dataclass(frozen=True)
+class _SystemImageScanResult:
+    images: list[AndroidSystemImage]
+    truncated_roots: tuple[Path, ...]
+
+
+@dataclass(frozen=True)
+class _CreatableImageInventory:
+    all_images: list[AndroidSystemImage]
+    creatable_images: list[AndroidSystemImage]
+    incompatible_abi_images: list[AndroidSystemImage]
+    mgr_by_root: dict[str, Path | None]
+    truncated_roots: tuple[Path, ...]
 
 
 @dataclass(frozen=True)
@@ -802,6 +828,32 @@ def _paths_same_dir(a: Path, b: Path) -> bool:
         return a == b
 
 
+def _bounded_scandir_sorted(
+    directory: Path | str,
+    *,
+    remaining_budget: int,
+    deadline: float | None = None,
+    reverse: bool = False,
+) -> tuple[list[os.DirEntry[str]], int, bool]:
+    """Collect up to ``remaining_budget`` entries from ``os.scandir`` before sorting.
+
+    Returns ``(sorted_entries, consumed_count, truncated)`` while honoring ``deadline``.
+    """
+    if remaining_budget <= 0:
+        return [], 0, True
+    collected: list[os.DirEntry[str]] = []
+    truncated = False
+    with os.scandir(directory) as it:
+        for entry in it:
+            _check_deadline(deadline)
+            if len(collected) >= remaining_budget:
+                truncated = True
+                break
+            collected.append(entry)
+    collected.sort(key=lambda e: e.name, reverse=reverse)
+    return collected, len(collected), truncated
+
+
 def _find_avdmanager_in_sdk_root(root: Path) -> Path | None:
     """Locate ``avdmanager`` inside a single Android SDK root."""
     latest_cand = root / "cmdline-tools" / "latest" / "bin" / "avdmanager"
@@ -810,10 +862,14 @@ def _find_avdmanager_in_sdk_root(root: Path) -> Path | None:
     cmdline_dir = root / "cmdline-tools"
     if os.path.lexists(cmdline_dir) and not cmdline_dir.is_symlink() and cmdline_dir.is_dir():
         try:
-            entries = sorted(os.scandir(cmdline_dir), key=lambda e: e.name, reverse=True)
+            entries, _consumed, _trunc = _bounded_scandir_sorted(
+                cmdline_dir,
+                remaining_budget=_MAX_CMDLINE_TOOLS_VERSIONS,
+                reverse=True,
+            )
         except OSError:
             entries = []
-        for entry in entries[:_MAX_CMDLINE_TOOLS_VERSIONS]:
+        for entry in entries:
             if entry.name == "latest" or not _is_safe_sdk_segment(entry.name):
                 continue
             try:
@@ -851,18 +907,21 @@ def _android_presets_match(requested: str, actual: str) -> bool:
     return bool(norm_req) and norm_req == norm_act
 
 
-def _scan_system_images(
+def _scan_system_images_with_status(
     sdk_roots: Sequence[Path],
     *,
     deadline: float | None = None,
-) -> list[AndroidSystemImage]:
+) -> _SystemImageScanResult:
     """Scan ``<sdk_root>/system-images/android-<api>/<tag>/<abi>`` with bounded traversal.
 
-    Retains one candidate per ``(package_id, sdk_root)`` pair so callers can filter by
-    per-root tool availability (e.g. ``avdmanager``) before deduplicating across roots.
+    Enforces ``_MAX_SYSTEM_IMAGE_SCAN_ENTRIES`` and ``deadline`` while reading ``os.scandir``
+    before sorting so huge directories cannot exhaust memory. Retains one candidate per
+    ``(package_id, sdk_root)`` pair so callers can filter by per-root tool availability
+    and host architecture compatibility before deduplicating across roots.
     """
     candidates: list[tuple[int, AndroidSystemImage]] = []
     seen_pkg_roots: set[tuple[str, str]] = set()
+    truncated_roots: list[Path] = []
 
     for root_idx, root in enumerate(sdk_roots):
         _check_deadline(deadline)
@@ -874,44 +933,54 @@ def _scan_system_images(
             or not sys_img_root.is_dir()
         ):
             continue
-        visited = 0
+        remaining = _MAX_SYSTEM_IMAGE_SCAN_ENTRIES
+        root_truncated = False
         try:
-            api_entries = sorted(os.scandir(sys_img_root), key=lambda e: e.name)
+            api_entries, consumed, trunc = _bounded_scandir_sorted(
+                sys_img_root, remaining_budget=remaining, deadline=deadline
+            )
+            remaining -= consumed
+            root_truncated = root_truncated or trunc
         except OSError:
             continue
         for api_entry in api_entries:
             _check_deadline(deadline)
-            visited += 1
-            if visited > _MAX_SYSTEM_IMAGE_SCAN_ENTRIES:
-                break
             api_name = api_entry.name
             if not _is_valid_android_runtime_token(api_name):
                 continue
             try:
                 if not api_entry.is_dir(follow_symlinks=False):
                     continue
-                tag_entries = sorted(os.scandir(api_entry.path), key=lambda e: e.name)
+                if remaining <= 0:
+                    root_truncated = True
+                    break
+                tag_entries, consumed, trunc = _bounded_scandir_sorted(
+                    api_entry.path, remaining_budget=remaining, deadline=deadline
+                )
+                remaining -= consumed
+                root_truncated = root_truncated or trunc
             except OSError:
                 continue
             for tag_entry in tag_entries:
                 _check_deadline(deadline)
-                visited += 1
-                if visited > _MAX_SYSTEM_IMAGE_SCAN_ENTRIES:
-                    break
                 tag_name = tag_entry.name
                 if not _is_safe_sdk_segment(tag_name):
                     continue
                 try:
                     if not tag_entry.is_dir(follow_symlinks=False):
                         continue
-                    abi_entries = sorted(os.scandir(tag_entry.path), key=lambda e: e.name)
+                    if remaining <= 0:
+                        root_truncated = True
+                        break
+                    abi_entries, consumed, trunc = _bounded_scandir_sorted(
+                        tag_entry.path, remaining_budget=remaining, deadline=deadline
+                    )
+                    remaining -= consumed
+                    root_truncated = root_truncated or trunc
                 except OSError:
                     continue
                 for abi_entry in abi_entries:
                     _check_deadline(deadline)
-                    visited += 1
-                    if visited > _MAX_SYSTEM_IMAGE_SCAN_ENTRIES:
-                        break
                     abi_name = abi_entry.name
                     if not _is_safe_sdk_segment(abi_name):
                         continue
@@ -944,8 +1013,10 @@ def _scan_system_images(
                             ),
                         )
                     )
-            if visited > _MAX_SYSTEM_IMAGE_SCAN_ENTRIES:
+            if remaining <= 0 and root_truncated:
                 break
+        if root_truncated:
+            truncated_roots.append(root)
 
     candidates.sort(
         key=lambda item: (
@@ -957,13 +1028,80 @@ def _scan_system_images(
             item[0],
         )
     )
-    return [img for _idx, img in candidates]
+    return _SystemImageScanResult(
+        images=[img for _idx, img in candidates],
+        truncated_roots=tuple(truncated_roots),
+    )
+
+
+def _scan_system_images(
+    sdk_roots: Sequence[Path],
+    *,
+    deadline: float | None = None,
+) -> list[AndroidSystemImage]:
+    """Scan ``<sdk_root>/system-images/android-<api>/<tag>/<abi>`` with bounded traversal."""
+    return _scan_system_images_with_status(sdk_roots, deadline=deadline).images
+
+
+def _is_abi_compatible_with_host(
+    abi: str,
+    host_arch: str,
+    *,
+    api_level: int | None = None,
+) -> bool:
+    """Return True if the Android Emulator on ``host_arch`` can run ``abi`` at ``api_level``.
+
+    Matches Android Emulator 35.3+ launcher rules:
+    - On ``x86_64``/``amd64`` hosts, ``x86_64`` and ``x86`` are runnable; ARM images
+      (``arm64-v8a``, ``arm64``, ``armeabi-v7a``, ``armeabi``) are rejected at API >= 28
+      (and preview/non-numeric APIs).
+    - On ``arm64``/``aarch64`` hosts (Apple Silicon / Linux aarch64), ARM ABIs are runnable
+      while ``x86_64``/``x86`` images cannot be executed.
+    """
+    host_lower = host_arch.strip().lower()
+    abi_lower = abi.strip().lower()
+    if not abi_lower:
+        return False
+    is_x86_abi = abi_lower in {"x86_64", "x86"}
+    is_arm_abi = abi_lower in {"arm64-v8a", "arm64", "armeabi-v7a", "armeabi"}
+
+    if host_lower in _X86_64_ARCHES:
+        if is_x86_abi:
+            return True
+        if is_arm_abi:
+            return api_level is not None and api_level < _X86_ARM_INCOMPATIBLE_MIN_API
+        return False
+
+    if host_lower in _APPLE_SILICON_ARCHES:
+        return is_arm_abi
+
+    return is_x86_abi or is_arm_abi
+
+
+def _parse_system_image_package_id(
+    package_id: str,
+) -> tuple[str, int | None, int | None, str, str] | None:
+    """Parse ``system-images;<api>;<tag>;<abi>`` into ``(api_tok, major, minor, tag, abi)``."""
+    if not _SYSTEM_IMAGE_PKG_RE.match(package_id) or ".." in package_id:
+        return None
+    parts = package_id.split(";")
+    if len(parts) != 4 or parts[0].lower() != "system-images":
+        return None
+    api_tok, tag_s, abi_s = parts[1], parts[2], parts[3]
+    if (
+        not _is_valid_android_runtime_token(api_tok)
+        or not _is_safe_sdk_segment(tag_s)
+        or not _is_safe_sdk_segment(abi_s)
+    ):
+        return None
+    major, minor = _extract_api_version(api_tok)
+    return api_tok, major, minor, tag_s, abi_s
 
 
 def _preferred_abis_for_host(host_arch: str) -> tuple[str, ...]:
     lower = host_arch.strip().lower()
     if lower in _APPLE_SILICON_ARCHES:
-        return ("arm64-v8a", "x86_64", "armeabi-v7a", "x86")
+        return ("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
     if lower in _X86_64_ARCHES:
         return ("x86_64", "x86", "arm64-v8a", "armeabi-v7a")
     return ("x86_64", "arm64-v8a", "x86", "armeabi-v7a")
@@ -975,8 +1113,13 @@ def _select_system_image(
     requested_runtime: str | None,
     host_arch: str,
 ) -> AndroidSystemImage | None:
-    """Select the best installed system image honoring ``requested_runtime`` and host ABI."""
-    if not images:
+    """Select the best host-compatible system image honoring ``requested_runtime`` and ABI."""
+    compatible_images = [
+        img
+        for img in images
+        if _is_abi_compatible_with_host(img.abi, host_arch, api_level=img.api_level)
+    ]
+    if not compatible_images:
         return None
     if requested_runtime is not None:
         req_stripped = requested_runtime.strip()
@@ -984,7 +1127,7 @@ def _select_system_image(
         normalized_rt = _normalize_android_runtime_request(req_stripped)
         candidates = [
             img
-            for img in images
+            for img in compatible_images
             if img.package_id.lower() == req_lower
             or (
                 normalized_rt is not None
@@ -993,7 +1136,7 @@ def _select_system_image(
             )
         ]
     else:
-        candidates = list(images)
+        candidates = compatible_images
 
     if not candidates:
         return None
@@ -1094,16 +1237,29 @@ def _parse_avd_ini_lines(raw: str) -> dict[str, str]:
     return parsed
 
 
+def _sysdir_key_sort_rank(key_l: str) -> tuple[int, int, str] | None:
+    """Return emulator search-order rank for ``image.sysdir.<N>`` or ``image.sysdir``."""
+    match = _SYSDIR_KEY_INDEX_RE.match(key_l)
+    if match is not None:
+        return (0, int(match.group(1)), key_l)
+    if key_l == "image.sysdir":
+        return (1, 0, key_l)
+    return None
+
+
 def _extract_sysdir_metadata(
     entries: Mapping[str, str],
 ) -> tuple[str | None, str | None, str | None]:
-    """Extract ``(runtime, package_id, sysdir_rel)`` from ``image.sysdir.*`` keys."""
-    runtime: str | None = None
-    package_id: str | None = None
-    sysdir_rel: str | None = None
+    """Extract ``(runtime, package_id, sysdir_rel)`` in emulator ``image.sysdir`` search order."""
+    ordered: list[tuple[tuple[int, int, str], str]] = []
     for key_l, val_s in entries.items():
-        if not key_l.startswith("image.sysdir"):
+        rank = _sysdir_key_sort_rank(key_l)
+        if rank is None or not val_s:
             continue
+        ordered.append((rank, val_s))
+    ordered.sort(key=lambda item: item[0])
+
+    for _rank, val_s in ordered:
         pkg_match = _SYSDIR_PKG_RE.search(val_s)
         if pkg_match is not None:
             api_s, tag_s, abi_s = pkg_match.groups()
@@ -1112,19 +1268,17 @@ def _extract_sysdir_metadata(
                 and _is_safe_sdk_segment(tag_s)
                 and _is_safe_sdk_segment(abi_s)
             ):
-                if runtime is None:
-                    runtime = _normalize_android_runtime_request(api_s) or api_s.lower()
-                if package_id is None:
-                    package_id = f"system-images;{api_s};{tag_s};{abi_s}"
-                if sysdir_rel is None:
-                    sysdir_rel = f"system-images/{api_s}/{tag_s}/{abi_s}"
-                continue
+                runtime = _normalize_android_runtime_request(api_s) or api_s.lower()
+                package_id = f"system-images;{api_s};{tag_s};{abi_s}"
+                sysdir_rel = f"system-images/{api_s}/{tag_s}/{abi_s}"
+                return runtime, package_id, sysdir_rel
         sys_match = _SYSDIR_RUNTIME_RE.search(val_s)
-        if sys_match is not None and runtime is None:
+        if sys_match is not None:
             api_tok = sys_match.group(1)
             if _is_valid_android_runtime_token(api_tok):
                 runtime = _normalize_android_runtime_request(api_tok) or api_tok.lower()
-    return runtime, package_id, sysdir_rel
+                return runtime, None, None
+    return None, None, None
 
 
 def _read_avd_metadata_from_disk(
@@ -1144,6 +1298,8 @@ def _read_avd_metadata_from_disk(
     device_name: str | None = None
     has_pointer_ini = False
     has_config_ini = False
+    found_data_dir: Path | None = None
+    found_pointer_ini: Path | None = None
 
     for avd_home in _avd_home_dirs(env):
         if not os.path.lexists(avd_home) or avd_home.is_symlink() or not avd_home.is_dir():
@@ -1157,6 +1313,7 @@ def _read_avd_metadata_from_disk(
                     pointer_ini, _MAX_INI_FILE_BYTES, follow_symlinks=False
                 ).decode("utf-8", errors="replace")
                 has_pointer_ini = True
+                found_pointer_ini = pointer_ini
                 pointer_entries = _parse_avd_ini_lines(raw_pointer)
             except OSError:
                 pointer_entries = {}
@@ -1187,6 +1344,7 @@ def _read_avd_metadata_from_disk(
 
         config_entries: dict[str, str] = {}
         if avd_data_dir is not None:
+            found_data_dir = avd_data_dir
             config_ini = avd_data_dir / "config.ini"
             if os.path.lexists(config_ini) and not config_ini.is_symlink():
                 try:
@@ -1225,7 +1383,247 @@ def _read_avd_metadata_from_disk(
         device_name=device_name,
         has_pointer_ini=has_pointer_ini,
         has_config_ini=has_config_ini,
+        avd_data_dir=found_data_dir,
+        pointer_ini=found_pointer_ini,
     )
+
+
+def _resolve_avd_identity(
+    avd_name: str,
+    *,
+    env: Mapping[str, str],
+    meta: _AvdDiskMetadata | None = None,
+) -> str:
+    """Derive a stable directory-scoped identity for an AVD so separate AVD homes never collide."""
+    effective_meta = meta if meta is not None else _read_avd_metadata_from_disk(avd_name, env=env)
+    if effective_meta.avd_data_dir is not None:
+        return f"dir:{_canonical_path_key(effective_meta.avd_data_dir)}"
+    if effective_meta.pointer_ini is not None:
+        return f"ini:{_canonical_path_key(effective_meta.pointer_ini)}"
+    avd_homes = _avd_home_dirs(env)
+    if avd_homes:
+        return f"home:{_canonical_path_key(avd_homes[0])}/{avd_name}"
+    return f"name:{avd_name}"
+
+
+def _read_emulator_console_auth_token(env: Mapping[str, str]) -> str | None:
+    """Read ``~/.emulator_console_auth_token`` safely without following symlinks."""
+    candidates: list[Path] = []
+    home_dir = _safe_expand_env_path(env.get("HOME"))
+    if home_dir is not None:
+        candidates.append(home_dir / ".emulator_console_auth_token")
+    user_home = _safe_expand_env_path(env.get("ANDROID_USER_HOME"))
+    if user_home is not None:
+        candidates.append(user_home / ".emulator_console_auth_token")
+    for token_path in candidates:
+        if not os.path.lexists(token_path) or token_path.is_symlink():
+            continue
+        try:
+            raw = read_bounded_regular_bytes(
+                token_path, _MAX_CONSOLE_AUTH_TOKEN_BYTES, follow_symlinks=False
+            ).decode("ascii")
+        except (OSError, UnicodeDecodeError):
+            continue
+        token = raw.strip()
+        if token and not has_control_chars(token) and not any(ch.isspace() for ch in token):
+            return token
+    return None
+
+
+def _console_read_response(
+    sock: socket.socket,
+    buf: bytearray,
+    *,
+    deadline: float,
+) -> tuple[list[str], str]:
+    """Read one Android Emulator console response ending with ``OK``/``OK:``/``KO:``."""
+    lines: list[str] = []
+    total_bytes = 0
+    while True:
+        while b"\n" in buf:
+            nl_idx = buf.index(b"\n")
+            raw_line = bytes(buf[: nl_idx + 1])
+            del buf[: nl_idx + 1]
+            decoded = raw_line.decode("utf-8", errors="replace").strip()
+            lines.append(decoded)
+            if decoded == "OK" or decoded.startswith("OK:"):
+                return lines, "ok"
+            if decoded.startswith("KO:"):
+                return lines, "ko"
+
+        rem = deadline - time.monotonic()
+        if rem <= 0.0:
+            return lines, "timeout"
+        sock.settimeout(rem)
+        try:
+            chunk = sock.recv(4096)
+        except TimeoutError:
+            return lines, "timeout"
+        except OSError:
+            return lines, "error"
+        if not chunk:
+            if buf:
+                tail = bytes(buf).decode("utf-8", errors="replace").strip()
+                buf.clear()
+                if tail:
+                    lines.append(tail)
+                    if tail == "OK" or tail.startswith("OK:"):
+                        return lines, "ok"
+                    if tail.startswith("KO:"):
+                        return lines, "ko"
+            return lines, "eof"
+        total_bytes += len(chunk)
+        if total_bytes > _MAX_CONSOLE_RESPONSE_BYTES:
+            return lines, "overflow"
+        buf.extend(chunk)
+
+
+def _kill_bound_emulator_console(
+    serial: str,
+    expected_avd: str,
+    *,
+    env: Mapping[str, str],
+    timeout: float,
+) -> tuple[bool, str, str | None, str | None]:
+    """Verify ``avd name`` and send ``kill`` over ONE persistent loopback TCP console socket.
+
+    Returns ``(ok, status, actual_avd, error_detail)`` where ``status`` is one of
+    ``"killed"``, ``"rebound"``, ``"auth_failed"``, or ``"bind_failed"``.
+    Because the kernel binds the open TCP socket to the peer that accepted it, ``kill``
+    can NEVER reach a replacement AVD that later reuses the same port.
+    """
+    port_match = _EMULATOR_SERIAL_PORT_RE.match(serial)
+    if port_match is None:
+        return (
+            False,
+            "bind_failed",
+            None,
+            f"Cannot bind emulator console shutdown for non-emulator serial {serial!r}",
+        )
+    port = int(port_match.group(1))
+    if not (1 <= port <= 65535):
+        return (
+            False,
+            "bind_failed",
+            None,
+            f"Invalid emulator console port in serial {serial!r}",
+        )
+
+    deadline = time.monotonic() + timeout
+    rem = deadline - time.monotonic()
+    if rem <= 0.0:
+        return False, "bind_failed", None, f"Timed out connecting to emulator console for {serial}"
+
+    try:
+        sock = socket.create_connection((_EMULATOR_CONSOLE_HOST, port), timeout=rem)
+    except OSError as exc:
+        return (
+            False,
+            "bind_failed",
+            None,
+            f"Cannot bind emulator console connection for {serial} on loopback port {port}: {exc}",
+        )
+
+    buf = bytearray()
+    with sock:
+        banner_lines, banner_status = _console_read_response(sock, buf, deadline=deadline)
+        if banner_status != "ok":
+            return (
+                False,
+                "bind_failed",
+                None,
+                f"Emulator console handshake for {serial} did not complete ({banner_status})",
+            )
+
+        if any("authentication required" in line.lower() for line in banner_lines):
+            token = _read_emulator_console_auth_token(env)
+            if token is None:
+                return (
+                    False,
+                    "auth_failed",
+                    None,
+                    f"Emulator console for {serial} requires authentication, but "
+                    "~/.emulator_console_auth_token was not found or unreadable",
+                )
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                return False, "auth_failed", None, f"Timed out authenticating console for {serial}"
+            sock.settimeout(rem)
+            try:
+                sock.sendall(f"auth {token}\r\n".encode("ascii"))
+            except OSError as exc:
+                return (
+                    False,
+                    "auth_failed",
+                    None,
+                    f"Failed sending emulator console authentication for {serial}: {exc}",
+                )
+            _auth_lines, auth_status = _console_read_response(sock, buf, deadline=deadline)
+            if auth_status != "ok":
+                return (
+                    False,
+                    "auth_failed",
+                    None,
+                    f"Emulator console authentication failed for {serial} ({auth_status})",
+                )
+
+        rem = deadline - time.monotonic()
+        if rem <= 0.0:
+            return False, "bind_failed", None, f"Timed out verifying AVD identity on {serial}"
+        sock.settimeout(rem)
+        try:
+            sock.sendall(b"avd name\r\n")
+        except OSError as exc:
+            return (
+                False,
+                "bind_failed",
+                None,
+                f"Failed querying bound emulator console identity on {serial}: {exc}",
+            )
+        name_lines, name_status = _console_read_response(sock, buf, deadline=deadline)
+        if name_status != "ok":
+            return (
+                False,
+                "bind_failed",
+                None,
+                f"Bound emulator console identity query failed on {serial} ({name_status})",
+            )
+        console_avd = _parse_avd_name_output("\n".join(name_lines))
+        if console_avd != expected_avd:
+            return (
+                False,
+                "rebound",
+                console_avd,
+                (
+                    f"Refusing to stop {serial}: bound emulator console belongs to AVD "
+                    f"{console_avd!r}, not {expected_avd!r}"
+                ),
+            )
+
+        rem = deadline - time.monotonic()
+        if rem <= 0.0:
+            return False, "bind_failed", expected_avd, f"Timed out sending kill to {serial}"
+        sock.settimeout(rem)
+        try:
+            sock.sendall(b"kill\r\n")
+        except OSError as exc:
+            return (
+                False,
+                "bind_failed",
+                expected_avd,
+                f"Bound emulator console closed before kill delivery on {serial}: {exc}",
+            )
+        kill_lines, kill_status = _console_read_response(sock, buf, deadline=deadline)
+        if kill_status != "ok":
+            detail = sanitize_single_line(" ".join(kill_lines), max_len=256)
+            return (
+                False,
+                "bind_failed",
+                expected_avd,
+                f"Bound emulator console kill failed on {serial} ({kill_status})"
+                + (f": {detail}" if detail else ""),
+            )
+        return True, "killed", expected_avd, None
 
 
 def _is_preexisting_unresolved_match(
@@ -1737,15 +2135,18 @@ class AndroidDriver:
         self,
         tools: _AndroidTools,
         *,
+        host_arch: str,
         deadline: float | None = None,
-    ) -> tuple[list[AndroidSystemImage], list[AndroidSystemImage], dict[str, Path | None]]:
-        """Scan system images, resolve ``avdmanager`` once per SDK root, and deduplicate.
+    ) -> _CreatableImageInventory:
+        """Scan system images, filter by host ABI and ``avdmanager``, and deduplicate.
 
-        Returns ``(all_candidates, creatable_images, avdmanager_by_root_key)``.
-        When the same package exists in multiple SDK roots, prefers the first root in
-        ``tools.sdk_roots`` priority order that actually has a usable ``avdmanager``.
+        Resolves ``avdmanager`` once per unique SDK root. Filters out system images whose ABI
+        cannot be executed by the emulator on ``host_arch`` (for example ``arm64-v8a`` at
+        API >= 28 on ``x86_64``). When the same package exists in multiple SDK roots, prefers
+        the first root in ``tools.sdk_roots`` priority order with a usable ``avdmanager``.
         """
-        all_candidates = _scan_system_images(tools.sdk_roots, deadline=deadline)
+        scan_result = _scan_system_images_with_status(tools.sdk_roots, deadline=deadline)
+        all_candidates = scan_result.images
         _check_deadline(deadline)
         mgr_by_root: dict[str, Path | None] = {}
         for root in tools.sdk_roots:
@@ -1755,7 +2156,9 @@ class AndroidDriver:
                 mgr_by_root[rkey] = self._resolve_avdmanager_for_sdk_root(tools, root)
 
         creatable: list[AndroidSystemImage] = []
+        incompatible_abi: list[AndroidSystemImage] = []
         seen_pkgs: set[str] = set()
+        seen_incompat_pkgs: set[str] = set()
         for img in all_candidates:
             rkey = _canonical_path_key(img.sdk_root)
             if rkey not in mgr_by_root:
@@ -1763,30 +2166,43 @@ class AndroidDriver:
             if mgr_by_root[rkey] is None:
                 continue
             pkg_lower = img.package_id.lower()
+            if not _is_abi_compatible_with_host(img.abi, host_arch, api_level=img.api_level):
+                if pkg_lower not in seen_incompat_pkgs:
+                    seen_incompat_pkgs.add(pkg_lower)
+                    incompatible_abi.append(img)
+                continue
             if pkg_lower in seen_pkgs:
                 continue
             seen_pkgs.add(pkg_lower)
             creatable.append(img)
-        return all_candidates, creatable, mgr_by_root
+        return _CreatableImageInventory(
+            all_images=all_candidates,
+            creatable_images=creatable,
+            incompatible_abi_images=incompatible_abi,
+            mgr_by_root=mgr_by_root,
+            truncated_roots=scan_result.truncated_roots,
+        )
 
-    def _avd_meta_path(self, avd_name: str) -> Path:
-        return self.paths.home / "android" / _AVD_META_DIRNAME / f"{avd_name}.json"
+    def _avd_meta_path(self, avd_name: str, *, avd_identity: str) -> Path:
+        digest = hashlib.sha256(avd_identity.encode("utf-8")).hexdigest()[:16]
+        return self.paths.home / "android" / _AVD_META_DIRNAME / f"{avd_name}-{digest}.json"
 
     def _save_avd_sdk_root(
         self,
         avd_name: str,
         *,
+        avd_identity: str,
         sdk_root: Path,
         package_id: str | None = None,
         runtime: str | None = None,
     ) -> None:
-        """Atomically persist the selected SDK root for ``avd_name`` under SIMBOX_HOME."""
+        """Atomically persist directory-scoped SDK root metadata under SIMBOX_HOME."""
         android_dir = self.paths.home / "android"
         meta_dir = android_dir / _AVD_META_DIRNAME
         self.paths.home.mkdir(parents=True, exist_ok=True)
         _ensure_private_dir(android_dir)
         _ensure_private_dir(meta_dir)
-        meta_path = meta_dir / f"{avd_name}.json"
+        meta_path = self._avd_meta_path(avd_name, avd_identity=avd_identity)
         if os.path.lexists(meta_path) and (meta_path.is_symlink() or not meta_path.is_file()):
             raise FabricError(
                 f"Refusing non-regular or symlinked Android AVD metadata path: {meta_path}",
@@ -1794,15 +2210,16 @@ class AndroidDriver:
             )
         payload: dict[str, Any] = {
             "avd_name": avd_name,
+            "avd_identity": avd_identity,
             "sdk_root": str(sdk_root),
             "package_id": package_id,
             "runtime": runtime,
         }
         atomic_write_json(meta_path, payload, mode=0o600)
 
-    def _load_avd_sdk_root(self, avd_name: str) -> Path | None:
-        """Load persisted SDK root metadata for ``avd_name`` if present and valid."""
-        meta_path = self._avd_meta_path(avd_name)
+    def _load_avd_sdk_root(self, avd_name: str, *, avd_identity: str) -> Path | None:
+        """Load persisted SDK root metadata strictly matching ``(avd_name, avd_identity)``."""
+        meta_path = self._avd_meta_path(avd_name, avd_identity=avd_identity)
         if not os.path.lexists(meta_path) or meta_path.is_symlink():
             return None
         try:
@@ -1813,6 +2230,8 @@ class AndroidDriver:
         except (OSError, UnicodeDecodeError, ValueError):
             return None
         if not isinstance(parsed, dict):
+            return None
+        if parsed.get("avd_name") != avd_name or parsed.get("avd_identity") != avd_identity:
             return None
         raw_root = parsed.get("sdk_root")
         if (
@@ -1833,6 +2252,31 @@ class AndroidDriver:
             return None
         return cand
 
+    def _find_sdk_root_for_sysdir(
+        self,
+        candidate_roots: Sequence[Path],
+        sysdir_rel: str,
+    ) -> Path | None:
+        """Find the highest-priority SDK root containing ``sysdir_rel`` safely."""
+        rel_path = Path(sysdir_rel)
+        if rel_path.is_absolute() or ".." in rel_path.parts:
+            return None
+        for require_complete in (True, False):
+            for root in candidate_roots:
+                try:
+                    img_dir = root / rel_path
+                    if (
+                        os.path.lexists(img_dir)
+                        and not img_dir.is_symlink()
+                        and img_dir.is_dir()
+                        and img_dir.resolve().is_relative_to(root.resolve())
+                        and (not require_complete or _is_complete_system_image_dir(img_dir))
+                    ):
+                        return root
+                except (OSError, RuntimeError, ValueError):
+                    continue
+        return None
+
     def _resolve_boot_sdk_root(
         self,
         avd_name: str,
@@ -1843,7 +2287,8 @@ class AndroidDriver:
         """Resolve the SDK root holding ``avd_name``'s system image for ``emulator`` launch."""
         primary_sdk_root = tools.sdk_roots[0] if tools.sdk_roots else None
         meta = _read_avd_metadata_from_disk(avd_name, env=base_env)
-        recorded_root = self._load_avd_sdk_root(avd_name)
+        avd_identity = _resolve_avd_identity(avd_name, env=base_env, meta=meta)
+        recorded_root = self._load_avd_sdk_root(avd_name, avd_identity=avd_identity)
 
         candidate_roots: list[Path] = []
         seen_keys: set[str] = set()
@@ -1856,33 +2301,9 @@ class AndroidDriver:
                 candidate_roots.append(root)
 
         if meta.sysdir_rel is not None:
-            rel_path = Path(meta.sysdir_rel)
-            if not rel_path.is_absolute() and ".." not in rel_path.parts:
-                for root in candidate_roots:
-                    try:
-                        img_dir = root / rel_path
-                        if (
-                            os.path.lexists(img_dir)
-                            and not img_dir.is_symlink()
-                            and img_dir.is_dir()
-                            and img_dir.resolve().is_relative_to(root.resolve())
-                            and _is_complete_system_image_dir(img_dir)
-                        ):
-                            return root
-                    except (OSError, RuntimeError, ValueError):
-                        continue
-                for root in candidate_roots:
-                    try:
-                        img_dir = root / rel_path
-                        if (
-                            os.path.lexists(img_dir)
-                            and not img_dir.is_symlink()
-                            and img_dir.is_dir()
-                            and img_dir.resolve().is_relative_to(root.resolve())
-                        ):
-                            return root
-                    except (OSError, RuntimeError, ValueError):
-                        continue
+            matched = self._find_sdk_root_for_sysdir(candidate_roots, meta.sysdir_rel)
+            if matched is not None:
+                return matched
 
         if recorded_root is not None:
             return recorded_root
@@ -2411,44 +2832,115 @@ class AndroidDriver:
                 degraded = True
                 warnings.append(sanitize_warning(f"Failed to list Android AVDs: {exc}"))
 
-            all_system_images, creatable_images, _mgr_by_root = (
-                self._resolve_creatable_system_images(tools, deadline=clean_deadline)
+            inv = self._resolve_creatable_system_images(
+                tools, host_arch=host_arch, deadline=clean_deadline
             )
+            all_system_images = inv.all_images
+            creatable_images = inv.creatable_images
+            if inv.truncated_roots:
+                degraded = True
+                for trunc_root in inv.truncated_roots:
+                    warnings.append(
+                        sanitize_warning(
+                            f"Android SDK system-images scan under {trunc_root} exceeded the "
+                            f"{_MAX_SYSTEM_IMAGE_SCAN_ENTRIES}-entry limit; inventory may be "
+                            "incomplete."
+                        )
+                    )
 
-            # Collect strictly Android runtimes (e.g. android-36.1, android-35) from creatable
-            # complete system images and existing AVD metadata, deduplicated newest first.
-            runtime_set: set[str] = set()
+            # Collect strictly Android canonical runtimes (e.g. android-36.1, android-35) AND
+            # exact runnable package selectors (system-images;android-35;google_apis;x86_64)
+            # from host-compatible creatable images and existing runnable AVDs.
+            alias_set: set[str] = set()
+            package_set: dict[str, str] = {}
             for img in creatable_images:
                 if _is_valid_android_runtime_token(img.runtime):
                     norm_rt = _normalize_android_runtime_request(img.runtime) or img.runtime.lower()
-                    runtime_set.add(norm_rt)
+                    alias_set.add(norm_rt)
+                if (
+                    len(img.package_id) <= _MAX_RUNTIME_TOKEN_LEN
+                    and _parse_system_image_package_id(img.package_id) is not None
+                ):
+                    package_set.setdefault(img.package_id.lower(), img.package_id)
+
             env_snapshot = self._build_env(sdk_root=primary_sdk_root)
+            runnable_avds: list[str] = []
+            incompatible_avds: list[tuple[str, str]] = []
             for avd in avds:
                 _check_deadline(clean_deadline)
-                avd_rt = _read_avd_runtime_from_disk(avd, env=env_snapshot)
+                avd_meta = _read_avd_metadata_from_disk(avd, env=env_snapshot)
+                avd_pkg = avd_meta.package_id
+                if avd_pkg is not None:
+                    parsed_pkg = _parse_system_image_package_id(avd_pkg)
+                    if parsed_pkg is not None:
+                        _api_tok, pkg_major, _pkg_minor, _tag_s, pkg_abi = parsed_pkg
+                        if not _is_abi_compatible_with_host(
+                            pkg_abi, host_arch, api_level=pkg_major
+                        ):
+                            incompatible_avds.append((avd, avd_pkg))
+                            continue
+                        if len(avd_pkg) <= _MAX_RUNTIME_TOKEN_LEN:
+                            package_set.setdefault(avd_pkg.lower(), avd_pkg)
+                runnable_avds.append(avd)
+                avd_rt = avd_meta.runtime
                 if avd_rt is not None and _is_valid_android_runtime_token(avd_rt):
                     norm_rt = _normalize_android_runtime_request(avd_rt) or avd_rt.lower()
-                    runtime_set.add(norm_rt)
+                    alias_set.add(norm_rt)
+
+            if incompatible_avds:
+                bad_desc = ", ".join(f"{name} ({pkg})" for name, pkg in incompatible_avds[:4])
+                warnings.append(
+                    sanitize_warning(
+                        f"Ignoring existing Android AVD(s) incompatible with host architecture "
+                        f"{host_arch!r}: {bad_desc}."
+                    )
+                )
 
             def _runtime_sort_key(tok: str) -> tuple[int, int, str]:
                 api_major, api_minor = _extract_api_version(tok)
                 major_rank, minor_rank = _api_version_sort_key(api_major, api_minor)
                 return (major_rank, minor_rank, tok)
 
-            supported_runtimes = tuple(sorted(runtime_set, key=_runtime_sort_key))
+            abi_order = _preferred_abis_for_host(host_arch)
 
-            has_inventory = bool(avds) or bool(creatable_images)
+            def _package_sort_key(pkg: str) -> tuple[int, int, int, int, str]:
+                parsed = _parse_system_image_package_id(pkg)
+                if parsed is None:
+                    return (1, 1, 99, len(abi_order), pkg)
+                _api_tok, major, minor, tag_s, abi_s = parsed
+                major_rank, minor_rank = _api_version_sort_key(major, minor)
+                tag_rank = _TAG_PRIORITY.get(tag_s.lower(), 99)
+                abi_l = abi_s.lower()
+                abi_rank = abi_order.index(abi_l) if abi_l in abi_order else len(abi_order)
+                return (major_rank, minor_rank, tag_rank, abi_rank, pkg)
+
+            supported_runtimes = tuple(sorted(alias_set, key=_runtime_sort_key)) + tuple(
+                sorted(package_set.values(), key=_package_sort_key)
+            )
+
+            has_inventory = bool(runnable_avds) or bool(creatable_images)
             if not has_inventory:
                 degraded = True
-                if not avds and not all_system_images:
-                    warnings.append(
-                        "No existing Android AVDs or complete Android SDK system images found; "
-                        "install a system image with sdkmanager or create an AVD."
+                if not runnable_avds and inv.incompatible_abi_images:
+                    incompat_abis = ", ".join(
+                        sorted({img.abi for img in inv.incompatible_abi_images})
                     )
-                elif not avds and not creatable_images:
                     warnings.append(
-                        "No existing Android AVDs found and avdmanager is unavailable for the "
-                        "SDK root containing installed system images."
+                        sanitize_warning(
+                            f"Installed Android SDK system image(s) use ABI(s) ({incompat_abis}) "
+                            f"incompatible with host architecture {host_arch!r}; install a "
+                            "host-compatible system image with sdkmanager."
+                        )
+                    )
+                elif not runnable_avds and not all_system_images:
+                    warnings.append(
+                        "No existing runnable Android AVDs or complete Android SDK system images "
+                        "found; install a system image with sdkmanager or create an AVD."
+                    )
+                elif not runnable_avds and not creatable_images:
+                    warnings.append(
+                        "No existing runnable Android AVDs found and avdmanager is unavailable "
+                        "for the SDK root containing compatible system images."
                     )
 
             can_boot = cpu_accel_ok and has_inventory
@@ -2578,11 +3070,42 @@ class AndroidDriver:
         clean_name: str,
         clean_preset: str,
         meta: _AvdDiskMetadata,
+        host_arch: str,
         serial: str | None,
         prior_state: str,
         started: float,
     ) -> DriverActionResult | None:
-        """Verify an existing AVD's runtime and hardware preset against ``spec``."""
+        """Verify an existing AVD's ABI compatibility, runtime, and preset against ``spec``."""
+        if meta.package_id is not None:
+            parsed_pkg = _parse_system_image_package_id(meta.package_id)
+            if parsed_pkg is not None:
+                _api_tok, pkg_major, _pkg_minor, _tag_s, pkg_abi = parsed_pkg
+                if not _is_abi_compatible_with_host(pkg_abi, host_arch, api_level=pkg_major):
+                    return DriverActionResult(
+                        ok=False,
+                        backend=self.backend,
+                        node_id=self._node_id,
+                        action="ensure-device",
+                        device=clean_name,
+                        detail=(
+                            f"Existing Android AVD {clean_name!r} uses system image "
+                            f"{meta.package_id!r} (ABI {pkg_abi!r}), which cannot run on host "
+                            f"architecture {host_arch!r}."
+                        ),
+                        duration_ms=self._duration_ms(started),
+                        data={
+                            "created": False,
+                            "device_id": clean_name,
+                            "serial": serial,
+                            "conflict": True,
+                            "conflict_field": "abi",
+                            "actual_runtime": meta.package_id,
+                            "host_arch": host_arch,
+                            "lifecycle_transition": "noop",
+                            "prior_state": prior_state,
+                            "state": prior_state,
+                        },
+                    )
         if spec.runtime is not None:
             req_stripped = spec.runtime.strip()
             req_lower = req_stripped.lower()
@@ -2753,6 +3276,7 @@ class AndroidDriver:
                 hint="Install the Android Emulator and set ANDROID_HOME or ANDROID_SDK_ROOT.",
             )
 
+            host_arch = normalize_host_arch()
             with _avd_create_lock(self.paths.home):
                 existing_avds = self._list_avds(emulator_bin, sdk_root=primary_sdk_root)
                 if clean_name in existing_avds:
@@ -2768,6 +3292,7 @@ class AndroidDriver:
                         clean_name=clean_name,
                         clean_preset=clean_preset,
                         meta=meta,
+                        host_arch=host_arch,
                         serial=serial,
                         prior_state=prior_state,
                         started=started,
@@ -2775,6 +3300,64 @@ class AndroidDriver:
                     if conflict is not None:
                         return conflict
 
+                    # Repair missing directory-scoped SDK sidecar without recreating the AVD.
+                    avd_identity = _resolve_avd_identity(clean_name, env=env_snapshot, meta=meta)
+                    recorded_root = self._load_avd_sdk_root(clean_name, avd_identity=avd_identity)
+                    repaired_root: Path | None = None
+                    if recorded_root is None and meta.sysdir_rel is not None:
+                        repaired_root = self._find_sdk_root_for_sysdir(
+                            tools.sdk_roots, meta.sysdir_rel
+                        )
+                        if repaired_root is not None:
+                            try:
+                                self._save_avd_sdk_root(
+                                    clean_name,
+                                    avd_identity=avd_identity,
+                                    sdk_root=repaired_root,
+                                    package_id=meta.package_id,
+                                    runtime=meta.runtime,
+                                )
+                            except (SimboxError, OSError) as meta_exc:
+                                return DriverActionResult(
+                                    ok=False,
+                                    backend=self.backend,
+                                    node_id=self._node_id,
+                                    action="ensure-device",
+                                    device=clean_name,
+                                    detail=(
+                                        f"Android AVD {clean_name!r} exists (state={prior_state}), "
+                                        "but failed to persist SDK root metadata: "
+                                        f"{sanitize_detail(str(meta_exc))}"
+                                    ),
+                                    duration_ms=self._duration_ms(started),
+                                    data={
+                                        "created": False,
+                                        "metadata_persisted": False,
+                                        "device_id": clean_name,
+                                        "serial": serial,
+                                        "preset": meta.device_name or clean_preset,
+                                        "sdk_root": str(repaired_root),
+                                        "error_type": type(meta_exc).__name__,
+                                        "lifecycle_transition": "noop",
+                                        "prior_state": prior_state,
+                                        "state": prior_state,
+                                    },
+                                )
+
+                    existing_data: dict[str, Any] = {
+                        "created": False,
+                        "device_id": clean_name,
+                        "serial": serial,
+                        "preset": meta.device_name or clean_preset,
+                        "lifecycle_transition": "noop",
+                        "prior_state": prior_state,
+                        "state": prior_state,
+                    }
+                    if repaired_root is not None:
+                        existing_data["metadata_repaired"] = True
+                        existing_data["sdk_root"] = str(repaired_root)
+                    elif recorded_root is not None:
+                        existing_data["sdk_root"] = str(recorded_root)
                     return DriverActionResult(
                         ok=True,
                         backend=self.backend,
@@ -2783,22 +3366,18 @@ class AndroidDriver:
                         device=clean_name,
                         detail=f"Android AVD {clean_name!r} already exists (state={prior_state})",
                         duration_ms=self._duration_ms(started),
-                        data={
-                            "created": False,
-                            "device_id": clean_name,
-                            "serial": serial,
-                            "preset": meta.device_name or clean_preset,
-                            "lifecycle_transition": "noop",
-                            "prior_state": prior_state,
-                            "state": prior_state,
-                        },
+                        data=existing_data,
                     )
 
                 prior_state = "absent"
-                _all_images, creatable_images, mgr_by_root = self._resolve_creatable_system_images(
-                    tools
-                )
-                if not creatable_images and tools.avdmanager is None:
+                inv = self._resolve_creatable_system_images(tools, host_arch=host_arch)
+                creatable_images = inv.creatable_images
+                mgr_by_root = inv.mgr_by_root
+                if (
+                    not creatable_images
+                    and not inv.incompatible_abi_images
+                    and tools.avdmanager is None
+                ):
                     self._require_tool(
                         None,
                         "avdmanager",
@@ -2810,7 +3389,7 @@ class AndroidDriver:
                 selected = _select_system_image(
                     creatable_images,
                     requested_runtime=spec.runtime,
-                    host_arch=normalize_host_arch(),
+                    host_arch=host_arch,
                 )
                 if selected is None:
                     installed_desc = (
@@ -2821,6 +3400,21 @@ class AndroidDriver:
                     req_desc = (
                         f" matching runtime {spec.runtime!r}" if spec.runtime is not None else ""
                     )
+                    extra_notes: list[str] = []
+                    if inv.incompatible_abi_images:
+                        incompat_desc = ", ".join(
+                            img.package_id for img in inv.incompatible_abi_images[:4]
+                        )
+                        extra_notes.append(
+                            f"Incompatible host ABI ({host_arch}) image(s) skipped: "
+                            f"{incompat_desc}."
+                        )
+                    if inv.truncated_roots:
+                        extra_notes.append(
+                            f"System-image scan hit the {_MAX_SYSTEM_IMAGE_SCAN_ENTRIES}-entry "
+                            "limit and may be incomplete."
+                        )
+                    extra_suffix = (" " + " ".join(extra_notes)) if extra_notes else ""
                     return DriverActionResult(
                         ok=False,
                         backend=self.backend,
@@ -2828,16 +3422,21 @@ class AndroidDriver:
                         action="ensure-device",
                         device=clean_name,
                         detail=(
-                            f"No creatable Android SDK system image{req_desc} found "
-                            f"(creatable: {installed_desc}). Install a complete system image "
-                            "and cmdline-tools in the same SDK root via sdkmanager first."
+                            f"No host-compatible creatable Android SDK system image{req_desc} "
+                            f"found for {host_arch!r} (creatable: {installed_desc}). Install a "
+                            "complete host-compatible system image and cmdline-tools in the same "
+                            f"SDK root via sdkmanager first.{extra_suffix}"
                         ),
                         duration_ms=self._duration_ms(started),
                         data={
                             "created": False,
                             "device_id": clean_name,
                             "runtime": spec.runtime,
+                            "host_arch": host_arch,
                             "installed_packages": [img.package_id for img in creatable_images],
+                            "incompatible_packages": [
+                                img.package_id for img in inv.incompatible_abi_images
+                            ],
                             "lifecycle_transition": "noop",
                             "prior_state": "absent",
                             "state": "absent",
@@ -2872,6 +3471,7 @@ class AndroidDriver:
                     force_sdk_root=True,
                     stdin_bytes=b"no\n",
                 )
+                env_selected = self._build_env(sdk_root=selected.sdk_root, force_sdk_root=True)
                 if create_proc.returncode != 0:
                     combined = "\n".join(
                         part
@@ -2889,15 +3489,13 @@ class AndroidDriver:
                             clean_name,
                             sdk_root=primary_sdk_root,
                         )
-                        env_selected = self._build_env(
-                            sdk_root=selected.sdk_root, force_sdk_root=True
-                        )
                         race_meta = _read_avd_metadata_from_disk(clean_name, env=env_selected)
                         race_conflict = self._verify_existing_avd_matches_spec(
                             spec=spec,
                             clean_name=clean_name,
                             clean_preset=clean_preset,
                             meta=race_meta,
+                            host_arch=host_arch,
                             serial=race_serial,
                             prior_state=race_prior_state,
                             started=started,
@@ -2905,6 +3503,53 @@ class AndroidDriver:
                         if race_conflict is not None:
                             return race_conflict
                         if clean_name in race_avds:
+                            race_identity = _resolve_avd_identity(
+                                clean_name, env=env_selected, meta=race_meta
+                            )
+                            race_recorded = self._load_avd_sdk_root(
+                                clean_name, avd_identity=race_identity
+                            )
+                            if race_recorded is None and race_meta.sysdir_rel is not None:
+                                race_sdk = self._find_sdk_root_for_sysdir(
+                                    (selected.sdk_root, *tools.sdk_roots),
+                                    race_meta.sysdir_rel,
+                                )
+                                if race_sdk is not None:
+                                    try:
+                                        self._save_avd_sdk_root(
+                                            clean_name,
+                                            avd_identity=race_identity,
+                                            sdk_root=race_sdk,
+                                            package_id=race_meta.package_id,
+                                            runtime=race_meta.runtime,
+                                        )
+                                    except (SimboxError, OSError) as meta_exc:
+                                        return DriverActionResult(
+                                            ok=False,
+                                            backend=self.backend,
+                                            node_id=self._node_id,
+                                            action="ensure-device",
+                                            device=clean_name,
+                                            detail=(
+                                                f"Android AVD {clean_name!r} exists after "
+                                                "concurrent creation, but failed to persist SDK "
+                                                f"root metadata: {sanitize_detail(str(meta_exc))}"
+                                            ),
+                                            duration_ms=self._duration_ms(started),
+                                            data={
+                                                "created": False,
+                                                "metadata_persisted": False,
+                                                "device_id": clean_name,
+                                                "serial": race_serial,
+                                                "preset": race_meta.device_name or clean_preset,
+                                                "runtime": race_meta.runtime or selected.runtime,
+                                                "sdk_root": str(race_sdk),
+                                                "error_type": type(meta_exc).__name__,
+                                                "lifecycle_transition": "noop",
+                                                "prior_state": race_prior_state,
+                                                "state": race_prior_state,
+                                            },
+                                        )
                             return DriverActionResult(
                                 ok=True,
                                 backend=self.backend,
@@ -2953,12 +3598,45 @@ class AndroidDriver:
                         },
                     )
 
-                self._save_avd_sdk_root(
-                    clean_name,
-                    sdk_root=selected.sdk_root,
-                    package_id=selected.package_id,
-                    runtime=selected.runtime,
+                created_meta = _read_avd_metadata_from_disk(clean_name, env=env_selected)
+                created_identity = _resolve_avd_identity(
+                    clean_name, env=env_selected, meta=created_meta
                 )
+                try:
+                    self._save_avd_sdk_root(
+                        clean_name,
+                        avd_identity=created_identity,
+                        sdk_root=selected.sdk_root,
+                        package_id=selected.package_id,
+                        runtime=selected.runtime,
+                    )
+                except (SimboxError, OSError) as meta_exc:
+                    return DriverActionResult(
+                        ok=False,
+                        backend=self.backend,
+                        node_id=self._node_id,
+                        action="ensure-device",
+                        device=clean_name,
+                        detail=(
+                            f"Created Android AVD {clean_name!r} with system image "
+                            f"{selected.package_id!r}, but failed to persist SDK root metadata: "
+                            f"{sanitize_detail(str(meta_exc))}"
+                        ),
+                        duration_ms=self._duration_ms(started),
+                        data={
+                            "created": True,
+                            "metadata_persisted": False,
+                            "device_id": clean_name,
+                            "package": selected.package_id,
+                            "runtime": selected.runtime,
+                            "preset": clean_preset,
+                            "sdk_root": str(selected.sdk_root),
+                            "error_type": type(meta_exc).__name__,
+                            "lifecycle_transition": "noop",
+                            "prior_state": "absent",
+                            "state": "stopped",
+                        },
+                    )
 
                 return DriverActionResult(
                     ok=True,
@@ -2973,6 +3651,7 @@ class AndroidDriver:
                     duration_ms=self._duration_ms(started),
                     data={
                         "created": True,
+                        "metadata_persisted": True,
                         "device_id": clean_name,
                         "package": selected.package_id,
                         "runtime": selected.runtime,
@@ -3015,6 +3694,7 @@ class AndroidDriver:
 
         Closes the TOCTOU window where an unrelated pre-spawn emulator exits and our newly
         spawned emulator reuses its port between ``adb devices -l`` and ``emu avd name``.
+        Preserves ``preexisting_unresolved`` unchanged on transient ADB errors.
         """
         if not pre_matches:
             return []
@@ -3025,7 +3705,7 @@ class AndroidDriver:
                 deadline=deadline,
                 sdk_root=sdk_root,
             )
-        except (FabricError, _DeadlineExpired):
+        except FabricError:
             return []
         fresh_by_serial = {dev.serial: dev for dev in fresh_devices}
         confirmed: list[_AdbDevice] = []
@@ -3036,6 +3716,41 @@ class AndroidDriver:
                 continue
             confirmed.append(fresh)
         return confirmed
+
+    def _verify_serial_attachment(
+        self,
+        adb_bin: Path,
+        *,
+        serial: str,
+        expected_transport_id: str | None,
+        deadline: float,
+        sdk_root: Path | None,
+    ) -> tuple[str, str | None]:
+        """Verify ``serial`` is still attached as the same ADB ``transport_id`` in ``device`` state.
+
+        Returns ``(status, actual_transport_id)`` where ``status`` is one of:
+        ``"matched"``, ``"rebound"``, ``"missing"``, ``"not_device"``, or ``"transient_error"``.
+        """
+        try:
+            attached = self._list_adb_devices(
+                adb_bin,
+                timeout=self._command_timeout,
+                deadline=deadline,
+                sdk_root=sdk_root,
+            )
+        except FabricError:
+            return "transient_error", None
+        match = next((dev for dev in attached if dev.serial == serial), None)
+        if match is None:
+            return "missing", None
+        actual_tid = match.properties.get("transport_id")
+        if (
+            expected_transport_id is not None or actual_tid is not None
+        ) and actual_tid != expected_transport_id:
+            return "rebound", actual_tid
+        if match.adb_state != "device":
+            return "not_device", actual_tid
+        return "matched", actual_tid
 
     def _handle_preexisting_boot_matches(
         self,
@@ -3121,6 +3836,7 @@ class AndroidDriver:
                 },
             )
 
+        expected_tid = pre_entry.properties.get("transport_id")
         self._update_boot_transition(
             prior_state="running",
             did_transition=False,
@@ -3131,7 +3847,11 @@ class AndroidDriver:
             serial=pre_entry.serial,
         )
 
-        def _serial_rebound_result(actual_avd: str) -> DriverActionResult:
+        def _serial_rebound_result(
+            actual_avd: str | None,
+            *,
+            actual_transport_id: str | None = None,
+        ) -> DriverActionResult:
             rebound_data: dict[str, Any] = {
                 "device_id": clean_name,
                 "serial": pre_entry.serial,
@@ -3142,23 +3862,53 @@ class AndroidDriver:
                 "partial_boot": False,
                 "did_transition": False,
             }
+            if expected_tid is not None:
+                rebound_data["expected_transport_id"] = expected_tid
+            if actual_transport_id is not None:
+                rebound_data["actual_transport_id"] = actual_transport_id
             if redundant_cleaned is not None:
                 rebound_data["redundant_spawn_cleaned"] = redundant_cleaned
+            if actual_avd is not None and actual_avd != clean_name:
+                detail_msg = (
+                    f"Pre-existing serial {pre_entry.serial} no longer belongs to AVD "
+                    f"{clean_name!r} (now {actual_avd!r})"
+                )
+            else:
+                detail_msg = (
+                    f"Pre-existing serial {pre_entry.serial} attachment changed for AVD "
+                    f"{clean_name!r} (transport_id {expected_tid!r} -> {actual_transport_id!r})"
+                )
             return DriverActionResult(
                 ok=False,
                 backend=self.backend,
                 node_id=self._node_id,
                 action="boot-device",
                 device=clean_name,
-                detail=(
-                    f"Pre-existing serial {pre_entry.serial} no longer belongs to AVD "
-                    f"{clean_name!r} (now {actual_avd!r})"
-                ),
+                detail=detail_msg,
                 duration_ms=self._duration_ms(started),
                 data=rebound_data,
             )
 
         while True:
+            try:
+                pre_att_status, pre_actual_tid = self._verify_serial_attachment(
+                    adb_bin,
+                    serial=pre_entry.serial,
+                    expected_transport_id=expected_tid,
+                    deadline=wait_deadline,
+                    sdk_root=primary_sdk_root,
+                )
+            except _DeadlineExpired:
+                break
+            if pre_att_status == "rebound":
+                return _serial_rebound_result(None, actual_transport_id=pre_actual_tid)
+            if pre_att_status != "matched":
+                rem_sleep = wait_deadline - time.monotonic()
+                if rem_sleep <= 0.0:
+                    break
+                time.sleep(min(self._poll_interval, rem_sleep))
+                continue
+
             try:
                 current_avd = self._query_emulator_avd_name(
                     adb_bin,
@@ -3197,9 +3947,22 @@ class AndroidDriver:
                         deadline=wait_deadline,
                         sdk_root=primary_sdk_root,
                     )
+                    post_att_status, post_actual_tid = self._verify_serial_attachment(
+                        adb_bin,
+                        serial=pre_entry.serial,
+                        expected_transport_id=expected_tid,
+                        deadline=wait_deadline,
+                        sdk_root=primary_sdk_root,
+                    )
                 except _DeadlineExpired:
                     break
-                if confirmed_avd == clean_name:
+                if post_att_status == "rebound":
+                    return _serial_rebound_result(
+                        confirmed_avd, actual_transport_id=post_actual_tid
+                    )
+                if confirmed_avd is not None and confirmed_avd != clean_name:
+                    return _serial_rebound_result(confirmed_avd)
+                if confirmed_avd == clean_name and post_att_status == "matched":
                     data: dict[str, Any] = {
                         "device_id": clean_name,
                         "serial": pre_entry.serial,
@@ -3223,8 +3986,6 @@ class AndroidDriver:
                         duration_ms=self._duration_ms(started),
                         data=data,
                     )
-                if confirmed_avd is not None:
-                    return _serial_rebound_result(confirmed_avd)
             rem_sleep = wait_deadline - time.monotonic()
             if rem_sleep <= 0.0:
                 break
@@ -3445,19 +4206,19 @@ class AndroidDriver:
                                 deadline=boot_deadline,
                                 sdk_root=primary_sdk_root,
                             )
+                            pre_post_matches = self._confirm_preexisting_attachments(
+                                adb_bin,
+                                [
+                                    m
+                                    for m in post_by_avd.get(clean_name, [])
+                                    if _is_preexisting_unresolved_match(m, preexisting_unresolved)
+                                ],
+                                preexisting_unresolved,
+                                deadline=boot_deadline,
+                                sdk_root=primary_sdk_root,
+                            )
                         except (FabricError, _DeadlineExpired):
-                            post_by_avd = {}
-                        pre_post_matches = self._confirm_preexisting_attachments(
-                            adb_bin,
-                            [
-                                m
-                                for m in post_by_avd.get(clean_name, [])
-                                if _is_preexisting_unresolved_match(m, preexisting_unresolved)
-                            ],
-                            preexisting_unresolved,
-                            deadline=boot_deadline,
-                            sdk_root=primary_sdk_root,
-                        )
+                            pre_post_matches = []
                         if pre_post_matches:
                             spawned_proc = None
                             return self._handle_preexisting_boot_matches(
@@ -3499,8 +4260,18 @@ class AndroidDriver:
                     )
                     break
                 except FabricError:
-                    live_by_avd = {}
-                    live_unresolved = []
+                    # A transient ADB inventory failure is NOT evidence that pre-spawn
+                    # attachments disconnected: skip pruning and retry within boot_deadline.
+                    rem_sleep = boot_deadline - time.monotonic()
+                    if rem_sleep <= 0.0:
+                        timed_out = True
+                        failure_reason = (
+                            f"Android AVD {clean_name!r} did not reach sys.boot_completed=1 "
+                            f"within {self._boot_timeout:g}s"
+                        )
+                        break
+                    time.sleep(min(self._poll_interval, rem_sleep))
+                    continue
 
                 _prune_preexisting_unresolved(
                     preexisting_unresolved,
@@ -3510,17 +4281,25 @@ class AndroidDriver:
                 )
 
                 live_matches = live_by_avd.get(clean_name, [])
-                pre_matches = self._confirm_preexisting_attachments(
-                    adb_bin,
-                    [
-                        m
-                        for m in live_matches
-                        if _is_preexisting_unresolved_match(m, preexisting_unresolved)
-                    ],
-                    preexisting_unresolved,
-                    deadline=boot_deadline,
-                    sdk_root=primary_sdk_root,
-                )
+                try:
+                    pre_matches = self._confirm_preexisting_attachments(
+                        adb_bin,
+                        [
+                            m
+                            for m in live_matches
+                            if _is_preexisting_unresolved_match(m, preexisting_unresolved)
+                        ],
+                        preexisting_unresolved,
+                        deadline=boot_deadline,
+                        sdk_root=primary_sdk_root,
+                    )
+                except _DeadlineExpired:
+                    timed_out = True
+                    failure_reason = (
+                        f"Android AVD {clean_name!r} did not reach sys.boot_completed=1 "
+                        f"within {self._boot_timeout:g}s"
+                    )
+                    break
                 if pre_matches:
                     # The same pre-spawn unresolved emulator attachment just resolved to
                     # clean_name: terminate our redundant duplicate spawn and preserve ownership.
@@ -3552,6 +4331,7 @@ class AndroidDriver:
                 if len(new_matches) == 1:
                     live_entry = new_matches[0]
                     matched_serial = live_entry.serial
+                    matched_tid = live_entry.properties.get("transport_id")
                     self._update_boot_transition(serial=matched_serial)
                     if live_entry.adb_state == "device":
                         try:
@@ -3578,6 +4358,13 @@ class AndroidDriver:
                                     deadline=boot_deadline,
                                     sdk_root=primary_sdk_root,
                                 )
+                                att_status, _att_tid = self._verify_serial_attachment(
+                                    adb_bin,
+                                    serial=matched_serial,
+                                    expected_transport_id=matched_tid,
+                                    deadline=boot_deadline,
+                                    sdk_root=primary_sdk_root,
+                                )
                             except _DeadlineExpired:
                                 timed_out = True
                                 failure_reason = (
@@ -3585,7 +4372,11 @@ class AndroidDriver:
                                     f"sys.boot_completed=1 within {self._boot_timeout:g}s"
                                 )
                                 break
-                            if confirmed_avd == clean_name and spawned_proc.poll() is None:
+                            if (
+                                confirmed_avd == clean_name
+                                and att_status == "matched"
+                                and spawned_proc.poll() is None
+                            ):
                                 self._update_boot_transition(
                                     prior_state="stopped",
                                     did_transition=True,
@@ -3706,7 +4497,7 @@ class AndroidDriver:
             raise
 
     def stop_device(self, device_name: str, *, dry_run: bool = False) -> DriverActionResult:
-        """Stop an Android AVD via ``adb -s <serial> emu kill`` and confirm disappearance."""
+        """Stop an Android AVD via a bound emulator console connection and confirm exit."""
         clean_name = validate_driver_device_name(device_name)
         if not isinstance(dry_run, bool):
             raise FabricError(f"dry_run must be a bool, got {type(dry_run).__name__}")
@@ -3858,31 +4649,37 @@ class AndroidDriver:
 
             prior_state = "running"
             serial = entry.serial
-            kill_proc = self._run_cmd(
-                [str(adb_bin), "-s", serial, "emu", "kill"],
+            env_snapshot = self._build_env(sdk_root=primary_sdk_root)
+            killed_ok, kill_status, console_avd, kill_err = _kill_bound_emulator_console(
+                serial,
+                clean_name,
+                env=env_snapshot,
                 timeout=min(self._command_timeout, self._stop_timeout),
-                sdk_root=primary_sdk_root,
             )
-            if kill_proc.returncode != 0:
-                detail = sanitize_detail(kill_proc.stderr or kill_proc.stdout)
+            if not killed_ok:
+                fail_data: dict[str, Any] = {
+                    "device_id": clean_name,
+                    "serial": serial,
+                    "lifecycle_transition": "noop",
+                    "prior_state": prior_state,
+                }
+                if kill_status == "rebound":
+                    fail_data["serial_rebound"] = True
+                    fail_data["actual_avd"] = console_avd
+                else:
+                    fail_data["binding_failed"] = True
+                    fail_data["kill_status"] = kill_status
                 return DriverActionResult(
                     ok=False,
                     backend=self.backend,
                     node_id=self._node_id,
                     action="stop-device",
                     device=clean_name,
-                    detail=(
-                        f"adb -s {serial} emu kill failed (exit {kill_proc.returncode})"
-                        + (f": {detail}" if detail else "")
+                    detail=sanitize_detail(
+                        kill_err or f"Failed bound emulator console shutdown for {clean_name!r}"
                     ),
                     duration_ms=self._duration_ms(started),
-                    data={
-                        "device_id": clean_name,
-                        "serial": serial,
-                        "exit_code": kill_proc.returncode,
-                        "lifecycle_transition": "noop",
-                        "prior_state": prior_state,
-                    },
+                    data=fail_data,
                 )
 
             # Confirm disappearance from `adb devices -l` within stop_timeout.
@@ -3937,7 +4734,7 @@ class AndroidDriver:
                 device=clean_name,
                 detail=(
                     f"Android AVD {clean_name!r} ({serial}) did not disappear from adb devices "
-                    f"within {self._stop_timeout:g}s after 'emu kill'"
+                    f"within {self._stop_timeout:g}s after bound console kill"
                 ),
                 duration_ms=self._duration_ms(started),
                 data={

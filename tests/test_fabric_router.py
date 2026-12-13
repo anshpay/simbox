@@ -1540,18 +1540,100 @@ class TestSlice4ARoutingInvariants:
     def test_android_minor_api_selector_distinct_and_unknown_memory_scoring(self) -> None:
         from simbox.fabric.router import normalize_android_api_level, runtime_matches
 
-        # Minor Android API selectors (36.1 / android-36.1) stay distinct from 36.
+        # Minor Android API selectors (36.1 / 36.01 / android-36.1) stay distinct from 36.
         assert normalize_android_api_level("36.1", allow_bare_number=True) == "36.1"
+        assert normalize_android_api_level("36.01", allow_bare_number=True) == "36.1"
         assert normalize_android_api_level("36.1", allow_bare_number=False) is None
         assert normalize_android_api_level("android-36.1") == "36.1"
         assert normalize_android_api_level("Android API 36.1") == "36.1"
         assert runtime_matches("36.1", ("android-36.1",), platform="android") is True
+        assert runtime_matches("36.01", ("android-36.1",), platform="android") is True
+        assert runtime_matches("036.01", ("android-36.1",), platform="android") is True
         assert runtime_matches("android-36.1", ("android-36.1",), platform="android") is True
         assert runtime_matches("36.1", ("android-36",), platform="android") is False
+        assert runtime_matches("36.01", ("android-36",), platform="android") is False
         assert runtime_matches("36", ("android-36.1",), platform="android") is False
-        # Bare integer API selectors stay scoped to Android, never iOS.
+        # Bare integer and leading-zero minor selectors stay scoped to Android, never iOS.
         assert runtime_matches("36", ("iOS 36.0",), platform="ios") is False
         assert runtime_matches("36", ("android-36",), platform="ios") is False
+        assert runtime_matches("27.01", ("iOS 27.1",), platform="ios") is False
+
+        # Exact Android package selectors route only to nodes advertising that exact package.
+        pkg = "system-images;android-35;google_apis;x86_64"
+        assert runtime_matches(pkg, ("android-35", pkg), platform="android") is True
+        assert runtime_matches(pkg, ("android-35",), platform="android") is False
+        assert (
+            runtime_matches(
+                pkg,
+                ("android-35", "system-images;android-35;default;x86_64"),
+                platform="android",
+            )
+            is False
+        )
+
+        # Fresh Tart host routes matching minor-version OCI source and rejects disagreeing sources.
+        from simbox.fabric.router import (
+            extract_tart_source_runtimes,
+            tart_source_satisfies_runtime,
+        )
+
+        fresh_tart = _make_node(
+            "local-mac-tart-vm",
+            backend=BackendKind.MAC_TART_VM,
+            provenance=HardwareProvenance.APPLE_HARDWARE,
+            supported_platforms=("macos",),
+            supported_runtimes=(
+                "macos",
+                "macos-13",
+                "macos-14",
+                "macos-15",
+                "macos-26",
+                "macos-27",
+            ),
+            supported_steps=(StepKind.BOOT, StepKind.DEV_RUN),
+        )
+        assert extract_tart_source_runtimes("registry.example/team/macos-26.2-base:stable") == (
+            "macos-26.2",
+            "macos-26",
+        )
+        assert tart_source_satisfies_runtime(
+            "registry.example/team/macos-26.2-base:stable",
+            "macos-26.2",
+            fresh_tart.supported_runtimes,
+        )
+        assert not tart_source_satisfies_runtime(
+            "registry.example/team/macos-15-base:stable",
+            "macos-26.2",
+            fresh_tart.supported_runtimes,
+        )
+        assert not tart_source_satisfies_runtime(
+            "ghcr.io/cirruslabs/macos-tahoe-base:latest",
+            "macos-26.2",
+            fresh_tart.supported_runtimes,
+        )
+        tart_router = PolicyRouter(PolicyConfig())
+        tart_decision = tart_router.select_node(
+            [fresh_tart],
+            RouteRequirements(
+                step=StepKind.BOOT,
+                platform="macos",
+                runtime="macos-26.2",
+                required_backends=(BackendKind.MAC_TART_VM,),
+                source_preset="registry.example/team/macos-26.2-base:stable",
+            ),
+        )
+        assert tart_decision.selected_node.node_id == "local-mac-tart-vm"
+        with pytest.raises(FabricError, match="does not support runtime"):
+            tart_router.select_node(
+                [fresh_tart],
+                RouteRequirements(
+                    step=StepKind.BOOT,
+                    platform="macos",
+                    runtime="macos-26.2",
+                    required_backends=(BackendKind.MAC_TART_VM,),
+                    source_preset="registry.example/team/macos-15-base:stable",
+                ),
+            )
 
         # Unknown host memory (memory_gb=0.0) scores 0 bonus points and reports mem=unknown.
         router = PolicyRouter(PolicyConfig())

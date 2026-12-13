@@ -1566,6 +1566,7 @@ class RouteRequirements:
     required_labels: tuple[str, ...] = ()
     exclude_nodes: tuple[str, ...] = ()
     required_backends: tuple[BackendKind, ...] = ()
+    source_preset: str | None = None
 
     def __post_init__(self) -> None:
         _require_enum(StepKind, self.step, "RouteRequirements.step")
@@ -1592,9 +1593,16 @@ class RouteRequirements:
             _require_tuple(self.exclude_nodes, "RouteRequirements.exclude_nodes")
         ):
             validate_fabric_slug(node_id, f"RouteRequirements.exclude_nodes[{idx}]")
+        if self.source_preset is not None:
+            if isinstance(self.source_preset, str) and "/" in self.source_preset:
+                validate_tart_oci_ref(self.source_preset, "RouteRequirements.source_preset")
+            else:
+                _validate_safe_token(
+                    self.source_preset, "RouteRequirements.source_preset", max_len=128
+                )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "step": self.step.value,
             "platform": self.platform,
             "runtime": self.runtime,
@@ -1605,10 +1613,24 @@ class RouteRequirements:
             "required_labels": list(self.required_labels),
             "exclude_nodes": list(self.exclude_nodes),
         }
+        if self.source_preset is not None:
+            payload["source_preset"] = self.source_preset
+        return payload
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> RouteRequirements:
         mapping = _require_mapping(data, "RouteRequirements")
+        raw_source_preset = mapping.get("source_preset")
+        if raw_source_preset is None:
+            clean_source_preset: str | None = None
+        elif isinstance(raw_source_preset, str) and "/" in raw_source_preset:
+            clean_source_preset = validate_tart_oci_ref(
+                raw_source_preset, "RouteRequirements.source_preset"
+            )
+        else:
+            clean_source_preset = _validate_safe_token(
+                raw_source_preset, "RouteRequirements.source_preset", max_len=128
+            )
         return cls(
             step=_parse_enum(
                 StepKind,
@@ -1655,6 +1677,7 @@ class RouteRequirements:
                 "RouteRequirements.exclude_nodes",
                 validate_fabric_slug,
             ),
+            source_preset=clean_source_preset,
         )
 
 

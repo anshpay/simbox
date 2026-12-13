@@ -41,6 +41,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import fcntl
+import hashlib
 import ipaddress
 import json
 import logging
@@ -59,7 +60,12 @@ from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from simbox.core.fs import atomic_write_json, fsync_dir, read_bounded_regular_bytes
+from simbox.core.fs import (
+    atomic_write_bytes,
+    ensure_free_disk_space,
+    fsync_dir,
+    read_bounded_regular_bytes,
+)
 from simbox.core.subproc import c_locale_env, run_bounded
 from simbox.core.validate import (
     has_control_chars,
@@ -67,7 +73,7 @@ from simbox.core.validate import (
     strict_json_loads,
     validate_positive_timeout,
 )
-from simbox.errors import FabricError, SimboxError
+from simbox.errors import DiskSpaceError, FabricError, SimboxError
 from simbox.fabric.darwin_host import (
     DarwinHardwareCheck,
     probe_darwin_hardware_provenance,
@@ -100,7 +106,7 @@ from simbox.fabric.protocol import (
     validate_driver_path,
     validate_driver_preset,
 )
-from simbox.fabric.router import runtime_matches
+from simbox.fabric.router import extract_tart_source_runtimes, runtime_matches
 from simbox.paths import SimboxPaths
 
 logger = logging.getLogger(__name__)
@@ -129,16 +135,18 @@ _DEFAULT_STOP_CONFIRM_TIMEOUT = 30.0
 _DEFAULT_SLA_LOCK_TIMEOUT = 30.0
 _DEFAULT_SLA_RESERVATION_TTL = 180.0
 _DEFAULT_POLL_INTERVAL = 0.25
+_DEFAULT_MIN_OCI_CLONE_FREE_GB = 20.0
 _SYSCTL_TIMEOUT_SECONDS = 5.0
 _PROBE_TOOL_TIMEOUT_SECONDS = 15.0
 _MAX_TIMEOUT_SECONDS = 86400.0
 _MAX_TART_JSON_BYTES = 4 * 1024 * 1024
 _MAX_TOOL_OUTPUT_BYTES = 256 * 1024
 _MAX_SLA_LEDGER_BYTES = 256 * 1024
-_MAX_VM_META_BYTES = 256 * 1024
+_MAX_VM_META_RECORD_BYTES = 16 * 1024
+_MAX_TART_CONFIG_BYTES = 256 * 1024
 _MAX_TRACKED_BOOT_OPS = 128
 _SLA_LEDGER_SCHEMA_VERSION = 1
-_VM_META_SCHEMA_VERSION = 1
+_VM_META_SCHEMA_VERSION = 2
 _TRUNCATED_OUTPUT_PREFIX = "[output truncated]\n"
 
 _SLA_SCOPE_WARNING = (
@@ -150,23 +158,6 @@ _SLA_SCOPE_WARNING = (
 _TART_VERSION_RE = re.compile(
     r"^(?:tart[ \t]+)?v?([0-9]+(?:\.[0-9]+){1,3}(?:-[A-Za-z0-9._-]+)?)(?=[ \t]*\Z)",
     re.ASCII | re.IGNORECASE,
-)
-_MACOS_NAME_VERSION_RE = re.compile(
-    r"(?<![A-Za-z0-9])macos[-_.]?([0-9]{1,2}(?:\.[0-9]{1,2})?)(?![0-9])",
-    re.ASCII | re.IGNORECASE,
-)
-_MACOS_CODENAME_TOKENS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"(?<![A-Za-z0-9])ventura(?![A-Za-z0-9])", re.ASCII | re.IGNORECASE), "macos-13"),
-    (re.compile(r"(?<![A-Za-z0-9])sonoma(?![A-Za-z0-9])", re.ASCII | re.IGNORECASE), "macos-14"),
-    (re.compile(r"(?<![A-Za-z0-9])sequoia(?![A-Za-z0-9])", re.ASCII | re.IGNORECASE), "macos-15"),
-    (re.compile(r"(?<![A-Za-z0-9])tahoe(?![A-Za-z0-9])", re.ASCII | re.IGNORECASE), "macos-26"),
-    (
-        re.compile(
-            r"(?<![A-Za-z0-9])golden[-_]?gate(?![A-Za-z0-9])",
-            re.ASCII | re.IGNORECASE,
-        ),
-        "macos-27",
-    ),
 )
 
 
@@ -411,15 +402,8 @@ def derive_tart_runtimes(
         name = raw_name.strip()
         if _is_safe_runtime_token(name):
             _add(name)
-        for match in _MACOS_NAME_VERSION_RE.finditer(name):
-            version = match.group(1)
-            _add(f"macos-{version}")
-            if "." in version:
-                major = version.split(".", 1)[0]
-                _add(f"macos-{major}")
-        for pattern, version_token in _MACOS_CODENAME_TOKENS:
-            if pattern.search(name) is not None:
-                _add(version_token)
+        for extracted in extract_tart_source_runtimes(name):
+            _add(extracted)
 
     if include_oci_runtimes:
         for oci_rt in TART_SUPPORTED_OCI_MACOS_RUNTIMES:
@@ -468,7 +452,12 @@ def _validate_tart_runtime_matches(
     target_label: str,
     verified_runtimes: Sequence[str] | None = None,
 ) -> None:
-    """Fail closed when ``requested_runtime`` does not match the Tart source or existing VM."""
+    """Fail closed when ``requested_runtime`` does not match the Tart source or existing VM.
+
+    When ``verified_runtimes`` is supplied (from an instance-verified clone provenance
+    record), ONLY those recorded source runtimes are used — the VM's display/destination
+    name is never added as competing runtime evidence.
+    """
     if verified_runtimes is not None:
         combined: list[str] = []
         seen: set[str] = set()
@@ -476,8 +465,6 @@ def _validate_tart_runtime_matches(
             if isinstance(rt, str) and _is_safe_runtime_token(rt) and rt.lower() not in seen:
                 seen.add(rt.lower())
                 combined.append(rt)
-        if _is_safe_runtime_token(target_name) and target_name.lower() not in seen:
-            combined.append(target_name)
         advertised = tuple(combined)
     else:
         advertised = derive_tart_runtimes([{"name": target_name}], include_generic_macos=True)
@@ -490,6 +477,93 @@ def _validate_tart_runtime_matches(
                 "(e.g. 'macos-26' with a macos-26/tahoe VM or template), or omit runtime."
             ),
         )
+
+
+def _serialize_bounded_json(payload: Mapping[str, Any], *, max_bytes: int, label: str) -> bytes:
+    """Serialize ``payload`` as strict JSON and verify exact UTF-8 size <= ``max_bytes``."""
+    try:
+        serialized = json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n"
+    except (TypeError, ValueError) as exc:
+        raise FabricError(f"Failed to serialize {label}: {exc}") from exc
+    encoded = serialized.encode("utf-8")
+    if len(encoded) > max_bytes:
+        raise FabricError(
+            f"{label} serialized size ({len(encoded)} bytes) exceeds maximum limit of "
+            f"{max_bytes} bytes; preserving previous file",
+            hint="Prune stale records or reduce metadata size before retrying.",
+        )
+    return encoded
+
+
+def _parse_vm_instance_identity(raw: Any) -> dict[str, Any] | None:
+    """Validate and normalize a persisted or live Tart VM instance identity dictionary."""
+    if not isinstance(raw, Mapping):
+        return None
+    dir_dev = raw.get("dir_dev")
+    dir_ino = raw.get("dir_ino")
+    if (
+        not isinstance(dir_dev, int)
+        or isinstance(dir_dev, bool)
+        or dir_dev < 0
+        or not isinstance(dir_ino, int)
+        or isinstance(dir_ino, bool)
+        or dir_ino < 0
+    ):
+        return None
+    raw_birth = raw.get("dir_birthtime_ns")
+    dir_birthtime_ns: int | None
+    if raw_birth is None:
+        dir_birthtime_ns = None
+    elif isinstance(raw_birth, int) and not isinstance(raw_birth, bool) and raw_birth >= 0:
+        dir_birthtime_ns = raw_birth
+    else:
+        return None
+
+    def _opt_str(key: str, *, max_len: int = 128) -> str | None:
+        val = raw.get(key)
+        if val is None:
+            return None
+        if (
+            not isinstance(val, str)
+            or not val
+            or len(val) > max_len
+            or has_control_chars(val)
+            or has_surrogates(val)
+        ):
+            return None
+        return val
+
+    ecid_sha256 = _opt_str("ecid_sha256", max_len=64)
+    mac_address = _opt_str("mac_address", max_len=64)
+    hardware_model_sha256 = _opt_str("hardware_model_sha256", max_len=64)
+    if (raw.get("ecid_sha256") is not None and ecid_sha256 is None) or (
+        raw.get("mac_address") is not None and mac_address is None
+    ):
+        return None
+    if raw.get("hardware_model_sha256") is not None and hardware_model_sha256 is None:
+        return None
+    if ecid_sha256 is None and mac_address is None:
+        return None
+    return {
+        "dir_dev": dir_dev,
+        "dir_ino": dir_ino,
+        "dir_birthtime_ns": dir_birthtime_ns,
+        "ecid_sha256": ecid_sha256,
+        "mac_address": mac_address.lower() if mac_address is not None else None,
+        "hardware_model_sha256": hardware_model_sha256,
+    }
+
+
+def _vm_identities_match(
+    live: Mapping[str, Any] | None,
+    recorded: Mapping[str, Any] | None,
+) -> bool:
+    """Return True iff both identities are valid and match on every recorded field."""
+    norm_live = _parse_vm_instance_identity(live)
+    norm_recorded = _parse_vm_instance_identity(recorded)
+    if norm_live is None or norm_recorded is None:
+        return False
+    return norm_live == norm_recorded
 
 
 def _unsupported_hardware_warning(check: DarwinHardwareCheck) -> str:
@@ -537,10 +611,15 @@ class MacTartVmDriver:
         sla_lock_timeout: float = _DEFAULT_SLA_LOCK_TIMEOUT,
         sla_reservation_ttl: float = _DEFAULT_SLA_RESERVATION_TTL,
         poll_interval: float = _DEFAULT_POLL_INTERVAL,
+        tart_home: Path | None = None,
+        min_oci_clone_free_gb: float = _DEFAULT_MIN_OCI_CLONE_FREE_GB,
     ) -> None:
         if paths is not None and not isinstance(paths, SimboxPaths):
             raise FabricError(f"paths must be a SimboxPaths or None, got {type(paths).__name__}")
+        if tart_home is not None and not isinstance(tart_home, Path):
+            raise FabricError(f"tart_home must be a Path or None, got {type(tart_home).__name__}")
         self.paths = paths if paths is not None else SimboxPaths()
+        self._tart_home_override = tart_home
         self._node_id = validate_fabric_slug(node_id, "node_id")
         self._tart_timeout = validate_positive_timeout(
             tart_timeout,
@@ -572,6 +651,13 @@ class MacTartVmDriver:
             max_value=30.0,
             error_cls=FabricError,
         )
+        clean_min_gb = validate_positive_timeout(
+            min_oci_clone_free_gb,
+            "min_oci_clone_free_gb",
+            max_value=10240.0,
+            error_cls=FabricError,
+        )
+        self._min_oci_clone_free_bytes = max(1, round(clean_min_gb * (1024**3)))
         self._state_lock = threading.Lock()
         self._transition_lock = threading.Lock()
         self._probed_provenance: HardwareProvenance | None = None
@@ -698,8 +784,26 @@ class MacTartVmDriver:
         return self.paths.home / "fabric" / "tart-sla.json"
 
     @property
-    def _vm_meta_path(self) -> Path:
-        return self.paths.home / "fabric" / "tart-vm-meta.json"
+    def _vm_meta_dir(self) -> Path:
+        return self.paths.home / "fabric" / "tart-vm-meta"
+
+    def _vm_meta_record_path(self, vm_name: str) -> Path:
+        clean_name = validate_driver_device_name(vm_name)
+        return self._vm_meta_dir / f"{clean_name}.json"
+
+    @property
+    def _tart_home(self) -> Path:
+        if self._tart_home_override is not None:
+            return self._tart_home_override.expanduser()
+        raw_env = os.environ.get("TART_HOME")
+        if (
+            raw_env
+            and raw_env.strip()
+            and not has_control_chars(raw_env)
+            and not has_surrogates(raw_env)
+        ):
+            return Path(raw_env.strip()).expanduser()
+        return Path.home() / ".tart"
 
     @property
     def _tart_logs_dir(self) -> Path:
@@ -979,7 +1083,7 @@ class MacTartVmDriver:
         return active, mutated
 
     def _save_sla_ledger(self, reservations: Mapping[str, Mapping[str, Any]]) -> None:
-        """Atomically persist ``tart-sla.json`` with ``0o600`` mode and parent ``fsync_dir``."""
+        """Atomically persist bounded ``tart-sla.json`` with ``0o600`` mode and ``fsync_dir``."""
         ledger_path = self._sla_ledger_path
         _ensure_private_directory(ledger_path.parent)
         if os.path.lexists(ledger_path) and ledger_path.is_symlink():
@@ -988,78 +1092,363 @@ class MacTartVmDriver:
             "schema_version": _SLA_LEDGER_SCHEMA_VERSION,
             "reservations": {k: dict(v) for k, v in sorted(reservations.items())},
         }
+        encoded = _serialize_bounded_json(
+            payload,
+            max_bytes=_MAX_SLA_LEDGER_BYTES,
+            label=f"Tart SLA ledger {ledger_path}",
+        )
         try:
-            atomic_write_json(ledger_path, payload, mode=0o600)
+            atomic_write_bytes(ledger_path, encoded, mode=0o600)
             fsync_dir(ledger_path.parent)
         except OSError as exc:
             raise FabricError(f"Failed to persist Tart SLA ledger {ledger_path}: {exc}") from exc
 
-    def _load_vm_meta(self) -> dict[str, dict[str, Any]]:
-        """Read ``tart-vm-meta.json`` clone provenance ledger (caller holds ``_ensure_lock``)."""
-        meta_path = self._vm_meta_path
-        if not os.path.lexists(meta_path):
-            return {}
-        if meta_path.is_symlink():
-            raise FabricError(f"Refusing symlinked Tart VM metadata file: {meta_path}")
+    def _read_tart_vm_instance_identity(self, vm_name: str) -> dict[str, Any] | None:
+        """Read a stable Tart VM instance fingerprint from ``$TART_HOME/vms/<vm_name>``.
+
+        Combines the VM directory inode (``dir_dev``, ``dir_ino``, optional APFS
+        ``dir_birthtime_ns``) with immutable ``config.json`` hardware identifiers
+        (``ecid``, ``macAddress``, optional ``hardwareModel``). Returns ``None`` if
+        any file is missing, symlinked, unreadable, or lacks hardware identity fields.
+        """
         try:
-            raw_bytes = read_bounded_regular_bytes(meta_path, _MAX_VM_META_BYTES)
+            clean_name = validate_driver_device_name(vm_name)
+        except FabricError:
+            return None
+        vm_dir = self._tart_home / "vms" / clean_name
+        try:
+            dir_st = os.lstat(vm_dir)
+        except OSError:
+            return None
+        if stat.S_ISLNK(dir_st.st_mode) or not stat.S_ISDIR(dir_st.st_mode):
+            return None
+
+        config_path = vm_dir / "config.json"
+        try:
+            raw_bytes = read_bounded_regular_bytes(config_path, _MAX_TART_CONFIG_BYTES)
+            doc = strict_json_loads(raw_bytes.decode("utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError):
+            return None
+        if not isinstance(doc, Mapping):
+            return None
+
+        raw_ecid = doc.get("ecid")
+        ecid_sha256: str | None = None
+        if (
+            isinstance(raw_ecid, str)
+            and raw_ecid
+            and not has_control_chars(raw_ecid)
+            and not has_surrogates(raw_ecid)
+        ):
+            ecid_sha256 = hashlib.sha256(raw_ecid.encode("utf-8")).hexdigest()
+
+        raw_mac = doc.get("macAddress")
+        mac_address: str | None = None
+        if (
+            isinstance(raw_mac, str)
+            and raw_mac.strip()
+            and len(raw_mac.strip()) <= 64
+            and not has_control_chars(raw_mac)
+            and not has_surrogates(raw_mac)
+        ):
+            mac_address = raw_mac.strip().lower()
+
+        raw_hw = doc.get("hardwareModel")
+        hardware_model_sha256: str | None = None
+        if (
+            isinstance(raw_hw, str)
+            and raw_hw
+            and not has_control_chars(raw_hw)
+            and not has_surrogates(raw_hw)
+        ):
+            hardware_model_sha256 = hashlib.sha256(raw_hw.encode("utf-8")).hexdigest()
+
+        if ecid_sha256 is None and mac_address is None:
+            return None
+
+        raw_birth = getattr(dir_st, "st_birthtime_ns", None)
+        dir_birthtime_ns = (
+            int(raw_birth)
+            if isinstance(raw_birth, int) and not isinstance(raw_birth, bool) and raw_birth >= 0
+            else None
+        )
+        return {
+            "dir_dev": int(dir_st.st_dev),
+            "dir_ino": int(dir_st.st_ino),
+            "dir_birthtime_ns": dir_birthtime_ns,
+            "ecid_sha256": ecid_sha256,
+            "mac_address": mac_address,
+            "hardware_model_sha256": hardware_model_sha256,
+        }
+
+    def _load_vm_meta_record(self, vm_name: str) -> dict[str, Any] | None:
+        """Read one bounded per-VM provenance record from ``tart-vm-meta/<vm_name>.json``."""
+        clean_name = validate_driver_device_name(vm_name)
+        meta_dir = self._vm_meta_dir
+        if not os.path.lexists(meta_dir):
+            return None
+        if meta_dir.is_symlink() or not meta_dir.is_dir():
+            raise FabricError(f"Refusing symlinked or non-directory Tart VM metadata: {meta_dir}")
+        record_path = meta_dir / f"{clean_name}.json"
+        if not os.path.lexists(record_path):
+            return None
+        if record_path.is_symlink():
+            raise FabricError(f"Refusing symlinked Tart VM metadata file: {record_path}")
+        try:
+            raw_bytes = read_bounded_regular_bytes(record_path, _MAX_VM_META_RECORD_BYTES)
         except FileNotFoundError:
-            return {}
+            return None
         except OSError as exc:
-            raise FabricError(f"Failed to read Tart VM metadata {meta_path}: {exc}") from exc
+            raise FabricError(f"Failed to read Tart VM metadata {record_path}: {exc}") from exc
 
         try:
             doc = strict_json_loads(raw_bytes.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError) as exc:
             raise FabricError(
-                f"Corrupt Tart VM metadata {meta_path}: {exc}",
-                hint=f"Inspect or remove {meta_path} and retry.",
+                f"Corrupt Tart VM metadata {record_path}: {exc}",
+                hint=f"Inspect or remove {record_path} and retry.",
             ) from exc
 
         if not isinstance(doc, Mapping):
-            raise FabricError(f"Corrupt Tart VM metadata {meta_path}: expected JSON object")
-        raw_vms = doc.get("vms", {})
-        if not isinstance(raw_vms, Mapping):
-            raise FabricError(f"Corrupt Tart VM metadata {meta_path}: 'vms' must be a JSON object")
-
-        out: dict[str, dict[str, Any]] = {}
-        for key, entry in raw_vms.items():
-            if not isinstance(key, str) or not key or not isinstance(entry, Mapping):
-                continue
-            raw_source = entry.get("source")
-            raw_runtimes = entry.get("verified_runtimes")
-            if not isinstance(raw_source, str) or not raw_source:
-                continue
-            if not isinstance(raw_runtimes, list):
-                continue
-            clean_runtimes = [
-                rt for rt in raw_runtimes if isinstance(rt, str) and _is_safe_runtime_token(rt)
-            ]
-            raw_cloned_at = entry.get("cloned_at")
-            cloned_at = raw_cloned_at if isinstance(raw_cloned_at, str) else ""
-            out[key] = {
-                "vm_name": key,
-                "source": raw_source,
-                "verified_runtimes": clean_runtimes,
-                "cloned_at": cloned_at,
-            }
-        return out
-
-    def _save_vm_meta(self, vms_meta: Mapping[str, Mapping[str, Any]]) -> None:
-        """Atomically persist ``tart-vm-meta.json`` with ``0o600`` mode and parent ``fsync_dir``."""
-        meta_path = self._vm_meta_path
-        _ensure_private_directory(meta_path.parent)
-        if os.path.lexists(meta_path) and meta_path.is_symlink():
-            raise FabricError(f"Refusing symlinked Tart VM metadata file: {meta_path}")
-        payload = {
+            raise FabricError(f"Corrupt Tart VM metadata {record_path}: expected JSON object")
+        if doc.get("schema_version") != _VM_META_SCHEMA_VERSION:
+            raise FabricError(
+                f"Corrupt or unsupported Tart VM metadata schema in {record_path}",
+                hint=f"Inspect or remove {record_path} and retry.",
+            )
+        if doc.get("vm_name") != clean_name:
+            raise FabricError(f"Corrupt Tart VM metadata {record_path}: vm_name mismatch")
+        raw_source = doc.get("source")
+        raw_runtimes = doc.get("verified_runtimes")
+        if not isinstance(raw_source, str) or not raw_source:
+            raise FabricError(f"Corrupt Tart VM metadata {record_path}: invalid 'source'")
+        if not isinstance(raw_runtimes, list):
+            raise FabricError(
+                f"Corrupt Tart VM metadata {record_path}: 'verified_runtimes' must be a list"
+            )
+        identity = _parse_vm_instance_identity(doc.get("instance_identity"))
+        if identity is None:
+            raise FabricError(
+                f"Corrupt Tart VM metadata {record_path}: missing or invalid 'instance_identity'",
+                hint=f"Inspect or remove {record_path} and retry.",
+            )
+        clean_runtimes = [
+            rt for rt in raw_runtimes if isinstance(rt, str) and _is_safe_runtime_token(rt)
+        ]
+        raw_cloned_at = doc.get("cloned_at")
+        cloned_at = raw_cloned_at if isinstance(raw_cloned_at, str) else ""
+        return {
             "schema_version": _VM_META_SCHEMA_VERSION,
-            "vms": {k: dict(v) for k, v in sorted(vms_meta.items())},
+            "vm_name": clean_name,
+            "source": raw_source,
+            "verified_runtimes": clean_runtimes,
+            "instance_identity": identity,
+            "cloned_at": cloned_at,
         }
+
+    def _save_vm_meta_record(self, vm_name: str, record: Mapping[str, Any]) -> None:
+        """Atomically persist one bounded per-VM record with ``0o600`` mode and ``fsync_dir``."""
+        clean_name = validate_driver_device_name(vm_name)
+        _ensure_private_directory(self.paths.home / "fabric")
+        _ensure_private_directory(self._vm_meta_dir)
+        record_path = self._vm_meta_dir / f"{clean_name}.json"
+        if os.path.lexists(record_path) and record_path.is_symlink():
+            raise FabricError(f"Refusing symlinked Tart VM metadata file: {record_path}")
+        encoded = _serialize_bounded_json(
+            record,
+            max_bytes=_MAX_VM_META_RECORD_BYTES,
+            label=f"Tart VM metadata {record_path}",
+        )
         try:
-            atomic_write_json(meta_path, payload, mode=0o600)
-            fsync_dir(meta_path.parent)
+            atomic_write_bytes(record_path, encoded, mode=0o600)
+            fsync_dir(record_path.parent)
         except OSError as exc:
-            raise FabricError(f"Failed to persist Tart VM metadata {meta_path}: {exc}") from exc
+            raise FabricError(f"Failed to persist Tart VM metadata {record_path}: {exc}") from exc
+
+    def _remove_vm_meta_record(self, vm_name: str) -> None:
+        """Remove a single per-VM provenance record safely without following symlinks."""
+        meta_dir = self._vm_meta_dir
+        if not os.path.lexists(meta_dir) or meta_dir.is_symlink() or not meta_dir.is_dir():
+            return
+        record_path = self._vm_meta_record_path(vm_name)
+        if not os.path.lexists(record_path) or record_path.is_symlink():
+            return
+        try:
+            if record_path.is_file():
+                record_path.unlink(missing_ok=True)
+                fsync_dir(meta_dir)
+        except OSError:
+            pass
+
+    def _prune_absent_vm_meta(self, live_names: set[str]) -> None:
+        """Remove per-VM provenance records for VMs no longer present in live Tart inventory."""
+        meta_dir = self._vm_meta_dir
+        if not os.path.lexists(meta_dir) or meta_dir.is_symlink() or not meta_dir.is_dir():
+            return
+        removed_any = False
+        try:
+            entries = list(meta_dir.iterdir())
+        except OSError:
+            return
+        for entry in entries:
+            if entry.suffix != ".json" or entry.is_symlink():
+                continue
+            if entry.stem not in live_names:
+                try:
+                    if entry.is_file():
+                        entry.unlink(missing_ok=True)
+                        removed_any = True
+                except OSError:
+                    continue
+        if removed_any:
+            with contextlib.suppress(OSError):
+                fsync_dir(meta_dir)
+
+    def _rollback_newly_cloned_vm(
+        self,
+        tart_bin: str,
+        vm_name: str,
+        *,
+        expected_identity: Mapping[str, Any] | None,
+    ) -> bool:
+        """Roll back ONLY the newly created clone from this attempt after metadata write error."""
+        if expected_identity is not None:
+            live_identity = self._read_tart_vm_instance_identity(vm_name)
+            if live_identity is None or not _vm_identities_match(live_identity, expected_identity):
+                return False
+        rollback_timeout = min(self._tart_timeout, _DEFAULT_STOP_CONFIRM_TIMEOUT)
+        try:
+            del_proc = self._run_tool(
+                [tart_bin, "delete", vm_name],
+                timeout=rollback_timeout,
+                max_bytes=_MAX_TOOL_OUTPUT_BYTES,
+            )
+            return del_proc.returncode == 0
+        except (FabricError, OSError):
+            return False
+
+    def _check_oci_clone_disk_space(
+        self,
+        *,
+        clean_name: str,
+        source: str,
+        started: float,
+    ) -> DriverActionResult | None:
+        """Verify free disk space on Tart's OCI cache and VM destination filesystems."""
+        tart_home = self._tart_home
+        candidate_dirs = (tart_home / "cache", tart_home / "vms")
+        checked_paths: set[Path] = set()
+        hint = (
+            f"Free disk space, run 'tart prune' to evict cached images, or set TART_HOME on a "
+            f"volume with at least {self._min_oci_clone_free_bytes / (1024**3):.1f} GiB free."
+        )
+        for target_dir in candidate_dirs:
+            probe = target_dir.expanduser()
+            # Reject a broken symlink pointing to a missing volume rather than silently
+            # checking the parent filesystem instead of the symlink target.
+            if os.path.lexists(probe) and probe.is_symlink() and not probe.exists():
+                return DriverActionResult(
+                    ok=False,
+                    backend=self.backend,
+                    node_id=self._node_id,
+                    action="ensure-device",
+                    device=clean_name,
+                    detail=sanitize_detail(
+                        f"Cannot check disk space for Tart storage path {probe}: broken symlink. "
+                        f"{hint}"
+                    ),
+                    duration_ms=self._duration_ms(started),
+                    data={
+                        "action": "disk_space_check_failed",
+                        "created": False,
+                        "device_id": clean_name,
+                        "source": source,
+                        "path": str(probe),
+                        "required_bytes": self._min_oci_clone_free_bytes,
+                        "lifecycle_transition": "noop",
+                        "prior_state": "absent",
+                        "state": "absent",
+                    },
+                )
+            while not probe.exists() and probe != probe.parent:
+                probe = probe.parent
+            try:
+                resolved_probe = probe.resolve()
+            except OSError as exc:
+                return DriverActionResult(
+                    ok=False,
+                    backend=self.backend,
+                    node_id=self._node_id,
+                    action="ensure-device",
+                    device=clean_name,
+                    detail=sanitize_detail(
+                        f"Failed to inspect Tart storage filesystem at {probe}: {exc}. {hint}"
+                    ),
+                    duration_ms=self._duration_ms(started),
+                    data={
+                        "action": "disk_space_check_failed",
+                        "created": False,
+                        "device_id": clean_name,
+                        "source": source,
+                        "path": str(probe),
+                        "required_bytes": self._min_oci_clone_free_bytes,
+                        "lifecycle_transition": "noop",
+                        "prior_state": "absent",
+                        "state": "absent",
+                    },
+                )
+            if resolved_probe in checked_paths:
+                continue
+            checked_paths.add(resolved_probe)
+            try:
+                ensure_free_disk_space(resolved_probe, self._min_oci_clone_free_bytes, hint=hint)
+            except DiskSpaceError as exc:
+                msg = f"{exc}. {exc.hint}" if exc.hint else str(exc)
+                return DriverActionResult(
+                    ok=False,
+                    backend=self.backend,
+                    node_id=self._node_id,
+                    action="ensure-device",
+                    device=clean_name,
+                    detail=sanitize_detail(msg),
+                    duration_ms=self._duration_ms(started),
+                    data={
+                        "action": "insufficient_disk_space",
+                        "created": False,
+                        "device_id": clean_name,
+                        "source": source,
+                        "path": str(exc.path) if exc.path is not None else str(probe),
+                        "required_bytes": exc.required_bytes,
+                        "available_bytes": exc.available_bytes,
+                        "lifecycle_transition": "noop",
+                        "prior_state": "absent",
+                        "state": "absent",
+                    },
+                )
+            except OSError as exc:
+                return DriverActionResult(
+                    ok=False,
+                    backend=self.backend,
+                    node_id=self._node_id,
+                    action="ensure-device",
+                    device=clean_name,
+                    detail=sanitize_detail(
+                        f"Failed to check free disk space at {probe}: {exc}. {hint}"
+                    ),
+                    duration_ms=self._duration_ms(started),
+                    data={
+                        "action": "disk_space_check_failed",
+                        "created": False,
+                        "device_id": clean_name,
+                        "source": source,
+                        "path": str(probe),
+                        "required_bytes": self._min_oci_clone_free_bytes,
+                        "lifecycle_transition": "noop",
+                        "prior_state": "absent",
+                        "state": "absent",
+                    },
+                )
+        return None
 
     def _release_sla_reservation(
         self,
@@ -1437,33 +1826,45 @@ class MacTartVmDriver:
         if list_ok and version_ok:
             status = NodeStatus.READY
             supported_platforms = MAC_TART_VM_SUPPORTED_PLATFORMS
+            unprovenanced_vms: list[dict[str, Any]] = []
+            verified_meta_runtimes: list[str] = []
+            for vm in local_vms:
+                vm_name = str(vm.get("name", ""))
+                entry: dict[str, Any] | None = None
+                try:
+                    validate_driver_device_name(vm_name)
+                except FabricError:
+                    unprovenanced_vms.append(vm)
+                    continue
+                try:
+                    entry = self._load_vm_meta_record(vm_name)
+                except FabricError as exc:
+                    warnings.append(sanitize_warning(str(exc)))
+                    unprovenanced_vms.append(vm)
+                    continue
+                if entry is not None:
+                    live_identity = self._read_tart_vm_instance_identity(vm_name)
+                    if live_identity is not None and _vm_identities_match(
+                        live_identity, entry["instance_identity"]
+                    ):
+                        # Use verified provenance runtimes strictly (do not let a misleading
+                        # destination VM name advertise a competing macOS version).
+                        verified_meta_runtimes.extend(entry.get("verified_runtimes", ()))
+                        continue
+                unprovenanced_vms.append(vm)
+
             base_runtimes = list(
                 derive_tart_runtimes(
-                    local_vms,
+                    unprovenanced_vms,
                     include_generic_macos=True,
                     include_oci_runtimes=True,
                 )
             )
             seen_rt = {rt.lower() for rt in base_runtimes}
-            live_vm_names = {str(vm["name"]) for vm in local_vms}
-            if live_vm_names:
-                try:
-                    vm_meta = self._load_vm_meta()
-                except FabricError as exc:
-                    warnings.append(sanitize_warning(str(exc)))
-                else:
-                    for vm_name in sorted(live_vm_names):
-                        entry = vm_meta.get(vm_name)
-                        if entry is None:
-                            continue
-                        for rt in entry.get("verified_runtimes", ()):
-                            if (
-                                isinstance(rt, str)
-                                and _is_safe_runtime_token(rt)
-                                and rt.lower() not in seen_rt
-                            ):
-                                seen_rt.add(rt.lower())
-                                base_runtimes.append(rt)
+            for rt in verified_meta_runtimes:
+                if isinstance(rt, str) and _is_safe_runtime_token(rt) and rt.lower() not in seen_rt:
+                    seen_rt.add(rt.lower())
+                    base_runtimes.append(rt)
             supported_runtimes = tuple(base_runtimes)
             supported_steps = MAC_TART_VM_SUPPORTED_STEPS
             warnings.append(sanitize_warning(_SLA_SCOPE_WARNING))
@@ -1575,15 +1976,20 @@ class MacTartVmDriver:
         with self._ensure_lock(timeout=self._clone_timeout):
             local_vms = self._list_local_vms(tart_bin, timeout=self._tart_timeout)
             live_names = {str(vm["name"]) for vm in local_vms}
-            vm_meta = self._load_vm_meta()
-            pruned_meta = {k: v for k, v in vm_meta.items() if k in live_names}
-            meta_changed = len(pruned_meta) != len(vm_meta)
+            self._prune_absent_vm_meta(live_names)
 
             existing = next((vm for vm in local_vms if vm["name"] == clean_name), None)
             if existing is not None:
-                if meta_changed:
-                    self._save_vm_meta(pruned_meta)
-                recorded = pruned_meta.get(clean_name)
+                recorded = self._load_vm_meta_record(clean_name)
+                if recorded is not None:
+                    live_identity = self._read_tart_vm_instance_identity(clean_name)
+                    if live_identity is None:
+                        # Cannot verify VM instance identity; fall back to unverified-VM path.
+                        recorded = None
+                    elif not _vm_identities_match(live_identity, recorded["instance_identity"]):
+                        # VM was replaced outside simbox; discard stale provenance record.
+                        self._remove_vm_meta_record(clean_name)
+                        recorded = None
                 recorded_runtimes: tuple[str, ...] | None = (
                     tuple(recorded["verified_runtimes"]) if recorded is not None else None
                 )
@@ -1615,6 +2021,50 @@ class MacTartVmDriver:
                     },
                 )
 
+            # Pre-validate metadata directory/target symlink safety and bounded record size
+            # BEFORE starting `tart clone` so a metadata error never wastes a clone.
+            meta_dir = self._vm_meta_dir
+            if os.path.lexists(meta_dir) and (meta_dir.is_symlink() or not meta_dir.is_dir()):
+                raise FabricError(
+                    f"Refusing symlinked or non-directory Tart VM metadata: {meta_dir}"
+                )
+            record_path = self._vm_meta_record_path(clean_name)
+            if os.path.lexists(record_path) and record_path.is_symlink():
+                raise FabricError(f"Refusing symlinked Tart VM metadata file: {record_path}")
+            verified_source_runtimes = list(
+                derive_tart_runtimes([{"name": source}], include_generic_macos=True)
+            )
+            prototype_record: dict[str, Any] = {
+                "schema_version": _VM_META_SCHEMA_VERSION,
+                "vm_name": clean_name,
+                "source": source,
+                "verified_runtimes": verified_source_runtimes,
+                "instance_identity": {
+                    "dir_dev": (1 << 63) - 1,
+                    "dir_ino": (1 << 63) - 1,
+                    "dir_birthtime_ns": (1 << 63) - 1,
+                    "ecid_sha256": "0" * 64,
+                    "mac_address": "ff:ff:ff:ff:ff:ff",
+                    "hardware_model_sha256": "0" * 64,
+                },
+                "cloned_at": utc_now_iso(),
+            }
+            _serialize_bounded_json(
+                prototype_record,
+                max_bytes=_MAX_VM_META_RECORD_BYTES,
+                label=f"Tart VM metadata for {clean_name!r}",
+            )
+
+            # Explicit disk-space guard BEFORE downloading a large OCI image.
+            if "/" in source:
+                disk_err = self._check_oci_clone_disk_space(
+                    clean_name=clean_name,
+                    source=source,
+                    started=started,
+                )
+                if disk_err is not None:
+                    return disk_err
+
             # Neither source nor clean_name can start with '-' (validated above).
             clone_proc = self._run_tool(
                 [tart_bin, "clone", source, clean_name],
@@ -1622,8 +2072,6 @@ class MacTartVmDriver:
                 max_bytes=_MAX_TOOL_OUTPUT_BYTES,
             )
             if clone_proc.returncode != 0:
-                if meta_changed:
-                    self._save_vm_meta(pruned_meta)
                 detail = sanitize_single_line(clone_proc.stderr or clone_proc.stdout)
                 msg = (
                     f"Failed to clone Tart VM {clean_name!r} from {source!r} "
@@ -1651,18 +2099,52 @@ class MacTartVmDriver:
                     },
                 )
 
-            # Record verified clone source & derived runtimes so subsequent ensures of the
-            # same destination name (even without a version in the name) validate cleanly.
-            verified_source_runtimes = list(
-                derive_tart_runtimes([{"name": source}], include_generic_macos=True)
-            )
-            pruned_meta[clean_name] = {
-                "vm_name": clean_name,
-                "source": source,
-                "verified_runtimes": verified_source_runtimes,
-                "cloned_at": utc_now_iso(),
-            }
-            self._save_vm_meta(pruned_meta)
+            # Bind verified clone provenance to this exact VM instance identity. If metadata
+            # publication fails after cloning, roll back ONLY the clone created by this attempt
+            # so retrying after freeing disk space succeeds cleanly.
+            created_identity = self._read_tart_vm_instance_identity(clean_name)
+            provenance_recorded = False
+            if created_identity is not None:
+                record: dict[str, Any] = {
+                    "schema_version": _VM_META_SCHEMA_VERSION,
+                    "vm_name": clean_name,
+                    "source": source,
+                    "verified_runtimes": verified_source_runtimes,
+                    "instance_identity": created_identity,
+                    "cloned_at": utc_now_iso(),
+                }
+                try:
+                    self._save_vm_meta_record(clean_name, record)
+                    provenance_recorded = True
+                except BaseException as meta_exc:
+                    with contextlib.suppress(FabricError, OSError):
+                        self._remove_vm_meta_record(clean_name)
+                    rolled_back = self._rollback_newly_cloned_vm(
+                        tart_bin,
+                        clean_name,
+                        expected_identity=created_identity,
+                    )
+                    if isinstance(meta_exc, (FabricError, OSError)):
+                        rollback_note = (
+                            f"Rolled back newly cloned VM {clean_name!r} so ensure_device() "
+                            "can be retried cleanly."
+                            if rolled_back
+                            else (
+                                f"Automatic rollback of newly cloned VM {clean_name!r} failed; "
+                                f"remove it with 'tart delete {clean_name}' before retrying."
+                            )
+                        )
+                        raise FabricError(
+                            f"Failed to persist Tart VM metadata for {clean_name!r}: "
+                            f"{meta_exc}. {rollback_note}",
+                            hint=(
+                                f"Free disk space under {self.paths.home} and retry "
+                                "ensure_device()."
+                            ),
+                        ) from meta_exc
+                    raise
+            else:
+                self._remove_vm_meta_record(clean_name)
 
             return DriverActionResult(
                 ok=True,
@@ -1678,6 +2160,7 @@ class MacTartVmDriver:
                     "device_id": clean_name,
                     "source": source,
                     "verified_runtimes": verified_source_runtimes,
+                    "provenance_recorded": provenance_recorded,
                     "lifecycle_transition": "noop",
                     "prior_state": "absent",
                     "state": "stopped",
@@ -1883,7 +2366,28 @@ class MacTartVmDriver:
                 prior_state = str(existing["state"])
                 self._update_boot_transition(boot_op_id, prior_state=prior_state)
 
+                now = time.time()
+                active_reservations, mutated = self._load_and_reconcile_sla_ledger(now=now)
+
+                # Check active startup reservation BEFORE returning `already_running`, even
+                # when `tart list` already reports `Running: true` (an owning boot may still
+                # be waiting on `tart ip` and could still roll back the VM on failure).
+                if clean_name in active_reservations:
+                    if mutated:
+                        self._save_sla_ledger(active_reservations)
+                    owner_pid = active_reservations[clean_name]["pid"]
+                    raise FabricError(
+                        f"Tart VM {clean_name!r} already has an active startup reservation "
+                        f"(pid={owner_pid}); concurrent boot of the same VM is not permitted",
+                        hint=(
+                            "Wait for the in-flight startup to finish or stop the VM "
+                            "before retrying."
+                        ),
+                    )
+
                 if existing["running"] is True:
+                    if mutated:
+                        self._save_sla_ledger(active_reservations)
                     self._update_boot_transition(
                         boot_op_id,
                         prior_state="running",
@@ -1915,6 +2419,8 @@ class MacTartVmDriver:
                     )
 
                 if deadline - time.monotonic() <= 0.0:
+                    if mutated:
+                        self._save_sla_ledger(active_reservations)
                     return DriverActionResult(
                         ok=False,
                         backend=self.backend,
@@ -1938,24 +2444,9 @@ class MacTartVmDriver:
                         },
                     )
 
-                now = time.time()
-                active_reservations, mutated = self._load_and_reconcile_sla_ledger(now=now)
                 live_running_vm_names = {vm["name"] for vm in vms if vm["running"] is True}
                 active_reserved_vm_names = set(active_reservations.keys())
                 active_vms = live_running_vm_names | active_reserved_vm_names
-
-                if clean_name in active_reservations:
-                    if mutated:
-                        self._save_sla_ledger(active_reservations)
-                    owner_pid = active_reservations[clean_name]["pid"]
-                    raise FabricError(
-                        f"Tart VM {clean_name!r} already has an active startup reservation "
-                        f"(pid={owner_pid}); concurrent boot of the same VM is not permitted",
-                        hint=(
-                            "Wait for the in-flight startup to finish or stop the VM "
-                            "before retrying."
-                        ),
-                    )
 
                 if len(active_vms | {clean_name}) > MAX_CONCURRENT_TART_VMS:
                     if mutated:
@@ -2137,6 +2628,16 @@ class MacTartVmDriver:
                 )
                 reservation_held = False
 
+            # Recheck child liveness AFTER releasing the startup reservation: if the child
+            # exited while waiting on the SLA lock, report failure without issuing a
+            # name-based `tart stop` (ownership has already been released).
+            post_release_rc = proc.poll()
+            if post_release_rc is not None:
+                raise _TartBootFailure(
+                    f"'tart run' exited with status {post_release_rc} while releasing SLA "
+                    f"reservation for Tart VM {clean_name!r} (log: {log_path})"
+                )
+
             transition = "woken" if prior_state == "suspended" else "started"
             self._update_boot_transition(
                 boot_op_id,
@@ -2188,7 +2689,7 @@ class MacTartVmDriver:
                     proc,
                     prior_state=prior_state,
                     running_confirmed=running_confirmed,
-                    reservation_token=reservation_token,
+                    reservation_token=reservation_token if reservation_held else None,
                 )
             if reservation_held and reservation_token is not None:
                 with contextlib.suppress(FabricError, OSError):
@@ -2235,7 +2736,7 @@ class MacTartVmDriver:
                     proc,
                     prior_state=prior_state,
                     running_confirmed=running_confirmed,
-                    reservation_token=reservation_token,
+                    reservation_token=reservation_token if reservation_held else None,
                 )
             if reservation_held and reservation_token is not None:
                 with contextlib.suppress(FabricError, OSError):

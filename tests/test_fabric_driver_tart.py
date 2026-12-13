@@ -2,19 +2,24 @@
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import fcntl
 import json
 import os
+import secrets
+import shutil
 import stat
 import subprocess
 import threading
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from simbox.core import fs as core_fs
 from simbox.errors import FabricError
 from simbox.fabric.drivers import mac_tart_vm
 from simbox.fabric.drivers.mac_tart_vm import (
@@ -42,8 +47,56 @@ from simbox.fabric.protocol import (
     reconcile_boot_ownership,
 )
 from simbox.fabric.router import PolicyRouter
-from simbox.fabric.topology import apply_topology
+from simbox.fabric.topology import apply_topology, plan_topology
 from simbox.paths import SimboxPaths
+
+_DEFAULT_FAKE_DISK_USAGE = shutil.disk_usage("/")
+_PLENTY_DISK_USAGE = type(_DEFAULT_FAKE_DISK_USAGE)(
+    total=200 * 1024**3,
+    used=50 * 1024**3,
+    free=150 * 1024**3,
+)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_tart_host_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Keep all Tart unit tests isolated from host ~/.tart and host disk free space."""
+    tart_home = tmp_path / "tart-home"
+    (tart_home / "vms").mkdir(parents=True, exist_ok=True)
+    (tart_home / "cache").mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("TART_HOME", str(tart_home))
+    monkeypatch.setattr(core_fs.shutil, "disk_usage", lambda _path: _PLENTY_DISK_USAGE)
+    return tart_home
+
+
+def _write_fake_tart_vm_config(
+    tart_home: Path,
+    vm_name: str,
+    *,
+    ecid: str | None = None,
+    mac_address: str | None = None,
+    hardware_model: str = "hwmodel-v1",
+) -> Path:
+    """Create a realistic ``$TART_HOME/vms/<vm_name>/config.json`` with unique identity."""
+    vm_dir = tart_home / "vms" / vm_name
+    vm_dir.mkdir(parents=True, exist_ok=True)
+    rand_hex = secrets.token_hex(4)
+    effective_mac = (
+        mac_address
+        if mac_address is not None
+        else f"52:54:{rand_hex[0:2]}:{rand_hex[2:4]}:{rand_hex[4:6]}:{rand_hex[6:8]}"
+    )
+    payload = {
+        "version": 1,
+        "os": "Darwin",
+        "arch": "arm64",
+        "ecid": ecid if ecid is not None else f"ecid-{secrets.token_hex(8)}",
+        "macAddress": effective_mac,
+        "hardwareModel": hardware_model,
+    }
+    config_path = vm_dir / "config.json"
+    config_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return config_path
 
 
 def _completed(
@@ -896,6 +949,140 @@ class TestProbeCapabilities:
         with pytest.raises(FabricError, match="does not match Tart clone source"):
             driver.ensure_device(bad_spec)
 
+    def test_fresh_tart_host_routes_minor_version_oci_source_end_to_end_and_rejects_mismatch(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """CR R3 #2: fresh Tart host routes matching minor-version OCI source on first apply."""
+        paths = SimboxPaths(home=tmp_path / "home")
+        tart_home = tmp_path / "tart-home"
+        monkeypatch.setattr(mac_tart_vm.sys, "platform", "darwin")
+        monkeypatch.setattr("simbox.fabric.protocol.platform.machine", lambda: "arm64")
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: {
+                "sysctl": "/usr/sbin/sysctl",
+                "tart": "/opt/homebrew/bin/tart",
+            }.get(name),
+        )
+
+        minor_oci = "registry.example/team/macos-26.2-base:stable"
+        cloned = False
+        running = False
+        seen_cmds: list[list[str]] = []
+
+        def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            nonlocal cloned, running
+            seen_cmds.append(list(argv))
+            resp = _sysctl_response(argv)
+            if resp is not None:
+                return resp
+            if argv[1] == "--version":
+                return _completed(argv, stdout="2.24.0\n")
+            if argv[1] == "list":
+                entries = (
+                    [
+                        {
+                            "Source": "local",
+                            "Name": "macos-26-2-oci",
+                            "State": "running" if running else "stopped",
+                            "Running": running,
+                        }
+                    ]
+                    if cloned
+                    else []
+                )
+                return _completed(argv, stdout=_tart_list_payload(entries))
+            if argv[1] == "clone":
+                cloned = True
+                _write_fake_tart_vm_config(tart_home, argv[3])
+                return _completed(argv, returncode=0)
+            if argv[1] == "ip":
+                return _completed(argv, stdout="192.168.64.91\n")
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
+        driver = MacTartVmDriver(paths=paths, poll_interval=0.005)
+
+        def _fake_spawn(argv: list[str], **_kw: Any) -> _FakePopen:
+            nonlocal running
+            running = True
+            return _FakePopen(argv)
+
+        monkeypatch.setattr(driver, "_spawn_tart_run", _fake_spawn)
+
+        manifest = driver.probe_capabilities()
+        assert manifest.status is NodeStatus.READY
+        assert "macos-26" in manifest.supported_runtimes
+        assert "macos-26.2" not in manifest.supported_runtimes
+
+        # Direct PolicyRouter check: matching minor OCI source routes; disagreeing fails closed.
+        router = PolicyRouter()
+        routed = router.select_node(
+            [manifest],
+            RouteRequirements(
+                step=StepKind.BOOT,
+                platform="macos",
+                runtime="macos-26.2",
+                required_backends=(BackendKind.MAC_TART_VM,),
+                source_preset=minor_oci,
+            ),
+        )
+        assert routed.selected_node.node_id == driver.node_id
+        with pytest.raises(FabricError):
+            router.select_node(
+                [manifest],
+                RouteRequirements(
+                    step=StepKind.BOOT,
+                    platform="macos",
+                    runtime="macos-26.2",
+                    required_backends=(BackendKind.MAC_TART_VM,),
+                    source_preset="registry.example/team/macos-15-base:stable",
+                ),
+            )
+
+        # End-to-end plan_topology + apply_topology on a fresh 0-VM host.
+        registry = DriverRegistry()
+        registry.register(driver)
+        spec = SimboxProjectSpec(
+            project_name="fresh-minor-tart",
+            devices=(
+                DeviceSpec(
+                    name="macos-26-2-oci",
+                    platform="macos",
+                    preset=minor_oci,
+                    runtime="macos-26.2",
+                    backend=BackendKind.MAC_TART_VM,
+                ),
+            ),
+        )
+        plan = plan_topology(spec, nodes=[manifest], registry=registry)
+        assert len(plan.actions) == 1
+        assert plan.actions[0].node_id == driver.node_id
+        apply_res = apply_topology(spec, paths=paths, registry=registry, dry_run=False)
+        assert apply_res.ok is True, apply_res.errors
+        clone_cmds = [cmd for cmd in seen_cmds if len(cmd) >= 2 and cmd[1] == "clone"]
+        assert clone_cmds == [["/opt/homebrew/bin/tart", "clone", minor_oci, "macos-26-2-oci"]]
+
+        # Disagreeing OCI source is rejected at plan & apply without cloning.
+        bad_spec = SimboxProjectSpec(
+            project_name="bad-minor-tart",
+            devices=(
+                DeviceSpec(
+                    name="macos-26-2-bad",
+                    platform="macos",
+                    preset="registry.example/team/macos-15-base:stable",
+                    runtime="macos-26.2",
+                    backend=BackendKind.MAC_TART_VM,
+                ),
+            ),
+        )
+        with pytest.raises(FabricError):
+            plan_topology(bad_spec, nodes=[manifest], registry=registry)
+        with pytest.raises(FabricError):
+            apply_topology(bad_spec, paths=paths, registry=registry, dry_run=False)
+        assert len([cmd for cmd in seen_cmds if len(cmd) >= 2 and cmd[1] == "clone"]) == 1
+
 
 # ---------------------------------------------------------------------------
 # list_devices & ensure_device
@@ -1168,8 +1355,9 @@ class TestListAndEnsureDevice:
     def test_ensure_device_records_clone_provenance_for_unversioned_destination_name(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """CR R2 #2: re-ensuring a cloned VM with unversioned name accepts the same runtime."""
+        """CR R2 #2 + R3 #3/#8: instance-bound per-VM provenance enables unversioned reuse."""
         paths = SimboxPaths(home=tmp_path / "home")
+        tart_home = tmp_path / "tart-home"
         monkeypatch.setattr(
             mac_tart_vm.shutil,
             "which",
@@ -1184,6 +1372,7 @@ class TestListAndEnsureDevice:
                 "Running": False,
             }
         ]
+        _write_fake_tart_vm_config(tart_home, "preexisting-runner")
         clone_cmds: list[list[str]] = []
 
         def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
@@ -1191,6 +1380,7 @@ class TestListAndEnsureDevice:
                 return _completed(argv, stdout=_tart_list_payload(local_vms))
             if argv[1] == "clone":
                 clone_cmds.append(list(argv))
+                _write_fake_tart_vm_config(tart_home, argv[3])
                 local_vms.append(
                     {
                         "Source": "local",
@@ -1216,9 +1406,10 @@ class TestListAndEnsureDevice:
         first = driver.ensure_device(spec)
         assert first.ok is True
         assert first.data["action"] == "cloned"
+        assert first.data["provenance_recorded"] is True
         assert len(clone_cmds) == 1
 
-        meta_path = paths.home / "fabric" / "tart-vm-meta.json"
+        meta_path = paths.home / "fabric" / "tart-vm-meta" / "ci-runner.json"
         assert meta_path.is_file()
         assert stat.S_IMODE(meta_path.stat().st_mode) == 0o600
 
@@ -1252,7 +1443,7 @@ class TestListAndEnsureDevice:
             driver.ensure_device(preexisting_spec)
 
         # 5. Cloned minor-version provenance (macos-26.2) is surfaced by probe_capabilities
-        #    ONLY while that VM remains in live local inventory.
+        #    ONLY while that exact VM instance remains in live local inventory.
         minor_spec = DeviceSpec(
             name="minor-runner",
             platform="macos",
@@ -1295,6 +1486,483 @@ class TestListAndEnsureDevice:
         local_vms[:] = [vm for vm in local_vms if vm["Name"] != "minor-runner"]
         manifest_after_delete = driver.probe_capabilities()
         assert "macos-26.2" not in manifest_after_delete.supported_runtimes
+
+    def test_destination_name_never_overrides_recorded_clone_provenance(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """CR R3 #1: cloning macos-15-base into VM named 'macos-26' must NOT satisfy macos-26."""
+        paths = SimboxPaths(home=tmp_path / "home")
+        tart_home = tmp_path / "tart-home"
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+
+        local_vms: list[dict[str, Any]] = []
+
+        def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            if argv[1] == "list":
+                return _completed(argv, stdout=_tart_list_payload(local_vms))
+            if argv[1] == "clone":
+                _write_fake_tart_vm_config(tart_home, argv[3])
+                local_vms.append(
+                    {
+                        "Source": "local",
+                        "Name": argv[3],
+                        "State": "stopped",
+                        "Running": False,
+                    }
+                )
+                return _completed(argv, returncode=0)
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
+        driver = MacTartVmDriver(paths=paths)
+
+        # Clone macos-15-base into a VM literally named "macos-26".
+        res_15 = driver.ensure_device(
+            DeviceSpec(
+                name="macos-26",
+                platform="macos",
+                preset="macos-15-base",
+                runtime="macos-15",
+                backend=BackendKind.MAC_TART_VM,
+            )
+        )
+        assert res_15.ok is True
+        assert res_15.data["action"] == "cloned"
+
+        # Later request for macos-26 with preset macos-26-base MUST fail closed!
+        with pytest.raises(FabricError, match="does not match existing Tart VM"):
+            driver.ensure_device(
+                DeviceSpec(
+                    name="macos-26",
+                    platform="macos",
+                    preset="macos-26-base",
+                    runtime="macos-26",
+                    backend=BackendKind.MAC_TART_VM,
+                )
+            )
+
+        # Clone macos-15-base into a VM named "macos-26.2": probe_capabilities must NOT
+        # advertise macos-26.2 from the misleading destination name!
+        res_minor = driver.ensure_device(
+            DeviceSpec(
+                name="macos-26.2",
+                platform="macos",
+                preset="macos-15-base",
+                runtime="macos-15",
+                backend=BackendKind.MAC_TART_VM,
+            )
+        )
+        assert res_minor.ok is True
+
+        monkeypatch.setattr(mac_tart_vm.sys, "platform", "darwin")
+        monkeypatch.setattr(mac_tart_vm, "normalize_host_arch", lambda: "arm64")
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: {
+                "sysctl": "/usr/sbin/sysctl",
+                "tart": "/opt/homebrew/bin/tart",
+            }.get(name),
+        )
+
+        def _fake_probe_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            sys_res = _sysctl_response(argv)
+            if sys_res is not None:
+                return sys_res
+            if argv[1] == "--version":
+                return _completed(argv, stdout="2.24.0\n")
+            if argv[1] == "list":
+                return _completed(argv, stdout=_tart_list_payload(local_vms))
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_probe_run)
+        manifest = driver.probe_capabilities()
+        assert "macos-26.2" not in manifest.supported_runtimes
+
+    def test_clone_provenance_bound_to_vm_instance_rejects_external_replacement(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """CR R3 #3: deleting & recreating a VM externally invalidates old provenance."""
+        paths = SimboxPaths(home=tmp_path / "home")
+        tart_home = tmp_path / "tart-home"
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+
+        local_vms: list[dict[str, Any]] = []
+
+        def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            sys_res = _sysctl_response(argv)
+            if sys_res is not None:
+                return sys_res
+            if argv[1] == "--version":
+                return _completed(argv, stdout="2.24.0\n")
+            if argv[1] == "list":
+                return _completed(argv, stdout=_tart_list_payload(local_vms))
+            if argv[1] == "clone":
+                _write_fake_tart_vm_config(
+                    tart_home,
+                    argv[3],
+                    ecid="orig-ecid-26-2",
+                    mac_address="52:54:00:aa:bb:01",
+                )
+                local_vms.append(
+                    {
+                        "Source": "local",
+                        "Name": argv[3],
+                        "State": "stopped",
+                        "Running": False,
+                    }
+                )
+                return _completed(argv, returncode=0)
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
+        driver = MacTartVmDriver(paths=paths)
+
+        spec = DeviceSpec(
+            name="ci-runner",
+            platform="macos",
+            preset="macos-26.2-base",
+            runtime="macos-26.2",
+            backend=BackendKind.MAC_TART_VM,
+        )
+        assert driver.ensure_device(spec).data["action"] == "cloned"
+        assert driver.ensure_device(spec).data["action"] == "exists"
+
+        # Enable Darwin probe and confirm macos-26.2 is advertised for the original clone.
+        monkeypatch.setattr(mac_tart_vm.sys, "platform", "darwin")
+        monkeypatch.setattr(mac_tart_vm, "normalize_host_arch", lambda: "arm64")
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: {
+                "sysctl": "/usr/sbin/sysctl",
+                "tart": "/opt/homebrew/bin/tart",
+            }.get(name),
+        )
+        assert "macos-26.2" in driver.probe_capabilities().supported_runtimes
+
+        # Simulate operator externally deleting ci-runner and recreating from another image.
+        shutil.rmtree(tart_home / "vms" / "ci-runner")
+        _write_fake_tart_vm_config(
+            tart_home,
+            "ci-runner",
+            ecid="replacement-ecid-15",
+            mac_address="52:54:00:cc:dd:02",
+        )
+
+        # Capability probe must NOT advertise the deleted VM's runtime!
+        assert "macos-26.2" not in driver.probe_capabilities().supported_runtimes
+
+        # ensure_device must reject the replacement VM and prune the stale provenance record.
+        with pytest.raises(FabricError, match="does not match existing Tart VM"):
+            driver.ensure_device(spec)
+        assert not (paths.home / "fabric" / "tart-vm-meta" / "ci-runner.json").exists()
+
+        # Also test unverifiable identity (missing config.json) fails closed without trusting.
+        spec2 = DeviceSpec(
+            name="ci-unverified",
+            platform="macos",
+            preset="macos-26.2-base",
+            runtime="macos-26.2",
+            backend=BackendKind.MAC_TART_VM,
+        )
+        assert driver.ensure_device(spec2).data["action"] == "cloned"
+        (tart_home / "vms" / "ci-unverified" / "config.json").unlink()
+        assert "macos-26.2" not in driver.probe_capabilities().supported_runtimes
+        with pytest.raises(FabricError, match="does not match existing Tart VM"):
+            driver.ensure_device(spec2)
+
+    def test_clone_metadata_write_failure_rolls_back_only_new_clone_and_retry_succeeds(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """CR R3 #4: failed metadata write rolls back ONLY this attempt's clone for clean retry."""
+        paths = SimboxPaths(home=tmp_path / "home")
+        tart_home = tmp_path / "tart-home"
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+
+        local_vms: list[dict[str, Any]] = [
+            {
+                "Source": "local",
+                "Name": "existing-other",
+                "State": "stopped",
+                "Running": False,
+            }
+        ]
+        _write_fake_tart_vm_config(tart_home, "existing-other")
+        delete_cmds: list[list[str]] = []
+        fail_delete = False
+
+        def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            if argv[1] == "list":
+                return _completed(argv, stdout=_tart_list_payload(local_vms))
+            if argv[1] == "clone":
+                _write_fake_tart_vm_config(tart_home, argv[3])
+                local_vms.append(
+                    {
+                        "Source": "local",
+                        "Name": argv[3],
+                        "State": "stopped",
+                        "Running": False,
+                    }
+                )
+                return _completed(argv, returncode=0)
+            if argv[1] == "delete":
+                delete_cmds.append(list(argv))
+                if fail_delete:
+                    return _completed(argv, returncode=1, stderr="delete failed")
+                target = argv[2]
+                local_vms[:] = [vm for vm in local_vms if vm["Name"] != target]
+                shutil.rmtree(tart_home / "vms" / target, ignore_errors=True)
+                return _completed(argv, returncode=0)
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
+        driver = MacTartVmDriver(paths=paths)
+
+        fail_write = True
+        real_atomic_write_bytes = mac_tart_vm.atomic_write_bytes
+
+        def _flaky_write(path: Path, content: bytes, *, mode: int | None = None) -> None:
+            if fail_write and "tart-vm-meta" in str(path):
+                raise OSError(errno.ENOSPC, "No space left on device")
+            real_atomic_write_bytes(path, content, mode=mode)
+
+        monkeypatch.setattr(mac_tart_vm, "atomic_write_bytes", _flaky_write)
+
+        spec = DeviceSpec(
+            name="ci-runner",
+            platform="macos",
+            preset="macos-26-base",
+            runtime="macos-26",
+            backend=BackendKind.MAC_TART_VM,
+        )
+        with pytest.raises(FabricError, match="Rolled back newly cloned VM 'ci-runner'"):
+            driver.ensure_device(spec)
+
+        # Only the newly created clone was rolled back; pre-existing VM untouched!
+        assert delete_cmds == [["/opt/homebrew/bin/tart", "delete", "ci-runner"]]
+        assert [vm["Name"] for vm in local_vms] == ["existing-other"]
+        assert not (paths.home / "fabric" / "tart-vm-meta" / "ci-runner.json").exists()
+
+        # After freeing disk space, retry clones cleanly and subsequent ensure reuses it!
+        fail_write = False
+        retry_res = driver.ensure_device(spec)
+        assert retry_res.ok is True
+        assert retry_res.data["action"] == "cloned"
+        assert driver.ensure_device(spec).data["action"] == "exists"
+
+        # If rollback itself fails, do NOT infer provenance from preset on retry!
+        fail_write = True
+        fail_delete = True
+        spec_stuck = DeviceSpec(
+            name="ci-stuck",
+            platform="macos",
+            preset="macos-26-base",
+            runtime="macos-26",
+            backend=BackendKind.MAC_TART_VM,
+        )
+        with pytest.raises(FabricError, match="Automatic rollback of newly cloned VM 'ci-stuck'"):
+            driver.ensure_device(spec_stuck)
+        fail_write = False
+        # Retry sees existing unversioned VM without provenance -> fails closed (no inference!).
+        with pytest.raises(FabricError, match="does not match existing Tart VM"):
+            driver.ensure_device(spec_stuck)
+
+    def test_ensure_device_oci_clone_enforces_disk_space_guard_on_cache_and_vms(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """CR R3 #6: OCI clones guard free disk space on Tart cache and VM destination."""
+        paths = SimboxPaths(home=tmp_path / "home")
+        tart_home = tmp_path / "tart-home"
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+
+        clone_cmds: list[list[str]] = []
+        local_vms: list[dict[str, Any]] = []
+
+        def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            if argv[1] == "list":
+                return _completed(argv, stdout=_tart_list_payload(local_vms))
+            if argv[1] == "clone":
+                clone_cmds.append(list(argv))
+                _write_fake_tart_vm_config(tart_home, argv[3])
+                local_vms.append(
+                    {
+                        "Source": "local",
+                        "Name": argv[3],
+                        "State": "stopped",
+                        "Running": False,
+                    }
+                )
+                return _completed(argv, returncode=0)
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
+        driver = MacTartVmDriver(paths=paths, min_oci_clone_free_gb=20.0)
+        oci_spec = DeviceSpec(
+            name="macos-26-oci",
+            platform="macos",
+            preset="ghcr.io/cirruslabs/macos-tahoe-base:latest",
+            runtime="macos-26",
+            backend=BackendKind.MAC_TART_VM,
+        )
+
+        low_disk = type(_DEFAULT_FAKE_DISK_USAGE)(
+            total=100 * 1024**3,
+            used=95 * 1024**3,
+            free=5 * 1024**3,
+        )
+        # 1. Low space on cache volume rejects OCI clone before invoking `tart clone`.
+        monkeypatch.setattr(
+            core_fs.shutil,
+            "disk_usage",
+            lambda p: low_disk if Path(p).name == "cache" else _PLENTY_DISK_USAGE,
+        )
+        low_cache_res = driver.ensure_device(oci_spec)
+        assert low_cache_res.ok is False
+        assert low_cache_res.data["action"] == "insufficient_disk_space"
+        assert "Insufficient free disk space" in low_cache_res.detail
+        assert "TART_HOME" in low_cache_res.detail
+        assert clone_cmds == []
+
+        # 2. Plenty on cache, low space on vms destination ALSO rejects OCI clone!
+        monkeypatch.setattr(
+            core_fs.shutil,
+            "disk_usage",
+            lambda p: low_disk if Path(p).name == "vms" else _PLENTY_DISK_USAGE,
+        )
+        low_vms_res = driver.ensure_device(oci_spec)
+        assert low_vms_res.ok is False
+        assert low_vms_res.data["action"] == "insufficient_disk_space"
+        assert clone_cmds == []
+
+        # 3. Broken symlink at cache fails closed before invoking `tart clone`.
+        broken_tart_home = tmp_path / "broken-tart-home"
+        broken_tart_home.mkdir()
+        (broken_tart_home / "cache").symlink_to(tmp_path / "does-not-exist-volume")
+        driver_broken = MacTartVmDriver(paths=paths, tart_home=broken_tart_home)
+        broken_res = driver_broken.ensure_device(oci_spec)
+        assert broken_res.ok is False
+        assert broken_res.data["action"] == "disk_space_check_failed"
+        assert "broken symlink" in broken_res.detail
+        assert clone_cmds == []
+
+        # 4. Once space is sufficient, OCI clone succeeds; reusing an existing VM succeeds
+        #    even if disk space later drops below the OCI clone guard!
+        monkeypatch.setattr(core_fs.shutil, "disk_usage", lambda _p: _PLENTY_DISK_USAGE)
+        ok_res = driver.ensure_device(oci_spec)
+        assert ok_res.ok is True
+        assert ok_res.data["action"] == "cloned"
+        assert len(clone_cmds) == 1
+
+        monkeypatch.setattr(core_fs.shutil, "disk_usage", lambda _p: low_disk)
+        reuse_res = driver.ensure_device(oci_spec)
+        assert reuse_res.ok is True
+        assert reuse_res.data["action"] == "exists"
+        assert len(clone_cmds) == 1
+
+    def test_bounded_json_publication_rejects_oversized_payload_preserving_previous_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """CR R3 body 1058-1059: oversized ledger/record rejected BEFORE clobbering disk."""
+        paths = SimboxPaths(home=tmp_path / "home")
+        driver = MacTartVmDriver(paths=paths)
+
+        # 1. Seed a valid SLA ledger, then attempt an oversized write -> old file preserved!
+        valid_res = {
+            "vm-ok": {
+                "vm_name": "vm-ok",
+                "pid": os.getpid(),
+                "token": "valid-tok",
+                "acquired_at": time.time(),
+                "expires_at": time.time() + 120.0,
+            }
+        }
+        driver._save_sla_ledger(valid_res)
+        before_bytes = (paths.home / "fabric" / "tart-sla.json").read_bytes()
+
+        oversized_sla = {
+            f"vm-{i:04d}": {
+                "vm_name": f"vm-{i:04d}",
+                "pid": os.getpid(),
+                "token": "x" * 200,
+                "acquired_at": 1.0,
+                "expires_at": 2.0,
+            }
+            for i in range(1200)
+        }
+        with pytest.raises(FabricError, match="exceeds maximum limit"):
+            driver._save_sla_ledger(oversized_sla)
+        assert (paths.home / "fabric" / "tart-sla.json").read_bytes() == before_bytes
+
+        # 2. Per-VM metadata record size check preserves previous valid record.
+        tart_home = tmp_path / "tart-home"
+        _write_fake_tart_vm_config(tart_home, "vm-meta-ok")
+        ident = driver._read_tart_vm_instance_identity("vm-meta-ok")
+        assert ident is not None
+        valid_meta = {
+            "schema_version": 2,
+            "vm_name": "vm-meta-ok",
+            "source": "macos-26-base",
+            "verified_runtimes": ["macos", "macos-26-base", "macos-26"],
+            "instance_identity": ident,
+            "cloned_at": "2026-01-01T00:00:00Z",
+        }
+        driver._save_vm_meta_record("vm-meta-ok", valid_meta)
+        meta_file = paths.home / "fabric" / "tart-vm-meta" / "vm-meta-ok.json"
+        meta_before = meta_file.read_bytes()
+
+        oversized_meta = dict(valid_meta)
+        oversized_meta["verified_runtimes"] = [f"rt-{i:05d}" for i in range(2000)]
+        with pytest.raises(FabricError, match="exceeds maximum limit"):
+            driver._save_vm_meta_record("vm-meta-ok", oversized_meta)
+        assert meta_file.read_bytes() == meta_before
+
+        # 3. Pre-clone capacity check fails BEFORE invoking `tart clone`!
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+        clone_called = False
+
+        def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            nonlocal clone_called
+            if argv[1] == "list":
+                return _completed(argv, stdout="[]")
+            if argv[1] == "clone":
+                clone_called = True
+                return _completed(argv, returncode=0)
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
+        monkeypatch.setattr(mac_tart_vm, "_MAX_VM_META_RECORD_BYTES", 64)
+        with pytest.raises(FabricError, match="exceeds maximum limit"):
+            driver.ensure_device(
+                DeviceSpec(
+                    name="vm-cap-fail",
+                    platform="macos",
+                    preset="macos-26-base",
+                    runtime="macos-26",
+                    backend=BackendKind.MAC_TART_VM,
+                )
+            )
+        assert clone_called is False
 
     def test_ensure_device_serializes_concurrent_clones_with_ensure_lock(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1953,6 +2621,117 @@ class TestTartLifecycleAndRollback:
             created_by_ensure=False,
         )
         assert (started_by_us, already_booted, uncertain, unknown) == (False, True, False, False)
+
+    def test_boot_device_checks_active_reservation_before_already_running(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """CR R3 #7: running VM with active startup reservation must NOT return already_running."""
+        paths = SimboxPaths(home=tmp_path / "home")
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+        vms_json = _tart_list_payload(
+            [{"Source": "local", "Name": "vm-starting", "State": "running", "Running": True}]
+        )
+        monkeypatch.setattr(
+            mac_tart_vm,
+            "run_bounded",
+            lambda argv, **_kw: _completed(argv, stdout=vms_json),
+        )
+        # Boot A already reached Running:true and is still waiting on `tart ip` with live token.
+        _write_sla_ledger(
+            paths,
+            {
+                "vm-starting": {
+                    "vm_name": "vm-starting",
+                    "pid": os.getpid(),
+                    "token": "boot-a-in-flight",
+                    "acquired_at": time.time(),
+                    "expires_at": time.time() + 120.0,
+                }
+            },
+        )
+        driver = MacTartVmDriver(paths=paths, poll_interval=0.01)
+
+        with pytest.raises(FabricError, match="already has an active startup reservation"):
+            driver.boot_device("vm-starting")
+
+        # Once Boot A releases its reservation (no active reservation), already_running succeeds!
+        _write_sla_ledger(paths, {})
+        res = driver.boot_device("vm-starting")
+        assert res.ok is True
+        assert res.data["lifecycle_transition"] == "already_running"
+        assert res.data["did_transition"] is False
+
+    def test_boot_device_post_release_child_exit_fails_without_name_based_stop(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """CR R3 #5: child exiting while releasing SLA reservation fails without `tart stop`."""
+        paths = SimboxPaths(home=tmp_path / "home")
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+        vm_running = False
+        seen_cmds: list[list[str]] = []
+
+        def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            seen_cmds.append(list(argv))
+            if argv[1] == "list":
+                return _completed(
+                    argv,
+                    stdout=_tart_list_payload(
+                        [
+                            {
+                                "Source": "local",
+                                "Name": "vm-post-rel",
+                                "State": "running" if vm_running else "stopped",
+                                "Running": vm_running,
+                            }
+                        ]
+                    ),
+                )
+            if argv[1] == "ip":
+                return _completed(argv, stdout="192.168.64.55\n")
+            if argv[1] == "stop":
+                return _completed(argv, returncode=0)
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
+        driver = MacTartVmDriver(paths=paths, poll_interval=0.005)
+        fake_proc = _FakePopen(["tart", "run", "vm-post-rel"])
+
+        def _fake_spawn(argv: list[str], **_kw: Any) -> _FakePopen:
+            nonlocal vm_running
+            vm_running = True
+            return fake_proc
+
+        monkeypatch.setattr(driver, "_spawn_tart_run", _fake_spawn)
+
+        real_release = driver._release_sla_reservation
+
+        def _release_and_kill_child(
+            vm_name: str,
+            *,
+            expected_token: str,
+            lock_timeout: float | None = None,
+        ) -> None:
+            real_release(vm_name, expected_token=expected_token, lock_timeout=lock_timeout)
+            # Simulate the `tart run` child exiting while `_release_sla_reservation` ran!
+            fake_proc._returncode = 1
+
+        monkeypatch.setattr(driver, "_release_sla_reservation", _release_and_kill_child)
+
+        res = driver.boot_device("vm-post-rel", boot_timeout=5.0)
+        assert res.ok is False
+        assert "while releasing SLA reservation" in res.detail
+        assert res.data["partial_boot"] is True
+        # Ownership was already released -> MUST NOT issue an unfenced name-based `tart stop`!
+        assert ["/opt/homebrew/bin/tart", "stop", "vm-post-rel"] not in seen_cmds
+        assert _read_sla_ledger(paths)["reservations"] == {}
 
     def test_boot_device_happy_path_sets_guest_exec_ready_false_and_private_log(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -2729,7 +3508,7 @@ class TestTartLifecycleAndRollback:
     def test_startup_reservation_release_uses_remaining_budget_and_defers_to_cleanup(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """CR R2 body 1834: release lock uses remaining startup budget, not default 30s."""
+        """CR R2 body 1834 + R3 body: deterministic controlled-clock release-timeout test."""
         paths = SimboxPaths(home=tmp_path / "home")
         monkeypatch.setattr(
             mac_tart_vm.shutil,
@@ -2737,10 +3516,11 @@ class TestTartLifecycleAndRollback:
             lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
         )
 
+        # Controlled monotonic clock: immune to slow CI runners.
+        now_box = [1000.0]
+        monkeypatch.setattr(mac_tart_vm.time, "monotonic", lambda: now_box[0])
+
         vm_running = False
-        ip_done = threading.Event()
-        holder_has_lock = threading.Event()
-        release_holder = threading.Event()
         seen_cmds: list[list[str]] = []
 
         def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
@@ -2760,15 +3540,16 @@ class TestTartLifecycleAndRollback:
                     ),
                 )
             if argv[1] == "ip":
-                ip_done.set()
-                assert holder_has_lock.wait(timeout=5.0)
+                # Advance clock so exactly 1.0s remains out of the 10.0s boot_timeout
+                # right at the startup reservation-release boundary.
+                now_box[0] = 1009.0
                 return _completed(argv, stdout="192.168.64.77\n")
             if argv[1] == "stop":
                 return _completed(argv, returncode=0)
             raise AssertionError(f"Unexpected cmd: {argv}")
 
         monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
-        # Default sla_lock_timeout is large (30s), while boot_timeout is tiny (0.12s).
+        # Default sla_lock_timeout is 30s; boot_timeout is 10s.
         driver = MacTartVmDriver(paths=paths, sla_lock_timeout=30.0, poll_interval=0.005)
         fake_proc = _FakePopen(["tart", "run", "vm-rel"])
 
@@ -2779,35 +3560,42 @@ class TestTartLifecycleAndRollback:
 
         monkeypatch.setattr(driver, "_spawn_tart_run", _fake_spawn)
 
-        def _lock_holder() -> None:
-            assert ip_done.wait(timeout=5.0)
-            lock_path = paths.home / "fabric" / "tart-sla.lock"
-            fd = os.open(lock_path, os.O_RDWR)
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX)
-                holder_has_lock.set()
-                # Hold slightly past boot_timeout (0.12s), well below sla_lock_timeout (30s).
-                time.sleep(0.22)
-            finally:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-                os.close(fd)
-                release_holder.set()
+        # Spy on `_sla_lock` calls:
+        # 1) Admission lock acquisition (timeout=10.0) -> succeeds.
+        # 2) Startup reservation release (timeout=1.0 remaining budget!) -> times out!
+        # 3) Cleanup ownership verification (separate cleanup budget) -> succeeds.
+        # 4) Cleanup reservation release (separate default SLA budget) -> succeeds.
+        real_sla_lock = driver._sla_lock
+        observed_lock_timeouts: list[float | None] = []
 
-        t_holder = threading.Thread(target=_lock_holder)
-        t_holder.start()
-        t0 = time.monotonic()
-        res = driver.boot_device("vm-rel", boot_timeout=0.12)
-        elapsed = time.monotonic() - t0
-        t_holder.join(timeout=5.0)
+        @contextlib.contextmanager
+        def _spy_sla_lock(*, timeout: float | None = None) -> Iterator[None]:
+            observed_lock_timeouts.append(timeout)
+            call_idx = len(observed_lock_timeouts)
+            if call_idx == 2:
+                now_box[0] = 1010.5
+                raise FabricError(
+                    f"Timed out after {timeout}s waiting for Tart SLA lock (contended)"
+                )
+            with real_sla_lock(timeout=timeout):
+                yield
 
-        # Failed promptly under the 0.12s startup budget (did NOT wait 30s default SLA timeout!),
-        # deferred cleanup ran once lock cleared, stopped VM, and released reservation cleanly!
-        assert elapsed < 3.0
+        monkeypatch.setattr(driver, "_sla_lock", _spy_sla_lock)
+
+        res = driver.boot_device("vm-rel", boot_timeout=10.0)
+
         assert res.ok is False
         assert "Timed out" in res.detail
         assert res.data["partial_boot"] is True
         assert ["/opt/homebrew/bin/tart", "stop", "vm-rel"] in seen_cmds
         assert _read_sla_ledger(paths)["reservations"] == {}
+
+        # Verify exact budgets passed to each `_sla_lock` acquisition:
+        assert len(observed_lock_timeouts) == 4
+        assert observed_lock_timeouts[0] == pytest.approx(10.0)  # admission
+        assert observed_lock_timeouts[1] == pytest.approx(1.0)  # startup release remaining budget!
+        assert observed_lock_timeouts[2] == pytest.approx(30.0)  # cleanup ownership check budget
+        assert observed_lock_timeouts[3] is None  # cleanup release uses default 30s SLA budget
 
     def test_suspend_device_confirms_async_suspended_state(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

@@ -1799,11 +1799,16 @@ def _offline_probe_manifest(
     )
 
 
+_INFLIGHT_PROBE_LOCK = threading.Lock()
+_INFLIGHT_PROBE_DRIVER_IDS: set[int] = set()
+
+
 class DriverRegistry:
     """In-memory registry of pluggable :class:`SimboxDriver` instances keyed by BackendKind."""
 
     def __init__(self) -> None:
         self._drivers: dict[BackendKind, SimboxDriver] = {}
+        self._fallback_meta: dict[BackendKind, tuple[str, HardwareProvenance]] = {}
 
     def register(self, driver: SimboxDriver, *, replace: bool = False) -> None:
         """Register a driver implementing :class:`SimboxDriver`.
@@ -1831,7 +1836,9 @@ class DriverRegistry:
                 f"Driver already registered for backend {backend.value!r}",
                 hint="Pass replace=True to explicitly override an existing driver registration.",
             )
+        fallback_node_id = self._fallback_node_id(driver, backend)
         self._drivers[backend] = driver
+        self._fallback_meta[backend] = (fallback_node_id, provenance)
 
     def get(self, backend: BackendKind) -> SimboxDriver:
         """Return the driver registered for ``backend`` or raise :class:`FabricError`."""
@@ -1883,9 +1890,18 @@ class DriverRegistry:
         labels: tuple[str, ...] = (),
         backend: BackendKind | None = None,
         deadline: float | None = None,
+        fallback_node_id: str | None = None,
+        fallback_provenance: HardwareProvenance | None = None,
     ) -> NodeCapabilityManifest:
         """Probe a single driver defensively with the same error isolation as :meth:`probe_all`."""
-        return probe_driver_defensively(driver, labels=labels, backend=backend, deadline=deadline)
+        return probe_driver_defensively(
+            driver,
+            labels=labels,
+            backend=backend,
+            deadline=deadline,
+            fallback_node_id=fallback_node_id,
+            fallback_provenance=fallback_provenance,
+        )
 
     def _invoke_probe_driver(
         self,
@@ -1894,7 +1910,18 @@ class DriverRegistry:
         labels: tuple[str, ...],
         backend: BackendKind,
         deadline: float | None,
+        fallback_node_id: str | None = None,
+        fallback_provenance: HardwareProvenance | None = None,
     ) -> NodeCapabilityManifest:
+        if type(self).probe_driver is DriverRegistry.probe_driver:
+            return self.probe_driver(
+                driver,
+                labels=labels,
+                backend=backend,
+                deadline=deadline,
+                fallback_node_id=fallback_node_id,
+                fallback_provenance=fallback_provenance,
+            )
         if deadline is None:
             return self.probe_driver(driver, labels=labels, backend=backend)
         try:
@@ -1916,6 +1943,16 @@ class DriverRegistry:
         if accepts_deadline:
             return self.probe_driver(driver, labels=labels, backend=backend, deadline=deadline)
         return self.probe_driver(driver, labels=labels, backend=backend)
+
+    def _registered_fallback_meta(self, backend: BackendKind) -> tuple[str, HardwareProvenance]:
+        """Return registration-time fallback metadata without touching driver properties."""
+        cached = self._fallback_meta.get(backend)
+        if cached is not None:
+            return cached
+        return (
+            f"local-{backend.value}",
+            _CONSERVATIVE_BACKEND_PROVENANCE.get(backend, HardwareProvenance.EXTERNAL_PROVIDER),
+        )
 
     def probe_all(
         self,
@@ -1957,56 +1994,121 @@ class DriverRegistry:
 
         worker_cap = max_workers if max_workers is not None else DEFAULT_PROBE_MAX_WORKERS
         if (len(pairs) == 1 or worker_cap == 1) and deadline is None:
-            return [
-                self._invoke_probe_driver(
-                    driver, labels=clean_labels, backend=backend, deadline=None
-                )
-                for backend, driver in pairs
-            ]
+            sync_results: list[NodeCapabilityManifest] = []
+            for backend, driver in pairs:
+                fb_node_id, fb_prov = self._registered_fallback_meta(backend)
+                driver_key = id(driver)
+                with _INFLIGHT_PROBE_LOCK:
+                    already_inflight = driver_key in _INFLIGHT_PROBE_DRIVER_IDS
+                    if not already_inflight:
+                        _INFLIGHT_PROBE_DRIVER_IDS.add(driver_key)
+                if already_inflight:
+                    sync_results.append(
+                        _offline_probe_manifest(
+                            driver,
+                            backend,
+                            clean_labels,
+                            (
+                                f"Capability probe skipped: previous probe for "
+                                f"{backend.value} is still running"
+                            ),
+                            fallback_node_id=fb_node_id,
+                            fallback_provenance=fb_prov,
+                        )
+                    )
+                    continue
+                try:
+                    sync_results.append(
+                        self._invoke_probe_driver(
+                            driver,
+                            labels=clean_labels,
+                            backend=backend,
+                            deadline=None,
+                            fallback_node_id=fb_node_id,
+                            fallback_provenance=fb_prov,
+                        )
+                    )
+                finally:
+                    with _INFLIGHT_PROBE_LOCK:
+                        _INFLIGHT_PROBE_DRIVER_IDS.discard(driver_key)
+            return sync_results
 
         pool_size = min(len(pairs), worker_cap)
-        slots: list[dict[str, Any]] = [
-            {
-                "backend": backend,
-                "driver": driver,
-                "fallback_node_id": self._fallback_node_id(driver, backend),
-                "fallback_provenance": _capture_driver_fallback_provenance(driver, backend),
-                "done": threading.Event(),
-                "manifest": None,
-                "error": None,
-            }
-            for backend, driver in pairs
-        ]
+        slots: list[dict[str, Any]] = []
+        for backend, driver in pairs:
+            fb_node_id, fb_prov = self._registered_fallback_meta(backend)
+            slots.append(
+                {
+                    "backend": backend,
+                    "driver": driver,
+                    "driver_key": id(driver),
+                    "fallback_node_id": fb_node_id,
+                    "fallback_provenance": fb_prov,
+                    "already_inflight": False,
+                    "done": threading.Event(),
+                    "completed_at": None,
+                    "manifest": None,
+                    "error": None,
+                }
+            )
         stop_event = threading.Event()
-        sem = threading.Semaphore(pool_size)
+        gate = threading.Condition()
+        active_workers = 0
+
+        def _signal_stop() -> None:
+            stop_event.set()
+            with gate:
+                gate.notify_all()
 
         def _worker(slot: dict[str, Any]) -> None:
+            nonlocal active_workers
             acquired = False
+            claimed_inflight = False
+            driver_key: int = slot["driver_key"]
             try:
-                while not stop_event.is_set():
-                    if deadline is not None:
-                        rem = deadline - time.monotonic()
-                        if rem <= 0.0:
-                            return
-                        if sem.acquire(timeout=min(0.05, rem)):
-                            acquired = True
-                            break
-                    elif sem.acquire(timeout=0.05):
-                        acquired = True
-                        break
-                if not acquired or stop_event.is_set():
-                    return
+                with gate:
+                    while not stop_event.is_set() and active_workers >= pool_size:
+                        if deadline is not None:
+                            rem = deadline - time.monotonic()
+                            if rem <= 0.0:
+                                return
+                            gate.wait(timeout=min(_EVENT_WAIT_CHUNK_SECONDS, rem))
+                        else:
+                            gate.wait()
+                    if stop_event.is_set():
+                        return
+                    if deadline is not None and time.monotonic() >= deadline:
+                        return
+                    active_workers += 1
+                    acquired = True
+
+                with _INFLIGHT_PROBE_LOCK:
+                    if driver_key in _INFLIGHT_PROBE_DRIVER_IDS:
+                        slot["already_inflight"] = True
+                        return
+                    _INFLIGHT_PROBE_DRIVER_IDS.add(driver_key)
+                    claimed_inflight = True
+
                 slot["manifest"] = self._invoke_probe_driver(
                     slot["driver"],
                     labels=clean_labels,
                     backend=slot["backend"],
                     deadline=deadline,
+                    fallback_node_id=slot["fallback_node_id"],
+                    fallback_provenance=slot["fallback_provenance"],
                 )
+                slot["completed_at"] = time.monotonic()
             except BaseException as exc:
                 slot["error"] = exc
+                slot["completed_at"] = time.monotonic()
             finally:
+                if claimed_inflight:
+                    with _INFLIGHT_PROBE_LOCK:
+                        _INFLIGHT_PROBE_DRIVER_IDS.discard(driver_key)
                 if acquired:
-                    sem.release()
+                    with gate:
+                        active_workers -= 1
+                        gate.notify_all()
                 slot["done"].set()
 
         threads: list[threading.Thread] = []
@@ -2014,6 +2116,12 @@ class DriverRegistry:
         abnormal_exit = False
         try:
             for idx, slot in enumerate(slots):
+                driver_key = slot["driver_key"]
+                with _INFLIGHT_PROBE_LOCK:
+                    if driver_key in _INFLIGHT_PROBE_DRIVER_IDS:
+                        slot["already_inflight"] = True
+                        slot["done"].set()
+                        continue
                 thread = threading.Thread(
                     target=_worker,
                     args=(slot,),
@@ -2027,9 +2135,24 @@ class DriverRegistry:
             for slot in slots:
                 done_event: threading.Event = slot["done"]
                 finished = _wait_event_until(done_event, deadline)
+                if slot["already_inflight"]:
+                    results.append(
+                        _offline_probe_manifest(
+                            slot["driver"],
+                            slot["backend"],
+                            clean_labels,
+                            (
+                                f"Capability probe skipped: previous probe for "
+                                f"{slot['backend'].value} is still running"
+                            ),
+                            fallback_node_id=slot["fallback_node_id"],
+                            fallback_provenance=slot["fallback_provenance"],
+                        )
+                    )
+                    continue
                 if not finished:
                     timed_out_any = True
-                    stop_event.set()
+                    _signal_stop()
                     results.append(
                         _offline_probe_manifest(
                             slot["driver"],
@@ -2041,13 +2164,35 @@ class DriverRegistry:
                         )
                     )
                     continue
+                completed_at: float | None = slot["completed_at"]
                 if slot["error"] is not None:
+                    if (
+                        deadline is not None
+                        and completed_at is not None
+                        and completed_at > deadline
+                    ):
+                        timed_out_any = True
+                        _signal_stop()
+                        results.append(
+                            _offline_probe_manifest(
+                                slot["driver"],
+                                slot["backend"],
+                                clean_labels,
+                                f"Capability probe timed out for {slot['backend'].value}",
+                                fallback_node_id=slot["fallback_node_id"],
+                                fallback_provenance=slot["fallback_provenance"],
+                            )
+                        )
+                        continue
                     abnormal_exit = True
-                    stop_event.set()
+                    _signal_stop()
                     raise slot["error"]
                 manifest = slot["manifest"]
-                if manifest is None:
+                if manifest is None or (
+                    deadline is not None and (completed_at is None or completed_at > deadline)
+                ):
                     timed_out_any = True
+                    _signal_stop()
                     results.append(
                         _offline_probe_manifest(
                             slot["driver"],
@@ -2063,11 +2208,11 @@ class DriverRegistry:
             return results
         except BaseException:
             abnormal_exit = True
-            stop_event.set()
+            _signal_stop()
             raise
         finally:
             if timed_out_any or abnormal_exit:
-                stop_event.set()
+                _signal_stop()
             else:
                 for thread in threads:
                     thread.join()
@@ -2079,6 +2224,8 @@ def probe_driver_defensively(
     labels: tuple[str, ...] = (),
     backend: BackendKind | None = None,
     deadline: float | None = None,
+    fallback_node_id: str | None = None,
+    fallback_provenance: HardwareProvenance | None = None,
 ) -> NodeCapabilityManifest:
     """Probe a single driver defensively, isolating expected probe failures into a manifest.
 
@@ -2097,6 +2244,8 @@ def probe_driver_defensively(
             resolved_backend,
             clean_labels,
             f"Capability probe timed out before starting for {resolved_backend.value}",
+            fallback_node_id=fallback_node_id,
+            fallback_provenance=fallback_provenance,
         )
 
     try:
@@ -2127,6 +2276,8 @@ def probe_driver_defensively(
             clean_labels,
             f"Capability probe failed for {resolved_backend.value}: {exc}",
             status=status,
+            fallback_node_id=fallback_node_id,
+            fallback_provenance=fallback_provenance,
         )
 
 

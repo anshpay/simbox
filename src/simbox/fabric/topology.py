@@ -47,7 +47,12 @@ from simbox.fabric.protocol import (
     sanitize_warning,
     utc_now_iso,
 )
-from simbox.fabric.router import PolicyRouter, append_provenance_audit, runtime_matches
+from simbox.fabric.router import (
+    PolicyRouter,
+    append_provenance_audit,
+    runtime_matches,
+    tart_source_satisfies_runtime,
+)
 from simbox.fabric.spec import validate_project_spec
 from simbox.paths import SimboxPaths
 from simbox.profiles import VmProfile, get_profile
@@ -370,23 +375,35 @@ def _validate_local_driver_binding(
                         "inspect local driver capabilities with 'simbox doctor'."
                     ),
                 )
-            if device.runtime is not None and (
-                not local_manifest.supported_runtimes
-                or not runtime_matches(
-                    device.runtime,
-                    local_manifest.supported_runtimes,
-                    platform=device.platform,
-                )
-            ):
-                raise FabricError(
-                    f"Cannot execute {action!r} for device {device_name!r} on node "
-                    f"{node_id!r} ({backend.value}): local driver does not support runtime "
-                    f"{device.runtime!r}",
-                    hint=(
-                        "Install the requested runtime on the local host or inspect "
-                        "available runtimes with 'simbox doctor'."
-                    ),
-                )
+            if device.runtime is not None:
+                if (
+                    backend is BackendKind.MAC_TART_VM
+                    and isinstance(device.preset, str)
+                    and "/" in device.preset
+                ):
+                    local_rt_ok = bool(local_manifest.supported_runtimes) and (
+                        tart_source_satisfies_runtime(
+                            device.preset,
+                            device.runtime,
+                            local_manifest.supported_runtimes,
+                        )
+                    )
+                else:
+                    local_rt_ok = bool(local_manifest.supported_runtimes) and runtime_matches(
+                        device.runtime,
+                        local_manifest.supported_runtimes,
+                        platform=device.platform,
+                    )
+                if not local_rt_ok:
+                    raise FabricError(
+                        f"Cannot execute {action!r} for device {device_name!r} on node "
+                        f"{node_id!r} ({backend.value}): local driver does not support runtime "
+                        f"{device.runtime!r}",
+                        hint=(
+                            "Install the requested runtime on the local host or inspect "
+                            "available runtimes with 'simbox doctor'."
+                        ),
+                    )
             kvm_profile_err = _kvm_profile_rejection_reason(device, local_manifest)
             if kvm_profile_err is not None:
                 raise FabricError(
@@ -646,6 +663,7 @@ def _route_requirements_for_device(dev: DeviceSpec) -> RouteRequirements:
         runtime=dev.runtime,
         preferred_backends=(dev.backend,) if dev.backend is not None else (),
         required_backends=required_backends,
+        source_preset=dev.preset if dev.backend is BackendKind.MAC_TART_VM else None,
     )
 
 

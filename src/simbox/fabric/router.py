@@ -76,6 +76,23 @@ _ANDROID_API_RE = re.compile(
     re.ASCII | re.IGNORECASE,
 )
 _BARE_ANDROID_API_RE = re.compile(r"^([0-9]{1,3}(?:\.[0-9]{1,2})?)\Z", re.ASCII)
+_TART_MACOS_NAME_VERSION_RE = re.compile(
+    r"(?<![A-Za-z0-9])macos[-_.]?([0-9]{1,2}(?:\.[0-9]{1,2})?)(?![0-9])",
+    re.ASCII | re.IGNORECASE,
+)
+_TART_MACOS_CODENAME_TOKENS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?<![A-Za-z0-9])ventura(?![A-Za-z0-9])", re.ASCII | re.IGNORECASE), "macos-13"),
+    (re.compile(r"(?<![A-Za-z0-9])sonoma(?![A-Za-z0-9])", re.ASCII | re.IGNORECASE), "macos-14"),
+    (re.compile(r"(?<![A-Za-z0-9])sequoia(?![A-Za-z0-9])", re.ASCII | re.IGNORECASE), "macos-15"),
+    (re.compile(r"(?<![A-Za-z0-9])tahoe(?![A-Za-z0-9])", re.ASCII | re.IGNORECASE), "macos-26"),
+    (
+        re.compile(
+            r"(?<![A-Za-z0-9])golden[-_]?gate(?![A-Za-z0-9])",
+            re.ASCII | re.IGNORECASE,
+        ),
+        "macos-27",
+    ),
+)
 _PHYSICAL_OPT_IN_STEPS: frozenset[StepKind] = frozenset(
     {
         StepKind.BOOT,
@@ -481,12 +498,7 @@ def runtime_matches(
         return False
 
     context_platform = _normalize_platform(platform)
-    if (
-        context_platform == "android"
-        and req_parsed.platform is None
-        and req_parsed.version is None
-        and req_parsed.build is None
-    ):
+    if context_platform == "android" and req_parsed.platform is None and req_parsed.build is None:
         bare_api = normalize_android_api_level(requested, allow_bare_number=True)
         if bare_api is not None:
             req_parsed = ParsedRuntime(
@@ -507,6 +519,60 @@ def runtime_matches(
         _single_runtime_matches(req_parsed, adv_parsed, context_platform)
         for adv_parsed in reconciled_advertised
     )
+
+
+def extract_tart_source_runtimes(source: str) -> tuple[str, ...]:
+    """Extract canonical macOS runtime tokens evidenced by a Tart OCI ref or template name."""
+    if not isinstance(source, str) or not source or _has_disallowed_runtime_chars(source):
+        return ()
+    tokens: list[str] = []
+    seen: set[str] = set()
+
+    def _add(tok: str) -> None:
+        key = tok.lower()
+        if tok and key not in seen:
+            seen.add(key)
+            tokens.append(tok)
+
+    for match in _TART_MACOS_NAME_VERSION_RE.finditer(source):
+        version = match.group(1)
+        _add(f"macos-{version}")
+        if "." in version:
+            major = version.split(".", 1)[0]
+            _add(f"macos-{major}")
+    for pattern, version_token in _TART_MACOS_CODENAME_TOKENS:
+        if pattern.search(source) is not None:
+            _add(version_token)
+    return tuple(tokens)
+
+
+def tart_source_satisfies_runtime(
+    source: str,
+    requested_runtime: str,
+    advertised_runtimes: Sequence[str],
+) -> bool:
+    """Return True when a Tart OCI ``source`` proves ``requested_runtime`` on a compatible host.
+
+    Allows a fresh Tart host advertising major OCI macOS runtimes (e.g. ``macos-26``) to route
+    and locally bind a minor-version OCI source (e.g.
+    ``registry.example/team/macos-26.2-base:stable`` with ``runtime='macos-26.2'``) while failing
+    closed when the source lacks runtime evidence, disagrees with ``requested_runtime``, or
+    targets a macOS major version the host does not support.
+    """
+    if not advertised_runtimes or not isinstance(source, str) or "/" not in source:
+        return False
+    source_runtimes = extract_tart_source_runtimes(source)
+    if not source_runtimes or not runtime_matches(
+        requested_runtime, source_runtimes, platform="macos"
+    ):
+        return False
+    if runtime_matches(requested_runtime, advertised_runtimes, platform="macos"):
+        return True
+    req_parsed = parse_runtime_token(requested_runtime)
+    if req_parsed is not None and req_parsed.version is not None and "." in req_parsed.version:
+        major_token = f"macos-{req_parsed.version.split('.', 1)[0]}"
+        return runtime_matches(major_token, advertised_runtimes, platform="macos")
+    return False
 
 
 @dataclass(frozen=True)
@@ -839,11 +905,22 @@ class PolicyRouter:
                         ),
                     ),
                 )
-            runtime_matched = runtime_matches(
-                requirements.runtime,
-                node.supported_runtimes,
-                platform=requirements.platform,
-            )
+            if (
+                node.backend is BackendKind.MAC_TART_VM
+                and requirements.source_preset is not None
+                and "/" in requirements.source_preset
+            ):
+                runtime_matched = tart_source_satisfies_runtime(
+                    requirements.source_preset,
+                    requirements.runtime,
+                    node.supported_runtimes,
+                )
+            else:
+                runtime_matched = runtime_matches(
+                    requirements.runtime,
+                    node.supported_runtimes,
+                    platform=requirements.platform,
+                )
             if not runtime_matched:
                 return _NodeEvaluation(
                     eligible=False,
@@ -1327,8 +1404,10 @@ __all__ = [
     "ParsedRuntime",
     "PolicyRouter",
     "append_provenance_audit",
+    "extract_tart_source_runtimes",
     "normalize_android_api_level",
     "parse_runtime_token",
     "route_step",
     "runtime_matches",
+    "tart_source_satisfies_runtime",
 ]

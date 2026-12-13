@@ -5229,3 +5229,82 @@ class TestAstraReviewFixes:
         # Real simulator stop succeeded on the driver even though state persistence failed.
         assert by_device["sim-phone"].ok is True
         assert by_device["sim-phone"].action == "stop-device"
+
+    def test_fresh_tart_host_routes_and_binds_matching_minor_version_oci_source(
+        self, tmp_path: Path
+    ) -> None:
+        tart_driver = _FakeDriver(
+            BackendKind.MAC_TART_VM,
+            HardwareProvenance.APPLE_HARDWARE,
+            node_id="local-mac-tart-vm",
+            supported_platforms=("macos",),
+            supported_runtimes=(
+                "macos",
+                "macos-13",
+                "macos-14",
+                "macos-15",
+                "macos-26",
+                "macos-27",
+            ),
+            labels=("local", "apple-silicon"),
+        )
+        registry = DriverRegistry()
+        registry.register(tart_driver)
+
+        good_spec = SimboxProjectSpec(
+            project_name="tart-minor-oci",
+            devices=(
+                DeviceSpec(
+                    name="ci-runner",
+                    platform="macos",
+                    preset="registry.example/team/macos-26.2-base:stable",
+                    runtime="macos-26.2",
+                    backend=BackendKind.MAC_TART_VM,
+                ),
+            ),
+        )
+        res = apply_topology(
+            good_spec,
+            paths=_make_paths(tmp_path / "tart-minor-ok"),
+            registry=registry,
+            record_provenance=False,
+        )
+        assert res.ok is True
+        assert any(name == "ensure_device" for name, _ in tart_driver.calls)
+
+        # Disagreeing OCI source is rejected at planning and local binding.
+        bad_spec = SimboxProjectSpec(
+            project_name="tart-minor-mismatch",
+            devices=(
+                DeviceSpec(
+                    name="ci-runner",
+                    platform="macos",
+                    preset="registry.example/team/macos-15-base:stable",
+                    runtime="macos-26.2",
+                    backend=BackendKind.MAC_TART_VM,
+                ),
+            ),
+        )
+        with pytest.raises(FabricError, match="does not support runtime"):
+            plan_topology(
+                bad_spec,
+                nodes=[tart_driver.probe_capabilities()],
+                action="up",
+            )
+        with pytest.raises(FabricError, match="does not support runtime"):
+            apply_topology(
+                bad_spec,
+                paths=_make_paths(tmp_path / "tart-minor-bad"),
+                registry=registry,
+                nodes=[
+                    _make_manifest(
+                        "local-mac-tart-vm",
+                        BackendKind.MAC_TART_VM,
+                        HardwareProvenance.APPLE_HARDWARE,
+                        platforms=("macos",),
+                        runtimes=("macos", "macos-26", "macos-26.2"),
+                        labels=("local", "apple-silicon"),
+                    )
+                ],
+                record_provenance=False,
+            )
