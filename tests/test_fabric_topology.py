@@ -5272,7 +5272,7 @@ class TestAstraReviewFixes:
         assert res.ok is True
         assert any(name == "ensure_device" for name, _ in tart_driver.calls)
 
-        # Disagreeing OCI source is rejected at planning and local binding.
+        # Disagreeing OCI source is rejected during planning.
         bad_spec = SimboxProjectSpec(
             project_name="tart-minor-mismatch",
             devices=(
@@ -5291,20 +5291,36 @@ class TestAstraReviewFixes:
                 nodes=[tart_driver.probe_capabilities()],
                 action="up",
             )
-        with pytest.raises(FabricError, match="does not support runtime"):
+
+        # Local binding rejects when planning manifest accepts macos-26.2 OCI source
+        # but the bound local Tart driver does not advertise macos-26 or macos-26.2.
+        stale_tart_driver = _FakeDriver(
+            BackendKind.MAC_TART_VM,
+            HardwareProvenance.APPLE_HARDWARE,
+            node_id="local-mac-tart-vm",
+            supported_platforms=("macos",),
+            supported_runtimes=("macos", "macos-15"),
+            labels=("local", "apple-silicon"),
+        )
+        stale_registry = DriverRegistry()
+        stale_registry.register(stale_tart_driver)
+        with pytest.raises(
+            FabricError, match=r"local driver does not support runtime 'macos-26\.2'"
+        ):
             apply_topology(
-                bad_spec,
-                paths=_make_paths(tmp_path / "tart-minor-bad"),
-                registry=registry,
+                good_spec,
+                paths=_make_paths(tmp_path / "tart-minor-bind-reject"),
+                registry=stale_registry,
                 nodes=[
                     _make_manifest(
                         "local-mac-tart-vm",
                         BackendKind.MAC_TART_VM,
                         HardwareProvenance.APPLE_HARDWARE,
                         platforms=("macos",),
-                        runtimes=("macos", "macos-26", "macos-26.2"),
+                        runtimes=("macos", "macos-26"),
                         labels=("local", "apple-silicon"),
                     )
                 ],
                 record_provenance=False,
             )
+        assert not any(name == "ensure_device" for name, _ in stale_tart_driver.calls)

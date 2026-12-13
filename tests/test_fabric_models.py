@@ -1330,6 +1330,12 @@ class TestProtocolSanitizationAndProbeAll:
 
         from simbox.fabric import protocol as proto_mod
 
+        # Isolate the host probes used by offline fallback manifests.
+        monkeypatch.setattr(proto_mod, "normalize_host_os", lambda: "linux")
+        monkeypatch.setattr(proto_mod, "normalize_host_arch", lambda: "x86_64")
+        monkeypatch.setattr(proto_mod, "host_cpu_cores", lambda: 8)
+        monkeypatch.setattr(proto_mod, "host_memory_gb", lambda **_kwargs: 16.0)
+
         # 1. Registration captures fallback metadata; probe_all setup never reads driver.provenance.
         prop_calls = 0
 
@@ -1392,6 +1398,12 @@ class TestProtocolSanitizationAndProbeAll:
             second_sync = reg_hung.probe_all(timeout=None)
             assert second_sync[0].status is NodeStatus.OFFLINE
             assert any("still running" in w for w in second_sync[0].warnings)
+            assert hung_calls == 1
+
+            # Direct probe_driver / probe_driver_defensively also share the in-flight claim.
+            direct_res = reg_hung.probe_driver(hung_drv)
+            assert direct_res.status is NodeStatus.OFFLINE
+            assert any("still running" in w for w in direct_res.warnings)
             assert hung_calls == 1
         finally:
             hung_release.set()

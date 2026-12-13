@@ -77,7 +77,7 @@ _ANDROID_API_RE = re.compile(
 )
 _BARE_ANDROID_API_RE = re.compile(r"^([0-9]{1,3}(?:\.[0-9]{1,2})?)\Z", re.ASCII)
 _TART_MACOS_NAME_VERSION_RE = re.compile(
-    r"(?<![A-Za-z0-9])macos[-_.]?([0-9]{1,2}(?:\.[0-9]{1,2})?)(?![0-9])",
+    r"(?<![A-Za-z0-9])macos[-_.]?([0-9]{1,2}(?:\.[0-9]{1,2}){0,3})(?![0-9.])",
     re.ASCII | re.IGNORECASE,
 )
 _TART_MACOS_CODENAME_TOKENS: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -534,14 +534,15 @@ def extract_tart_source_runtimes(source: str) -> tuple[str, ...]:
             seen.add(key)
             tokens.append(tok)
 
-    for match in _TART_MACOS_NAME_VERSION_RE.finditer(source):
+    image_name = source.rsplit("/", 1)[-1].split("@", 1)[0]
+    for match in _TART_MACOS_NAME_VERSION_RE.finditer(image_name):
         version = match.group(1)
         _add(f"macos-{version}")
         if "." in version:
             major = version.split(".", 1)[0]
             _add(f"macos-{major}")
     for pattern, version_token in _TART_MACOS_CODENAME_TOKENS:
-        if pattern.search(source) is not None:
+        if pattern.search(image_name) is not None:
             _add(version_token)
     return tuple(tokens)
 

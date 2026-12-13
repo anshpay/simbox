@@ -1800,7 +1800,40 @@ def _offline_probe_manifest(
 
 
 _INFLIGHT_PROBE_LOCK = threading.Lock()
-_INFLIGHT_PROBE_DRIVER_IDS: set[int] = set()
+_INFLIGHT_PROBE_OWNERS: dict[int, int] = {}
+
+
+def _claim_driver_probe(driver_key: int) -> tuple[bool, bool]:
+    """Claim exclusive probe ownership for ``driver_key`` on the current thread.
+
+    Returns ``(allowed, owns_claim)``. If the current thread already holds the claim
+    (e.g. ``probe_all`` delegating into ``probe_driver_defensively``), returns
+    ``(True, False)`` so the outer owner releases it. If another thread holds the claim,
+    returns ``(False, False)``.
+    """
+    tid = threading.get_ident()
+    with _INFLIGHT_PROBE_LOCK:
+        owner = _INFLIGHT_PROBE_OWNERS.get(driver_key)
+        if owner is None:
+            _INFLIGHT_PROBE_OWNERS[driver_key] = tid
+            return True, True
+        if owner == tid:
+            return True, False
+        return False, False
+
+
+def _release_driver_probe(driver_key: int) -> None:
+    """Release exclusive probe ownership held by the current thread for ``driver_key``."""
+    tid = threading.get_ident()
+    with _INFLIGHT_PROBE_LOCK:
+        if _INFLIGHT_PROBE_OWNERS.get(driver_key) == tid:
+            _INFLIGHT_PROBE_OWNERS.pop(driver_key, None)
+
+
+def _is_driver_probe_busy(driver_key: int) -> bool:
+    """Return True if any active probe claim is currently held for ``driver_key``."""
+    with _INFLIGHT_PROBE_LOCK:
+        return driver_key in _INFLIGHT_PROBE_OWNERS
 
 
 class DriverRegistry:
@@ -1998,11 +2031,8 @@ class DriverRegistry:
             for backend, driver in pairs:
                 fb_node_id, fb_prov = self._registered_fallback_meta(backend)
                 driver_key = id(driver)
-                with _INFLIGHT_PROBE_LOCK:
-                    already_inflight = driver_key in _INFLIGHT_PROBE_DRIVER_IDS
-                    if not already_inflight:
-                        _INFLIGHT_PROBE_DRIVER_IDS.add(driver_key)
-                if already_inflight:
+                allowed, owns_claim = _claim_driver_probe(driver_key)
+                if not allowed:
                     sync_results.append(
                         _offline_probe_manifest(
                             driver,
@@ -2029,8 +2059,8 @@ class DriverRegistry:
                         )
                     )
                 finally:
-                    with _INFLIGHT_PROBE_LOCK:
-                        _INFLIGHT_PROBE_DRIVER_IDS.discard(driver_key)
+                    if owns_claim:
+                        _release_driver_probe(driver_key)
             return sync_results
 
         pool_size = min(len(pairs), worker_cap)
@@ -2063,7 +2093,7 @@ class DriverRegistry:
         def _worker(slot: dict[str, Any]) -> None:
             nonlocal active_workers
             acquired = False
-            claimed_inflight = False
+            owns_claim = False
             driver_key: int = slot["driver_key"]
             try:
                 with gate:
@@ -2082,12 +2112,10 @@ class DriverRegistry:
                     active_workers += 1
                     acquired = True
 
-                with _INFLIGHT_PROBE_LOCK:
-                    if driver_key in _INFLIGHT_PROBE_DRIVER_IDS:
-                        slot["already_inflight"] = True
-                        return
-                    _INFLIGHT_PROBE_DRIVER_IDS.add(driver_key)
-                    claimed_inflight = True
+                allowed, owns_claim = _claim_driver_probe(driver_key)
+                if not allowed:
+                    slot["already_inflight"] = True
+                    return
 
                 slot["manifest"] = self._invoke_probe_driver(
                     slot["driver"],
@@ -2102,9 +2130,8 @@ class DriverRegistry:
                 slot["error"] = exc
                 slot["completed_at"] = time.monotonic()
             finally:
-                if claimed_inflight:
-                    with _INFLIGHT_PROBE_LOCK:
-                        _INFLIGHT_PROBE_DRIVER_IDS.discard(driver_key)
+                if owns_claim:
+                    _release_driver_probe(driver_key)
                 if acquired:
                     with gate:
                         active_workers -= 1
@@ -2117,11 +2144,10 @@ class DriverRegistry:
         try:
             for idx, slot in enumerate(slots):
                 driver_key = slot["driver_key"]
-                with _INFLIGHT_PROBE_LOCK:
-                    if driver_key in _INFLIGHT_PROBE_DRIVER_IDS:
-                        slot["already_inflight"] = True
-                        slot["done"].set()
-                        continue
+                if _is_driver_probe_busy(driver_key):
+                    slot["already_inflight"] = True
+                    slot["done"].set()
+                    continue
                 thread = threading.Thread(
                     target=_worker,
                     args=(slot,),
@@ -2248,6 +2274,21 @@ def probe_driver_defensively(
             fallback_provenance=fallback_provenance,
         )
 
+    driver_key = id(driver)
+    allowed, owns_claim = _claim_driver_probe(driver_key)
+    if not allowed:
+        return _offline_probe_manifest(
+            driver,
+            resolved_backend,
+            clean_labels,
+            (
+                f"Capability probe skipped: previous probe for "
+                f"{resolved_backend.value} is still running"
+            ),
+            fallback_node_id=fallback_node_id,
+            fallback_provenance=fallback_provenance,
+        )
+
     try:
         if deadline is not None and _probe_supports_deadline(driver):
             probe_fn: Any = driver.probe_capabilities
@@ -2279,6 +2320,9 @@ def probe_driver_defensively(
             fallback_node_id=fallback_node_id,
             fallback_provenance=fallback_provenance,
         )
+    finally:
+        if owns_claim:
+            _release_driver_probe(driver_key)
 
 
 __all__ = [

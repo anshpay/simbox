@@ -123,6 +123,28 @@ def _assert_flock_released(lock_path: Path, *, timeout: float = 2.0) -> None:
             os.close(fd)
 
 
+def _cleanup_fake_emulator_pid_file(pid_file: Path) -> None:
+    """Terminate and reap any fake emulator child recorded in ``pid_file``."""
+    if not pid_file.exists():
+        return
+    with contextlib.suppress(OSError, ValueError):
+        pid = int(pid_file.read_text(encoding="utf-8").strip())
+        if pid > 0 and pid != os.getpid():
+            with contextlib.suppress(OSError):
+                os.killpg(pid, signal.SIGKILL)
+            with contextlib.suppress(OSError):
+                os.kill(pid, signal.SIGKILL)
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline:
+                try:
+                    waited_pid, _ = os.waitpid(pid, os.WNOHANG)
+                    if waited_pid == pid:
+                        break
+                except ChildProcessError:
+                    break
+                time.sleep(0.01)
+
+
 class _FakeEmulatorConsole:
     """Minimal loopback TCP server speaking the Android Emulator console protocol."""
 
@@ -2131,7 +2153,9 @@ def test_boot_device_preexisting_unresolved_serial_preserves_ownership_and_kills
             if "-list-avds" in sys.argv:
                 print("pixel-pre")
                 sys.exit(0)
-            pathlib.Path({str(spawned_pid_file)!r}).write_text(str(os.getpid()), encoding="utf-8")
+            tmp_pid = pathlib.Path({str(spawned_pid_file) + ".tmp"!r})
+            tmp_pid.write_text(str(os.getpid()), encoding="utf-8")
+            os.replace(tmp_pid, {str(spawned_pid_file)!r})
             time.sleep(60.0)
         """,
         adb_script=f"""
@@ -2164,27 +2188,29 @@ def test_boot_device_preexisting_unresolved_serial_preserves_ownership_and_kills
 
     driver = AndroidDriver(paths=paths, sdk_root=sdk, boot_timeout=10.0, poll_interval=0.05)
     res = driver.boot_device("pixel-pre")
+    try:
+        assert res.ok is True, res.detail
+        assert res.data["serial"] == "emulator-5554"
+        assert res.data["prior_state"] == "running"
+        assert res.data["lifecycle_transition"] == "already_running"
+        assert res.data["already_booted"] is True
+        assert res.data["partial_boot"] is False
+        assert res.data["did_transition"] is False
+        assert res.data["redundant_spawn_cleaned"] is True
 
-    assert res.ok is True, res.detail
-    assert res.data["serial"] == "emulator-5554"
-    assert res.data["prior_state"] == "running"
-    assert res.data["lifecycle_transition"] == "already_running"
-    assert res.data["already_booted"] is True
-    assert res.data["partial_boot"] is False
-    assert res.data["did_transition"] is False
-    assert res.data["redundant_spawn_cleaned"] is True
+        # Redundant duplicate spawned emulator process was cleanly terminated
+        if spawned_pid_file.exists():
+            redundant_pid = int(spawned_pid_file.read_text(encoding="utf-8"))
+            with pytest.raises(ProcessLookupError):
+                os.kill(redundant_pid, 0)
 
-    # Redundant duplicate spawned emulator process was cleanly terminated
-    if spawned_pid_file.exists():
-        redundant_pid = int(spawned_pid_file.read_text(encoding="utf-8"))
-        with pytest.raises(ProcessLookupError):
-            os.kill(redundant_pid, 0)
-
-    # Ownership reconciliation must NOT treat pre-existing emulator-5554 as started_by_us
-    started_by_us, already_booted, uncertain, unknown = reconcile_boot_ownership(
-        driver, boot_res=res, boot_exc=None, created_by_ensure=False
-    )
-    assert (started_by_us, already_booted, uncertain, unknown) == (False, True, False, False)
+        # Ownership reconciliation must NOT treat pre-existing emulator-5554 as started_by_us
+        started_by_us, already_booted, uncertain, unknown = reconcile_boot_ownership(
+            driver, boot_res=res, boot_exc=None, created_by_ensure=False
+        )
+        assert (started_by_us, already_booted, uncertain, unknown) == (False, True, False, False)
+    finally:
+        _cleanup_fake_emulator_pid_file(spawned_pid_file)
 
 
 def test_boot_device_shared_deadline_bounds_adb_inventory_round(
@@ -3275,7 +3301,9 @@ def test_boot_device_preserves_preexisting_attachment_across_transient_adb_inven
             if "-list-avds" in sys.argv:
                 print("pixel-transient")
                 sys.exit(0)
-            pathlib.Path({str(spawned_pid_file)!r}).write_text(str(os.getpid()), encoding="utf-8")
+            tmp_pid = pathlib.Path({str(spawned_pid_file) + ".tmp"!r})
+            tmp_pid.write_text(str(os.getpid()), encoding="utf-8")
+            os.replace(tmp_pid, {str(spawned_pid_file)!r})
             time.sleep(60.0)
         """,
         adb_script=f"""
@@ -3316,22 +3344,25 @@ def test_boot_device_preserves_preexisting_attachment_across_transient_adb_inven
 
     driver = AndroidDriver(paths=paths, sdk_root=sdk, boot_timeout=10.0, poll_interval=0.02)
     res = driver.boot_device("pixel-transient")
-
-    assert res.ok is True, res.detail
-    assert res.data["serial"] == "emulator-5554"
-    assert res.data["prior_state"] == "running"
-    assert res.data["lifecycle_transition"] == "already_running"
-    assert res.data["already_booted"] is True
-    assert res.data["did_transition"] is False
-    assert res.data["partial_boot"] is False
-    assert res.data["redundant_spawn_cleaned"] is True
-    if spawned_pid_file.exists():
-        with pytest.raises(ProcessLookupError):
-            os.kill(int(spawned_pid_file.read_text(encoding="utf-8")), 0)
+    try:
+        assert res.ok is True, res.detail
+        assert res.data["serial"] == "emulator-5554"
+        assert res.data["prior_state"] == "running"
+        assert res.data["lifecycle_transition"] == "already_running"
+        assert res.data["already_booted"] is True
+        assert res.data["did_transition"] is False
+        assert res.data["partial_boot"] is False
+        assert res.data["redundant_spawn_cleaned"] is True
+        if spawned_pid_file.exists():
+            with pytest.raises(ProcessLookupError):
+                os.kill(int(spawned_pid_file.read_text(encoding="utf-8")), 0)
+    finally:
+        _cleanup_fake_emulator_pid_file(spawned_pid_file)
 
 
 def test_stop_device_bound_console_leaves_replacement_avd_running_and_fails_when_unbound(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Bound console shutdown never stops a replacement AVD and fails closed when unbound."""
     paths = SimboxPaths(home=tmp_path / "simbox")
@@ -3368,13 +3399,19 @@ def test_stop_device_bound_console_leaves_replacement_avd_running_and_fails_when
         assert console_b.killed is False
         assert "kill" not in console_b.commands
 
-    # 2. Unreachable console port fails closed without falling back to unbound adb emu kill
+    # 2. Unreachable console port (injected deterministically) fails closed without unbound adb kill
     unbound_kill_flag = tmp_path / "unbound_adb_kill_called"
-    probe_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    probe_sock.bind(("127.0.0.1", 0))
-    closed_port = int(probe_sock.getsockname()[1])
-    probe_sock.close()
-    closed_serial = f"emulator-{closed_port}"
+    closed_serial = "emulator-5554"
+    connect_attempts: list[tuple[tuple[str, int], float | None]] = []
+
+    def _refuse_connection(
+        address: tuple[str, int],
+        timeout: float | None = None,
+    ) -> socket.socket:
+        connect_attempts.append((address, timeout))
+        raise ConnectionRefusedError("simulated refused emulator console port")
+
+    monkeypatch.setattr(android_mod.socket, "create_connection", _refuse_connection)
 
     sdk_closed = tmp_path / "sdk-closed"
     _make_sdk_layout(
@@ -3401,6 +3438,8 @@ def test_stop_device_bound_console_leaves_replacement_avd_running_and_fails_when
     res_closed = driver_closed.stop_device("avd_a")
     assert res_closed.ok is False
     assert res_closed.data["binding_failed"] is True
+    assert len(connect_attempts) == 1
+    assert connect_attempts[0][0] == ("127.0.0.1", 5554)
     assert not unbound_kill_flag.exists()
 
 
@@ -3773,3 +3812,242 @@ def test_boot_device_preexisting_replaced_by_unbooted_same_avd_does_not_report_a
     assert res.data["lifecycle_transition"] == "noop"
     assert res.data["did_transition"] is False
     assert res.data["partial_boot"] is False
+
+
+# ---------------------------------------------------------------------------
+# PR #66 Round 4 Review Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_image_sysdir_ignores_oversized_and_unsupported_indexes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Oversized (4,301-digit) or unsupported image.sysdir indexes must not raise ValueError."""
+    paths = SimboxPaths(home=tmp_path / "simbox")
+    avd_home = tmp_path / "avd-home"
+    avd_home.mkdir()
+    monkeypatch.setenv("ANDROID_AVD_HOME", str(avd_home))
+
+    (avd_home / "pixel-huge-idx.ini").write_text("target=android-35\n", encoding="utf-8")
+    avd_dir = avd_home / "pixel-huge-idx.avd"
+    avd_dir.mkdir()
+    huge_index = "9" * 4301
+    config_text = (
+        "hw.device.name=pixel_8\n"
+        f"image.sysdir.{huge_index}=system-images/android-34/google_apis/x86_64/\n"
+        "image.sysdir.0=system-images/android-33/google_apis/x86_64/\n"
+        "image.sysdir.999=system-images/android-33/google_apis/x86_64/\n"
+        "image.sysdir.1=system-images/android-35/google_apis/x86_64/\n"
+    )
+    assert len(config_text.encode("utf-8")) < android_mod._MAX_INI_FILE_BYTES
+    (avd_dir / "config.ini").write_text(config_text, encoding="utf-8")
+
+    meta = android_mod._read_avd_metadata_from_disk(
+        "pixel-huge-idx", env={"ANDROID_AVD_HOME": str(avd_home)}
+    )
+    assert meta.runtime == "android-35"
+    assert meta.package_id == "system-images;android-35;google_apis;x86_64"
+
+    sdk = tmp_path / "sdk"
+    _make_sdk_layout(
+        sdk,
+        emulator_script="import sys; print('pixel-huge-idx'); sys.exit(0)\n",
+        adb_script="import sys; print('List of devices attached'); sys.exit(0)\n",
+        avdmanager_script="import sys; sys.exit(99)\n",
+        system_images=(("android-35", "google_apis", "x86_64"),),
+    )
+    res = AndroidDriver(paths=paths, sdk_root=sdk).ensure_device(
+        DeviceSpec(
+            name="pixel-huge-idx", platform="android", preset="pixel_8", runtime="android-35"
+        )
+    )
+    assert res.ok is True, res.detail
+
+
+def test_image_sysdir_prefers_existing_image_directory_in_numeric_order(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Skip missing image.sysdir.1 and choose installed image.sysdir.2 under sdk_root."""
+    paths = SimboxPaths(home=tmp_path / "simbox")
+    kvm_dev = tmp_path / "kvm"
+    kvm_dev.touch()
+    avd_home = tmp_path / "avd-home"
+    avd_home.mkdir()
+    monkeypatch.setenv("ANDROID_AVD_HOME", str(avd_home))
+
+    (avd_home / "pixel-fallback.ini").write_text("target=android-34\n", encoding="utf-8")
+    avd_dir = avd_home / "pixel-fallback.avd"
+    avd_dir.mkdir()
+    (avd_dir / "config.ini").write_text(
+        "hw.device.name=pixel_8\n"
+        "image.sysdir.1=system-images/android-34/google_apis/x86_64/\n"
+        "image.sysdir.2=system-images/android-35/google_apis/x86_64/\n",
+        encoding="utf-8",
+    )
+
+    # SDK installs ONLY android-35 (image.sysdir.1 android-34 is missing!)
+    sdk = tmp_path / "sdk"
+    _make_sdk_layout(
+        sdk,
+        with_avdmanager=False,
+        emulator_script="""
+            import sys
+            if "-accel-check" in sys.argv:
+                print("accel:\\n0\\nKVM (version 12) is installed and usable.\\naccel")
+                sys.exit(0)
+            if "-list-avds" in sys.argv:
+                print("pixel-fallback")
+                sys.exit(0)
+            sys.exit(1)
+        """,
+        adb_script="import sys; print('List of devices attached'); sys.exit(0)\n",
+        system_images=(("android-35", "google_apis", "x86_64"),),
+    )
+
+    driver = AndroidDriver(paths=paths, sdk_root=sdk, kvm_device=kvm_dev)
+
+    # Since android-34 is missing and android-35 exists, AVD resolves to android-35!
+    ok_35 = driver.ensure_device(
+        DeviceSpec(
+            name="pixel-fallback", platform="android", preset="pixel_8", runtime="android-35"
+        )
+    )
+    assert ok_35.ok is True, ok_35.detail
+
+    conflict_34 = driver.ensure_device(
+        DeviceSpec(
+            name="pixel-fallback", platform="android", preset="pixel_8", runtime="android-34"
+        )
+    )
+    assert conflict_34.ok is False
+    assert conflict_34.data["conflict"] is True
+    assert conflict_34.data["actual_runtime"] == "android-35"
+
+    manifest_35 = driver.probe_capabilities()
+    assert manifest_35.supported_runtimes == (
+        "android-35",
+        "system-images;android-35;google_apis;x86_64",
+    )
+
+    # Once android-34 IS installed, image.sysdir.1 takes numeric precedence over image.sysdir.2!
+    _make_complete_system_image(sdk, "android-34", "google_apis", "x86_64")
+    ok_34 = driver.ensure_device(
+        DeviceSpec(
+            name="pixel-fallback", platform="android", preset="pixel_8", runtime="android-34"
+        )
+    )
+    assert ok_34.ok is True, ok_34.detail
+    conflict_35 = driver.ensure_device(
+        DeviceSpec(
+            name="pixel-fallback", platform="android", preset="pixel_8", runtime="android-35"
+        )
+    )
+    assert conflict_35.ok is False
+    assert conflict_35.data["actual_runtime"] == "android-34"
+
+
+def test_boot_device_retries_preexisting_after_duplicate_child_exits_and_transient_error(
+    tmp_path: Path,
+) -> None:
+    """Retry transient ADB errors after duplicate spawn exits, but fail fast if ruled out."""
+    paths = SimboxPaths(home=tmp_path / "simbox")
+
+    # 1. Duplicate child exits immediately; post-exit inventory fails once, then confirms original!
+    devices_calls_1 = tmp_path / "devices_calls_1.txt"
+    sdk_1 = tmp_path / "sdk-1"
+    _make_sdk_layout(
+        sdk_1,
+        emulator_script="""
+            import sys
+            if "-list-avds" in sys.argv:
+                print("pixel-dup-exit")
+                sys.exit(0)
+            # Duplicate spawn exits immediately because the AVD is already locked by transport 1
+            sys.exit(1)
+        """,
+        adb_script=f"""
+            import pathlib, sys
+            args = sys.argv[1:]
+            cnt = pathlib.Path({str(devices_calls_1)!r})
+            if args == ["devices", "-l"]:
+                n = int(cnt.read_text()) if cnt.exists() else 0
+                n += 1
+                cnt.write_text(str(n))
+                if n == 1:
+                    # Pre-spawn Step 1: unresolved attachment transport_id:1
+                    print("List of devices attached")
+                    print("emulator-5554          device transport_id:1")
+                    sys.exit(0)
+                if n == 2:
+                    # First post-exit recheck fails transiently!
+                    sys.stderr.write("error: adb server restarting\\n")
+                    sys.exit(1)
+                if n == 4:
+                    # Also fail transiently during _confirm_preexisting_attachments once!
+                    sys.stderr.write("error: transient confirm error\\n")
+                    sys.exit(1)
+                print("List of devices attached")
+                print("emulator-5554          device transport_id:1")
+                sys.exit(0)
+            if args == ["-s", "emulator-5554", "emu", "avd", "name"]:
+                n = int(cnt.read_text()) if cnt.exists() else 0
+                if n <= 1:
+                    sys.stderr.write("error: timeout\\n")
+                    sys.exit(1)
+                print("pixel-dup-exit\\nOK")
+                sys.exit(0)
+            if args == ["-s", "emulator-5554", "shell", "getprop", "sys.boot_completed"]:
+                print("1")
+                sys.exit(0)
+            sys.exit(1)
+        """,
+    )
+    driver_1 = AndroidDriver(paths=paths, sdk_root=sdk_1, boot_timeout=10.0, poll_interval=0.02)
+    res_1 = driver_1.boot_device("pixel-dup-exit")
+    assert res_1.ok is True, res_1.detail
+    assert res_1.data["serial"] == "emulator-5554"
+    assert res_1.data["lifecycle_transition"] == "already_running"
+    assert res_1.data["already_booted"] is True
+    assert res_1.data["did_transition"] is False
+    assert res_1.data["redundant_spawn_cleaned"] is True
+
+    # 2. Successful post-exit recheck rules out original attachment -> preserves early-exit error!
+    devices_calls_2 = tmp_path / "devices_calls_2.txt"
+    sdk_2 = tmp_path / "sdk-2"
+    _make_sdk_layout(
+        sdk_2,
+        emulator_script="""
+            import sys
+            if "-list-avds" in sys.argv:
+                print("pixel-crash")
+                sys.exit(0)
+            sys.exit(42)
+        """,
+        adb_script=f"""
+            import pathlib, sys
+            args = sys.argv[1:]
+            cnt = pathlib.Path({str(devices_calls_2)!r})
+            if args == ["devices", "-l"]:
+                n = int(cnt.read_text()) if cnt.exists() else 0
+                n += 1
+                cnt.write_text(str(n))
+                print("List of devices attached")
+                if n == 1:
+                    # Pre-spawn Step 1: unrelated unresolved attachment transport_id:1
+                    print("emulator-5554          device transport_id:1")
+                # Post-exit Step 4: successful inventory shows transport_id:1 is gone!
+                sys.exit(0)
+            if args == ["-s", "emulator-5554", "emu", "avd", "name"]:
+                sys.stderr.write("error: timeout\\n")
+                sys.exit(1)
+            sys.exit(1)
+        """,
+    )
+    driver_2 = AndroidDriver(paths=paths, sdk_root=sdk_2, boot_timeout=10.0, poll_interval=0.02)
+    res_2 = driver_2.boot_device("pixel-crash")
+    assert res_2.ok is False
+    assert res_2.data["partial_boot"] is True
+    assert res_2.data["timed_out"] is False
+    assert "exited early (exit 42)" in res_2.detail

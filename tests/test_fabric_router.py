@@ -1537,7 +1537,7 @@ class TestSlice4ARoutingInvariants:
         label_decision = router.select_node([physical], label_req)
         assert label_decision.selected_node.node_id == "local-physical-ios"
 
-    def test_android_minor_api_selector_distinct_and_unknown_memory_scoring(self) -> None:
+    def test_android_minor_api_and_exact_package_selectors(self) -> None:
         from simbox.fabric.router import normalize_android_api_level, runtime_matches
 
         # Minor Android API selectors (36.1 / 36.01 / android-36.1) stay distinct from 36.
@@ -1571,7 +1571,7 @@ class TestSlice4ARoutingInvariants:
             is False
         )
 
-        # Fresh Tart host routes matching minor-version OCI source and rejects disagreeing sources.
+    def test_fresh_tart_host_oci_source_routing(self) -> None:
         from simbox.fabric.router import (
             extract_tart_source_runtimes,
             tart_source_satisfies_runtime,
@@ -1595,6 +1595,30 @@ class TestSlice4ARoutingInvariants:
         assert extract_tart_source_runtimes("registry.example/team/macos-26.2-base:stable") == (
             "macos-26.2",
             "macos-26",
+        )
+        # Patch versions (e.g. 15.7.1) are captured completely without matching truncated 15.7.
+        assert extract_tart_source_runtimes("registry.example/team/macos-15.7.1-base:stable") == (
+            "macos-15.7.1",
+            "macos-15",
+        )
+        assert tart_source_satisfies_runtime(
+            "registry.example/team/macos-15.7.1-base:stable",
+            "macos-15.7.1",
+            fresh_tart.supported_runtimes,
+        )
+        assert not tart_source_satisfies_runtime(
+            "registry.example/team/macos-15.7.1-base:stable",
+            "macos-15.7",
+            fresh_tart.supported_runtimes,
+        )
+        # Namespace segments must not supply the macOS runtime; only the final image segment counts.
+        assert extract_tart_source_runtimes("registry.example/macos-26.2/macos-15-base:stable") == (
+            "macos-15",
+        )
+        assert not tart_source_satisfies_runtime(
+            "registry.example/macos-26.2/macos-15-base:stable",
+            "macos-26.2",
+            fresh_tart.supported_runtimes,
         )
         assert tart_source_satisfies_runtime(
             "registry.example/team/macos-26.2-base:stable",
@@ -1635,6 +1659,7 @@ class TestSlice4ARoutingInvariants:
                 ),
             )
 
+    def test_unknown_memory_scoring_distinct_from_one_gib(self) -> None:
         # Unknown host memory (memory_gb=0.0) scores 0 bonus points and reports mem=unknown.
         router = PolicyRouter(PolicyConfig())
         unknown_mem = _make_node(
