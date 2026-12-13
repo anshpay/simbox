@@ -1443,3 +1443,118 @@ class TestWorkflowCliAndLazyImports:
         )
         assert res_x86_args.classification == DivergenceKind.ENV_MISMATCH
         assert d_x86.calls == []
+
+    def test_local_run_step_records_provenance_audit_when_output_collection_fails(
+        self, tmp_path: Path
+    ) -> None:
+        paths = SimboxPaths(home=tmp_path / "home")
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        gradlew = ws / "gradlew"
+        gradlew.write_text("#!/bin/sh\necho RAN_OK\n", encoding="utf-8")
+        os.chmod(gradlew, 0o700)
+
+        local_m = _manifest(
+            "local-mac",
+            backend=BackendKind.MAC_NATIVE,
+            provenance=HardwareProvenance.APPLE_HARDWARE,
+            host_os="darwin",
+            host_arch="arm64",
+            labels=("apple-hardware",),
+        )
+        with pytest.raises(FabricError, match="does not exist"):
+            run_fabric_step(
+                paths,
+                FabricStepRequest(
+                    step=StepKind.BUILD,
+                    command=("./gradlew", "assemble"),
+                    workspace_root=ws,
+                    output_artifact="build/NeverCreated.app",
+                    target_node_id="local-mac",
+                ),
+                executors={"local-mac": _StubVerifyDriver(local_m)},
+                nodes=[local_m],
+            )
+        audit_path = paths.home / "fabric" / "provenance.jsonl"
+        assert audit_path.is_file()
+        entries = [json.loads(line) for line in audit_path.read_text(encoding="utf-8").splitlines()]
+        assert len(entries) == 1
+        assert entries[0]["node_id"] == "local-mac"
+        assert entries[0]["step"] == "build"
+        assert entries[0]["provenance"] == HardwareProvenance.APPLE_HARDWARE.value
+
+    def test_verify_preserves_result_when_trace_write_fails_auto_and_explicit(
+        self, tmp_path: Path
+    ) -> None:
+        from simbox.cli.workflow import _format_verify_result
+
+        paths = SimboxPaths(home=tmp_path / "home")
+        paths.home.mkdir(parents=True, exist_ok=True)
+        # Block automatic trace directory creation by placing a regular file at traces/
+        (paths.home / "traces").write_text("not-a-directory", encoding="utf-8")
+
+        n_mac = _manifest(
+            "mac-1",
+            backend=BackendKind.MAC_NATIVE,
+            provenance=HardwareProvenance.APPLE_HARDWARE,
+            host_os="darwin",
+            host_arch="arm64",
+            labels=("apple-hardware",),
+        )
+        n_lin = _manifest(
+            "linux-1",
+            backend=BackendKind.LINUX_X86SIM,
+            provenance=HardwareProvenance.LINUX_EMULATED,
+        )
+        png_red = _solid_png(8, 8, (255, 0, 0, 255))
+        png_blue = _solid_png(8, 8, (0, 0, 255, 255))
+
+        # 1. Automatic trace write failure on divergence MUST still return full VerifyResult!
+        res_auto = run_differential_verify(
+            paths,
+            VerifyPlan(
+                device_name="d1",
+                bundle_id="com.ex.app",
+                target_node_ids=("mac-1", "linux-1"),
+            ),
+            executors={
+                "mac-1": _StubVerifyDriver(n_mac, png_bytes=png_red),
+                "linux-1": _StubVerifyDriver(n_lin, png_bytes=png_blue),
+            },
+            nodes=[n_mac, n_lin],
+        )
+        assert res_auto.ok is False
+        assert res_auto.classification == DivergenceKind.RUNTIME_DIVERGENCE
+        assert len(res_auto.runs) == 2
+        assert len(res_auto.diffs) == 1
+        assert res_auto.trace_path is None
+        assert res_auto.trace_id is None
+        assert res_auto.trace_error is not None and len(res_auto.trace_error) > 0
+        formatted = _format_verify_result(res_auto.to_dict())
+        assert "Trace Error:" in formatted
+
+        # 2. Explicit --trace-out failure marks ok=False while STILL preserving classification/runs!
+        dir_target = tmp_path / "existing-dir"
+        dir_target.mkdir()
+        res_explicit = run_differential_verify(
+            paths,
+            VerifyPlan(
+                device_name="d1",
+                bundle_id="com.ex.app",
+                target_node_ids=("mac-1", "linux-1"),
+                trace_out=dir_target,
+            ),
+            executors={
+                "mac-1": _StubVerifyDriver(n_mac, png_bytes=png_red),
+                "linux-1": _StubVerifyDriver(n_lin, png_bytes=png_red),
+            },
+            nodes=[n_mac, n_lin],
+        )
+        assert res_explicit.ok is False
+        assert res_explicit.classification == DivergenceKind.PASS
+        assert len(res_explicit.runs) == 2
+        assert len(res_explicit.diffs) == 1
+        assert res_explicit.trace_path is None
+        assert (
+            res_explicit.trace_error is not None and "directory" in res_explicit.trace_error.lower()
+        )

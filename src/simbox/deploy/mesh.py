@@ -2836,21 +2836,106 @@ class MeshBroker:
         *,
         op_id: str,
         committed_artifact_id: str | None,
+        token: str | None = None,
+        session_id: str | None = None,
+        lease_generation: int | None = None,
     ) -> None:
-        """Release the upload slot and record a committed ``uploaded_artifact_id``."""
+        """Release the upload slot and durably commit ``uploaded_artifact_id`` if still active.
+
+        When ``committed_artifact_id`` is provided, fails closed with a structured
+        :class:`MeshOperationError` if the broker is closed, the worker credential was
+        revoked, the lease was superseded, or the operation is no longer dispatched.
+        Idempotent retries of the same committed artifact under the active lease succeed.
+        """
         clean_op_id = validate_op_id(op_id)
         clean_aid = (
             validate_cas_artifact_id(committed_artifact_id)
             if committed_artifact_id is not None
             else None
         )
+        clean_session = validate_session_id(session_id) if session_id is not None else None
+        clean_gen = (
+            validate_lease_generation(lease_generation) if lease_generation is not None else None
+        )
         with self._cond:
             self._in_flight_artifact_uploads.discard(clean_op_id)
-            if clean_aid is None or self._closed:
+            if clean_aid is None:
                 return
+            if self._closed:
+                raise MeshOperationError(
+                    "Mesh broker is closed; artifact upload was not committed",
+                    code="broker_restarting",
+                    http_status=503,
+                    op_id=clean_op_id,
+                )
+            auth_node_id: str | None = None
+            if token is not None:
+                auth_node_id = self._authenticate_unlocked(token)
+                if auth_node_id is None:
+                    raise MeshOperationError(
+                        "Worker credential revoked during artifact upload",
+                        code="worker_rejected",
+                        http_status=401,
+                        op_id=clean_op_id,
+                    )
             rec = self._ops.get(clean_op_id)
-            if rec is None or rec.is_terminal:
-                return
+            if rec is None:
+                raise MeshOperationError(
+                    f"Operation {clean_op_id!r} is no longer active; artifact upload was not "
+                    "committed",
+                    code="op_not_active",
+                    http_status=409,
+                    op_id=clean_op_id,
+                )
+            if auth_node_id is not None and auth_node_id != rec.node_id:
+                raise MeshOperationError(
+                    "Worker credential does not match operation owner during artifact upload",
+                    code="worker_rejected",
+                    http_status=401,
+                    op_id=clean_op_id,
+                )
+            entry = self._nodes.get(rec.node_id)
+            if entry is None or entry.enrollment_id != rec.enrollment_id:
+                raise MeshOperationError(
+                    f"Mesh node {rec.node_id!r} was revoked or re-enrolled during artifact upload",
+                    code="worker_rejected",
+                    http_status=401,
+                    op_id=clean_op_id,
+                )
+            if (clean_session is not None and entry.session_id != clean_session) or (
+                clean_gen is not None and entry.lease_generation != clean_gen
+            ):
+                raise MeshOperationError(
+                    f"Worker lease for {rec.node_id!r} was superseded during artifact upload",
+                    code="stale_lease",
+                    http_status=409,
+                    op_id=clean_op_id,
+                )
+            if rec.is_terminal or rec.state != "dispatched":
+                raise MeshOperationError(
+                    f"Operation {clean_op_id!r} is no longer active (state={rec.state!r}); "
+                    "artifact upload was not committed",
+                    code="op_not_active",
+                    http_status=409,
+                    op_id=clean_op_id,
+                )
+            if (clean_session is not None and rec.session_id != clean_session) or (
+                clean_gen is not None and rec.lease_generation != clean_gen
+            ):
+                raise MeshOperationError(
+                    f"Operation {clean_op_id!r} lease was superseded during artifact upload",
+                    code="stale_lease",
+                    http_status=409,
+                    op_id=clean_op_id,
+                )
+            if rec.uploaded_artifact_id is not None and rec.uploaded_artifact_id != clean_aid:
+                raise MeshOperationError(
+                    f"Operation {clean_op_id!r} already committed artifact "
+                    f"{rec.uploaded_artifact_id!r}; refusing conflicting upload {clean_aid!r}",
+                    code="artifact_upload_limit",
+                    http_status=409,
+                    op_id=clean_op_id,
+                )
             if rec.uploaded_artifact_id != clean_aid:
                 prev_aid = rec.uploaded_artifact_id
                 rec.uploaded_artifact_id = clean_aid
@@ -2861,6 +2946,7 @@ class MeshBroker:
                 except BaseException:
                     rec.uploaded_artifact_id = prev_aid
                     raise
+            entry.last_seen = time.monotonic()
 
     def close(self) -> None:
         """Close the broker, unblocking all waiters and releasing its lock."""

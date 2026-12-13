@@ -553,11 +553,15 @@ class TestFeatureGatingAndRemoteExec:
     def test_remote_run_step_e2e_source_rev_allowlist_env_scrub_and_artifact_return(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        git_env["LC_ALL"] = "C"
         repo = tmp_path / "repo"
         repo.mkdir()
-        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
-        subprocess.run(["git", "config", "user.email", "ci@example.com"], cwd=repo, check=True)
-        subprocess.run(["git", "config", "user.name", "CI"], cwd=repo, check=True)
+        subprocess.run(["git", "init", "-q"], cwd=repo, env=git_env, check=True)
+        subprocess.run(
+            ["git", "config", "user.email", "ci@example.com"], cwd=repo, env=git_env, check=True
+        )
+        subprocess.run(["git", "config", "user.name", "CI"], cwd=repo, env=git_env, check=True)
 
         gradlew = repo / "gradlew"
         gradlew.write_text(
@@ -576,10 +580,10 @@ class TestFeatureGatingAndRemoteExec:
             encoding="utf-8",
         )
         os.chmod(gradlew, 0o700)
-        subprocess.run(["git", "add", "gradlew"], cwd=repo, check=True)
-        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+        subprocess.run(["git", "add", "gradlew"], cwd=repo, env=git_env, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, env=git_env, check=True)
         head_rev = (
-            subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True)
+            subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, env=git_env, text=True)
             .strip()
             .lower()
         )
@@ -1257,18 +1261,28 @@ class TestFeatureGatingAndRemoteExec:
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         # Finding #19: poisoned parent GIT_DIR/GIT_WORK_TREE MUST NOT redirect git verification!
+        git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        git_env["LC_ALL"] = "C"
         repo_a = tmp_path / "repo_a"
         repo_b = tmp_path / "repo_b"
         for repo in (repo_a, repo_b):
             repo.mkdir()
-            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
-            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
-            subprocess.run(["git", "config", "user.name", "T"], cwd=repo, check=True)
+            subprocess.run(["git", "init", "-q"], cwd=repo, env=git_env, check=True)
+            subprocess.run(
+                ["git", "config", "user.email", "t@example.com"], cwd=repo, env=git_env, check=True
+            )
+            subprocess.run(["git", "config", "user.name", "T"], cwd=repo, env=git_env, check=True)
             (repo / "f.txt").write_text(f"repo={repo.name}\n", encoding="utf-8")
-            subprocess.run(["git", "add", "f.txt"], cwd=repo, check=True)
-            subprocess.run(["git", "commit", "-q", "-m", repo.name], cwd=repo, check=True)
-        rev_a = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo_a, text=True).strip()
-        rev_b = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo_b, text=True).strip()
+            subprocess.run(["git", "add", "f.txt"], cwd=repo, env=git_env, check=True)
+            subprocess.run(
+                ["git", "commit", "-q", "-m", repo.name], cwd=repo, env=git_env, check=True
+            )
+        rev_a = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=repo_a, env=git_env, text=True
+        ).strip()
+        rev_b = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=repo_b, env=git_env, text=True
+        ).strip()
         assert rev_a != rev_b
 
         git_real = subprocess.check_output(["which", "git"], text=True).strip()
@@ -1579,3 +1593,509 @@ class TestFeatureGatingAndRemoteExec:
                     assert unknown_op not in mesh._ops
             finally:
                 journal.close()
+
+    def test_run_step_transient_upload_failure_preserves_build_and_retries_without_rerunning(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from simbox.deploy import mesh_worker as mw
+
+        repo = tmp_path / "repo-transient"
+        repo.mkdir()
+        counter_file = tmp_path / "build-runs.log"
+        gradlew = repo / "gradlew"
+        gradlew.write_text(
+            "#!/bin/sh\n"
+            "set -eu\n"
+            f'printf "RUN\\n" >> "{counter_file}"\n'
+            "mkdir -p build/Out.app\n"
+            'printf "<plist/>\\n" > build/Out.app/Info.plist\n'
+            'echo "BUILT_ONCE"\n',
+            encoding="utf-8",
+        )
+        os.chmod(gradlew, 0o700)
+
+        with _live_console(tmp_path) as (srv, origin, _console_paths):
+            mesh = srv.mesh
+            assert mesh is not None
+            worker_paths = SimboxPaths(home=tmp_path / "w-transient")
+            issued = mesh.issue_join_code(node_id="w-retry-ul")
+            drv = _RecordingDriver(node_id="w-retry-ul")
+            manifest = drv.probe_capabilities()
+            paired = mesh.pair(
+                issued["code"],
+                {
+                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "node_id": "w-retry-ul",
+                    "manifest": manifest.to_dict(),
+                    "mesh_features": ["cas-install", "run-step"],
+                },
+            )
+            assert paired is not None
+            w_key = paired["key"]
+            sess = "s-retry-ul"
+            est = mesh.poll(
+                w_key,
+                {
+                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "action": "establish",
+                    "session_id": sess,
+                    "manifest": manifest.to_dict(),
+                    "mesh_features": ["cas-install", "run-step"],
+                },
+            )
+            assert est is not None
+            gen = est["lease_generation"]
+
+            op_id = generate_op_id()
+            req = MeshJobRequest(
+                node_id="w-retry-ul",
+                op="run_step",
+                op_id=op_id,
+                timeout_seconds=15.0,
+                params={
+                    "step_kind": "build",
+                    "command": ["./gradlew", "assemble"],
+                    "output_artifact": "build/Out.app",
+                },
+            )
+            res_box: list[dict[str, Any]] = []
+            t_sub = threading.Thread(
+                target=lambda: res_box.append(mesh.submit_job(req.to_dict())), daemon=True
+            )
+            t_sub.start()
+            leased = mesh.poll(
+                w_key,
+                {
+                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "action": "lease",
+                    "session_id": sess,
+                    "lease_generation": gen,
+                },
+            )
+            assert leased is not None and leased.get("job_id") is not None
+
+            journal = WorkerOpJournal(
+                worker_paths,
+                origin=origin,
+                node_id="w-retry-ul",
+                enrollment_id=paired["enrollment_id"],
+            )
+            try:
+                finished, hb_exc = _execute_leased_with_journal(
+                    journal,
+                    drv,
+                    origin=origin,
+                    key=w_key,
+                    session_id=sess,
+                    lease_generation=gen,
+                    op_id=op_id,
+                    job_id=leased["job_id"],
+                    request_digest=leased["request_digest"],
+                    raw_job=leased["job"],
+                    work_dir=worker_paths.home / "mesh" / "work",
+                    node_id="w-retry-ul",
+                    labels=(),
+                    stop_event=threading.Event(),
+                    heartbeat_interval=5.0,
+                    paths=worker_paths,
+                    allow_remote_exec=True,
+                    exec_root=repo,
+                )
+                assert hb_exc is None
+                assert finished is not None
+                assert finished.state == "completed"
+                assert finished.result_ok is True
+                assert finished.artifact_upload_pending is True
+                aid = finished.data["artifact_id"]
+                assert isinstance(aid, str) and len(aid) == 64
+
+                # Simulate 2 transient upload errors before succeeding; verify complete is NEVER
+                # sent prematurely and build is NEVER re-run!
+                real_upload = mw.upload_worker_artifact
+                real_exchange = mw.mesh_exchange
+                upload_attempts = 0
+                complete_attempts_before_upload_ok = 0
+                upload_succeeded = False
+
+                def _flaky_upload(*args: Any, **kwargs: Any) -> Any:
+                    nonlocal upload_attempts, upload_succeeded
+                    upload_attempts += 1
+                    if upload_attempts == 1:
+                        raise MeshOperationError(
+                            "broker restarting", code="broker_restarting", http_status=503
+                        )
+                    if upload_attempts == 2:
+                        raise FabricError("transient connection reset")
+                    res = real_upload(*args, **kwargs)
+                    upload_succeeded = True
+                    return res
+
+                def _spy_exchange(*args: Any, **kwargs: Any) -> Any:
+                    nonlocal complete_attempts_before_upload_ok
+                    payload = args[3] if len(args) > 3 else kwargs.get("payload", {})
+                    if (
+                        isinstance(payload, dict)
+                        and payload.get("action") == "complete"
+                        and not upload_succeeded
+                    ):
+                        complete_attempts_before_upload_ok += 1
+                    return real_exchange(*args, **kwargs)
+
+                monkeypatch.setattr(mw, "upload_worker_artifact", _flaky_upload)
+                monkeypatch.setattr(mw, "mesh_exchange", _spy_exchange)
+                stop = threading.Event()
+                monkeypatch.setattr(stop, "wait", lambda _t=None: False)
+
+                acked = _deliver_completion(
+                    journal,
+                    finished,
+                    origin=origin,
+                    key=w_key,
+                    stop_event=stop,
+                    once=False,
+                )
+                assert acked is True
+                assert upload_attempts == 3
+                assert complete_attempts_before_upload_ok == 0
+                t_sub.join(timeout=5.0)
+                assert len(res_box) == 1
+                assert res_box[0]["ok"] is True
+                assert res_box[0]["data"]["artifact_id"] == aid
+                assert counter_file.read_text(encoding="utf-8") == "RUN\n"
+                saved = journal.get(op_id)
+                assert saved is not None
+                assert saved.acked is True
+                assert saved.artifact_upload_pending is False
+            finally:
+                journal.close()
+
+    def test_invalid_completion_repair_upload_retries_transient_errors(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from simbox.deploy import mesh_worker as mw
+
+        with _live_console(tmp_path) as (srv, origin, _console_paths):
+            mesh = srv.mesh
+            assert mesh is not None
+            worker_paths = SimboxPaths(home=tmp_path / "w-repair")
+            w_store = ArtifactStore(worker_paths)
+            app = tmp_path / "Repair.app"
+            app.mkdir()
+            (app / "Info.plist").write_text("<plist/>", encoding="utf-8")
+            art_m = w_store.put(app)
+
+            issued = mesh.issue_join_code(node_id="w-repair")
+            drv = _RecordingDriver(node_id="w-repair")
+            manifest = drv.probe_capabilities()
+            paired = mesh.pair(
+                issued["code"],
+                {
+                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "node_id": "w-repair",
+                    "manifest": manifest.to_dict(),
+                    "mesh_features": ["cas-install", "run-step"],
+                },
+            )
+            assert paired is not None
+            w_key = paired["key"]
+            sess = "s-repair-1"
+            est = mesh.poll(
+                w_key,
+                {
+                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "action": "establish",
+                    "session_id": sess,
+                    "manifest": manifest.to_dict(),
+                    "mesh_features": ["cas-install", "run-step"],
+                },
+            )
+            assert est is not None
+            gen = est["lease_generation"]
+
+            op_id = generate_op_id()
+            req = MeshJobRequest(
+                node_id="w-repair",
+                op="run_step",
+                op_id=op_id,
+                timeout_seconds=15.0,
+                params={
+                    "step_kind": "build",
+                    "command": ["swift", "build"],
+                    "output_artifact": "build/Repair.app",
+                },
+            )
+            res_box: list[dict[str, Any]] = []
+            t_sub = threading.Thread(
+                target=lambda: res_box.append(mesh.submit_job(req.to_dict())), daemon=True
+            )
+            t_sub.start()
+            leased = mesh.poll(
+                w_key,
+                {
+                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "action": "lease",
+                    "session_id": sess,
+                    "lease_generation": gen,
+                },
+            )
+            assert leased is not None and leased.get("job_id") is not None
+
+            journal = WorkerOpJournal(
+                worker_paths,
+                origin=origin,
+                node_id="w-repair",
+                enrollment_id=paired["enrollment_id"],
+            )
+            try:
+                # Start with artifact_upload_pending=False so first complete gets 400
+                # invalid_completion and triggers repair upload!
+                journal.record_running(
+                    op_id=op_id,
+                    job_id=leased["job_id"],
+                    op="run_step",
+                    request_digest=req.request_digest,
+                    session_id=sess,
+                    lease_generation=gen,
+                )
+                entry = journal.record_finished(
+                    op_id,
+                    result=MeshJobResult(
+                        ok=True,
+                        op="run_step",
+                        outcome="completed",
+                        detail="built",
+                        data={"artifact_id": art_m.artifact_id, "exit_code": 0},
+                    ),
+                    exec_ms=10.0,
+                    artifact_upload_pending=False,
+                )
+                real_upload = mw.upload_worker_artifact
+                repair_attempts = 0
+
+                def _flaky_repair(*args: Any, **kwargs: Any) -> Any:
+                    nonlocal repair_attempts
+                    repair_attempts += 1
+                    if repair_attempts == 1:
+                        raise MeshOperationError("busy", code="broker_restarting", http_status=503)
+                    return real_upload(*args, **kwargs)
+
+                monkeypatch.setattr(mw, "upload_worker_artifact", _flaky_repair)
+                stop = threading.Event()
+                monkeypatch.setattr(stop, "wait", lambda _t=None: False)
+
+                acked = _deliver_completion(
+                    journal, entry, origin=origin, key=w_key, stop_event=stop, once=False
+                )
+                assert acked is True
+                assert repair_attempts == 2
+                t_sub.join(timeout=5.0)
+                assert len(res_box) == 1 and res_box[0]["ok"] is True
+                assert res_box[0]["data"]["artifact_id"] == art_m.artifact_id
+                saved = journal.get(op_id)
+                assert saved is not None and saved.acked is True
+                assert saved.delivery_abandoned is False
+            finally:
+                journal.close()
+
+    def test_finish_worker_artifact_upload_fails_closed_when_uncommitted_and_http_rejects(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        with _live_console(tmp_path) as (srv, origin, _console_paths):
+            mesh = srv.mesh
+            assert mesh is not None
+            worker_paths = SimboxPaths(home=tmp_path / "w-fin")
+            w_store = ArtifactStore(worker_paths)
+            app = tmp_path / "Fin.app"
+            app.mkdir()
+            (app / "Info.plist").write_text("<plist/>", encoding="utf-8")
+            art_m = w_store.put(app)
+
+            issued = mesh.issue_join_code(node_id="w-fin")
+            drv = _RecordingDriver(node_id="w-fin")
+            manifest = drv.probe_capabilities()
+            paired = mesh.pair(
+                issued["code"],
+                {
+                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "node_id": "w-fin",
+                    "manifest": manifest.to_dict(),
+                    "mesh_features": ["cas-install", "run-step"],
+                },
+            )
+            assert paired is not None
+            w_key = paired["key"]
+            sess = "s-fin-0001"
+            est = mesh.poll(
+                w_key,
+                {
+                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "action": "establish",
+                    "session_id": sess,
+                    "manifest": manifest.to_dict(),
+                    "mesh_features": ["cas-install", "run-step"],
+                },
+            )
+            assert est is not None
+            gen = est["lease_generation"]
+
+            op_id = generate_op_id()
+            req = MeshJobRequest(
+                node_id="w-fin",
+                op="run_step",
+                op_id=op_id,
+                timeout_seconds=10.0,
+                params={
+                    "step_kind": "build",
+                    "command": ["swift", "build"],
+                    "output_artifact": "build/Fin.app",
+                },
+            )
+
+            def _submit_quiet() -> None:
+                with contextlib.suppress(MeshOperationError, FabricError):
+                    mesh.submit_job(req.to_dict())
+
+            t_sub = threading.Thread(target=_submit_quiet, daemon=True)
+            t_sub.start()
+            leased = mesh.poll(
+                w_key,
+                {
+                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "action": "lease",
+                    "session_id": sess,
+                    "lease_generation": gen,
+                },
+            )
+            assert leased is not None and leased.get("job_id") is not None
+
+            # 1. Active lease commit + idempotent retry succeed; wrong artifact/lease/token fail.
+            mesh.begin_worker_artifact_upload(
+                w_key,
+                session_id=sess,
+                lease_generation=gen,
+                op_id=op_id,
+                artifact_id=art_m.artifact_id,
+            )
+            mesh.finish_worker_artifact_upload(
+                op_id=op_id,
+                committed_artifact_id=art_m.artifact_id,
+                token=w_key,
+                session_id=sess,
+                lease_generation=gen,
+            )
+            # Idempotent retry of same artifact under active lease succeeds
+            mesh.finish_worker_artifact_upload(
+                op_id=op_id,
+                committed_artifact_id=art_m.artifact_id,
+                token=w_key,
+                session_id=sess,
+                lease_generation=gen,
+            )
+            with pytest.raises(MeshOperationError) as exc_lim:
+                mesh.finish_worker_artifact_upload(
+                    op_id=op_id,
+                    committed_artifact_id="f" * 64,
+                    token=w_key,
+                    session_id=sess,
+                    lease_generation=gen,
+                )
+            assert exc_lim.value.http_status == 409
+            assert exc_lim.value.code == "artifact_upload_limit"
+
+            with pytest.raises(MeshOperationError) as exc_stale:
+                mesh.finish_worker_artifact_upload(
+                    op_id=op_id,
+                    committed_artifact_id=art_m.artifact_id,
+                    token=w_key,
+                    session_id="s-other-session",
+                    lease_generation=gen,
+                )
+            assert exc_stale.value.http_status == 409
+            assert exc_stale.value.code == "stale_lease"
+
+            bad_tok = "revoked-" + "key-value"
+            with pytest.raises(MeshOperationError) as exc_tok:
+                mesh.finish_worker_artifact_upload(
+                    op_id=op_id,
+                    committed_artifact_id=art_m.artifact_id,
+                    token=bad_tok,
+                    session_id=sess,
+                    lease_generation=gen,
+                )
+            assert exc_tok.value.http_status == 401
+            assert exc_tok.value.code == "worker_rejected"
+
+            # 2. Live HTTP PUT MUST return 409 op_not_active (NOT 200) if op becomes uncertain
+            # mid-upload between begin_worker_artifact_upload and finish_worker_artifact_upload!
+            op2 = generate_op_id()
+            req2 = MeshJobRequest(
+                node_id="w-fin",
+                op="run_step",
+                op_id=op2,
+                timeout_seconds=10.0,
+                params={
+                    "step_kind": "build",
+                    "command": ["swift", "build"],
+                    "output_artifact": "build/Fin.app",
+                },
+            )
+
+            def _sub2() -> None:
+                with contextlib.suppress(MeshOperationError, FabricError):
+                    mesh.submit_job(req2.to_dict())
+
+            t2 = threading.Thread(target=_sub2, daemon=True)
+            t2.start()
+            leased2 = mesh.poll(
+                w_key,
+                {
+                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "action": "lease",
+                    "session_id": sess,
+                    "lease_generation": gen,
+                },
+            )
+            assert leased2 is not None and leased2.get("job_id") is not None
+
+            real_finish = mesh.finish_worker_artifact_upload
+
+            def _mark_uncertain_before_finish(**kwargs: Any) -> None:
+                if kwargs.get("op_id") == op2 and kwargs.get("committed_artifact_id") is not None:
+                    with mesh._cond:
+                        rec2 = mesh._ops.get(op2)
+                        if rec2 is not None:
+                            rec2.state = "uncertain"
+                            rec2.outcome = "uncertain"
+                real_finish(**kwargs)
+
+            monkeypatch.setattr(
+                mesh, "finish_worker_artifact_upload", _mark_uncertain_before_finish
+            )
+            with pytest.raises(MeshOperationError) as exc_http:
+                upload_worker_artifact(
+                    origin,
+                    w_key,
+                    session_id=sess,
+                    lease_generation=gen,
+                    op_id=op2,
+                    artifact_id=art_m.artifact_id,
+                    store=w_store,
+                )
+            assert exc_http.value.http_status == 409
+            assert exc_http.value.code == "op_not_active"
+
+            # 3. Closed broker fails closed with 503 broker_restarting.
+            monkeypatch.setattr(mesh, "finish_worker_artifact_upload", real_finish)
+            mesh.close()
+            with pytest.raises(MeshOperationError) as exc_closed:
+                mesh.finish_worker_artifact_upload(
+                    op_id=op_id,
+                    committed_artifact_id=art_m.artifact_id,
+                    token=w_key,
+                    session_id=sess,
+                    lease_generation=gen,
+                )
+            assert exc_closed.value.http_status == 503
+            assert exc_closed.value.code == "broker_restarting"
+            t_sub.join(timeout=2.0)
+            t2.join(timeout=2.0)

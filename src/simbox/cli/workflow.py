@@ -440,6 +440,8 @@ def _format_verify_result(result: Mapping[str, Any]) -> str:
         )
     if result.get("trace_path"):
         lines.append(f"Trace:       {result['trace_path']}")
+    if result.get("trace_error"):
+        lines.append(f"Trace Error: {result['trace_error']}")
     return "\n".join(lines)
 
 

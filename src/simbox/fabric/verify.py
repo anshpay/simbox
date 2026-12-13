@@ -293,6 +293,7 @@ class VerifyResult:
     diffs: tuple[VerifyDiffEntry, ...]
     trace_path: str | None = None
     trace_id: str | None = None
+    trace_error: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -305,6 +306,7 @@ class VerifyResult:
             "diffs": [d.to_dict() for d in self.diffs],
             "trace_path": self.trace_path,
             "trace_id": self.trace_id,
+            "trace_error": self.trace_error,
         }
 
 
@@ -1197,13 +1199,14 @@ def run_differential_verify(
 
     trace_path_str: str | None = None
     trace_id_str: str | None = None
+    trace_error_str: str | None = None
     should_write_trace = not ok or plan.trace_out is not None or plan.always_write_trace
     if should_write_trace:
-        trace_id_str = f"verify-{secrets.token_hex(8)}"
+        candidate_trace_id = f"verify-{secrets.token_hex(8)}"
         target_trace_path = (
             plan.trace_out
             if plan.trace_out is not None
-            else (paths.home / "traces" / f"{trace_id_str}.simtrace")
+            else (paths.home / "traces" / f"{candidate_trace_id}.simtrace")
         )
         simtrace_runs: list[SimtraceRun] = []
         run_logs: dict[str, str] = {}
@@ -1276,21 +1279,32 @@ def run_differential_verify(
             launch_args_omitted=bool(plan.launch_args),
             target_scope="explicit" if has_explicit_targets else "auto",
         )
-        bundle = create_simtrace(
-            target_trace_path,
-            classification=classification,
-            summary=summary,
-            runs=simtrace_runs,
-            diffs=simtrace_diffs,
-            replay=replay_meta,
-            spec_toml_text=plan.spec_toml_text,
-            run_logs=run_logs,
-            run_screenshots=run_shots,
-            diff_pngs=diff_pngs,
-            trace_id=trace_id_str,
-        )
-        trace_path_str = str(target_trace_path)
-        trace_id_str = bundle.trace_id
+        try:
+            bundle = create_simtrace(
+                target_trace_path,
+                classification=classification,
+                summary=summary,
+                runs=simtrace_runs,
+                diffs=simtrace_diffs,
+                replay=replay_meta,
+                spec_toml_text=plan.spec_toml_text,
+                run_logs=run_logs,
+                run_screenshots=run_shots,
+                diff_pngs=diff_pngs,
+                trace_id=candidate_trace_id,
+            )
+        except (SimboxError, OSError, ValueError) as exc:
+            raw_err = (
+                exc.message if isinstance(exc, SimboxError) else (str(exc) or type(exc).__name__)
+            )
+            trace_error_str = redact_sensitive_text(raw_err)[:512]
+            trace_path_str = None
+            trace_id_str = None
+            if plan.trace_out is not None:
+                ok = False
+        else:
+            trace_path_str = str(target_trace_path)
+            trace_id_str = bundle.trace_id
 
     return VerifyResult(
         ok=ok,
@@ -1302,6 +1316,7 @@ def run_differential_verify(
         diffs=tuple(diffs),
         trace_path=trace_path_str,
         trace_id=trace_id_str,
+        trace_error=trace_error_str,
     )
 
 

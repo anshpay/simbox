@@ -12,7 +12,7 @@ from typing import Any
 
 from simbox.core.subproc import run_process_group_bounded
 from simbox.core.validate import has_control_chars, has_surrogates
-from simbox.errors import FabricError, PolicyViolationError, SubprocessError
+from simbox.errors import FabricError, PolicyViolationError, SimboxError, SubprocessError
 from simbox.fabric.artifacts import ArtifactStore
 from simbox.fabric.drivers import build_default_registry
 from simbox.fabric.drivers.remote_mesh import (
@@ -884,12 +884,18 @@ def run_fabric_step(
     artifact_id_out: str | None = None
     artifact_kind_out: str | None = None
     local_art_path: str | None = None
+    output_collect_exc: Exception | None = None
     if rc == 0 and request.output_artifact is not None:
-        resolved_out = _resolve_contained_local(ws_root, request.output_artifact, must_exist=True)
-        stored = store.put(resolved_out, kind=request.output_kind)
-        artifact_id_out = stored.artifact_id
-        artifact_kind_out = stored.kind
-        local_art_path = str(store.payload_path(stored.artifact_id))
+        try:
+            resolved_out = _resolve_contained_local(
+                ws_root, request.output_artifact, must_exist=True
+            )
+            stored = store.put(resolved_out, kind=request.output_kind)
+            artifact_id_out = stored.artifact_id
+            artifact_kind_out = stored.kind
+            local_art_path = str(store.payload_path(stored.artifact_id))
+        except (SimboxError, OSError, ValueError) as exc:
+            output_collect_exc = exc
 
     prov_rec = replace(
         decision.provenance,
@@ -898,6 +904,9 @@ def run_fabric_step(
     )
     if effective_policy.require_provenance_audit:
         append_provenance_audit(paths.home / "fabric" / "provenance.jsonl", prov_rec)
+
+    if output_collect_exc is not None:
+        raise output_collect_exc
 
     ok = rc == 0
     detail = (

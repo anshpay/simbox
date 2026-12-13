@@ -1893,7 +1893,13 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
             result = self._stream_cas_upload_to_store(aid)
             if result is not None:
                 committed_aid = aid
-                mesh.finish_worker_artifact_upload(op_id=op_id, committed_artifact_id=committed_aid)
+                mesh.finish_worker_artifact_upload(
+                    op_id=op_id,
+                    committed_artifact_id=committed_aid,
+                    token=token,
+                    session_id=session_id,
+                    lease_generation=lease_gen,
+                )
                 slot_reserved = False
                 self._send_json(200, result)
         except MeshOperationError as exc:

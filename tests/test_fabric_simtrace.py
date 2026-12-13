@@ -1281,3 +1281,80 @@ class TestReplayMetadataSecurityBoundary:
                 summary="test",
                 runs=[run],
             )
+
+    def test_spec_toml_structured_redaction_handles_multiline_arrays_and_fails_closed(
+        self, tmp_path: Path
+    ) -> None:
+        import tomllib
+
+        run, _ = _sample_runs()
+        spec_toml = (
+            "# comment_secret_66 should be stripped\n"
+            "[project]\n"
+            'name = "demo"\n'
+            "retries = 3\n"
+            "ratio = 0.25\n"
+            "strict = true\n"
+            'tokens = ["""line1\nsecret_ml_arr_99"""]\n'
+            "[steps.build]\n"
+            'args = ["--token", """line1\nsecret_ml_arg_88""", '
+            "\"--api-key\", '''single_ml_77''']\n"
+            "[secrets]\n"
+            'prod = "table_secret_55"\n'
+            "[[hooks]]\n"
+            'name = "post"\n'
+            'password = "step_pw_44"\n'
+        )
+        bundle_path = tmp_path / "toml-structured.simtrace"
+        create_simtrace(
+            bundle_path,
+            classification=DivergenceKind.PASS,
+            summary="structured toml check",
+            runs=[run],
+            spec_toml_text=spec_toml,
+            trace_id="trace-toml-struct",
+            created_at="2026-05-01T00:00:00Z",
+        )
+        raw_tar_bytes = gzip.decompress(bundle_path.read_bytes())
+        for secret in (
+            "secret_ml_arr_99",
+            "secret_ml_arg_88",
+            "single_ml_77",
+            "comment_secret_66",
+            "table_secret_55",
+            "step_pw_44",
+        ):
+            assert secret.encode("utf-8") not in raw_tar_bytes
+
+        extract_dir = tmp_path / "extracted-toml"
+        extract_simtrace(bundle_path, extract_dir)
+        parsed = tomllib.loads((extract_dir / "spec" / "simbox.toml").read_text(encoding="utf-8"))
+        assert parsed["project"]["name"] == "demo"
+        assert parsed["project"]["retries"] == 3
+        assert parsed["project"]["ratio"] == 0.25
+        assert parsed["project"]["strict"] is True
+        assert parsed["project"]["tokens"] == REDACTED_PLACEHOLDER
+        assert parsed["steps"]["build"]["args"] == [
+            "--token",
+            REDACTED_PLACEHOLDER,
+            "--api-key",
+            REDACTED_PLACEHOLDER,
+        ]
+        assert parsed["secrets"] == REDACTED_PLACEHOLDER
+        assert parsed["hooks"] == [{"name": "post", "password": REDACTED_PLACEHOLDER}]
+
+        # Free-text redaction also handles multiline triple-quoted string arrays
+        free_text = 'tokens = ["""line1\nfree_ml_secret"""]'
+        assert "free_ml_secret" not in redact_sensitive_text(free_text)
+
+        # Invalid TOML MUST fail closed instead of embedding unparsed text with redacted=True
+        bad_bundle = tmp_path / "bad-toml.simtrace"
+        with pytest.raises(FabricError, match="not valid TOML"):
+            create_simtrace(
+                bad_bundle,
+                classification=DivergenceKind.PASS,
+                summary="invalid toml",
+                runs=[run],
+                spec_toml_text='[broken\nsecret = "never_write"\n',
+            )
+        assert not bad_bundle.exists()

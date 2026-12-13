@@ -60,7 +60,14 @@ class _BoundedWriteStream(io.RawIOBase):
         return n
 
     def flush(self) -> None:
-        self._inner.flush()
+        if not self.closed and not getattr(self._inner, "closed", False):
+            self._inner.flush()
+
+    def close(self) -> None:
+        if not self.closed:
+            if not getattr(self._inner, "closed", False):
+                self._inner.flush()
+            super().close()
 
 
 class _BoundedDecompressedStream(io.RawIOBase):
@@ -73,6 +80,13 @@ class _BoundedDecompressedStream(io.RawIOBase):
 
     def readable(self) -> bool:
         return True
+
+    def flush(self) -> None:
+        return None
+
+    def close(self) -> None:
+        if not self.closed:
+            super().close()
 
     def read(self, size: int = -1) -> bytes:
         to_read = (
@@ -301,8 +315,8 @@ def pack_artifact_archive(
 
     try:
         with tmp_path.open("wb") as raw_fh:
-            bounded_out = _BoundedWriteStream(raw_fh, max_wire_bytes)
             with (
+                _BoundedWriteStream(raw_fh, max_wire_bytes) as bounded_out,
                 gzip.GzipFile(filename="", mode="wb", fileobj=bounded_out, mtime=0) as gz,
                 tarfile.open(fileobj=gz, mode="w") as tar,
             ):
@@ -536,8 +550,10 @@ def unpack_and_import_artifact_archive(
             )
             with os.fdopen(archive_fd, "rb") as archive_fh:
                 archive_fd = -1
-                with gzip.GzipFile(fileobj=archive_fh, mode="rb") as gz_in:
-                    bounded_gz = _BoundedDecompressedStream(gz_in, decompressed_stream_cap)
+                with (
+                    gzip.GzipFile(fileobj=archive_fh, mode="rb") as gz_in,
+                    _BoundedDecompressedStream(gz_in, decompressed_stream_cap) as bounded_gz,
+                ):
                     with tarfile.open(fileobj=bounded_gz, mode="r|") as tar:
                         while (member := tar.next()) is not None:
                             member_count += 1

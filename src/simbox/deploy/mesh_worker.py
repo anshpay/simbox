@@ -223,6 +223,7 @@ class _WorkerOpEntry:
     frame_stored: bool = False
     compacted: bool = False
     delivery_abandoned: bool = False
+    artifact_upload_pending: bool = False
 
     def to_persisted_dict(self) -> dict[str, Any]:
         return {
@@ -245,6 +246,7 @@ class _WorkerOpEntry:
             "frame_stored": self.frame_stored,
             "compacted": self.compacted,
             "delivery_abandoned": self.delivery_abandoned,
+            "artifact_upload_pending": self.artifact_upload_pending,
         }
 
 
@@ -492,6 +494,7 @@ class WorkerOpJournal:
                 frame_stored=bool(item.get("frame_stored", False)),
                 compacted=bool(item.get("compacted", False)),
                 delivery_abandoned=bool(item.get("delivery_abandoned", False)),
+                artifact_upload_pending=bool(item.get("artifact_upload_pending", False)),
             )
             max_seq = max(max_seq, seq)
             max_entry_gen = entry_gen if max_entry_gen is None else max(max_entry_gen, entry_gen)
@@ -725,6 +728,7 @@ class WorkerOpJournal:
         result: MeshJobResult,
         exec_ms: float | None,
         compacted: bool = False,
+        artifact_upload_pending: bool = False,
     ) -> _WorkerOpEntry:
         entry = self._entries[op_id]
         frame_stored = False
@@ -772,6 +776,7 @@ class WorkerOpJournal:
             entry.frame_stored,
             entry.compacted,
             entry.delivery_abandoned,
+            entry.artifact_upload_pending,
         )
         entry.state = result.outcome
         entry.outcome = result.outcome
@@ -785,6 +790,7 @@ class WorkerOpJournal:
         entry.compacted = compacted
         entry.acked = False
         entry.delivery_abandoned = False
+        entry.artifact_upload_pending = bool(artifact_upload_pending)
         try:
             self._save()
         except _WorkerPostReplaceFsyncError:
@@ -803,6 +809,7 @@ class WorkerOpJournal:
                 entry.frame_stored,
                 entry.compacted,
                 entry.delivery_abandoned,
+                entry.artifact_upload_pending,
             ) = prev
             if frame_stored and not had_prior_frame:
                 with contextlib.suppress(OSError):
@@ -813,6 +820,22 @@ class WorkerOpJournal:
                 self._frame_path(op_id).unlink(missing_ok=True)
         return entry
 
+    def mark_artifact_uploaded(self, op_id: str) -> None:
+        """Clear ``artifact_upload_pending`` once the console commits the CAS upload."""
+        entry = self._entries.get(op_id)
+        if entry is None or not entry.artifact_upload_pending:
+            return
+        entry.artifact_upload_pending = False
+        self._save()
+
+    def mark_artifact_upload_pending(self, op_id: str) -> None:
+        """Mark a completed build entry as requiring CAS artifact upload before completion."""
+        entry = self._entries.get(op_id)
+        if entry is None or entry.artifact_upload_pending:
+            return
+        entry.artifact_upload_pending = True
+        self._save()
+
     def mark_delivery_abandoned(self, op_id: str) -> None:
         """Stop blocking startup/polling on a permanently 413-rejected completion while keeping it
         recoverable in the durable worker journal for deduplication."""
@@ -820,6 +843,7 @@ class WorkerOpJournal:
         if entry is None:
             return
         entry.delivery_abandoned = True
+        entry.artifact_upload_pending = False
         had_frame = entry.frame_stored
         entry.frame_stored = False
         self._save()
@@ -832,6 +856,7 @@ class WorkerOpJournal:
         if entry is None:
             return
         entry.acked = True
+        entry.artifact_upload_pending = False
         had_frame = entry.frame_stored
         entry.frame_stored = False
         self._save()
@@ -1350,6 +1375,7 @@ def execute_mesh_job(
     lease_generation: int | None = None,
     allow_remote_exec: bool = False,
     exec_root: Path | None = None,
+    defer_artifact_upload: bool = False,
 ) -> MeshJobResult:
     """Execute one allowlisted ``MeshJobRequest`` against ``driver`` and return a result."""
     if not isinstance(request, MeshJobRequest) or request.op not in VALID_MESH_OPS:
@@ -1612,7 +1638,8 @@ def execute_mesh_job(
                 )
                 stored = store.put(resolved_out, kind=params.get("output_kind"))
                 if (
-                    origin is not None
+                    not defer_artifact_upload
+                    and origin is not None
                     and key is not None
                     and session_id is not None
                     and lease_generation is not None
@@ -2091,7 +2118,16 @@ _COMPACT_LIFECYCLE_KEYS: tuple[str, ...] = (
 _PERMANENT_COMPLETION_ERROR_CODES: frozenset[str] = frozenset(
     {"invalid_completion", "op_conflict", "request_digest_mismatch", "invalid_request"}
 )
+_PERMANENT_UPLOAD_ERROR_CODES: frozenset[str] = frozenset(
+    {"artifact_forbidden", "op_not_active", "artifact_upload_limit", "invalid_request"}
+)
 _READ_ONLY_MESH_OPS: frozenset[str] = frozenset({"probe", "list_devices", "screenshot"})
+
+
+def _is_permanent_upload_error(exc: MeshOperationError) -> bool:
+    if exc.code in _PERMANENT_UPLOAD_ERROR_CODES:
+        return True
+    return exc.http_status in (400, 403, 404)
 
 
 def _compact_413_result(entry: _WorkerOpEntry) -> MeshJobResult:
@@ -2177,12 +2213,104 @@ def _deliver_completion(
 ) -> bool:
     """Deliver one durable completion via ``action='complete'`` until acked or superseded.
 
+    For completed ``run_step`` entries with ``artifact_upload_pending=True``, uploads the
+    locally cached CAS output artifact first with backoff on transient errors before
+    sending ``action='complete'``, preserving the completed build outcome across transient
+    network/console failures.
+
     Returns ``True`` if the entry was acknowledged (or superseded by a newer lease),
-    or ``False`` if ``stop_event`` interrupted delivery before acknowledgement.
+    or ``False`` if ``stop_event`` interrupted delivery or delivery was permanently abandoned.
     """
     delay = 1.0
-    reupload_attempted = False
+    reupload_confirmed = False
+    pending_is_repair = False
     while not stop_event.is_set():
+        raw_aid = entry.data.get("artifact_id")
+        if (
+            entry.artifact_upload_pending
+            and entry.op == "run_step"
+            and entry.result_ok is True
+            and isinstance(raw_aid, str)
+        ):
+            store = ArtifactStore(journal.paths)
+            if not store.verify(raw_aid):
+                msg = f"Cached build output artifact {raw_aid!r} is missing from worker CAS"
+                if once:
+                    raise FabricError(msg)
+                logger.error(
+                    "Cannot deliver %s: %s; marking delivery abandoned in local journal.",
+                    entry.op_id,
+                    msg,
+                )
+                journal.mark_delivery_abandoned(entry.op_id)
+                return False
+            try:
+                upload_worker_artifact(
+                    origin,
+                    key,
+                    session_id=entry.session_id,
+                    lease_generation=entry.lease_generation,
+                    op_id=entry.op_id,
+                    artifact_id=raw_aid,
+                    store=store,
+                )
+            except MeshWorkerRejected:
+                raise
+            except MeshLeaseSuperseded:
+                journal.mark_acked(entry.op_id)
+                return True
+            except MeshUploadRejected:
+                if once:
+                    raise
+                logger.error(
+                    "CAS artifact upload for %s permanently rejected with HTTP 413; preserving "
+                    "completed build in local journal and resuming lease polling.",
+                    entry.op_id,
+                )
+                journal.mark_delivery_abandoned(entry.op_id)
+                return False
+            except MeshOperationError as exc:
+                if _is_permanent_upload_error(exc):
+                    if once:
+                        raise
+                    logger.error(
+                        "CAS artifact upload for %s permanently rejected (%s: %s); marking "
+                        "delivery abandoned in local journal and resuming lease polling.",
+                        entry.op_id,
+                        exc.code,
+                        exc,
+                    )
+                    journal.mark_delivery_abandoned(entry.op_id)
+                    return False
+                if once:
+                    raise
+                logger.warning(
+                    "CAS artifact upload failed transiently for %s (%s). Retrying in %.0fs.",
+                    entry.op_id,
+                    exc,
+                    delay,
+                )
+                stop_event.wait(delay)
+                delay = min(delay * 2.0, _MAX_BACKOFF_SECONDS)
+                continue
+            except (FabricError, OSError) as exc:
+                if once:
+                    raise
+                logger.warning(
+                    "CAS artifact upload failed transiently for %s (%s). Retrying in %.0fs.",
+                    entry.op_id,
+                    exc,
+                    delay,
+                )
+                stop_event.wait(delay)
+                delay = min(delay * 2.0, _MAX_BACKOFF_SECONDS)
+                continue
+            journal.mark_artifact_uploaded(entry.op_id)
+            if pending_is_repair:
+                reupload_confirmed = True
+                pending_is_repair = False
+            delay = 1.0
+
         result = journal.build_completion_result(entry)
         payload = _build_complete_payload(entry, result)
         try:
@@ -2198,7 +2326,11 @@ def _deliver_completion(
             if not entry.compacted:
                 compact = _compact_413_result(entry)
                 entry = journal.record_finished(
-                    entry.op_id, result=compact, exec_ms=entry.exec_ms, compacted=True
+                    entry.op_id,
+                    result=compact,
+                    exec_ms=entry.exec_ms,
+                    compacted=True,
+                    artifact_upload_pending=entry.artifact_upload_pending,
                 )
                 continue
             if once:
@@ -2215,35 +2347,19 @@ def _deliver_completion(
             return False
         except MeshOperationError as exc:
             # If the broker evicted the prior op record and created a fresh one with no
-            # committed uploaded_artifact_id, re-upload the cached CAS output once to
-            # re-establish commitment before retrying completion!
-            raw_aid = entry.data.get("artifact_id")
+            # committed uploaded_artifact_id, schedule a CAS artifact upload through the
+            # same transient-retry upload path above before retrying completion.
             if (
-                not reupload_attempted
+                not reupload_confirmed
                 and exc.http_status == 400
                 and exc.code == "invalid_completion"
                 and entry.op == "run_step"
                 and entry.result_ok is True
                 and isinstance(raw_aid, str)
             ):
-                reupload_attempted = True
-                store = ArtifactStore(journal.paths)
-                if store.verify(raw_aid):
-                    try:
-                        upload_worker_artifact(
-                            origin,
-                            key,
-                            session_id=entry.session_id,
-                            lease_generation=entry.lease_generation,
-                            op_id=entry.op_id,
-                            artifact_id=raw_aid,
-                            store=store,
-                        )
-                        continue
-                    except (MeshWorkerRejected, MeshLeaseSuperseded):
-                        raise
-                    except (FabricError, OSError):
-                        pass
+                pending_is_repair = True
+                journal.mark_artifact_upload_pending(entry.op_id)
+                continue
             if exc.http_status == 400 and exc.code in _PERMANENT_COMPLETION_ERROR_CODES:
                 if once:
                     raise
@@ -2429,33 +2545,20 @@ def _execute_leased_with_journal(
             )
         if prior.state in ("completed", "failed"):
             # Replay exact stored result under the current job_id/session without calling driver!
-            # If the broker evicted the prior op record and re-dispatched a completed build with
-            # an output artifact, re-establish the CAS upload commitment before replaying complete.
+            # For completed builds with an output artifact, require CAS upload confirmation in
+            # _deliver_completion before sending action='complete' so broker eviction or transient
+            # upload errors never lose the completed build.
             prior_aid = prior.data.get("artifact_id")
-            if prior.op == "run_step" and prior.result_ok is True and isinstance(prior_aid, str):
-                replay_store = (
-                    ArtifactStore(paths) if paths is not None else ArtifactStore(journal.paths)
-                )
-                if replay_store.verify(prior_aid):
-                    try:
-                        upload_worker_artifact(
-                            origin,
-                            key,
-                            session_id=session_id,
-                            lease_generation=lease_generation,
-                            op_id=op_id,
-                            artifact_id=prior_aid,
-                            store=replay_store,
-                        )
-                    except (MeshWorkerRejected, MeshLeaseSuperseded):
-                        raise
-                    except (FabricError, OSError):
-                        pass
+            needs_upload = (
+                prior.op == "run_step" and prior.result_ok is True and isinstance(prior_aid, str)
+            )
             prior.job_id = job_id
             prior.session_id = session_id
             prior.lease_generation = lease_generation
             prior.acked = False
             prior.delivery_abandoned = False
+            if needs_upload:
+                prior.artifact_upload_pending = True
             journal._save()
             return prior, None
         # Prior state is "running" or "uncertain": never re-execute or stop device!
@@ -2485,6 +2588,7 @@ def _execute_leased_with_journal(
         lease_generation=lease_generation,
     )
 
+    effective_paths = paths if paths is not None else journal.paths
     started = time.monotonic()
     result, hb_exc = _run_with_heartbeat(
         origin=origin,
@@ -2499,17 +2603,25 @@ def _execute_leased_with_journal(
             work_dir=work_dir,
             node_id=node_id,
             labels=labels,
-            paths=paths,
+            paths=effective_paths,
             origin=origin,
             key=key,
             session_id=session_id,
             lease_generation=lease_generation,
             allow_remote_exec=allow_remote_exec,
             exec_root=exec_root,
+            defer_artifact_upload=True,
         ),
     )
     exec_ms = sanitize_optional_timing_ms((time.monotonic() - started) * 1000.0)
-    finished_entry = journal.record_finished(op_id, result=result, exec_ms=exec_ms)
+    raw_aid = result.data.get("artifact_id")
+    needs_upload = job_request.op == "run_step" and result.ok is True and isinstance(raw_aid, str)
+    finished_entry = journal.record_finished(
+        op_id,
+        result=result,
+        exec_ms=exec_ms,
+        artifact_upload_pending=needs_upload,
+    )
     return finished_entry, hb_exc
 
 

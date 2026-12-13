@@ -387,3 +387,39 @@ class TestCasSecurityRejection:
             assert leaked == []
         finally:
             os.chmod(ro_dir, 0o700)
+
+    def test_pack_and_unpack_emit_no_gc_unraisable_exceptions(self, tmp_path: Path) -> None:
+        import gc
+        import io
+        import sys
+
+        from simbox.fabric.cas_transfer import _BoundedDecompressedStream, _BoundedWriteStream
+
+        unraisables: list[object] = []
+        orig_hook = sys.unraisablehook
+        sys.unraisablehook = lambda args: unraisables.append(args)
+        try:
+            src_store = _make_store(tmp_path, "gc-src")
+            dst_store = _make_store(tmp_path, "gc-dst")
+            app = tmp_path / "GcTest.app"
+            app.mkdir()
+            (app / "Info.plist").write_text("<plist/>", encoding="utf-8")
+            m = src_store.put(app)
+            arc = tmp_path / "gc.tar.gz"
+            pack_artifact_archive(src_store, m.artifact_id, arc)
+            imported = unpack_and_import_artifact_archive(
+                arc, expected_artifact_id=m.artifact_id, store=dst_store
+            )
+            assert imported.artifact_id == m.artifact_id
+
+            # Directly exercise finalization after inner stream is already closed (Python 3.14 GC)
+            closed_buf = io.BytesIO()
+            w = _BoundedWriteStream(closed_buf, 1024)
+            r = _BoundedDecompressedStream(closed_buf, 1024)
+            closed_buf.close()
+            del w, r
+            gc.collect()
+        finally:
+            sys.unraisablehook = orig_hook
+
+        assert unraisables == []

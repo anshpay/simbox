@@ -16,10 +16,11 @@ import secrets
 import stat
 import tarfile
 import tempfile
+import tomllib
 import zlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, time
 from pathlib import Path
 from typing import Any
 
@@ -121,11 +122,18 @@ _CLI_SPACE_FLAG_RE = re.compile(
     r"(?:\"((?:\\.|[^\"\\\r\n])*)\"|'([^'\r\n]*)'|(\[REDACTED\]|[^\s\"'`,;})\]]+))"
 )
 _TOML_WS = r"(?:[ \t\r\n]|#[^\r\n]*)*"
+_TOML_STR_PAT = (
+    r'(?:"""(?:\\.|[^"\\]|"(?!""))*"""|'
+    r"'''(?:[^']|'(?!''))*'''|"
+    r'"(?:\\.|[^"\\\r\n])*"|'
+    r"'[^'\r\n]*')"
+)
 _STRING_ARRAY_VAL_PAT = (
-    rf"\[{_TOML_WS}(?:\"(?:\\.|[^\"\\\r\n])*\"|'[^'\r\n]*')"
-    rf"(?:{_TOML_WS},{_TOML_WS}(?:\"(?:\\.|[^\"\\\r\n])*\"|'[^'\r\n]*'))*"
+    rf"\[{_TOML_WS}{_TOML_STR_PAT}"
+    rf"(?:{_TOML_WS},{_TOML_WS}{_TOML_STR_PAT})*"
     rf"{_TOML_WS}(?:,{_TOML_WS})?\]"
 )
+_TOML_BARE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+\Z")
 _ASSIGN_KV_RE = re.compile(
     r"(?P<prefix>(?<![A-Za-z0-9_.-])(?:--)?(?:\"|')?)"
     r"(?P<key>[A-Za-z_][A-Za-z0-9_.-]{0,63})"
@@ -526,6 +534,114 @@ def redact_sensitive_data(value: Any, *, _depth: int = 0) -> Any:
     if isinstance(value, str):
         return redact_sensitive_text(value)
     return value
+
+
+def _format_toml_string(value: str) -> str:
+    return json.dumps(value, ensure_ascii=False).replace("\x7f", "\\u007f")
+
+
+def _format_toml_key(key: str) -> str:
+    if _TOML_BARE_KEY_RE.match(key):
+        return key
+    return _format_toml_string(key)
+
+
+def _sanitize_toml_keys(mapping: Mapping[str, Any]) -> list[tuple[str, Any]]:
+    used: set[str] = set()
+    items: list[tuple[str, Any]] = []
+    for raw_key in sorted(mapping, key=str):
+        key_str = str(raw_key)
+        clean_key = redact_sensitive_text(key_str)
+        if clean_key in used:
+            suffix = 1
+            while f"{clean_key}-{suffix}" in used:
+                suffix += 1
+            clean_key = f"{clean_key}-{suffix}"
+        used.add(clean_key)
+        items.append((clean_key, mapping[raw_key]))
+    return items
+
+
+def _format_toml_value(value: Any, *, _depth: int = 0) -> str:
+    if _depth > _MAX_REDACT_DEPTH:
+        raise FabricError(f"TOML value exceeds maximum nesting depth of {_MAX_REDACT_DEPTH}")
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if math.isnan(value):
+            return "nan"
+        if math.isinf(value):
+            return "inf" if value > 0 else "-inf"
+        return repr(value)
+    if isinstance(value, str):
+        return _format_toml_string(value)
+    if isinstance(value, datetime):
+        return value.isoformat().replace("+00:00", "Z")
+    if isinstance(value, date):
+        return value.isoformat()
+    if isinstance(value, time):
+        return value.isoformat()
+    if isinstance(value, list):
+        inner = ", ".join(_format_toml_value(item, _depth=_depth + 1) for item in value)
+        return f"[{inner}]"
+    if isinstance(value, Mapping):
+        entries = _sanitize_toml_keys(value)
+        if not entries:
+            return "{}"
+        inner = ", ".join(
+            f"{_format_toml_key(k)} = {_format_toml_value(v, _depth=_depth + 1)}"
+            for k, v in entries
+        )
+        return f"{{ {inner} }}"
+    raise FabricError(f"Unsupported TOML value type for serialization: {type(value).__name__}")
+
+
+def _dump_redacted_toml(mapping: Mapping[str, Any]) -> str:
+    """Deterministically serialize a redacted TOML document mapping to valid TOML 1.0."""
+    lines: list[str] = []
+
+    def _emit_table(table: Mapping[str, Any], prefix: tuple[str, ...], depth: int) -> None:
+        if depth > _MAX_REDACT_DEPTH:
+            raise FabricError(f"TOML table exceeds maximum nesting depth of {_MAX_REDACT_DEPTH}")
+        entries = _sanitize_toml_keys(table)
+        scalars: list[tuple[str, Any]] = []
+        subtables: list[tuple[str, Mapping[str, Any]]] = []
+        for k, v in entries:
+            if isinstance(v, Mapping):
+                subtables.append((k, v))
+            else:
+                scalars.append((k, v))
+        if prefix and (scalars or not subtables):
+            if lines:
+                lines.append("")
+            header = ".".join(_format_toml_key(part) for part in prefix)
+            lines.append(f"[{header}]")
+        for k, v in scalars:
+            lines.append(f"{_format_toml_key(k)} = {_format_toml_value(v, _depth=depth + 1)}")
+        for k, sub in subtables:
+            _emit_table(sub, (*prefix, k), depth + 1)
+
+    _emit_table(mapping, (), 0)
+    return ("\n".join(lines) + "\n") if lines else ""
+
+
+def _redact_spec_toml_text(spec_toml_text: str) -> str:
+    """Parse, structurally redact, and re-serialize TOML spec text, failing closed if invalid."""
+    try:
+        parsed = tomllib.loads(spec_toml_text)
+    except tomllib.TOMLDecodeError as exc:
+        raise FabricError(f"spec_toml_text is not valid TOML: {exc}") from exc
+    redacted = redact_sensitive_data(parsed)
+    if not isinstance(redacted, Mapping):
+        raise FabricError("Redacted spec_toml_text root must be a TOML table")
+    emitted = _dump_redacted_toml(redacted)
+    try:
+        tomllib.loads(emitted)
+    except tomllib.TOMLDecodeError as exc:
+        raise FabricError(f"Redacted spec_toml_text failed TOML validation: {exc}") from exc
+    return emitted
 
 
 def _has_disallowed_multiline_control_chars(value: str) -> bool:
@@ -1702,7 +1818,7 @@ def create_simtrace(
             )
         if "\x00" in spec_toml_text or has_surrogates(spec_toml_text):
             raise FabricError("spec_toml_text must not contain NUL or surrogate characters")
-        redacted_spec = redact_sensitive_text(spec_toml_text)
+        redacted_spec = _redact_spec_toml_text(spec_toml_text)
         spec_bytes = redacted_spec.encode("utf-8")
         spec_member = "spec/simbox.toml"
         spec_sha256 = hashlib.sha256(spec_bytes).hexdigest()
@@ -1938,6 +2054,13 @@ class _BoundedStream(io.BufferedIOBase):
     def read1(self, size: int = -1) -> bytes:
         return self.read(size)
 
+    def flush(self) -> None:
+        return None
+
+    def close(self) -> None:
+        if not self.closed:
+            super().close()
+
 
 def _open_staged_member_file(stage_dir: Path, rel_path: str) -> int:
     parts = rel_path.split("/")
@@ -2009,11 +2132,13 @@ def _stream_verify_simtrace(
 
         with os.fdopen(fd, "rb") as raw_fh:
             fd = -1
-            bounded_wire = _BoundedStream(raw_fh, wire_limit, label="wire archive")
-            with gzip.GzipFile(fileobj=bounded_wire, mode="rb") as gz_fh:
-                bounded_decomp = _BoundedStream(
+            with (
+                _BoundedStream(raw_fh, wire_limit, label="wire archive") as bounded_wire,
+                gzip.GzipFile(fileobj=bounded_wire, mode="rb") as gz_fh,
+                _BoundedStream(
                     gz_fh, decompressed_stream_limit, label="decompressed stream"
-                )
+                ) as bounded_decomp,
+            ):
                 with tarfile.open(fileobj=bounded_decomp, mode="r|") as tf:
                     while True:
                         member = tf.next()
