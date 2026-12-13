@@ -815,6 +815,7 @@ class MacTartVmDriver:
         self._last_boot_op_id: str | None = None
         self._active_boot_transitions: dict[str, dict[str, Any]] = {}
         self._completed_boot_transitions: dict[str, dict[str, Any]] = {}
+        self._unreaped_procs: list[subprocess.Popen[bytes]] = []
 
     @property
     def node_id(self) -> str:
@@ -957,8 +958,7 @@ class MacTartVmDriver:
                 hint="Set TART_HOME to a valid, expandable directory path and retry.",
             ) from exc
 
-    def _resolved_tart_home(self) -> Path:
-        raw = self._raw_tart_home
+    def _resolve_tart_home_from_expanded(self, raw: Path, expanded: Path) -> Path:
         raw_str = str(raw)
         if not raw_str or has_control_chars(raw_str) or has_surrogates(raw_str):
             raise FabricError(
@@ -967,7 +967,6 @@ class MacTartVmDriver:
                 hint="Set TART_HOME to a valid directory path without control characters.",
             )
         try:
-            expanded = raw.expanduser()
             try:
                 st = os.stat(expanded)
             except FileNotFoundError:
@@ -993,6 +992,57 @@ class MacTartVmDriver:
                 hint="Set TART_HOME to a valid directory path without control characters.",
             )
         return resolved
+
+    def _resolved_tart_home(self) -> Path:
+        raw = self._raw_tart_home
+        raw_str = str(raw)
+        if not raw_str or has_control_chars(raw_str) or has_surrogates(raw_str):
+            raise FabricError(
+                f"Invalid Tart store TART_HOME {raw!r}: path contains control characters "
+                "or surrogates",
+                hint="Set TART_HOME to a valid directory path without control characters.",
+            )
+        expanded = self._expanded_tart_home()
+        return self._resolve_tart_home_from_expanded(raw, expanded)
+
+    def _capture_ensure_store_context(
+        self,
+    ) -> tuple[Path, tuple[int, int] | None, Path | None]:
+        """Capture one pinned store context ``(resolved, fs_id, broken_root_symlink)``."""
+        raw = self._raw_tart_home
+        raw_str = str(raw)
+        if not raw_str or has_control_chars(raw_str) or has_surrogates(raw_str):
+            raise FabricError(
+                f"Invalid Tart store TART_HOME {raw!r}: path contains control characters "
+                "or surrogates",
+                hint="Set TART_HOME to a valid directory path without control characters.",
+            )
+        expanded = self._expanded_tart_home()
+        broken_root_symlink = (
+            expanded
+            if os.path.lexists(expanded) and expanded.is_symlink() and not expanded.exists()
+            else None
+        )
+        resolved = self._resolve_tart_home_from_expanded(raw, expanded)
+        fs_id = self._inspect_admitted_store_fs_identity(resolved)
+        return resolved, fs_id, broken_root_symlink
+
+    @staticmethod
+    def _verify_ensure_store_available(
+        tart_home: Path,
+        expected_fs_id: tuple[int, int] | None,
+    ) -> None:
+        """Fail closed with :class:`FabricError` if the captured ensure store vanished/swapped."""
+        if expected_fs_id is None:
+            return
+        try:
+            MacTartVmDriver._verify_admitted_store_available(tart_home, expected_fs_id)
+        except _TartBootFailure as exc:
+            raise FabricError(
+                f"Captured Tart store {tart_home} changed or became unavailable during ensure "
+                f"({exc}); aborting without writing to a different store",
+                hint="Stabilize TART_HOME and retry ensure_device().",
+            ) from exc
 
     @staticmethod
     def _inspect_admitted_store_fs_identity(tart_home: Path) -> tuple[int, int] | None:
@@ -1079,25 +1129,38 @@ class MacTartVmDriver:
     def _vm_meta_root_dir(self) -> Path:
         return self.paths.home / "fabric" / "tart-vm-meta"
 
+    def _vm_meta_dir_for_store(self, tart_home: Path | None = None) -> Path:
+        resolved = self._resolved_tart_home() if tart_home is None else tart_home
+        return self._vm_meta_root_dir / _tart_store_key_for_path(str(resolved))
+
+    def _vm_staging_dir_for_store(self, tart_home: Path | None = None) -> Path:
+        return self._vm_meta_dir_for_store(tart_home) / "staging"
+
     @property
     def _vm_meta_dir(self) -> Path:
-        return self._vm_meta_root_dir / self._tart_store_key()
+        return self._vm_meta_dir_for_store(None)
 
     @property
     def _vm_staging_dir(self) -> Path:
-        return self._vm_meta_dir / "staging"
+        return self._vm_staging_dir_for_store(None)
 
-    def _vm_staging_dir_for(self, vm_name: str) -> Path:
+    def _vm_staging_dir_for(self, vm_name: str, *, tart_home: Path | None = None) -> Path:
         clean_name = validate_driver_device_name(vm_name)
-        return self._vm_staging_dir / clean_name
+        return self._vm_staging_dir_for_store(tart_home) / clean_name
 
-    def _vm_meta_record_path(self, vm_name: str) -> Path:
+    def _vm_meta_record_path(self, vm_name: str, *, tart_home: Path | None = None) -> Path:
         clean_name = validate_driver_device_name(vm_name)
-        return self._vm_meta_dir / f"{clean_name}.json"
+        return self._vm_meta_dir_for_store(tart_home) / f"{clean_name}.json"
 
-    def _vm_staging_record_path(self, vm_name: str, staging_name: str) -> Path:
+    def _vm_staging_record_path(
+        self,
+        vm_name: str,
+        staging_name: str,
+        *,
+        tart_home: Path | None = None,
+    ) -> Path:
         clean_stage = validate_driver_device_name(staging_name)
-        return self._vm_staging_dir_for(vm_name) / f"{clean_stage}.json"
+        return self._vm_staging_dir_for(vm_name, tart_home=tart_home) / f"{clean_stage}.json"
 
     def _tart_subprocess_env(self, *, tart_home: Path | None = None) -> dict[str, str]:
         """Build child environment pinning ``TART_HOME`` to ``tart_home`` or this driver's store."""
@@ -1318,6 +1381,7 @@ class MacTartVmDriver:
         and ``mutated`` is True if stale or duplicate entries were normalized.
         Caller MUST hold :meth:`_sla_lock`.
         """
+        self._reap_finished_children()
         ledger_path = self._sla_ledger_path
         if not os.path.lexists(ledger_path):
             return {}, [], False
@@ -1433,6 +1497,33 @@ class MacTartVmDriver:
                     f"reservation {key!r}",
                     hint=f"Inspect or remove {ledger_path} when no Tart VM boots are in flight.",
                 )
+            raw_child_pid = entry.get("child_pid")
+            entry_child_pid: int | None
+            if raw_child_pid is None:
+                entry_child_pid = None
+            elif (
+                not isinstance(raw_child_pid, bool)
+                and isinstance(raw_child_pid, int)
+                and raw_child_pid > 0
+            ):
+                entry_child_pid = raw_child_pid
+            else:
+                raise FabricError(
+                    f"Corrupt Tart SLA ledger {ledger_path}: invalid 'child_pid' in "
+                    f"reservation {key!r}",
+                    hint=f"Inspect or remove {ledger_path} when no Tart VM boots are in flight.",
+                )
+            raw_cleanup_interrupted = entry.get("cleanup_interrupted")
+            if raw_cleanup_interrupted is None:
+                entry_cleanup_interrupted = False
+            elif isinstance(raw_cleanup_interrupted, bool):
+                entry_cleanup_interrupted = raw_cleanup_interrupted
+            else:
+                raise FabricError(
+                    f"Corrupt Tart SLA ledger {ledger_path}: invalid 'cleanup_interrupted' in "
+                    f"reservation {key!r}",
+                    hint=f"Inspect or remove {ledger_path} when no Tart VM boots are in flight.",
+                )
             raw_pid = entry.get("pid")
             raw_expires = entry.get("expires_at")
             raw_token = entry.get("token")
@@ -1451,7 +1542,19 @@ class MacTartVmDriver:
             if not math.isfinite(expires_at) or expires_at <= now:
                 mutated = True
                 continue
-            if not _is_pid_alive(raw_pid):
+            owner_alive = _is_pid_alive(raw_pid)
+            child_alive = entry_child_pid is not None and _is_pid_alive(entry_child_pid)
+            if entry_cleanup_interrupted:
+                # Interrupted/uncertain rollback: retain ONLY while the detached child is alive
+                # (or while owner is alive when no child_pid was recorded), so a long-lived
+                # caller recovers immediately once `child_pid` exits.
+                keep_alive = child_alive if entry_child_pid is not None else owner_alive
+            else:
+                # Normal startup reservation: keep alive while EITHER owner Simbox PID OR its
+                # detached `tart run` child PID is alive so a crashed owner cannot drop a slot
+                # while its VM is still starting.
+                keep_alive = owner_alive or child_alive
+            if not keep_alive:
                 mutated = True
                 continue
             token = raw_token if isinstance(raw_token, str) else ""
@@ -1485,15 +1588,24 @@ class MacTartVmDriver:
                 if entry_fs_id is not None:
                     norm_entry["store_dev"] = entry_fs_id[0]
                     norm_entry["store_ino"] = entry_fs_id[1]
+                if entry_child_pid is not None:
+                    norm_entry["child_pid"] = entry_child_pid
+                if entry_cleanup_interrupted:
+                    norm_entry["cleanup_interrupted"] = True
                 active[norm_key] = norm_entry
             else:
-                active[key] = {
+                legacy_norm: dict[str, Any] = {
                     "vm_name": entry_vm_name,
                     "pid": raw_pid,
                     "token": token,
                     "acquired_at": acquired_at,
                     "expires_at": expires_at,
                 }
+                if entry_child_pid is not None:
+                    legacy_norm["child_pid"] = entry_child_pid
+                if entry_cleanup_interrupted:
+                    legacy_norm["cleanup_interrupted"] = True
+                active[key] = legacy_norm
 
         return active, known_stores, mutated
 
@@ -1683,15 +1795,21 @@ class MacTartVmDriver:
             return None
         return self._read_vm_instance_identity_at_dir(vm_dir)
 
-    def _load_vm_meta_record(self, vm_name: str) -> dict[str, Any] | None:
+    def _load_vm_meta_record(
+        self,
+        vm_name: str,
+        *,
+        tart_home: Path | None = None,
+    ) -> dict[str, Any] | None:
         """Read one store-scoped per-VM provenance record."""
         clean_name = validate_driver_device_name(vm_name)
+        resolved_home = self._resolved_tart_home() if tart_home is None else tart_home
         meta_root = self._vm_meta_root_dir
         if not os.path.lexists(meta_root):
             return None
         if meta_root.is_symlink() or not meta_root.is_dir():
             raise FabricError(f"Refusing symlinked or non-directory Tart VM metadata: {meta_root}")
-        meta_dir = self._vm_meta_dir
+        meta_dir = self._vm_meta_dir_for_store(resolved_home)
         if not os.path.lexists(meta_dir):
             return None
         if meta_dir.is_symlink() or not meta_dir.is_dir():
@@ -1731,7 +1849,7 @@ class MacTartVmDriver:
             )
         if doc.get("vm_name") != clean_name:
             raise FabricError(f"Corrupt Tart VM metadata {record_path}: vm_name mismatch")
-        expected_store = str(self._resolved_tart_home())
+        expected_store = str(resolved_home)
         if doc.get("tart_home") != expected_store:
             raise FabricError(f"Corrupt Tart VM metadata {record_path}: tart_home mismatch")
         raw_source = doc.get("source")
@@ -1763,13 +1881,21 @@ class MacTartVmDriver:
             "cloned_at": cloned_at,
         }
 
-    def _save_vm_meta_record(self, vm_name: str, record: Mapping[str, Any]) -> None:
+    def _save_vm_meta_record(
+        self,
+        vm_name: str,
+        record: Mapping[str, Any],
+        *,
+        tart_home: Path | None = None,
+    ) -> None:
         """Atomically persist one store-scoped per-VM record (``0o600`` + ``fsync_dir``)."""
         clean_name = validate_driver_device_name(vm_name)
+        resolved_home = self._resolved_tart_home() if tart_home is None else tart_home
+        meta_dir = self._vm_meta_dir_for_store(resolved_home)
         _ensure_private_directory(self.paths.home / "fabric")
         _ensure_private_directory(self._vm_meta_root_dir)
-        _ensure_private_directory(self._vm_meta_dir)
-        record_path = self._vm_meta_dir / f"{clean_name}.json"
+        _ensure_private_directory(meta_dir)
+        record_path = meta_dir / f"{clean_name}.json"
         if os.path.lexists(record_path) and record_path.is_symlink():
             raise FabricError(f"Refusing symlinked Tart VM metadata file: {record_path}")
         encoded = _serialize_bounded_json(
@@ -1783,15 +1909,16 @@ class MacTartVmDriver:
         except OSError as exc:
             raise FabricError(f"Failed to persist Tart VM metadata {record_path}: {exc}") from exc
 
-    def _remove_vm_meta_record(self, vm_name: str) -> None:
+    def _remove_vm_meta_record(self, vm_name: str, *, tart_home: Path | None = None) -> None:
         """Remove a single store-scoped per-VM provenance record without following symlinks."""
+        resolved_home = self._resolved_tart_home() if tart_home is None else tart_home
         meta_root = self._vm_meta_root_dir
         if not os.path.lexists(meta_root) or meta_root.is_symlink() or not meta_root.is_dir():
             return
-        meta_dir = self._vm_meta_dir
+        meta_dir = self._vm_meta_dir_for_store(resolved_home)
         if not os.path.lexists(meta_dir) or meta_dir.is_symlink() or not meta_dir.is_dir():
             return
-        record_path = self._vm_meta_record_path(vm_name)
+        record_path = self._vm_meta_record_path(vm_name, tart_home=resolved_home)
         if not os.path.lexists(record_path) or record_path.is_symlink():
             return
         try:
@@ -1806,6 +1933,7 @@ class MacTartVmDriver:
         record_path: Path,
         *,
         expected_vm_name: str | None = None,
+        tart_home: Path | None = None,
     ) -> dict[str, Any] | None:
         """Read and validate one destination-scoped per-transaction staging journal."""
         if not os.path.lexists(record_path):
@@ -1853,7 +1981,8 @@ class MacTartVmDriver:
                 f"Corrupt Tart VM staging record {record_path}: vm_name mismatch "
                 f"(expected {expected_vm_name!r}, got {clean_vm_name!r})"
             )
-        expected_store = str(self._resolved_tart_home())
+        resolved_home = self._resolved_tart_home() if tart_home is None else tart_home
+        expected_store = str(resolved_home)
         if doc.get("tart_home") != expected_store:
             raise FabricError(f"Corrupt Tart VM staging record {record_path}: tart_home mismatch")
         raw_staging = doc.get("staging_name")
@@ -1929,27 +2058,33 @@ class MacTartVmDriver:
             "created_at": created_at,
         }
 
-    def _find_vm_staging_records(self, vm_name: str) -> list[dict[str, Any]]:
+    def _find_vm_staging_records(
+        self,
+        vm_name: str,
+        *,
+        tart_home: Path | None = None,
+    ) -> list[dict[str, Any]]:
         """List destination-scoped staging journals strictly under ``staging/<vm_name>/``."""
         clean_name = validate_driver_device_name(vm_name)
+        resolved_home = self._resolved_tart_home() if tart_home is None else tart_home
         meta_root = self._vm_meta_root_dir
         if not os.path.lexists(meta_root):
             return []
         if meta_root.is_symlink() or not meta_root.is_dir():
             raise FabricError(f"Refusing symlinked or non-directory Tart VM metadata: {meta_root}")
-        meta_dir = self._vm_meta_dir
+        meta_dir = self._vm_meta_dir_for_store(resolved_home)
         if not os.path.lexists(meta_dir):
             return []
         if meta_dir.is_symlink() or not meta_dir.is_dir():
             raise FabricError(f"Refusing symlinked or non-directory Tart VM metadata: {meta_dir}")
-        staging_dir = self._vm_staging_dir
+        staging_dir = self._vm_staging_dir_for_store(resolved_home)
         if not os.path.lexists(staging_dir):
             return []
         if staging_dir.is_symlink() or not staging_dir.is_dir():
             raise FabricError(
                 f"Refusing symlinked or non-directory Tart VM staging dir: {staging_dir}"
             )
-        vm_staging_dir = self._vm_staging_dir_for(clean_name)
+        vm_staging_dir = self._vm_staging_dir_for(clean_name, tart_home=resolved_home)
         if not os.path.lexists(vm_staging_dir):
             return []
         if vm_staging_dir.is_symlink() or not vm_staging_dir.is_dir():
@@ -1966,7 +2101,11 @@ class MacTartVmDriver:
         for entry in entries:
             if entry.suffix != ".json":
                 continue
-            rec = self._parse_vm_staging_record(entry, expected_vm_name=clean_name)
+            rec = self._parse_vm_staging_record(
+                entry,
+                expected_vm_name=clean_name,
+                tart_home=resolved_home,
+            )
             if rec is not None:
                 matches.append(rec)
         return matches
@@ -1976,15 +2115,20 @@ class MacTartVmDriver:
         vm_name: str,
         staging_name: str,
         record: Mapping[str, Any],
+        *,
+        tart_home: Path | None = None,
     ) -> None:
         """Atomically persist one destination-scoped staging journal (``0o600`` + ``fsync_dir``)."""
         clean_name = validate_driver_device_name(vm_name)
         clean_stage = validate_driver_device_name(staging_name)
+        resolved_home = self._resolved_tart_home() if tart_home is None else tart_home
+        meta_dir = self._vm_meta_dir_for_store(resolved_home)
+        staging_dir = self._vm_staging_dir_for_store(resolved_home)
         _ensure_private_directory(self.paths.home / "fabric")
         _ensure_private_directory(self._vm_meta_root_dir)
-        _ensure_private_directory(self._vm_meta_dir)
-        _ensure_private_directory(self._vm_staging_dir)
-        vm_staging_dir = self._vm_staging_dir_for(clean_name)
+        _ensure_private_directory(meta_dir)
+        _ensure_private_directory(staging_dir)
+        vm_staging_dir = self._vm_staging_dir_for(clean_name, tart_home=resolved_home)
         _ensure_private_directory(vm_staging_dir)
         record_path = vm_staging_dir / f"{clean_stage}.json"
         if os.path.lexists(record_path) and record_path.is_symlink():
@@ -1997,31 +2141,42 @@ class MacTartVmDriver:
         try:
             atomic_write_bytes(record_path, encoded, mode=0o600)
             _fsync_dir_strict(record_path.parent)
-            _fsync_dir_strict(self._vm_staging_dir)
+            _fsync_dir_strict(staging_dir)
         except OSError as exc:
             raise FabricError(
                 f"Failed to persist Tart VM staging record {record_path}: {exc}"
             ) from exc
 
-    def _remove_vm_staging_record(self, vm_name: str, staging_name: str) -> None:
+    def _remove_vm_staging_record(
+        self,
+        vm_name: str,
+        staging_name: str,
+        *,
+        tart_home: Path | None = None,
+    ) -> None:
         """Remove one destination-scoped staging journal safely without following symlinks."""
+        resolved_home = self._resolved_tart_home() if tart_home is None else tart_home
         meta_root = self._vm_meta_root_dir
         if not os.path.lexists(meta_root) or meta_root.is_symlink() or not meta_root.is_dir():
             return
-        meta_dir = self._vm_meta_dir
+        meta_dir = self._vm_meta_dir_for_store(resolved_home)
         if not os.path.lexists(meta_dir) or meta_dir.is_symlink() or not meta_dir.is_dir():
             return
-        staging_dir = self._vm_staging_dir
+        staging_dir = self._vm_staging_dir_for_store(resolved_home)
         if not os.path.lexists(staging_dir) or staging_dir.is_symlink() or not staging_dir.is_dir():
             return
-        vm_staging_dir = self._vm_staging_dir_for(vm_name)
+        vm_staging_dir = self._vm_staging_dir_for(vm_name, tart_home=resolved_home)
         if (
             not os.path.lexists(vm_staging_dir)
             or vm_staging_dir.is_symlink()
             or not vm_staging_dir.is_dir()
         ):
             return
-        record_path = self._vm_staging_record_path(vm_name, staging_name)
+        record_path = self._vm_staging_record_path(
+            vm_name,
+            staging_name,
+            tart_home=resolved_home,
+        )
         if not os.path.lexists(record_path) or record_path.is_symlink():
             return
         try:
@@ -2130,6 +2285,8 @@ class MacTartVmDriver:
         staging_record: Mapping[str, Any] | None = None,
         resumed_commit_scope: str | None = None,
         resumed_commit_slot: str | None = None,
+        tart_home: Path | None = None,
+        expected_store_fs_id: tuple[int, int] | None = None,
     ) -> tuple[str, str]:
         """Identity-verified, crash-recoverable, atomic no-replace publication of a staged VM.
 
@@ -2147,8 +2304,12 @@ class MacTartVmDriver:
            using :func:`try_rename_noreplace` (restoring to ``<staging_name>`` or retaining
            the journaled holding slot on failure), then runs a post-publish identity check.
         """
-        tart_home = self._resolved_tart_home()
-        vms_dir = tart_home / "vms"
+        pinned_home = self._resolved_tart_home() if tart_home is None else tart_home
+        try:
+            self._verify_ensure_store_available(pinned_home, expected_store_fs_id)
+        except FabricError as exc:
+            return "publish_failed", str(exc)
+        vms_dir = pinned_home / "vms"
         try:
             vms_st = os.stat(vms_dir)
         except OSError as exc:
@@ -2165,11 +2326,16 @@ class MacTartVmDriver:
             updated = dict(staging_record)
             updated["commit_scope"] = scope
             updated["commit_slot"] = slot
-            self._save_vm_staging_record(clean_name, staging_name, updated)
+            self._save_vm_staging_record(
+                clean_name,
+                staging_name,
+                updated,
+                tart_home=pinned_home,
+            )
 
         if resumed_commit_scope is not None or resumed_commit_slot is not None:
             resolved_commit, holding_unsafe = self._resolve_commit_slot_path(
-                tart_home, vms_dir, resumed_commit_scope, resumed_commit_slot
+                pinned_home, vms_dir, resumed_commit_scope, resumed_commit_slot
             )
             if holding_unsafe or resolved_commit is None:
                 return (
@@ -2265,7 +2431,7 @@ class MacTartVmDriver:
 
             try:
                 commit_root, commit_scope = self._prepare_commit_holding_root(
-                    tart_home, vms_dir, vms_st.st_dev
+                    pinned_home, vms_dir, vms_st.st_dev
                 )
             except FabricError as exc:
                 return "publish_failed", str(exc)
@@ -2457,16 +2623,21 @@ class MacTartVmDriver:
             )
         return "ok", ""
 
-    def _prune_absent_vm_meta(self, live_names: set[str]) -> None:
-        """Remove provenance/staging records for VMs absent from the effective ``TART_HOME``."""
+    def _prune_absent_vm_meta(
+        self,
+        live_names: set[str],
+        *,
+        tart_home: Path | None = None,
+    ) -> None:
+        """Remove provenance/staging records for VMs absent from the pinned ``TART_HOME``."""
+        resolved_home = self._resolved_tart_home() if tart_home is None else tart_home
         meta_root = self._vm_meta_root_dir
         if not os.path.lexists(meta_root) or meta_root.is_symlink() or not meta_root.is_dir():
             return
-        meta_dir = self._vm_meta_dir
+        meta_dir = self._vm_meta_dir_for_store(resolved_home)
         if not os.path.lexists(meta_dir) or meta_dir.is_symlink() or not meta_dir.is_dir():
             return
-        tart_home = self._resolved_tart_home()
-        vms_dir = tart_home / "vms"
+        vms_dir = resolved_home / "vms"
         removed_any = False
         try:
             entries = list(meta_dir.iterdir())
@@ -2486,7 +2657,7 @@ class MacTartVmDriver:
             with contextlib.suppress(OSError):
                 fsync_dir(meta_dir)
 
-        staging_dir = self._vm_staging_dir
+        staging_dir = self._vm_staging_dir_for_store(resolved_home)
         if not os.path.lexists(staging_dir) or staging_dir.is_symlink() or not staging_dir.is_dir():
             return
         removed_staging_parent = False
@@ -2535,7 +2706,7 @@ class MacTartVmDriver:
                 holding_present: bool | None = False
                 if raw_commit_scope is not None or raw_commit_slot is not None:
                     holding_path, holding_unsafe = self._resolve_commit_slot_path(
-                        tart_home, vms_dir, raw_commit_scope, raw_commit_slot
+                        resolved_home, vms_dir, raw_commit_scope, raw_commit_slot
                     )
                     if holding_unsafe or holding_path is None:
                         continue
@@ -2594,22 +2765,48 @@ class MacTartVmDriver:
         clean_name: str,
         source: str,
         started: float,
+        tart_home: Path | None = None,
+        broken_root_symlink: Path | None = None,
     ) -> DriverActionResult | None:
         """Verify free disk space on Tart's OCI staging, cache, and VM destination volumes."""
-        tart_home = self._expanded_tart_home()
-        candidate_dirs = (
-            tart_home / "tmp",
-            tart_home / "cache" / "OCIs",
-            tart_home / "cache",
-            tart_home / "vms",
-        )
-        checked_paths: set[Path] = set()
         hint = (
             f"Free disk space, run 'tart prune' to evict cached images, or set TART_HOME on a "
             f"volume with at least {self._min_oci_clone_free_bytes / (1024**3):.1f} GiB free."
         )
+        if broken_root_symlink is not None:
+            return DriverActionResult(
+                ok=False,
+                backend=self.backend,
+                node_id=self._node_id,
+                action="ensure-device",
+                device=clean_name,
+                detail=sanitize_detail(
+                    f"Cannot check disk space for Tart storage path {broken_root_symlink}: "
+                    f"broken symlink. {hint}"
+                ),
+                duration_ms=self._duration_ms(started),
+                data={
+                    "action": "disk_space_check_failed",
+                    "created": False,
+                    "device_id": clean_name,
+                    "source": source,
+                    "path": str(broken_root_symlink),
+                    "required_bytes": self._min_oci_clone_free_bytes,
+                    "lifecycle_transition": "noop",
+                    "prior_state": "absent",
+                    "state": "absent",
+                },
+            )
+        pinned_home = self._expanded_tart_home() if tart_home is None else tart_home
+        candidate_dirs = (
+            pinned_home / "tmp",
+            pinned_home / "cache" / "OCIs",
+            pinned_home / "cache",
+            pinned_home / "vms",
+        )
+        checked_paths: set[Path] = set()
         for target_dir in candidate_dirs:
-            probe = target_dir.expanduser()
+            probe = target_dir if tart_home is not None else target_dir.expanduser()
             # Walk up to the nearest existing ancestor, rejecting any broken symlink along
             # the way rather than silently checking the parent filesystem instead.
             while not probe.exists():
@@ -2781,6 +2978,174 @@ class MacTartVmDriver:
                 mutated = True
             if mutated:
                 self._save_sla_ledger(active, known_stores=known_stores)
+
+    def _update_sla_reservation_state(
+        self,
+        vm_name: str,
+        *,
+        expected_token: str,
+        tart_home: Path,
+        store_fs_id: tuple[int, int] | None,
+        child_pid: int | None = None,
+        cleanup_interrupted: bool | None = None,
+        lock_timeout: float | None = None,
+    ) -> None:
+        """Update ``child_pid`` / ``cleanup_interrupted`` ONLY on our own reservation token."""
+        if not expected_token:
+            return
+        pinned_store = str(tart_home)
+        pinned_fs_id = (
+            store_fs_id if store_fs_id is not None else _stat_store_fs_identity(tart_home)
+        )
+        with self._sla_lock(timeout=lock_timeout):
+            now = time.time()
+            active, known_stores, mutated = self._load_and_reconcile_sla_ledger(now=now)
+            matched_key = self._find_sla_reservation_key(
+                active,
+                store=pinned_store,
+                vm_name=vm_name,
+                store_fs_id=pinned_fs_id,
+                expected_token=expected_token,
+            )
+            if matched_key is not None:
+                entry = active[matched_key]
+                if isinstance(child_pid, int) and not isinstance(child_pid, bool) and child_pid > 0:
+                    entry["child_pid"] = child_pid
+                    mutated = True
+                if cleanup_interrupted is not None:
+                    if cleanup_interrupted:
+                        entry["cleanup_interrupted"] = True
+                    else:
+                        entry.pop("cleanup_interrupted", None)
+                    mutated = True
+            if mutated:
+                self._save_sla_ledger(active, known_stores=known_stores)
+
+    def _record_boot_child_pid(
+        self,
+        *,
+        vm_name: str,
+        proc: subprocess.Popen[bytes],
+        reservation_held: bool,
+        reservation_token: str | None,
+        tart_home: Path,
+        store_fs_id: tuple[int, int] | None,
+        deadline: float,
+    ) -> None:
+        """Best-effort record detached ``tart run`` child PID on our reservation."""
+        raw_child_pid = getattr(proc, "pid", None)
+        rem_for_pid = deadline - time.monotonic()
+        if (
+            not reservation_held
+            or reservation_token is None
+            or not isinstance(raw_child_pid, int)
+            or isinstance(raw_child_pid, bool)
+            or raw_child_pid <= 0
+            or rem_for_pid <= 0.0
+        ):
+            return
+        with contextlib.suppress(FabricError, OSError):
+            self._update_sla_reservation_state(
+                vm_name,
+                expected_token=reservation_token,
+                tart_home=tart_home,
+                store_fs_id=store_fs_id,
+                child_pid=raw_child_pid,
+                lock_timeout=min(self._sla_lock_timeout, rem_for_pid),
+            )
+
+    def _finalize_failed_boot_reservation(
+        self,
+        *,
+        tart_bin: str,
+        vm_name: str,
+        proc: subprocess.Popen[bytes] | None,
+        spawned: bool,
+        cleanup_ok: bool | None,
+        reservation_token: str,
+        admitted_tart_home: Path,
+        admitted_store_fs_id: tuple[int, int] | None,
+    ) -> None:
+        """Interruption-safe finalization of our SLA reservation after failed/interrupted boot.
+
+        - If ``tart run`` was never spawned OR cleanup positively succeeded: releases ONLY
+          ``reservation_token`` for ``admitted_tart_home``.
+        - If ``tart run`` was spawned and cleanup failed or was interrupted (e.g. by a second
+          ``KeyboardInterrupt``):
+          - If child exit is confirmed (``proc.poll() is not None``) AND live inventory on
+            ``admitted_tart_home`` confirms the VM is not running, releases ONLY
+            ``reservation_token``.
+          - Otherwise retains the reservation marked ``cleanup_interrupted=True`` with
+            ``child_pid`` so no replacement can violate the 2-VM SLA while the child may still
+            be running, yet a long-lived caller recovers automatically as soon as ``child_pid``
+            exits.
+        """
+        if not spawned or cleanup_ok is True:
+            self._release_sla_reservation(
+                vm_name,
+                expected_token=reservation_token,
+                tart_home=admitted_tart_home,
+                store_fs_id=admitted_store_fs_id,
+            )
+            return
+
+        child_exited = proc is not None and proc.poll() is not None
+        vm_confirmed_not_running = False
+        if child_exited:
+            try:
+                self._verify_admitted_store_available(admitted_tart_home, admitted_store_fs_id)
+                vms = self._list_local_vms(
+                    tart_bin,
+                    timeout=min(self._tart_timeout, _DEFAULT_STOP_CONFIRM_TIMEOUT),
+                    tart_home=admitted_tart_home,
+                )
+                vm = next((entry for entry in vms if entry["name"] == vm_name), None)
+                vm_confirmed_not_running = vm is None or vm["running"] is False
+            except (_TartBootFailure, FabricError, OSError):
+                vm_confirmed_not_running = False
+
+        if child_exited and vm_confirmed_not_running:
+            self._release_sla_reservation(
+                vm_name,
+                expected_token=reservation_token,
+                tart_home=admitted_tart_home,
+                store_fs_id=admitted_store_fs_id,
+            )
+            return
+
+        if proc is not None and not child_exited:
+            with self._state_lock:
+                self._unreaped_procs.append(proc)
+                if len(self._unreaped_procs) > _MAX_TRACKED_BOOT_OPS:
+                    self._unreaped_procs = self._unreaped_procs[-_MAX_TRACKED_BOOT_OPS:]
+        raw_pid = getattr(proc, "pid", None) if proc is not None else None
+        child_pid = (
+            raw_pid
+            if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 0
+            else None
+        )
+        self._update_sla_reservation_state(
+            vm_name,
+            expected_token=reservation_token,
+            tart_home=admitted_tart_home,
+            store_fs_id=admitted_store_fs_id,
+            child_pid=child_pid,
+            cleanup_interrupted=True,
+        )
+
+    def _reap_finished_children(self) -> None:
+        """Poll any previously unreaped child handles so exited children do not stay zombies."""
+        with self._state_lock:
+            if not self._unreaped_procs:
+                return
+            remaining: list[subprocess.Popen[bytes]] = []
+            for child in self._unreaped_procs:
+                try:
+                    if child.poll() is None:
+                        remaining.append(child)
+                except OSError:
+                    continue
+            self._unreaped_procs = remaining
 
     def _reconcile_stale_sla_reservations(self) -> None:
         """Prune ONLY dead-PID or expired reservations without touching live boot tokens."""
@@ -3170,14 +3535,20 @@ class MacTartVmDriver:
 
         local_vms: list[dict[str, Any]] = []
         list_ok = False
+        probe_tart_home: Path | None = None
         try:
+            probe_tart_home = self._resolved_tart_home()
             list_timeout = _remaining_timeout(self._tart_timeout, clean_deadline)
-            local_vms = self._list_local_vms(tart_bin, timeout=list_timeout)
+            local_vms = self._list_local_vms(
+                tart_bin,
+                timeout=list_timeout,
+                tart_home=probe_tart_home,
+            )
             list_ok = True
         except FabricError as exc:
             warnings.append(sanitize_warning(f"tart list failed: {exc}"))
 
-        if list_ok and version_ok:
+        if list_ok and version_ok and probe_tart_home is not None:
             status = NodeStatus.READY
             supported_platforms = MAC_TART_VM_SUPPORTED_PLATFORMS
             unprovenanced_vms: list[dict[str, Any]] = []
@@ -3193,13 +3564,15 @@ class MacTartVmDriver:
                     unprovenanced_vms.append(vm)
                     continue
                 try:
-                    entry = self._load_vm_meta_record(vm_name)
+                    entry = self._load_vm_meta_record(vm_name, tart_home=probe_tart_home)
                 except FabricError as exc:
                     warnings.append(sanitize_warning(str(exc)))
                     unprovenanced_vms.append(vm)
                     continue
                 if entry is not None:
-                    live_identity = self._read_tart_vm_instance_identity(vm_name)
+                    live_identity = self._read_vm_instance_identity_at_dir(
+                        probe_tart_home / "vms" / vm_name
+                    )
                     if live_identity is not None and _vm_identities_match(
                         live_identity, entry["instance_identity"]
                     ):
@@ -3283,7 +3656,7 @@ class MacTartVmDriver:
     ) -> DriverActionResult:
         """Revalidate an existing Tart VM, retiring any pending publication journal safely."""
         dest_dir = vms_dir / clean_name
-        recorded = self._load_vm_meta_record(clean_name)
+        recorded = self._load_vm_meta_record(clean_name, tart_home=tart_home_resolved)
         live_identity: dict[str, Any] | None = None
         if recorded is not None:
             id_status, live_identity, id_detail = self._inspect_vm_instance_identity_at_dir(
@@ -3300,7 +3673,7 @@ class MacTartVmDriver:
                 recorded = None
             elif not _vm_identities_match(live_identity, recorded["instance_identity"]):
                 # VM or guest disk was replaced outside simbox; discard stale record.
-                self._remove_vm_meta_record(clean_name)
+                self._remove_vm_meta_record(clean_name, tart_home=tart_home_resolved)
                 recorded = None
 
         # Reconcile any unretired publication journal for `clean_name` left behind by an
@@ -3309,7 +3682,7 @@ class MacTartVmDriver:
         # durability and completeness are confirmed.
         pending_pub_journals = [
             rec
-            for rec in self._find_vm_staging_records(clean_name)
+            for rec in self._find_vm_staging_records(clean_name, tart_home=tart_home_resolved)
             if rec["clone_completed"]
             and rec["staged_identity"] is not None
             and rec["commit_slot"] is not None
@@ -3328,8 +3701,12 @@ class MacTartVmDriver:
                         hint=f"Check filesystem health/permissions on {dest_dir} and retry.",
                     )
                 if req_status == "missing":
-                    self._remove_vm_meta_record(clean_name)
-                    self._remove_vm_staging_record(clean_name, str(pending_rec["staging_name"]))
+                    self._remove_vm_meta_record(clean_name, tart_home=tart_home_resolved)
+                    self._remove_vm_staging_record(
+                        clean_name,
+                        str(pending_rec["staging_name"]),
+                        tart_home=tart_home_resolved,
+                    )
                     raise FabricError(
                         f"Published Tart VM {clean_name!r} is incomplete "
                         f"({req_detail}); removed destination provenance record.",
@@ -3354,7 +3731,11 @@ class MacTartVmDriver:
                         f"Failed to sync Tart VM storage directory for {clean_name!r}: "
                         f"{exc}; preserved provenance and staging journal for retry."
                     ) from exc
-                self._remove_vm_staging_record(clean_name, str(pending_rec["staging_name"]))
+                self._remove_vm_staging_record(
+                    clean_name,
+                    str(pending_rec["staging_name"]),
+                    tart_home=tart_home_resolved,
+                )
 
         recorded_runtimes: tuple[str, ...] | None = (
             tuple(recorded["verified_runtimes"]) if recorded is not None else None
@@ -3419,17 +3800,23 @@ class MacTartVmDriver:
             hint=f"Inspect {dest_dir} with 'tart list' and retry.",
         )
 
-    def _prevalidate_ensure_meta_paths(self, clean_name: str) -> None:
+    def _prevalidate_ensure_meta_paths(
+        self,
+        clean_name: str,
+        *,
+        tart_home: Path | None = None,
+    ) -> None:
         """Verify metadata and staging paths are not symlinks/wrong types before cloning."""
+        resolved_home = self._resolved_tart_home() if tart_home is None else tart_home
         for label, path in (
             ("Tart VM metadata", self._vm_meta_root_dir),
-            ("Tart VM metadata", self._vm_meta_dir),
-            ("Tart VM staging dir", self._vm_staging_dir),
-            ("Tart VM staging dir", self._vm_staging_dir_for(clean_name)),
+            ("Tart VM metadata", self._vm_meta_dir_for_store(resolved_home)),
+            ("Tart VM staging dir", self._vm_staging_dir_for_store(resolved_home)),
+            ("Tart VM staging dir", self._vm_staging_dir_for(clean_name, tart_home=resolved_home)),
         ):
             if os.path.lexists(path) and (path.is_symlink() or not path.is_dir()):
                 raise FabricError(f"Refusing symlinked or non-directory {label}: {path}")
-        record_path = self._vm_meta_record_path(clean_name)
+        record_path = self._vm_meta_record_path(clean_name, tart_home=resolved_home)
         if os.path.lexists(record_path) and record_path.is_symlink():
             raise FabricError(f"Refusing symlinked Tart VM metadata file: {record_path}")
 
@@ -3680,6 +4067,7 @@ class MacTartVmDriver:
         *,
         vms_dir: Path,
         mutate_stale: bool,
+        tart_home: Path | None = None,
     ) -> tuple[tuple[str, ...] | None, dict[str, Any] | None]:
         """Resolve instance-verified runtime provenance for a local Tart clone template.
 
@@ -3694,7 +4082,7 @@ class MacTartVmDriver:
             clean_source = validate_driver_device_name(source)
         except FabricError:
             return None, None
-        recorded = self._load_vm_meta_record(clean_source)
+        recorded = self._load_vm_meta_record(clean_source, tart_home=tart_home)
         if recorded is None:
             return None, None
         source_dir = vms_dir / clean_source
@@ -3709,7 +4097,7 @@ class MacTartVmDriver:
             return None, None
         if not _vm_identities_match(live_identity, recorded["instance_identity"]):
             if mutate_stale:
-                self._remove_vm_meta_record(clean_source)
+                self._remove_vm_meta_record(clean_source, tart_home=tart_home)
             return None, None
         return tuple(recorded["verified_runtimes"]), live_identity
 
@@ -3719,9 +4107,10 @@ class MacTartVmDriver:
         clean_name: str,
         source: str,
         requested_runtime: str,
+        tart_home: Path,
     ) -> None:
-        """Validate ``requested_runtime`` for dry-run, checking existing destination first."""
-        pre_vms_dir = self._resolved_tart_home() / "vms"
+        """Validate ``requested_runtime`` for dry-run, checking complete existing VM first."""
+        pre_vms_dir = tart_home / "vms"
         dest_dir = pre_vms_dir / clean_name
         dest_present = _lstat_presence(dest_dir)
         if dest_present is None:
@@ -3731,7 +4120,20 @@ class MacTartVmDriver:
                 hint=f"Check filesystem permissions on {pre_vms_dir} and retry.",
             )
         if dest_present is True:
-            dest_recorded = self._load_vm_meta_record(clean_name)
+            dest_req_status, dest_req_detail = _check_tart_vm_required_files(dest_dir)
+            if dest_req_status == "inspection_error":
+                raise FabricError(
+                    f"Unable to inspect existing Tart VM {clean_name!r} "
+                    f"({dest_req_detail}); preserved provenance and staging journal for retry.",
+                    hint=f"Check filesystem health/permissions on {dest_dir} and retry.",
+                )
+            if dest_req_status == "missing":
+                raise FabricError(
+                    f"Tart VM {clean_name!r} exists on disk at {dest_dir} "
+                    f"but is incomplete ({dest_req_detail}); refusing to treat as existing VM.",
+                    hint=f"Inspect or remove {dest_dir} before retrying.",
+                )
+            dest_recorded = self._load_vm_meta_record(clean_name, tart_home=tart_home)
             dest_verified: tuple[str, ...] | None = None
             if dest_recorded is not None:
                 id_status, live_id, id_detail = self._inspect_vm_instance_identity_at_dir(dest_dir)
@@ -3759,6 +4161,7 @@ class MacTartVmDriver:
                 source,
                 vms_dir=pre_vms_dir,
                 mutate_stale=False,
+                tart_home=tart_home,
             )
         _validate_tart_runtime_matches(
             requested_runtime,
@@ -3791,10 +4194,12 @@ class MacTartVmDriver:
         started = time.monotonic()
         if dry_run:
             if spec.runtime is not None:
+                dry_tart_home, _, _ = self._capture_ensure_store_context()
                 self._validate_dry_run_ensure_runtime(
                     clean_name=clean_name,
                     source=source,
                     requested_runtime=spec.runtime,
+                    tart_home=dry_tart_home,
                 )
             return DriverActionResult(
                 ok=True,
@@ -3826,7 +4231,9 @@ class MacTartVmDriver:
             hint="Install Tart on bare-metal Apple Silicon ('brew install cirruslabs/cli/tart').",
         )
         with self._ensure_lock(timeout=self._clone_timeout):
-            tart_home_resolved = self._resolved_tart_home()
+            tart_home_resolved, ensure_store_fs_id, broken_root_symlink = (
+                self._capture_ensure_store_context()
+            )
             resolved_store = str(tart_home_resolved)
             vms_dir = tart_home_resolved / "vms"
             local_vms = self._list_local_vms(
@@ -3835,7 +4242,7 @@ class MacTartVmDriver:
                 tart_home=tart_home_resolved,
             )
             live_names = {str(vm["name"]) for vm in local_vms}
-            self._prune_absent_vm_meta(live_names)
+            self._prune_absent_vm_meta(live_names, tart_home=tart_home_resolved)
 
             # Reconcile an existing destination using its own identity and runtime evidence
             # BEFORE inspecting the clone template (no template read is needed when reusing).
@@ -3857,6 +4264,7 @@ class MacTartVmDriver:
                     source,
                     vms_dir=vms_dir,
                     mutate_stale=True,
+                    tart_home=tart_home_resolved,
                 )
             )
             if spec.runtime is not None:
@@ -3869,7 +4277,7 @@ class MacTartVmDriver:
 
             # Pre-validate metadata & staging directory/target symlink safety and bounded
             # record size BEFORE starting `tart clone` so metadata errors never waste a clone.
-            self._prevalidate_ensure_meta_paths(clean_name)
+            self._prevalidate_ensure_meta_paths(clean_name, tart_home=tart_home_resolved)
 
             # When cloning from a local template with an identity-verified provenance record,
             # propagate ONLY its verified runtime evidence — never its display name.
@@ -3936,7 +4344,10 @@ class MacTartVmDriver:
             resumed_commit_scope: str | None = None
             resumed_commit_slot: str | None = None
             retained_unverified_stages: list[str] = []
-            existing_stages = self._find_vm_staging_records(clean_name)
+            existing_stages = self._find_vm_staging_records(
+                clean_name,
+                tart_home=tart_home_resolved,
+            )
             for rec in existing_stages:
                 cand_staging = str(rec["staging_name"])
                 stage_present = _lstat_presence(vms_dir / cand_staging)
@@ -4071,6 +4482,8 @@ class MacTartVmDriver:
                         clean_name=clean_name,
                         source=source,
                         started=started,
+                        tart_home=tart_home_resolved,
+                        broken_root_symlink=broken_root_symlink,
                     )
                     if disk_err is not None:
                         return disk_err
@@ -4079,12 +4492,19 @@ class MacTartVmDriver:
                 # journal BEFORE cloning into a unique private staging VM name, capture &
                 # persist the staged VM's identity once cloning completes, write final
                 # provenance, and publish via identity-verified atomic no-replace rename.
+                self._verify_ensure_store_available(tart_home_resolved, ensure_store_fs_id)
                 staging_name = f"{_TART_STAGING_PREFIX}{secrets.token_hex(8)}"
                 while (
                     staging_name in live_names
                     or staging_name == clean_name
                     or os.path.lexists(vms_dir / staging_name)
-                    or os.path.lexists(self._vm_staging_record_path(clean_name, staging_name))
+                    or os.path.lexists(
+                        self._vm_staging_record_path(
+                            clean_name,
+                            staging_name,
+                            tart_home=tart_home_resolved,
+                        )
+                    )
                 ):
                     staging_name = f"{_TART_STAGING_PREFIX}{secrets.token_hex(8)}"
 
@@ -4105,9 +4525,11 @@ class MacTartVmDriver:
                         "commit_slot": None,
                         "created_at": stage_created_at,
                     },
+                    tart_home=tart_home_resolved,
                 )
 
                 # Neither source nor staging_name can start with '-' (validated above).
+                self._verify_ensure_store_available(tart_home_resolved, ensure_store_fs_id)
                 clone_proc = self._run_tool(
                     [tart_bin, "clone", source, staging_name],
                     timeout=self._clone_timeout,
@@ -4130,7 +4552,11 @@ class MacTartVmDriver:
                     stage_dir_present = _lstat_presence(vms_dir / staging_name)
                     stage_retained = stage_in_inventory or (stage_dir_present is not False)
                     if not stage_retained:
-                        self._remove_vm_staging_record(clean_name, staging_name)
+                        self._remove_vm_staging_record(
+                            clean_name,
+                            staging_name,
+                            tart_home=tart_home_resolved,
+                        )
                     detail = sanitize_single_line(clone_proc.stderr or clone_proc.stdout)
                     msg = (
                         f"Failed to clone Tart VM {clean_name!r} from {source!r} "
@@ -4225,7 +4651,12 @@ class MacTartVmDriver:
                     "created_at": stage_created_at,
                 }
                 try:
-                    self._save_vm_staging_record(clean_name, staging_name, active_stage_record)
+                    self._save_vm_staging_record(
+                        clean_name,
+                        staging_name,
+                        active_stage_record,
+                        tart_home=tart_home_resolved,
+                    )
                 except (FabricError, OSError) as stage_exc:
                     raise FabricError(
                         f"Failed to commit verified staging identity for {clean_name!r} "
@@ -4242,6 +4673,7 @@ class MacTartVmDriver:
                 raise FabricError(
                     f"Missing verified instance identity for staged Tart VM {staging_name!r}"
                 )
+            self._verify_ensure_store_available(tart_home_resolved, ensure_store_fs_id)
             # Persist final destination provenance BEFORE atomic no-replace publication.
             # If this write fails (e.g. ENOSPC), `clean_name` is NOT yet published, the
             # per-transaction staging journal already holds `clone_completed=True` +
@@ -4257,7 +4689,7 @@ class MacTartVmDriver:
                 "cloned_at": utc_now_iso(),
             }
             try:
-                self._save_vm_meta_record(clean_name, record)
+                self._save_vm_meta_record(clean_name, record, tart_home=tart_home_resolved)
                 provenance_recorded = True
             except (FabricError, OSError) as meta_exc:
                 raise FabricError(
@@ -4280,6 +4712,8 @@ class MacTartVmDriver:
                 staging_record=active_stage_record,
                 resumed_commit_scope=resumed_commit_scope,
                 resumed_commit_slot=resumed_commit_slot,
+                tart_home=tart_home_resolved,
+                expected_store_fs_id=ensure_store_fs_id,
             )
             if pub_status != "ok":
                 post_rename_failure = pub_status in (
@@ -4292,10 +4726,14 @@ class MacTartVmDriver:
                     "publish_verification_failed",
                 )
                 if provenance_recorded and not preserve_published_records:
-                    self._remove_vm_meta_record(clean_name)
+                    self._remove_vm_meta_record(clean_name, tart_home=tart_home_resolved)
                 stage_retained = pub_status != "publish_identity_mismatch"
                 if not stage_retained:
-                    self._remove_vm_staging_record(clean_name, staging_name)
+                    self._remove_vm_staging_record(
+                        clean_name,
+                        staging_name,
+                        tart_home=tart_home_resolved,
+                    )
                 dest_confirmed_absent = (
                     not post_rename_failure
                     and pub_status != "destination_exists"
@@ -4325,7 +4763,11 @@ class MacTartVmDriver:
                     },
                 )
 
-            self._remove_vm_staging_record(clean_name, staging_name)
+            self._remove_vm_staging_record(
+                clean_name,
+                staging_name,
+                tart_home=tart_home_resolved,
+            )
 
             return DriverActionResult(
                 ok=True,
@@ -4489,8 +4931,23 @@ class MacTartVmDriver:
 
         try:
             with self._sla_lock(timeout=min(self._sla_lock_timeout, rem_for_lock)):
+                admitted_tart_home = self._resolved_tart_home()
+                current_store = str(admitted_tart_home)
+                admitted_store_fs_id = self._inspect_admitted_store_fs_identity(admitted_tart_home)
+                current_store_id = _store_identity_token(current_store, admitted_store_fs_id)
+
+                # Reconcile SLA ledger BEFORE reading the current store's VM inventory so any
+                # VM whose Simbox owner exited after starting Tart is ALWAYS observed in the
+                # post-reconciliation `tart list` snapshot (never dropped between list & prune).
+                now = time.time()
+                active_reservations, known_stores, mutated = self._load_and_reconcile_sla_ledger(
+                    now=now
+                )
+
                 rem_for_list = deadline - time.monotonic()
                 if rem_for_list <= 0.0:
+                    if mutated:
+                        self._save_sla_ledger(active_reservations, known_stores=known_stores)
                     return DriverActionResult(
                         ok=False,
                         backend=self.backend,
@@ -4513,10 +4970,6 @@ class MacTartVmDriver:
                             "guest_exec_ready": False,
                         },
                     )
-                admitted_tart_home = self._resolved_tart_home()
-                current_store = str(admitted_tart_home)
-                admitted_store_fs_id = self._inspect_admitted_store_fs_identity(admitted_tart_home)
-                current_store_id = _store_identity_token(current_store, admitted_store_fs_id)
                 vms = self._list_local_vms(
                     tart_bin,
                     timeout=min(self._tart_timeout, rem_for_list),
@@ -4524,6 +4977,8 @@ class MacTartVmDriver:
                 )
                 existing = next((vm for vm in vms if vm["name"] == clean_name), None)
                 if existing is None:
+                    if mutated:
+                        self._save_sla_ledger(active_reservations, known_stores=known_stores)
                     self._update_boot_transition(
                         boot_op_id,
                         prior_state="absent",
@@ -4559,11 +5014,6 @@ class MacTartVmDriver:
                 prior_state = str(existing["state"])
                 self._update_boot_transition(boot_op_id, prior_state=prior_state)
 
-                now = time.time()
-                active_reservations, known_stores, mutated = self._load_and_reconcile_sla_ledger(
-                    now=now
-                )
-
                 # Check active startup reservation for THIS (store_identity, vm_name) BEFORE
                 # returning `already_running`, even when `tart list` already reports
                 # `Running: true` (an owning boot may still be waiting on `tart ip`).
@@ -4576,10 +5026,17 @@ class MacTartVmDriver:
                 if dup_res_key is not None:
                     if mutated:
                         self._save_sla_ledger(active_reservations, known_stores=known_stores)
-                    owner_pid = active_reservations[dup_res_key]["pid"]
+                    dup_entry = active_reservations[dup_res_key]
+                    owner_pid = dup_entry["pid"]
+                    dup_suffix = (
+                        f" (cleanup interrupted, child_pid={dup_entry.get('child_pid')})"
+                        if dup_entry.get("cleanup_interrupted")
+                        else ""
+                    )
                     raise FabricError(
                         f"Tart VM {clean_name!r} already has an active startup reservation "
-                        f"(pid={owner_pid}); concurrent boot of the same VM is not permitted",
+                        f"(pid={owner_pid}){dup_suffix}; concurrent boot of the same VM is not "
+                        "permitted",
                         hint=(
                             "Wait for the in-flight startup to finish or stop the VM "
                             "before retrying."
@@ -4771,311 +5228,324 @@ class MacTartVmDriver:
         spawned = False
         running_confirmed = False
         log_path: Path | None = None
+        cleanup_ok: bool | None = None
 
         try:
-            if deadline - time.monotonic() <= 0.0:
-                raise _TartBootFailure(
-                    f"Timed out after {clean_timeout:g}s before spawning 'tart run' "
-                    f"for Tart VM {clean_name!r}"
-                )
-            self._verify_admitted_store_available(admitted_tart_home, admitted_store_fs_id)
-
-            log_fd, log_path = self._open_vm_log_fd(clean_name)
             try:
-                proc = self._spawn_tart_run(
-                    run_argv,
-                    log_fd=log_fd,
-                    tart_home=admitted_tart_home,
-                )
-                spawned = True
-                self._update_boot_transition(
-                    boot_op_id,
-                    attempted=True,
-                    did_transition=True,
-                )
-            finally:
-                with contextlib.suppress(OSError):
-                    os.close(log_fd)
-
-            # 3. Poll `tart list` on `admitted_tart_home` until `Running: true`.
-            while True:
-                early_rc = proc.poll()
-                if early_rc is not None:
+                if deadline - time.monotonic() <= 0.0:
                     raise _TartBootFailure(
-                        f"'tart run' exited prematurely with status {early_rc} for Tart VM "
-                        f"{clean_name!r} (log: {log_path})"
-                    )
-                self._verify_admitted_store_available(admitted_tart_home, admitted_store_fs_id)
-                rem = deadline - time.monotonic()
-                if rem <= 0.0:
-                    break
-                poll_vms = self._list_local_vms(
-                    tart_bin,
-                    timeout=min(self._tart_timeout, rem),
-                    tart_home=admitted_tart_home,
-                )
-                matched = next((vm for vm in poll_vms if vm["name"] == clean_name), None)
-                if matched is not None and matched["running"] is True:
-                    running_confirmed = True
-                    break
-                rem_after = deadline - time.monotonic()
-                if rem_after <= 0.0:
-                    break
-                time.sleep(min(self._poll_interval, rem_after))
-
-            if not running_confirmed:
-                early_rc = proc.poll()
-                if early_rc is not None:
-                    raise _TartBootFailure(
-                        f"'tart run' exited prematurely with status {early_rc} for Tart VM "
-                        f"{clean_name!r} (log: {log_path})"
-                    )
-                raise _TartBootFailure(
-                    f"Timed out after {clean_timeout:g}s waiting for Tart VM {clean_name!r} "
-                    f"to enter running state (log: {log_path})"
-                )
-
-            # Keep `reservation_token` held across `tart ip --wait` and post-IP liveness
-            # verification so a mid-wait crash cannot admit a replacement boot of the same
-            # VM before this boot's cleanup finishes.
-
-            # 4. Query `tart ip --wait <bounded_secs> <clean_name>` on `admitted_tart_home`.
-            self._verify_admitted_store_available(admitted_tart_home, admitted_store_fs_id)
-            rem_for_ip = deadline - time.monotonic()
-            if rem_for_ip <= 0.0:
-                raise _TartBootFailure(
-                    f"Timed out after {clean_timeout:g}s before acquiring IP for Tart VM "
-                    f"{clean_name!r}"
-                )
-            wait_secs = max(1, min(math.floor(rem_for_ip), math.ceil(clean_timeout)))
-            ip_proc = self._run_tool(
-                [tart_bin, "ip", "--wait", str(wait_secs), clean_name],
-                timeout=rem_for_ip,
-                max_bytes=_MAX_TOOL_OUTPUT_BYTES,
-                tart_home=admitted_tart_home,
-            )
-            if ip_proc.returncode != 0:
-                early_rc = proc.poll()
-                ip_err = sanitize_single_line(ip_proc.stderr or ip_proc.stdout)
-                suffix = f": {ip_err}" if ip_err else ""
-                if early_rc is not None:
-                    suffix = f"{suffix} (tart run exited with status {early_rc})"
-                raise _TartBootFailure(
-                    f"'tart ip' failed for Tart VM {clean_name!r} (exit {ip_proc.returncode})"
-                    f"{suffix}"
-                )
-            if _is_stdout_truncated(ip_proc):
-                raise _TartBootFailure(f"'tart ip' output was truncated for Tart VM {clean_name!r}")
-            raw_ip = ip_proc.stdout.strip()
-            if (
-                not raw_ip
-                or "\n" in raw_ip
-                or "\r" in raw_ip
-                or has_control_chars(raw_ip)
-                or has_surrogates(raw_ip)
-            ):
-                raise _TartBootFailure(
-                    f"'tart ip' returned malformed IP output {raw_ip!r} for Tart VM {clean_name!r}"
-                )
-            try:
-                validated_ip = str(ipaddress.ip_address(raw_ip))
-            except ValueError as exc:
-                raise _TartBootFailure(
-                    f"'tart ip' returned invalid IP address {raw_ip!r} for Tart VM {clean_name!r}"
-                ) from exc
-
-            # Re-verify child liveness after IP lookup so a post-lease crash never returns ok=True.
-            post_ip_rc = proc.poll()
-            if post_ip_rc is not None:
-                raise _TartBootFailure(
-                    f"'tart run' exited with status {post_ip_rc} after IP lease "
-                    f"{validated_ip!r} was acquired for Tart VM {clean_name!r} (log: {log_path})"
-                )
-
-            # 5. Startup fully verified; release startup reservation for `admitted_tart_home`
-            #    using ONLY remaining startup budget.
-            if reservation_held and reservation_token is not None:
-                rem_for_release = deadline - time.monotonic()
-                if rem_for_release <= 0.0:
-                    raise _TartBootFailure(
-                        f"Timed out after {clean_timeout:g}s before releasing SLA reservation "
+                        f"Timed out after {clean_timeout:g}s before spawning 'tart run' "
                         f"for Tart VM {clean_name!r}"
                     )
-                self._release_sla_reservation(
-                    clean_name,
-                    expected_token=reservation_token,
-                    lock_timeout=min(self._sla_lock_timeout, rem_for_release),
+                self._verify_admitted_store_available(admitted_tart_home, admitted_store_fs_id)
+
+                log_fd, log_path = self._open_vm_log_fd(clean_name)
+                try:
+                    proc = self._spawn_tart_run(
+                        run_argv,
+                        log_fd=log_fd,
+                        tart_home=admitted_tart_home,
+                    )
+                    spawned = True
+                    self._update_boot_transition(
+                        boot_op_id,
+                        attempted=True,
+                        did_transition=True,
+                    )
+                finally:
+                    with contextlib.suppress(OSError):
+                        os.close(log_fd)
+
+                # Best-effort record detached `tart run` child PID on our reservation so a
+                # crashed Simbox owner cannot drop the reservation while its child is alive.
+                self._record_boot_child_pid(
+                    vm_name=clean_name,
+                    proc=proc,
+                    reservation_held=reservation_held,
+                    reservation_token=reservation_token,
                     tart_home=admitted_tart_home,
                     store_fs_id=admitted_store_fs_id,
-                )
-                reservation_held = False
-
-            # Recheck child liveness AFTER releasing the startup reservation: if the child
-            # exited while waiting on the SLA lock, report failure without issuing a
-            # name-based `tart stop` (ownership has already been released).
-            post_release_rc = proc.poll()
-            if post_release_rc is not None:
-                raise _TartBootFailure(
-                    f"'tart run' exited with status {post_release_rc} while releasing SLA "
-                    f"reservation for Tart VM {clean_name!r} (log: {log_path})"
+                    deadline=deadline,
                 )
 
-            # Recheck the startup deadline AFTER releasing the startup reservation: if
-            # ledger I/O under the SLA lock consumed the remaining startup budget, report
-            # a timeout without issuing a name-based `tart stop` (ownership is released).
-            if deadline - time.monotonic() <= 0.0:
-                raise _TartBootFailure(
-                    f"Timed out after {clean_timeout:g}s while releasing SLA reservation "
-                    f"for Tart VM {clean_name!r} (log: {log_path})"
-                )
+                # 3. Poll `tart list` on `admitted_tart_home` until `Running: true`.
+                while True:
+                    early_rc = proc.poll()
+                    if early_rc is not None:
+                        raise _TartBootFailure(
+                            f"'tart run' exited prematurely with status {early_rc} for Tart VM "
+                            f"{clean_name!r} (log: {log_path})"
+                        )
+                    self._verify_admitted_store_available(admitted_tart_home, admitted_store_fs_id)
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.0:
+                        break
+                    poll_vms = self._list_local_vms(
+                        tart_bin,
+                        timeout=min(self._tart_timeout, rem),
+                        tart_home=admitted_tart_home,
+                    )
+                    matched = next((vm for vm in poll_vms if vm["name"] == clean_name), None)
+                    if matched is not None and matched["running"] is True:
+                        running_confirmed = True
+                        break
+                    rem_after = deadline - time.monotonic()
+                    if rem_after <= 0.0:
+                        break
+                    time.sleep(min(self._poll_interval, rem_after))
 
-            transition = "woken" if prior_state == "suspended" else "started"
-            self._update_boot_transition(
-                boot_op_id,
-                prior_state=prior_state,
-                did_transition=True,
-                partial_boot=False,
-                attempted=True,
-                cleanup_attempted=False,
-                cleanup_succeeded=None,
-            )
-            return DriverActionResult(
-                ok=True,
-                backend=self.backend,
-                node_id=self._node_id,
-                action="boot-device",
-                device=clean_name,
-                detail=(
-                    f"Booted Tart VM {clean_name!r} (ip={validated_ip}; VM network lease "
-                    "acquired; guest SSH/execution readiness is not yet verified)"
-                ),
-                duration_ms=self._duration_ms(started),
-                data={
-                    "boot_op_id": boot_op_id,
-                    "boot_transition": self._snapshot_boot_transition(boot_op_id),
-                    "device_id": clean_name,
-                    "ip": validated_ip,
-                    "guest_exec_ready": False,
-                    "guest_exec_warning": (
-                        "tart ip confirms a VM network lease only, not guest SSH or command "
-                        "execution readiness."
+                if not running_confirmed:
+                    early_rc = proc.poll()
+                    if early_rc is not None:
+                        raise _TartBootFailure(
+                            f"'tart run' exited prematurely with status {early_rc} for Tart VM "
+                            f"{clean_name!r} (log: {log_path})"
+                        )
+                    raise _TartBootFailure(
+                        f"Timed out after {clean_timeout:g}s waiting for Tart VM {clean_name!r} "
+                        f"to enter running state (log: {log_path})"
+                    )
+
+                # Keep `reservation_token` held across `tart ip --wait` and post-IP liveness
+                # verification so a mid-wait crash cannot admit a replacement boot of the same
+                # VM before this boot's cleanup finishes.
+
+                # 4. Query `tart ip --wait <bounded_secs> <clean_name>` on `admitted_tart_home`.
+                self._verify_admitted_store_available(admitted_tart_home, admitted_store_fs_id)
+                rem_for_ip = deadline - time.monotonic()
+                if rem_for_ip <= 0.0:
+                    raise _TartBootFailure(
+                        f"Timed out after {clean_timeout:g}s before acquiring IP for Tart VM "
+                        f"{clean_name!r}"
+                    )
+                wait_secs = max(1, min(math.floor(rem_for_ip), math.ceil(clean_timeout)))
+                ip_proc = self._run_tool(
+                    [tart_bin, "ip", "--wait", str(wait_secs), clean_name],
+                    timeout=rem_for_ip,
+                    max_bytes=_MAX_TOOL_OUTPUT_BYTES,
+                    tart_home=admitted_tart_home,
+                )
+                if ip_proc.returncode != 0:
+                    early_rc = proc.poll()
+                    ip_err = sanitize_single_line(ip_proc.stderr or ip_proc.stdout)
+                    suffix = f": {ip_err}" if ip_err else ""
+                    if early_rc is not None:
+                        suffix = f"{suffix} (tart run exited with status {early_rc})"
+                    raise _TartBootFailure(
+                        f"'tart ip' failed for Tart VM {clean_name!r} (exit {ip_proc.returncode})"
+                        f"{suffix}"
+                    )
+                if _is_stdout_truncated(ip_proc):
+                    raise _TartBootFailure(
+                        f"'tart ip' output was truncated for Tart VM {clean_name!r}"
+                    )
+                raw_ip = ip_proc.stdout.strip()
+                if (
+                    not raw_ip
+                    or "\n" in raw_ip
+                    or "\r" in raw_ip
+                    or has_control_chars(raw_ip)
+                    or has_surrogates(raw_ip)
+                ):
+                    raise _TartBootFailure(
+                        f"'tart ip' returned malformed IP output {raw_ip!r} for Tart VM "
+                        f"{clean_name!r}"
+                    )
+                try:
+                    validated_ip = str(ipaddress.ip_address(raw_ip))
+                except ValueError as exc:
+                    raise _TartBootFailure(
+                        f"'tart ip' returned invalid IP address {raw_ip!r} for Tart VM "
+                        f"{clean_name!r}"
+                    ) from exc
+
+                # Re-verify child liveness after IP lookup so a post-lease crash never returns ok.
+                post_ip_rc = proc.poll()
+                if post_ip_rc is not None:
+                    raise _TartBootFailure(
+                        f"'tart run' exited with status {post_ip_rc} after IP lease "
+                        f"{validated_ip!r} was acquired for Tart VM {clean_name!r} "
+                        f"(log: {log_path})"
+                    )
+
+                # 5. Startup fully verified; release startup reservation for `admitted_tart_home`
+                #    using ONLY remaining startup budget.
+                if reservation_held and reservation_token is not None:
+                    rem_for_release = deadline - time.monotonic()
+                    if rem_for_release <= 0.0:
+                        raise _TartBootFailure(
+                            f"Timed out after {clean_timeout:g}s before releasing SLA reservation "
+                            f"for Tart VM {clean_name!r}"
+                        )
+                    self._release_sla_reservation(
+                        clean_name,
+                        expected_token=reservation_token,
+                        lock_timeout=min(self._sla_lock_timeout, rem_for_release),
+                        tart_home=admitted_tart_home,
+                        store_fs_id=admitted_store_fs_id,
+                    )
+                    reservation_held = False
+
+                # Recheck child liveness AFTER releasing the startup reservation: if the child
+                # exited while waiting on the SLA lock, report failure without issuing a
+                # name-based `tart stop` (ownership has already been released).
+                post_release_rc = proc.poll()
+                if post_release_rc is not None:
+                    raise _TartBootFailure(
+                        f"'tart run' exited with status {post_release_rc} while releasing SLA "
+                        f"reservation for Tart VM {clean_name!r} (log: {log_path})"
+                    )
+
+                # Recheck the startup deadline AFTER releasing the startup reservation: if
+                # ledger I/O under the SLA lock consumed the remaining startup budget, report
+                # a timeout without issuing a name-based `tart stop` (ownership is released).
+                if deadline - time.monotonic() <= 0.0:
+                    raise _TartBootFailure(
+                        f"Timed out after {clean_timeout:g}s while releasing SLA reservation "
+                        f"for Tart VM {clean_name!r} (log: {log_path})"
+                    )
+
+                transition = "woken" if prior_state == "suspended" else "started"
+                self._update_boot_transition(
+                    boot_op_id,
+                    prior_state=prior_state,
+                    did_transition=True,
+                    partial_boot=False,
+                    attempted=True,
+                    cleanup_attempted=False,
+                    cleanup_succeeded=None,
+                )
+                return DriverActionResult(
+                    ok=True,
+                    backend=self.backend,
+                    node_id=self._node_id,
+                    action="boot-device",
+                    device=clean_name,
+                    detail=(
+                        f"Booted Tart VM {clean_name!r} (ip={validated_ip}; VM network lease "
+                        "acquired; guest SSH/execution readiness is not yet verified)"
                     ),
-                    "prior_state": prior_state,
-                    "state": "running",
-                    "running": True,
-                    "lifecycle_transition": transition,
-                    "did_transition": True,
-                    "partial_boot": False,
-                    "suspendable": suspendable,
-                    "pid": proc.pid,
-                    "log_path": str(log_path),
-                },
-            )
-        except (_TartBootFailure, SimboxError, OSError) as exc:
-            cleanup_ok: bool | None = None
-            self._update_boot_transition(
-                boot_op_id,
-                prior_state=prior_state,
-                did_transition=spawned,
-                partial_boot=spawned,
-                attempted=spawned,
-                cleanup_attempted=spawned,
-                cleanup_succeeded=False if spawned else None,
-            )
-            if spawned:
-                cleanup_ok = self._cleanup_failed_boot(
-                    tart_bin,
-                    clean_name,
-                    proc,
-                    prior_state=prior_state,
-                    running_confirmed=running_confirmed,
-                    reservation_token=reservation_token if reservation_held else None,
-                    tart_home=admitted_tart_home,
-                    store_fs_id=admitted_store_fs_id,
+                    duration_ms=self._duration_ms(started),
+                    data={
+                        "boot_op_id": boot_op_id,
+                        "boot_transition": self._snapshot_boot_transition(boot_op_id),
+                        "device_id": clean_name,
+                        "ip": validated_ip,
+                        "guest_exec_ready": False,
+                        "guest_exec_warning": (
+                            "tart ip confirms a VM network lease only, not guest SSH or command "
+                            "execution readiness."
+                        ),
+                        "prior_state": prior_state,
+                        "state": "running",
+                        "running": True,
+                        "lifecycle_transition": transition,
+                        "did_transition": True,
+                        "partial_boot": False,
+                        "suspendable": suspendable,
+                        "pid": proc.pid,
+                        "log_path": str(log_path),
+                    },
                 )
-            if reservation_held and reservation_token is not None:
-                with contextlib.suppress(FabricError, OSError):
-                    self._release_sla_reservation(
+            except (_TartBootFailure, SimboxError, OSError) as exc:
+                self._update_boot_transition(
+                    boot_op_id,
+                    prior_state=prior_state,
+                    did_transition=spawned,
+                    partial_boot=spawned,
+                    attempted=spawned,
+                    cleanup_attempted=spawned,
+                    cleanup_succeeded=False if spawned else None,
+                )
+                if spawned:
+                    cleanup_ok = self._cleanup_failed_boot(
+                        tart_bin,
                         clean_name,
-                        expected_token=reservation_token,
+                        proc,
+                        prior_state=prior_state,
+                        running_confirmed=running_confirmed,
+                        reservation_token=reservation_token if reservation_held else None,
                         tart_home=admitted_tart_home,
                         store_fs_id=admitted_store_fs_id,
                     )
-                    reservation_held = False
-            self._update_boot_transition(
-                boot_op_id,
-                prior_state=prior_state,
-                did_transition=spawned,
-                partial_boot=spawned,
-                attempted=spawned,
-                cleanup_attempted=spawned,
-                cleanup_succeeded=cleanup_ok,
-            )
-            return DriverActionResult(
-                ok=False,
-                backend=self.backend,
-                node_id=self._node_id,
-                action="boot-device",
-                device=clean_name,
-                detail=sanitize_detail(str(exc)),
-                duration_ms=self._duration_ms(started),
-                data={
-                    "boot_op_id": boot_op_id,
-                    "boot_transition": self._snapshot_boot_transition(boot_op_id),
-                    "device_id": clean_name,
-                    "error_type": type(exc).__name__,
-                    "prior_state": prior_state,
-                    "lifecycle_transition": "partial_boot" if spawned else "noop",
-                    "did_transition": spawned,
-                    "partial_boot": spawned,
-                    "cleanup_attempted": spawned,
-                    "cleanup_succeeded": cleanup_ok,
-                    "guest_exec_ready": False,
-                    "log_path": str(log_path) if log_path is not None else None,
-                },
-            )
-        except BaseException as exc:
-            cleanup_ok = None
-            self._update_boot_transition(
-                boot_op_id,
-                prior_state=prior_state,
-                did_transition=spawned,
-                partial_boot=spawned,
-                attempted=spawned,
-                cleanup_attempted=spawned,
-                cleanup_succeeded=False if spawned else None,
-            )
-            if spawned:
-                cleanup_ok = self._cleanup_failed_boot(
-                    tart_bin,
-                    clean_name,
-                    proc,
+                self._update_boot_transition(
+                    boot_op_id,
                     prior_state=prior_state,
-                    running_confirmed=running_confirmed,
-                    reservation_token=reservation_token if reservation_held else None,
-                    tart_home=admitted_tart_home,
-                    store_fs_id=admitted_store_fs_id,
+                    did_transition=spawned,
+                    partial_boot=spawned,
+                    attempted=spawned,
+                    cleanup_attempted=spawned,
+                    cleanup_succeeded=cleanup_ok,
                 )
-            if reservation_held and reservation_token is not None:
-                with contextlib.suppress(FabricError, OSError):
-                    self._release_sla_reservation(
+                return DriverActionResult(
+                    ok=False,
+                    backend=self.backend,
+                    node_id=self._node_id,
+                    action="boot-device",
+                    device=clean_name,
+                    detail=sanitize_detail(str(exc)),
+                    duration_ms=self._duration_ms(started),
+                    data={
+                        "boot_op_id": boot_op_id,
+                        "boot_transition": self._snapshot_boot_transition(boot_op_id),
+                        "device_id": clean_name,
+                        "error_type": type(exc).__name__,
+                        "prior_state": prior_state,
+                        "lifecycle_transition": "partial_boot" if spawned else "noop",
+                        "did_transition": spawned,
+                        "partial_boot": spawned,
+                        "cleanup_attempted": spawned,
+                        "cleanup_succeeded": cleanup_ok,
+                        "guest_exec_ready": False,
+                        "log_path": str(log_path) if log_path is not None else None,
+                    },
+                )
+            except BaseException as exc:
+                self._update_boot_transition(
+                    boot_op_id,
+                    prior_state=prior_state,
+                    did_transition=spawned,
+                    partial_boot=spawned,
+                    attempted=spawned,
+                    cleanup_attempted=spawned,
+                    cleanup_succeeded=False if spawned else None,
+                )
+                if spawned:
+                    cleanup_ok = self._cleanup_failed_boot(
+                        tart_bin,
                         clean_name,
-                        expected_token=reservation_token,
+                        proc,
+                        prior_state=prior_state,
+                        running_confirmed=running_confirmed,
+                        reservation_token=reservation_token if reservation_held else None,
                         tart_home=admitted_tart_home,
                         store_fs_id=admitted_store_fs_id,
                     )
+                self._update_boot_transition(
+                    boot_op_id,
+                    prior_state=prior_state,
+                    did_transition=spawned,
+                    partial_boot=spawned,
+                    attempted=spawned,
+                    cleanup_attempted=spawned,
+                    cleanup_succeeded=cleanup_ok,
+                )
+                self._attach_exception_boot_context(exc, boot_op_id)
+                raise
+        finally:
+            if reservation_held and reservation_token is not None:
+                with contextlib.suppress(FabricError, OSError):
+                    self._finalize_failed_boot_reservation(
+                        tart_bin=tart_bin,
+                        vm_name=clean_name,
+                        proc=proc,
+                        spawned=spawned,
+                        cleanup_ok=cleanup_ok,
+                        reservation_token=reservation_token,
+                        admitted_tart_home=admitted_tart_home,
+                        admitted_store_fs_id=admitted_store_fs_id,
+                    )
                     reservation_held = False
-            self._update_boot_transition(
-                boot_op_id,
-                prior_state=prior_state,
-                did_transition=spawned,
-                partial_boot=spawned,
-                attempted=spawned,
-                cleanup_attempted=spawned,
-                cleanup_succeeded=cleanup_ok,
-            )
-            self._attach_exception_boot_context(exc, boot_op_id)
-            raise
 
     def suspend_device(
         self,

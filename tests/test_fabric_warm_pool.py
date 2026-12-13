@@ -7987,6 +7987,7 @@ class TestWarmPoolRound12Regressions:
             backend=BackendKind.ANDROID,
             owner="caller-a",
             auto_warm=False,
+            registry=DriverRegistry(),
         )
         assert acq_no_driver.ok is False
         assert acq_no_driver.transition == "not_warm"
@@ -8076,6 +8077,7 @@ class TestWarmPoolRound12Regressions:
             backend=BackendKind.MAC_NATIVE,
             owner="caller-b",
             auto_warm=False,
+            registry=DriverRegistry(),
         )
         assert acq_b.ok is False
         assert acq_b.transition == "identity_unresolved"
@@ -8364,6 +8366,7 @@ class TestWarmPoolRound13Regressions:
             backend=BackendKind.MAC_NATIVE,
             owner="caller-a",
             auto_warm=False,
+            registry=DriverRegistry(),
         )
         assert res_nodrv.ok is False
         assert res_nodrv.transition == "identity_unresolved"
@@ -8496,6 +8499,7 @@ class TestWarmPoolRound13Regressions:
             backend=BackendKind.ANDROID,
             owner="caller-a",
             auto_warm=False,
+            registry=DriverRegistry(),
         )
         assert acq_blocked.ok is False
         assert acq_blocked.transition == "not_warm"
@@ -8563,6 +8567,7 @@ class TestWarmPoolRound13Regressions:
             backend=BackendKind.ANDROID,
             owner="caller-b",
             auto_warm=False,
+            registry=DriverRegistry(),
         )
         assert acq_b.ok is False
         assert acq_b.transition == "not_warm"
@@ -8655,6 +8660,7 @@ class TestWarmPoolRound13Regressions:
                 backend=BackendKind.MAC_NATIVE,
                 owner="caller-a",
                 auto_warm=False,
+                registry=DriverRegistry(),
             )
             assert acq_nodrv.ok is False
             assert acq_nodrv.transition in {"identity_unresolved", "not_warm"}
@@ -8681,8 +8687,8 @@ class TestWarmPoolRound13Regressions:
         assert acq_unique.ok is True
         assert acq_unique.state == "leased"
 
-        # 3. Inverse control B: active lease on 'phone' stays 'leased' and preserves all aliases
-        # even when live inventory becomes ambiguous!
+        # 3. Inverse control B: active UUID-bound lease on 'phone' stays 'leased' and preserves
+        # uuid_a when a second simulator joins under 'phone'.
         live_entries[:] = [
             {"name": "phone", "udid": uuid_a, "state": "Booted"},
             {"name": "phone", "udid": uuid_b, "state": "Shutdown"},
@@ -8693,3 +8699,592 @@ class TestWarmPoolRound13Regressions:
         assert slot_leased.state == "leased"
         assert slot_leased.lease_owner == "caller-a"
         assert uuid_a in slot_leased.aliases
+
+        # 4. Inverse control C (CodeRabbit R14 #15): active NAME-ONLY lease (no UUID!) matching
+        # BOTH simulators under 'phone' preserves lease_id, owner, and aliases untouched!
+        paths_nameonly = SimboxPaths(home=tmp_path / "simbox-ambig-nameonly-lease")
+        future_exp = (datetime.now(UTC) + timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
+        snap_nameonly = WarmPoolSnapshot(
+            slots=(
+                WarmPoolSlot(
+                    slot_id=canonical_slot_id(BackendKind.MAC_NATIVE, "phone"),
+                    device_name="phone",
+                    backend=BackendKind.MAC_NATIVE,
+                    state="leased",
+                    lease_owner="caller-nameonly",
+                    lease_id="wpl-nameonly01",
+                    lease_expires_at=future_exp,
+                    aliases=("phone",),
+                    updated_at=utc_now_iso(),
+                ),
+            ),
+            updated_at=utc_now_iso(),
+        )
+        sf_no = warm_pool_state_path(paths_nameonly)
+        sf_no.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        sf_no.write_text(json.dumps(snap_nameonly.to_dict()), encoding="utf-8")
+        os.chmod(sf_no, 0o600)
+
+        rec_nameonly = reconcile_warm_pool(paths_nameonly, drivers={BackendKind.MAC_NATIVE: drv})
+        slot_no = rec_nameonly.get_slot(BackendKind.MAC_NATIVE, "phone")
+        assert slot_no is not None
+        assert slot_no.state == "leased"
+        assert slot_no.lease_id == "wpl-nameonly01"
+        assert slot_no.lease_owner == "caller-nameonly"
+        assert slot_no.aliases == ("phone",)
+
+
+class TestWarmPoolRound14Regressions:
+    """Direct regression tests for all CodeRabbit Round 14 findings."""
+
+    def test_ambiguous_display_name_refuses_lease_renewal_while_explicit_uuid_renews(
+        self, tmp_path: Path
+    ) -> None:
+        """CodeRabbit R14 #3: ambiguous 'phone' refuses renewal; explicit UUID A still renews."""
+        uuid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+        uuid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+        orig_exp = (datetime.now(UTC) + timedelta(minutes=5)).isoformat().replace("+00:00", "Z")
+
+        def _seed_leased_a_warm_b(home: Path) -> SimboxPaths:
+            p = SimboxPaths(home=home)
+            now_iso = utc_now_iso()
+            snap = WarmPoolSnapshot(
+                slots=(
+                    WarmPoolSlot(
+                        slot_id=canonical_slot_id(BackendKind.MAC_NATIVE, uuid_a),
+                        device_name=uuid_a,
+                        backend=BackendKind.MAC_NATIVE,
+                        state="leased",
+                        lease_owner="owner-a",
+                        lease_id="wpl-renew01",
+                        lease_expires_at=orig_exp,
+                        aliases=(uuid_a, "phone"),
+                        identity_unresolved=False,
+                        updated_at=now_iso,
+                    ),
+                    WarmPoolSlot(
+                        slot_id=canonical_slot_id(BackendKind.MAC_NATIVE, uuid_b),
+                        device_name=uuid_b,
+                        backend=BackendKind.MAC_NATIVE,
+                        state="warm",
+                        aliases=(uuid_b, "phone"),
+                        identity_unresolved=False,
+                        updated_at=now_iso,
+                    ),
+                ),
+                updated_at=now_iso,
+            )
+            sf = warm_pool_state_path(p)
+            sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            sf.write_text(json.dumps(snap.to_dict()), encoding="utf-8")
+            os.chmod(sf, 0o600)
+            return p
+
+        class _AmbiguousPhoneMacDriver(_FakeDriver):
+            def __init__(self) -> None:
+                super().__init__(
+                    BackendKind.MAC_NATIVE,
+                    provenance=HardwareProvenance.APPLE_HARDWARE,
+                )
+
+            def list_devices(self) -> list[dict[str, Any]]:
+                self.calls.append(("list_devices", (), {}))
+                return [
+                    {"name": "phone", "udid": uuid_a, "state": "Booted"},
+                    {"name": "phone", "udid": uuid_b, "state": "Booted"},
+                ]
+
+        paths = _seed_leased_a_warm_b(tmp_path / "simbox-renew-ambig")
+        drv = _AmbiguousPhoneMacDriver()
+
+        # 1. Reentrant acquire via ambiguous display name 'phone' MUST NOT extend A's lease!
+        res_acq = acquire_warm_slot(
+            paths,
+            device_name="phone",
+            backend=BackendKind.MAC_NATIVE,
+            owner="owner-a",
+            reentrant=True,
+            ttl_seconds=600,
+            driver=drv,
+        )
+        assert res_acq.ok is False
+        assert res_acq.transition == "identity_unresolved"
+        slot_a = get_warm_pool_status(paths).get_slot(BackendKind.MAC_NATIVE, uuid_a)
+        assert slot_a is not None
+        assert slot_a.lease_expires_at == orig_exp
+        assert slot_a.revision == 0
+
+        # 2. Reentrant warm --lease-owner via ambiguous 'phone' MUST ALSO refuse without booting!
+        res_warm = warm_pool_device(
+            paths,
+            device_name="phone",
+            backend=BackendKind.MAC_NATIVE,
+            lease_owner="owner-a",
+            lease_ttl_seconds=600,
+            driver=drv,
+        )
+        assert res_warm.ok is False
+        assert res_warm.transition == "identity_unresolved"
+        assert not any(call[0] == "boot_device" for call in drv.calls)
+        slot_a_after_warm = get_warm_pool_status(paths).get_slot(BackendKind.MAC_NATIVE, uuid_a)
+        assert slot_a_after_warm is not None
+        assert slot_a_after_warm.lease_expires_at == orig_exp
+        assert slot_a_after_warm.revision == 0
+
+        # 3. Driverless reentrant acquire via ambiguous 'phone' MUST refuse cleanly!
+        res_nodrv = acquire_warm_slot(
+            paths,
+            device_name="phone",
+            backend=BackendKind.MAC_NATIVE,
+            owner="owner-a",
+            reentrant=True,
+            registry=DriverRegistry(),
+        )
+        assert res_nodrv.ok is False
+        assert res_nodrv.transition == "identity_unresolved"
+
+        # 4. Inverse control: explicit UUID A request renews A cleanly even while both 'phone'
+        # simulators exist in live inventory!
+        res_uuid = acquire_warm_slot(
+            paths,
+            device_name=uuid_a,
+            backend=BackendKind.MAC_NATIVE,
+            owner="owner-a",
+            reentrant=True,
+            ttl_seconds=900,
+            driver=drv,
+        )
+        assert res_uuid.ok is True
+        assert res_uuid.transition == "renewed"
+        assert res_uuid.slot is not None
+        assert res_uuid.slot.device_name == uuid_a
+        assert res_uuid.slot.lease_id == "wpl-renew01"
+        assert res_uuid.slot.lease_expires_at != orig_exp
+
+    def test_android_reconcile_and_acquire_clear_identity_unresolved_when_single_serial_confirmed(
+        self, tmp_path: Path
+    ) -> None:
+        """CodeRabbit R14 #4: Android clears identity_unresolved on one running AVD + serial."""
+        paths = SimboxPaths(home=tmp_path / "simbox")
+        live_entries: list[dict[str, Any]] = [
+            {"name": "pixel9", "state": "Running", "serial": "emulator-5554"},
+            {"name": "pixel9", "state": "Running", "serial": "emulator-5556"},
+        ]
+
+        class _SwitchableAndroidDriver(_FakeDriver):
+            def __init__(self) -> None:
+                super().__init__(
+                    BackendKind.ANDROID,
+                    provenance=HardwareProvenance.ANDROID_HOST,
+                )
+
+            def list_devices(self) -> list[dict[str, Any]]:
+                self.calls.append(("list_devices", (), {}))
+                return [dict(e) for e in live_entries]
+
+        drv = _SwitchableAndroidDriver()
+        seeded = WarmPoolSnapshot(
+            slots=(
+                WarmPoolSlot(
+                    slot_id=canonical_slot_id(BackendKind.ANDROID, "pixel9"),
+                    device_name="pixel9",
+                    backend=BackendKind.ANDROID,
+                    state="warm",
+                    aliases=("pixel9",),
+                    updated_at=utc_now_iso(),
+                ),
+            ),
+            updated_at=utc_now_iso(),
+        )
+        sf = warm_pool_state_path(paths)
+        sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        sf.write_text(json.dumps(seeded.to_dict()), encoding="utf-8")
+        os.chmod(sf, 0o600)
+
+        # 1. Two matching pixel9 entries -> reconcile marks cold + identity_unresolved=True.
+        rec_ambig = reconcile_warm_pool(paths, drivers={BackendKind.ANDROID: drv})
+        slot_ambig = rec_ambig.get_slot(BackendKind.ANDROID, "pixel9")
+        assert slot_ambig is not None
+        assert slot_ambig.state == "cold"
+        assert slot_ambig.identity_unresolved is True
+
+        # 2. Single running entry WITHOUT a serial -> identity_unresolved stays True!
+        live_entries[:] = [{"name": "pixel9", "state": "Running"}]
+        rec_noserial = reconcile_warm_pool(paths, drivers={BackendKind.ANDROID: drv})
+        slot_noserial = rec_noserial.get_slot(BackendKind.ANDROID, "pixel9")
+        assert slot_noserial is not None
+        assert slot_noserial.identity_unresolved is True
+        acq_noserial = acquire_warm_slot(
+            paths,
+            device_name="pixel9",
+            backend=BackendKind.ANDROID,
+            owner="caller-a",
+            auto_warm=False,
+            driver=drv,
+        )
+        assert acq_noserial.ok is False
+        assert acq_noserial.transition == "identity_unresolved"
+
+        # 3. Single running entry WITH one live serial -> reconcile clears identity_unresolved!
+        live_entries[:] = [{"name": "pixel9", "state": "Running", "serial": "emulator-5554"}]
+        rec_clear = reconcile_warm_pool(paths, drivers={BackendKind.ANDROID: drv})
+        slot_clear = rec_clear.get_slot(BackendKind.ANDROID, "pixel9")
+        assert slot_clear is not None
+        assert slot_clear.state == "warm"
+        assert slot_clear.identity_unresolved is False
+
+        acq_ok = acquire_warm_slot(
+            paths,
+            device_name="pixel9",
+            backend=BackendKind.ANDROID,
+            owner="caller-a",
+            auto_warm=False,
+            registry=DriverRegistry(),
+        )
+        assert acq_ok.ok is True
+        assert acq_ok.state == "leased"
+
+        # 4. Direct acquire on an unresolved warm Android row also clears flag once driver proves
+        # one running AVD with one live serial!
+        paths_direct = SimboxPaths(home=tmp_path / "simbox-direct")
+        seeded_unresolved = WarmPoolSnapshot(
+            slots=(
+                WarmPoolSlot(
+                    slot_id=canonical_slot_id(BackendKind.ANDROID, "pixel9"),
+                    device_name="pixel9",
+                    backend=BackendKind.ANDROID,
+                    state="warm",
+                    aliases=("pixel9",),
+                    identity_unresolved=True,
+                    updated_at=utc_now_iso(),
+                ),
+            ),
+            updated_at=utc_now_iso(),
+        )
+        sf_d = warm_pool_state_path(paths_direct)
+        sf_d.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        sf_d.write_text(json.dumps(seeded_unresolved.to_dict()), encoding="utf-8")
+        os.chmod(sf_d, 0o600)
+
+        acq_direct = acquire_warm_slot(
+            paths_direct,
+            device_name="pixel9",
+            backend=BackendKind.ANDROID,
+            owner="caller-b",
+            auto_warm=False,
+            driver=drv,
+        )
+        assert acq_direct.ok is True
+        assert acq_direct.slot is not None
+        assert acq_direct.slot.identity_unresolved is False
+
+    def test_simulator_name_lease_records_uuid_and_blocks_uuid_acquire_after_rename(
+        self, tmp_path: Path
+    ) -> None:
+        """CodeRabbit R14 #5: display-name simulator lease records UUID and survives rename."""
+        uuid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+        uuid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+
+        # Subcase A: Warm name-only row -> Owner 1 acquires by 'phone' -> records uuid_a ->
+        # B joins as 'phone' -> reconcile -> A renamed -> Owner 2 requesting uuid_a is REFUSED,
+        # while Owner 2 requesting uuid_b SUCCEEDS!
+        paths_a = SimboxPaths(home=tmp_path / "simbox-warm-rename")
+        live_a: list[dict[str, Any]] = [{"name": "phone", "udid": uuid_a, "state": "Booted"}]
+
+        class _MutableMacDriver(_FakeDriver):
+            def __init__(
+                self, entries: list[dict[str, Any]], *, create_on_boot: bool = False
+            ) -> None:
+                super().__init__(
+                    BackendKind.MAC_NATIVE,
+                    provenance=HardwareProvenance.APPLE_HARDWARE,
+                )
+                self._entries = entries
+                self._create_on_boot = create_on_boot
+
+            def list_devices(self) -> list[dict[str, Any]]:
+                self.calls.append(("list_devices", (), {}))
+                return [dict(e) for e in self._entries]
+
+            def boot_device(
+                self, device_name: str, *, preset: str | None = None, dry_run: bool = False
+            ) -> DriverActionResult:
+                self.calls.append(
+                    ("boot_device", (device_name,), {"preset": preset, "dry_run": dry_run})
+                )
+                if self._create_on_boot and not self._entries:
+                    self._entries.append({"name": "phone", "udid": uuid_a, "state": "Booted"})
+                return DriverActionResult(
+                    ok=True,
+                    backend=self._backend,
+                    node_id=self._node_id,
+                    action="boot-device",
+                    device=device_name,
+                    detail=f"Booted {device_name}",
+                )
+
+        # Seed warm name-only slot with aliases=("phone",) (no UUID yet!).
+        seeded_warm = WarmPoolSnapshot(
+            slots=(
+                WarmPoolSlot(
+                    slot_id=canonical_slot_id(BackendKind.MAC_NATIVE, "phone"),
+                    device_name="phone",
+                    backend=BackendKind.MAC_NATIVE,
+                    state="warm",
+                    aliases=("phone",),
+                    updated_at=utc_now_iso(),
+                ),
+            ),
+            updated_at=utc_now_iso(),
+        )
+        sf_a = warm_pool_state_path(paths_a)
+        sf_a.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        sf_a.write_text(json.dumps(seeded_warm.to_dict()), encoding="utf-8")
+        os.chmod(sf_a, 0o600)
+
+        drv_a = _MutableMacDriver(live_a)
+        acq_1 = acquire_warm_slot(
+            paths_a,
+            device_name="phone",
+            backend=BackendKind.MAC_NATIVE,
+            owner="owner-1",
+            auto_warm=False,
+            driver=drv_a,
+        )
+        assert acq_1.ok is True
+        assert acq_1.slot is not None
+        assert acq_1.slot.canonical_uuid() == uuid_a
+
+        # Simulator B starts as 'phone', reconcile runs, then A is renamed to 'phone-renamed'.
+        live_a.append({"name": "phone", "udid": uuid_b, "state": "Booted"})
+        reconcile_warm_pool(paths_a, drivers={BackendKind.MAC_NATIVE: drv_a})
+        live_a[0]["name"] = "phone-renamed"
+
+        # Owner 2 requesting A by UUID MUST be refused (active lease on A blocks second grant)!
+        acq_2_a = acquire_warm_slot(
+            paths_a,
+            device_name=uuid_a,
+            backend=BackendKind.MAC_NATIVE,
+            owner="owner-2",
+            driver=drv_a,
+        )
+        assert acq_2_a.ok is False
+        assert acq_2_a.transition == "refused_leased"
+
+        # Inverse control: Owner 2 requesting B by UUID MUST succeed!
+        acq_2_b = acquire_warm_slot(
+            paths_a,
+            device_name=uuid_b,
+            backend=BackendKind.MAC_NATIVE,
+            owner="owner-2",
+            driver=drv_a,
+        )
+        assert acq_2_b.ok is True
+        assert acq_2_b.slot is not None
+        assert acq_2_b.slot.canonical_uuid() == uuid_b
+
+        # Subcase B: Cold boot creates Simulator A without returning udid in boot_device data ->
+        # post-boot probe captures uuid_a so rename STILL blocks Owner 2!
+        paths_b = SimboxPaths(home=tmp_path / "simbox-cold-boot-rename")
+        live_b: list[dict[str, Any]] = []
+        drv_b = _MutableMacDriver(live_b, create_on_boot=True)
+        acq_boot = acquire_warm_slot(
+            paths_b,
+            device_name="phone",
+            backend=BackendKind.MAC_NATIVE,
+            owner="owner-1",
+            driver=drv_b,
+        )
+        assert acq_boot.ok is True
+        assert acq_boot.slot is not None
+        assert acq_boot.slot.canonical_uuid() == uuid_a
+
+        live_b[0]["name"] = "phone-renamed"
+        acq_boot_2 = acquire_warm_slot(
+            paths_b,
+            device_name=uuid_a,
+            backend=BackendKind.MAC_NATIVE,
+            owner="owner-2",
+            driver=drv_b,
+        )
+        assert acq_boot_2.ok is False
+        assert acq_boot_2.transition == "refused_leased"
+
+        # Subcase C: Pre-existing legacy active name-only lease (zero UUIDs) whose simulator was
+        # renamed away (leaving 'phone' absent from inventory) blocks UUID acquire AND cooling!
+        paths_c = SimboxPaths(home=tmp_path / "simbox-legacy-unanchored")
+        future_exp = (datetime.now(UTC) + timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
+        snap_legacy = WarmPoolSnapshot(
+            slots=(
+                WarmPoolSlot(
+                    slot_id=canonical_slot_id(BackendKind.MAC_NATIVE, "phone"),
+                    device_name="phone",
+                    backend=BackendKind.MAC_NATIVE,
+                    state="leased",
+                    lease_owner="owner-1",
+                    lease_id="wpl-legacy-nameonly",
+                    lease_expires_at=future_exp,
+                    aliases=("phone",),
+                    updated_at=utc_now_iso(),
+                ),
+            ),
+            updated_at=utc_now_iso(),
+        )
+        sf_c = warm_pool_state_path(paths_c)
+        sf_c.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        sf_c.write_text(json.dumps(snap_legacy.to_dict()), encoding="utf-8")
+        os.chmod(sf_c, 0o600)
+
+        drv_c = _MutableMacDriver([{"name": "phone-renamed", "udid": uuid_a, "state": "Booted"}])
+        acq_legacy_2 = acquire_warm_slot(
+            paths_c,
+            device_name=uuid_a,
+            backend=BackendKind.MAC_NATIVE,
+            owner="owner-2",
+            driver=drv_c,
+        )
+        assert acq_legacy_2.ok is False
+        assert acq_legacy_2.transition == "refused_leased"
+        cool_legacy = cool_pool_device(
+            paths_c,
+            device_name=uuid_a,
+            backend=BackendKind.MAC_NATIVE,
+            allow_stop=True,
+            driver=drv_c,
+        )
+        assert cool_legacy.ok is False
+        assert cool_legacy.transition == "refused_leased"
+
+    def test_android_failed_stop_without_verified_serial_invalidates_warm_cache(
+        self, tmp_path: Path
+    ) -> None:
+        """CodeRabbit R14 #11: empty validated_android_serials cannot preserve warm after fail."""
+        paths = SimboxPaths(home=tmp_path / "simbox")
+
+        class _SerialLessFailStopDriver(_FakeDriver):
+            def __init__(self) -> None:
+                super().__init__(
+                    BackendKind.ANDROID,
+                    provenance=HardwareProvenance.ANDROID_HOST,
+                    fail_cool=True,
+                )
+
+            def list_devices(self) -> list[dict[str, Any]]:
+                self.calls.append(("list_devices", (), {}))
+                return [{"name": "pixel9", "state": "Running"}]
+
+        seeded = WarmPoolSnapshot(
+            slots=(
+                WarmPoolSlot(
+                    slot_id=canonical_slot_id(BackendKind.ANDROID, "pixel9"),
+                    device_name="pixel9",
+                    backend=BackendKind.ANDROID,
+                    state="warm",
+                    aliases=("pixel9",),
+                    updated_at=utc_now_iso(),
+                ),
+            ),
+            updated_at=utc_now_iso(),
+        )
+        sf = warm_pool_state_path(paths)
+        sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        sf.write_text(json.dumps(seeded.to_dict()), encoding="utf-8")
+        os.chmod(sf, 0o600)
+
+        res = cool_pool_device(
+            paths,
+            device_name="pixel9",
+            backend=BackendKind.ANDROID,
+            driver=_SerialLessFailStopDriver(),
+        )
+        assert res.ok is False
+        assert res.state == "cold"
+
+        acq = acquire_warm_slot(
+            paths,
+            device_name="pixel9",
+            backend=BackendKind.ANDROID,
+            owner="caller-a",
+            auto_warm=False,
+            registry=DriverRegistry(),
+        )
+        assert acq.ok is False
+        assert acq.transition == "not_warm"
+
+    def test_reconcile_preserves_interrupted_cooling_warning_when_ambiguous_candidate_still_running(
+        self, tmp_path: Path
+    ) -> None:
+        """CodeRabbit R14 #12: abandoned cooling keeps last_error if an ambiguous sim still runs."""
+        uuid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+        uuid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+
+        def _seed_abandoned_cooling(home: Path) -> SimboxPaths:
+            p = SimboxPaths(home=home)
+            now_iso = utc_now_iso()
+            snap = WarmPoolSnapshot(
+                slots=(
+                    WarmPoolSlot(
+                        slot_id=canonical_slot_id(BackendKind.MAC_NATIVE, "phone"),
+                        device_name="phone",
+                        backend=BackendKind.MAC_NATIVE,
+                        state="cooling",
+                        pending_op="cooling",
+                        pending_op_id="wpop-dead001",
+                        pending_op_pid=99999999,
+                        pending_op_host=socket.gethostname(),
+                        aliases=("phone",),
+                        updated_at=now_iso,
+                    ),
+                ),
+                updated_at=now_iso,
+            )
+            sf = warm_pool_state_path(p)
+            sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            sf.write_text(json.dumps(snap.to_dict()), encoding="utf-8")
+            os.chmod(sf, 0o600)
+            return p
+
+        class _StaticMacDriver(_FakeDriver):
+            def __init__(self, entries: list[dict[str, Any]]) -> None:
+                super().__init__(
+                    BackendKind.MAC_NATIVE,
+                    provenance=HardwareProvenance.APPLE_HARDWARE,
+                )
+                self._entries = entries
+
+            def list_devices(self) -> list[dict[str, Any]]:
+                return [dict(e) for e in self._entries]
+
+        # Case A: One of two 'phone' simulators is STILL Booted -> non-cacheable 'cold' +
+        # identity_unresolved=True, AND interrupted-cooling last_error MUST be preserved!
+        paths_run = _seed_abandoned_cooling(tmp_path / "simbox-ambig-still-running")
+        drv_run = _StaticMacDriver(
+            [
+                {"name": "phone", "udid": uuid_a, "state": "Booted"},
+                {"name": "phone", "udid": uuid_b, "state": "Shutdown"},
+            ]
+        )
+        rec_run = reconcile_warm_pool(paths_run, drivers={BackendKind.MAC_NATIVE: drv_run})
+        slot_run = rec_run.get_slot(BackendKind.MAC_NATIVE, "phone")
+        assert slot_run is not None
+        assert slot_run.state == "cold"
+        assert slot_run.pending_op is None
+        assert slot_run.identity_unresolved is True
+        assert slot_run.last_error is not None
+        assert "interrupted cooling" in slot_run.last_error.lower()
+
+        # Case B (control): Both 'phone' simulators are Shutdown -> error cleared cleanly!
+        paths_stop = _seed_abandoned_cooling(tmp_path / "simbox-ambig-both-shutdown")
+        drv_stop = _StaticMacDriver(
+            [
+                {"name": "phone", "udid": uuid_a, "state": "Shutdown"},
+                {"name": "phone", "udid": uuid_b, "state": "Shutdown"},
+            ]
+        )
+        rec_stop = reconcile_warm_pool(paths_stop, drivers={BackendKind.MAC_NATIVE: drv_stop})
+        slot_stop = rec_stop.get_slot(BackendKind.MAC_NATIVE, "phone")
+        assert slot_stop is not None
+        assert slot_stop.state == "cold"
+        assert slot_stop.pending_op is None
+        assert slot_stop.identity_unresolved is True
+        assert slot_stop.last_error is None

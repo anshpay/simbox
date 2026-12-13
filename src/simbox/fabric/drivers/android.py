@@ -2354,7 +2354,10 @@ class AndroidDriver:
         self._boot_transition_lock = threading.Lock()
         self._last_boot_transition: dict[str, Any] | None = None
         self._last_boot_op_id: str | None = None
+        self._real_boot_seq: int = 0
         self._active_boot_transitions: dict[str, dict[str, Any]] = {}
+        self._active_real_boot_ops: set[str] = set()
+        self._dry_run_start_seqs: dict[str, int] = {}
         self._completed_boot_transitions: dict[str, dict[str, Any]] = {}
 
     @property
@@ -2383,6 +2386,7 @@ class AndroidDriver:
                 f"last_boot_transition must be a dict or None, got {type(value).__name__}"
             )
         with self._boot_transition_lock:
+            self._real_boot_seq += 1
             self._last_boot_op_id = None
             self._last_boot_transition = dict(value) if value is not None else None
 
@@ -2400,7 +2404,13 @@ class AndroidDriver:
                 record = self._completed_boot_transitions.get(op_id)
             return dict(record) if record is not None else None
 
-    def _begin_boot_transition(self, op_id: str, device: object) -> None:
+    def _begin_boot_transition(
+        self,
+        op_id: str,
+        device: object,
+        *,
+        dry_run: bool = False,
+    ) -> None:
         record: dict[str, Any] = {
             "op_id": op_id,
             "device": device,
@@ -2412,12 +2422,19 @@ class AndroidDriver:
             "cleanup_succeeded": None,
             "serial": None,
         }
+        if dry_run:
+            record["dry_run"] = True
         with self._boot_transition_lock:
             # Active records are never evicted while in flight; history caps apply only
             # once an operation completes in `_finish_boot_transition`.
             self._active_boot_transitions[op_id] = record
-            self._last_boot_op_id = op_id
-            self._last_boot_transition = record
+            if dry_run:
+                self._dry_run_start_seqs[op_id] = self._real_boot_seq
+            else:
+                self._real_boot_seq += 1
+                self._active_real_boot_ops.add(op_id)
+                self._last_boot_op_id = op_id
+                self._last_boot_transition = record
 
     def _update_boot_transition(self, op_id: str, **updates: Any) -> None:
         """Update ONLY the operation-scoped transition record belonging to ``op_id``."""
@@ -2442,16 +2459,15 @@ class AndroidDriver:
         self,
         op_id: str,
         *,
-        clear_latest_if_owner: bool = False,
+        clear_latest_if_isolated_dry_run: bool = False,
     ) -> dict[str, Any]:
         """Move ``op_id`` from active tracking into bounded completed history."""
         with self._boot_transition_lock:
             record = self._active_boot_transitions.pop(op_id, None)
+            self._active_real_boot_ops.discard(op_id)
+            dry_start_seq = self._dry_run_start_seqs.pop(op_id, None)
             if record is None:
                 existing = self._completed_boot_transitions.get(op_id)
-                if clear_latest_if_owner and self._last_boot_op_id == op_id:
-                    self._last_boot_op_id = None
-                    self._last_boot_transition = None
                 return dict(existing) if existing is not None else {"op_id": op_id}
             self._completed_boot_transitions[op_id] = record
             while len(self._completed_boot_transitions) > _MAX_TRACKED_BOOT_OPS:
@@ -2459,12 +2475,16 @@ class AndroidDriver:
                 if oldest_key == op_id:
                     break
                 self._completed_boot_transitions.pop(oldest_key, None)
-            if self._last_boot_op_id == op_id:
-                if clear_latest_if_owner:
+            if clear_latest_if_isolated_dry_run:
+                if (
+                    dry_start_seq is not None
+                    and not self._active_real_boot_ops
+                    and self._real_boot_seq == dry_start_seq
+                ):
                     self._last_boot_op_id = None
                     self._last_boot_transition = None
-                else:
-                    self._last_boot_transition = record
+            elif self._last_boot_op_id == op_id:
+                self._last_boot_transition = record
             return dict(record)
 
     def _attach_exception_boot_context(self, exc: BaseException, op_id: str) -> None:
@@ -4679,7 +4699,7 @@ class AndroidDriver:
     ) -> DriverActionResult:
         """Boot an Android AVD headless, verify ``sys.boot_completed == 1``, or roll back."""
         boot_op_id = uuid.uuid4().hex
-        self._begin_boot_transition(boot_op_id, device_name)
+        self._begin_boot_transition(boot_op_id, device_name, dry_run=dry_run is True)
         try:
             return self._boot_device_impl(
                 boot_op_id=boot_op_id,
@@ -4733,7 +4753,10 @@ class AndroidDriver:
 
         started = time.monotonic()
         if dry_run:
-            snapshot = self._finish_boot_transition(boot_op_id, clear_latest_if_owner=True)
+            snapshot = self._finish_boot_transition(
+                boot_op_id,
+                clear_latest_if_isolated_dry_run=True,
+            )
             return DriverActionResult(
                 ok=True,
                 backend=self.backend,
@@ -5039,18 +5062,60 @@ class AndroidDriver:
                     break
                 if pre_matches:
                     # The same pre-spawn unresolved emulator attachment just resolved to
-                    # clean_name: terminate our redundant duplicate spawn and preserve ownership.
+                    # clean_name: terminate our redundant duplicate spawn without claiming
+                    # ownership of the pre-existing AVD.
                     dup_proc = spawned_proc
                     spawned_proc = None
+                    pre_serial = pre_matches[0].serial
+                    dup_pid = getattr(dup_proc, "pid", None)
                     self._update_boot_transition(
                         boot_op_id,
-                        attempted=True,
-                        did_transition=True,
-                        partial_boot=True,
+                        prior_state="running",
+                        attempted=False,
+                        did_transition=False,
+                        partial_boot=False,
                         cleanup_attempted=True,
                         cleanup_succeeded=False,
+                        redundant_spawn_cleaned=False,
+                        redundant_spawn_pid=dup_pid,
+                        serial=pre_serial,
                     )
                     redundant_cleaned = _terminate_process_group(dup_proc)
+                    if not redundant_cleaned:
+                        pid_desc = f" (pid={dup_pid})" if dup_pid is not None else ""
+                        fail_data: dict[str, Any] = {
+                            "device_id": clean_name,
+                            "serial": pre_serial,
+                            "preexisting_serial": pre_serial,
+                            "prior_state": "running",
+                            "lifecycle_transition": "noop",
+                            "partial_boot": False,
+                            "did_transition": False,
+                            "cleanup_attempted": True,
+                            "cleanup_succeeded": False,
+                            "redundant_spawn_cleaned": False,
+                            "redundant_spawn_pid": dup_pid,
+                            "log_path": str(log_path),
+                        }
+                        if len(pre_matches) > 1:
+                            fail_data["serials"] = [m.serial for m in pre_matches]
+                        return _finalize_boot_result(
+                            DriverActionResult(
+                                ok=False,
+                                backend=self.backend,
+                                node_id=self._node_id,
+                                action="boot-device",
+                                device=clean_name,
+                                detail=(
+                                    f"Pre-existing Android AVD {clean_name!r} ({pre_serial}) is "
+                                    "already attached, but failed to reap redundant emulator "
+                                    f"process{pid_desc}; inspect {log_path}"
+                                ),
+                                duration_ms=self._duration_ms(started),
+                                data=fail_data,
+                            )
+                        )
+                    self._update_boot_transition(boot_op_id, redundant_spawn_cleaned=True)
                     return _finalize_boot_result(
                         self._handle_preexisting_boot_matches(
                             adb_bin,
@@ -5060,7 +5125,7 @@ class AndroidDriver:
                             wait_deadline=boot_deadline,
                             started=started,
                             primary_sdk_root=primary_sdk_root,
-                            redundant_cleaned=redundant_cleaned,
+                            redundant_cleaned=True,
                         )
                     )
                 if confirm_retryable:

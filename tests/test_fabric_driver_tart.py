@@ -4275,6 +4275,175 @@ class TestListAndEnsureDevice:
         with pytest.raises(FabricError, match="Tart ensure lock"):
             driver2.ensure_device(spec)
 
+    def test_ensure_device_pins_captured_store_across_symlink_retarget_and_store_swap(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """CR R14 #1: pin captured store across disk-space, journals, clone, metadata & publish."""
+        paths = SimboxPaths(home=tmp_path / "home")
+        store_a = (tmp_path / "store-a").resolve()
+        store_b = (tmp_path / "store-b").resolve()
+        for st_dir in (store_a, store_b):
+            (st_dir / "tmp").mkdir(parents=True)
+            (st_dir / "cache" / "OCIs").mkdir(parents=True)
+            (st_dir / "vms").mkdir(parents=True)
+        tart_link = tmp_path / "tart-active-link"
+        os.symlink(store_a, tart_link)
+        monkeypatch.setenv("TART_HOME", str(tart_link))
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+
+        # Part A: Retarget `TART_HOME` symlink from store_a -> store_b immediately after initial
+        # `tart list` (before OCI disk-space check, staging journal, clone, provenance, publish).
+        probed_disk_paths: list[Path] = []
+        observed_cmds: list[tuple[str, str]] = []
+        retargeted = False
+
+        def _spy_disk_usage(path: Any) -> _FakeDiskUsage:
+            probed_disk_paths.append(Path(path).resolve())
+            return _PLENTY_DISK_USAGE
+
+        monkeypatch.setattr(core_fs.shutil, "disk_usage", _spy_disk_usage)
+
+        def _fake_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            nonlocal retargeted
+            env = kwargs.get("env") or {}
+            child_store = Path(str(env["TART_HOME"]))
+            observed_cmds.append((argv[1], str(child_store)))
+            if argv[1] == "list":
+                if not retargeted:
+                    retargeted = True
+                    tart_link.unlink()
+                    os.symlink(store_b, tart_link)
+                return _completed(
+                    argv,
+                    stdout=_tart_list_payload(_list_fake_tart_vms(child_store)),
+                )
+            if argv[1] == "clone":
+                _write_fake_tart_vm_config(child_store, argv[3])
+                return _completed(argv, returncode=0)
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
+        driver = MacTartVmDriver(paths=paths)
+        spec = DeviceSpec(
+            name="pinned-oci-vm",
+            platform="macos",
+            preset="ghcr.io/cirruslabs/macos-tahoe-base:latest",
+            runtime="macos-26",
+            backend=BackendKind.MAC_TART_VM,
+        )
+        res = driver.ensure_device(spec)
+
+        assert res.ok is True
+        assert res.data["action"] == "cloned"
+        assert retargeted is True
+        # Every subprocess and disk-space probe stayed pinned to store_a (never store_b!).
+        assert observed_cmds == [("list", str(store_a)), ("clone", str(store_a))]
+        assert probed_disk_paths
+        assert all(p == store_a or store_a in p.parents for p in probed_disk_paths)
+        assert not any(p == store_b or store_b in p.parents for p in probed_disk_paths)
+        # Published VM and provenance live strictly in store_a; store_b stays completely clean!
+        assert (store_a / "vms" / "pinned-oci-vm" / "config.json").is_file()
+        assert not (store_b / "vms" / "pinned-oci-vm").exists()
+        store_a_meta = driver._load_vm_meta_record("pinned-oci-vm", tart_home=store_a)
+        assert store_a_meta is not None
+        assert store_a_meta["tart_home"] == str(store_a)
+        assert driver._load_vm_meta_record("pinned-oci-vm", tart_home=store_b) is None
+        assert not driver._vm_meta_dir_for_store(store_b).exists()
+
+        # Part B: Captured store_a is swapped on disk to a different directory `(st_dev, st_ino)`
+        # mid-ensure -> aborts with FabricError before cloning/publishing!
+        tart_link.unlink()
+        os.symlink(store_a, tart_link)
+        swapped_store_a = tmp_path / "store-a-old"
+        swap_triggered = False
+
+        def _fake_run_swap(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            nonlocal swap_triggered
+            env = kwargs.get("env") or {}
+            child_store = Path(str(env["TART_HOME"]))
+            if argv[1] == "list":
+                if not swap_triggered:
+                    swap_triggered = True
+                    # Move original store_a aside and create a brand-new directory at the same path
+                    # with a distinct inode.
+                    store_a.rename(swapped_store_a)
+                    (store_a / "vms").mkdir(parents=True)
+                return _completed(
+                    argv,
+                    stdout=_tart_list_payload(_list_fake_tart_vms(child_store)),
+                )
+            raise AssertionError(f"Clone/tool should not run after store swap: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run_swap)
+        with pytest.raises(FabricError, match="changed or became unavailable during ensure"):
+            driver.ensure_device(
+                DeviceSpec(
+                    name="swap-victim",
+                    platform="macos",
+                    preset="macos-26-base",
+                    runtime="macos-26",
+                )
+            )
+        assert not (store_a / "vms" / "swap-victim").exists()
+
+    def test_ensure_device_dry_run_rejects_incomplete_destination_missing_nvram(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """CR R14 #9: dry-run rejects incomplete dest while bypassing template if complete."""
+        tart_home = (tmp_path / "tart-home-dry-incomplete").resolve()
+        (tart_home / "vms").mkdir(parents=True)
+        paths = SimboxPaths(home=tmp_path / "home")
+        driver = MacTartVmDriver(paths=paths, tart_home=tart_home)
+
+        # Incomplete on-disk destination: config.json + disk.img exist, but nvram.bin is missing
+        # and no provenance exists. Dry-run MUST fail closed (matching real ensure).
+        _write_fake_tart_vm_config(tart_home, "macos-26", create_disk=True, create_nvram=False)
+        spec = DeviceSpec(
+            name="macos-26",
+            platform="macos",
+            preset="macos-26-base",
+            runtime="macos-26",
+        )
+        with pytest.raises(FabricError, match=r"incomplete.*nvram\.bin"):
+            driver.ensure_device(spec, dry_run=True)
+
+        # Inverse control: once nvram.bin is present, destination is a complete existing VM so
+        # dry-run accepts it AND still bypasses template inspection even if the template has a
+        # corrupt/unreadable provenance target.
+        (tart_home / "vms" / "macos-26" / "nvram.bin").write_bytes(b"fake-tart-nvram")
+        _write_fake_tart_vm_config(tart_home, "macos-26-base")
+        template_id = driver._read_vm_instance_identity_at_dir(tart_home / "vms" / "macos-26-base")
+        assert template_id is not None
+        driver._save_vm_meta_record(
+            "macos-26-base",
+            {
+                "schema_version": 1,
+                "vm_name": "macos-26-base",
+                "tart_home": str(tart_home),
+                "source": "macos-15-base",
+                "verified_runtimes": ["macos", "macos-15-base", "macos-15"],
+                "instance_identity": template_id,
+                "cloned_at": "2026-01-01T00:00:00+00:00",
+            },
+            tart_home=tart_home,
+        )
+        template_config = tart_home / "vms" / "macos-26-base" / "config.json"
+        real_open = os.open
+
+        def _eio_on_template(path: Any, *args: Any, **kwargs: Any) -> int:
+            if Path(path) == template_config:
+                raise OSError(errno.EIO, "simulated template I/O error")
+            return real_open(path, *args, **kwargs)
+
+        monkeypatch.setattr(mac_tart_vm.os, "open", _eio_on_template)
+        res = driver.ensure_device(spec, dry_run=True)
+        assert res.ok is True
+        assert res.data["dry_run"] is True
+
 
 # ---------------------------------------------------------------------------
 # Apple 2-VM-per-host SLA admission control
@@ -5289,16 +5458,48 @@ class TestTartSlaAdmissionControl:
 
         # Part B (Inverse control — case-sensitive filesystem): TWO genuinely distinct dirs
         # differing only by case have DIFFERENT st_ino and MUST remain distinct stores!
+        # Use two real backing dirs with names that stay distinct on case-insensitive APFS
+        # and mock ONLY the path-to-identity mapping for the case-only spellings.
         monkeypatch.setattr(mac_tart_vm.os, "lstat", real_lstat)
         monkeypatch.setattr(mac_tart_vm.os, "stat", real_stat)
         monkeypatch.setattr(Path, "resolve", real_path_resolve)
 
         cs_paths = SimboxPaths(home=tmp_path / "cs-home")
-        cs_upper = (tmp_path / "CaseStore").resolve()
-        cs_lower = (tmp_path / "casestore").resolve()
-        cs_upper.mkdir()
-        cs_lower.mkdir()
-        assert os.lstat(cs_upper).st_ino != os.lstat(cs_lower).st_ino
+        cs_upper_backing = (tmp_path / "case-store-backing-upper").resolve()
+        cs_lower_backing = (tmp_path / "case-store-backing-lower").resolve()
+        cs_upper_backing.mkdir()
+        cs_lower_backing.mkdir()
+        cs_upper_stat = real_lstat(cs_upper_backing)
+        cs_lower_stat = real_lstat(cs_lower_backing)
+        assert cs_upper_stat.st_ino != cs_lower_stat.st_ino
+
+        cs_upper = tmp_path.resolve() / "CaseStore"
+        cs_lower = tmp_path.resolve() / "casestore"
+        cs_stat_map: dict[Path, os.stat_result] = {
+            cs_upper: cs_upper_stat,
+            cs_lower: cs_lower_stat,
+        }
+
+        def _cs_lstat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+            mapped = cs_stat_map.get(Path(path))
+            if mapped is not None:
+                return mapped
+            return real_lstat(path, *args, **kwargs)
+
+        def _cs_stat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+            mapped = cs_stat_map.get(Path(path))
+            if mapped is not None:
+                return mapped
+            return real_stat(path, *args, **kwargs)
+
+        def _cs_resolve(self_path: Path, strict: bool = False) -> Path:
+            if self_path in cs_stat_map:
+                return self_path
+            return real_path_resolve(self_path, strict=strict)
+
+        monkeypatch.setattr(mac_tart_vm.os, "lstat", _cs_lstat)
+        monkeypatch.setattr(mac_tart_vm.os, "stat", _cs_stat)
+        monkeypatch.setattr(Path, "resolve", _cs_resolve)
 
         cs_state: dict[str, dict[str, bool]] = {
             str(cs_upper): {"vm-1": False, "vm-2": False},
@@ -5477,6 +5678,147 @@ class TestTartSlaAdmissionControl:
         assert res_vanished.data["did_transition"] is False
         assert all(op != "run" for op, _ in recorded_ops)
         assert _read_sla_ledger(paths)["reservations"] == {}
+
+    def test_sla_same_store_admission_lists_after_reconciliation_and_keeps_live_child_pid(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """CR R14 #2: same-store admission lists AFTER reconciliation & retains live child_pid."""
+        paths = SimboxPaths(home=tmp_path / "home")
+        store = (tmp_path / "store").resolve()
+        store.mkdir()
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+
+        # Part A: Owner Simbox process for vm-1 dies right as vm-1 enters running state (no
+        # child_pid recorded yet). Admission MUST reconcile the ledger BEFORE listing local VMs
+        # so vm-1 is observed running alongside vm-2 and vm-3 is rejected under the 2-VM SLA!
+        dead_owner_pid = 991001
+        live_child_pid = 991002
+        child_is_alive = True
+        real_kill = os.kill
+
+        def _fake_kill(pid: int, sig: int) -> None:
+            if sig == 0 and pid == dead_owner_pid:
+                raise ProcessLookupError(errno.ESRCH, "No such process")
+            if sig == 0 and pid == live_child_pid:
+                if not child_is_alive:
+                    raise ProcessLookupError(errno.ESRCH, "No such process")
+                return
+            real_kill(pid, sig)
+
+        monkeypatch.setattr(mac_tart_vm.os, "kill", _fake_kill)
+
+        driver = MacTartVmDriver(paths=paths, tart_home=store, poll_interval=0.005)
+        res_key_vm1 = driver._sla_reservation_key("vm-1")
+        driver._save_sla_ledger(
+            {
+                res_key_vm1: {
+                    "tart_home": str(store),
+                    "vm_name": "vm-1",
+                    "pid": dead_owner_pid,
+                    "token": "tok-dead-owner",
+                    "acquired_at": time.time() - 5.0,
+                    "expires_at": time.time() + 120.0,
+                }
+            },
+            known_stores=[str(store)],
+        )
+
+        event_order: list[str] = []
+        vm1_running = False
+        vm2_running = True
+        vm3_running = False
+
+        real_reconcile = driver._load_and_reconcile_sla_ledger
+
+        def _spy_reconcile(*, now: float) -> tuple[dict[str, dict[str, Any]], list[str], bool]:
+            nonlocal vm1_running
+            event_order.append("reconcile")
+            result = real_reconcile(now=now)
+            # Simulate vm-1 becoming visible in `tart list` right as owner died/reconciled!
+            vm1_running = True
+            return result
+
+        monkeypatch.setattr(driver, "_load_and_reconcile_sla_ledger", _spy_reconcile)
+
+        def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            if argv[1] == "list":
+                event_order.append("list")
+                return _completed(
+                    argv,
+                    stdout=_tart_list_payload(
+                        [
+                            {
+                                "Source": "local",
+                                "Name": "vm-1",
+                                "State": "running" if vm1_running else "stopped",
+                                "Running": vm1_running,
+                            },
+                            {
+                                "Source": "local",
+                                "Name": "vm-2",
+                                "State": "running" if vm2_running else "stopped",
+                                "Running": vm2_running,
+                            },
+                            {
+                                "Source": "local",
+                                "Name": "vm-3",
+                                "State": "running" if vm3_running else "stopped",
+                                "Running": vm3_running,
+                            },
+                        ]
+                    ),
+                )
+            if argv[1] == "ip":
+                return _completed(argv, stdout="192.168.64.55\n")
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
+
+        with pytest.raises(FabricError, match="Apple macOS SLA"):
+            driver.boot_device("vm-3", boot_timeout=5.0)
+        assert event_order[:2] == ["reconcile", "list"]
+
+        # Part B: Dead owner PID + LIVE detached `child_pid` while vm-1 is NOT yet reported
+        # `Running: true` -> reservation MUST survive reconciliation and block vm-3!
+        monkeypatch.setattr(driver, "_load_and_reconcile_sla_ledger", real_reconcile)
+        vm1_running = False
+        child_is_alive = True
+        driver._save_sla_ledger(
+            {
+                res_key_vm1: {
+                    "tart_home": str(store),
+                    "vm_name": "vm-1",
+                    "pid": dead_owner_pid,
+                    "child_pid": live_child_pid,
+                    "token": "tok-live-child",
+                    "acquired_at": time.time() - 5.0,
+                    "expires_at": time.time() + 120.0,
+                }
+            },
+            known_stores=[str(store)],
+        )
+
+        with pytest.raises(FabricError, match="Apple macOS SLA"):
+            driver.boot_device("vm-3", boot_timeout=5.0)
+        assert res_key_vm1 in _read_sla_ledger(paths)["reservations"]
+
+        # Once `child_pid` exits and vm-1 is still stopped, reconciliation prunes the stale
+        # reservation and vm-3 boots cleanly!
+        child_is_alive = False
+
+        def _fake_spawn(argv: list[str], **_kw: Any) -> _FakePopen:
+            nonlocal vm3_running
+            vm3_running = True
+            return _FakePopen(argv, pid=live_child_pid + 1)
+
+        monkeypatch.setattr(driver, "_spawn_tart_run", _fake_spawn)
+        res_vm3 = driver.boot_device("vm-3", boot_timeout=5.0)
+        assert res_vm3.ok is True
+        assert res_key_vm1 not in _read_sla_ledger(paths)["reservations"]
 
 
 # ---------------------------------------------------------------------------
@@ -6689,9 +7031,10 @@ class TestTartLifecycleAndRollback:
 
         # Spy on `_sla_lock` calls:
         # 1) Admission lock acquisition (timeout=10.0) -> succeeds.
-        # 2) Startup reservation release (timeout=1.0 remaining budget!) -> times out!
-        # 3) Cleanup ownership verification (separate cleanup budget) -> succeeds.
-        # 4) Cleanup reservation release (separate default SLA budget) -> succeeds.
+        # 2) Post-spawn child_pid persistence (timeout=10.0 remaining budget) -> succeeds.
+        # 3) Startup reservation release (timeout=1.0 remaining budget!) -> times out!
+        # 4) Cleanup ownership verification (separate cleanup budget) -> succeeds.
+        # 5) Cleanup reservation release (separate default SLA budget) -> succeeds.
         real_sla_lock = driver._sla_lock
         observed_lock_timeouts: list[float | None] = []
 
@@ -6699,7 +7042,7 @@ class TestTartLifecycleAndRollback:
         def _spy_sla_lock(*, timeout: float | None = None) -> Iterator[None]:
             observed_lock_timeouts.append(timeout)
             call_idx = len(observed_lock_timeouts)
-            if call_idx == 2:
+            if call_idx == 3:
                 now_box[0] = 1010.5
                 raise FabricError(
                     f"Timed out after {timeout}s waiting for Tart SLA lock (contended)"
@@ -6718,11 +7061,161 @@ class TestTartLifecycleAndRollback:
         assert _read_sla_ledger(paths)["reservations"] == {}
 
         # Verify exact budgets passed to each `_sla_lock` acquisition:
-        assert len(observed_lock_timeouts) == 4
+        assert len(observed_lock_timeouts) == 5
         assert observed_lock_timeouts[0] == pytest.approx(10.0)  # admission
-        assert observed_lock_timeouts[1] == pytest.approx(1.0)  # startup release remaining budget!
-        assert observed_lock_timeouts[2] == pytest.approx(30.0)  # cleanup ownership check budget
-        assert observed_lock_timeouts[3] is None  # cleanup release uses default 30s SLA budget
+        assert observed_lock_timeouts[1] == pytest.approx(10.0)  # post-spawn child_pid update
+        assert observed_lock_timeouts[2] == pytest.approx(1.0)  # startup release remaining budget!
+        assert observed_lock_timeouts[3] == pytest.approx(30.0)  # cleanup ownership check budget
+        assert observed_lock_timeouts[4] is None  # cleanup release uses default 30s SLA budget
+
+    def test_boot_device_interrupted_rollback_finalizes_reservation_safely(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """CR R14 #10: second KeyboardInterrupt during rollback cannot strand or breach SLA."""
+        paths = SimboxPaths(home=tmp_path / "home")
+        store = (tmp_path / "store").resolve()
+        store.mkdir()
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+
+        # Part A: Second KeyboardInterrupt escapes `_cleanup_failed_boot()` while child is STILL
+        # ALIVE -> reservation is retained with `cleanup_interrupted=True` + `child_pid` so a
+        # replacement cannot violate SLA, yet this SAME long-lived process recovers as soon as
+        # `child_pid` exits!
+        fake_child_pid = 992001
+        child_alive = True
+        real_kill = os.kill
+
+        def _fake_kill(pid: int, sig: int) -> None:
+            if sig == 0 and pid == fake_child_pid:
+                if not child_alive:
+                    raise ProcessLookupError(errno.ESRCH, "No such process")
+                return
+            real_kill(pid, sig)
+
+        monkeypatch.setattr(mac_tart_vm.os, "kill", _fake_kill)
+
+        vm_state = {"vm-ki": False, "vm-other": True, "vm-third": False}
+        interrupt_on_ip = True
+
+        def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            if argv[1] == "list":
+                return _completed(
+                    argv,
+                    stdout=_tart_list_payload(
+                        [
+                            {
+                                "Source": "local",
+                                "Name": name,
+                                "State": "running" if running else "stopped",
+                                "Running": running,
+                            }
+                            for name, running in sorted(vm_state.items())
+                        ]
+                    ),
+                )
+            if argv[1] == "ip":
+                if interrupt_on_ip:
+                    raise KeyboardInterrupt("first interrupt during tart ip")
+                return _completed(argv, stdout="192.168.64.88\n")
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
+        driver = MacTartVmDriver(paths=paths, tart_home=store, poll_interval=0.005)
+        live_proc = _FakePopen(["tart", "run", "vm-ki"], pid=fake_child_pid)
+
+        def _spawn_part_a(argv: list[str], **_kw: Any) -> _FakePopen:
+            vm_state[argv[-1]] = True
+            return live_proc
+
+        def _interrupt_cleanup(*_args: Any, **_kwargs: Any) -> bool:
+            raise KeyboardInterrupt("second interrupt inside cleanup")
+
+        monkeypatch.setattr(driver, "_spawn_tart_run", _spawn_part_a)
+        monkeypatch.setattr(driver, "_cleanup_failed_boot", _interrupt_cleanup)
+
+        with pytest.raises(KeyboardInterrupt, match="second interrupt") as exc_info:
+            driver.boot_device("vm-ki", boot_timeout=5.0)
+        # Outer exception-attachment boundary and transition retirement stay intact.
+        assert hasattr(exc_info.value, "boot_op_id")
+        assert driver._active_boot_transitions == {}
+
+        # Reservation MUST remain marked `cleanup_interrupted=True` with `child_pid`.
+        res_key_ki = driver._sla_reservation_key("vm-ki")
+        ledger_after_ki = _read_sla_ledger(paths)["reservations"]
+        assert res_key_ki in ledger_after_ki
+        assert ledger_after_ki[res_key_ki]["cleanup_interrupted"] is True
+        assert ledger_after_ki[res_key_ki]["child_pid"] == fake_child_pid
+
+        # While `fake_child_pid` is still alive:
+        # 1) Retrying vm-ki fails closed (even if vm-ki stopped reporting running).
+        vm_state["vm-ki"] = False
+        with pytest.raises(FabricError, match="already has an active startup reservation"):
+            driver.boot_device("vm-ki", boot_timeout=5.0)
+        # 2) Booting vm-third alongside running vm-other is rejected at the 2-VM SLA cap!
+        with pytest.raises(FabricError, match="Apple macOS SLA"):
+            driver.boot_device("vm-third", boot_timeout=5.0)
+
+        # Once `fake_child_pid` exits — while this SAME caller process (os.getpid()) stays alive —
+        # reconciliation reaps the handle, prunes the interrupted reservation, and retry succeeds!
+        child_alive = False
+        live_proc._returncode = -15
+        interrupt_on_ip = False
+
+        def _spawn_retry(argv: list[str], **_kw: Any) -> _FakePopen:
+            vm_state[argv[-1]] = True
+            return _FakePopen(argv, pid=fake_child_pid + 1)
+
+        monkeypatch.setattr(driver, "_spawn_tart_run", _spawn_retry)
+        res_retry = driver.boot_device("vm-ki", boot_timeout=5.0)
+        assert res_retry.ok is True
+        assert driver._unreaped_procs == []
+        assert _read_sla_ledger(paths)["reservations"] == {}
+
+        # Part B: Second KeyboardInterrupt escapes `_cleanup_failed_boot()` AFTER child exit is
+        # confirmed (`proc.poll() is not None`) AND VM is confirmed stopped -> `finally:` releases
+        # ONLY our reservation token immediately, leaving unrelated reservations intact!
+        vm_state["vm-ki"] = False
+        vm_state["vm-other"] = False
+        interrupt_on_ip = True
+        exited_proc = _FakePopen(["tart", "run", "vm-ki"], pid=fake_child_pid + 10)
+        other_key = driver._sla_reservation_key("vm-other")
+        driver._save_sla_ledger(
+            {
+                other_key: {
+                    "tart_home": str(store),
+                    "vm_name": "vm-other",
+                    "pid": os.getpid(),
+                    "token": "unrelated-live-token",
+                    "acquired_at": time.time(),
+                    "expires_at": time.time() + 120.0,
+                }
+            },
+            known_stores=[str(store)],
+        )
+
+        def _spawn_part_b(argv: list[str], **_kw: Any) -> _FakePopen:
+            vm_state[argv[-1]] = True
+            return exited_proc
+
+        def _interrupt_after_child_exit(*_args: Any, **_kwargs: Any) -> bool:
+            # Child died and VM stopped right before second KeyboardInterrupt interrupted cleanup.
+            exited_proc._returncode = -15
+            vm_state["vm-ki"] = False
+            raise KeyboardInterrupt("second interrupt after child exited")
+
+        monkeypatch.setattr(driver, "_spawn_tart_run", _spawn_part_b)
+        monkeypatch.setattr(driver, "_cleanup_failed_boot", _interrupt_after_child_exit)
+
+        with pytest.raises(KeyboardInterrupt, match="second interrupt after child exited"):
+            driver.boot_device("vm-ki", boot_timeout=5.0)
+
+        remaining_after_b = _read_sla_ledger(paths)["reservations"]
+        assert res_key_ki not in remaining_after_b
+        assert remaining_after_b[other_key]["token"] == "unrelated-live-token"
 
     def test_suspend_device_confirms_async_suspended_state(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
