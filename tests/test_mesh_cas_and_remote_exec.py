@@ -2306,39 +2306,109 @@ class TestFeatureGatingAndRemoteExec:
                 )
                 real_upload = mw.upload_worker_artifact
                 real_exchange = mw.mesh_exchange
-                hb_count = 0
+                upload_active = threading.Event()
+                hb_during_upload = threading.Event()
+                hb_during_upload_count = 0
+
+                def _make_bounded_stop(label: str, limit: int = 8) -> threading.Event:
+                    ev = threading.Event()
+                    waits = 0
+
+                    def _bounded_wait(_t: float | None = None) -> bool:
+                        nonlocal waits
+                        waits += 1
+                        if waits > limit:
+                            ev.set()
+                            raise AssertionError(f"{label} retry loop exceeded attempt budget")
+                        return False
+
+                    monkeypatch.setattr(ev, "wait", _bounded_wait)
+                    return ev
 
                 def _count_hb(*args: Any, **kwargs: Any) -> Any:
-                    nonlocal hb_count
+                    nonlocal hb_during_upload_count
                     payload = args[3] if len(args) > 3 else kwargs.get("payload", {})
-                    if isinstance(payload, dict) and payload.get("action") == "heartbeat":
-                        hb_count += 1
-                    return real_exchange(*args, **kwargs)
+                    res = real_exchange(*args, **kwargs)
+                    if (
+                        isinstance(payload, dict)
+                        and payload.get("action") == "heartbeat"
+                        and upload_active.is_set()
+                    ):
+                        hb_during_upload_count += 1
+                        hb_during_upload.set()
+                    return res
 
-                def _slow_upload(*args: Any, **kwargs: Any) -> Any:
-                    time.sleep(0.18)
-                    return real_upload(*args, **kwargs)
+                def _sync_upload(*args: Any, **kwargs: Any) -> Any:
+                    upload_active.set()
+                    try:
+                        assert hb_during_upload.wait(timeout=5.0), (
+                            "Expected heartbeat to succeed while upload was in flight"
+                        )
+                        return real_upload(*args, **kwargs)
+                    finally:
+                        upload_active.clear()
 
                 monkeypatch.setattr(mw, "mesh_exchange", _count_hb)
-                monkeypatch.setattr(mw, "upload_worker_artifact", _slow_upload)
+                monkeypatch.setattr(mw, "upload_worker_artifact", _sync_upload)
                 acked1 = _deliver_completion(
                     journal,
                     entry1,
                     origin=origin,
                     key=w_key,
-                    stop_event=threading.Event(),
+                    stop_event=_make_bounded_stop("heartbeat-delivery"),
                     once=False,
                     heartbeat_interval=0.05,
                     raise_on_superseded=True,
                 )
                 assert acked1 is True
-                assert hb_count >= 2
+                assert hb_during_upload_count >= 1
                 t1.join(timeout=5.0)
                 assert len(res1_box) == 1 and res1_box[0]["ok"] is True
 
-                # 3. Thread #2: HTTP 413 on archive PUT preserves completed build in local journal
-                # AND immediately reports failed artifact_transfer completion to the operator!
+                # Duplicate completion MUST retry dir fsync if _ops_dir_fsync_needed is set!
                 monkeypatch.setattr(mw, "mesh_exchange", real_exchange)
+                dup_payload = {
+                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "action": "complete",
+                    "session_id": sess,
+                    "lease_generation": gen,
+                    "op_id": op1,
+                    "job_id": leased1["job_id"],
+                    "op": "run_step",
+                    "request_digest": req1.request_digest,
+                    "exec_ms": 12.0,
+                    "result": {
+                        "ok": True,
+                        "op": "run_step",
+                        "outcome": "completed",
+                        "detail": "built",
+                        "data": {"artifact_id": art_m.artifact_id, "exit_code": 0},
+                    },
+                }
+                dup_fsync_fail = 1
+
+                def _dup_flaky_fsync(directory: Path) -> None:
+                    nonlocal dup_fsync_fail
+                    if directory == mesh.mesh_dir and dup_fsync_fail > 0:
+                        dup_fsync_fail -= 1
+                        raise OSError(5, "simulated duplicate completion fsync EIO")
+                    real_fsync(directory)
+
+                with mesh._cond:
+                    mesh._ops_dir_fsync_needed = True
+                monkeypatch.setattr(mesh_mod, "_fsync_dir_strict", _dup_flaky_fsync)
+                with pytest.raises(MeshOperationError) as exc_dup_507:
+                    mesh.poll(w_key, dup_payload)
+                assert exc_dup_507.value.http_status == 507
+                assert mesh._ops_dir_fsync_needed is True
+                dup_ack = mesh.poll(w_key, dup_payload)
+                assert dup_ack is not None and dup_ack["ack"]["duplicate"] is True
+                assert mesh._ops_dir_fsync_needed is False
+                monkeypatch.setattr(mesh_mod, "_fsync_dir_strict", real_fsync)
+
+                # 3. Thread #2 + log truncation: HTTP 413 on archive PUT preserves completed build
+                # in local journal, reports failed artifact_transfer completion, AND marks omitted
+                # nonempty stdout/stderr as truncated!
                 op2 = generate_op_id()
                 req2 = MeshJobRequest(
                     node_id="w-r3",
@@ -2382,7 +2452,14 @@ class TestFeatureGatingAndRemoteExec:
                         op="run_step",
                         outcome="completed",
                         detail="built",
-                        data={"artifact_id": art_m.artifact_id, "exit_code": 0},
+                        data={
+                            "artifact_id": art_m.artifact_id,
+                            "exit_code": 0,
+                            "stdout": "full build output",
+                            "stderr": "nonempty warning",
+                            "stdout_truncated": False,
+                            "stderr_truncated": False,
+                        },
                     ),
                     exec_ms=10.0,
                     artifact_upload_pending=True,
@@ -2399,7 +2476,7 @@ class TestFeatureGatingAndRemoteExec:
                     entry2,
                     origin=origin,
                     key=w_key,
-                    stop_event=threading.Event(),
+                    stop_event=_make_bounded_stop("413-transfer-delivery"),
                     once=False,
                     heartbeat_interval=5.0,
                     raise_on_superseded=True,
@@ -2412,6 +2489,8 @@ class TestFeatureGatingAndRemoteExec:
                 assert res2_box[0]["error_type"] == "MeshUploadRejected"
                 assert res2_box[0]["data"]["error_domain"] == "artifact_transfer"
                 assert res2_box[0]["data"]["artifact_id"] == art_m.artifact_id
+                assert res2_box[0]["data"]["stdout_truncated"] is True
+                assert res2_box[0]["data"]["stderr_truncated"] is True
                 assert "413" in res2_box[0]["error"]
                 # Local worker journal STILL preserves the completed build + artifact_id!
                 saved2 = journal.get(op2)
@@ -2422,3 +2501,95 @@ class TestFeatureGatingAndRemoteExec:
                 assert saved2.acked is True
             finally:
                 journal.close()
+
+    def test_upload_worker_artifact_detects_early_413_before_body_finishes_and_keeps_drop_transient(
+        self, tmp_path: Path
+    ) -> None:
+        import socket
+
+        from simbox.deploy.mesh_worker import MeshUploadRejected
+
+        worker_paths = SimboxPaths(home=tmp_path / "w-early413")
+        w_store = ArtifactStore(worker_paths)
+        # Create an incompressible ~3 MiB artifact so streaming exceeds kernel TCP send buffers
+        # when the peer rejects early without reading the request body.
+        big_file = tmp_path / "BigBuild.bin"
+        big_file.write_bytes(os.urandom(3 * 1024 * 1024))
+        big_m = w_store.put(big_file)
+
+        def _run_peer(mode: str) -> tuple[int, threading.Thread, socket.socket]:
+            srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv_sock.bind(("127.0.0.1", 0))
+            srv_sock.listen(1)
+            port = srv_sock.getsockname()[1]
+
+            def _serve() -> None:
+                try:
+                    srv_sock.settimeout(5.0)
+                    conn_sock, _ = srv_sock.accept()
+                    with conn_sock:
+                        conn_sock.settimeout(5.0)
+                        buf = b""
+                        while b"\r\n\r\n" not in buf:
+                            chunk = conn_sock.recv(4096)
+                            if not chunk:
+                                break
+                            buf += chunk
+                        if mode == "early_413":
+                            body = b'{"ok":false,"error":"payload too large"}'
+                            conn_sock.sendall(
+                                b"HTTP/1.1 413 Payload Too Large\r\n"
+                                b"Content-Type: application/json\r\n"
+                                + f"Content-Length: {len(body)}\r\n".encode("ascii")
+                                + b"Connection: close\r\n\r\n"
+                                + body
+                            )
+                            with contextlib.suppress(OSError):
+                                conn_sock.shutdown(socket.SHUT_WR)
+                        # In "abrupt_drop" mode, close immediately without any HTTP response.
+                except OSError:
+                    pass
+
+            th = threading.Thread(target=_serve, daemon=True)
+            th.start()
+            return port, th, srv_sock
+
+        # 1. Peer sends HTTP 413 immediately after headers without reading the 3 MiB body ->
+        # upload_worker_artifact MUST raise MeshUploadRejected (NOT transient FabricError)!
+        port_413, th_413, sock_413 = _run_peer("early_413")
+        try:
+            with pytest.raises(MeshUploadRejected, match="413"):
+                upload_worker_artifact(
+                    f"http://127.0.0.1:{port_413}",
+                    "worker-early-413-key",
+                    session_id="s-early-413",
+                    lease_generation=1,
+                    op_id=generate_op_id(),
+                    artifact_id=big_m.artifact_id,
+                    store=w_store,
+                    timeout=10.0,
+                )
+        finally:
+            th_413.join(timeout=5.0)
+            sock_413.close()
+
+        # 2. Peer drops connection without sending any HTTP status -> MUST stay transient
+        # FabricError (NOT MeshUploadRejected)!
+        port_drop, th_drop, sock_drop = _run_peer("abrupt_drop")
+        try:
+            with pytest.raises(FabricError) as exc_drop:
+                upload_worker_artifact(
+                    f"http://127.0.0.1:{port_drop}",
+                    "worker-early-drop-key",
+                    session_id="s-early-drop",
+                    lease_generation=1,
+                    op_id=generate_op_id(),
+                    artifact_id=big_m.artifact_id,
+                    store=w_store,
+                    timeout=10.0,
+                )
+            assert not isinstance(exc_drop.value, MeshUploadRejected)
+        finally:
+            th_drop.join(timeout=5.0)
+            sock_drop.close()

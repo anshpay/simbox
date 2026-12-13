@@ -2237,6 +2237,8 @@ class MeshBroker:
             and receipt.session_id == session_id
             and receipt.lease_generation == lease_gen
         ):
+            if self._ops_dir_fsync_needed:
+                self._sync_ops_dir_unlocked()
             return {
                 "ok": True,
                 "action": "complete",
@@ -2261,6 +2263,8 @@ class MeshBroker:
                 and tomb.request_digest == comp.request_digest
                 and tomb.lease_generation == lease_gen
             ):
+                if self._ops_dir_fsync_needed:
+                    self._sync_ops_dir_unlocked()
                 return {
                     "ok": True,
                     "action": "complete",
@@ -2302,6 +2306,8 @@ class MeshBroker:
 
         if rec.is_terminal:
             # Terminal results are immutable: acknowledge duplicate identically without overwriting.
+            if self._ops_dir_fsync_needed:
+                self._sync_ops_dir_unlocked()
             return {
                 "ok": True,
                 "action": "complete",

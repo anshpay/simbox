@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import secrets
+import select
 import shutil
 import stat
 import subprocess
@@ -1240,6 +1241,22 @@ def download_worker_artifact(
             tmp_path.unlink(missing_ok=True)
 
 
+def _socket_has_early_response(sock: Any) -> bool:
+    """Return True if the peer already sent bytes (e.g. early HTTP 413) on ``sock``."""
+    if sock is None:
+        return False
+    pending_fn = getattr(sock, "pending", None)
+    if callable(pending_fn):
+        with contextlib.suppress(OSError):
+            if int(pending_fn()) > 0:
+                return True
+    try:
+        readable, _, _ = select.select([sock], [], [], 0.0)
+    except (OSError, ValueError, TypeError):
+        return False
+    return bool(readable)
+
+
 def upload_worker_artifact(
     origin: str,
     key: str,
@@ -1278,25 +1295,44 @@ def upload_worker_artifact(
         conn.putheader("Accept", "application/json")
         conn.putheader("Connection", "close")
         conn.endheaders()
+        early_send_exc: OSError | None = None
+        body_sent_complete = False
         with tmp_path.open("rb") as fh:
             while True:
+                if _socket_has_early_response(conn.sock):
+                    break
                 rem_time = deadline - time.monotonic()
                 if rem_time <= 0.0:
                     raise FabricError(f"Timed out uploading CAS artifact {aid}")
                 chunk = fh.read(_CAS_STREAM_CHUNK_BYTES)
                 if not chunk:
+                    body_sent_complete = True
                     break
                 if conn.sock is not None:
                     with contextlib.suppress(OSError):
                         conn.sock.settimeout(max(0.05, rem_time))
-                conn.send(chunk)
+                try:
+                    conn.send(chunk)
+                except TimeoutError:
+                    if not _socket_has_early_response(conn.sock):
+                        raise
+                    break
+                except OSError as exc:
+                    early_send_exc = exc
+                    break
         rem_resp = deadline - time.monotonic()
         if rem_resp <= 0.0:
             raise FabricError(f"Timed out waiting for CAS upload acknowledgement for {aid}")
         if conn.sock is not None:
             with contextlib.suppress(OSError):
                 conn.sock.settimeout(max(0.05, rem_resp))
-        with conn.getresponse() as resp:
+        try:
+            resp = conn.getresponse()
+        except (OSError, http.client.HTTPException) as resp_exc:
+            if early_send_exc is not None:
+                raise early_send_exc from resp_exc
+            raise
+        with resp:
             raw = read_bounded_stream(
                 resp, max_bytes=_MAX_RESPONSE_BYTES, deadline=deadline, url=canonical
             )
@@ -1315,6 +1351,12 @@ def upload_worker_artifact(
                     http_status=resp.status,
                     op_id=clean_op_id,
                     hint=err_hint,
+                )
+            if not body_sent_complete:
+                if early_send_exc is not None:
+                    raise early_send_exc
+                raise FabricError(
+                    f"Console returned HTTP 200 for CAS artifact {aid} before upload completed"
                 )
             parsed = strict_json_loads(raw.decode("utf-8"))
             if not isinstance(parsed, Mapping) or parsed.get("ok") is not True:
@@ -2207,6 +2249,10 @@ def _build_artifact_transfer_failed_result(
 ) -> MeshJobResult:
     """Build a compact failed completion reporting permanent CAS transfer failure."""
     preserved = {k: entry.data[k] for k in _COMPACT_LIFECYCLE_KEYS if k in entry.data}
+    if isinstance(entry.data.get("stdout"), str) and entry.data["stdout"]:
+        preserved["stdout_truncated"] = True
+    if isinstance(entry.data.get("stderr"), str) and entry.data["stderr"]:
+        preserved["stderr_truncated"] = True
     preserved["error_domain"] = "artifact_transfer"
     return MeshJobResult(
         ok=False,
