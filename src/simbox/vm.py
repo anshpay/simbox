@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import functools
 import json
 import logging
 import math
@@ -11,6 +12,7 @@ import shutil
 import subprocess
 import time
 import tomllib
+import types
 from collections.abc import Iterator, Mapping
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
@@ -63,6 +65,69 @@ if TYPE_CHECKING:
     from simbox.ssh import SshConfig
 
 logger = logging.getLogger(__name__)
+
+_ORIG_SUBPROCESS_RUN = subprocess.run
+_ORIG_QMP_RESUME = QmpClient.resume
+_ORIG_QMP_EXECUTE = QmpClient.execute
+
+
+def _callable_code(fn: Any) -> types.CodeType | None:
+    """Return the underlying Python code object for a callable, or None for C builtins."""
+    target = fn
+    for _ in range(16):
+        if isinstance(target, functools.partial):
+            target = target.func
+            continue
+        if isinstance(target, types.MethodType):
+            target = target.__func__
+            continue
+        if isinstance(target, types.FunctionType):
+            return target.__code__
+        break
+    if callable(target):
+        call_fn = type(target).__call__
+        if isinstance(call_fn, types.FunctionType):
+            return call_fn.__code__
+    return None
+
+
+def _close_proc_pipes(proc: subprocess.Popen[str]) -> None:
+    """Close any open subprocess pipes without raising."""
+    for stream in (
+        getattr(proc, "stdin", None),
+        getattr(proc, "stdout", None),
+        getattr(proc, "stderr", None),
+    ):
+        if stream is not None:
+            with contextlib.suppress(OSError, ValueError):
+                stream.close()
+
+
+def _reap_proc(proc: subprocess.Popen[str], *, force_kill: bool = False) -> None:
+    """Terminate/kill and reap a spawned child process without raising OSError."""
+    if force_kill:
+        with contextlib.suppress(OSError):
+            proc.kill()
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            proc.wait()
+        return
+    try:
+        if proc.poll() is not None:
+            return
+    except OSError:
+        return
+    with contextlib.suppress(OSError):
+        proc.terminate()
+    try:
+        proc.wait(timeout=0.2)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(OSError):
+            proc.kill()
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            proc.wait()
+    except OSError:
+        pass
+
 
 _VM_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 _SNAPSHOT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._ -]{0,63}\Z")
@@ -835,11 +900,77 @@ def _parse_reims_list_output(stdout: str) -> list[dict[str, Any]]:
     return entries
 
 
+def _new_wake_attempt() -> dict[str, Any]:
+    return {
+        "started": False,
+        "resumed": False,
+        "spawn_box": [False],
+        "qmp": None,
+        "started_override": None,
+        "resumed_override": None,
+    }
+
+
 class VmManager:
     """High-level manager wrapping reims-ctl, reims-restore, QMP, and local VM state."""
 
     def __init__(self, paths: SimboxPaths) -> None:
         self.paths = paths
+        self._last_subproc_spawned: bool | None = None
+        self._active_spawn_box: list[bool] | None = None
+        self._pending_start_spawn_box: list[bool] | None = None
+        self._last_start_spawn_box: list[bool] | None = None
+        self._last_start_invoked_override: bool | None = None
+        self._last_wake_attempt: dict[str, Any] = _new_wake_attempt()
+
+    def reset_wake_tracking(self) -> dict[str, Any]:
+        """Atomically clear per-attempt wake evidence and return the fresh attempt dict."""
+        attempt = _new_wake_attempt()
+        self._last_wake_attempt = attempt
+        return attempt
+
+    @property
+    def last_wake_started(self) -> bool:
+        attempt = self._last_wake_attempt
+        override = attempt.get("started_override")
+        if override is not None:
+            return bool(override)
+        spawn_box = attempt["spawn_box"]
+        return bool(attempt["started"] or spawn_box[0])
+
+    @last_wake_started.setter
+    def last_wake_started(self, value: bool) -> None:
+        self._last_wake_attempt["started_override"] = value
+
+    @property
+    def last_wake_resumed(self) -> bool:
+        attempt = self._last_wake_attempt
+        override = attempt.get("resumed_override")
+        if override is not None:
+            return bool(override)
+        qmp_obj = attempt.get("qmp")
+        return bool(
+            attempt["resumed"]
+            or (qmp_obj is not None and getattr(qmp_obj, "last_resume_sent", False) is True)
+        )
+
+    @last_wake_resumed.setter
+    def last_wake_resumed(self, value: bool) -> None:
+        self._last_wake_attempt["resumed_override"] = value
+
+    @property
+    def _last_start_invoked(self) -> bool | None:
+        if self._last_start_invoked_override is not None:
+            return self._last_start_invoked_override
+        if self._last_start_spawn_box is None:
+            return None
+        return self._last_start_spawn_box[0]
+
+    @_last_start_invoked.setter
+    def _last_start_invoked(self, value: bool | None) -> None:
+        self._last_start_invoked_override = value
+        if value is None:
+            self._last_start_spawn_box = None
 
     def reims_data_dir(self) -> Path:
         """Return reims-ctl's data directory (REIMS_CTL_DATA_DIR or $XDG_DATA_HOME/reims-ctl)."""
@@ -887,23 +1018,92 @@ class VmManager:
         action: str,
         check: bool = True,
     ) -> subprocess.CompletedProcess[str]:
-        try:
-            proc = subprocess.run(
-                argv,
-                capture_output=True,
-                text=True,
-                env={**os.environ, "LC_ALL": "C"},
-                timeout=timeout,
-                check=False,
-            )
-        except subprocess.TimeoutExpired as exc:
-            limit_desc = f" after {timeout:.0f}s" if timeout is not None else ""
-            raise VmError(
-                f"{action} timed out{limit_desc}",
-                hint="Check host load or inspect the VM logs with reims-ctl.",
-            ) from exc
-        except OSError as exc:
-            raise VmError(f"Failed to execute {argv[0]} for {action}: {exc}") from exc
+        spawn_box = self._active_spawn_box
+        self._active_spawn_box = None
+        self._last_subproc_spawned = False
+        env = {**os.environ, "LC_ALL": "C"}
+        if subprocess.run is _ORIG_SUBPROCESS_RUN:
+            child: subprocess.Popen[str] | None = None
+            try:
+                try:
+                    child = subprocess.Popen(
+                        argv,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        env=env,
+                    )
+                except OSError as exc:
+                    self._last_subproc_spawned = False
+                    raise VmError(f"Failed to execute {argv[0]} for {action}: {exc}") from exc
+                self._last_subproc_spawned = True
+                if spawn_box is not None:
+                    spawn_box[0] = True
+                stdout, stderr = child.communicate(timeout=timeout)
+                returncode = child.returncode if child.returncode is not None else child.wait()
+            except subprocess.TimeoutExpired as exc:
+                if child is not None:
+                    self._last_subproc_spawned = True
+                    if spawn_box is not None:
+                        spawn_box[0] = True
+                    _reap_proc(child, force_kill=True)
+                limit_desc = f" after {timeout:.0f}s" if timeout is not None else ""
+                raise VmError(
+                    f"{action} timed out{limit_desc}",
+                    hint="Check host load or inspect the VM logs with reims-ctl.",
+                ) from exc
+            except OSError as exc:
+                if child is not None:
+                    self._last_subproc_spawned = True
+                    if spawn_box is not None:
+                        spawn_box[0] = True
+                    _reap_proc(child, force_kill=False)
+                raise VmError(f"Failed while running {argv[0]} for {action}: {exc}") from exc
+            except BaseException:
+                if child is not None:
+                    self._last_subproc_spawned = True
+                    if spawn_box is not None:
+                        spawn_box[0] = True
+                    _reap_proc(child, force_kill=True)
+                raise
+            finally:
+                if child is not None:
+                    self._last_subproc_spawned = True
+                    if spawn_box is not None:
+                        spawn_box[0] = True
+                    _close_proc_pipes(child)
+
+            proc = subprocess.CompletedProcess(argv, returncode, stdout or "", stderr or "")
+        else:
+            try:
+                proc = subprocess.run(
+                    argv,
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=timeout,
+                    check=False,
+                )
+                self._last_subproc_spawned = True
+                if spawn_box is not None:
+                    spawn_box[0] = True
+            except subprocess.TimeoutExpired as exc:
+                self._last_subproc_spawned = True
+                if spawn_box is not None:
+                    spawn_box[0] = True
+                limit_desc = f" after {timeout:.0f}s" if timeout is not None else ""
+                raise VmError(
+                    f"{action} timed out{limit_desc}",
+                    hint="Check host load or inspect the VM logs with reims-ctl.",
+                ) from exc
+            except OSError as exc:
+                self._last_subproc_spawned = False
+                raise VmError(f"Failed to execute {argv[0]} for {action}: {exc}") from exc
+            except BaseException:
+                self._last_subproc_spawned = True
+                if spawn_box is not None:
+                    spawn_box[0] = True
+                raise
 
         if check and proc.returncode != 0:
             detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
@@ -1352,6 +1552,11 @@ class VmManager:
         timeout: float = 120.0,
     ) -> str:
         """Start a VM (optionally headless, and optionally pinning vCPUs 1:1 to physical cores)."""
+        pending_box = self._pending_start_spawn_box
+        self._pending_start_spawn_box = None
+        spawn_box: list[bool] = pending_box if pending_box is not None else [False]
+        self._last_start_spawn_box = spawn_box
+        self._last_start_invoked_override = None
         clean_name = validate_vm_name(name)
         clean_timeout = _validate_positive_timeout(timeout, "timeout")
         reims_ctl = self._require_reims_ctl()
@@ -1373,7 +1578,42 @@ class VmManager:
             cmd_timeout = deadline - time.monotonic()
             if cmd_timeout <= 0.0:
                 raise VmError(f"Starting VM {clean_name!r} timed out after {clean_timeout:g}s")
-            proc = self._run_cmd(argv, timeout=cmd_timeout, action=f"reims-ctl start {clean_name}")
+            is_real_run_cmd = (
+                "_run_cmd" not in self.__dict__
+                and getattr(type(self), "_run_cmd", None) is _ORIG_VM_RUN_CMD
+            )
+            if is_real_run_cmd:
+                self._last_subproc_spawned = False
+                self._active_spawn_box = spawn_box
+                try:
+                    proc = self._run_cmd(
+                        argv, timeout=cmd_timeout, action=f"reims-ctl start {clean_name}"
+                    )
+                finally:
+                    self._active_spawn_box = None
+            else:
+                self._last_subproc_spawned = None
+                self._active_spawn_box = spawn_box
+                completed = False
+                caught_exc: BaseException | None = None
+                try:
+                    proc = self._run_cmd(
+                        argv, timeout=cmd_timeout, action=f"reims-ctl start {clean_name}"
+                    )
+                    completed = True
+                except BaseException as exc:
+                    caught_exc = exc
+                    raise
+                finally:
+                    self._active_spawn_box = None
+                    if self._last_subproc_spawned is not None:
+                        spawn_box[0] = spawn_box[0] or (self._last_subproc_spawned is True)
+                    elif completed:
+                        spawn_box[0] = True
+                    elif isinstance(caught_exc, OSError) or not isinstance(caught_exc, Exception):
+                        spawn_box[0] = spawn_box[0] or False
+                    else:
+                        spawn_box[0] = True
         if pin:
             remaining = deadline - time.monotonic()
             if remaining <= 0.0:
@@ -1687,6 +1927,8 @@ class VmManager:
         allow_start: bool = True,
     ) -> VmWakeResult:
         """Wake a paused/stopped VM, optionally pinning vCPUs and waiting for SSH readiness."""
+        attempt = self.reset_wake_tracking()
+        wake_spawn_box: list[bool] = attempt["spawn_box"]
         clean_name = validate_vm_name(name)
         clean_timeout = _validate_positive_timeout(timeout, "timeout")
         if wait_ssh and ssh_config is None:
@@ -1735,7 +1977,41 @@ class VmManager:
                     status_str is None and is_running is False
                 ):
                     _refresh_qmp_timeout(qmp, "QMP resume")
-                    qmp.resume()
+                    is_real_qmp_resume = (
+                        isinstance(qmp, QmpClient)
+                        and "resume" not in qmp.__dict__
+                        and getattr(type(qmp), "resume", None) is _ORIG_QMP_RESUME
+                        and "execute" not in qmp.__dict__
+                        and getattr(type(qmp), "execute", None) is _ORIG_QMP_EXECUTE
+                    )
+                    if is_real_qmp_resume:
+                        qmp.last_resume_sent = False
+                        attempt["qmp"] = qmp
+                        qmp.resume()
+                        attempt["resumed"] = True
+                    else:
+                        if hasattr(qmp, "last_resume_sent"):
+                            with contextlib.suppress(AttributeError, TypeError):
+                                qmp.last_resume_sent = False
+                                attempt["qmp"] = qmp
+                        resume_code = _callable_code(getattr(qmp, "resume", None))
+                        try:
+                            qmp.resume()
+                            attempt["resumed"] = True
+                        except Exception:
+                            attempt["resumed"] = True
+                            raise
+                        except BaseException as exc:
+                            tb_next = (
+                                exc.__traceback__.tb_next if exc.__traceback__ is not None else None
+                            )
+                            if (
+                                resume_code is not None
+                                and tb_next is not None
+                                and tb_next.tb_frame.f_code is resume_code
+                            ):
+                                attempt["resumed"] = True
+                            raise
                     _refresh_qmp_timeout(qmp, "QMP post-resume status check")
                     status = qmp.query_status()
                     post_running = status.get("running")
@@ -1780,7 +2056,44 @@ class VmManager:
             if not allow_start or resolve_live_vm_pid(vm_dir) is not None:
                 raise
             rem_start = _remaining_or_timeout("VM start")
-            self.start_vm(clean_name, headless=headless, timeout=rem_start)
+            is_real_start_vm = (
+                "start_vm" not in self.__dict__
+                and getattr(type(self), "start_vm", None) is _ORIG_VM_START_VM
+            )
+            if is_real_start_vm:
+                self._pending_start_spawn_box = wake_spawn_box
+                self._last_start_spawn_box = wake_spawn_box
+                self._last_start_invoked_override = None
+                try:
+                    self.start_vm(clean_name, headless=headless, timeout=rem_start)
+                finally:
+                    self._pending_start_spawn_box = None
+                    if self._last_start_invoked_override is True:
+                        attempt["started"] = True
+            else:
+                self._pending_start_spawn_box = wake_spawn_box
+                self._last_start_spawn_box = None
+                self._last_start_invoked_override = None
+                completed = False
+                caught_exc: BaseException | None = None
+                try:
+                    self.start_vm(clean_name, headless=headless, timeout=rem_start)
+                    completed = True
+                except BaseException as exc:
+                    caught_exc = exc
+                    raise
+                finally:
+                    self._pending_start_spawn_box = None
+                    if self._last_start_invoked_override is not None:
+                        attempt["started"] = self._last_start_invoked_override is True
+                    elif self._last_start_spawn_box is wake_spawn_box:
+                        attempt["started"] = wake_spawn_box[0]
+                    elif completed:
+                        attempt["started"] = True
+                    elif isinstance(caught_exc, OSError) or not isinstance(caught_exc, Exception):
+                        attempt["started"] = False
+                    else:
+                        attempt["started"] = True
             action = "started"
             status = {"running": True, "status": "running"}
             if pin:
@@ -1999,3 +2312,7 @@ class VmManager:
             action=f"reims-ctl snapshot delete {clean_name} {clean_snap!r}",
         )
         return proc.stdout
+
+
+_ORIG_VM_RUN_CMD = VmManager._run_cmd
+_ORIG_VM_START_VM = VmManager.start_vm

@@ -125,6 +125,14 @@ class DriverError(SimboxError):
     """Raised when inspecting, validating, or staging guest driver overlays fails."""
 
 
+class FabricError(SimboxError):
+    """Raised when declarative fabric specs, routing, artifacts, or driver orchestration fail."""
+
+
+class PolicyViolationError(FabricError):
+    """Raised when an operation violates [policy] hardware-provenance or compliance rules."""
+
+
 def classify_error_exit_code(exc: BaseException) -> ExitCode:
     """Classify an exception into its structured :class:`ExitCode`."""
     if isinstance(exc, KeyboardInterrupt):

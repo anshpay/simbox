@@ -363,6 +363,20 @@ class QmpClient:
         self._recv_buf = bytearray()
         self.greeting: dict[str, Any] | None = None
         self.events: deque[dict[str, Any]] = deque(maxlen=DEFAULT_MAX_EVENTS)
+        self._last_resume_bytes: list[int] = []
+        self._last_resume_sent_override: bool | None = None
+
+    @property
+    def last_resume_sent(self) -> bool:
+        if self._last_resume_sent_override is not None:
+            return self._last_resume_sent_override
+        return any(n > 0 for n in self._last_resume_bytes)
+
+    @last_resume_sent.setter
+    def last_resume_sent(self, value: bool) -> None:
+        self._last_resume_sent_override = value
+        if not value:
+            self._last_resume_bytes = []
 
     @property
     def connected(self) -> bool:
@@ -459,15 +473,56 @@ class QmpClient:
             raise QmpError(f"Failed to encode QMP payload: {exc}") from exc
 
         remaining = self._remaining_timeout(deadline, f"send {payload.get('execute', 'payload')}")
+        is_resume = payload.get("execute") == "cont"
+        resume_bytes: list[int] = []
+        if is_resume:
+            self._last_resume_bytes = resume_bytes
+            self._last_resume_sent_override = None
         try:
             sock.settimeout(remaining)
-            sock.sendall(encoded)
         except TimeoutError as exc:
             self.close()
             raise QmpError(f"Timed out sending QMP command after {self.timeout}s") from exc
         except OSError as exc:
             self.close()
             raise QmpError(f"Failed writing to QMP socket {self.socket_path}: {exc}") from exc
+
+        try:
+            if hasattr(sock, "send"):
+                view = memoryview(encoded)
+                offset = 0
+                total = len(encoded)
+                while offset < total:
+                    if offset > 0:
+                        sock.settimeout(
+                            self._remaining_timeout(
+                                deadline, f"send {payload.get('execute', 'payload')}"
+                            )
+                        )
+                    if is_resume:
+                        resume_bytes.append(sock.send(view[offset:]))
+                        sent = resume_bytes[-1]
+                    else:
+                        sent = sock.send(view[offset:])
+                    if sent <= 0:
+                        self.close()
+                        raise QmpError(f"Unexpected EOF writing to QMP socket {self.socket_path}")
+                    offset += sent
+            else:
+                sock.sendall(encoded)
+                if is_resume:
+                    resume_bytes.append(len(encoded))
+        except QmpError:
+            raise
+        except TimeoutError as exc:
+            self.close()
+            raise QmpError(f"Timed out sending QMP command after {self.timeout}s") from exc
+        except OSError as exc:
+            self.close()
+            raise QmpError(f"Failed writing to QMP socket {self.socket_path}: {exc}") from exc
+        except BaseException:
+            self.close()
+            raise
 
     def _read_json_line(self, deadline: float) -> dict[str, Any]:
         sock = self._require_socket()
@@ -607,6 +662,8 @@ class QmpClient:
 
     def resume(self) -> None:
         """Resume paused guest vCPU execution via QMP `cont`."""
+        self._last_resume_bytes = []
+        self._last_resume_sent_override = None
         self.execute("cont")
 
     def system_powerdown(self) -> None:

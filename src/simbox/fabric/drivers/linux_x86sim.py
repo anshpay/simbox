@@ -1,0 +1,1505 @@
+"""Linux zero-VM x86sim execution driver implementing SimboxDriver."""
+
+from __future__ import annotations
+
+import platform
+import re
+import sys
+import time
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from simbox.core.validate import validate_positive_timeout
+from simbox.errors import FabricError, SimboxError
+from simbox.fabric.models import (
+    BackendKind,
+    DeviceSpec,
+    DriverActionResult,
+    HardwareProvenance,
+    NodeCapabilityManifest,
+    NodeStatus,
+    StepKind,
+    validate_fabric_slug,
+)
+from simbox.fabric.protocol import (
+    host_cpu_cores,
+    host_memory_gb,
+    merge_labels,
+    normalize_host_arch,
+    normalize_host_os,
+    sanitize_detail,
+    sanitize_json_data,
+    sanitize_single_line,
+    sanitize_warning,
+    utc_now_iso,
+    validate_driver_bundle_id,
+    validate_driver_device_name,
+    validate_driver_launch_args,
+    validate_driver_path,
+    validate_driver_preset,
+)
+from simbox.fabric.router import runtime_matches
+from simbox.native import (
+    NativeSimulatorClient,
+    X86SimReadiness,
+    X86SimRuntime,
+    get_x86sim_status,
+    has_usable_fuse,
+    infer_runtime_platform,
+    probe_x86sim_gpu_report,
+    probe_x86sim_readiness,
+    resolve_model_or_preset,
+    resolve_native_device_preset,
+)
+from simbox.paths import SimboxPaths
+from simbox.turbo.client import NativeTurboClient
+
+LINUX_X86SIM_SUPPORTED_PLATFORMS: tuple[str, ...] = (
+    "ios",
+    "ipados",
+    "watchos",
+    "tvos",
+    "visionos",
+)
+
+LINUX_X86SIM_SUPPORTED_STEPS: tuple[StepKind, ...] = (
+    StepKind.BOOT,
+    StepKind.DEV_RUN,
+    StepKind.BUILD,
+    StepKind.TEST,
+    StepKind.XCTEST,
+    StepKind.VERIFY,
+    StepKind.SWEEP,
+)
+
+_SUPPORTED_ARCHES: frozenset[str] = frozenset({"x86_64", "amd64"})
+
+_PLATFORM_DISPLAY_NAME: dict[str, str] = {
+    "ios": "iOS",
+    "ipados": "iPadOS",
+    "watchos": "watchOS",
+    "tvos": "tvOS",
+    "visionos": "visionOS",
+    "xros": "visionOS",
+}
+_RUNTIME_BUILD_RE = re.compile(
+    r"(?<![A-Za-z0-9])([0-9]{1,3}[A-Za-z][0-9]{1,6}[A-Za-z]{0,2})(?![A-Za-z0-9])",
+    re.ASCII,
+)
+_RUNTIME_VERSION_RE = re.compile(
+    r"(?<![0-9.])([0-9]+(?:\.[0-9]+){1,3})(?![0-9.])",
+    re.ASCII,
+)
+_RUNTIME_PLATFORM_RE = re.compile(
+    r"\b(ios|ipados|watchos|tvos|visionos|xros)\b",
+    re.ASCII | re.IGNORECASE,
+)
+_COMPACT_SEP_RE = re.compile(r"[\s_-]+")
+
+
+def _is_safe_runtime_token(token: str) -> bool:
+    if not token or token != token.strip() or token.startswith("-"):
+        return False
+    if ".." in token or "/" in token or "\\" in token or len(token) > 128:
+        return False
+    return all(0x20 <= ord(ch) < 0x7F for ch in token)
+
+
+def _normalize_platform_key(raw: str) -> str:
+    lower = raw.strip().lower()
+    if lower == "xros":
+        return "visionos"
+    return lower
+
+
+def _extract_runtime_platform(text: str) -> str | None:
+    match = _RUNTIME_PLATFORM_RE.search(text)
+    if match is None:
+        return None
+    return _normalize_platform_key(match.group(1))
+
+
+def _extract_runtime_version(text: str) -> str | None:
+    match = _RUNTIME_VERSION_RE.search(text)
+    return match.group(1) if match is not None else None
+
+
+def _extract_runtime_build(text: str) -> str | None:
+    match = _RUNTIME_BUILD_RE.search(text)
+    return match.group(1) if match is not None else None
+
+
+def _canonical_runtime_tokens(rt: X86SimRuntime) -> tuple[str, ...]:
+    """Build a complete, self-describing canonical runtime record for ``rt``.
+
+    Emits ``"<Platform> <version> (<build>)"`` when platform, version, and build
+    are known, avoiding bare uncontextualized build IDs or redundant bare
+    display names alongside it. Only emits a bare build ID when platform,
+    version, and name are all genuinely unknown.
+    """
+    build = rt.build.strip()
+    clean_name = rt.name.strip()
+    version = rt.version.strip() or (_extract_runtime_version(clean_name) or "")
+    plat_key = (
+        _normalize_platform_key(rt.platform)
+        if rt.platform.strip()
+        else (_extract_runtime_platform(clean_name) or "")
+    )
+    if not plat_key and build:
+        inferred = infer_runtime_platform(build)
+        if inferred is not None:
+            plat_key = _normalize_platform_key(inferred)
+    plat_display = _PLATFORM_DISPLAY_NAME.get(plat_key, "")
+
+    candidate = ""
+    if plat_display and version:
+        candidate = f"{plat_display} {version} ({build})" if build else f"{plat_display} {version}"
+    elif plat_display and build:
+        candidate = f"{plat_display} ({build})"
+    elif clean_name:
+        if build and f"({build})" not in clean_name:
+            candidate = f"{clean_name} ({build})"
+        else:
+            candidate = clean_name
+    elif version:
+        candidate = f"{version} ({build})" if build else version
+    elif build:
+        candidate = build
+
+    clean = candidate.strip()
+    if clean and _is_safe_runtime_token(clean):
+        return (clean,)
+    return ()
+
+
+def _normalize_x86sim_state(state: str | None, *, frozen: bool = False) -> str:
+    """Normalize an x86sim device state string into canonical prior_state labels."""
+    if frozen:
+        return "frozen"
+    if not isinstance(state, str) or not state.strip():
+        return "unknown"
+    lower = state.strip().lower()
+    if lower in {"running", "booted"}:
+        return "running"
+    if lower in {"stopped", "shutdown", "off", "created"}:
+        return "stopped"
+    if lower in {"paused", "suspended", "standby"}:
+        return "paused"
+    if lower == "frozen":
+        return "frozen"
+    return sanitize_single_line(lower, max_len=64) or "unknown"
+
+
+def _compact_model_token(text: str) -> str:
+    return _COMPACT_SEP_RE.sub("", text.strip().lower())
+
+
+def _models_match(spec_preset: str, existing_model: str) -> bool:
+    """Compare a requested preset/model against an existing device's reported model."""
+    try:
+        expected_model, _ = resolve_model_or_preset(spec_preset)
+    except SimboxError:
+        expected_model = spec_preset.strip()
+    try:
+        actual_model, _ = resolve_model_or_preset(existing_model)
+    except SimboxError:
+        actual_model = existing_model.strip()
+
+    if expected_model.strip().lower() == actual_model.strip().lower():
+        return True
+    return _compact_model_token(expected_model) == _compact_model_token(actual_model)
+
+
+def _match_installed_runtime(
+    requested: str,
+    runtimes: Sequence[X86SimRuntime],
+    *,
+    spec_platform: str,
+) -> X86SimRuntime | None:
+    """Find a downloaded X86SimRuntime satisfying ``requested`` for ``spec_platform``."""
+    for rt in runtimes:
+        if not rt.downloaded:
+            continue
+        tokens = _canonical_runtime_tokens(rt)
+        if not tokens:
+            continue
+        if runtime_matches(requested, tokens, platform=spec_platform):
+            return rt
+    return None
+
+
+def _device_runtime_tokens(
+    device_os_version: str,
+    *,
+    spec_platform: str,
+    installed_runtimes: Sequence[X86SimRuntime] = (),
+) -> tuple[str, ...]:
+    """Build verifiable runtime tokens for an existing or newly created x86sim device.
+
+    Returns an empty tuple when ``device_os_version`` is empty/missing so callers
+    fail closed whenever an explicit runtime constraint was requested. When the
+    device only reports a version (without build ID), enriches the token with
+    the installed catalog record ONLY if exactly one downloaded runtime matches
+    ``device_os_version`` for ``spec_platform``.
+    """
+    actual = device_os_version.strip() if isinstance(device_os_version, str) else ""
+    if not actual:
+        return ()
+
+    if _extract_runtime_build(actual) is None and installed_runtimes:
+        matching_downloaded: list[tuple[str, ...]] = []
+        for rt in installed_runtimes:
+            if not rt.downloaded:
+                continue
+            rt_tokens = _canonical_runtime_tokens(rt)
+            if rt_tokens and runtime_matches(actual, rt_tokens, platform=spec_platform):
+                matching_downloaded.append(rt_tokens)
+        if len(matching_downloaded) == 1:
+            return matching_downloaded[0]
+
+    return (actual,)
+
+
+def _thaw_result_indicates_live_resume(thaw_res: object) -> bool:
+    """Return True only when a ``thaw_device()`` result proves live processes were resumed."""
+    if not isinstance(thaw_res, Mapping):
+        return False
+    if (
+        thaw_res.get("stale_record_retired") is True
+        or thaw_res.get("stale") is True
+        or thaw_res.get("retired") is True
+    ):
+        return False
+    if thaw_res.get("cgroup_unfrozen") is False:
+        return False
+    if "ok" in thaw_res and thaw_res.get("ok") is not True:
+        return False
+    if "state" in thaw_res:
+        raw_state = thaw_res.get("state")
+        if not isinstance(raw_state, str) or raw_state.strip().lower() not in {"running", "booted"}:
+            return False
+    for key in ("resumed_processes", "resumed_pids", "thawed_pids"):
+        if key not in thaw_res:
+            continue
+        val = thaw_res[key]
+        if val is None:
+            continue
+        if isinstance(val, bool):
+            if not val:
+                return False
+        elif isinstance(val, int):
+            if val <= 0:
+                return False
+        elif isinstance(val, (list, tuple, set)):
+            if len(val) == 0:
+                return False
+        else:
+            return False
+    if thaw_res.get("method") == "sigstop":
+        resumed_val = thaw_res.get("resumed_processes")
+        if isinstance(resumed_val, bool) or not isinstance(resumed_val, int) or resumed_val <= 0:
+            return False
+    return not (
+        thaw_res.get("method") == "cgroup_v2" and thaw_res.get("cgroup_unfrozen") is not True
+    )
+
+
+class LinuxX86SimDriver:
+    """Built-in SimboxDriver wrapping Linux-native zero-VM ``x86sim`` and ``simbox.turbo``."""
+
+    def __init__(
+        self,
+        *,
+        paths: SimboxPaths | None = None,
+        node_id: str | None = None,
+        binary_path: Path | str | None = None,
+        env_overrides: Mapping[str, str] | None = None,
+        client: NativeSimulatorClient | None = None,
+        turbo_client: NativeTurboClient | None = None,
+    ) -> None:
+        self.paths = paths or SimboxPaths()
+        self._node_id = (
+            validate_fabric_slug(node_id, "node_id")
+            if node_id is not None
+            else f"local-{BackendKind.LINUX_X86SIM.value}"
+        )
+        self._binary_path = binary_path
+        self._env_overrides = dict(env_overrides) if env_overrides is not None else None
+        self._client_override = client
+        self._turbo_client_override = turbo_client
+
+    @property
+    def backend(self) -> BackendKind:
+        return BackendKind.LINUX_X86SIM
+
+    @property
+    def provenance(self) -> HardwareProvenance:
+        return HardwareProvenance.LINUX_EMULATED
+
+    @property
+    def node_id(self) -> str:
+        return self._node_id
+
+    def _effective_env_overrides(self) -> dict[str, str] | None:
+        env: dict[str, str] = dict(self._env_overrides) if self._env_overrides else {}
+        if "APPIMAGE_EXTRACT_AND_RUN" not in env and not has_usable_fuse():
+            env["APPIMAGE_EXTRACT_AND_RUN"] = "1"
+        return env or None
+
+    def _get_client(self) -> NativeSimulatorClient:
+        if self._client_override is not None:
+            return self._client_override
+        return NativeSimulatorClient(
+            binary_path=self._binary_path,
+            paths=self.paths,
+            env_overrides=self._effective_env_overrides(),
+        )
+
+    def _get_turbo_client(self) -> NativeTurboClient:
+        if self._turbo_client_override is not None:
+            return self._turbo_client_override
+        return NativeTurboClient(
+            binary_path=self._binary_path,
+            paths=self.paths,
+            env_overrides=self._effective_env_overrides(),
+        )
+
+    def _duration_ms(self, started: float) -> float:
+        return round(max(0.0, (time.monotonic() - started) * 1000.0), 2)
+
+    def probe_capabilities(
+        self, *, node_id: str | None = None, labels: tuple[str, ...] = ()
+    ) -> NodeCapabilityManifest:
+        effective_node_id = (
+            validate_fabric_slug(node_id, "node_id") if node_id is not None else self._node_id
+        )
+        if not isinstance(labels, tuple):
+            raise FabricError(f"labels must be a tuple of strings, got {type(labels).__name__}")
+        caller_labels = merge_labels(labels)
+
+        host_os = normalize_host_os()
+        raw_arch = str(platform.machine()).strip().lower()
+        host_arch = normalize_host_arch()
+        cpu_cores = host_cpu_cores()
+        memory_gb = host_memory_gb()
+        probed_at = utc_now_iso()
+
+        if sys.platform != "linux" or raw_arch not in _SUPPORTED_ARCHES:
+            reason = (
+                f"x86sim requires Linux x86_64; current host is {sys.platform} "
+                f"({raw_arch or 'unknown'})"
+            )
+            base_labels = ("local", "linux") if sys.platform == "linux" else ("local",)
+            return NodeCapabilityManifest(
+                node_id=effective_node_id,
+                backend=self.backend,
+                provenance=self.provenance,
+                status=NodeStatus.UNSUPPORTED,
+                host_os=host_os,
+                host_arch=host_arch,
+                cpu_cores=cpu_cores,
+                memory_gb=memory_gb,
+                gpu_available=False,
+                gpu_name=None,
+                kvm_available=False,
+                engine_version=None,
+                supported_platforms=(),
+                supported_runtimes=(),
+                supported_steps=(),
+                labels=merge_labels(base_labels, caller_labels),
+                warnings=(sanitize_warning(reason),),
+                probed_at=probed_at,
+            )
+
+        try:
+            install_status = get_x86sim_status(self.paths)
+        except (SimboxError, OSError) as exc:
+            return NodeCapabilityManifest(
+                node_id=effective_node_id,
+                backend=self.backend,
+                provenance=self.provenance,
+                status=NodeStatus.OFFLINE,
+                host_os=host_os,
+                host_arch=host_arch,
+                cpu_cores=cpu_cores,
+                memory_gb=memory_gb,
+                gpu_available=False,
+                gpu_name=None,
+                kvm_available=False,
+                engine_version=None,
+                supported_platforms=LINUX_X86SIM_SUPPORTED_PLATFORMS,
+                supported_runtimes=(),
+                supported_steps=(),
+                labels=merge_labels(("local", "linux", "cpu-only"), caller_labels),
+                warnings=(sanitize_warning(f"Failed to inspect x86sim installation: {exc}"),),
+                probed_at=probed_at,
+            )
+
+        if not install_status.installed:
+            return NodeCapabilityManifest(
+                node_id=effective_node_id,
+                backend=self.backend,
+                provenance=self.provenance,
+                status=NodeStatus.OFFLINE,
+                host_os=host_os,
+                host_arch=host_arch,
+                cpu_cores=cpu_cores,
+                memory_gb=memory_gb,
+                gpu_available=False,
+                gpu_name=None,
+                kvm_available=False,
+                engine_version=None,
+                supported_platforms=LINUX_X86SIM_SUPPORTED_PLATFORMS,
+                supported_runtimes=(),
+                supported_steps=(),
+                labels=merge_labels(("local", "linux", "cpu-only"), caller_labels),
+                warnings=(
+                    "x86sim binary is not installed; run 'simbox native install' to enable it.",
+                ),
+                probed_at=probed_at,
+            )
+
+        binary_path = self._binary_path or install_status.binary_path
+        env_overrides = self._effective_env_overrides()
+        raw_version = install_status.version or install_status.tag
+        engine_version = (
+            sanitize_single_line(raw_version, max_len=128) or None
+            if isinstance(raw_version, str) and raw_version.strip()
+            else None
+        )
+
+        warnings: list[str] = []
+        degraded = False
+
+        readiness: X86SimReadiness | None = None
+        try:
+            readiness = probe_x86sim_readiness(
+                binary_path=binary_path,
+                paths=self.paths,
+                no_aot=True,
+                env_overrides=env_overrides,
+            )
+        except (SimboxError, OSError) as exc:
+            degraded = True
+            warnings.append(sanitize_warning(f"x86sim readiness probe failed: {exc}"))
+
+        if readiness is not None and not readiness.ready:
+            degraded = True
+            added_reason = False
+            if readiness.missing_assets:
+                warnings.append(
+                    sanitize_warning(
+                        f"Missing x86sim assets: {', '.join(readiness.missing_assets)}"
+                    )
+                )
+                added_reason = True
+            for blocker in readiness.boot_blockers:
+                warnings.append(sanitize_warning(f"x86sim boot blocker: {blocker}"))
+                added_reason = True
+            if not added_reason:
+                warnings.append("x86sim readiness check reported host is not ready.")
+
+        supported_runtimes: list[str] = []
+        try:
+            runtime_client = (
+                self._client_override
+                if self._client_override is not None
+                else NativeSimulatorClient(
+                    binary_path=binary_path,
+                    paths=self.paths,
+                    env_overrides=env_overrides,
+                )
+            )
+            runtimes = self._list_runtimes_json(runtime_client)
+            downloaded_rts = [rt for rt in runtimes if rt.downloaded]
+            seen_rts: set[str] = set()
+            for rt in downloaded_rts:
+                for token in _canonical_runtime_tokens(rt):
+                    if token not in seen_rts:
+                        seen_rts.add(token)
+                        supported_runtimes.append(token)
+        except (SimboxError, OSError) as exc:
+            degraded = True
+            warnings.append(sanitize_warning(f"x86sim runtime probe failed: {exc}"))
+
+        gpu_available = False
+        gpu_name: str | None = None
+        try:
+            gpu_report = probe_x86sim_gpu_report(
+                binary_path=binary_path,
+                paths=self.paths,
+                env_overrides=env_overrides,
+            )
+            hw_gpus = [
+                gpu
+                for gpu in gpu_report.gpus
+                if gpu.usable and gpu.gpu_type != "cpu" and gpu.vendor != "cpu"
+            ]
+            if hw_gpus:
+                preferred_gpu = next((g for g in hw_gpus if g.is_auto), hw_gpus[0])
+                gpu_available = True
+                gpu_name = sanitize_single_line(preferred_gpu.name, max_len=256) or None
+            elif gpu_report.gpus:
+                fallback_gpu = gpu_report.auto_gpu or gpu_report.gpus[0]
+                gpu_available = False
+                gpu_name = sanitize_single_line(fallback_gpu.name, max_len=256) or None
+        except (SimboxError, OSError) as exc:
+            degraded = True
+            warnings.append(sanitize_warning(f"x86sim GPU probe failed: {exc}"))
+
+        status = NodeStatus.DEGRADED if degraded else NodeStatus.READY
+        gpu_label = "gpu" if gpu_available else "cpu-only"
+        return NodeCapabilityManifest(
+            node_id=effective_node_id,
+            backend=self.backend,
+            provenance=self.provenance,
+            status=status,
+            host_os=host_os,
+            host_arch=host_arch,
+            cpu_cores=cpu_cores,
+            memory_gb=memory_gb,
+            gpu_available=gpu_available,
+            gpu_name=gpu_name,
+            kvm_available=False,
+            engine_version=engine_version,
+            supported_platforms=LINUX_X86SIM_SUPPORTED_PLATFORMS,
+            supported_runtimes=tuple(supported_runtimes),
+            supported_steps=LINUX_X86SIM_SUPPORTED_STEPS,
+            labels=merge_labels(("local", "linux", gpu_label), caller_labels),
+            warnings=tuple(warnings),
+            probed_at=probed_at,
+        )
+
+    def list_devices(self) -> list[dict[str, Any]]:
+        try:
+            devices = self._get_client().list_devices()
+        except (SimboxError, OSError) as exc:
+            raise FabricError(
+                f"Failed to list x86sim devices: {exc}",
+                hint=getattr(exc, "hint", None),
+            ) from exc
+        result: list[dict[str, Any]] = []
+        for dev in devices:
+            if hasattr(dev, "to_dict"):
+                result.append(dict(dev.to_dict()))
+            elif isinstance(dev, dict):
+                result.append(dict(dev))
+        return result
+
+    def _list_runtimes_json(self, client: NativeSimulatorClient) -> list[X86SimRuntime]:
+        """List x86sim runtimes via JSON-backed ``NativeSimulatorClient.list_runtimes('all')``.
+
+        Propagates ``SimboxError`` / ``OSError`` instead of silently falling back to a
+        tabular parser that omits the ``downloaded`` flag.
+        """
+        raw = client.list_runtimes("all")
+        if (
+            not isinstance(raw, Sequence)
+            or isinstance(raw, (str, bytes))
+            or not all(isinstance(rt, X86SimRuntime) for rt in raw)
+        ):
+            raise FabricError(
+                f"x86sim client.list_runtimes('all') returned invalid runtime catalog: "
+                f"{type(raw).__name__}"
+            )
+        return list(raw)
+
+    def ensure_device(self, spec: DeviceSpec, *, dry_run: bool = False) -> DriverActionResult:
+        if not isinstance(spec, DeviceSpec):
+            raise FabricError(f"spec must be a DeviceSpec, got {type(spec).__name__}")
+        if not isinstance(dry_run, bool):
+            raise FabricError(f"dry_run must be a bool, got {type(dry_run).__name__}")
+        if spec.platform not in LINUX_X86SIM_SUPPORTED_PLATFORMS:
+            supported = ", ".join(LINUX_X86SIM_SUPPORTED_PLATFORMS)
+            raise FabricError(
+                f"Linux x86sim driver does not support platform {spec.platform!r}",
+                hint=f"Use one of: {supported} (or route 'macos' to linux-kvm-vm / mac-native).",
+            )
+        matched_preset = resolve_native_device_preset(spec.preset)
+        if matched_preset is not None and matched_preset.platform != spec.platform:
+            raise FabricError(
+                f"Preset {spec.preset!r} targets platform {matched_preset.platform!r}, "
+                f"which conflicts with DeviceSpec.platform={spec.platform!r}",
+                hint="Align DeviceSpec.platform and DeviceSpec.preset in simbox.toml.",
+            )
+
+        started = time.monotonic()
+        if dry_run:
+            return DriverActionResult(
+                ok=True,
+                backend=self.backend,
+                node_id=self._node_id,
+                action="ensure-device",
+                device=spec.name,
+                detail=(
+                    f"Dry-run: would ensure x86sim device {spec.name!r} "
+                    f"(preset={spec.preset!r}, platform={spec.platform!r})"
+                ),
+                duration_ms=self._duration_ms(started),
+                data={
+                    "dry_run": True,
+                    "preset": spec.preset,
+                    "platform": spec.platform,
+                    "runtime": spec.runtime,
+                    "lifecycle_transition": "noop",
+                    "prior_state": "unknown",
+                    "state": "unknown",
+                },
+            )
+
+        prior_state = "unknown"
+        try:
+            client = self._get_client()
+            existing = next((d for d in client.list_devices() if d.name == spec.name), None)
+            if existing is not None:
+                prior_state = _normalize_x86sim_state(
+                    existing.state, frozen=self._is_device_frozen(spec.name)
+                )
+                if existing.model.strip() and not _models_match(spec.preset, existing.model):
+                    return DriverActionResult(
+                        ok=False,
+                        backend=self.backend,
+                        node_id=self._node_id,
+                        action="ensure-device",
+                        device=spec.name,
+                        detail=(
+                            f"Existing x86sim device {spec.name!r} has model {existing.model!r}, "
+                            f"which conflicts with requested preset {spec.preset!r}. "
+                            "Delete or rename the existing device before re-applying."
+                        ),
+                        duration_ms=self._duration_ms(started),
+                        data={
+                            "created": False,
+                            "conflict": True,
+                            "conflict_field": "preset",
+                            "expected_preset": spec.preset,
+                            "actual_model": existing.model,
+                            "lifecycle_transition": "noop",
+                            "prior_state": prior_state,
+                            "state": prior_state,
+                            "device": sanitize_json_data(existing.to_dict()),
+                        },
+                    )
+
+                if spec.runtime is not None:
+                    actual_os = existing.os_version.strip()
+                    installed_rts: list[X86SimRuntime] = []
+                    if (
+                        actual_os
+                        and _extract_runtime_build(spec.runtime) is not None
+                        and _extract_runtime_build(actual_os) is None
+                    ):
+                        try:
+                            installed_rts = self._list_runtimes_json(client)
+                        except (SimboxError, OSError) as exc:
+                            return DriverActionResult(
+                                ok=False,
+                                backend=self.backend,
+                                node_id=self._node_id,
+                                action="ensure-device",
+                                device=spec.name,
+                                detail=sanitize_detail(
+                                    f"Failed to probe x86sim runtimes while verifying existing "
+                                    f"device {spec.name!r} against runtime {spec.runtime!r}: {exc}"
+                                ),
+                                duration_ms=self._duration_ms(started),
+                                data={
+                                    "created": False,
+                                    "runtime": spec.runtime,
+                                    "error_type": type(exc).__name__,
+                                    "lifecycle_transition": "noop",
+                                    "prior_state": prior_state,
+                                    "state": prior_state,
+                                    "device": sanitize_json_data(existing.to_dict()),
+                                },
+                            )
+                    existing_runtime_tokens = _device_runtime_tokens(
+                        actual_os,
+                        spec_platform=spec.platform,
+                        installed_runtimes=installed_rts,
+                    )
+                    if not existing_runtime_tokens:
+                        return DriverActionResult(
+                            ok=False,
+                            backend=self.backend,
+                            node_id=self._node_id,
+                            action="ensure-device",
+                            device=spec.name,
+                            detail=(
+                                f"Existing x86sim device {spec.name!r} has no verifiable "
+                                f"runtime/OS metadata to satisfy requested runtime "
+                                f"{spec.runtime!r}. Recreate the device with the required runtime."
+                            ),
+                            duration_ms=self._duration_ms(started),
+                            data={
+                                "created": False,
+                                "conflict": True,
+                                "conflict_field": "runtime",
+                                "expected_runtime": spec.runtime,
+                                "actual_os_version": existing.os_version,
+                                "lifecycle_transition": "noop",
+                                "prior_state": prior_state,
+                                "state": prior_state,
+                                "device": sanitize_json_data(existing.to_dict()),
+                            },
+                        )
+                    if not runtime_matches(
+                        spec.runtime,
+                        existing_runtime_tokens,
+                        platform=spec.platform,
+                    ):
+                        return DriverActionResult(
+                            ok=False,
+                            backend=self.backend,
+                            node_id=self._node_id,
+                            action="ensure-device",
+                            device=spec.name,
+                            detail=(
+                                f"Existing x86sim device {spec.name!r} uses runtime/OS "
+                                f"{existing.os_version!r}, which conflicts with requested "
+                                f"runtime {spec.runtime!r}. Delete or recreate the device "
+                                "with the required runtime."
+                            ),
+                            duration_ms=self._duration_ms(started),
+                            data={
+                                "created": False,
+                                "conflict": True,
+                                "conflict_field": "runtime",
+                                "expected_runtime": spec.runtime,
+                                "actual_os_version": existing.os_version,
+                                "lifecycle_transition": "noop",
+                                "prior_state": prior_state,
+                                "state": prior_state,
+                                "device": sanitize_json_data(existing.to_dict()),
+                            },
+                        )
+
+                return DriverActionResult(
+                    ok=True,
+                    backend=self.backend,
+                    node_id=self._node_id,
+                    action="ensure-device",
+                    device=spec.name,
+                    detail=f"Device {spec.name!r} already exists (state={existing.state})",
+                    duration_ms=self._duration_ms(started),
+                    data={
+                        "created": False,
+                        "lifecycle_transition": "noop",
+                        "prior_state": prior_state,
+                        "state": prior_state,
+                        "device": sanitize_json_data(existing.to_dict()),
+                    },
+                )
+
+            prior_state = "absent"
+            verified_runtime_build: str | None = None
+            installed_rts_for_create: list[X86SimRuntime] = []
+            if spec.runtime is not None:
+                # NativeSimulatorClient.create_device does not accept a runtime selector;
+                # verify the requested runtime is installed upfront and verify the created
+                # device's actual runtime post-creation so mismatched or unverifiable
+                # constraints fail closed.
+                try:
+                    installed_rts_for_create = self._list_runtimes_json(client)
+                except (SimboxError, OSError) as exc:
+                    return DriverActionResult(
+                        ok=False,
+                        backend=self.backend,
+                        node_id=self._node_id,
+                        action="ensure-device",
+                        device=spec.name,
+                        detail=sanitize_detail(
+                            f"Failed to probe x86sim runtimes before creating device "
+                            f"{spec.name!r} for runtime {spec.runtime!r}: {exc}"
+                        ),
+                        duration_ms=self._duration_ms(started),
+                        data={
+                            "created": False,
+                            "runtime": spec.runtime,
+                            "error_type": type(exc).__name__,
+                            "lifecycle_transition": "noop",
+                            "prior_state": "absent",
+                            "state": "absent",
+                        },
+                    )
+                matched_rt = _match_installed_runtime(
+                    spec.runtime, installed_rts_for_create, spec_platform=spec.platform
+                )
+                if matched_rt is None:
+                    downloaded_tokens = [
+                        tok
+                        for rt in installed_rts_for_create
+                        if rt.downloaded
+                        for tok in _canonical_runtime_tokens(rt)
+                    ]
+                    installed_desc = (
+                        ", ".join(downloaded_tokens) if downloaded_tokens else "none detected"
+                    )
+                    return DriverActionResult(
+                        ok=False,
+                        backend=self.backend,
+                        node_id=self._node_id,
+                        action="ensure-device",
+                        device=spec.name,
+                        detail=(
+                            f"Requested x86sim runtime {spec.runtime!r} for platform "
+                            f"{spec.platform!r} is not installed (installed: {installed_desc}). "
+                            "Fetch the runtime with 'simbox native runtime fetch <build>' first."
+                        ),
+                        duration_ms=self._duration_ms(started),
+                        data={
+                            "created": False,
+                            "runtime": spec.runtime,
+                            "installed_runtimes": downloaded_tokens,
+                            "lifecycle_transition": "noop",
+                            "prior_state": "absent",
+                            "state": "absent",
+                        },
+                    )
+                verified_runtime_build = matched_rt.build
+
+            created = client.create_device(spec.name, spec.preset)
+            created_data: dict[str, Any] = {
+                "created": True,
+                "lifecycle_transition": "noop",
+                "prior_state": "absent",
+                "state": "stopped",
+                "result": sanitize_json_data(created),
+            }
+            if spec.runtime is not None:
+                created_dev = next(
+                    (d for d in client.list_devices() if d.name == spec.name),
+                    None,
+                )
+                if created_dev is None:
+                    return DriverActionResult(
+                        ok=False,
+                        backend=self.backend,
+                        node_id=self._node_id,
+                        action="ensure-device",
+                        device=spec.name,
+                        detail=(
+                            f"Created x86sim device {spec.name!r}, but post-creation inspection "
+                            f"could not locate it to verify requested runtime {spec.runtime!r}."
+                        ),
+                        duration_ms=self._duration_ms(started),
+                        data={
+                            **created_data,
+                            "conflict": True,
+                            "conflict_field": "runtime",
+                            "expected_runtime": spec.runtime,
+                            "actual_os_version": "",
+                        },
+                    )
+                created_data["state"] = _normalize_x86sim_state(created_dev.state)
+                created_runtime_tokens = _device_runtime_tokens(
+                    created_dev.os_version,
+                    spec_platform=spec.platform,
+                    installed_runtimes=installed_rts_for_create,
+                )
+                if not created_runtime_tokens or not runtime_matches(
+                    spec.runtime,
+                    created_runtime_tokens,
+                    platform=spec.platform,
+                ):
+                    reason = (
+                        "reports no verifiable runtime/OS metadata"
+                        if not created_runtime_tokens
+                        else f"resolved to runtime/OS {created_dev.os_version!r}, which does not "
+                        f"match requested runtime {spec.runtime!r}"
+                    )
+                    return DriverActionResult(
+                        ok=False,
+                        backend=self.backend,
+                        node_id=self._node_id,
+                        action="ensure-device",
+                        device=spec.name,
+                        detail=(
+                            f"Created x86sim device {spec.name!r} {reason} "
+                            f"(requested runtime {spec.runtime!r})."
+                        ),
+                        duration_ms=self._duration_ms(started),
+                        data={
+                            **created_data,
+                            "conflict": True,
+                            "conflict_field": "runtime",
+                            "expected_runtime": spec.runtime,
+                            "actual_os_version": created_dev.os_version,
+                            "device": sanitize_json_data(created_dev.to_dict()),
+                        },
+                    )
+                created_data["requested_runtime"] = spec.runtime
+                created_data["verified_runtime_build"] = verified_runtime_build
+                created_data["device"] = sanitize_json_data(created_dev.to_dict())
+            return DriverActionResult(
+                ok=True,
+                backend=self.backend,
+                node_id=self._node_id,
+                action="ensure-device",
+                device=spec.name,
+                detail=f"Created x86sim device {spec.name!r} with preset {spec.preset!r}",
+                duration_ms=self._duration_ms(started),
+                data=created_data,
+            )
+        except (SimboxError, OSError) as exc:
+            return DriverActionResult(
+                ok=False,
+                backend=self.backend,
+                node_id=self._node_id,
+                action="ensure-device",
+                device=spec.name,
+                detail=sanitize_detail(str(exc)),
+                duration_ms=self._duration_ms(started),
+                data={
+                    "error_type": type(exc).__name__,
+                    "lifecycle_transition": "noop",
+                    "prior_state": prior_state,
+                    "state": prior_state,
+                },
+            )
+
+    def _is_device_frozen(self, device_name: str) -> bool:
+        if self._turbo_client_override is not None:
+            try:
+                frozen = self._turbo_client_override.list_frozen_devices()
+                return any(rec.device == device_name for rec in frozen)
+            except (SimboxError, OSError):
+                return False
+        freeze_file = self.paths.native_freeze_dir / f"{device_name}.json"
+        try:
+            return freeze_file.is_file()
+        except OSError:
+            return False
+
+    def boot_device(
+        self, device_name: str, *, preset: str | None = None, dry_run: bool = False
+    ) -> DriverActionResult:
+        clean_name = validate_driver_device_name(device_name)
+        clean_preset = validate_driver_preset(preset) if preset is not None else None
+        if not isinstance(dry_run, bool):
+            raise FabricError(f"dry_run must be a bool, got {type(dry_run).__name__}")
+
+        started = time.monotonic()
+        if dry_run:
+            return DriverActionResult(
+                ok=True,
+                backend=self.backend,
+                node_id=self._node_id,
+                action="boot-device",
+                device=clean_name,
+                detail=f"Dry-run: would boot x86sim device {clean_name!r}",
+                duration_ms=self._duration_ms(started),
+                data={
+                    "dry_run": True,
+                    "preset": clean_preset,
+                    "lifecycle_transition": "noop",
+                    "prior_state": "unknown",
+                },
+            )
+
+        prior_state = "unknown"
+        created_here = False
+        did_transition = False
+        thaw_fallback_payload: Any = None
+        try:
+            client = self._get_client()
+            cached_devices: list[Any] | None = None
+
+            if self._is_device_frozen(clean_name):
+                prior_state = "frozen"
+                thaw_res = self._get_turbo_client().thaw_device(clean_name)
+                if _thaw_result_indicates_live_resume(thaw_res):
+                    did_transition = True
+                    cached_devices = list(client.list_devices())
+                    post_dev = next((d for d in cached_devices if d.name == clean_name), None)
+                    if (
+                        post_dev is not None
+                        and _normalize_x86sim_state(post_dev.state) == "running"
+                    ):
+                        return DriverActionResult(
+                            ok=True,
+                            backend=self.backend,
+                            node_id=self._node_id,
+                            action="boot-device",
+                            device=clean_name,
+                            detail=f"Thawed frozen x86sim device {clean_name!r}",
+                            duration_ms=self._duration_ms(started),
+                            data={
+                                "action": "thawed",
+                                "lifecycle_transition": "thawed",
+                                "prior_state": "frozen",
+                                "partial_boot": False,
+                                "thaw": sanitize_json_data(thaw_res),
+                                "device": sanitize_json_data(post_dev.to_dict()),
+                            },
+                        )
+                    did_transition = False
+                # Freeze record was stale/retired, resumed zero processes, or device did not
+                # come back running; fall back cleanly to a normal cold boot.
+                thaw_fallback_payload = sanitize_json_data(thaw_res)
+
+            devices = cached_devices if cached_devices is not None else list(client.list_devices())
+            existing = next((d for d in devices if d.name == clean_name), None)
+            prior_state = (
+                _normalize_x86sim_state(existing.state) if existing is not None else "absent"
+            )
+
+            if existing is not None and prior_state == "running" and not existing.hung:
+                if existing.home:
+                    return DriverActionResult(
+                        ok=True,
+                        backend=self.backend,
+                        node_id=self._node_id,
+                        action="boot-device",
+                        device=clean_name,
+                        detail=f"x86sim device {clean_name!r} is already running",
+                        duration_ms=self._duration_ms(started),
+                        data={
+                            "action": "already_running",
+                            "lifecycle_transition": "already_running",
+                            "prior_state": "running",
+                            "partial_boot": False,
+                            "device": sanitize_json_data(existing.to_dict()),
+                        },
+                    )
+                # Pre-existing running device settling to home: never mark did_transition
+                # or partial_boot so rollback will not stop a pre-existing running device.
+                boot_res = client.start_device(clean_name)
+                ready = _normalize_x86sim_state(boot_res.state) == "running" and bool(
+                    boot_res.reached_home
+                )
+                return DriverActionResult(
+                    ok=ready,
+                    backend=self.backend,
+                    node_id=self._node_id,
+                    action="boot-device",
+                    device=clean_name,
+                    detail=(
+                        f"x86sim device {clean_name!r} settled (state={boot_res.state})"
+                        if ready
+                        else (
+                            f"Pre-existing running x86sim device {clean_name!r} did not reach "
+                            f"ready home state (state={boot_res.state}, "
+                            f"reached_home={boot_res.reached_home})"
+                        )
+                    ),
+                    duration_ms=self._duration_ms(started),
+                    data={
+                        "action": "already_running",
+                        "lifecycle_transition": "already_running",
+                        "prior_state": "running",
+                        "partial_boot": False,
+                        "boot": sanitize_json_data(boot_res.to_dict()),
+                    },
+                )
+
+            if existing is None and clean_preset is not None:
+                client.create_device(clean_name, clean_preset)
+                created_here = True
+                did_transition = True
+
+            if prior_state in {"stopped", "absent", "frozen", "paused"}:
+                did_transition = True
+            boot_res = client.start_device(clean_name)
+            ready = _normalize_x86sim_state(boot_res.state) == "running" and bool(
+                boot_res.reached_home
+            )
+            if prior_state == "running":
+                transition = "already_running"
+                partial_boot = False
+                ok = ready
+            elif ready:
+                transition = "created_and_started" if created_here else "started"
+                partial_boot = False
+                ok = True
+            elif did_transition or created_here:
+                transition = "partial_boot"
+                partial_boot = True
+                ok = False
+            else:
+                transition = "noop"
+                partial_boot = False
+                ok = False
+
+            boot_data: dict[str, Any] = {
+                "action": "already_running" if prior_state == "running" else "booted",
+                "lifecycle_transition": transition,
+                "prior_state": prior_state,
+                "partial_boot": partial_boot,
+                "boot": sanitize_json_data(boot_res.to_dict()),
+            }
+            if thaw_fallback_payload is not None:
+                boot_data["thaw_fallback"] = True
+                boot_data["thaw"] = thaw_fallback_payload
+
+            if ok:
+                detail = f"Booted x86sim device {clean_name!r} (state={boot_res.state})"
+            elif partial_boot:
+                detail = (
+                    f"x86sim device {clean_name!r} did not complete boot to home screen "
+                    f"(state={boot_res.state}, reached_home={boot_res.reached_home})"
+                )
+            else:
+                detail = (
+                    f"x86sim device {clean_name!r} did not reach ready home state "
+                    f"(state={boot_res.state}, reached_home={boot_res.reached_home})"
+                )
+
+            return DriverActionResult(
+                ok=ok,
+                backend=self.backend,
+                node_id=self._node_id,
+                action="boot-device",
+                device=clean_name,
+                detail=detail,
+                duration_ms=self._duration_ms(started),
+                data=boot_data,
+            )
+        except (SimboxError, OSError) as exc:
+            if prior_state == "running":
+                err_transition = "already_running"
+                partial_boot = False
+            elif did_transition or created_here:
+                err_transition = "partial_boot"
+                partial_boot = True
+            else:
+                err_transition = "noop"
+                partial_boot = False
+            return DriverActionResult(
+                ok=False,
+                backend=self.backend,
+                node_id=self._node_id,
+                action="boot-device",
+                device=clean_name,
+                detail=sanitize_detail(str(exc)),
+                duration_ms=self._duration_ms(started),
+                data={
+                    "error_type": type(exc).__name__,
+                    "lifecycle_transition": err_transition,
+                    "prior_state": prior_state,
+                    "partial_boot": partial_boot,
+                },
+            )
+
+    def stop_device(self, device_name: str, *, dry_run: bool = False) -> DriverActionResult:
+        clean_name = validate_driver_device_name(device_name)
+        if not isinstance(dry_run, bool):
+            raise FabricError(f"dry_run must be a bool, got {type(dry_run).__name__}")
+
+        started = time.monotonic()
+        if dry_run:
+            return DriverActionResult(
+                ok=True,
+                backend=self.backend,
+                node_id=self._node_id,
+                action="stop-device",
+                device=clean_name,
+                detail=f"Dry-run: would stop x86sim device {clean_name!r}",
+                duration_ms=self._duration_ms(started),
+                data={
+                    "dry_run": True,
+                    "lifecycle_transition": "noop",
+                    "prior_state": "unknown",
+                },
+            )
+
+        was_frozen = self._is_device_frozen(clean_name)
+        prior_state = "frozen" if was_frozen else "unknown"
+        try:
+            client = self._get_client()
+            try:
+                existing = next((d for d in client.list_devices() if d.name == clean_name), None)
+            except (SimboxError, OSError):
+                existing = None
+            if existing is not None:
+                prior_state = _normalize_x86sim_state(existing.state, frozen=was_frozen)
+                if prior_state == "stopped":
+                    return DriverActionResult(
+                        ok=True,
+                        backend=self.backend,
+                        node_id=self._node_id,
+                        action="stop-device",
+                        device=clean_name,
+                        detail=f"x86sim device {clean_name!r} is already stopped",
+                        duration_ms=self._duration_ms(started),
+                        data={
+                            "output": "",
+                            "lifecycle_transition": "already_stopped",
+                            "prior_state": "stopped",
+                        },
+                    )
+
+            output = client.stop_device(clean_name)
+            clean_out = sanitize_detail(output)
+            return DriverActionResult(
+                ok=True,
+                backend=self.backend,
+                node_id=self._node_id,
+                action="stop-device",
+                device=clean_name,
+                detail=clean_out or f"Stopped x86sim device {clean_name!r}",
+                duration_ms=self._duration_ms(started),
+                data={
+                    "output": clean_out,
+                    "lifecycle_transition": "stopped",
+                    "prior_state": prior_state,
+                },
+            )
+        except (SimboxError, OSError) as exc:
+            return DriverActionResult(
+                ok=False,
+                backend=self.backend,
+                node_id=self._node_id,
+                action="stop-device",
+                device=clean_name,
+                detail=sanitize_detail(str(exc)),
+                duration_ms=self._duration_ms(started),
+                data={
+                    "error_type": type(exc).__name__,
+                    "lifecycle_transition": "noop",
+                    "prior_state": prior_state,
+                    "state": prior_state,
+                },
+            )
+
+    def pair_devices(
+        self,
+        watch_device: str,
+        phone_device: str,
+        *,
+        dry_run: bool = False,
+    ) -> DriverActionResult:
+        """Pair an Apple Watch x86sim device with an iPhone x86sim device."""
+        clean_watch = validate_driver_device_name(watch_device)
+        clean_phone = validate_driver_device_name(phone_device)
+        if clean_watch == clean_phone:
+            raise FabricError(
+                f"Cannot pair device {clean_watch!r} with itself",
+                hint="Specify distinct watch and phone simulator device names.",
+            )
+        if not isinstance(dry_run, bool):
+            raise FabricError(f"dry_run must be a bool, got {type(dry_run).__name__}")
+
+        started = time.monotonic()
+        if dry_run:
+            return DriverActionResult(
+                ok=True,
+                backend=self.backend,
+                node_id=self._node_id,
+                action="pair-devices",
+                device=clean_watch,
+                detail=(
+                    f"Dry-run: would pair x86sim watch {clean_watch!r} with phone {clean_phone!r}"
+                ),
+                duration_ms=self._duration_ms(started),
+                data={
+                    "dry_run": True,
+                    "watch": clean_watch,
+                    "phone": clean_phone,
+                },
+            )
+
+        try:
+            pair_res = self._get_client().pair_devices(clean_watch, clean_phone)
+            raw_pair_id = pair_res.get("pair_id", "") if isinstance(pair_res, Mapping) else ""
+            pair_id = sanitize_single_line(str(raw_pair_id), max_len=128) if raw_pair_id else ""
+            detail = f"Paired x86sim watch {clean_watch!r} with phone {clean_phone!r}"
+            if pair_id:
+                detail = f"{detail} (pair_id={pair_id})"
+            return DriverActionResult(
+                ok=True,
+                backend=self.backend,
+                node_id=self._node_id,
+                action="pair-devices",
+                device=clean_watch,
+                detail=detail,
+                duration_ms=self._duration_ms(started),
+                data={
+                    "watch": clean_watch,
+                    "phone": clean_phone,
+                    "pair_id": pair_id,
+                    "result": sanitize_json_data(pair_res),
+                },
+            )
+        except (SimboxError, OSError) as exc:
+            return DriverActionResult(
+                ok=False,
+                backend=self.backend,
+                node_id=self._node_id,
+                action="pair-devices",
+                device=clean_watch,
+                detail=sanitize_detail(str(exc)),
+                duration_ms=self._duration_ms(started),
+                data={
+                    "watch": clean_watch,
+                    "phone": clean_phone,
+                    "error_type": type(exc).__name__,
+                },
+            )
+
+    def freeze_device(self, device_name: str, *, dry_run: bool = False) -> DriverActionResult:
+        """Freeze a running x86sim device at 0% CPU via ``NativeTurboClient``."""
+        clean_name = validate_driver_device_name(device_name)
+        if not isinstance(dry_run, bool):
+            raise FabricError(f"dry_run must be a bool, got {type(dry_run).__name__}")
+
+        started = time.monotonic()
+        if dry_run:
+            return DriverActionResult(
+                ok=True,
+                backend=self.backend,
+                node_id=self._node_id,
+                action="freeze-device",
+                device=clean_name,
+                detail=f"Dry-run: would freeze x86sim device {clean_name!r}",
+                duration_ms=self._duration_ms(started),
+                data={"dry_run": True},
+            )
+
+        try:
+            record = self._get_turbo_client().freeze_device(clean_name)
+            return DriverActionResult(
+                ok=True,
+                backend=self.backend,
+                node_id=self._node_id,
+                action="freeze-device",
+                device=clean_name,
+                detail=f"Frozen x86sim device {clean_name!r} via {record.method}",
+                duration_ms=self._duration_ms(started),
+                data={"record": sanitize_json_data(record.to_dict())},
+            )
+        except (SimboxError, OSError) as exc:
+            return DriverActionResult(
+                ok=False,
+                backend=self.backend,
+                node_id=self._node_id,
+                action="freeze-device",
+                device=clean_name,
+                detail=sanitize_detail(str(exc)),
+                duration_ms=self._duration_ms(started),
+                data={"error_type": type(exc).__name__},
+            )
+
+    def install_app(
+        self, device_name: str, app_path: Path, *, timeout: float = 120.0
+    ) -> DriverActionResult:
+        clean_name = validate_driver_device_name(device_name)
+        clean_path = validate_driver_path(app_path, "app_path")
+        clean_timeout = validate_positive_timeout(timeout, "timeout", error_cls=FabricError)
+
+        started = time.monotonic()
+        try:
+            output = self._get_client().install_app(clean_name, clean_path, timeout=clean_timeout)
+            clean_out = sanitize_detail(output)
+            return DriverActionResult(
+                ok=True,
+                backend=self.backend,
+                node_id=self._node_id,
+                action="install-app",
+                device=clean_name,
+                detail=clean_out or f"Installed {clean_path.name} on {clean_name!r}",
+                duration_ms=self._duration_ms(started),
+                artifacts=(str(clean_path),),
+                data={"app_path": str(clean_path), "output": clean_out},
+            )
+        except (SimboxError, OSError) as exc:
+            return DriverActionResult(
+                ok=False,
+                backend=self.backend,
+                node_id=self._node_id,
+                action="install-app",
+                device=clean_name,
+                detail=sanitize_detail(str(exc)),
+                duration_ms=self._duration_ms(started),
+                data={"app_path": str(clean_path), "error_type": type(exc).__name__},
+            )
+
+    def launch_app(
+        self,
+        device_name: str,
+        bundle_id: str,
+        *,
+        args: tuple[str, ...] = (),
+        timeout: float = 60.0,
+    ) -> DriverActionResult:
+        clean_name = validate_driver_device_name(device_name)
+        clean_bundle = validate_driver_bundle_id(bundle_id)
+        clean_args = validate_driver_launch_args(args)
+        clean_timeout = validate_positive_timeout(timeout, "timeout", error_cls=FabricError)
+        if clean_args:
+            raise FabricError(
+                "Linux x86sim driver does not support forwarding launch arguments yet",
+                hint="Omit args or run on a mac-native node.",
+            )
+
+        started = time.monotonic()
+        try:
+            output = self._get_client().launch_app(clean_name, clean_bundle, timeout=clean_timeout)
+            clean_out = sanitize_detail(output)
+            return DriverActionResult(
+                ok=True,
+                backend=self.backend,
+                node_id=self._node_id,
+                action="launch-app",
+                device=clean_name,
+                detail=clean_out or f"Launched {clean_bundle} on {clean_name!r}",
+                duration_ms=self._duration_ms(started),
+                data={
+                    "bundle_id": clean_bundle,
+                    "args": list(clean_args),
+                    "output": clean_out,
+                },
+            )
+        except (SimboxError, OSError) as exc:
+            return DriverActionResult(
+                ok=False,
+                backend=self.backend,
+                node_id=self._node_id,
+                action="launch-app",
+                device=clean_name,
+                detail=sanitize_detail(str(exc)),
+                duration_ms=self._duration_ms(started),
+                data={"bundle_id": clean_bundle, "error_type": type(exc).__name__},
+            )
+
+    def screenshot(
+        self, device_name: str, output_path: Path, *, timeout: float = 30.0
+    ) -> DriverActionResult:
+        clean_name = validate_driver_device_name(device_name)
+        clean_out = validate_driver_path(output_path, "output_path")
+        clean_timeout = validate_positive_timeout(timeout, "timeout", error_cls=FabricError)
+
+        started = time.monotonic()
+        try:
+            saved_path = self._get_client().screenshot(clean_name, clean_out, timeout=clean_timeout)
+            saved_str = str(saved_path)
+            return DriverActionResult(
+                ok=True,
+                backend=self.backend,
+                node_id=self._node_id,
+                action="screenshot",
+                device=clean_name,
+                detail=f"Captured screenshot to {saved_str}",
+                duration_ms=self._duration_ms(started),
+                artifacts=(saved_str,),
+                data={"output_path": saved_str},
+            )
+        except (SimboxError, OSError) as exc:
+            return DriverActionResult(
+                ok=False,
+                backend=self.backend,
+                node_id=self._node_id,
+                action="screenshot",
+                device=clean_name,
+                detail=sanitize_detail(str(exc)),
+                duration_ms=self._duration_ms(started),
+                data={"output_path": str(clean_out), "error_type": type(exc).__name__},
+            )
+
+
+__all__ = [
+    "LINUX_X86SIM_SUPPORTED_PLATFORMS",
+    "LINUX_X86SIM_SUPPORTED_STEPS",
+    "LinuxX86SimDriver",
+]
