@@ -1283,6 +1283,16 @@ class MeshBroker:
                     and enrolled.enrollment_id == recovered.enrollment_id
                     and enrolled.session_id == recovered.initial_session
                 ):
+                    if isinstance(payload, Mapping) and payload.get("node_id") is not None:
+                        requested = validate_fabric_slug(payload["node_id"], "node_id")
+                        if requested != recovered.node_id:
+                            raise MeshOperationError(
+                                f"Join attempt is already paired to mesh node "
+                                f"{recovered.node_id!r}, not {requested!r}",
+                                code="pair_attempt_conflict",
+                                http_status=409,
+                                hint="Retry with the original node_id.",
+                            )
                     validate_mesh_protocol_version(
                         payload.get("protocol_version") if isinstance(payload, Mapping) else None
                     )
@@ -1820,15 +1830,16 @@ class MeshBroker:
                     code="stale_lease",
                     http_status=409,
                 )
+            # If an earlier takeover replaced nodes.json before failing directory fsync,
+            # ensure the registry directory is durable BEFORE marking the node online or
+            # acknowledging the recovered lease.
+            if self._nodes_dir_fsync_needed:
+                self._sync_nodes_dir_unlocked()
             if candidate_manifest is not None:
                 entry.manifest = candidate_manifest
                 entry.labels = candidate_manifest.labels
             entry.last_seen = time.monotonic()
             self._pending_pair_recoveries.pop(node_id, None)
-            # If an earlier takeover replaced nodes.json before failing directory fsync,
-            # ensure the registry directory is durable before acknowledging the recovered lease.
-            if self._nodes_dir_fsync_needed:
-                self._sync_nodes_dir_unlocked()
             # Reconcile any stale dispatches left over if a prior takeover replaced nodes.json
             # before failing on directory fsync; valid current-session dispatches stay intact.
             self._reconcile_ops_against_nodes_unlocked(startup=False)

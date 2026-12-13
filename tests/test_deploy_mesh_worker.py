@@ -1254,6 +1254,9 @@ class TestPairingResumeAndServeLoop:
         def _fake_pair(
             _origin: str, _route: str, _token: str, payload: dict[str, Any], **_kw: Any
         ) -> dict[str, Any]:
+            # Verify attempt marker is already durably on disk BEFORE contacting broker!
+            markers = list((p_paths.home / "mesh").glob(".pair-attempt-*.json"))
+            assert len(markers) == 1
             seen_attempts.append(str(payload["pair_attempt_id"]))
             return {"key": _VALID_WORKER_KEY, "node_id": "retry-pair", "labels": ["remote"]}
 

@@ -3041,7 +3041,18 @@ def test_coderabbit_post_replace_fsync_and_active_lease_takeover_fencing(
         assert post_err.value.http_status == 507
         monkeypatch.setattr(mesh_mod, "_fsync_dir_strict", orig_fsync)
         # Retry with the same code recovers the exact committed enrollment + key ONCE!
-        # Also verify unsupported protocol_version is rejected during recovery!
+        # Also verify unsupported protocol_version and mismatched node_id fail closed!
+        with pytest.raises(MeshOperationError) as conflict_node_err:
+            b_p.pair(
+                inv_post["code"],
+                {
+                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "node_id": "other-node-id",
+                    "manifest": d_p.probe_capabilities().to_dict(),
+                },
+            )
+        assert conflict_node_err.value.http_status == 409
+        assert conflict_node_err.value.code == "pair_attempt_conflict"
         with pytest.raises(FabricError):
             b_p.pair(
                 inv_post["code"],

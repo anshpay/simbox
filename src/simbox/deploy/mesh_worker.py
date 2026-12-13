@@ -590,13 +590,17 @@ class WorkerOpJournal:
                 changed = True
         if changed:
             self._save()
-        # Journal is loaded and durable: reclaim any orphaned frames in this node's frame dir
-        # that are no longer referenced by an entry with frame_stored=True (e.g., after a
-        # recovered post-replace dir-fsync compaction).
+        # Only reclaim orphaned frames once the journal directory is verified durable.
+        try:
+            _fsync_dir_strict(self.dir_path)
+        except OSError:
+            return self.unacked_entries()
         self._reclaim_orphan_frames()
         return self.unacked_entries()
 
     def _reclaim_orphan_frames(self) -> None:
+        if self.frames_dir.is_symlink():
+            return
         node_frames_dir = self.frames_dir / self.node_id
         if node_frames_dir.is_symlink() or not node_frames_dir.is_dir():
             return
@@ -1265,39 +1269,88 @@ def _pair_attempt_state_path(paths: SimboxPaths, origin: str, code: str) -> Path
     return paths.home / "mesh" / f".pair-attempt-{digest}.json"
 
 
+def _read_pair_attempt_marker(state_path: Path, *, origin: str, code_sha256: str) -> str:
+    try:
+        raw = read_bounded_regular_bytes(state_path, 4096)
+        parsed = strict_json_loads(raw.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise FabricError(
+            f"Failed to read existing mesh pairing attempt marker {state_path}: {exc}",
+            hint="Inspect or remove the unreadable marker before retrying 'simbox join'.",
+        ) from exc
+    if (
+        not isinstance(parsed, Mapping)
+        or parsed.get("origin") != origin
+        or parsed.get("code_sha256") != code_sha256
+    ):
+        raise FabricError(
+            f"Corrupt or mismatched mesh pairing attempt marker {state_path}",
+            hint="Inspect or remove the corrupt marker before retrying 'simbox join'.",
+        )
+    return validate_job_id(parsed.get("pair_attempt_id"))
+
+
 def _load_or_create_pair_attempt_id(
     paths: SimboxPaths, *, origin: str, code: str, explicit_attempt_id: str | None
 ) -> tuple[str, Path | None]:
     if explicit_attempt_id is not None:
         return validate_job_id(explicit_attempt_id), None
     state_path = _pair_attempt_state_path(paths, origin, code)
-    try:
-        raw = read_bounded_regular_bytes(state_path, 4096)
-        parsed = strict_json_loads(raw.decode("utf-8"))
-        if (
-            isinstance(parsed, Mapping)
-            and parsed.get("origin") == origin
-            and parsed.get("code_sha256") == hashlib.sha256(code.encode("ascii")).hexdigest()
-        ):
-            return validate_job_id(parsed.get("pair_attempt_id")), state_path
-    except (FileNotFoundError, OSError, UnicodeDecodeError, ValueError, FabricError):
-        pass
+    code_sha256 = hashlib.sha256(code.encode("ascii")).hexdigest()
+    if os.path.lexists(state_path):
+        return _read_pair_attempt_marker(state_path, origin=origin, code_sha256=code_sha256), (
+            state_path
+        )
+
     attempt_id = secrets.token_hex(16)
+    payload_bytes = (
+        json.dumps(
+            {
+                "origin": origin,
+                "code_sha256": code_sha256,
+                "pair_attempt_id": attempt_id,
+            },
+            indent=2,
+            sort_keys=True,
+            allow_nan=False,
+        )
+        + "\n"
+    ).encode("utf-8")
+    tmp_path = state_path.parent / f".pair-attempt-tmp-{secrets.token_hex(8)}.json"
     try:
         state_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(state_path.parent, 0o700)
-        atomic_write_json(
-            state_path,
-            {
-                "origin": origin,
-                "code_sha256": hashlib.sha256(code.encode("ascii")).hexdigest(),
-                "pair_attempt_id": attempt_id,
-            },
-            mode=0o600,
-        )
-    except OSError:
-        # Best-effort persistence: still proceed with the generated attempt_id if dir is tight.
-        return attempt_id, None
+        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(tmp_path, flags, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                fd = -1
+                handle.write(payload_bytes)
+                handle.flush()
+                os.fsync(handle.fileno())
+        finally:
+            if fd != -1:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+        try:
+            # Atomic exclusive link guarantees concurrent joins converge on one marker ID.
+            os.link(tmp_path, state_path)
+        except FileExistsError:
+            return (
+                _read_pair_attempt_marker(state_path, origin=origin, code_sha256=code_sha256),
+                state_path,
+            )
+        _fsync_dir_strict(state_path.parent)
+    except FabricError:
+        raise
+    except OSError as exc:
+        raise FabricError(
+            f"Failed to persist mesh pairing attempt marker {state_path}: {exc}",
+            hint="Ensure SIMBOX_HOME/mesh is writable before retrying 'simbox join'.",
+        ) from exc
+    finally:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
     return attempt_id, state_path
 
 
