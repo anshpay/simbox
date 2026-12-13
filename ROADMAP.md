@@ -59,7 +59,7 @@ Establish the foundational execution fabric cleanly inside `simbox/fabric/` whil
 
 ---
 
-## Slice 2 — Outbound Multi-Node Mesh, Hybrid Build/Test & Differential Verification *(Planned)*
+## Slice 2 — Outbound Multi-Node Mesh, Hybrid Build/Test & Differential Verification *(Implemented)*
 
 Connect Linux GPU/KVM workstations and team-owned Macs into a single self-hosted mesh without opening inbound firewall ports.
 
@@ -76,21 +76,21 @@ Connect Linux GPU/KVM workstations and team-owned Macs into a single self-hosted
 
 ---
 
-## Slice 3 — Visual/Foldable Sweeps, Portable State & Ecosystem Interop *(Planned)*
+## Slice 3 — Visual/Foldable Sweeps, Portable State & Ecosystem Interop *(Implemented)*
 
 Turn the fabric into a high-leverage verification and automation platform for modern Apple UIs and AI coding agents.
 
 - **Visual, Foldable, Liquid-Glass & Accessibility Matrix Runner (`simbox sweep`)**
-  - Fans out declarative UI captures and accessibility audits across device families (iPhone, iPad, Watch, TV, Vision) and foldable **iPhone Duo** postures (`folded`, `unfolded`, `both`), light/dark modes, and Dynamic Type scales.
-  - Produces structured visual diff reports and a11y regressions without flaky host coupling.
+  - Fans out declarative UI captures and accessibility audits across device families (iPhone, iPad, Watch, TV, Vision) and foldable **iPhone Duo** postures (`folded`, `unfolded`, `both`), light/dark/Liquid-Glass appearances, Dynamic Type scales, and locales (`simbox/fabric/sweep.py`).
+  - Produces structured visual diff reports, atomic visual/a11y baseline updates, launch/memory budget checks, optional `.simtrace` bundles, and a11y regressions without flaky host coupling.
 - **Portable `.simstate` Fixtures (`simbox state`)**
-  - Captures and restores reproducible app container state, defaults, granted permissions, and seeded test fixtures as portable `.simstate` bundles across `linux-x86sim`, `linux-kvm-vm`, and `mac-native`.
-- **Ecosystem Interop Adapters**
-  - First-class adapter hooks for peer tools so teams can mix and match without lock-in:
-    - `simlock` (shared macOS CI simulator locking and leasing)
-    - `agent-device` (structured coding-agent UI control on top of `simbox`-provisioned targets)
-    - `Maestro` (YAML end-to-end mobile UI flows)
-    - `xtool 2.0` (updated Linux Swift/Darwin SDK and packaging workflows)
+  - Captures, packs, stream-verifies, diffs, extracts, and restores reproducible app container state, `UserDefaults`, and TCC permissions as deterministic, secret-redacted, tamper-evident `.simstate` bundles across `linux-x86sim` and `mac-native` (`simbox/fabric/simstate.py`).
+- **Ecosystem Interop Adapters (`simbox interop`)**
+  - First-class adapter hooks for peer tools so teams can mix and match without lock-in (`simbox/fabric/interop.py`):
+    - `simlock` (external delegation + built-in `fcntl.flock` lease manager under `SIMBOX_HOME`)
+    - `agent-device` (session target binding and allowlisted argv builder on top of `simbox`-provisioned targets)
+    - `Maestro` (pure-stdlib bounded YAML flow validator with `runScript` gate + built-in native subset runner and external CLI delegation)
+    - `xtool 2.0` (v2+ semver & XCTest platform probing, safe workspace inspection, and policy-enforced `simbox interop xtool run`)
 
 ---
 

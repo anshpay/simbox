@@ -13,12 +13,15 @@ import contextlib
 import json
 import os
 import platform
+import plistlib
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
+import xml.parsers.expat
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -46,6 +49,18 @@ from simbox.fabric.models import (
     NodeStatus,
     StepKind,
     validate_fabric_slug,
+)
+from simbox.fabric.protocol import (
+    DYNAMIC_TYPE_TO_SIMCTL,
+    copy_contained_regular_files,
+    decode_plist_defaults,
+    encode_plist_defaults,
+    restore_contained_regular_files,
+    validate_dynamic_type,
+    validate_tcc_permissions,
+    validate_ui_appearance,
+    validate_ui_locale,
+    validate_ui_posture,
 )
 from simbox.fabric.router import runtime_matches
 from simbox.paths import SimboxPaths
@@ -2327,6 +2342,426 @@ class MacNativeDriver:
                 "timed_out": False,
                 "stdout": stdout_summary,
                 "stderr": stderr_summary,
+            },
+        )
+
+    def configure_ui(
+        self,
+        device_name: str,
+        *,
+        appearance: str | None = None,
+        dynamic_type: str | None = None,
+        locale: str | None = None,
+        posture: str | None = None,
+        timeout: float = 30.0,
+    ) -> DriverActionResult:
+        """Configure macOS Simulator UI appearance, Dynamic Type, and locale via ``simctl``."""
+        validated_name = _validate_device_identifier(device_name)
+        clean_app = validate_ui_appearance(appearance) if appearance is not None else None
+        clean_dt = validate_dynamic_type(dynamic_type) if dynamic_type is not None else None
+        clean_loc = validate_ui_locale(locale) if locale is not None else None
+        clean_posture = validate_ui_posture(posture) if posture is not None else None
+        validated_timeout = validate_positive_timeout(
+            timeout, "timeout", max_value=_MAX_TIMEOUT_SECONDS, error_cls=FabricError
+        )
+        started = time.monotonic()
+        xcrun_bin = self._require_binary(
+            "xcrun",
+            hint="Run on macOS with Xcode or Xcode Command Line Tools installed.",
+        )
+        udid = self._resolve_device_udid(validated_name)
+
+        applied: dict[str, str] = {}
+        unsupported_axes: dict[str, str] = {}
+
+        if clean_app is not None:
+            if clean_app in {"light", "dark"}:
+                proc = self._run_tool(
+                    [xcrun_bin, "simctl", "ui", udid, "appearance", clean_app],
+                    timeout=validated_timeout,
+                    max_bytes=_MAX_TOOL_OUTPUT_BYTES,
+                )
+                if proc.returncode != 0:
+                    detail = _sanitize_single_line(proc.stderr or proc.stdout)
+                    raise FabricError(
+                        f"simctl ui appearance {clean_app!r} failed (exit {proc.returncode}): "
+                        f"{detail}"
+                    )
+                applied["appearance"] = clean_app
+            else:
+                unsupported_axes["appearance"] = (
+                    f"{clean_app!r} has no standalone 'simctl ui appearance' toggle"
+                )
+
+        if clean_dt is not None:
+            simctl_cat = DYNAMIC_TYPE_TO_SIMCTL[clean_dt]
+            proc = self._run_tool(
+                [xcrun_bin, "simctl", "ui", udid, "content_size", simctl_cat],
+                timeout=validated_timeout,
+                max_bytes=_MAX_TOOL_OUTPUT_BYTES,
+            )
+            if proc.returncode != 0:
+                detail = _sanitize_single_line(proc.stderr or proc.stdout)
+                raise FabricError(
+                    f"simctl ui content_size {simctl_cat!r} failed (exit {proc.returncode}): "
+                    f"{detail}"
+                )
+            applied["dynamic_type"] = clean_dt
+
+        if clean_loc is not None:
+            lang_tag = clean_loc.replace("_", "-")
+            proc = self._run_tool(
+                [
+                    xcrun_bin,
+                    "simctl",
+                    "spawn",
+                    udid,
+                    "defaults",
+                    "write",
+                    ".GlobalPreferences",
+                    "AppleLocale",
+                    "-string",
+                    clean_loc,
+                ],
+                timeout=validated_timeout,
+                max_bytes=_MAX_TOOL_OUTPUT_BYTES,
+            )
+            if proc.returncode != 0:
+                detail = _sanitize_single_line(proc.stderr or proc.stdout)
+                raise FabricError(
+                    f"simctl spawn defaults AppleLocale failed (exit {proc.returncode}): {detail}"
+                )
+            lang_proc = self._run_tool(
+                [
+                    xcrun_bin,
+                    "simctl",
+                    "spawn",
+                    udid,
+                    "defaults",
+                    "write",
+                    ".GlobalPreferences",
+                    "AppleLanguages",
+                    "-array",
+                    lang_tag,
+                ],
+                timeout=validated_timeout,
+                max_bytes=_MAX_TOOL_OUTPUT_BYTES,
+            )
+            if lang_proc.returncode != 0:
+                detail = _sanitize_single_line(lang_proc.stderr or lang_proc.stdout)
+                raise FabricError(
+                    f"simctl spawn defaults AppleLanguages failed (exit {lang_proc.returncode}): "
+                    f"{detail}"
+                )
+            applied["locale"] = clean_loc
+
+        if clean_posture is not None:
+            if clean_posture == "default":
+                applied["posture"] = "default"
+            else:
+                unsupported_axes["posture"] = (
+                    f"posture {clean_posture!r} is not supported directly by local mac-native "
+                    "simctl without foldable screenConfig hardware"
+                )
+
+        return DriverActionResult(
+            ok=True,
+            backend=self.backend,
+            node_id=self._node_id,
+            action="configure-ui",
+            device=_to_result_device_slug(validated_name, udid),
+            detail=(
+                f"Configured UI axes on {validated_name!r} ({udid}): "
+                + (", ".join(f"{k}={v}" for k, v in sorted(applied.items())) or "none")
+            ),
+            duration_ms=round((time.monotonic() - started) * 1000.0, 2),
+            data={
+                "udid": udid,
+                "device_name": validated_name,
+                "applied": applied,
+                "unsupported_axes": unsupported_axes,
+            },
+        )
+
+    def capture_accessibility_tree(
+        self,
+        device_name: str,
+        *,
+        timeout: float = 30.0,
+    ) -> DriverActionResult:
+        """Report honest a11y capture capability on local macOS ``simctl``."""
+        validated_name = _validate_device_identifier(device_name)
+        validate_positive_timeout(
+            timeout, "timeout", max_value=_MAX_TIMEOUT_SECONDS, error_cls=FabricError
+        )
+        started = time.monotonic()
+        return DriverActionResult(
+            ok=False,
+            backend=self.backend,
+            node_id=self._node_id,
+            action="capture-a11y",
+            device=validated_name,
+            detail=(
+                "xcrun simctl does not provide a native accessibility tree dump CLI; use "
+                "'simbox interop agent-device' or linux-x86sim snapshot for a11y tree capture."
+            ),
+            duration_ms=round((time.monotonic() - started) * 1000.0, 2),
+            data={"supported": False, "unsupported": True, "elements": []},
+        )
+
+    def capture_app_state(
+        self,
+        device_name: str,
+        bundle_id: str,
+        staging_dir: Path,
+        *,
+        timeout: float = 60.0,
+    ) -> DriverActionResult:
+        """Capture app container files and ``UserDefaults`` from a macOS simulator."""
+        validated_name = _validate_device_identifier(device_name)
+        validated_bundle = _validate_bundle_id(bundle_id)
+        validated_timeout = validate_positive_timeout(
+            timeout, "timeout", max_value=_MAX_TIMEOUT_SECONDS, error_cls=FabricError
+        )
+        stage_root = _resolve_path_safe(
+            _validate_raw_path(staging_dir, "staging_dir"), "staging_dir"
+        )
+        started = time.monotonic()
+        xcrun_bin = self._require_binary(
+            "xcrun",
+            hint="Run on macOS with Xcode or Xcode Command Line Tools installed.",
+        )
+        udid = self._resolve_device_udid(validated_name)
+
+        cont_proc = self._run_tool(
+            [xcrun_bin, "simctl", "get_app_container", udid, validated_bundle, "data"],
+            timeout=validated_timeout,
+            max_bytes=_MAX_TOOL_OUTPUT_BYTES,
+        )
+        if cont_proc.returncode != 0:
+            detail = _sanitize_single_line(cont_proc.stderr or cont_proc.stdout)
+            raise FabricError(
+                f"simctl get_app_container failed for {validated_bundle!r} on {udid} "
+                f"(exit {cont_proc.returncode}): {detail}",
+                hint="Ensure the app is installed on the simulator before capturing state.",
+            )
+        container_raw = cont_proc.stdout.strip()
+        container_path = _resolve_path_safe(
+            _validate_raw_path(container_raw, "app container"), "app container"
+        )
+        copied_files, copied_bytes = copy_contained_regular_files(
+            container_path, stage_root / "files"
+        )
+
+        defaults_map: dict[str, Any] = {}
+        prefs_plist = container_path / "Library" / "Preferences" / f"{validated_bundle}.plist"
+        if prefs_plist.is_file() and not prefs_plist.is_symlink():
+            raw_plist = read_bounded_regular_bytes(prefs_plist, _MAX_SIMCTL_JSON_BYTES)
+            try:
+                parsed_plist = plistlib.loads(raw_plist)
+            except (
+                plistlib.InvalidFileException,
+                ValueError,
+                TypeError,
+                AttributeError,
+                IndexError,
+                LookupError,
+                xml.parsers.expat.ExpatError,
+            ) as exc:
+                raise FabricError(
+                    f"Failed to parse app preferences plist {prefs_plist.name!r}: {exc}"
+                ) from exc
+            if isinstance(parsed_plist, Mapping):
+                defaults_map = encode_plist_defaults(dict(parsed_plist))
+
+        return DriverActionResult(
+            ok=True,
+            backend=self.backend,
+            node_id=self._node_id,
+            action="capture-app-state",
+            device=_to_result_device_slug(validated_name, udid),
+            detail=(
+                f"Captured {len(copied_files)} file(s) ({copied_bytes} bytes) and "
+                f"{len(defaults_map)} default key(s) for {validated_bundle!r}"
+            ),
+            duration_ms=round((time.monotonic() - started) * 1000.0, 2),
+            data={
+                "udid": udid,
+                "bundle_id": validated_bundle,
+                "files": copied_files,
+                "total_bytes": copied_bytes,
+                "defaults": defaults_map,
+                "permissions": {},
+                "permissions_observed": False,
+            },
+        )
+
+    def terminate_app(
+        self,
+        device_name: str,
+        bundle_id: str,
+        *,
+        timeout: float = 30.0,
+    ) -> DriverActionResult:
+        """Terminate an app cleanly via ``xcrun simctl terminate`` without stopping the sim."""
+        validated_name = _validate_device_identifier(device_name)
+        validated_bundle = _validate_bundle_id(bundle_id)
+        validated_timeout = validate_positive_timeout(
+            timeout, "timeout", max_value=_MAX_TIMEOUT_SECONDS, error_cls=FabricError
+        )
+        started = time.monotonic()
+        xcrun_bin = self._require_binary(
+            "xcrun",
+            hint="Run on macOS with Xcode or Xcode Command Line Tools installed.",
+        )
+        udid = self._resolve_device_udid(validated_name)
+        proc = self._run_tool(
+            [xcrun_bin, "simctl", "terminate", udid, validated_bundle],
+            timeout=validated_timeout,
+            max_bytes=_MAX_TOOL_OUTPUT_BYTES,
+        )
+        stderr_lower = (proc.stderr or "").lower()
+        already_stopped = proc.returncode != 0 and (
+            "found nothing to terminate" in stderr_lower or "not running" in stderr_lower
+        )
+        ok = proc.returncode == 0 or already_stopped
+        detail = (
+            f"App {validated_bundle!r} was not running on {validated_name!r} ({udid})"
+            if already_stopped
+            else (
+                f"Terminated {validated_bundle!r} on {validated_name!r} ({udid})"
+                if ok
+                else _sanitize_single_line(proc.stderr or proc.stdout)
+                or f"simctl terminate failed (exit {proc.returncode})"
+            )
+        )
+        return DriverActionResult(
+            ok=ok,
+            backend=self.backend,
+            node_id=self._node_id,
+            action="terminate-app",
+            device=_to_result_device_slug(validated_name, udid),
+            detail=detail,
+            duration_ms=round((time.monotonic() - started) * 1000.0, 2),
+            data={
+                "udid": udid,
+                "bundle_id": validated_bundle,
+                "already_stopped": already_stopped,
+            },
+        )
+
+    def restore_app_state(
+        self,
+        device_name: str,
+        bundle_id: str,
+        staging_dir: Path,
+        *,
+        defaults: Mapping[str, Any] | None = None,
+        permissions: Mapping[str, str] | None = None,
+        timeout: float = 60.0,
+    ) -> DriverActionResult:
+        """Transactionally restore app container files, lossless defaults, and TCC permissions."""
+        validated_name = _validate_device_identifier(device_name)
+        validated_bundle = _validate_bundle_id(bundle_id)
+        validated_timeout = validate_positive_timeout(
+            timeout, "timeout", max_value=_MAX_TIMEOUT_SECONDS, error_cls=FabricError
+        )
+        clean_perms = validate_tcc_permissions(permissions) if permissions is not None else {}
+        stage_root = _resolve_path_safe(
+            _validate_raw_path(staging_dir, "staging_dir"), "staging_dir"
+        )
+        started = time.monotonic()
+
+        # Pre-serialize and validate defaults BEFORE touching the simulator or live container.
+        extra_writes: dict[str, bytes] = {}
+        defaults_written = False
+        if defaults:
+            decoded_defaults = decode_plist_defaults(defaults)
+            try:
+                plist_bytes = plistlib.dumps(decoded_defaults, fmt=plistlib.FMT_XML)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise FabricError(
+                    f"Failed to serialize defaults to Apple property list: {exc}",
+                    hint="Ensure defaults contain only valid Apple plist types (no null values).",
+                ) from exc
+            extra_writes[f"Library/Preferences/{validated_bundle}.plist"] = plist_bytes
+            defaults_written = True
+
+        xcrun_bin = self._require_binary(
+            "xcrun",
+            hint="Run on macOS with Xcode or Xcode Command Line Tools installed.",
+        )
+        udid = self._resolve_device_udid(validated_name)
+
+        cont_proc = self._run_tool(
+            [xcrun_bin, "simctl", "get_app_container", udid, validated_bundle, "data"],
+            timeout=validated_timeout,
+            max_bytes=_MAX_TOOL_OUTPUT_BYTES,
+        )
+        if cont_proc.returncode != 0:
+            detail = _sanitize_single_line(cont_proc.stderr or cont_proc.stdout)
+            raise FabricError(
+                f"simctl get_app_container failed for {validated_bundle!r} on {udid} "
+                f"(exit {cont_proc.returncode}): {detail}",
+                hint="Install the app on the simulator before restoring state.",
+            )
+        container_path = _resolve_path_safe(
+            _validate_raw_path(cont_proc.stdout.strip(), "app container"), "app container"
+        )
+
+        staged_files = stage_root / "files"
+        src_files_root = (
+            staged_files if staged_files.is_dir() and not staged_files.is_symlink() else None
+        )
+        copied_files, copied_bytes = restore_contained_regular_files(
+            src_files_root,
+            container_path,
+            extra_writes=extra_writes or None,
+            replace_subdirs=True,
+        )
+
+        applied_perms: dict[str, str] = {}
+        failed_perms: dict[str, str] = {}
+        for svc, act in sorted(clean_perms.items()):
+            perm_proc = self._run_tool(
+                [xcrun_bin, "simctl", "privacy", udid, act, svc, validated_bundle],
+                timeout=validated_timeout,
+                max_bytes=_MAX_TOOL_OUTPUT_BYTES,
+            )
+            if perm_proc.returncode != 0:
+                detail = _sanitize_single_line(perm_proc.stderr or perm_proc.stdout)
+                failed_perms[svc] = detail or f"exit {perm_proc.returncode}"
+            else:
+                applied_perms[svc] = act
+
+        ok = not failed_perms
+        return DriverActionResult(
+            ok=ok,
+            backend=self.backend,
+            node_id=self._node_id,
+            action="restore-app-state",
+            device=_to_result_device_slug(validated_name, udid),
+            detail=(
+                f"Restored {len(copied_files)} file(s), defaults={defaults_written}, "
+                f"and {len(applied_perms)}/{len(clean_perms)} permission(s) "
+                f"for {validated_bundle!r}"
+                + (
+                    f"; failed permissions: {', '.join(sorted(failed_perms))}"
+                    if failed_perms
+                    else ""
+                )
+            ),
+            duration_ms=round((time.monotonic() - started) * 1000.0, 2),
+            data={
+                "udid": udid,
+                "bundle_id": validated_bundle,
+                "files": copied_files,
+                "total_bytes": copied_bytes,
+                "defaults_written": defaults_written,
+                "permissions_requested": dict(clean_perms),
+                "permissions_applied": applied_perms,
+                "permissions_unsupported": {},
+                "permissions_failed": failed_perms,
             },
         )
 

@@ -21,11 +21,14 @@ from simbox.cli.fabric import (
     register_fabric_parsers,
     register_topology_parsers,
 )
+from simbox.cli.interop import handle_interop_command, register_interop_parsers
 from simbox.cli.iphone import handle_iphone_command, register_iphone_parsers
 from simbox.cli.mesh import handle_mesh_command, register_mesh_parsers
 from simbox.cli.native import handle_native_command, register_native_parsers
 from simbox.cli.profiles import handle_profiles_command, register_profiles_parsers
 from simbox.cli.serve import handle_serve_command, register_serve_parsers
+from simbox.cli.state import handle_state_command, register_state_parsers
+from simbox.cli.sweep import handle_sweep_command, register_sweep_parsers
 from simbox.cli.turbo import (
     handle_host_command,
     handle_turbo_command,
@@ -124,6 +127,9 @@ def build_parser() -> argparse.ArgumentParser:
     register_topology_parsers(subparsers, json_parent)
     register_mesh_parsers(subparsers, json_parent)
     register_workflow_parsers(subparsers, json_parent)
+    register_sweep_parsers(subparsers, json_parent)
+    register_state_parsers(subparsers, json_parent)
+    register_interop_parsers(subparsers, json_parent)
 
     return parser
 
@@ -178,6 +184,15 @@ def _handle_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
 
     if args.command in {"build", "test", "verify", "replay"}:
         return handle_workflow_command(paths, args, config=config)
+
+    if args.command == "sweep":
+        return handle_sweep_command(paths, args, config=config)
+
+    if args.command == "state":
+        return handle_state_command(paths, args, config=config)
+
+    if args.command == "interop":
+        return handle_interop_command(paths, args, config=config)
 
     if args.command == "doctor":
         rc = handle_doctor_command(paths, args, config=config)

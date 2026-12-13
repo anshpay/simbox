@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import os
 import platform
+import plistlib
 import re
 import sys
 import time
+import xml.parsers.expat
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from simbox.core.fs import read_bounded_regular_bytes
 from simbox.core.validate import validate_positive_timeout
 from simbox.errors import FabricError, SimboxError
 from simbox.fabric.models import (
@@ -23,11 +27,15 @@ from simbox.fabric.models import (
     validate_fabric_slug,
 )
 from simbox.fabric.protocol import (
+    copy_contained_regular_files,
+    decode_plist_defaults,
+    encode_plist_defaults,
     host_cpu_cores,
     host_memory_gb,
     merge_labels,
     normalize_host_arch,
     normalize_host_os,
+    restore_contained_regular_files,
     sanitize_detail,
     sanitize_json_data,
     sanitize_single_line,
@@ -38,6 +46,11 @@ from simbox.fabric.protocol import (
     validate_driver_launch_args,
     validate_driver_path,
     validate_driver_preset,
+    validate_dynamic_type,
+    validate_tcc_permissions,
+    validate_ui_appearance,
+    validate_ui_locale,
+    validate_ui_posture,
 )
 from simbox.fabric.router import runtime_matches
 from simbox.native import (
@@ -51,6 +64,7 @@ from simbox.native import (
     probe_x86sim_readiness,
     resolve_model_or_preset,
     resolve_native_device_preset,
+    x86sim_data_dir,
 )
 from simbox.paths import SimboxPaths
 from simbox.turbo.client import NativeTurboClient
@@ -1654,6 +1668,317 @@ class LinuxX86SimDriver:
                 duration_ms=self._duration_ms(started),
                 data={"output_path": str(clean_out), "error_type": type(exc).__name__},
             )
+
+    def configure_ui(
+        self,
+        device_name: str,
+        *,
+        appearance: str | None = None,
+        dynamic_type: str | None = None,
+        locale: str | None = None,
+        posture: str | None = None,
+        timeout: float = 30.0,
+    ) -> DriverActionResult:
+        """Apply foldable hinge postures via ``x86sim`` and report unsupported UI axes honestly."""
+        clean_name = validate_driver_device_name(device_name)
+        clean_app = validate_ui_appearance(appearance) if appearance is not None else None
+        clean_dt = validate_dynamic_type(dynamic_type) if dynamic_type is not None else None
+        clean_loc = validate_ui_locale(locale) if locale is not None else None
+        clean_posture = validate_ui_posture(posture) if posture is not None else None
+        clean_timeout = validate_positive_timeout(timeout, "timeout", error_cls=FabricError)
+
+        started = time.monotonic()
+        applied: dict[str, str] = {}
+        unsupported_axes: dict[str, str] = {}
+
+        if clean_posture is not None:
+            if clean_posture == "default":
+                applied["posture"] = "default"
+            elif clean_posture in {"folded", "unfolded", "half-portrait", "half-landscape"}:
+                try:
+                    self._get_client().fold(
+                        clean_name, posture=clean_posture, timeout=clean_timeout
+                    )
+                except (SimboxError, OSError) as exc:
+                    return DriverActionResult(
+                        ok=False,
+                        backend=self.backend,
+                        node_id=self._node_id,
+                        action="configure-ui",
+                        device=clean_name,
+                        detail=sanitize_detail(str(exc)),
+                        duration_ms=self._duration_ms(started),
+                        data={
+                            "applied": applied,
+                            "unsupported_axes": unsupported_axes,
+                            "error_type": type(exc).__name__,
+                        },
+                    )
+                applied["posture"] = clean_posture
+            else:
+                unsupported_axes["posture"] = (
+                    f"posture {clean_posture!r} must be expanded into folded/unfolded cells"
+                )
+
+        if clean_app is not None:
+            unsupported_axes["appearance"] = (
+                f"x86sim does not expose a CLI appearance toggle for {clean_app!r}"
+            )
+        if clean_dt is not None:
+            unsupported_axes["dynamic_type"] = (
+                f"x86sim does not expose a CLI Dynamic Type toggle for {clean_dt!r}"
+            )
+        if clean_loc is not None:
+            unsupported_axes["locale"] = (
+                f"x86sim does not expose a CLI locale toggle for {clean_loc!r}"
+            )
+
+        return DriverActionResult(
+            ok=True,
+            backend=self.backend,
+            node_id=self._node_id,
+            action="configure-ui",
+            device=clean_name,
+            detail=(
+                f"Configured x86sim UI axes on {clean_name!r}: "
+                + (", ".join(f"{k}={v}" for k, v in sorted(applied.items())) or "none")
+            ),
+            duration_ms=self._duration_ms(started),
+            data={"applied": applied, "unsupported_axes": unsupported_axes},
+        )
+
+    def capture_accessibility_tree(
+        self,
+        device_name: str,
+        *,
+        timeout: float = 30.0,
+    ) -> DriverActionResult:
+        """Capture the live accessibility tree from ``x86sim snapshot --json --all``."""
+        clean_name = validate_driver_device_name(device_name)
+        clean_timeout = validate_positive_timeout(timeout, "timeout", error_cls=FabricError)
+        started = time.monotonic()
+        try:
+            snap = self._get_client().snapshot(
+                clean_name, as_json=True, all_elements=True, timeout=clean_timeout
+            )
+        except (SimboxError, OSError) as exc:
+            return DriverActionResult(
+                ok=False,
+                backend=self.backend,
+                node_id=self._node_id,
+                action="capture-a11y",
+                device=clean_name,
+                detail=sanitize_detail(str(exc)),
+                duration_ms=self._duration_ms(started),
+                data={"elements": [], "error_type": type(exc).__name__},
+            )
+        raw_snap = snap.get("snapshot") if isinstance(snap, Mapping) else None
+        if not isinstance(raw_snap, (list, Mapping)):
+            fallback_text = (
+                sanitize_detail(str(snap.get("text", ""))) if isinstance(snap, Mapping) else ""
+            )
+            return DriverActionResult(
+                ok=False,
+                backend=self.backend,
+                node_id=self._node_id,
+                action="capture-a11y",
+                device=clean_name,
+                detail=(
+                    f"x86sim snapshot on {clean_name!r} did not return structured JSON"
+                    + (f": {fallback_text[:200]}" if fallback_text else "")
+                ),
+                duration_ms=self._duration_ms(started),
+                data={"elements": [], "parse_failed": True},
+            )
+        elements: list[dict[str, Any]] = []
+        if isinstance(raw_snap, list):
+            elements = [sanitize_json_data(item) for item in raw_snap if isinstance(item, Mapping)]
+        else:
+            raw_els = raw_snap.get("elements")
+            if isinstance(raw_els, list):
+                elements = [
+                    sanitize_json_data(item) for item in raw_els if isinstance(item, Mapping)
+                ]
+            else:
+                elements = [sanitize_json_data(dict(raw_snap))]
+        return DriverActionResult(
+            ok=True,
+            backend=self.backend,
+            node_id=self._node_id,
+            action="capture-a11y",
+            device=clean_name,
+            detail=f"Captured {len(elements)} accessibility element(s) on {clean_name!r}",
+            duration_ms=self._duration_ms(started),
+            data={
+                "supported": True,
+                "elements": elements,
+                "raw_snapshot": sanitize_json_data(raw_snap),
+            },
+        )
+
+    def _resolve_x86sim_app_container(self, device_name: str, bundle_id: str) -> Path:
+        data_root = x86sim_data_dir(self._effective_env_overrides())
+        dev_root = data_root / "devices" / device_name
+        if not dev_root.exists() or dev_root.is_symlink() or not dev_root.is_dir():
+            raise FabricError(
+                f"x86sim device data directory not found for {device_name!r}: {dev_root}",
+                hint="Ensure the x86sim device exists and has been initialized before state ops.",
+            )
+        resolved_dev = dev_root.resolve(strict=True)
+        if not resolved_dev.is_relative_to(data_root.resolve(strict=True)):
+            raise FabricError(f"x86sim device root escapes data dir: {dev_root}")
+        app_root = resolved_dev / "app-state" / bundle_id
+        if os.path.lexists(app_root) and app_root.is_symlink():
+            raise FabricError(f"Refusing symlinked x86sim app-state path: {app_root}")
+        return app_root
+
+    def capture_app_state(
+        self,
+        device_name: str,
+        bundle_id: str,
+        staging_dir: Path,
+        *,
+        timeout: float = 60.0,
+    ) -> DriverActionResult:
+        """Capture local ``x86sim`` app container files and plist defaults safely."""
+        clean_name = validate_driver_device_name(device_name)
+        clean_bundle = validate_driver_bundle_id(bundle_id)
+        validate_positive_timeout(timeout, "timeout", error_cls=FabricError)
+        stage_root = validate_driver_path(staging_dir, "staging_dir")
+        started = time.monotonic()
+
+        container = self._resolve_x86sim_app_container(clean_name, clean_bundle)
+        if not container.exists() or not container.is_dir():
+            raise FabricError(
+                f"No x86sim app container found for {clean_bundle!r} on {clean_name!r}",
+                hint="Install or seed the app container on the device before capturing state.",
+            )
+        copied_files, copied_bytes = copy_contained_regular_files(container, stage_root / "files")
+        defaults_map: dict[str, Any] = {}
+        prefs_plist = container / "Library" / "Preferences" / f"{clean_bundle}.plist"
+        if prefs_plist.is_file() and not prefs_plist.is_symlink():
+            raw_plist = read_bounded_regular_bytes(prefs_plist, 4 * 1024 * 1024)
+            try:
+                parsed = plistlib.loads(raw_plist)
+            except (
+                plistlib.InvalidFileException,
+                ValueError,
+                TypeError,
+                AttributeError,
+                IndexError,
+                LookupError,
+                xml.parsers.expat.ExpatError,
+            ) as exc:
+                raise FabricError(
+                    f"Failed to parse x86sim preferences plist {prefs_plist.name!r}: {exc}"
+                ) from exc
+            if isinstance(parsed, Mapping):
+                defaults_map = encode_plist_defaults(dict(parsed))
+        return DriverActionResult(
+            ok=True,
+            backend=self.backend,
+            node_id=self._node_id,
+            action="capture-app-state",
+            device=clean_name,
+            detail=(
+                f"Captured {len(copied_files)} file(s) ({copied_bytes} bytes) and "
+                f"{len(defaults_map)} default key(s) for {clean_bundle!r}"
+            ),
+            duration_ms=self._duration_ms(started),
+            data={
+                "bundle_id": clean_bundle,
+                "files": copied_files,
+                "total_bytes": copied_bytes,
+                "defaults": defaults_map,
+                "permissions": {},
+                "permissions_observed": False,
+            },
+        )
+
+    def restore_app_state(
+        self,
+        device_name: str,
+        bundle_id: str,
+        staging_dir: Path,
+        *,
+        defaults: Mapping[str, Any] | None = None,
+        permissions: Mapping[str, str] | None = None,
+        timeout: float = 60.0,
+    ) -> DriverActionResult:
+        """Transactionally restore local ``x86sim`` app container files and plist defaults."""
+        clean_name = validate_driver_device_name(device_name)
+        clean_bundle = validate_driver_bundle_id(bundle_id)
+        validate_positive_timeout(timeout, "timeout", error_cls=FabricError)
+        clean_perms = validate_tcc_permissions(permissions) if permissions is not None else {}
+        stage_root = validate_driver_path(staging_dir, "staging_dir")
+        started = time.monotonic()
+
+        extra_writes: dict[str, bytes] = {}
+        defaults_written = False
+        if defaults:
+            decoded_defaults = decode_plist_defaults(defaults)
+            try:
+                plist_bytes = plistlib.dumps(decoded_defaults, fmt=plistlib.FMT_XML)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise FabricError(
+                    f"Failed to serialize defaults to Apple property list: {exc}",
+                    hint="Ensure defaults contain only valid Apple plist types (no null values).",
+                ) from exc
+            extra_writes[f"Library/Preferences/{clean_bundle}.plist"] = plist_bytes
+            defaults_written = True
+
+        container = self._resolve_x86sim_app_container(clean_name, clean_bundle)
+        container.mkdir(mode=0o700, parents=True, exist_ok=True)
+        staged_files = stage_root / "files"
+        src_files_root = (
+            staged_files if staged_files.is_dir() and not staged_files.is_symlink() else None
+        )
+        copied_files, copied_bytes = restore_contained_regular_files(
+            src_files_root,
+            container,
+            extra_writes=extra_writes or None,
+            replace_subdirs=True,
+        )
+
+        unsupported_perms = dict(clean_perms)
+        warnings = (
+            [
+                sanitize_warning(
+                    "linux-x86sim does not apply TCC permissions natively; unsupported: "
+                    + ", ".join(f"{k}={v}" for k, v in sorted(unsupported_perms.items()))
+                )
+            ]
+            if unsupported_perms
+            else []
+        )
+        return DriverActionResult(
+            ok=True,
+            backend=self.backend,
+            node_id=self._node_id,
+            action="restore-app-state",
+            device=clean_name,
+            detail=(
+                f"Restored {len(copied_files)} file(s) and defaults={defaults_written} "
+                f"for {clean_bundle!r} on x86sim"
+                + (
+                    f" ({len(unsupported_perms)} unsupported TCC permission(s) skipped)"
+                    if unsupported_perms
+                    else ""
+                )
+            ),
+            duration_ms=self._duration_ms(started),
+            data={
+                "bundle_id": clean_bundle,
+                "files": copied_files,
+                "total_bytes": copied_bytes,
+                "defaults_written": defaults_written,
+                "permissions_requested": dict(clean_perms),
+                "permissions_applied": {},
+                "permissions_unsupported": unsupported_perms,
+                "permissions_failed": {},
+                "warnings": warnings,
+            },
+        )
 
 
 __all__ = [

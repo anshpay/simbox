@@ -41,6 +41,10 @@ from simbox.fabric.protocol import (
     validate_driver_launch_args,
     validate_driver_path,
     validate_driver_preset,
+    validate_dynamic_type,
+    validate_ui_appearance,
+    validate_ui_locale,
+    validate_ui_posture,
 )
 from simbox.fabric.router import runtime_matches
 from simbox.iphone import GuestSshClient, IphoneBridge, SshConfig
@@ -1589,6 +1593,142 @@ class LinuxKvmVmDriver:
                     "error_type": type(exc).__name__,
                 },
             )
+
+    def configure_ui(
+        self,
+        device_name: str,
+        *,
+        appearance: str | None = None,
+        dynamic_type: str | None = None,
+        locale: str | None = None,
+        posture: str | None = None,
+        timeout: float = 30.0,
+        guest_simulator: str | None = None,
+    ) -> DriverActionResult:
+        """Apply foldable posture over the guest SSH ``IphoneBridge`` when configured."""
+        clean_name = validate_driver_device_name(device_name)
+        clean_app = validate_ui_appearance(appearance) if appearance is not None else None
+        clean_dt = validate_dynamic_type(dynamic_type) if dynamic_type is not None else None
+        clean_loc = validate_ui_locale(locale) if locale is not None else None
+        clean_posture = validate_ui_posture(posture) if posture is not None else None
+        clean_timeout = validate_positive_timeout(timeout, "timeout", error_cls=FabricError)
+        clean_sim = (
+            _validate_guest_simulator_target(guest_simulator)
+            if guest_simulator is not None
+            else None
+        )
+        started = time.monotonic()
+
+        if clean_sim is None:
+            return DriverActionResult(
+                ok=False,
+                backend=self.backend,
+                node_id=self._node_id,
+                action="configure-ui",
+                device=clean_name,
+                detail=(
+                    f"KVM VM {clean_name!r} requires guest_simulator=<udid-or-name> to configure "
+                    "guest simulator UI axes."
+                ),
+                duration_ms=self._duration_ms(started),
+                data={"requires_guest_simulator_target": True},
+            )
+        bridge = self._resolve_iphone_bridge(clean_name)
+        if bridge is None:
+            return DriverActionResult(
+                ok=False,
+                backend=self.backend,
+                node_id=self._node_id,
+                action="configure-ui",
+                device=clean_name,
+                detail=(
+                    f"VM {clean_name!r} has no registered guest SSH bridge record; register it "
+                    f"with 'simbox vm register {clean_name}' first."
+                ),
+                duration_ms=self._duration_ms(started),
+                data={"requires_guest_ssh_bridge": True, "guest_simulator": clean_sim},
+            )
+
+        applied: dict[str, str] = {}
+        unsupported_axes: dict[str, str] = {}
+        if clean_posture is not None:
+            if clean_posture == "default":
+                applied["posture"] = "default"
+            elif clean_posture in {"folded", "unfolded", "both"}:
+                try:
+                    bridge.set_posture(clean_sim, clean_posture, timeout=clean_timeout)
+                except (SimboxError, OSError) as exc:
+                    return DriverActionResult(
+                        ok=False,
+                        backend=self.backend,
+                        node_id=self._node_id,
+                        action="configure-ui",
+                        device=clean_name,
+                        detail=sanitize_detail(str(exc)),
+                        duration_ms=self._duration_ms(started),
+                        data={
+                            "guest_simulator": clean_sim,
+                            "error_type": type(exc).__name__,
+                        },
+                    )
+                applied["posture"] = clean_posture
+            else:
+                unsupported_axes["posture"] = (
+                    f"guest IphoneBridge does not support posture {clean_posture!r}"
+                )
+        if clean_app is not None:
+            unsupported_axes["appearance"] = (
+                f"guest IphoneBridge does not toggle appearance {clean_app!r} yet"
+            )
+        if clean_dt is not None:
+            unsupported_axes["dynamic_type"] = (
+                f"guest IphoneBridge does not toggle dynamic_type {clean_dt!r} yet"
+            )
+        if clean_loc is not None:
+            unsupported_axes["locale"] = (
+                f"guest IphoneBridge does not toggle locale {clean_loc!r} yet"
+            )
+        return DriverActionResult(
+            ok=True,
+            backend=self.backend,
+            node_id=self._node_id,
+            action="configure-ui",
+            device=clean_name,
+            detail=(
+                f"Configured guest simulator {clean_sim!r} in VM {clean_name!r}: "
+                + (", ".join(f"{k}={v}" for k, v in sorted(applied.items())) or "none")
+            ),
+            duration_ms=self._duration_ms(started),
+            data={
+                "guest_simulator": clean_sim,
+                "applied": applied,
+                "unsupported_axes": unsupported_axes,
+            },
+        )
+
+    def capture_accessibility_tree(
+        self,
+        device_name: str,
+        *,
+        timeout: float = 30.0,
+    ) -> DriverActionResult:
+        """Report honest a11y capture capability on the Linux KVM macOS VM driver."""
+        clean_name = validate_driver_device_name(device_name)
+        validate_positive_timeout(timeout, "timeout", error_cls=FabricError)
+        started = time.monotonic()
+        return DriverActionResult(
+            ok=False,
+            backend=self.backend,
+            node_id=self._node_id,
+            action="capture-a11y",
+            device=clean_name,
+            detail=(
+                "linux-kvm-vm does not expose a native accessibility tree dump CLI; use "
+                "linux-x86sim snapshot or 'simbox interop agent-device' for a11y capture."
+            ),
+            duration_ms=self._duration_ms(started),
+            data={"supported": False, "unsupported": True, "elements": []},
+        )
 
 
 __all__ = [

@@ -20,7 +20,7 @@ Not every backend has the same technical capabilities—or the same legal and li
 | `mac-tart-vm` | Ephemeral Apple Silicon macOS VMs via Tart on team Macs | **Planned (Slice 4)** | `apple-hardware` |
 | `physical-ios` | USB / Wi-Fi tethered physical iOS devices on team Macs | **Planned (Slice 4)** | `physical-device` |
 | `android` | Android Emulator (KVM / HVF) + ADB | **Planned (Slice 4)** | `android-host` |
-| `external-interop` | External automation bridges (`simlock`, `agent-device`, `Maestro`) | **Planned (Slice 3–4)** | `external-provider` |
+| `external-interop` | External automation bridges (`simlock`, `agent-device`, `Maestro`, `xtool 2.0`) | **Available today** (Slice 3 interop adapters via `simbox interop`) | `external-provider` |
 
 *Provenance note:* `HardwareProvenance` defines six canonical values (`apple-hardware`, `linux-emulated`, `linux-kvm`, `physical-device`, `android-host`, `external-provider`). Both `apple-hardware` and `physical-device` satisfy Apple-hardware policy checks in `PolicyRouter`.
 
@@ -94,8 +94,9 @@ Not every backend has the same technical capabilities—or the same legal and li
 | --- | --- | --- | --- |
 | **`agent-sim`** | Lightweight AI-agent-focused simulator interaction and UI driving. | You already have a booted simulator and only need a minimal agent UI loop. | `simbox` manages the underlying compute fabric (provisioning, preflight, freeze/thaw, cross-backend routing) and can hand off booted targets to agent runners. |
 | **`tapflow`** | Declarative UI gesture and tap-flow scripting for mobile apps. | You want standalone mobile UI flow scripts on an already-provisioned simulator or device. | `simbox` provisions and snapshots the execution environment; tap/UI flows run cleanly on top of any `simbox`-managed target. |
-| **`simlock`** | Deterministic simulator locking, isolation, and concurrency guards on macOS CI hosts. | You run a pure-macOS CI runner and only need mutex/lock coordination around `xcrun simctl` devices. | Planned Slice 3 interop: `simbox` can integrate with `simlock`-style device leasing on shared `mac-native` hosts while coordinating multi-node placement across Linux and Macs. |
-| **`agent-device`** | Structured device control (`open`, `tap`, accessibility snapshots, screenshots, recordings) for coding agents across iOS Simulators and Android Emulators. | You are driving an already-available simulator or emulator from an AI coding agent session. | Planned Slice 3 interop: `simbox` provides the declarative compute, host preflight, multi-backend routing, and `.simtrace`/`.simstate` bundles underneath `agent-device` sessions. |
+| **`simlock`** | Deterministic simulator locking, isolation, and concurrency guards on macOS CI hosts. | You run a pure-macOS CI runner and only need mutex/lock coordination around `xcrun simctl` devices. | Available via `simbox interop simlock` (delegates to external `simlock` or built-in `fcntl.flock` lease manager under `SIMBOX_HOME`). |
+| **`agent-device`** | Structured device control (`open`, `tap`, accessibility snapshots, screenshots, recordings) for coding agents across iOS Simulators and Android Emulators. | You are driving an already-available simulator or emulator from an AI coding agent session. | Available via `simbox interop agent-device` (resolves fabric node/UDID bindings and builds allowlisted argv invocations). |
+| **`Maestro`** | Declarative YAML mobile UI flow testing across iOS and Android. | You want full Maestro gesture/cloud orchestration directly from the Maestro CLI. | Available via `simbox interop maestro` (pure-stdlib YAML validator with `runScript` gate, external CLI delegation, and built-in native subset runner). |
 
 ### Summary: What `simbox` Owns
 

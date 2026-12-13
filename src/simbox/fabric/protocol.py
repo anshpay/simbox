@@ -2,19 +2,32 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
+import contextlib
 import errno
 import math
 import os
 import platform
 import re
+import secrets
+import stat
 import subprocess
 import sys
+import tempfile
 from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
-from simbox.core.fs import read_bounded_proc_bytes
+from simbox.core.fs import (
+    atomic_write_bytes,
+    fsync_dir,
+    read_bounded_proc_bytes,
+    read_bounded_regular_bytes,
+    remove_path_force,
+    try_atomic_dir_exchange,
+)
 from simbox.core.validate import has_control_chars, has_surrogates
 from simbox.errors import FabricError, SimboxError
 from simbox.fabric.models import (
@@ -34,7 +47,63 @@ _MAX_MEMINFO_BYTES = 256 * 1024  # 256 KiB cap for /proc/meminfo
 _MEMTOTAL_RE = re.compile(r"^MemTotal:[ \t]+([0-9]{1,20})[ \t]+kB\Z")
 _FABRIC_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:=/-]{0,127}\Z")
 _BUNDLE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,254}\Z")
+_LOCALE_RE = re.compile(r"^[A-Za-z]{2,3}(?:[_-][A-Za-z0-9]{2,8}){0,3}\Z", re.ASCII)
 _DEFAULT_FALLBACK_MEMORY_GB = 1.0
+
+VALID_UI_APPEARANCES: frozenset[str] = frozenset({"light", "dark", "liquid-glass"})
+VALID_UI_POSTURES: frozenset[str] = frozenset(
+    {"default", "folded", "unfolded", "half-portrait", "half-landscape", "both"}
+)
+POSTURE_ANGLE_ALIASES: dict[str, str] = {
+    "0": "folded",
+    "90": "half-portrait",
+    "180": "unfolded",
+}
+_PLIST_TYPE_MARKER = "__simbox_plist_type__"
+DYNAMIC_TYPE_TO_SIMCTL: dict[str, str] = {
+    "XS": "extra-small",
+    "S": "small",
+    "M": "medium",
+    "L": "large",
+    "XL": "extra-large",
+    "XXL": "extra-extra-large",
+    "XXXL": "extra-extra-extra-large",
+    "AX1": "accessibility-medium",
+    "AX2": "accessibility-large",
+    "AX3": "accessibility-extra-large",
+    "AX4": "accessibility-extra-extra-large",
+    "AX5": "accessibility-extra-extra-extra-large",
+}
+VALID_TCC_SERVICES: frozenset[str] = frozenset(
+    {
+        "all",
+        "bluetooth",
+        "calendar",
+        "camera",
+        "contacts",
+        "contacts-limited",
+        "faceid",
+        "health",
+        "location",
+        "location-always",
+        "media-library",
+        "microphone",
+        "motion",
+        "notifications",
+        "photos",
+        "photos-add",
+        "reminders",
+        "siri",
+    }
+)
+VALID_TCC_ACTIONS: frozenset[str] = frozenset({"grant", "revoke", "reset"})
+SIMSTATE_ALLOWED_SUBDIRS: tuple[str, ...] = (
+    "Documents",
+    "Library/Application Support",
+    "Library/Preferences",
+)
+_MAX_STATE_COPY_FILES = 4096
+_MAX_STATE_COPY_BYTES = 64 * 1024 * 1024  # 64 MiB
 
 
 def utc_now_iso() -> str:
@@ -297,6 +366,578 @@ def validate_driver_launch_args(args: object) -> tuple[str, ...]:
     return tuple(validated)
 
 
+def validate_ui_appearance(appearance: object) -> str:
+    """Validate a UI appearance token (``light``, ``dark``, or ``liquid-glass``)."""
+    if not isinstance(appearance, str):
+        raise FabricError(f"appearance must be a string, got {type(appearance).__name__}")
+    norm = appearance.strip().lower()
+    if norm not in VALID_UI_APPEARANCES:
+        allowed = ", ".join(sorted(VALID_UI_APPEARANCES))
+        raise FabricError(
+            f"Invalid appearance {appearance!r}; expected one of: {allowed}",
+            hint=f"Choose one of: {allowed}.",
+        )
+    return norm
+
+
+def validate_ui_posture(posture: object) -> str:
+    """Validate and normalize a device foldable posture token (including 0/90/180 angles)."""
+    if not isinstance(posture, str):
+        raise FabricError(f"posture must be a string, got {type(posture).__name__}")
+    norm = posture.strip().lower()
+    if norm in POSTURE_ANGLE_ALIASES:
+        return POSTURE_ANGLE_ALIASES[norm]
+    if norm not in VALID_UI_POSTURES:
+        allowed = ", ".join(sorted(VALID_UI_POSTURES))
+        raise FabricError(
+            f"Invalid posture {posture!r}; expected one of: {allowed} (or angles 0, 90, 180)",
+            hint=f"Choose one of: {allowed}, or degree angles 0, 90, 180.",
+        )
+    return norm
+
+
+def validate_dynamic_type(dynamic_type: object) -> str:
+    """Validate a Dynamic Type scale token (``XS``..``XXXL``, ``AX1``..``AX5``)."""
+    if not isinstance(dynamic_type, str):
+        raise FabricError(f"dynamic_type must be a string, got {type(dynamic_type).__name__}")
+    norm = dynamic_type.strip().upper()
+    if norm not in DYNAMIC_TYPE_TO_SIMCTL:
+        allowed = ", ".join(DYNAMIC_TYPE_TO_SIMCTL)
+        raise FabricError(
+            f"Invalid dynamic_type {dynamic_type!r}; expected one of: {allowed}",
+            hint=f"Choose one of: {allowed}.",
+        )
+    return norm
+
+
+def validate_ui_locale(locale: object) -> str:
+    """Validate a BCP-47 / POSIX locale identifier such as ``en_US`` or ``ja_JP``."""
+    if not isinstance(locale, str) or not _LOCALE_RE.match(locale.strip()):
+        raise FabricError(
+            f"Invalid locale {locale!r}",
+            hint="Use a valid locale identifier such as 'en_US', 'ja_JP', or 'ar_SA'.",
+        )
+    return locale.strip()
+
+
+def validate_tcc_permissions(permissions: object) -> dict[str, str]:
+    """Validate a mapping of allowlisted Apple TCC privacy services to actions."""
+    if not isinstance(permissions, Mapping):
+        raise FabricError(
+            f"permissions must be a mapping of service -> action, got {type(permissions).__name__}"
+        )
+    out: dict[str, str] = {}
+    for raw_svc, raw_act in permissions.items():
+        if not isinstance(raw_svc, str):
+            raise FabricError(f"Permission service must be a string, got {type(raw_svc).__name__}")
+        svc = raw_svc.strip().lower()
+        if svc not in VALID_TCC_SERVICES:
+            allowed = ", ".join(sorted(VALID_TCC_SERVICES))
+            raise FabricError(
+                f"Unsupported TCC permission service {raw_svc!r}",
+                hint=f"Allowed TCC services: {allowed}.",
+            )
+        if not isinstance(raw_act, str):
+            raise FabricError(
+                f"Permission action for {svc!r} must be a string, got {type(raw_act).__name__}"
+            )
+        act = raw_act.strip().lower()
+        if act not in VALID_TCC_ACTIONS:
+            allowed_a = ", ".join(sorted(VALID_TCC_ACTIONS))
+            raise FabricError(
+                f"Invalid TCC permission action {raw_act!r} for {svc!r}",
+                hint=f"Allowed actions: {allowed_a}.",
+            )
+        out[svc] = act
+    return out
+
+
+def copy_contained_regular_files(
+    src_root: Path,
+    dst_root: Path,
+    *,
+    subdirs: tuple[str, ...] = SIMSTATE_ALLOWED_SUBDIRS,
+    max_files: int = _MAX_STATE_COPY_FILES,
+    max_bytes: int = _MAX_STATE_COPY_BYTES,
+) -> tuple[list[str], int]:
+    """Safely copy regular files inside allowlisted ``subdirs`` with strict containment caps.
+
+    Skips missing subdirs, rejects symlinks and special nodes, enforces file-count and
+    total-byte limits, and writes atomically with safe regular-file modes (``0o600``).
+    """
+    resolved_src = src_root.resolve(strict=True)
+    if not resolved_src.is_dir():
+        raise FabricError(f"State source root is not a directory: {src_root}")
+    dst_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    resolved_dst = dst_root.resolve(strict=True)
+
+    copied: list[str] = []
+    total_bytes = 0
+    for rel_sub in subdirs:
+        sub_src = resolved_src / rel_sub
+        if not os.path.lexists(sub_src):
+            continue
+        if sub_src.is_symlink() or not sub_src.is_dir():
+            raise FabricError(f"Refusing non-directory or symlinked state subdir: {sub_src}")
+        if not sub_src.resolve(strict=True).is_relative_to(resolved_src):
+            raise FabricError(f"State subdir escapes source root: {sub_src}")
+        for dirpath, dirnames, filenames in os.walk(sub_src, topdown=True, followlinks=False):
+            dirnames.sort()
+            filenames.sort()
+            cur_dir = Path(dirpath)
+            safe_dirs: list[str] = []
+            for dname in dirnames:
+                dpath = cur_dir / dname
+                if dpath.is_symlink():
+                    raise FabricError(f"Refusing symlinked directory in app state: {dpath}")
+                safe_dirs.append(dname)
+            dirnames[:] = safe_dirs
+            for fname in filenames:
+                fpath = cur_dir / fname
+                st = os.lstat(fpath)
+                if stat.S_ISLNK(st.st_mode):
+                    raise FabricError(f"Refusing symlinked file in app state: {fpath}")
+                if not stat.S_ISREG(st.st_mode):
+                    raise FabricError(f"Refusing non-regular file in app state: {fpath}")
+                if len(copied) >= max_files:
+                    raise FabricError(f"App state exceeds maximum file limit ({max_files})")
+                rem = max_bytes - total_bytes
+                if st.st_size > rem:
+                    raise FabricError(f"App state exceeds maximum byte limit ({max_bytes} bytes)")
+                payload = read_bounded_regular_bytes(fpath, rem)
+                total_bytes += len(payload)
+                rel = fpath.relative_to(resolved_src).as_posix()
+                target = resolved_dst / rel
+                target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                if not target.parent.resolve(strict=True).is_relative_to(resolved_dst):
+                    raise FabricError(f"State target escapes destination root: {target}")
+                if os.path.lexists(target) and target.is_symlink():
+                    raise FabricError(f"Refusing symlinked state target: {target}")
+                atomic_write_bytes(target, payload, mode=0o600)
+                copied.append(rel)
+    return copied, total_bytes
+
+
+def encode_plist_defaults(value: Mapping[str, Any], *, max_depth: int = 32) -> dict[str, Any]:
+    """Losslessly encode Apple plist values into strict JSON-safe structures without truncation."""
+
+    def _encode(item: Any, depth: int) -> Any:
+        if depth > max_depth:
+            raise FabricError(f"Defaults structure exceeds maximum nesting depth of {max_depth}")
+        if item is None:
+            raise FabricError(
+                "Apple property-list defaults cannot contain null/None values",
+                hint="Remove null keys from defaults before packing or restoring .simstate.",
+            )
+        if isinstance(item, bool):
+            return item
+        if isinstance(item, int):
+            return item
+        if isinstance(item, float):
+            if not math.isfinite(item):
+                raise FabricError("Defaults float values must be finite (no NaN or Infinity)")
+            return item
+        if isinstance(item, str):
+            if "\x00" in item or has_surrogates(item):
+                raise FabricError("Defaults string values must not contain NUL or surrogates")
+            return item
+        if isinstance(item, (bytes, bytearray)):
+            return {
+                _PLIST_TYPE_MARKER: "data",
+                "base64": base64.b64encode(bytes(item)).decode("ascii"),
+            }
+        if isinstance(item, datetime):
+            dt_utc = item.replace(tzinfo=UTC) if item.tzinfo is None else item.astimezone(UTC)
+            return {
+                _PLIST_TYPE_MARKER: "date",
+                "iso": dt_utc.isoformat().replace("+00:00", "Z"),
+            }
+        if isinstance(item, (list, tuple)):
+            return [_encode(el, depth + 1) for el in item]
+        if isinstance(item, Mapping):
+            if _PLIST_TYPE_MARKER in item:
+                # Already encoded marker? Validate round-trip explicitly.
+                marker = item.get(_PLIST_TYPE_MARKER)
+                if marker == "data" and set(item.keys()) == {_PLIST_TYPE_MARKER, "base64"}:
+                    b64 = item.get("base64")
+                    if not isinstance(b64, str):
+                        raise FabricError("Encoded plist data 'base64' field must be a string")
+                    try:
+                        base64.b64decode(b64.encode("ascii"), validate=True)
+                    except (binascii.Error, UnicodeEncodeError) as exc:
+                        raise FabricError(f"Invalid base64 in encoded plist data: {exc}") from exc
+                    return {_PLIST_TYPE_MARKER: "data", "base64": b64}
+                if marker == "date" and set(item.keys()) == {_PLIST_TYPE_MARKER, "iso"}:
+                    iso = item.get("iso")
+                    if not isinstance(iso, str):
+                        raise FabricError("Encoded plist date 'iso' field must be a string")
+                    try:
+                        datetime.fromisoformat(iso.replace("Z", "+00:00"))
+                    except ValueError as exc:
+                        raise FabricError(f"Invalid ISO date in encoded plist date: {exc}") from exc
+                    return {_PLIST_TYPE_MARKER: "date", "iso": iso}
+                raise FabricError(f"Reserved plist type marker {_PLIST_TYPE_MARKER!r} is invalid")
+            out: dict[str, Any] = {}
+            for k, v in item.items():
+                if not isinstance(k, str) or "\x00" in k or has_surrogates(k):
+                    raise FabricError(
+                        f"Defaults keys must be valid strings, got {type(k).__name__}"
+                    )
+                out[k] = _encode(v, depth + 1)
+            return out
+        raise FabricError(
+            f"Unsupported type {type(item).__name__!r} in Apple property-list defaults"
+        )
+
+    if not isinstance(value, Mapping):
+        raise FabricError(f"defaults must be a mapping, got {type(value).__name__}")
+    encoded = _encode(value, 0)
+    return encoded if isinstance(encoded, dict) else {}
+
+
+def decode_plist_defaults(value: Mapping[str, Any], *, max_depth: int = 32) -> dict[str, Any]:
+    """Decode lossless JSON-encoded plist defaults back into native Python plist types."""
+
+    def _decode(item: Any, depth: int) -> Any:
+        if depth > max_depth:
+            raise FabricError(f"Defaults structure exceeds maximum nesting depth of {max_depth}")
+        if item is None:
+            raise FabricError(
+                "Apple property-list defaults cannot contain null/None values",
+                hint="Remove null keys from defaults before restoring .simstate.",
+            )
+        if isinstance(item, (bool, int)):
+            return item
+        if isinstance(item, float):
+            if not math.isfinite(item):
+                raise FabricError("Defaults float values must be finite")
+            return item
+        if isinstance(item, str):
+            if "\x00" in item or has_surrogates(item):
+                raise FabricError("Defaults string values must not contain NUL or surrogates")
+            return item
+        if isinstance(item, (bytes, bytearray)):
+            return bytes(item)
+        if isinstance(item, datetime):
+            return item
+        if isinstance(item, list):
+            return [_decode(el, depth + 1) for el in item]
+        if isinstance(item, Mapping):
+            if _PLIST_TYPE_MARKER in item:
+                marker = item.get(_PLIST_TYPE_MARKER)
+                if marker == "data" and set(item.keys()) == {_PLIST_TYPE_MARKER, "base64"}:
+                    b64 = item.get("base64")
+                    if not isinstance(b64, str):
+                        raise FabricError("Encoded plist data 'base64' field must be a string")
+                    try:
+                        return base64.b64decode(b64.encode("ascii"), validate=True)
+                    except (binascii.Error, UnicodeEncodeError) as exc:
+                        raise FabricError(f"Invalid base64 in encoded plist data: {exc}") from exc
+                if marker == "date" and set(item.keys()) == {_PLIST_TYPE_MARKER, "iso"}:
+                    iso = item.get("iso")
+                    if not isinstance(iso, str):
+                        raise FabricError("Encoded plist date 'iso' field must be a string")
+                    try:
+                        parsed = datetime.fromisoformat(iso.replace("Z", "+00:00"))
+                    except ValueError as exc:
+                        raise FabricError(f"Invalid ISO date in encoded plist date: {exc}") from exc
+                    return parsed.astimezone(UTC) if parsed.tzinfo is not None else parsed
+                raise FabricError(f"Invalid plist type marker payload: {marker!r}")
+            out: dict[str, Any] = {}
+            for k, v in item.items():
+                if not isinstance(k, str) or "\x00" in k or has_surrogates(k):
+                    raise FabricError(
+                        f"Defaults keys must be valid strings, got {type(k).__name__}"
+                    )
+                out[k] = _decode(v, depth + 1)
+            return out
+        raise FabricError(
+            f"Unsupported type {type(item).__name__!r} in Apple property-list defaults"
+        )
+
+    if not isinstance(value, Mapping):
+        raise FabricError(f"defaults must be a mapping, got {type(value).__name__}")
+    decoded = _decode(value, 0)
+    return decoded if isinstance(decoded, dict) else {}
+
+
+def _check_path_components_no_symlink(root: Path, rel_posix: str) -> None:
+    cur = root
+    for seg in rel_posix.split("/"):
+        cur = cur / seg
+        if os.path.lexists(cur) and cur.is_symlink():
+            raise FabricError(f"Refusing symlinked path inside state container: {cur}")
+
+
+def restore_contained_regular_files(
+    src_root: Path | None,
+    dst_root: Path,
+    *,
+    subdirs: tuple[str, ...] = SIMSTATE_ALLOWED_SUBDIRS,
+    extra_writes: Mapping[str, bytes] | None = None,
+    replace_subdirs: bool = True,
+    max_files: int = _MAX_STATE_COPY_FILES,
+    max_bytes: int = _MAX_STATE_COPY_BYTES,
+) -> tuple[list[str], int]:
+    """Transactionally stage and publish app-container subdirs with rollback on interruption.
+
+    All files (plus optional ``extra_writes`` such as pre-serialized preference plists) are
+    validated and written into sibling staging directories first before any target subdir is
+    touched. On failure or ``KeyboardInterrupt``, previously swapped subdirs are restored from
+    preserved sibling backups (reporting preserved backup paths if rollback fails).
+    """
+    dst_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if dst_root.is_symlink() or not dst_root.is_dir():
+        raise FabricError(f"State destination root is not a real directory: {dst_root}")
+    resolved_dst = dst_root.resolve(strict=True)
+
+    # 1. Read and validate all incoming payloads completely before mutating dst_root.
+    staged_payloads: dict[str, dict[str, bytes]] = {sub: {} for sub in subdirs}
+    total_files = 0
+    total_bytes = 0
+
+    if src_root is not None and os.path.lexists(src_root):
+        if src_root.is_symlink() or not src_root.is_dir():
+            raise FabricError(f"State source root is not a real directory: {src_root}")
+        resolved_src = src_root.resolve(strict=True)
+        for rel_sub in subdirs:
+            sub_src = resolved_src / rel_sub
+            if not os.path.lexists(sub_src):
+                continue
+            if sub_src.is_symlink() or not sub_src.is_dir():
+                raise FabricError(f"Refusing non-directory or symlinked state subdir: {sub_src}")
+            if not sub_src.resolve(strict=True).is_relative_to(resolved_src):
+                raise FabricError(f"State subdir escapes source root: {sub_src}")
+            for dirpath, dirnames, filenames in os.walk(sub_src, topdown=True, followlinks=False):
+                dirnames.sort()
+                filenames.sort()
+                cur_dir = Path(dirpath)
+                for dname in dirnames:
+                    dpath = cur_dir / dname
+                    if dpath.is_symlink():
+                        raise FabricError(f"Refusing symlinked directory in app state: {dpath}")
+                for fname in filenames:
+                    fpath = cur_dir / fname
+                    st = os.lstat(fpath)
+                    if stat.S_ISLNK(st.st_mode):
+                        raise FabricError(f"Refusing symlinked file in app state: {fpath}")
+                    if not stat.S_ISREG(st.st_mode):
+                        raise FabricError(f"Refusing non-regular file in app state: {fpath}")
+                    if total_files >= max_files:
+                        raise FabricError(f"App state exceeds maximum file limit ({max_files})")
+                    rem = max_bytes - total_bytes
+                    if st.st_size > rem:
+                        raise FabricError(
+                            f"App state exceeds maximum byte limit ({max_bytes} bytes)"
+                        )
+                    payload = read_bounded_regular_bytes(fpath, rem)
+                    total_files += 1
+                    total_bytes += len(payload)
+                    rel_in_sub = fpath.relative_to(sub_src).as_posix()
+                    staged_payloads[rel_sub][rel_in_sub] = payload
+
+    if extra_writes:
+        for rel_path, payload in sorted(extra_writes.items()):
+            matched_sub: str | None = None
+            rel_in_sub = ""
+            for rel_sub in subdirs:
+                prefix = f"{rel_sub}/"
+                if rel_path.startswith(prefix):
+                    matched_sub = rel_sub
+                    rel_in_sub = rel_path[len(prefix) :]
+                    break
+            if matched_sub is None or not rel_in_sub or ".." in rel_in_sub.split("/"):
+                raise FabricError(
+                    f"extra_writes path {rel_path!r} is outside allowed state subdirs"
+                )
+            if rel_in_sub not in staged_payloads[matched_sub]:
+                if total_files >= max_files:
+                    raise FabricError(f"App state exceeds maximum file limit ({max_files})")
+                total_files += 1
+            else:
+                total_bytes -= len(staged_payloads[matched_sub][rel_in_sub])
+            if total_bytes + len(payload) > max_bytes:
+                raise FabricError(f"App state exceeds maximum byte limit ({max_bytes} bytes)")
+            total_bytes += len(payload)
+            staged_payloads[matched_sub][rel_in_sub] = payload
+
+    # Determine which subdirs need publication.
+    active_subdirs = [
+        sub
+        for sub in subdirs
+        if staged_payloads[sub] or (replace_subdirs and os.path.lexists(resolved_dst / sub))
+    ]
+    for sub in active_subdirs:
+        _check_path_components_no_symlink(resolved_dst, sub)
+        target_sub = resolved_dst / sub
+        if os.path.lexists(target_sub) and not target_sub.is_dir():
+            raise FabricError(f"Expected directory at state target {target_sub}, found file")
+
+    # 2. Materialize every target subdir into a sibling temp staging directory first.
+    staged_dirs: list[tuple[str, Path, Path]] = []  # (sub, target_path, stage_dir)
+    committed: list[tuple[Path, Path | None, bool]] = []  # (target, backup_or_none, existed)
+    copied_rel: list[str] = []
+    try:
+        for sub in active_subdirs:
+            target_sub = resolved_dst / sub
+            target_sub.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if not target_sub.parent.resolve(strict=True).is_relative_to(resolved_dst):
+                raise FabricError(f"State target parent escapes destination root: {target_sub}")
+            stage_dir = Path(tempfile.mkdtemp(prefix=".simstate-stage-", dir=target_sub.parent))
+            os.chmod(stage_dir, 0o700)
+            staged_dirs.append((sub, target_sub, stage_dir))
+            if not replace_subdirs and target_sub.is_dir():
+                # Preserve existing files when merging.
+                for dirpath, _dirnames, filenames in os.walk(target_sub, followlinks=False):
+                    cur_dir = Path(dirpath)
+                    for fname in filenames:
+                        fpath = cur_dir / fname
+                        if not fpath.is_symlink() and fpath.is_file():
+                            rel_existing = fpath.relative_to(target_sub).as_posix()
+                            if rel_existing not in staged_payloads[sub]:
+                                dst_file = stage_dir / rel_existing
+                                dst_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                                atomic_write_bytes(
+                                    dst_file,
+                                    read_bounded_regular_bytes(fpath, max_bytes),
+                                    mode=0o600,
+                                )
+            for rel_in_sub, payload in sorted(staged_payloads[sub].items()):
+                dst_file = stage_dir / rel_in_sub
+                dst_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                atomic_write_bytes(dst_file, payload, mode=0o600)
+                copied_rel.append(f"{sub}/{rel_in_sub}")
+            fsync_dir(stage_dir)
+
+        # 3. Publish each staged subdir with explicit backup + rollback tracking.
+        for _sub, target_sub, stage_dir in staged_dirs:
+            existed = os.path.lexists(target_sub)
+            backup_path: Path | None = None
+            if existed:
+                if try_atomic_dir_exchange(stage_dir, target_sub):
+                    # stage_dir now holds the previous target_sub contents as backup!
+                    backup_path = stage_dir
+                    committed.append((target_sub, backup_path, True))
+                else:
+                    backup_path = target_sub.parent / f".simstate-bak-{secrets.token_hex(6)}"
+                    os.replace(target_sub, backup_path)
+                    try:
+                        os.replace(stage_dir, target_sub)
+                    except BaseException:
+                        with contextlib.suppress(OSError):
+                            os.replace(backup_path, target_sub)
+                        raise
+                    committed.append((target_sub, backup_path, True))
+            else:
+                os.replace(stage_dir, target_sub)
+                committed.append((target_sub, None, False))
+            fsync_dir(target_sub.parent)
+
+        # 4. All subdirs published cleanly — remove backups.
+        for _target_sub, backup_path, _existed in committed:
+            if backup_path is not None:
+                remove_path_force(backup_path)
+        return sorted(copied_rel), total_bytes
+    except BaseException as exc:
+        # Roll back committed subdirs in reverse order, preserving any backup that fails restore.
+        preserved_backups: list[str] = []
+        for target_sub, backup_path, existed in reversed(committed):
+            if existed and backup_path is not None:
+                try:
+                    if os.path.lexists(target_sub) and try_atomic_dir_exchange(
+                        backup_path, target_sub
+                    ):
+                        remove_path_force(backup_path)
+                    else:
+                        with contextlib.suppress(OSError):
+                            remove_path_force(target_sub)
+                        os.replace(backup_path, target_sub)
+                    fsync_dir(target_sub.parent)
+                except OSError:
+                    preserved_backups.append(str(backup_path))
+            elif not existed:
+                with contextlib.suppress(OSError):
+                    remove_path_force(target_sub)
+        # Clean up any unswapped stage dirs (never deleting preserved backups).
+        committed_backups = {b for _, b, _ in committed if b is not None}
+        for _sub, _target_sub, stage_dir in staged_dirs:
+            if stage_dir not in committed_backups and os.path.lexists(stage_dir):
+                with contextlib.suppress(OSError):
+                    remove_path_force(stage_dir)
+        if preserved_backups and isinstance(exc, Exception):
+            raise FabricError(
+                f"State restore failed ({exc}); rollback could not restore backup(s) "
+                f"preserved at: {', '.join(preserved_backups)}"
+            ) from exc
+        raise
+
+
+def reconcile_boot_ownership(
+    driver: SimboxDriver,
+    *,
+    boot_res: DriverActionResult | None,
+    boot_exc: BaseException | None,
+    created_by_ensure: bool,
+) -> tuple[bool, bool, bool, bool]:
+    """Reconcile boot ownership via one authoritative ledger for normal returns and exceptions.
+
+    Returns ``(started_by_us, already_booted, boot_uncertain, ownership_unknown)``.
+    """
+    transition_rec = getattr(driver, "last_boot_transition", None)
+    if isinstance(transition_rec, Mapping):
+        if "did_transition" in transition_rec:
+            did_trans = transition_rec.get("did_transition")
+            attempted = transition_rec.get("attempted") is True
+            cleaned_up = transition_rec.get("cleanup_succeeded") is True
+            prior_state = transition_rec.get("prior_state")
+            if did_trans is True:
+                return (not cleaned_up, False, False, False)
+            if did_trans is False:
+                if (created_by_ensure or prior_state == "absent") and attempted and not cleaned_up:
+                    return (True, False, False, False)
+                if prior_state == "running":
+                    return (False, True, False, False)
+                return (False, False, False, False)
+            return (False, False, True, False)
+        if transition_rec.get("already_booted") is True:
+            return (False, True, False, False)
+        if transition_rec.get("started_by_us") is True:
+            return (True, False, False, False)
+
+    if boot_exc is not None:
+        outcome = getattr(boot_exc, "outcome", None)
+        code = getattr(boot_exc, "code", None)
+        if outcome is not None or code is not None:
+            uncertain = outcome == "uncertain" or code in ("wait_timeout", "transport_error")
+            return (False, False, uncertain, False)
+        return (False, False, True, False)
+
+    if boot_res is None:
+        return (False, False, True, False)
+
+    if boot_res.data.get("outcome") == "uncertain":
+        return (False, False, True, False)
+
+    transition = boot_res.data.get("lifecycle_transition")
+    has_already_flag = "already_booted" in boot_res.data
+    already_booted = boot_res.data.get("already_booted") is True or transition == "already_running"
+    partial_boot = boot_res.data.get("partial_boot") is True or transition == "partial_boot"
+    explicit_started = (
+        transition in ("started", "created_and_started", "thawed", "woken")
+        or boot_res.data.get("started_by_us") is True
+        or (has_already_flag and boot_res.data.get("already_booted") is False)
+    )
+    if partial_boot:
+        return (True, False, False, False)
+    if already_booted:
+        return (False, True, False, False)
+    if boot_res.ok:
+        if explicit_started or created_by_ensure:
+            return (True, False, False, False)
+        return (False, False, False, True)
+    return (False, False, False, False)
+
+
 _JSON_CYCLE_PLACEHOLDER = "[cycle]"
 _JSON_DEPTH_LIMIT_PLACEHOLDER = "[depth-limit-exceeded]"
 
@@ -424,6 +1065,67 @@ class PairingCapableDriver(Protocol):
         phone_device: str,
         *,
         dry_run: bool = False,
+    ) -> DriverActionResult: ...
+
+
+@runtime_checkable
+class AppTerminateCapableDriver(Protocol):
+    """Optional structural protocol for drivers supporting scoped app process termination."""
+
+    def terminate_app(
+        self,
+        device_name: str,
+        bundle_id: str,
+        *,
+        timeout: float = 30.0,
+    ) -> DriverActionResult: ...
+
+
+@runtime_checkable
+class SweepCapableDriver(Protocol):
+    """Optional structural protocol for drivers supporting UI matrix configuration & a11y trees."""
+
+    def configure_ui(
+        self,
+        device_name: str,
+        *,
+        appearance: str | None = None,
+        dynamic_type: str | None = None,
+        locale: str | None = None,
+        posture: str | None = None,
+        timeout: float = 30.0,
+    ) -> DriverActionResult: ...
+
+    def capture_accessibility_tree(
+        self,
+        device_name: str,
+        *,
+        timeout: float = 30.0,
+    ) -> DriverActionResult: ...
+
+
+@runtime_checkable
+class StateCapableDriver(Protocol):
+    """Optional structural protocol for drivers supporting portable app state capture/restore."""
+
+    def capture_app_state(
+        self,
+        device_name: str,
+        bundle_id: str,
+        staging_dir: Path,
+        *,
+        timeout: float = 60.0,
+    ) -> DriverActionResult: ...
+
+    def restore_app_state(
+        self,
+        device_name: str,
+        bundle_id: str,
+        staging_dir: Path,
+        *,
+        defaults: Mapping[str, Any] | None = None,
+        permissions: Mapping[str, str] | None = None,
+        timeout: float = 60.0,
     ) -> DriverActionResult: ...
 
 
@@ -579,15 +1281,30 @@ def probe_driver_defensively(
 
 
 __all__ = [
+    "DYNAMIC_TYPE_TO_SIMCTL",
+    "POSTURE_ANGLE_ALIASES",
+    "SIMSTATE_ALLOWED_SUBDIRS",
+    "VALID_TCC_ACTIONS",
+    "VALID_TCC_SERVICES",
+    "VALID_UI_APPEARANCES",
+    "VALID_UI_POSTURES",
+    "AppTerminateCapableDriver",
     "DriverRegistry",
     "PairingCapableDriver",
     "SimboxDriver",
+    "StateCapableDriver",
+    "SweepCapableDriver",
+    "copy_contained_regular_files",
+    "decode_plist_defaults",
+    "encode_plist_defaults",
     "host_cpu_cores",
     "host_memory_gb",
     "merge_labels",
     "normalize_host_arch",
     "normalize_host_os",
     "probe_driver_defensively",
+    "reconcile_boot_ownership",
+    "restore_contained_regular_files",
     "sanitize_detail",
     "sanitize_json_data",
     "sanitize_single_line",
@@ -599,4 +1316,9 @@ __all__ = [
     "validate_driver_launch_args",
     "validate_driver_path",
     "validate_driver_preset",
+    "validate_dynamic_type",
+    "validate_tcc_permissions",
+    "validate_ui_appearance",
+    "validate_ui_locale",
+    "validate_ui_posture",
 ]

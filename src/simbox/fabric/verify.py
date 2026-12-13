@@ -38,6 +38,7 @@ from simbox.fabric.models import (
 from simbox.fabric.protocol import (
     DriverRegistry,
     SimboxDriver,
+    reconcile_boot_ownership,
     sanitize_detail,
     sanitize_json_data,
     validate_driver_bundle_id,
@@ -381,58 +382,13 @@ def _reconcile_boot_ownership(
     boot_exc: BaseException | None,
     created_by_ensure: bool,
 ) -> tuple[bool, bool, bool, bool]:
-    """Reconcile boot ownership via one shared ledger path for normal returns and exceptions.
-
-    Returns ``(started_by_us, already_booted, boot_uncertain, ownership_unknown)``.
-    """
-    transition_rec = getattr(driver, "last_boot_transition", None)
-    if isinstance(transition_rec, Mapping):
-        did_trans = transition_rec.get("did_transition")
-        attempted = transition_rec.get("attempted") is True
-        cleaned_up = transition_rec.get("cleanup_succeeded") is True
-        prior_state = transition_rec.get("prior_state")
-        if did_trans is True:
-            return (not cleaned_up, False, False, False)
-        if did_trans is False:
-            if (created_by_ensure or prior_state == "absent") and attempted and not cleaned_up:
-                return (True, False, False, False)
-            if prior_state == "running":
-                return (False, True, False, False)
-            return (False, False, False, False)
-        return (False, False, True, False)
-
-    if boot_exc is not None:
-        # Without an authoritative transition ledger, never guess ownership on exception.
-        if isinstance(boot_exc, MeshOperationError):
-            uncertain = boot_exc.outcome == "uncertain" or boot_exc.code in (
-                "wait_timeout",
-                "transport_error",
-            )
-            return (False, False, uncertain, False)
-        return (False, False, True, False)
-
-    if boot_res is None:
-        return (False, False, True, False)
-
-    if boot_res.data.get("outcome") == "uncertain":
-        return (False, False, True, False)
-
-    transition = boot_res.data.get("lifecycle_transition")
-    has_already_flag = "already_booted" in boot_res.data
-    already_booted = boot_res.data.get("already_booted") is True or transition == "already_running"
-    partial_boot = boot_res.data.get("partial_boot") is True or transition == "partial_boot"
-    explicit_started = transition in ("started", "created_and_started", "thawed", "woken") or (
-        has_already_flag and boot_res.data.get("already_booted") is False
+    """Reconcile boot ownership via the shared authoritative protocol ledger."""
+    return reconcile_boot_ownership(
+        driver,
+        boot_res=boot_res,
+        boot_exc=boot_exc,
+        created_by_ensure=created_by_ensure,
     )
-    if partial_boot:
-        return (True, False, False, False)
-    if already_booted:
-        return (False, True, False, False)
-    if boot_res.ok:
-        if explicit_started or created_by_ensure:
-            return (True, False, False, False)
-        return (False, False, False, True)
-    return (False, False, False, False)
 
 
 def _baseline_sort_key(manifest: NodeCapabilityManifest) -> tuple[int, int, int, str]:
