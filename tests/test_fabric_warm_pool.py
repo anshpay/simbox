@@ -21,6 +21,7 @@ from unittest.mock import patch
 import pytest
 
 from simbox.errors import FabricError
+from simbox.fabric.drivers.android import AndroidDriver
 from simbox.fabric.drivers.linux_kvm_vm import LinuxKvmVmDriver
 from simbox.fabric.drivers.linux_x86sim import LinuxX86SimDriver
 from simbox.fabric.interop import (
@@ -126,8 +127,17 @@ class _FakeDriver:
             data={"lifecycle_transition": transition},
         )
 
-    def stop_device(self, device_name: str, *, dry_run: bool = False) -> DriverActionResult:
-        self.calls.append(("stop_device", (device_name,), {"dry_run": dry_run}))
+    def stop_device(
+        self,
+        device_name: str,
+        *,
+        dry_run: bool = False,
+        expected_serials: Collection[str] | None = None,
+    ) -> DriverActionResult:
+        call_kwargs: dict[str, Any] = {"dry_run": dry_run}
+        if expected_serials is not None:
+            call_kwargs["expected_serials"] = frozenset(s.lower() for s in expected_serials)
+        self.calls.append(("stop_device", (device_name,), call_kwargs))
         if self.on_cool is not None:
             self.on_cool(device_name)
         if self.fail_cool:
@@ -259,8 +269,10 @@ class _FakeKvmDriverStopStandbyKwarg(_FakeDriver):
         device_name: str,
         *,
         dry_run: bool = False,
+        expected_serials: Collection[str] | None = None,
         standby: bool | None = None,
     ) -> DriverActionResult:
+        del expected_serials
         self.calls.append(("stop_device", (device_name,), {"dry_run": dry_run, "standby": standby}))
         new_state = "paused" if standby else "stopped"
         self.devices[device_name] = {"name": device_name, "state": new_state}
@@ -2073,7 +2085,14 @@ class TestWarmPoolReviewRegressions:
         long_detail = "x" * MAX_DETAIL_LENGTH
 
         class _VerboseStopDriver(_FakeDriver):
-            def stop_device(self, device_name: str, *, dry_run: bool = False) -> DriverActionResult:
+            def stop_device(
+                self,
+                device_name: str,
+                *,
+                dry_run: bool = False,
+                expected_serials: Collection[str] | None = None,
+            ) -> DriverActionResult:
+                del dry_run, expected_serials
                 self.devices[device_name] = {"name": device_name, "state": "Stopped"}
                 return DriverActionResult(
                     ok=True,
@@ -2373,7 +2392,14 @@ class TestWarmPoolRound2Regressions:
                     detail=f"Booted {device_name}",
                 )
 
-            def stop_device(self, device_name: str, *, dry_run: bool = False) -> DriverActionResult:
+            def stop_device(
+                self,
+                device_name: str,
+                *,
+                dry_run: bool = False,
+                expected_serials: Collection[str] | None = None,
+            ) -> DriverActionResult:
+                del expected_serials
                 self.calls.append(("stop_device", (device_name,), {"dry_run": dry_run}))
                 for item in self.inventory:
                     if item["udid"].lower() == device_name.lower() or item["name"] == device_name:
@@ -3351,7 +3377,14 @@ class TestWarmPoolRound3Regressions:
                     detail=f"Booted {device_name}",
                 )
 
-            def stop_device(self, device_name: str, *, dry_run: bool = False) -> DriverActionResult:
+            def stop_device(
+                self,
+                device_name: str,
+                *,
+                dry_run: bool = False,
+                expected_serials: Collection[str] | None = None,
+            ) -> DriverActionResult:
+                del dry_run, expected_serials
                 if device_name.lower() == udid_b.lower():
                     cool_entered.set()
                     assert allow_cool_finish.wait(timeout=5.0)
@@ -3489,7 +3522,14 @@ class TestWarmPoolRound3Regressions:
                     }
                 ]
 
-            def stop_device(self, device_name: str, *, dry_run: bool = False) -> DriverActionResult:
+            def stop_device(
+                self,
+                device_name: str,
+                *,
+                dry_run: bool = False,
+                expected_serials: Collection[str] | None = None,
+            ) -> DriverActionResult:
+                del expected_serials
                 self.calls.append(("stop_device", (device_name,), {"dry_run": dry_run}))
                 cool_entered.set()
                 assert allow_cool_finish.wait(timeout=5.0)
@@ -4144,7 +4184,14 @@ class TestWarmPoolRound4Regressions:
                 self.calls.append(("list_devices", (), {}))
                 return [dict(item) for item in self.inventory]
 
-            def stop_device(self, device_name: str, *, dry_run: bool = False) -> DriverActionResult:
+            def stop_device(
+                self,
+                device_name: str,
+                *,
+                dry_run: bool = False,
+                expected_serials: Collection[str] | None = None,
+            ) -> DriverActionResult:
+                del expected_serials
                 self.calls.append(("stop_device", (device_name,), {"dry_run": dry_run}))
                 # Simulate MacNativeDriver._resolve_device: match UDID first, else display name.
                 target = next(
@@ -6438,7 +6485,13 @@ class TestWarmPoolRound8Regressions:
             backend = BackendKind.ANDROID
             provenance = HardwareProvenance.ANDROID_HOST
 
-            def stop_device(self, device_name: str) -> DriverActionResult:
+            def stop_device(
+                self,
+                device_name: str,
+                *,
+                expected_serials: Collection[str] | None = None,
+            ) -> DriverActionResult:
+                del expected_serials
                 return DriverActionResult(
                     ok=True,
                     backend=self.backend,
@@ -7134,9 +7187,19 @@ class TestWarmPoolRound10Regressions:
                     return [{"name": "pixel9", "state": "Stopped"}]
                 return [{"name": "pixel9", "state": live_state[0], "serial": live_serial[0]}]
 
-            def stop_device(self, device_name: str, *, dry_run: bool = False) -> DriverActionResult:
+            def stop_device(
+                self,
+                device_name: str,
+                *,
+                dry_run: bool = False,
+                expected_serials: Collection[str] | None = None,
+            ) -> DriverActionResult:
                 live_state[0] = "Stopped"
-                return super().stop_device(device_name, dry_run=dry_run)
+                return super().stop_device(
+                    device_name,
+                    dry_run=dry_run,
+                    expected_serials=expected_serials,
+                )
 
             def boot_device(
                 self, device_name: str, *, preset: str | None = None, dry_run: bool = False
@@ -7707,22 +7770,29 @@ class TestWarmPoolRound11Regressions:
         assert slot_single.canonical_uuid() == uuid_a
 
     @pytest.mark.parametrize(
-        ("validated_serial", "serial_at_stop_call", "expect_ok"),
+        ("admission_serial", "final_serial", "serial_at_stop_call", "expect_ok"),
         [
-            ("emulator-5554", "emulator-5554", True),
-            ("emulator-5554", "emulator-5556", False),
-            (None, "emulator-5556", False),
+            ("emulator-5554", "emulator-5554", "emulator-5554", True),
+            ("emulator-5554", "emulator-5554", "emulator-5556", False),
+            (None, None, "emulator-5556", False),
+            ("emulator-5554", None, "emulator-5554", False),
         ],
-        ids=["matching_serial", "replaced_serial_in_dispatch_window", "empty_validated_serial"],
+        ids=[
+            "matching_serial",
+            "replaced_serial_in_dispatch_window",
+            "empty_validated_serial",
+            "exited_between_admission_and_final",
+        ],
     )
     def test_android_cool_binds_stop_dispatch_strictly_to_validated_expected_serials(
         self,
         tmp_path: Path,
-        validated_serial: str | None,
+        admission_serial: str | None,
+        final_serial: str | None,
         serial_at_stop_call: str,
         expect_ok: bool,
     ) -> None:
-        """CodeRabbit R11 #4: stop_device receives exact validated expected_serials frozenset."""
+        """CodeRabbit R11 #4 & R12 BODY #2: stop_device receives exact final validated set."""
         paths = SimboxPaths(home=tmp_path / "simbox")
 
         class _SerialBoundAndroidDriver(_FakeDriver):
@@ -7734,13 +7804,23 @@ class TestWarmPoolRound11Regressions:
                 self.received_expected_serials: list[frozenset[str] | None] = []
                 self.live_serial_at_dispatch = serial_at_stop_call
                 self.stopped_serials: list[str] = []
+                self._list_calls = 0
 
             def list_devices(self) -> list[dict[str, Any]]:
                 self.calls.append(("list_devices", (), {}))
-                entry: dict[str, Any] = {"name": "pixel9", "state": "Running"}
-                if validated_serial is not None:
-                    entry["serial"] = validated_serial
-                return [entry]
+                self._list_calls += 1
+                if self._list_calls == 1:
+                    entry: dict[str, Any] = {"name": "pixel9", "state": "Running"}
+                    if admission_serial is not None:
+                        entry["serial"] = admission_serial
+                    return [entry]
+                if admission_serial is not None and final_serial is None:
+                    # Device present at admission is absent at the final pre-dispatch read!
+                    return []
+                final_entry: dict[str, Any] = {"name": "pixel9", "state": "Running"}
+                if final_serial is not None:
+                    final_entry["serial"] = final_serial
+                return [final_entry]
 
             def stop_device(
                 self,
@@ -7810,9 +7890,8 @@ class TestWarmPoolRound11Regressions:
             driver=drv,
         )
 
-        expected_frozenset = (
-            frozenset({validated_serial}) if validated_serial is not None else frozenset()
-        )
+        # Must forward the FINAL validated set (NOT the earlier admission set)!
+        expected_frozenset = frozenset({final_serial}) if final_serial is not None else frozenset()
         assert drv.received_expected_serials == [expected_frozenset]
         assert res.ok is expect_ok
         if expect_ok:
@@ -7821,3 +7900,345 @@ class TestWarmPoolRound11Regressions:
         else:
             # Replacement instance MUST NEVER have been stopped!
             assert drv.stopped_serials == []
+            if admission_serial is not None and final_serial is None:
+                # Final inventory saw no running device, so failed replacement stop saves 'cold'.
+                assert res.state == "cold"
+
+
+class TestWarmPoolRound12Regressions:
+    """Direct regression tests for all CodeRabbit Round 12 findings."""
+
+    @pytest.mark.parametrize(
+        "admission_serial",
+        [None, "emulator-5554"],
+        ids=["no_admission_serial", "with_admission_serial"],
+    )
+    def test_android_cool_failed_final_inventory_blocks_cached_acquire_until_restored(
+        self,
+        tmp_path: Path,
+        admission_serial: str | None,
+    ) -> None:
+        """CodeRabbit R12 #1: failed final Android probe saves 'cold' (not cache-eligible warm)."""
+        paths = SimboxPaths(home=tmp_path / "simbox")
+
+        class _FailFinalProbeAndroidDriver(_FakeDriver):
+            def __init__(self, *, fail_second: bool) -> None:
+                super().__init__(
+                    BackendKind.ANDROID,
+                    provenance=HardwareProvenance.ANDROID_HOST,
+                )
+                self._fail_second = fail_second
+                self._probes = 0
+
+            def list_devices(self) -> list[dict[str, Any]]:
+                self.calls.append(("list_devices", (), {}))
+                self._probes += 1
+                if self._fail_second and self._probes >= 2:
+                    raise FabricError("adb daemon unreachable")
+                entry: dict[str, Any] = {"name": "pixel9", "state": "Running"}
+                if admission_serial is not None:
+                    entry["serial"] = admission_serial
+                return [entry]
+
+        seeded = WarmPoolSnapshot(
+            slots=(
+                WarmPoolSlot(
+                    slot_id=canonical_slot_id(BackendKind.ANDROID, "pixel9"),
+                    device_name="pixel9",
+                    backend=BackendKind.ANDROID,
+                    state="warm",
+                    aliases=("pixel9",),
+                    updated_at=utc_now_iso(),
+                ),
+            ),
+            updated_at=utc_now_iso(),
+        )
+        sf = warm_pool_state_path(paths)
+        sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        sf.write_text(json.dumps(seeded.to_dict()), encoding="utf-8")
+        os.chmod(sf, 0o600)
+
+        drv_fail = _FailFinalProbeAndroidDriver(fail_second=True)
+        res_cool = cool_pool_device(
+            paths,
+            device_name="pixel9",
+            backend=BackendKind.ANDROID,
+            driver=drv_fail,
+        )
+        assert res_cool.ok is False
+        assert res_cool.transition == "guard_lost"
+        assert res_cool.state == "cold"
+        assert res_cool.data["dispatched"] is False
+        assert not any(call[0] == "stop_device" for call in drv_fail.calls)
+        assert list_simlock_leases(paths=paths) == ()
+
+        slot_after = get_warm_pool_status(paths).get_slot(BackendKind.ANDROID, "pixel9")
+        assert slot_after is not None
+        assert slot_after.state == "cold"
+        assert slot_after.pending_op is None
+
+        # Subsequent acquire with auto_warm=False MUST NOT take the cached grant path!
+        acq_no_driver = acquire_warm_slot(
+            paths,
+            device_name="pixel9",
+            backend=BackendKind.ANDROID,
+            owner="caller-a",
+            auto_warm=False,
+        )
+        assert acq_no_driver.ok is False
+        assert acq_no_driver.transition == "not_warm"
+
+        # Reconciling with a healthy inventory observation restores 'warm' cache eligibility!
+        drv_healthy = _FailFinalProbeAndroidDriver(fail_second=False)
+        reconciled = reconcile_warm_pool(
+            paths,
+            drivers={BackendKind.ANDROID: drv_healthy},
+        )
+        rec_slot = reconciled.get_slot(BackendKind.ANDROID, "pixel9")
+        assert rec_slot is not None
+        assert rec_slot.state == "warm"
+
+        acq_restored = acquire_warm_slot(
+            paths,
+            device_name="pixel9",
+            backend=BackendKind.ANDROID,
+            owner="caller-a",
+            auto_warm=False,
+            driver=drv_healthy,
+        )
+        assert acq_restored.ok is True
+        assert acq_restored.state == "leased"
+
+    def test_cool_reservation_marks_multi_uuid_row_unresolved_even_when_flag_started_false(
+        self, tmp_path: Path
+    ) -> None:
+        """CodeRabbit R12 #2: unleased multi-UUID row with flag=False flips unresolved on cool."""
+        paths = SimboxPaths(home=tmp_path / "simbox")
+        uuid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+        uuid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+
+        # Seed a valid legacy/preexisting unleased multi-UUID row with identity_unresolved=False!
+        seeded = WarmPoolSnapshot(
+            slots=(
+                WarmPoolSlot(
+                    slot_id=canonical_slot_id(BackendKind.MAC_NATIVE, "phone"),
+                    device_name="phone",
+                    backend=BackendKind.MAC_NATIVE,
+                    state="warm",
+                    aliases=("phone", uuid_a, uuid_b),
+                    identity_unresolved=False,
+                    updated_at=utc_now_iso(),
+                ),
+            ),
+            updated_at=utc_now_iso(),
+        )
+        sf = warm_pool_state_path(paths)
+        sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        sf.write_text(json.dumps(seeded.to_dict()), encoding="utf-8")
+        os.chmod(sf, 0o600)
+
+        class _FailingMacCoolDriver(_FakeDriver):
+            def __init__(self) -> None:
+                super().__init__(
+                    BackendKind.MAC_NATIVE,
+                    provenance=HardwareProvenance.APPLE_HARDWARE,
+                    fail_cool=True,
+                )
+
+            def list_devices(self) -> list[dict[str, Any]]:
+                self.calls.append(("list_devices", (), {}))
+                return [{"name": "phone", "udid": uuid_a, "state": "Booted"}]
+
+        drv = _FailingMacCoolDriver()
+        res_cool = cool_pool_device(
+            paths,
+            device_name=uuid_a,
+            backend=BackendKind.MAC_NATIVE,
+            allow_stop=True,
+            driver=drv,
+        )
+        assert res_cool.ok is False
+        assert [c[1][0] for c in drv.calls if c[0] == "stop_device"] == [uuid_a]
+
+        slot_after = get_warm_pool_status(paths).get_slot(BackendKind.MAC_NATIVE, "phone")
+        assert slot_after is not None
+        assert slot_after.state == "warm"
+        assert slot_after.identity_unresolved is True
+        assert uuid_a in slot_after.aliases and uuid_b in slot_after.aliases
+
+        # Cached acquire for B MUST be refused rather than inheriting A's running observation!
+        acq_b = acquire_warm_slot(
+            paths,
+            device_name=uuid_b,
+            backend=BackendKind.MAC_NATIVE,
+            owner="caller-b",
+            auto_warm=False,
+        )
+        assert acq_b.ok is False
+        assert acq_b.transition == "identity_unresolved"
+
+        # Inverse control: verified single-UUID row stays identity_unresolved=False & cacheable!
+        paths_single = SimboxPaths(home=tmp_path / "simbox-single")
+        seeded_single = WarmPoolSnapshot(
+            slots=(
+                WarmPoolSlot(
+                    slot_id=canonical_slot_id(BackendKind.MAC_NATIVE, "phone"),
+                    device_name="phone",
+                    backend=BackendKind.MAC_NATIVE,
+                    state="warm",
+                    aliases=("phone", uuid_a),
+                    identity_unresolved=False,
+                    updated_at=utc_now_iso(),
+                ),
+            ),
+            updated_at=utc_now_iso(),
+        )
+        sf_single = warm_pool_state_path(paths_single)
+        sf_single.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        sf_single.write_text(json.dumps(seeded_single.to_dict()), encoding="utf-8")
+        os.chmod(sf_single, 0o600)
+
+        drv_single = _FailingMacCoolDriver()
+        res_single = cool_pool_device(
+            paths_single,
+            device_name=uuid_a,
+            backend=BackendKind.MAC_NATIVE,
+            allow_stop=True,
+            driver=drv_single,
+        )
+        assert res_single.ok is False
+        slot_single = get_warm_pool_status(paths_single).get_slot(BackendKind.MAC_NATIVE, "phone")
+        assert slot_single is not None
+        assert slot_single.identity_unresolved is False
+
+        acq_a = acquire_warm_slot(
+            paths_single,
+            device_name=uuid_a,
+            backend=BackendKind.MAC_NATIVE,
+            owner="caller-a",
+            auto_warm=False,
+            driver=drv_single,
+        )
+        assert acq_a.ok is True
+        assert acq_a.state == "leased"
+
+    @pytest.mark.parametrize(
+        "driver_kind",
+        ["name_only", "var_kwargs"],
+        ids=["name_only_stop_device", "bare_var_kwargs_stop_device"],
+    )
+    @pytest.mark.parametrize("dry_run", [False, True], ids=["real", "dry_run"])
+    def test_android_cool_refuses_driver_without_declared_expected_serials(
+        self,
+        tmp_path: Path,
+        driver_kind: str,
+        dry_run: bool,
+    ) -> None:
+        """CodeRabbit R12 BODY #3: Android cooling fails closed without expected_serials support."""
+        from simbox.fabric import warm_pool as wp_mod
+
+        paths = SimboxPaths(home=tmp_path / f"simbox-{driver_kind}-{dry_run}")
+
+        class _NameOnlyAndroidDriver:
+            backend = BackendKind.ANDROID
+            provenance = HardwareProvenance.ANDROID_HOST
+
+            def __init__(self) -> None:
+                self.stop_calls: list[str] = []
+
+            def list_devices(self) -> list[dict[str, Any]]:
+                return [{"name": "pixel9", "state": "Running", "serial": "emulator-5554"}]
+
+            def stop_device(self, device_name: str) -> DriverActionResult:
+                self.stop_calls.append(device_name)
+                return DriverActionResult(
+                    ok=True,
+                    backend=self.backend,
+                    node_id="local-android",
+                    action="stop-device",
+                    device=device_name,
+                    detail="stopped by name",
+                )
+
+        class _VarKwargsAndroidDriver:
+            backend = BackendKind.ANDROID
+            provenance = HardwareProvenance.ANDROID_HOST
+
+            def __init__(self) -> None:
+                self.stop_calls: list[str] = []
+
+            def list_devices(self) -> list[dict[str, Any]]:
+                return [{"name": "pixel9", "state": "Running", "serial": "emulator-5554"}]
+
+            def stop_device(self, device_name: str, **kwargs: Any) -> DriverActionResult:
+                del kwargs
+                self.stop_calls.append(device_name)
+                return DriverActionResult(
+                    ok=True,
+                    backend=self.backend,
+                    node_id="local-android",
+                    action="stop-device",
+                    device=device_name,
+                    detail="stopped ignoring kwargs",
+                )
+
+        seeded = WarmPoolSnapshot(
+            slots=(
+                WarmPoolSlot(
+                    slot_id=canonical_slot_id(BackendKind.ANDROID, "pixel9"),
+                    device_name="pixel9",
+                    backend=BackendKind.ANDROID,
+                    state="warm",
+                    aliases=("pixel9",),
+                    updated_at=utc_now_iso(),
+                ),
+            ),
+            updated_at=utc_now_iso(),
+        )
+        sf = warm_pool_state_path(paths)
+        sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        sf.write_text(json.dumps(seeded.to_dict()), encoding="utf-8")
+        os.chmod(sf, 0o600)
+
+        drv: _NameOnlyAndroidDriver | _VarKwargsAndroidDriver = (
+            _NameOnlyAndroidDriver() if driver_kind == "name_only" else _VarKwargsAndroidDriver()
+        )
+        res = cool_pool_device(
+            paths,
+            device_name="pixel9",
+            backend=BackendKind.ANDROID,
+            driver=drv,
+            dry_run=dry_run,
+        )
+        assert res.ok is False
+        assert res.transition == "unsupported"
+        assert res.data["dispatched"] is False
+        assert res.data["missing_expected_serials"] is True
+        assert drv.stop_calls == []
+        assert list_simlock_leases(paths=paths) == ()
+        slot = get_warm_pool_status(paths).get_slot(BackendKind.ANDROID, "pixel9")
+        assert slot is not None
+        assert slot.state == "warm"
+        assert slot.pending_op is None
+
+        # Direct _execute_backend_cool guard also refuses without calling stop_device!
+        ok_direct, st_direct, tr_direct, _det, _warns, data_direct = wp_mod._execute_backend_cool(
+            paths,
+            op_kind="stop",
+            backend=BackendKind.ANDROID,
+            device_name="pixel9",
+            driver=drv,
+            previous_state="warm",
+            expected_android_serials=frozenset({"emulator-5554"}),
+        )
+        assert ok_direct is False
+        assert st_direct == "warm"
+        assert tr_direct == "unsupported"
+        assert data_direct["dispatched"] is False
+        assert data_direct["missing_expected_serials"] is True
+        assert drv.stop_calls == []
+
+        # Production AndroidDriver.stop_device explicitly declares expected_serials!
+        assert (
+            wp_mod._callable_declares_kwarg(AndroidDriver.stop_device, "expected_serials") is True
+        )

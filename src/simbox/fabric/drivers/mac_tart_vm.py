@@ -23,11 +23,14 @@ Security & Licensing Boundaries
   macOS VMs per physical Mac host. Admission control coordinates all ``simbox`` processes
   sharing ``SIMBOX_HOME`` via a cross-process ``fcntl.flock`` lock
   (``SIMBOX_HOME/fabric/tart-sla.lock``) and an atomic ``0o600`` reservation ledger
-  (``SIMBOX_HOME/fabric/tart-sla.json``) combined with live ``tart list`` running state.
-  Reservations are released strictly by their owning boot token (or stale-PID/expired
-  reconciliation); ``stop_device`` never clears another live boot's in-flight reservation.
-  It cannot prevent out-of-band external or other-user ``tart`` launches outside
-  ``simbox``, though live ``tart list`` running VMs are always counted before admission.
+  (``SIMBOX_HOME/fabric/tart-sla.json``) combined with live ``tart list`` running state
+  across all coordinated ``TART_HOME`` stores sharing ``SIMBOX_HOME`` (identifying each
+  VM instance by ``(tart_home, vm_name)`` and failing closed if a coordinated store cannot
+  be inspected reliably). Reservations are released strictly by their owning boot token
+  (or stale-PID/expired reconciliation); ``stop_device`` never clears another live boot's
+  in-flight reservation. It cannot prevent out-of-band external or other-user ``tart``
+  launches outside ``simbox``, though live ``tart list`` running VMs across coordinated
+  stores are always counted before admission.
 - **Non-destructive lifecycle**: ``ensure_device`` serializes inventory check and clone
   across ``simbox`` processes sharing ``SIMBOX_HOME`` via ``SIMBOX_HOME/fabric/tart-ensure.lock``
   (note: out-of-band external ``tart clone`` commands outside ``simbox`` cannot be prevented
@@ -148,6 +151,7 @@ _MAX_SLA_LEDGER_BYTES = 256 * 1024
 _MAX_VM_META_RECORD_BYTES = 16 * 1024
 _MAX_TART_CONFIG_BYTES = 256 * 1024
 _MAX_TRACKED_BOOT_OPS = 128
+_MAX_KNOWN_SLA_STORES = 64
 _SLA_LEDGER_SCHEMA_VERSION = 1
 _VM_META_SCHEMA_VERSION = 3
 _TART_STAGING_PREFIX = "simbox-stage-"
@@ -169,15 +173,25 @@ _COMMIT_SLOT_RE = re.compile(r"^tx-[0-9a-f]{24}\Z", re.ASCII)
 _VALID_COMMIT_SCOPES = frozenset({"tart_home", "vms"})
 
 _SLA_SCOPE_WARNING = (
-    "Tart 2-VM-per-host SLA admission control coordinates simbox processes sharing "
-    "SIMBOX_HOME and incorporates live 'tart list' state, but cannot prevent out-of-band "
-    "external or other-user Tart launches."
+    "Tart 2-VM-per-host SLA admission control coordinates simbox processes and TART_HOME "
+    "stores sharing SIMBOX_HOME and incorporates live 'tart list' state, but cannot prevent "
+    "out-of-band external or other-user Tart launches."
 )
 
 _TART_VERSION_RE = re.compile(
     r"^(?:tart[ \t]+)?v?([0-9]+(?:\.[0-9]+){1,3}(?:-[A-Za-z0-9._-]+)?)(?=[ \t]*\Z)",
     re.ASCII | re.IGNORECASE,
 )
+
+
+def _tart_store_key_for_path(store: str) -> str:
+    """Stable 32-hex identifier for a canonical resolved ``TART_HOME`` path."""
+    return hashlib.sha256(os.fsencode(store)).hexdigest()[:32]
+
+
+def _sla_reservation_key(store: str, vm_name: str) -> str:
+    """Store-scoped reservation ledger key identifying ``(tart_home, vm_name)``."""
+    return f"{_tart_store_key_for_path(store)}:{vm_name}"
 
 
 class _TartBootFailure(Exception):
@@ -932,7 +946,12 @@ class MacTartVmDriver:
 
     def _tart_store_key(self) -> str:
         """Stable 32-hex identifier scoping provenance records to the effective ``TART_HOME``."""
-        return hashlib.sha256(os.fsencode(str(self._resolved_tart_home()))).hexdigest()[:32]
+        return _tart_store_key_for_path(str(self._resolved_tart_home()))
+
+    def _sla_reservation_key(self, vm_name: str) -> str:
+        """Store-scoped SLA ledger key for ``vm_name`` in this driver's ``TART_HOME``."""
+        clean_name = validate_driver_device_name(vm_name)
+        return _sla_reservation_key(str(self._resolved_tart_home()), clean_name)
 
     @property
     def _vm_meta_root_dir(self) -> Path:
@@ -958,10 +977,10 @@ class MacTartVmDriver:
         clean_stage = validate_driver_device_name(staging_name)
         return self._vm_staging_dir_for(vm_name) / f"{clean_stage}.json"
 
-    def _tart_subprocess_env(self) -> dict[str, str]:
-        """Build child environment pinning ``TART_HOME`` to this driver's resolved store."""
+    def _tart_subprocess_env(self, *, tart_home: Path | None = None) -> dict[str, str]:
+        """Build child environment pinning ``TART_HOME`` to ``tart_home`` or this driver's store."""
         env = c_locale_env()
-        env["TART_HOME"] = str(self._resolved_tart_home())
+        env["TART_HOME"] = str(self._resolved_tart_home() if tart_home is None else tart_home)
         return env
 
     @property
@@ -984,11 +1003,12 @@ class MacTartVmDriver:
         timeout: float,
         max_bytes: int = _MAX_TOOL_OUTPUT_BYTES,
         pin_tart_home: bool = True,
+        tart_home: Path | None = None,
     ) -> subprocess.CompletedProcess[str]:
         cmd = list(argv)
         if not cmd:
             raise FabricError("Command argv must not be empty")
-        env = self._tart_subprocess_env() if pin_tart_home else c_locale_env()
+        env = self._tart_subprocess_env(tart_home=tart_home) if pin_tart_home else c_locale_env()
         try:
             return run_bounded(
                 cmd,
@@ -1040,12 +1060,14 @@ class MacTartVmDriver:
         tart_bin: str,
         *,
         timeout: float | None = None,
+        tart_home: Path | None = None,
     ) -> list[dict[str, Any]]:
         effective_timeout = self._tart_timeout if timeout is None else timeout
         proc = self._run_tool(
             [tart_bin, "list", "--source", "local", "--format", "json"],
             timeout=effective_timeout,
             max_bytes=_MAX_TART_JSON_BYTES,
+            tart_home=tart_home,
         )
         if proc.returncode != 0:
             detail = sanitize_single_line(proc.stderr or proc.stdout)
@@ -1160,21 +1182,23 @@ class MacTartVmDriver:
         self,
         *,
         now: float,
-    ) -> tuple[dict[str, dict[str, Any]], bool]:
+    ) -> tuple[dict[str, dict[str, Any]], list[str], bool]:
         """Read ``tart-sla.json`` and prune dead-PID or expired reservations.
 
-        Returns ``(active_reservations, mutated)`` where ``mutated`` is True if stale
-        entries were pruned. Caller MUST hold :meth:`_sla_lock`.
+        Returns ``(active_reservations, known_stores, mutated)`` where ``known_stores``
+        lists canonical ``TART_HOME`` directories coordinated under this ``SIMBOX_HOME``
+        and ``mutated`` is True if stale or duplicate entries were normalized.
+        Caller MUST hold :meth:`_sla_lock`.
         """
         ledger_path = self._sla_ledger_path
         if not os.path.lexists(ledger_path):
-            return {}, False
+            return {}, [], False
         if ledger_path.is_symlink():
             raise FabricError(f"Refusing symlinked Tart SLA ledger file: {ledger_path}")
         try:
             raw_bytes = read_bounded_regular_bytes(ledger_path, _MAX_SLA_LEDGER_BYTES)
         except FileNotFoundError:
-            return {}, False
+            return {}, [], False
         except OSError as exc:
             raise FabricError(f"Failed to read Tart SLA ledger {ledger_path}: {exc}") from exc
 
@@ -1204,13 +1228,75 @@ class MacTartVmDriver:
                 f"Corrupt Tart SLA ledger {ledger_path}: 'reservations' must be a JSON object",
                 hint=f"Inspect or remove {ledger_path} when no Tart VM boots are in flight.",
             )
+        raw_known_stores = doc.get("known_stores", [])
+        if not isinstance(raw_known_stores, list):
+            raise FabricError(
+                f"Corrupt Tart SLA ledger {ledger_path}: 'known_stores' must be a JSON array",
+                hint=f"Inspect or remove {ledger_path} when no Tart VM boots are in flight.",
+            )
+
+        known_stores_set: set[str] = set()
+        mutated = False
+        for raw_store in raw_known_stores:
+            if (
+                not isinstance(raw_store, str)
+                or not raw_store
+                or has_control_chars(raw_store)
+                or has_surrogates(raw_store)
+                or not Path(raw_store).is_absolute()
+            ):
+                raise FabricError(
+                    f"Corrupt Tart SLA ledger {ledger_path}: invalid entry in 'known_stores'",
+                    hint=f"Inspect or remove {ledger_path} when no Tart VM boots are in flight.",
+                )
+            if raw_store in known_stores_set:
+                mutated = True
+            known_stores_set.add(raw_store)
+        known_stores = sorted(known_stores_set)
 
         active: dict[str, dict[str, Any]] = {}
-        mutated = False
         for key, entry in raw_reservations.items():
             if not isinstance(key, str) or not key or not isinstance(entry, Mapping):
                 mutated = True
                 continue
+            raw_tart_home = entry.get("tart_home")
+            entry_tart_home: str | None
+            if raw_tart_home is None:
+                entry_tart_home = None
+            elif (
+                isinstance(raw_tart_home, str)
+                and raw_tart_home
+                and not has_control_chars(raw_tart_home)
+                and not has_surrogates(raw_tart_home)
+                and Path(raw_tart_home).is_absolute()
+            ):
+                entry_tart_home = raw_tart_home
+                if entry_tart_home not in known_stores_set:
+                    known_stores_set.add(entry_tart_home)
+                    known_stores = sorted(known_stores_set)
+                    mutated = True
+            else:
+                raise FabricError(
+                    f"Corrupt Tart SLA ledger {ledger_path}: invalid 'tart_home' in "
+                    f"reservation {key!r}",
+                    hint=f"Inspect or remove {ledger_path} when no Tart VM boots are in flight.",
+                )
+            raw_vm_name = entry.get("vm_name")
+            if (
+                isinstance(raw_vm_name, str)
+                and raw_vm_name
+                and not has_control_chars(raw_vm_name)
+                and not has_surrogates(raw_vm_name)
+            ):
+                entry_vm_name = raw_vm_name
+            elif entry_tart_home is None:
+                entry_vm_name = key
+            else:
+                raise FabricError(
+                    f"Corrupt Tart SLA ledger {ledger_path}: missing 'vm_name' in "
+                    f"reservation {key!r}",
+                    hint=f"Inspect or remove {ledger_path} when no Tart VM boots are in flight.",
+                )
             raw_pid = entry.get("pid")
             raw_expires = entry.get("expires_at")
             raw_token = entry.get("token")
@@ -1239,24 +1325,57 @@ class MacTartVmDriver:
                     parsed_acquired = float(raw_acquired)
                     if math.isfinite(parsed_acquired):
                         acquired_at = parsed_acquired
-            active[key] = {
-                "vm_name": key,
-                "pid": raw_pid,
-                "token": token,
-                "acquired_at": acquired_at,
-                "expires_at": expires_at,
-            }
+            if entry_tart_home is not None:
+                norm_key = _sla_reservation_key(entry_tart_home, entry_vm_name)
+                if key != norm_key:
+                    mutated = True
+                active[norm_key] = {
+                    "tart_home": entry_tart_home,
+                    "vm_name": entry_vm_name,
+                    "pid": raw_pid,
+                    "token": token,
+                    "acquired_at": acquired_at,
+                    "expires_at": expires_at,
+                }
+            else:
+                active[key] = {
+                    "vm_name": entry_vm_name,
+                    "pid": raw_pid,
+                    "token": token,
+                    "acquired_at": acquired_at,
+                    "expires_at": expires_at,
+                }
 
-        return active, mutated
+        return active, known_stores, mutated
 
-    def _save_sla_ledger(self, reservations: Mapping[str, Mapping[str, Any]]) -> None:
+    def _save_sla_ledger(
+        self,
+        reservations: Mapping[str, Mapping[str, Any]],
+        *,
+        known_stores: Sequence[str] | None = None,
+    ) -> None:
         """Atomically persist bounded ``tart-sla.json`` with ``0o600`` mode and ``fsync_dir``."""
         ledger_path = self._sla_ledger_path
         _ensure_private_directory(ledger_path.parent)
         if os.path.lexists(ledger_path) and ledger_path.is_symlink():
             raise FabricError(f"Refusing symlinked Tart SLA ledger file: {ledger_path}")
+        clean_stores: list[str] = []
+        if known_stores is not None:
+            seen_stores: set[str] = set()
+            for store in sorted(known_stores):
+                if (
+                    isinstance(store, str)
+                    and store
+                    and not has_control_chars(store)
+                    and not has_surrogates(store)
+                    and Path(store).is_absolute()
+                    and store not in seen_stores
+                ):
+                    seen_stores.add(store)
+                    clean_stores.append(store)
         payload = {
             "schema_version": _SLA_LEDGER_SCHEMA_VERSION,
+            "known_stores": clean_stores,
             "reservations": {k: dict(v) for k, v in sorted(reservations.items())},
         }
         encoded = _serialize_bounded_json(
@@ -2442,6 +2561,30 @@ class MacTartVmDriver:
                 )
         return None
 
+    @staticmethod
+    def _find_sla_reservation_key(
+        active: Mapping[str, Mapping[str, Any]],
+        *,
+        store: str,
+        vm_name: str,
+        expected_token: str | None = None,
+    ) -> str | None:
+        """Locate the active reservation key for ``(store, vm_name)`` (plus legacy unscoped)."""
+        scoped_key = _sla_reservation_key(store, vm_name)
+        scoped_entry = active.get(scoped_key)
+        if scoped_entry is not None and (
+            expected_token is None or scoped_entry.get("token") == expected_token
+        ):
+            return scoped_key
+        legacy_entry = active.get(vm_name)
+        if (
+            legacy_entry is not None
+            and legacy_entry.get("tart_home") is None
+            and (expected_token is None or legacy_entry.get("token") == expected_token)
+        ):
+            return vm_name
+        return None
+
     def _release_sla_reservation(
         self,
         vm_name: str,
@@ -2449,18 +2592,24 @@ class MacTartVmDriver:
         expected_token: str,
         lock_timeout: float | None = None,
     ) -> None:
-        """Remove ONLY the reservation for ``vm_name`` matching ``expected_token``."""
+        """Remove ONLY the reservation for ``(tart_home, vm_name)`` matching ``expected_token``."""
         if not expected_token:
             raise FabricError("expected_token must be non-empty when releasing an SLA reservation")
+        current_store = str(self._resolved_tart_home())
         with self._sla_lock(timeout=lock_timeout):
             now = time.time()
-            active, mutated = self._load_and_reconcile_sla_ledger(now=now)
-            existing = active.get(vm_name)
-            if existing is not None and existing.get("token") == expected_token:
-                active.pop(vm_name, None)
+            active, known_stores, mutated = self._load_and_reconcile_sla_ledger(now=now)
+            matched_key = self._find_sla_reservation_key(
+                active,
+                store=current_store,
+                vm_name=vm_name,
+                expected_token=expected_token,
+            )
+            if matched_key is not None:
+                active.pop(matched_key, None)
                 mutated = True
             if mutated:
-                self._save_sla_ledger(active)
+                self._save_sla_ledger(active, known_stores=known_stores)
 
     def _reconcile_stale_sla_reservations(self) -> None:
         """Prune ONLY dead-PID or expired reservations without touching live boot tokens."""
@@ -2468,9 +2617,9 @@ class MacTartVmDriver:
             return
         with self._sla_lock():
             now = time.time()
-            active, mutated = self._load_and_reconcile_sla_ledger(now=now)
+            active, known_stores, mutated = self._load_and_reconcile_sla_ledger(now=now)
             if mutated:
-                self._save_sla_ledger(active)
+                self._save_sla_ledger(active, known_stores=known_stores)
 
     def _open_vm_log_fd(self, vm_name: str) -> tuple[int, Path]:
         """Open private ``0o600`` log file under ``SIMBOX_HOME/tart/logs/<vm_name>.log``."""
@@ -2567,17 +2716,29 @@ class MacTartVmDriver:
         owns_reservation = False
         if reservation_token:
             try:
+                current_store = str(self._resolved_tart_home())
                 with self._sla_lock(timeout=cleanup_timeout):
                     now = time.time()
-                    active_reservations, _ = self._load_and_reconcile_sla_ledger(now=now)
-                    existing_res = active_reservations.get(vm_name)
-                    if existing_res is not None and existing_res.get("token") == reservation_token:
+                    active_reservations, known_stores, _ = self._load_and_reconcile_sla_ledger(
+                        now=now
+                    )
+                    matched_key = self._find_sla_reservation_key(
+                        active_reservations,
+                        store=current_store,
+                        vm_name=vm_name,
+                        expected_token=reservation_token,
+                    )
+                    if matched_key is not None:
+                        existing_res = active_reservations[matched_key]
                         # Extend lease if close to expiry so no replacement boot can evict
                         # our reservation before `tart stop` completes.
                         min_cleanup_expiry = now + cleanup_timeout + 30.0
                         if float(existing_res["expires_at"]) < min_cleanup_expiry:
                             existing_res["expires_at"] = min_cleanup_expiry
-                            self._save_sla_ledger(active_reservations)
+                            self._save_sla_ledger(
+                                active_reservations,
+                                known_stores=known_stores,
+                            )
                         owns_reservation = True
             except (FabricError, OSError):
                 owns_reservation = False
@@ -3057,6 +3218,194 @@ class MacTartVmDriver:
             hint=f"Inspect {dest_dir} with 'tart list' and retry.",
         )
 
+    def _prevalidate_ensure_meta_paths(self, clean_name: str) -> None:
+        """Verify metadata and staging paths are not symlinks/wrong types before cloning."""
+        for label, path in (
+            ("Tart VM metadata", self._vm_meta_root_dir),
+            ("Tart VM metadata", self._vm_meta_dir),
+            ("Tart VM staging dir", self._vm_staging_dir),
+            ("Tart VM staging dir", self._vm_staging_dir_for(clean_name)),
+        ):
+            if os.path.lexists(path) and (path.is_symlink() or not path.is_dir()):
+                raise FabricError(f"Refusing symlinked or non-directory {label}: {path}")
+        record_path = self._vm_meta_record_path(clean_name)
+        if os.path.lexists(record_path) and record_path.is_symlink():
+            raise FabricError(f"Refusing symlinked Tart VM metadata file: {record_path}")
+
+    def _observe_coordinated_sla_stores(
+        self,
+        *,
+        tart_bin: str,
+        current_store: str,
+        current_vms: Sequence[Mapping[str, Any]],
+        active_reservations: Mapping[str, Mapping[str, Any]],
+        known_stores: Sequence[str],
+        deadline: float,
+    ) -> tuple[set[tuple[str, str]], list[str], bool, str | None]:
+        """Observe live running VM instances across all Tart stores sharing ``SIMBOX_HOME``.
+
+        Returns ``(live_running_instances, kept_stores, stores_mutated, timed_out_store)``.
+        Fails closed with :class:`FabricError` if any existing coordinated store is
+        inaccessible, symlinked, non-canonical, or cannot be listed.
+        """
+        reservation_stores = {
+            str(res["tart_home"])
+            for res in active_reservations.values()
+            if isinstance(res.get("tart_home"), str) and res["tart_home"]
+        }
+        other_stores = sorted((set(known_stores) | reservation_stores) - {current_store})
+        live_running_instances: set[tuple[str, str]] = {
+            (current_store, str(vm["name"])) for vm in current_vms if vm["running"] is True
+        }
+        active_store_set: set[str] = {current_store} | reservation_stores
+        kept_other_stores: list[str] = []
+        stores_mutated = current_store not in known_stores
+
+        for other_store in other_stores:
+            has_active_res = other_store in reservation_stores
+            other_path = Path(other_store)
+            try:
+                other_st = os.lstat(other_path)
+            except FileNotFoundError:
+                if has_active_res:
+                    kept_other_stores.append(other_store)
+                else:
+                    stores_mutated = True
+                continue
+            except OSError as exc:
+                raise FabricError(
+                    f"Cannot verify Apple 2-VM-per-host SLA across coordinated Tart "
+                    f"store {other_store!r}: {exc}",
+                    hint=(
+                        f"Restore access to {other_store} or stop its VMs before "
+                        f"booting in {current_store}."
+                    ),
+                ) from exc
+            if stat.S_ISLNK(other_st.st_mode) or not stat.S_ISDIR(other_st.st_mode):
+                raise FabricError(
+                    f"Cannot verify Apple 2-VM-per-host SLA: coordinated Tart store "
+                    f"{other_store!r} is symlinked or not a directory",
+                    hint=(f"Inspect {other_store} and {self._sla_ledger_path} before retrying."),
+                )
+            try:
+                resolved_other = other_path.resolve(strict=True)
+            except OSError as exc:
+                raise FabricError(
+                    f"Cannot verify Apple 2-VM-per-host SLA across coordinated Tart "
+                    f"store {other_store!r}: {exc}",
+                    hint=(f"Inspect {other_store} and {self._sla_ledger_path} before retrying."),
+                ) from exc
+            if resolved_other != other_path:
+                raise FabricError(
+                    f"Cannot verify Apple 2-VM-per-host SLA: coordinated Tart store "
+                    f"{other_store!r} resolves through a symlinked or non-canonical path",
+                    hint=(f"Inspect {other_store} and {self._sla_ledger_path} before retrying."),
+                )
+
+            rem_for_store = deadline - time.monotonic()
+            if rem_for_store <= 0.0:
+                return live_running_instances, list(known_stores), False, other_store
+
+            try:
+                other_vms = self._list_local_vms(
+                    tart_bin,
+                    timeout=min(self._tart_timeout, rem_for_store),
+                    tart_home=other_path,
+                )
+            except FabricError as exc:
+                raise FabricError(
+                    f"Cannot verify Apple 2-VM-per-host SLA across coordinated Tart "
+                    f"store {other_store!r}: {exc}",
+                    hint=(
+                        f"Verify 'TART_HOME={other_store} tart list' succeeds before "
+                        f"booting another Tart VM."
+                    ),
+                ) from exc
+            kept_other_stores.append(other_store)
+            for other_vm in other_vms:
+                if other_vm["running"] is True:
+                    live_running_instances.add((other_store, str(other_vm["name"])))
+                    active_store_set.add(other_store)
+
+        all_kept_stores = sorted(set(kept_other_stores) | {current_store})
+        if len(all_kept_stores) > _MAX_KNOWN_SLA_STORES:
+            active_kept = [s for s in all_kept_stores if s in active_store_set]
+            idle_kept = [s for s in all_kept_stores if s not in active_store_set]
+            remaining_slots = max(0, _MAX_KNOWN_SLA_STORES - len(active_kept))
+            all_kept_stores = sorted(
+                active_kept + (idle_kept[-remaining_slots:] if remaining_slots > 0 else [])
+            )
+            stores_mutated = True
+
+        return live_running_instances, all_kept_stores, stores_mutated, None
+
+    @staticmethod
+    def _combine_and_format_sla_instances(
+        *,
+        current_store: str,
+        live_running_instances: set[tuple[str, str]],
+        active_reservations: Mapping[str, Mapping[str, Any]],
+    ) -> tuple[set[tuple[str, str]], str]:
+        """Combine live running and reserved ``(tart_home, vm_name)`` instances + display label."""
+        active_reserved_instances: set[tuple[str, str]] = set()
+        for res in active_reservations.values():
+            res_vm = str(res["vm_name"])
+            res_store = res.get("tart_home")
+            if isinstance(res_store, str) and res_store:
+                active_reserved_instances.add((res_store, res_vm))
+            else:
+                active_reserved_instances.add(("", res_vm))
+
+        active_instances = live_running_instances | active_reserved_instances
+        cross_store_active = any(store and store != current_store for store, _ in active_instances)
+        if cross_store_active:
+            active_labels = [
+                f"{vm_name} ({store})" if store else f"{vm_name} (unscoped)"
+                for store, vm_name in sorted(active_instances, key=lambda pair: (pair[1], pair[0]))
+            ]
+        else:
+            active_labels = sorted(vm_name for _, vm_name in active_instances)
+        return active_instances, ", ".join(active_labels)
+
+    def _resolve_local_template_provenance(
+        self,
+        source: str,
+        *,
+        vms_dir: Path,
+        mutate_stale: bool,
+    ) -> tuple[tuple[str, ...] | None, dict[str, Any] | None]:
+        """Resolve instance-verified runtime provenance for a local Tart clone template.
+
+        Returns ``(verified_runtimes, live_identity)`` when ``source`` is a local VM with
+        an identity-verified provenance record. Returns ``(None, None)`` for OCI refs or
+        local templates without a verified provenance record so name-based matching applies.
+        Fails closed on corrupt/symlinked metadata or transient template inspection errors.
+        """
+        if "/" in source:
+            return None, None
+        try:
+            clean_source = validate_driver_device_name(source)
+        except FabricError:
+            return None, None
+        recorded = self._load_vm_meta_record(clean_source)
+        if recorded is None:
+            return None, None
+        source_dir = vms_dir / clean_source
+        id_status, live_identity, id_detail = self._inspect_vm_instance_identity_at_dir(source_dir)
+        if id_status == "inspection_error":
+            raise FabricError(
+                f"Unable to inspect local Tart template {clean_source!r} ({id_detail}); "
+                "refusing to infer runtime from display name.",
+                hint=f"Check filesystem health/permissions on {source_dir} and retry.",
+            )
+        if live_identity is None:
+            return None, None
+        if not _vm_identities_match(live_identity, recorded["instance_identity"]):
+            if mutate_stale:
+                self._remove_vm_meta_record(clean_source)
+            return None, None
+        return tuple(recorded["verified_runtimes"]), live_identity
+
     def ensure_device(self, spec: DeviceSpec, *, dry_run: bool = False) -> DriverActionResult:
         """Ensure a local Tart VM exists, cloning from ``spec.preset`` only if absent.
 
@@ -3078,10 +3427,19 @@ class MacTartVmDriver:
         clean_name = validate_driver_device_name(spec.name)
         source = _validate_tart_source(spec.preset, "spec.preset")
         if spec.runtime is not None:
+            pre_verified_runtimes: tuple[str, ...] | None = None
+            if "/" not in source:
+                pre_vms_dir = self._resolved_tart_home() / "vms"
+                pre_verified_runtimes, _ = self._resolve_local_template_provenance(
+                    source,
+                    vms_dir=pre_vms_dir,
+                    mutate_stale=False,
+                )
             _validate_tart_runtime_matches(
                 spec.runtime,
                 source,
                 target_label="Tart clone source",
+                verified_runtimes=pre_verified_runtimes,
             )
 
         started = time.monotonic()
@@ -3123,6 +3481,21 @@ class MacTartVmDriver:
             live_names = {str(vm["name"]) for vm in local_vms}
             self._prune_absent_vm_meta(live_names)
 
+            local_template_runtimes, local_template_identity = (
+                self._resolve_local_template_provenance(
+                    source,
+                    vms_dir=vms_dir,
+                    mutate_stale=True,
+                )
+            )
+            if spec.runtime is not None and "/" not in source:
+                _validate_tart_runtime_matches(
+                    spec.runtime,
+                    source,
+                    target_label="Tart clone source",
+                    verified_runtimes=local_template_runtimes,
+                )
+
             existing = next((vm for vm in local_vms if vm["name"] == clean_name), None)
             if existing is not None:
                 return self._reconcile_existing_vm_for_ensure(
@@ -3138,37 +3511,16 @@ class MacTartVmDriver:
 
             # Pre-validate metadata & staging directory/target symlink safety and bounded
             # record size BEFORE starting `tart clone` so metadata errors never waste a clone.
-            meta_root = self._vm_meta_root_dir
-            if os.path.lexists(meta_root) and (meta_root.is_symlink() or not meta_root.is_dir()):
-                raise FabricError(
-                    f"Refusing symlinked or non-directory Tart VM metadata: {meta_root}"
-                )
-            meta_dir = self._vm_meta_dir
-            if os.path.lexists(meta_dir) and (meta_dir.is_symlink() or not meta_dir.is_dir()):
-                raise FabricError(
-                    f"Refusing symlinked or non-directory Tart VM metadata: {meta_dir}"
-                )
-            staging_dir = self._vm_staging_dir
-            if os.path.lexists(staging_dir) and (
-                staging_dir.is_symlink() or not staging_dir.is_dir()
-            ):
-                raise FabricError(
-                    f"Refusing symlinked or non-directory Tart VM staging dir: {staging_dir}"
-                )
-            vm_staging_dir = self._vm_staging_dir_for(clean_name)
-            if os.path.lexists(vm_staging_dir) and (
-                vm_staging_dir.is_symlink() or not vm_staging_dir.is_dir()
-            ):
-                raise FabricError(
-                    f"Refusing symlinked or non-directory Tart VM staging dir: {vm_staging_dir}"
-                )
-            record_path = self._vm_meta_record_path(clean_name)
-            if os.path.lexists(record_path) and record_path.is_symlink():
-                raise FabricError(f"Refusing symlinked Tart VM metadata file: {record_path}")
+            self._prevalidate_ensure_meta_paths(clean_name)
 
-            verified_source_runtimes = list(
-                derive_tart_runtimes([{"name": source}], include_generic_macos=True)
-            )
+            # When cloning from a local template with an identity-verified provenance record,
+            # propagate ONLY its verified runtime evidence — never its display name.
+            if local_template_runtimes is not None:
+                verified_source_runtimes = list(local_template_runtimes)
+            else:
+                verified_source_runtimes = list(
+                    derive_tart_runtimes([{"name": source}], include_generic_macos=True)
+                )
             prototype_record: dict[str, Any] = {
                 "schema_version": _VM_META_SCHEMA_VERSION,
                 "vm_name": clean_name,
@@ -3268,7 +3620,13 @@ class MacTartVmDriver:
                 runtime_ok = spec.runtime is None or runtime_matches(
                     spec.runtime, cand_runtimes, platform="macos"
                 )
-                if rec["source"] != source or not runtime_ok:
+                expected_runtime_set = {rt.lower() for rt in verified_source_runtimes}
+                cand_runtime_set = {rt.lower() for rt in cand_runtimes}
+                if (
+                    rec["source"] != source
+                    or not runtime_ok
+                    or cand_runtime_set != expected_runtime_set
+                ):
                     continue
                 # Inspect confirmed on-disk stages directly (even when omitted from `tart list`,
                 # e.g. Tart 2.24.0 omits VMs missing `nvram.bin`) so missing required files
@@ -3449,6 +3807,26 @@ class MacTartVmDriver:
                             "state": "absent",
                         },
                     )
+
+                if local_template_identity is not None:
+                    post_src_status, post_src_id, post_src_detail = (
+                        self._inspect_vm_instance_identity_at_dir(vms_dir / source)
+                    )
+                    if (
+                        post_src_status != "ok"
+                        or post_src_id is None
+                        or not _vm_identities_match(post_src_id, local_template_identity)
+                    ):
+                        raise FabricError(
+                            f"Local Tart template {source!r} changed or became unreadable "
+                            f"during clone ({post_src_detail or 'instance identity mismatch'}); "
+                            f"refusing to publish staged clone {staging_name!r} with previous "
+                            "runtime provenance.",
+                            hint=(
+                                f"Inspect {source!r} and remove staged VM {staging_name!r} via "
+                                f"'tart delete {staging_name}' before retrying."
+                            ),
+                        )
 
                 clone_req_status, clone_req_detail = _check_tart_vm_required_files(
                     vms_dir / staging_name
@@ -3772,9 +4150,12 @@ class MacTartVmDriver:
                             "guest_exec_ready": False,
                         },
                     )
+                tart_home_resolved = self._resolved_tart_home()
+                current_store = str(tart_home_resolved)
                 vms = self._list_local_vms(
                     tart_bin,
                     timeout=min(self._tart_timeout, rem_for_list),
+                    tart_home=tart_home_resolved,
                 )
                 existing = next((vm for vm in vms if vm["name"] == clean_name), None)
                 if existing is None:
@@ -3814,15 +4195,22 @@ class MacTartVmDriver:
                 self._update_boot_transition(boot_op_id, prior_state=prior_state)
 
                 now = time.time()
-                active_reservations, mutated = self._load_and_reconcile_sla_ledger(now=now)
+                active_reservations, known_stores, mutated = self._load_and_reconcile_sla_ledger(
+                    now=now
+                )
 
-                # Check active startup reservation BEFORE returning `already_running`, even
-                # when `tart list` already reports `Running: true` (an owning boot may still
-                # be waiting on `tart ip` and could still roll back the VM on failure).
-                if clean_name in active_reservations:
+                # Check active startup reservation for THIS (store, vm_name) BEFORE returning
+                # `already_running`, even when `tart list` already reports `Running: true` (an
+                # owning boot may still be waiting on `tart ip` and could still roll back).
+                dup_res_key = self._find_sla_reservation_key(
+                    active_reservations,
+                    store=current_store,
+                    vm_name=clean_name,
+                )
+                if dup_res_key is not None:
                     if mutated:
-                        self._save_sla_ledger(active_reservations)
-                    owner_pid = active_reservations[clean_name]["pid"]
+                        self._save_sla_ledger(active_reservations, known_stores=known_stores)
+                    owner_pid = active_reservations[dup_res_key]["pid"]
                     raise FabricError(
                         f"Tart VM {clean_name!r} already has an active startup reservation "
                         f"(pid={owner_pid}); concurrent boot of the same VM is not permitted",
@@ -3833,8 +4221,9 @@ class MacTartVmDriver:
                     )
 
                 if existing["running"] is True:
-                    if mutated:
-                        self._save_sla_ledger(active_reservations)
+                    updated_stores = sorted(set(known_stores) | {current_store})
+                    if mutated or updated_stores != known_stores:
+                        self._save_sla_ledger(active_reservations, known_stores=updated_stores)
                     self._update_boot_transition(
                         boot_op_id,
                         prior_state="running",
@@ -3867,7 +4256,7 @@ class MacTartVmDriver:
 
                 if deadline - time.monotonic() <= 0.0:
                     if mutated:
-                        self._save_sla_ledger(active_reservations)
+                        self._save_sla_ledger(active_reservations, known_stores=known_stores)
                     return DriverActionResult(
                         ok=False,
                         backend=self.backend,
@@ -3891,14 +4280,59 @@ class MacTartVmDriver:
                         },
                     )
 
-                live_running_vm_names = {vm["name"] for vm in vms if vm["running"] is True}
-                active_reserved_vm_names = set(active_reservations.keys())
-                active_vms = live_running_vm_names | active_reserved_vm_names
-
-                if len(active_vms | {clean_name}) > MAX_CONCURRENT_TART_VMS:
+                # Observe live running instances across ALL coordinated Tart stores sharing
+                # this SIMBOX_HOME, identifying each VM instance by `(tart_home, vm_name)`.
+                # Fail closed if any existing coordinated store cannot be inspected reliably.
+                (
+                    live_running_instances,
+                    all_kept_stores,
+                    stores_mutated,
+                    timed_out_store,
+                ) = self._observe_coordinated_sla_stores(
+                    tart_bin=tart_bin,
+                    current_store=current_store,
+                    current_vms=vms,
+                    active_reservations=active_reservations,
+                    known_stores=known_stores,
+                    deadline=deadline,
+                )
+                if timed_out_store is not None:
                     if mutated:
-                        self._save_sla_ledger(active_reservations)
-                    active_names = ", ".join(sorted(active_vms))
+                        self._save_sla_ledger(active_reservations, known_stores=known_stores)
+                    return DriverActionResult(
+                        ok=False,
+                        backend=self.backend,
+                        node_id=self._node_id,
+                        action="boot-device",
+                        device=clean_name,
+                        detail=(
+                            f"Timed out after {clean_timeout:g}s while checking coordinated "
+                            f"Tart store {timed_out_store!r} during SLA admission for "
+                            f"{clean_name!r}"
+                        ),
+                        duration_ms=self._duration_ms(started),
+                        data={
+                            "boot_op_id": boot_op_id,
+                            "boot_transition": self._snapshot_boot_transition(boot_op_id),
+                            "device_id": clean_name,
+                            "prior_state": prior_state,
+                            "lifecycle_transition": "noop",
+                            "did_transition": False,
+                            "partial_boot": False,
+                            "guest_exec_ready": False,
+                        },
+                    )
+
+                active_instances, active_names = self._combine_and_format_sla_instances(
+                    current_store=current_store,
+                    live_running_instances=live_running_instances,
+                    active_reservations=active_reservations,
+                )
+                target_instance = (current_store, clean_name)
+
+                if len(active_instances | {target_instance}) > MAX_CONCURRENT_TART_VMS:
+                    if mutated or stores_mutated:
+                        self._save_sla_ledger(active_reservations, known_stores=all_kept_stores)
                     raise FabricError(
                         f"Cannot boot Tart VM {clean_name!r}: Apple macOS SLA permits at most "
                         f"{MAX_CONCURRENT_TART_VMS} concurrent macOS VMs per physical Mac host; "
@@ -3911,7 +4345,9 @@ class MacTartVmDriver:
 
                 reservation_token = secrets.token_hex(16)
                 ttl = max(clean_timeout + 60.0, self._sla_reservation_ttl)
-                active_reservations[clean_name] = {
+                res_key = _sla_reservation_key(current_store, clean_name)
+                active_reservations[res_key] = {
+                    "tart_home": current_store,
                     "vm_name": clean_name,
                     "pid": os.getpid(),
                     "token": reservation_token,
@@ -3919,20 +4355,22 @@ class MacTartVmDriver:
                     "expires_at": now + ttl,
                 }
                 try:
-                    self._save_sla_ledger(active_reservations)
+                    self._save_sla_ledger(active_reservations, known_stores=all_kept_stores)
                 except BaseException:
-                    # `atomic_write_json` may have published our reservation before a
+                    # `atomic_write_bytes` may have published our reservation before a
                     # post-replace failure (e.g. directory `fsync`). Recover ONLY our own
                     # token while still holding the SLA lock so retries are not blocked
                     # and other reservations stay intact.
                     with contextlib.suppress(FabricError, OSError):
-                        reloaded, _ = self._load_and_reconcile_sla_ledger(now=time.time())
+                        reloaded, reloaded_stores, _ = self._load_and_reconcile_sla_ledger(
+                            now=time.time()
+                        )
                         if (
-                            clean_name in reloaded
-                            and reloaded[clean_name].get("token") == reservation_token
+                            res_key in reloaded
+                            and reloaded[res_key].get("token") == reservation_token
                         ):
-                            reloaded.pop(clean_name, None)
-                            self._save_sla_ledger(reloaded)
+                            reloaded.pop(res_key, None)
+                            self._save_sla_ledger(reloaded, known_stores=reloaded_stores)
                     raise
                 reservation_held = True
         except BaseException as exc:

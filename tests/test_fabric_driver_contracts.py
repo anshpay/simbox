@@ -908,6 +908,7 @@ preset = "macos-26-base"
     )
     paths = SimboxPaths(home=tmp_path / "home")
     stopped: list[str] = []
+    returned_boot_results: list[DriverActionResult] = []
 
     class _PartialBootCleanupDriver:
         node_id = "local-mac-tart-vm"
@@ -974,7 +975,7 @@ preset = "macos-26-base"
                 }
             else:
                 data["cleanup_succeeded"] = cleanup_succeeded
-            return DriverActionResult(
+            res = DriverActionResult(
                 ok=False,
                 backend=self.backend,
                 node_id=self.node_id,
@@ -983,6 +984,8 @@ preset = "macos-26-base"
                 detail="resume child exited early; preserved suspended VM",
                 data=data,
             )
+            returned_boot_results.append(res)
+            return res
 
         def stop_device(self, device_name: str, *, dry_run: bool = False) -> DriverActionResult:
             stopped.append(device_name)
@@ -1011,9 +1014,20 @@ preset = "macos-26-base"
     apply_res = apply_topology(spec, paths=paths, registry=registry, dry_run=False)
     assert apply_res.ok is False
     assert stopped == (["mac_a"] if expect_stopped else [])
+    assert len(returned_boot_results) == 1
 
-    # Verify reconcile_boot_ownership agrees on returned failure results without did_transition.
-    probe_res = DriverActionResult(
+    # Verify reconcile_boot_ownership agrees on the EXACT same boot result passed through
+    # apply_topology (including nested_only=True boot_transition cleanup records), AND on a
+    # flat-only partial_boot result with no did_transition / boot_transition wrapper.
+    drv.last_boot_transition = None
+    assert reconcile_boot_ownership(
+        drv,  # type: ignore[arg-type]
+        boot_res=returned_boot_results[0],
+        boot_exc=None,
+        created_by_ensure=False,
+    ) == (expect_stopped, False, False, False)
+
+    flat_control = DriverActionResult(
         ok=False,
         backend=drv.backend,
         node_id=drv.node_id,
@@ -1025,10 +1039,9 @@ preset = "macos-26-base"
             "cleanup_succeeded": cleanup_succeeded,
         },
     )
-    drv.last_boot_transition = None
     assert reconcile_boot_ownership(
         drv,  # type: ignore[arg-type]
-        boot_res=probe_res,
+        boot_res=flat_control,
         boot_exc=None,
         created_by_ensure=False,
     ) == (expect_stopped, False, False, False)

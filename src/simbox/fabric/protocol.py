@@ -1570,7 +1570,10 @@ def reconcile_boot_ownership(
         or (has_already_flag and boot_res.data.get("already_booted") is False)
     )
     if partial_boot:
-        cleaned_up = boot_res.data.get("cleanup_succeeded") is True
+        bt = boot_res.data.get("boot_transition")
+        cleaned_up = boot_res.data.get("cleanup_succeeded") is True or (
+            isinstance(bt, Mapping) and bt.get("cleanup_succeeded") is True
+        )
         return (not cleaned_up, False, False, False)
     if already_booted:
         return (False, True, False, False)

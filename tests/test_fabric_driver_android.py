@@ -992,6 +992,7 @@ def test_ensure_device_existing_avd_noop_and_runtime_conflict(
         emulator_script="import sys; print('pixel-35'); sys.exit(0)\n",
         adb_script="import sys; print('List of devices attached'); sys.exit(0)\n",
         avdmanager_script="import sys; sys.exit(99)\n",  # Must not be called
+        system_images=(("android-35", "google_apis", "x86_64"),),
     )
     driver = AndroidDriver(paths=paths, sdk_root=sdk)
 
@@ -1385,8 +1386,18 @@ def test_boot_device_partial_boot_rollback_on_keyboard_interrupt(
 
     monkeypatch.setattr(driver, "_resolve_avd_serial_map", _interrupt_after_spawn)
 
-    with pytest.raises(KeyboardInterrupt):
+    with pytest.raises(KeyboardInterrupt) as exc_info:
         driver.boot_device("pixel-int")
+
+    kb_exc = exc_info.value
+    assert isinstance(getattr(kb_exc, "boot_op_id", None), str)
+    kb_snap = getattr(kb_exc, "boot_transition", None)
+    assert isinstance(kb_snap, dict)
+    assert kb_snap["device"] == "pixel-int"
+    assert kb_snap["partial_boot"] is True
+    assert kb_snap["did_transition"] is True
+    assert kb_snap["cleanup_attempted"] is True
+    assert kb_snap["cleanup_succeeded"] is True
 
     ledger = driver.last_boot_transition
     assert ledger is not None
@@ -2792,6 +2803,10 @@ def test_existing_avd_custom_pointer_path_and_contradictory_package_runtime_reje
         ),
         adb_script="import sys; print('List of devices attached'); sys.exit(0)\n",
         avdmanager_script="import sys; sys.exit(99)\n",
+        system_images=(
+            ("android-34", "google_apis", "x86_64"),
+            ("android-35", "google_apis", "x86_64"),
+        ),
     )
     driver = AndroidDriver(paths=paths, sdk_root=sdk)
 
@@ -3776,6 +3791,10 @@ def test_image_sysdir_entries_follow_emulator_numeric_search_order(
         emulator_script="import sys; print('pixel-order'); sys.exit(0)\n",
         adb_script="import sys; print('List of devices attached'); sys.exit(0)\n",
         avdmanager_script="import sys; sys.exit(99)\n",
+        system_images=(
+            ("android-34", "google_apis", "x86_64"),
+            ("android-35", "google_apis", "x86_64"),
+        ),
     )
     driver = AndroidDriver(paths=paths, sdk_root=sdk)
 
@@ -4683,13 +4702,35 @@ def test_unidentified_boot_files_do_not_fall_back_to_pointer_target(
     assert driver.probe_capabilities().supported_runtimes == ()
 
     # 3. When no configured boot-file path wins (empty/missing custom dir), preserve pointer
-    #    target=android-35 fallback cleanly.
+    #    target=android-35 metadata fallback in disk metadata and mismatch diagnostics while
+    #    probe/ensure/boot consistently reject the empty boot directory.
     custom_empty = tmp_path / "images" / "empty-custom"
     custom_empty.mkdir(parents=True)
     (avd_dir / "config.ini").write_text(
         f"hw.device.name=pixel_8\nimage.sysdir.1={custom_empty}/\n",
         encoding="utf-8",
     )
+
+    empty_meta = android_mod._read_avd_metadata_from_disk(
+        "pixel-custom",
+        env={"ANDROID_AVD_HOME": str(avd_home)},
+        sdk_roots=(sdk,),
+    )
+    assert empty_meta.runtime == "android-35"
+    assert empty_meta.runtime_unverified is False
+    assert empty_meta.has_verified_boot_files is False
+
+    mismatch_res = driver.ensure_device(
+        DeviceSpec(
+            name="pixel-custom",
+            platform="android",
+            preset="pixel_8",
+            runtime="android-34",
+        )
+    )
+    assert mismatch_res.ok is False
+    assert mismatch_res.data["conflict_field"] == "runtime"
+    assert mismatch_res.data["actual_runtime"] == "android-35"
 
     fallback_res = driver.ensure_device(
         DeviceSpec(
@@ -4699,7 +4740,11 @@ def test_unidentified_boot_files_do_not_fall_back_to_pointer_target(
             runtime="android-35",
         )
     )
-    assert fallback_res.ok is True, fallback_res.detail
+    assert fallback_res.ok is False
+    assert fallback_res.data["conflict"] is True
+    assert fallback_res.data["conflict_field"] == "boot_files"
+    assert fallback_res.data["actual_runtime"] == "android-35"
+
     manifest_empty_custom = driver.probe_capabilities()
     assert manifest_empty_custom.status is NodeStatus.DEGRADED
     assert manifest_empty_custom.supported_steps == ()
@@ -5703,3 +5748,526 @@ def test_stop_device_expected_serials_binding_and_validation(tmp_path: Path) -> 
         assert res_empty_present.data["lifecycle_transition"] == "noop"
         assert console_other.killed is False
         assert console_other.commands == []
+
+
+# ---------------------------------------------------------------------------
+# PR #66 Round 12 Review Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_unnumbered_image_sysdir_excluded_from_bootability_and_launch_root(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only numbered image.sysdir.<N> keys qualify as launch search paths; unnumbered is ignored."""
+    paths = SimboxPaths(home=tmp_path / "simbox")
+    kvm_dev = tmp_path / "kvm"
+    kvm_dev.touch()
+    avd_home = tmp_path / "avd-home"
+    avd_home.mkdir()
+    monkeypatch.setenv("ANDROID_AVD_HOME", str(avd_home))
+
+    launch_env_file = tmp_path / "launch_env.json"
+    sdk = tmp_path / "sdk"
+    _make_sdk_layout(
+        sdk,
+        with_avdmanager=False,
+        emulator_script=f"""
+            import json, os, pathlib, sys, time
+            if "-accel-check" in sys.argv:
+                print("accel:\\n0\\nKVM (version 12) is installed and usable.\\naccel")
+                sys.exit(0)
+            if "-list-avds" in sys.argv:
+                print("pixel-unnumbered")
+                sys.exit(0)
+            tmp_env = pathlib.Path({str(launch_env_file)!r} + f".{{os.getpid()}}.tmp")
+            tmp_env.write_text(
+                json.dumps({{"android_home": os.environ.get("ANDROID_HOME")}}),
+                encoding="utf-8",
+            )
+            os.replace(tmp_env, {str(launch_env_file)!r})
+            time.sleep(30.0)
+        """,
+        adb_script=f"""
+            import pathlib, sys
+            args = sys.argv[1:]
+            booted = pathlib.Path({str(launch_env_file)!r}).exists()
+            if args == ["devices", "-l"]:
+                print("List of devices attached")
+                if booted:
+                    print("emulator-5554          device transport_id:1")
+                sys.exit(0)
+            if args == ["-s", "emulator-5554", "emu", "avd", "name"]:
+                print("pixel-unnumbered\\nOK")
+                sys.exit(0)
+            if args == ["-s", "emulator-5554", "shell", "getprop", "sys.boot_completed"]:
+                print("1")
+                sys.exit(0)
+            sys.exit(1)
+        """,
+        system_images=(("android-34", "google_apis", "x86_64"),),
+    )
+
+    (avd_home / "pixel-unnumbered.ini").write_text("target=android-34\n", encoding="utf-8")
+    avd_dir = avd_home / "pixel-unnumbered.avd"
+    avd_dir.mkdir()
+    # Complete API 34 image sits behind ONLY unnumbered image.sysdir= (ignored by emulator)
+    (avd_dir / "config.ini").write_text(
+        "hw.device.name=pixel_8\nimage.sysdir=system-images/android-34/google_apis/x86_64/\n",
+        encoding="utf-8",
+    )
+
+    meta_unnum = android_mod._read_avd_metadata_from_disk(
+        "pixel-unnumbered",
+        env={"ANDROID_AVD_HOME": str(avd_home)},
+        sdk_roots=(sdk,),
+    )
+    assert meta_unnum.has_config_sysdir is False
+    assert meta_unnum.has_verified_boot_files is False
+    assert meta_unnum.selected_sdk_root is None
+
+    driver = AndroidDriver(
+        paths=paths,
+        sdk_root=sdk,
+        kvm_device=kvm_dev,
+        boot_timeout=10.0,
+        poll_interval=0.05,
+    )
+
+    manifest_unnum = driver.probe_capabilities()
+    assert manifest_unnum.status is NodeStatus.DEGRADED
+    assert manifest_unnum.supported_steps == ()
+    assert manifest_unnum.supported_runtimes == ()
+
+    ensure_unnum = driver.ensure_device(
+        DeviceSpec(
+            name="pixel-unnumbered",
+            platform="android",
+            preset="pixel_8",
+            runtime="android-34",
+        )
+    )
+    assert ensure_unnum.ok is False
+    assert ensure_unnum.data["conflict_field"] == "image.sysdir"
+    assert ensure_unnum.data["missing_config_sysdir"] is True
+
+    boot_unnum = driver.boot_device("pixel-unnumbered")
+    assert boot_unnum.ok is False
+    assert boot_unnum.data["did_transition"] is False
+    assert boot_unnum.data["conflict_field"] == "image.sysdir"
+    assert boot_unnum.data["missing_config_sysdir"] is True
+    assert not launch_env_file.exists()
+
+    # Inverse control: numbered image.sysdir.1 qualifies across probe, ensure, and boot
+    (avd_dir / "config.ini").write_text(
+        "hw.device.name=pixel_8\nimage.sysdir.1=system-images/android-34/google_apis/x86_64/\n",
+        encoding="utf-8",
+    )
+    meta_num = android_mod._read_avd_metadata_from_disk(
+        "pixel-unnumbered",
+        env={"ANDROID_AVD_HOME": str(avd_home)},
+        sdk_roots=(sdk,),
+    )
+    assert meta_num.has_config_sysdir is True
+    assert meta_num.has_verified_boot_files is True
+    assert meta_num.selected_sdk_root == sdk
+
+    manifest_num = driver.probe_capabilities()
+    assert manifest_num.status is NodeStatus.READY
+    assert StepKind.BOOT in manifest_num.supported_steps
+    assert manifest_num.supported_runtimes == (
+        "android-34",
+        "system-images;android-34;google_apis;x86_64",
+    )
+
+    ensure_num = driver.ensure_device(
+        DeviceSpec(
+            name="pixel-unnumbered",
+            platform="android",
+            preset="pixel_8",
+            runtime="android-34",
+        )
+    )
+    assert ensure_num.ok is True, ensure_num.detail
+    assert ensure_num.data["sdk_root"] == str(sdk)
+
+    boot_num = driver.boot_device("pixel-unnumbered")
+    pid = boot_num.data.get("pid")
+    try:
+        assert boot_num.ok is True, boot_num.detail
+        assert boot_num.data["sdk_root"] == str(sdk)
+    finally:
+        if isinstance(pid, int):
+            with contextlib.suppress(OSError):
+                os.killpg(pid, signal.SIGKILL)
+
+
+def test_empty_configured_image_sysdir_rejected_by_probe_ensure_and_cold_boot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Empty configured image.sysdir.1 must fail probe, ensure, and cold boot; complete succeeds."""
+    paths = SimboxPaths(home=tmp_path / "simbox")
+    kvm_dev = tmp_path / "kvm"
+    kvm_dev.touch()
+    avd_home = tmp_path / "avd-home"
+    avd_home.mkdir()
+    monkeypatch.setenv("ANDROID_AVD_HOME", str(avd_home))
+
+    launch_env_file = tmp_path / "launch_env.json"
+    sdk = tmp_path / "sdk"
+    _make_sdk_layout(
+        sdk,
+        with_avdmanager=False,
+        emulator_script=f"""
+            import json, os, pathlib, sys, time
+            if "-accel-check" in sys.argv:
+                print("accel:\\n0\\nKVM (version 12) is installed and usable.\\naccel")
+                sys.exit(0)
+            if "-list-avds" in sys.argv:
+                print("pixel-empty-dir")
+                sys.exit(0)
+            tmp_env = pathlib.Path({str(launch_env_file)!r} + f".{{os.getpid()}}.tmp")
+            tmp_env.write_text(
+                json.dumps({{"android_home": os.environ.get("ANDROID_HOME")}}),
+                encoding="utf-8",
+            )
+            os.replace(tmp_env, {str(launch_env_file)!r})
+            time.sleep(30.0)
+        """,
+        adb_script=f"""
+            import pathlib, sys
+            args = sys.argv[1:]
+            booted = pathlib.Path({str(launch_env_file)!r}).exists()
+            if args == ["devices", "-l"]:
+                print("List of devices attached")
+                if booted:
+                    print("emulator-5554          device transport_id:1")
+                sys.exit(0)
+            if args == ["-s", "emulator-5554", "emu", "avd", "name"]:
+                print("pixel-empty-dir\\nOK")
+                sys.exit(0)
+            if args == ["-s", "emulator-5554", "shell", "getprop", "sys.boot_completed"]:
+                print("1")
+                sys.exit(0)
+            sys.exit(1)
+        """,
+        system_images=(),
+    )
+    empty_api34 = sdk / "system-images" / "android-34" / "google_apis" / "x86_64"
+    empty_api34.mkdir(parents=True)
+
+    (avd_home / "pixel-empty-dir.ini").write_text("target=android-34\n", encoding="utf-8")
+    avd_dir = avd_home / "pixel-empty-dir.avd"
+    avd_dir.mkdir()
+    (avd_dir / "config.ini").write_text(
+        "hw.device.name=pixel_8\nimage.sysdir.1=system-images/android-34/google_apis/x86_64/\n",
+        encoding="utf-8",
+    )
+
+    driver = AndroidDriver(
+        paths=paths,
+        sdk_root=sdk,
+        kvm_device=kvm_dev,
+        boot_timeout=10.0,
+        poll_interval=0.05,
+    )
+
+    # 1. Empty directory -> probe DEGRADED/no BOOT, runtime mismatch preserved, ensure & boot refuse
+    manifest_empty = driver.probe_capabilities()
+    assert manifest_empty.status is NodeStatus.DEGRADED
+    assert manifest_empty.supported_steps == ()
+    assert manifest_empty.supported_runtimes == ()
+
+    ensure_mismatch = driver.ensure_device(
+        DeviceSpec(
+            name="pixel-empty-dir",
+            platform="android",
+            preset="pixel_8",
+            runtime="android-35",
+        )
+    )
+    assert ensure_mismatch.ok is False
+    assert ensure_mismatch.data["conflict_field"] == "runtime"
+    assert ensure_mismatch.data["actual_runtime"] == "android-34"
+
+    ensure_empty = driver.ensure_device(
+        DeviceSpec(
+            name="pixel-empty-dir",
+            platform="android",
+            preset="pixel_8",
+            runtime="android-34",
+        )
+    )
+    assert ensure_empty.ok is False
+    assert ensure_empty.data["conflict"] is True
+    assert ensure_empty.data["conflict_field"] == "boot_files"
+    assert ensure_empty.data["missing_config_sysdir"] is False
+
+    boot_empty = driver.boot_device("pixel-empty-dir")
+    assert boot_empty.ok is False
+    assert boot_empty.data["did_transition"] is False
+    assert boot_empty.data["conflict_field"] == "boot_files"
+    assert not launch_env_file.exists()
+
+    # 2. Inverse control: populating boot files makes probe, ensure, and boot all succeed
+    (empty_api34 / "system.img").write_bytes(b"api34-system")
+    (empty_api34 / "ramdisk.img").write_bytes(b"api34-ramdisk")
+    (empty_api34 / "kernel-ranchu").write_bytes(b"api34-kernel")
+
+    manifest_ok = driver.probe_capabilities()
+    assert manifest_ok.status is NodeStatus.READY
+    assert StepKind.BOOT in manifest_ok.supported_steps
+    assert manifest_ok.supported_runtimes == (
+        "android-34",
+        "system-images;android-34;google_apis;x86_64",
+    )
+
+    ensure_ok = driver.ensure_device(
+        DeviceSpec(
+            name="pixel-empty-dir",
+            platform="android",
+            preset="pixel_8",
+            runtime="android-34",
+        )
+    )
+    assert ensure_ok.ok is True, ensure_ok.detail
+
+    boot_ok = driver.boot_device("pixel-empty-dir")
+    pid = boot_ok.data.get("pid")
+    try:
+        assert boot_ok.ok is True, boot_ok.detail
+        assert boot_ok.data["did_transition"] is True
+    finally:
+        if isinstance(pid, int):
+            with contextlib.suppress(OSError):
+                os.killpg(pid, signal.SIGKILL)
+
+
+def test_direct_cold_boot_rejects_incompatible_host_abi_and_preserves_attached_and_compatible(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reject incompatible host ABI before cold-boot Popen; keep attached & compatible paths."""
+    paths = SimboxPaths(home=tmp_path / "simbox")
+    avd_home = tmp_path / "avd-home"
+    avd_home.mkdir()
+    monkeypatch.setenv("ANDROID_AVD_HOME", str(avd_home))
+
+    attached_flag = tmp_path / "arm_attached.flag"
+    spawned_flag = tmp_path / "emu_spawned.json"
+
+    sdk = tmp_path / "sdk"
+    _make_sdk_layout(
+        sdk,
+        with_avdmanager=False,
+        emulator_script=f"""
+            import json, os, pathlib, sys, time
+            if "-list-avds" in sys.argv:
+                print("legacy-arm")
+                print("pixel-x86")
+                sys.exit(0)
+            avd = sys.argv[sys.argv.index("-avd") + 1]
+            tmp_f = pathlib.Path({str(spawned_flag)!r} + f".{{os.getpid()}}.tmp")
+            tmp_f.write_text(json.dumps({{"avd": avd}}), encoding="utf-8")
+            os.replace(tmp_f, {str(spawned_flag)!r})
+            time.sleep(30.0)
+        """,
+        adb_script=f"""
+            import json, pathlib, sys
+            args = sys.argv[1:]
+            attached_arm = pathlib.Path({str(attached_flag)!r}).exists()
+            spawned = pathlib.Path({str(spawned_flag)!r}).exists()
+            if args == ["devices", "-l"]:
+                print("List of devices attached")
+                if attached_arm or spawned:
+                    print("emulator-5554          device transport_id:1")
+                sys.exit(0)
+            if args == ["-s", "emulator-5554", "emu", "avd", "name"]:
+                if attached_arm:
+                    print("legacy-arm\\nOK")
+                else:
+                    meta = json.loads(pathlib.Path({str(spawned_flag)!r}).read_text())
+                    print(meta["avd"] + "\\nOK")
+                sys.exit(0)
+            if args == ["-s", "emulator-5554", "shell", "getprop", "sys.boot_completed"]:
+                print("1")
+                sys.exit(0)
+            sys.exit(1)
+        """,
+        system_images=(
+            ("android-35", "google_apis", "arm64-v8a"),
+            ("android-35", "google_apis", "x86_64"),
+        ),
+    )
+
+    for avd_name, abi in (("legacy-arm", "arm64-v8a"), ("pixel-x86", "x86_64")):
+        (avd_home / f"{avd_name}.ini").write_text("target=android-35\n", encoding="utf-8")
+        d = avd_home / f"{avd_name}.avd"
+        d.mkdir()
+        (d / "config.ini").write_text(
+            f"hw.device.name=pixel_8\nimage.sysdir.1=system-images/android-35/google_apis/{abi}/\n",
+            encoding="utf-8",
+        )
+
+    driver = AndroidDriver(paths=paths, sdk_root=sdk, boot_timeout=10.0, poll_interval=0.05)
+
+    # 1. Cold boot of stopped arm64-v8a AVD on x86_64 host is refused BEFORE Popen
+    cold_arm = driver.boot_device("legacy-arm")
+    assert cold_arm.ok is False
+    assert cold_arm.data["did_transition"] is False
+    assert cold_arm.data["partial_boot"] is False
+    assert cold_arm.data["conflict_field"] == "abi"
+    assert "arm64-v8a" in cold_arm.detail
+    assert not spawned_flag.exists()
+
+    # 2. Already attached AVD still takes the no-spawn already_running path cleanly
+    attached_flag.write_text("1", encoding="utf-8")
+    live_arm = driver.boot_device("legacy-arm")
+    assert live_arm.ok is True, live_arm.detail
+    assert live_arm.data["lifecycle_transition"] == "already_running"
+    assert live_arm.data["did_transition"] is False
+    assert not spawned_flag.exists()
+    attached_flag.unlink()
+
+    # 3. Complete compatible x86_64 AVD boots cleanly
+    boot_x86 = driver.boot_device("pixel-x86")
+    pid = boot_x86.data.get("pid")
+    try:
+        assert boot_x86.ok is True, boot_x86.detail
+        assert boot_x86.data["lifecycle_transition"] == "started"
+        assert boot_x86.data["did_transition"] is True
+        assert spawned_flag.exists()
+    finally:
+        if isinstance(pid, int):
+            with contextlib.suppress(OSError):
+                os.killpg(pid, signal.SIGKILL)
+
+
+def test_boot_device_operation_scoped_ledgers_isolate_concurrent_exceptions_and_results(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Scope transition snapshots per operation on exceptions and results."""
+    paths = SimboxPaths(home=tmp_path / "simbox")
+    avd_home = tmp_path / "avd-home"
+    avd_home.mkdir()
+    monkeypatch.setenv("ANDROID_AVD_HOME", str(avd_home))
+
+    launch_b = tmp_path / "launch_b.json"
+    sdk = tmp_path / "sdk"
+    _make_sdk_layout(
+        sdk,
+        emulator_script=f"""
+            import json, os, pathlib, sys, time
+            if "-list-avds" in sys.argv:
+                print("pixel-a")
+                print("pixel-b")
+                sys.exit(0)
+            tmp_f = pathlib.Path({str(launch_b)!r} + f".{{os.getpid()}}.tmp")
+            tmp_f.write_text(json.dumps({{"pid": os.getpid()}}), encoding="utf-8")
+            os.replace(tmp_f, {str(launch_b)!r})
+            time.sleep(30.0)
+        """,
+        adb_script=f"""
+            import pathlib, sys
+            args = sys.argv[1:]
+            booted = pathlib.Path({str(launch_b)!r}).exists()
+            if args == ["devices", "-l"]:
+                print("List of devices attached")
+                if booted:
+                    print("emulator-5554          device transport_id:1")
+                sys.exit(0)
+            if args == ["-s", "emulator-5554", "emu", "avd", "name"]:
+                print("pixel-b\\nOK")
+                sys.exit(0)
+            if args == ["-s", "emulator-5554", "shell", "getprop", "sys.boot_completed"]:
+                print("1")
+                sys.exit(0)
+            sys.exit(1)
+        """,
+        system_images=(("android-35", "google_apis", "x86_64"),),
+    )
+
+    for avd_name in ("pixel-a", "pixel-b"):
+        (avd_home / f"{avd_name}.ini").write_text("target=android-35\n", encoding="utf-8")
+        d = avd_home / f"{avd_name}.avd"
+        d.mkdir()
+        (d / "config.ini").write_text(
+            "hw.device.name=pixel_8\nimage.sysdir.1=system-images/android-35/google_apis/x86_64/\n",
+            encoding="utf-8",
+        )
+
+    driver = AndroidDriver(paths=paths, sdk_root=sdk, boot_timeout=10.0, poll_interval=0.05)
+
+    # 1. Validation exception before spawn carries operation-scoped snapshot (did_transition=False)
+    val_exc: FabricError | None = None
+    try:
+        driver.boot_device("pixel-a", gpu_mode="bogus-gpu")
+    except FabricError as exc:
+        val_exc = exc
+    assert val_exc is not None
+    assert isinstance(getattr(val_exc, "boot_op_id", None), str)
+    val_snap = getattr(val_exc, "boot_transition", None)
+    assert isinstance(val_snap, dict)
+    assert val_snap["device"] == "pixel-a"
+    assert val_snap["did_transition"] is False
+
+    # 2. Boot A raises an unexpected pre-spawn RuntimeError
+    real_list_avds = driver._list_avds
+    fail_once = [True]
+
+    def _boom_for_a(*args: Any, **kwargs: Any) -> list[str]:
+        if fail_once[0]:
+            fail_once[0] = False
+            raise RuntimeError("injected pre-spawn failure for pixel-a")
+        return real_list_avds(*args, **kwargs)
+
+    monkeypatch.setattr(driver, "_list_avds", _boom_for_a)
+    exc_a: RuntimeError | None = None
+    try:
+        driver.boot_device("pixel-a")
+    except RuntimeError as exc:
+        exc_a = exc
+    assert exc_a is not None
+    op_a = getattr(exc_a, "boot_op_id", None)
+    assert isinstance(op_a, str) and op_a
+    snap_a = getattr(exc_a, "boot_transition", None)
+    assert isinstance(snap_a, dict)
+    assert snap_a["device"] == "pixel-a"
+    assert snap_a["did_transition"] is False
+
+    # 3. Boot B succeeds on pixel-b and writes did_transition=True into shared last_boot_transition
+    res_b = driver.boot_device("pixel-b")
+    pid_b = res_b.data.get("pid")
+    try:
+        assert res_b.ok is True, res_b.detail
+        op_b = res_b.data["boot_op_id"]
+        assert isinstance(op_b, str) and op_b != op_a
+        assert res_b.data["boot_transition"]["device"] == "pixel-b"
+        assert res_b.data["boot_transition"]["did_transition"] is True
+        assert driver.last_boot_transition is not None
+        assert driver.last_boot_transition["device"] == "pixel-b"
+        assert driver.last_boot_transition["did_transition"] is True
+
+        # Scoped lookup keeps A and B completely isolated
+        rec_a = driver.get_boot_transition(op_a)
+        rec_b = driver.get_boot_transition(op_b)
+        assert rec_a is not None and rec_a["did_transition"] is False
+        assert rec_b is not None and rec_b["did_transition"] is True
+
+        # Reconciliation for Boot A's exceptions MUST NOT borrow Boot B's did_transition=True!
+        assert reconcile_boot_ownership(
+            driver, boot_res=None, boot_exc=exc_a, created_by_ensure=False
+        ) == (False, False, False, False)
+        assert reconcile_boot_ownership(
+            driver, boot_res=None, boot_exc=val_exc, created_by_ensure=False
+        ) == (False, False, False, False)
+        # Reconciliation for Boot B claims ownership cleanly
+        assert reconcile_boot_ownership(
+            driver, boot_res=res_b, boot_exc=None, created_by_ensure=False
+        ) == (True, False, False, False)
+    finally:
+        if isinstance(pid_b, int):
+            with contextlib.suppress(OSError):
+                os.killpg(pid_b, signal.SIGKILL)

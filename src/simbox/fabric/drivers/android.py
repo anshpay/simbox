@@ -20,6 +20,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -164,6 +165,7 @@ _AVD_DUPLICATE_MARKERS: tuple[str, ...] = (
 _AVD_CREATE_LOCK_FILENAME = "avd-create.lock"
 _AVD_META_DIRNAME = "avd-meta"
 _MAX_AVD_META_BYTES = 16 * 1024
+_MAX_TRACKED_BOOT_OPS = 128
 _MAX_RUNTIME_TOKEN_LEN = 128
 _MAX_CONSOLE_RESPONSE_BYTES = 16 * 1024
 _MAX_CONSOLE_AUTH_TOKEN_BYTES = 4096
@@ -1289,15 +1291,12 @@ def _parse_avd_ini_lines(raw: str) -> dict[str, str]:
 
 
 def _sysdir_key_sort_rank(key_l: str) -> tuple[int, int, str] | None:
-    """Return emulator search-order rank for ``image.sysdir.<N>`` or ``image.sysdir``."""
+    """Return emulator search-order rank for numbered ``image.sysdir.<N>`` keys."""
     match = _SYSDIR_KEY_INDEX_RE.match(key_l)
     if match is not None:
         idx = int(match.group(1))
         if 1 <= idx <= _MAX_SYSDIR_INDEX:
             return (0, idx, key_l)
-        return None
-    if key_l == "image.sysdir":
-        return (1, 0, key_l)
     return None
 
 
@@ -1793,8 +1792,22 @@ def _read_avd_metadata_from_disk(
 def _avd_bootability_failure_reason(
     avd_name: str,
     meta: _AvdDiskMetadata,
+    *,
+    host_arch: str | None = None,
 ) -> tuple[str, str] | None:
     """Return ``(conflict_field, detail)`` when disk metadata proves an AVD cannot boot."""
+    if host_arch is not None and meta.package_id is not None:
+        parsed_pkg = _parse_system_image_package_id(meta.package_id)
+        if parsed_pkg is not None:
+            _api_tok, pkg_major, _pkg_minor, _tag_s, pkg_abi = parsed_pkg
+            if not _is_abi_compatible_with_host(pkg_abi, host_arch, api_level=pkg_major):
+                return (
+                    "abi",
+                    (
+                        f"Android AVD {avd_name!r} uses system image {meta.package_id!r} "
+                        f"(ABI {pkg_abi!r}), which cannot run on host architecture {host_arch!r}."
+                    ),
+                )
     if meta.runtime_unverified:
         return (
             "runtime",
@@ -1807,8 +1820,8 @@ def _avd_bootability_failure_reason(
         return (
             "image.sysdir",
             (
-                f"Android AVD {avd_name!r} config.ini is missing image.sysdir entries "
-                "(only pointer INI metadata was found) and cannot boot without a "
+                f"Android AVD {avd_name!r} config.ini is missing numbered image.sysdir.<N> "
+                "entries (only pointer INI metadata was found) and cannot boot without a "
                 "system image search path."
             ),
         )
@@ -1816,8 +1829,17 @@ def _avd_bootability_failure_reason(
         return (
             "image.sysdir",
             (
-                f"Android AVD {avd_name!r} is missing config.ini with image.sysdir entries "
-                "(only pointer INI metadata was found) and cannot boot."
+                f"Android AVD {avd_name!r} is missing config.ini with numbered image.sysdir.<N> "
+                "entries (only pointer INI metadata was found) and cannot boot."
+            ),
+        )
+    if (meta.has_config_ini or meta.has_pointer_ini) and not meta.has_verified_boot_files:
+        return (
+            "boot_files",
+            (
+                f"Android AVD {avd_name!r} configured image.sysdir.<N> paths contain no "
+                "verified bootable image files (system.img, ramdisk.img, and kernel) and "
+                "cannot boot."
             ),
         )
     return None
@@ -2345,6 +2367,9 @@ class AndroidDriver:
         self._env_overrides = clean_env
         self._boot_transition_lock = threading.Lock()
         self._last_boot_transition: dict[str, Any] | None = None
+        self._last_boot_op_id: str | None = None
+        self._active_boot_transitions: dict[str, dict[str, Any]] = {}
+        self._completed_boot_transitions: dict[str, dict[str, Any]] = {}
 
     @property
     def backend(self) -> BackendKind:
@@ -2372,26 +2397,83 @@ class AndroidDriver:
                 f"last_boot_transition must be a dict or None, got {type(value).__name__}"
             )
         with self._boot_transition_lock:
+            self._last_boot_op_id = None
             self._last_boot_transition = dict(value) if value is not None else None
 
-    def _reset_boot_transition(self, device: object) -> None:
+    def get_boot_transition(self, op_id: str | None = None) -> dict[str, Any] | None:
+        """Return the operation-scoped boot transition record for ``op_id`` (or latest)."""
         with self._boot_transition_lock:
-            self._last_boot_transition = {
-                "device": device,
-                "prior_state": "unknown",
-                "did_transition": False,
-                "attempted": False,
-                "partial_boot": False,
-                "cleanup_attempted": False,
-                "cleanup_succeeded": None,
-                "serial": None,
-            }
+            if op_id is None:
+                return (
+                    dict(self._last_boot_transition)
+                    if self._last_boot_transition is not None
+                    else None
+                )
+            record = self._active_boot_transitions.get(op_id)
+            if record is None:
+                record = self._completed_boot_transitions.get(op_id)
+            return dict(record) if record is not None else None
 
-    def _update_boot_transition(self, **updates: Any) -> None:
+    def _begin_boot_transition(self, op_id: str, device: object) -> None:
+        record: dict[str, Any] = {
+            "op_id": op_id,
+            "device": device,
+            "prior_state": "unknown",
+            "did_transition": False,
+            "attempted": False,
+            "partial_boot": False,
+            "cleanup_attempted": False,
+            "cleanup_succeeded": None,
+            "serial": None,
+        }
         with self._boot_transition_lock:
-            if self._last_boot_transition is None:
-                self._last_boot_transition = {}
-            self._last_boot_transition.update(updates)
+            # Active records are never evicted while in flight; history caps apply only
+            # once an operation completes in `_finish_boot_transition`.
+            self._active_boot_transitions[op_id] = record
+            self._last_boot_op_id = op_id
+            self._last_boot_transition = record
+
+    def _update_boot_transition(self, op_id: str, **updates: Any) -> None:
+        """Update ONLY the operation-scoped transition record belonging to ``op_id``."""
+        with self._boot_transition_lock:
+            record = self._active_boot_transitions.get(op_id)
+            if record is None:
+                record = self._completed_boot_transitions.get(op_id)
+            if record is None:
+                return
+            record.update(updates)
+            if self._last_boot_op_id == op_id:
+                self._last_boot_transition = record
+
+    def _snapshot_boot_transition(self, op_id: str) -> dict[str, Any]:
+        with self._boot_transition_lock:
+            record = self._active_boot_transitions.get(op_id)
+            if record is None:
+                record = self._completed_boot_transitions.get(op_id)
+            return dict(record) if record is not None else {"op_id": op_id}
+
+    def _finish_boot_transition(self, op_id: str) -> dict[str, Any]:
+        """Move ``op_id`` from active tracking into bounded completed history."""
+        with self._boot_transition_lock:
+            record = self._active_boot_transitions.pop(op_id, None)
+            if record is None:
+                existing = self._completed_boot_transitions.get(op_id)
+                return dict(existing) if existing is not None else {"op_id": op_id}
+            self._completed_boot_transitions[op_id] = record
+            while len(self._completed_boot_transitions) > _MAX_TRACKED_BOOT_OPS:
+                oldest_key = next(iter(self._completed_boot_transitions))
+                if oldest_key == op_id:
+                    break
+                self._completed_boot_transitions.pop(oldest_key, None)
+            if self._last_boot_op_id == op_id:
+                self._last_boot_transition = record
+            return dict(record)
+
+    def _attach_exception_boot_context(self, exc: BaseException, op_id: str) -> None:
+        snapshot = self._finish_boot_transition(op_id)
+        with contextlib.suppress(AttributeError, TypeError):
+            object.__setattr__(exc, "boot_op_id", op_id)
+            object.__setattr__(exc, "boot_transition", snapshot)
 
     def _duration_ms(self, started: float) -> float:
         return round(max(0.0, (time.monotonic() - started) * 1000.0), 2)
@@ -2728,7 +2810,11 @@ class AndroidDriver:
             env=base_env,
             discovered_roots=tools.sdk_roots,
         )
-        failure = _avd_bootability_failure_reason(avd_name, meta)
+        failure = _avd_bootability_failure_reason(
+            avd_name,
+            meta,
+            host_arch=normalize_host_arch(),
+        )
         if failure is not None:
             return None, failure
         if meta.selected_sdk_root is not None:
@@ -4319,6 +4405,7 @@ class AndroidDriver:
         self,
         adb_bin: Path,
         *,
+        boot_op_id: str,
         clean_name: str,
         matches: list[_AdbDevice],
         wait_deadline: float,
@@ -4330,6 +4417,7 @@ class AndroidDriver:
         if len(matches) > 1:
             serials = ", ".join(m.serial for m in matches)
             self._update_boot_transition(
+                boot_op_id,
                 prior_state="running",
                 did_transition=False,
                 attempted=False,
@@ -4373,6 +4461,7 @@ class AndroidDriver:
                     f"ADB state {pre_entry.adb_state!r}"
                 )
             self._update_boot_transition(
+                boot_op_id,
                 prior_state=bad_state,
                 did_transition=False,
                 attempted=False,
@@ -4401,6 +4490,7 @@ class AndroidDriver:
 
         expected_tid = pre_entry.properties.get("transport_id")
         self._update_boot_transition(
+            boot_op_id,
             prior_state="running",
             did_transition=False,
             attempted=False,
@@ -4589,18 +4679,41 @@ class AndroidDriver:
         quick_boot: bool = True,
     ) -> DriverActionResult:
         """Boot an Android AVD headless, verify ``sys.boot_completed == 1``, or roll back."""
-        self._reset_boot_transition(device_name)
-        clean_name = validate_driver_device_name(device_name)
-        self._update_boot_transition(device=clean_name)
-        clean_preset = validate_driver_preset(preset) if preset is not None else None
-        if not isinstance(dry_run, bool):
-            raise FabricError(f"dry_run must be a bool, got {type(dry_run).__name__}")
-        if not isinstance(quick_boot, bool):
-            raise FabricError(f"quick_boot must be a bool, got {type(quick_boot).__name__}")
-        clean_gpu_mode = _validate_android_gpu_mode(gpu_mode) if gpu_mode is not None else None
+        boot_op_id = uuid.uuid4().hex
+        self._begin_boot_transition(boot_op_id, device_name)
+        try:
+            clean_name = validate_driver_device_name(device_name)
+            self._update_boot_transition(boot_op_id, device=clean_name)
+            clean_preset = validate_driver_preset(preset) if preset is not None else None
+            if not isinstance(dry_run, bool):
+                raise FabricError(f"dry_run must be a bool, got {type(dry_run).__name__}")
+            if not isinstance(quick_boot, bool):
+                raise FabricError(f"quick_boot must be a bool, got {type(quick_boot).__name__}")
+            clean_gpu_mode = _validate_android_gpu_mode(gpu_mode) if gpu_mode is not None else None
+        except BaseException as exc:
+            self._attach_exception_boot_context(exc, boot_op_id)
+            raise
+
+        def _finalize_boot_result(result: DriverActionResult) -> DriverActionResult:
+            snapshot = self._finish_boot_transition(boot_op_id)
+            data = dict(result.data)
+            data["boot_op_id"] = boot_op_id
+            data["boot_transition"] = snapshot
+            return DriverActionResult(
+                ok=result.ok,
+                backend=result.backend,
+                node_id=result.node_id,
+                action=result.action,
+                device=result.device,
+                detail=result.detail,
+                duration_ms=result.duration_ms,
+                artifacts=result.artifacts,
+                data=data,
+            )
 
         started = time.monotonic()
         if dry_run:
+            snapshot = self._finish_boot_transition(boot_op_id)
             self.last_boot_transition = None
             return DriverActionResult(
                 ok=True,
@@ -4618,6 +4731,8 @@ class AndroidDriver:
                     "quick_boot": quick_boot,
                     "lifecycle_transition": "noop",
                     "prior_state": "unknown",
+                    "boot_op_id": boot_op_id,
+                    "boot_transition": snapshot,
                 },
             )
 
@@ -4628,6 +4743,7 @@ class AndroidDriver:
 
         def _cleanup_spawned() -> bool:
             self._update_boot_transition(
+                boot_op_id,
                 did_transition=True,
                 partial_boot=True,
                 cleanup_attempted=True,
@@ -4636,7 +4752,7 @@ class AndroidDriver:
             cleaned = True
             if spawned_proc is not None:
                 cleaned = _terminate_process_group(spawned_proc)
-            self._update_boot_transition(cleanup_succeeded=cleaned)
+            self._update_boot_transition(boot_op_id, cleanup_succeeded=cleaned)
             return cleaned
 
         try:
@@ -4664,13 +4780,16 @@ class AndroidDriver:
 
             existing_matches = by_avd.get(clean_name, [])
             if existing_matches:
-                return self._handle_preexisting_boot_matches(
-                    adb_bin,
-                    clean_name=clean_name,
-                    matches=existing_matches,
-                    wait_deadline=time.monotonic() + self._boot_timeout,
-                    started=started,
-                    primary_sdk_root=primary_sdk_root,
+                return _finalize_boot_result(
+                    self._handle_preexisting_boot_matches(
+                        adb_bin,
+                        boot_op_id=boot_op_id,
+                        clean_name=clean_name,
+                        matches=existing_matches,
+                        wait_deadline=time.monotonic() + self._boot_timeout,
+                        started=started,
+                        primary_sdk_root=primary_sdk_root,
+                    )
                 )
 
             # 2. Verify AVD exists before launching.
@@ -4678,33 +4797,36 @@ class AndroidDriver:
             if clean_name not in avds:
                 prior_state = "absent"
                 self._update_boot_transition(
+                    boot_op_id,
                     prior_state="absent",
                     did_transition=False,
                     attempted=False,
                     partial_boot=False,
                 )
-                return DriverActionResult(
-                    ok=False,
-                    backend=self.backend,
-                    node_id=self._node_id,
-                    action="boot-device",
-                    device=clean_name,
-                    detail=(
-                        f"Android AVD {clean_name!r} was not found in 'emulator -list-avds'. "
-                        "Create it first via ensure_device() or avdmanager."
-                    ),
-                    duration_ms=self._duration_ms(started),
-                    data={
-                        "device_id": clean_name,
-                        "prior_state": "absent",
-                        "lifecycle_transition": "noop",
-                        "partial_boot": False,
-                        "did_transition": False,
-                    },
+                return _finalize_boot_result(
+                    DriverActionResult(
+                        ok=False,
+                        backend=self.backend,
+                        node_id=self._node_id,
+                        action="boot-device",
+                        device=clean_name,
+                        detail=(
+                            f"Android AVD {clean_name!r} was not found in 'emulator -list-avds'. "
+                            "Create it first via ensure_device() or avdmanager."
+                        ),
+                        duration_ms=self._duration_ms(started),
+                        data={
+                            "device_id": clean_name,
+                            "prior_state": "absent",
+                            "lifecycle_transition": "noop",
+                            "partial_boot": False,
+                            "did_transition": False,
+                        },
+                    )
                 )
 
             prior_state = "stopped"
-            self._update_boot_transition(prior_state="stopped")
+            self._update_boot_transition(boot_op_id, prior_state="stopped")
 
             # 3. Verify bootability metadata and resolve image SDK root before spawning emulator.
             base_env = self._build_env(sdk_root=primary_sdk_root)
@@ -4714,28 +4836,31 @@ class AndroidDriver:
             if boot_failure is not None:
                 failure_field, failure_detail = boot_failure
                 self._update_boot_transition(
+                    boot_op_id,
                     prior_state="stopped",
                     did_transition=False,
                     attempted=False,
                     partial_boot=False,
                 )
-                return DriverActionResult(
-                    ok=False,
-                    backend=self.backend,
-                    node_id=self._node_id,
-                    action="boot-device",
-                    device=clean_name,
-                    detail=failure_detail,
-                    duration_ms=self._duration_ms(started),
-                    data={
-                        "device_id": clean_name,
-                        "prior_state": "stopped",
-                        "lifecycle_transition": "noop",
-                        "partial_boot": False,
-                        "did_transition": False,
-                        "conflict_field": failure_field,
-                        "missing_config_sysdir": failure_field == "image.sysdir",
-                    },
+                return _finalize_boot_result(
+                    DriverActionResult(
+                        ok=False,
+                        backend=self.backend,
+                        node_id=self._node_id,
+                        action="boot-device",
+                        device=clean_name,
+                        detail=failure_detail,
+                        duration_ms=self._duration_ms(started),
+                        data={
+                            "device_id": clean_name,
+                            "prior_state": "stopped",
+                            "lifecycle_transition": "noop",
+                            "partial_boot": False,
+                            "did_transition": False,
+                            "conflict_field": failure_field,
+                            "missing_config_sysdir": failure_field == "image.sysdir",
+                        },
+                    )
                 )
 
             effective_gpu_mode = self._resolve_gpu_mode_for_boot(clean_gpu_mode)
@@ -4765,7 +4890,7 @@ class AndroidDriver:
             )
             log_fd = _open_private_log_fd(log_path)
             try:
-                self._update_boot_transition(attempted=True)
+                self._update_boot_transition(boot_op_id, attempted=True)
                 spawned_proc = subprocess.Popen(
                     launch_cmd,
                     stdin=subprocess.DEVNULL,
@@ -4774,7 +4899,7 @@ class AndroidDriver:
                     env=env,
                     start_new_session=True,
                 )
-                self._update_boot_transition(did_transition=True)
+                self._update_boot_transition(boot_op_id, did_transition=True)
             finally:
                 with contextlib.suppress(OSError):
                     os.close(log_fd)
@@ -4802,14 +4927,17 @@ class AndroidDriver:
                         )
                         if pre_post_matches:
                             spawned_proc = None
-                            return self._handle_preexisting_boot_matches(
-                                adb_bin,
-                                clean_name=clean_name,
-                                matches=pre_post_matches,
-                                wait_deadline=boot_deadline,
-                                started=started,
-                                primary_sdk_root=primary_sdk_root,
-                                redundant_cleaned=True,
+                            return _finalize_boot_result(
+                                self._handle_preexisting_boot_matches(
+                                    adb_bin,
+                                    boot_op_id=boot_op_id,
+                                    clean_name=clean_name,
+                                    matches=pre_post_matches,
+                                    wait_deadline=boot_deadline,
+                                    started=started,
+                                    primary_sdk_root=primary_sdk_root,
+                                    redundant_cleaned=True,
+                                )
                             )
                         if recheck_timed_out:
                             timed_out = True
@@ -4888,14 +5016,17 @@ class AndroidDriver:
                     # clean_name: terminate our redundant duplicate spawn and preserve ownership.
                     redundant_cleaned = _terminate_process_group(spawned_proc)
                     spawned_proc = None
-                    return self._handle_preexisting_boot_matches(
-                        adb_bin,
-                        clean_name=clean_name,
-                        matches=pre_matches,
-                        wait_deadline=boot_deadline,
-                        started=started,
-                        primary_sdk_root=primary_sdk_root,
-                        redundant_cleaned=redundant_cleaned,
+                    return _finalize_boot_result(
+                        self._handle_preexisting_boot_matches(
+                            adb_bin,
+                            boot_op_id=boot_op_id,
+                            clean_name=clean_name,
+                            matches=pre_matches,
+                            wait_deadline=boot_deadline,
+                            started=started,
+                            primary_sdk_root=primary_sdk_root,
+                            redundant_cleaned=redundant_cleaned,
+                        )
                     )
                 if confirm_retryable:
                     rem_sleep = boot_deadline - time.monotonic()
@@ -4926,7 +5057,7 @@ class AndroidDriver:
                     live_entry = new_matches[0]
                     matched_serial = live_entry.serial
                     matched_tid = live_entry.properties.get("transport_id")
-                    self._update_boot_transition(serial=matched_serial)
+                    self._update_boot_transition(boot_op_id, serial=matched_serial)
                     if live_entry.adb_state == "device":
                         try:
                             boot_done = self._is_boot_completed(
@@ -4972,6 +5103,7 @@ class AndroidDriver:
                                 and spawned_proc.poll() is None
                             ):
                                 self._update_boot_transition(
+                                    boot_op_id,
                                     prior_state="stopped",
                                     did_transition=True,
                                     partial_boot=False,
@@ -4994,15 +5126,18 @@ class AndroidDriver:
                                 }
                                 if boot_sdk_root is not None:
                                     boot_data["sdk_root"] = str(boot_sdk_root)
-                                return DriverActionResult(
-                                    ok=True,
-                                    backend=self.backend,
-                                    node_id=self._node_id,
-                                    action="boot-device",
-                                    device=clean_name,
-                                    detail=f"Booted Android AVD {clean_name!r} ({matched_serial})",
-                                    duration_ms=self._duration_ms(started),
-                                    data=boot_data,
+                                detail_msg = f"Booted Android AVD {clean_name!r} ({matched_serial})"
+                                return _finalize_boot_result(
+                                    DriverActionResult(
+                                        ok=True,
+                                        backend=self.backend,
+                                        node_id=self._node_id,
+                                        action="boot-device",
+                                        device=clean_name,
+                                        detail=detail_msg,
+                                        duration_ms=self._duration_ms(started),
+                                        data=boot_data,
+                                    )
                                 )
 
                 rem_sleep = boot_deadline - time.monotonic()
@@ -5016,33 +5151,65 @@ class AndroidDriver:
                 time.sleep(min(self._poll_interval, rem_sleep))
 
             cleanup_ok = _cleanup_spawned()
-            return DriverActionResult(
-                ok=False,
-                backend=self.backend,
-                node_id=self._node_id,
-                action="boot-device",
-                device=clean_name,
-                detail=sanitize_detail(failure_reason or f"Failed to boot AVD {clean_name!r}"),
-                duration_ms=self._duration_ms(started),
-                data={
-                    "device_id": clean_name,
-                    "serial": matched_serial,
-                    "prior_state": "stopped",
-                    "lifecycle_transition": "partial_boot",
-                    "partial_boot": True,
-                    "did_transition": True,
-                    "cleanup_attempted": True,
-                    "cleanup_succeeded": cleanup_ok,
-                    "timed_out": timed_out,
-                    "gpu_mode": effective_gpu_mode,
-                    "quick_boot": quick_boot,
-                    "log_path": str(log_path),
-                },
+            return _finalize_boot_result(
+                DriverActionResult(
+                    ok=False,
+                    backend=self.backend,
+                    node_id=self._node_id,
+                    action="boot-device",
+                    device=clean_name,
+                    detail=sanitize_detail(failure_reason or f"Failed to boot AVD {clean_name!r}"),
+                    duration_ms=self._duration_ms(started),
+                    data={
+                        "device_id": clean_name,
+                        "serial": matched_serial,
+                        "prior_state": "stopped",
+                        "lifecycle_transition": "partial_boot",
+                        "partial_boot": True,
+                        "did_transition": True,
+                        "cleanup_attempted": True,
+                        "cleanup_succeeded": cleanup_ok,
+                        "timed_out": timed_out,
+                        "gpu_mode": effective_gpu_mode,
+                        "quick_boot": quick_boot,
+                        "log_path": str(log_path),
+                    },
+                )
             )
         except (SimboxError, OSError) as exc:
             if spawned_proc is not None:
                 cleanup_ok = _cleanup_spawned()
-                return DriverActionResult(
+                return _finalize_boot_result(
+                    DriverActionResult(
+                        ok=False,
+                        backend=self.backend,
+                        node_id=self._node_id,
+                        action="boot-device",
+                        device=clean_name,
+                        detail=sanitize_detail(str(exc)),
+                        duration_ms=self._duration_ms(started),
+                        data={
+                            "device_id": clean_name,
+                            "serial": matched_serial,
+                            "error_type": type(exc).__name__,
+                            "prior_state": prior_state,
+                            "lifecycle_transition": "partial_boot",
+                            "partial_boot": True,
+                            "did_transition": True,
+                            "cleanup_attempted": True,
+                            "cleanup_succeeded": cleanup_ok,
+                            "log_path": str(log_path) if log_path is not None else None,
+                        },
+                    )
+                )
+            self._update_boot_transition(
+                boot_op_id,
+                prior_state=prior_state,
+                did_transition=False,
+                partial_boot=False,
+            )
+            return _finalize_boot_result(
+                DriverActionResult(
                     ok=False,
                     backend=self.backend,
                     node_id=self._node_id,
@@ -5052,42 +5219,18 @@ class AndroidDriver:
                     duration_ms=self._duration_ms(started),
                     data={
                         "device_id": clean_name,
-                        "serial": matched_serial,
                         "error_type": type(exc).__name__,
                         "prior_state": prior_state,
-                        "lifecycle_transition": "partial_boot",
-                        "partial_boot": True,
-                        "did_transition": True,
-                        "cleanup_attempted": True,
-                        "cleanup_succeeded": cleanup_ok,
-                        "log_path": str(log_path) if log_path is not None else None,
+                        "lifecycle_transition": "noop",
+                        "partial_boot": False,
+                        "did_transition": False,
                     },
                 )
-            self._update_boot_transition(
-                prior_state=prior_state,
-                did_transition=False,
-                partial_boot=False,
             )
-            return DriverActionResult(
-                ok=False,
-                backend=self.backend,
-                node_id=self._node_id,
-                action="boot-device",
-                device=clean_name,
-                detail=sanitize_detail(str(exc)),
-                duration_ms=self._duration_ms(started),
-                data={
-                    "device_id": clean_name,
-                    "error_type": type(exc).__name__,
-                    "prior_state": prior_state,
-                    "lifecycle_transition": "noop",
-                    "partial_boot": False,
-                    "did_transition": False,
-                },
-            )
-        except BaseException:
+        except BaseException as exc:
             if spawned_proc is not None:
                 _cleanup_spawned()
+            self._attach_exception_boot_context(exc, boot_op_id)
             raise
 
     def stop_device(

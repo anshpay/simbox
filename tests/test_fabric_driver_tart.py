@@ -1616,6 +1616,259 @@ class TestListAndEnsureDevice:
         manifest = driver.probe_capabilities()
         assert "macos-26.2" not in manifest.supported_runtimes
 
+    def test_local_clone_template_uses_verified_provenance_over_display_name(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """CR R12 #1: cloning from a verified local VM uses its provenance, not display name."""
+        paths = SimboxPaths(home=tmp_path / "home")
+        tart_home = tmp_path / "tart-home"
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+
+        clone_cmds: list[list[str]] = []
+        ecid_counter = 0
+
+        def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            nonlocal ecid_counter
+            if argv[1] == "list":
+                return _completed(argv, stdout=_tart_list_payload(_list_fake_tart_vms(tart_home)))
+            if argv[1] == "clone":
+                clone_cmds.append(list(argv))
+                ecid_counter += 1
+                _write_fake_tart_vm_config(
+                    tart_home,
+                    argv[3],
+                    ecid=f"ecid-clone-{ecid_counter}",
+                )
+                return _completed(argv, returncode=0)
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
+        driver = MacTartVmDriver(paths=paths)
+
+        # 1. Seed local VM literally named "macos-26" cloned from "macos-15-base".
+        res_base = driver.ensure_device(
+            DeviceSpec(
+                name="macos-26",
+                platform="macos",
+                preset="macos-15-base",
+                runtime="macos-15",
+                backend=BackendKind.MAC_TART_VM,
+            )
+        )
+        assert res_base.ok is True
+        assert res_base.data["action"] == "cloned"
+        assert "macos-15" in res_base.data["verified_runtimes"]
+        assert "macos-26" not in res_base.data["verified_runtimes"]
+
+        # 2. Requesting absent "ci-runner" from local template "macos-26" with
+        #    runtime="macos-26" MUST fail closed (both dry-run and real) without cloning.
+        clone_cmds.clear()
+        conflicting = DeviceSpec(
+            name="ci-runner",
+            platform="macos",
+            preset="macos-26",
+            runtime="macos-26",
+            backend=BackendKind.MAC_TART_VM,
+        )
+        with pytest.raises(FabricError, match="does not match Tart clone source"):
+            driver.ensure_device(conflicting, dry_run=True)
+        with pytest.raises(FabricError, match="does not match Tart clone source"):
+            driver.ensure_device(conflicting, dry_run=False)
+        assert clone_cmds == []
+
+        # 3. Requesting absent "ci-runner" from verified local template "macos-26" with
+        #    runtime="macos-15" succeeds and records macOS 15 provenance (NOT macOS 26!).
+        matching = DeviceSpec(
+            name="ci-runner",
+            platform="macos",
+            preset="macos-26",
+            runtime="macos-15",
+            backend=BackendKind.MAC_TART_VM,
+        )
+        dry_match = driver.ensure_device(matching, dry_run=True)
+        assert dry_match.ok is True
+        res_runner = driver.ensure_device(matching)
+        assert res_runner.ok is True
+        assert res_runner.data["action"] == "cloned"
+        assert "macos-15" in res_runner.data["verified_runtimes"]
+        assert "macos-26" not in res_runner.data["verified_runtimes"]
+        assert len(clone_cmds) == 1
+        assert clone_cmds[0][2] == "macos-26"
+
+        # 4. Omitting runtime still propagates verified macOS 15 provenance (never "macos-26").
+        res_no_rt = driver.ensure_device(
+            DeviceSpec(
+                name="ci-runner-no-rt",
+                platform="macos",
+                preset="macos-26",
+                runtime=None,
+                backend=BackendKind.MAC_TART_VM,
+            )
+        )
+        assert res_no_rt.ok is True
+        assert "macos-15" in res_no_rt.data["verified_runtimes"]
+        assert "macos-26" not in res_no_rt.data["verified_runtimes"]
+
+        # 5. Chained hop-3 clone from "ci-runner" also preserves macOS 15 provenance.
+        with pytest.raises(FabricError, match="does not match Tart clone source"):
+            driver.ensure_device(
+                DeviceSpec(
+                    name="ci-hop3",
+                    platform="macos",
+                    preset="ci-runner",
+                    runtime="macos-26",
+                    backend=BackendKind.MAC_TART_VM,
+                )
+            )
+        res_hop3 = driver.ensure_device(
+            DeviceSpec(
+                name="ci-hop3",
+                platform="macos",
+                preset="ci-runner",
+                runtime="macos-15",
+                backend=BackendKind.MAC_TART_VM,
+            )
+        )
+        assert res_hop3.ok is True
+        assert "macos-15" in res_hop3.data["verified_runtimes"]
+        assert "macos-26" not in res_hop3.data["verified_runtimes"]
+
+        # 6. Inverse control A: unprovenanced external local template keeps name-based matching.
+        _write_fake_tart_vm_config(tart_home, "macos-26-gold", ecid="external-gold-26")
+        with pytest.raises(FabricError, match="does not match Tart clone source"):
+            driver.ensure_device(
+                DeviceSpec(
+                    name="ci-from-gold",
+                    platform="macos",
+                    preset="macos-26-gold",
+                    runtime="macos-15",
+                    backend=BackendKind.MAC_TART_VM,
+                )
+            )
+        res_gold = driver.ensure_device(
+            DeviceSpec(
+                name="ci-from-gold",
+                platform="macos",
+                preset="macos-26-gold",
+                runtime="macos-26",
+                backend=BackendKind.MAC_TART_VM,
+            )
+        )
+        assert res_gold.ok is True
+        assert "macos-26" in res_gold.data["verified_runtimes"]
+
+        # 7. Inverse control B: externally replacing "macos-26" invalidates stale macOS 15
+        #    provenance so name-based matching resumes for the replacement VM.
+        shutil.rmtree(tart_home / "vms" / "macos-26")
+        _write_fake_tart_vm_config(tart_home, "macos-26", ecid="replaced-real-macos-26")
+        with pytest.raises(FabricError, match="does not match Tart clone source"):
+            driver.ensure_device(
+                DeviceSpec(
+                    name="ci-after-replace",
+                    platform="macos",
+                    preset="macos-26",
+                    runtime="macos-15",
+                    backend=BackendKind.MAC_TART_VM,
+                )
+            )
+        res_replaced = driver.ensure_device(
+            DeviceSpec(
+                name="ci-after-replace",
+                platform="macos",
+                preset="macos-26",
+                runtime="macos-26",
+                backend=BackendKind.MAC_TART_VM,
+            )
+        )
+        assert res_replaced.ok is True
+        assert "macos-26" in res_replaced.data["verified_runtimes"]
+        assert "macos-15" not in res_replaced.data["verified_runtimes"]
+
+    def test_local_clone_template_fails_closed_on_inspection_error_and_mid_clone_swap(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """CR R12 #1 sibling: I/O error inspecting template or mid-clone swap fails closed."""
+        paths = SimboxPaths(home=tmp_path / "home")
+        tart_home = tmp_path / "tart-home"
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+
+        swap_template_during_clone = False
+        seen_cmds: list[list[str]] = []
+
+        def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            seen_cmds.append(list(argv))
+            if argv[1] == "list":
+                return _completed(argv, stdout=_tart_list_payload(_list_fake_tart_vms(tart_home)))
+            if argv[1] == "clone":
+                _write_fake_tart_vm_config(tart_home, argv[3], ecid=f"ecid-{argv[3]}")
+                if swap_template_during_clone and argv[2] == "macos-26":
+                    shutil.rmtree(tart_home / "vms" / "macos-26")
+                    _write_fake_tart_vm_config(tart_home, "macos-26", ecid="swapped-mid-clone")
+                return _completed(argv, returncode=0)
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
+        driver = MacTartVmDriver(paths=paths)
+
+        # Seed "macos-26" with verified macOS 15 provenance.
+        assert (
+            driver.ensure_device(
+                DeviceSpec(
+                    name="macos-26",
+                    platform="macos",
+                    preset="macos-15-base",
+                    runtime="macos-15",
+                    backend=BackendKind.MAC_TART_VM,
+                )
+            ).ok
+            is True
+        )
+
+        # Part A: transient EIO inspecting template config.json MUST NOT fall back to display name.
+        real_read_bounded = mac_tart_vm.read_bounded_regular_bytes
+        tpl_cfg = (tart_home / "vms" / "macos-26" / "config.json").resolve()
+
+        def _eio_on_tpl_config(path: Path, max_bytes: int) -> bytes:
+            if path.resolve() == tpl_cfg:
+                raise OSError(errno.EIO, "transient read error on template config")
+            return real_read_bounded(path, max_bytes)
+
+        monkeypatch.setattr(mac_tart_vm, "read_bounded_regular_bytes", _eio_on_tpl_config)
+        with pytest.raises(FabricError, match="Unable to inspect local Tart template"):
+            driver.ensure_device(
+                DeviceSpec(
+                    name="ci-eio",
+                    platform="macos",
+                    preset="macos-26",
+                    runtime="macos-26",
+                    backend=BackendKind.MAC_TART_VM,
+                )
+            )
+        monkeypatch.setattr(mac_tart_vm, "read_bounded_regular_bytes", real_read_bounded)
+
+        # Part B: template replaced mid-clone MUST fail closed and never publish or run tart delete.
+        swap_template_during_clone = True
+        with pytest.raises(FabricError, match="changed or became unreadable during clone"):
+            driver.ensure_device(
+                DeviceSpec(
+                    name="ci-swapped",
+                    platform="macos",
+                    preset="macos-26",
+                    runtime="macos-15",
+                    backend=BackendKind.MAC_TART_VM,
+                )
+            )
+        assert not (tart_home / "vms" / "ci-swapped").exists()
+        assert all("delete" not in cmd for cmd in seen_cmds)
+
     def test_clone_provenance_bound_to_vm_instance_rejects_external_replacement(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -4094,7 +4347,12 @@ class TestTartSlaAdmissionControl:
         res = driver.boot_device("vm-new", boot_timeout=10.0)
         assert res.ok is True
         # Stale reservations pruned AND vm-new persisted BEFORE tart run spawned!
-        assert set(ledger_at_spawn["reservations"].keys()) == {"vm-new"}
+        vm_new_key = driver._sla_reservation_key("vm-new")
+        assert set(ledger_at_spawn["reservations"].keys()) == {vm_new_key}
+        assert ledger_at_spawn["reservations"][vm_new_key]["vm_name"] == "vm-new"
+        assert ledger_at_spawn["reservations"][vm_new_key]["tart_home"] == str(
+            driver._resolved_tart_home()
+        )
         assert lock_mode_at_spawn == 0o600
         assert ledger_mode_at_spawn == 0o600
         # Reservation released once tart list confirmed Running: true!
@@ -4259,18 +4517,19 @@ class TestTartSlaAdmissionControl:
         t_boot_b.start()
         assert boot_b_reserved.wait(timeout=5.0)
 
-        # Boot B has persisted its reservation token before spawning `tart run`.
+        # Boot B has persisted its store-scoped reservation token before spawning `tart run`.
+        key_b = driver._sla_reservation_key("vm-b")
         before_stop = _read_sla_ledger(paths)["reservations"]
-        assert "vm-b" in before_stop
-        token_b = before_stop["vm-b"]["token"]
+        assert key_b in before_stop
+        token_b = before_stop[key_b]["token"]
         assert token_b
 
         # Concurrent stop_device("vm-b") sees vm-b as stopped — MUST NOT remove token_b!
         stop_res = driver.stop_device("vm-b")
         assert stop_res.ok is True
         after_stop = _read_sla_ledger(paths)["reservations"]
-        assert "vm-b" in after_stop
-        assert after_stop["vm-b"]["token"] == token_b
+        assert key_b in after_stop
+        assert after_stop[key_b]["token"] == token_b
 
         # Attempting to boot VM C while VM A is running and VM B holds its reservation
         # MUST fail closed under the 2-VM Apple SLA cap!
@@ -4350,6 +4609,7 @@ class TestTartSlaAdmissionControl:
         # Own token was recovered and removed; vm-other's token remained intact!
         ledger = _read_sla_ledger(paths)["reservations"]
         assert "vm-retry" not in ledger
+        assert driver._sla_reservation_key("vm-retry") not in ledger
         assert ledger["vm-other"]["token"] == "other-live-token"
 
         # Immediate retry succeeds once fsync recovers.
@@ -4358,6 +4618,310 @@ class TestTartSlaAdmissionControl:
         assert retry_res.ok is True
         assert retry_res.data["ip"] == "192.168.64.33"
         assert _read_sla_ledger(paths)["reservations"]["vm-other"]["token"] == "other-live-token"
+
+    def test_sla_counts_running_vms_across_distinct_tart_homes_sharing_simbox_home(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """CR R12 #2: two running VMs in store A block a 3rd VM in store B sharing SIMBOX_HOME."""
+        paths = SimboxPaths(home=tmp_path / "home")
+        store_a = (tmp_path / "store-a").resolve()
+        store_b = (tmp_path / "store-b").resolve()
+        store_a.mkdir()
+        store_b.mkdir()
+
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+
+        store_state: dict[str, dict[str, bool]] = {
+            str(store_a): {"vm-1": False, "vm-2": False},
+            str(store_b): {"vm-1": False, "vm-2": False, "vm-3": False},
+        }
+        ip_counter = 10
+
+        def _fake_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            nonlocal ip_counter
+            env = kwargs.get("env") or {}
+            store = str(env.get("TART_HOME", ""))
+            assert store in store_state, f"Unexpected TART_HOME={store!r} for argv={argv}"
+            if argv[1] == "list":
+                entries = [
+                    {
+                        "Source": "local",
+                        "Name": name,
+                        "State": "running" if running else "stopped",
+                        "Running": running,
+                    }
+                    for name, running in sorted(store_state[store].items())
+                ]
+                return _completed(argv, stdout=_tart_list_payload(entries))
+            if argv[1] == "ip":
+                ip_counter += 1
+                return _completed(argv, stdout=f"192.168.64.{ip_counter}\n")
+            if argv[1] == "stop":
+                vm_name = argv[2]
+                store_state[store][vm_name] = False
+                return _completed(argv, returncode=0)
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
+
+        driver_a = MacTartVmDriver(paths=paths, tart_home=store_a, poll_interval=0.005)
+        driver_b = MacTartVmDriver(paths=paths, tart_home=store_b, poll_interval=0.005)
+
+        def _make_spawner(store_str: str) -> Any:
+            def _spawn(argv: list[str], *, log_fd: int) -> _FakePopen:
+                assert log_fd >= 0
+                store_state[store_str][argv[-1]] = True
+                return _FakePopen(argv)
+
+            return _spawn
+
+        monkeypatch.setattr(driver_a, "_spawn_tart_run", _make_spawner(str(store_a)))
+        monkeypatch.setattr(driver_b, "_spawn_tart_run", _make_spawner(str(store_b)))
+
+        # 1. Boot vm-1 and vm-2 to completion in store A (startup reservations released!).
+        assert driver_a.boot_device("vm-1", boot_timeout=5.0).ok is True
+        assert driver_a.boot_device("vm-2", boot_timeout=5.0).ok is True
+        ledger_after_a = _read_sla_ledger(paths)
+        assert ledger_after_a["reservations"] == {}
+        assert str(store_a) in ledger_after_a["known_stores"]
+
+        # 2. Booting vm-3 in store B MUST fail closed even with empty reservations!
+        with pytest.raises(FabricError) as exc_b3:
+            driver_b.boot_device("vm-3", boot_timeout=5.0)
+        msg_b3 = str(exc_b3.value)
+        assert "vm-1" in msg_b3 and "vm-2" in msg_b3 and str(store_a) in msg_b3
+
+        # 3. Booting vm-1 in store B (SAME VM name as store A!) MUST ALSO fail closed!
+        with pytest.raises(FabricError) as exc_b1:
+            driver_b.boot_device("vm-1", boot_timeout=5.0)
+        assert str(store_a) in str(exc_b1.value)
+
+        # 4. Stop vm-1 in store A -> 1/2 slots used -> store B can now boot its own vm-1!
+        assert driver_a.stop_device("vm-1").ok is True
+        res_b1 = driver_b.boot_device("vm-1", boot_timeout=5.0)
+        assert res_b1.ok is True
+        assert _read_sla_ledger(paths)["reservations"] == {}
+
+        # 5. Now (store_a, vm-2) + (store_b, vm-1) = 2 active VMs -> 3rd VM in EITHER store fails!
+        with pytest.raises(FabricError) as exc_a1:
+            driver_a.boot_device("vm-1", boot_timeout=5.0)
+        assert str(store_b) in str(exc_a1.value)
+        with pytest.raises(FabricError) as exc_b2:
+            driver_b.boot_device("vm-2", boot_timeout=5.0)
+        assert str(store_a) in str(exc_b2.value)
+
+    def test_sla_cross_store_same_vm_name_reservations_and_already_running_registration(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """CR R12 #2: store-scoped reservations allow distinct stores to boot same VM name."""
+        paths = SimboxPaths(home=tmp_path / "home")
+        store_a = (tmp_path / "store-a").resolve()
+        store_b = (tmp_path / "store-b").resolve()
+        store_a.mkdir()
+        store_b.mkdir()
+
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+
+        store_state: dict[str, dict[str, bool]] = {
+            str(store_a): {"ci-runner": False, "vm-extra": False},
+            str(store_b): {"ci-runner": False, "vm-extra": False},
+        }
+
+        def _fake_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            env = kwargs.get("env") or {}
+            store = str(env.get("TART_HOME", ""))
+            if argv[1] == "list":
+                entries = [
+                    {
+                        "Source": "local",
+                        "Name": name,
+                        "State": "running" if running else "stopped",
+                        "Running": running,
+                    }
+                    for name, running in sorted(store_state[store].items())
+                ]
+                return _completed(argv, stdout=_tart_list_payload(entries))
+            if argv[1] == "ip":
+                return _completed(argv, stdout="192.168.64.55\n")
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
+
+        driver_a = MacTartVmDriver(paths=paths, tart_home=store_a, poll_interval=0.005)
+        driver_b = MacTartVmDriver(paths=paths, tart_home=store_b, poll_interval=0.005)
+
+        # Seed an active store-scoped reservation for (store_a, "ci-runner").
+        key_a = driver_a._sla_reservation_key("ci-runner")
+        driver_a._save_sla_ledger(
+            {
+                key_a: {
+                    "tart_home": str(store_a),
+                    "vm_name": "ci-runner",
+                    "pid": os.getpid(),
+                    "token": "tok-store-a",
+                    "acquired_at": time.time(),
+                    "expires_at": time.time() + 120.0,
+                }
+            },
+            known_stores=[str(store_a)],
+        )
+
+        # Same store duplicate boot MUST still be rejected!
+        with pytest.raises(FabricError, match="already has an active startup reservation"):
+            driver_a.boot_device("ci-runner", boot_timeout=5.0)
+
+        # Distinct store booting same VM name "ci-runner" MUST be admitted as slot 2 of 2!
+        def _spawn_b(argv: list[str], *, log_fd: int) -> _FakePopen:
+            assert log_fd >= 0
+            store_state[str(store_b)][argv[-1]] = True
+            return _FakePopen(argv)
+
+        monkeypatch.setattr(driver_b, "_spawn_tart_run", _spawn_b)
+        res_b = driver_b.boot_device("ci-runner", boot_timeout=5.0)
+        assert res_b.ok is True
+
+        # Store A reservation is still intact, and (store_b, "ci-runner") is running -> 2/2 full!
+        assert key_a in _read_sla_ledger(paths)["reservations"]
+        with pytest.raises(FabricError, match="Apple macOS SLA"):
+            driver_b.boot_device("vm-extra", boot_timeout=5.0)
+
+        # Clean ledger, mark 2 VMs already running in store A externally, and call
+        # boot_device("ci-runner") on store A (already_running) -> registers store A!
+        (paths.home / "fabric" / "tart-sla.json").unlink()
+        store_state[str(store_a)]["ci-runner"] = True
+        store_state[str(store_a)]["vm-extra"] = True
+        store_state[str(store_b)]["ci-runner"] = False
+        already = driver_a.boot_device("ci-runner", boot_timeout=5.0)
+        assert already.ok is True
+        assert already.data["lifecycle_transition"] == "already_running"
+        assert str(store_a) in _read_sla_ledger(paths)["known_stores"]
+
+        # Store B MUST observe store A's 2 running VMs and fail closed!
+        with pytest.raises(FabricError, match="Apple macOS SLA"):
+            driver_b.boot_device("ci-runner", boot_timeout=5.0)
+
+    def test_sla_fails_closed_on_unobservable_coordinated_store_and_prunes_deleted_store(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """CR R12 #2: unobservable sibling store fails closed; confirmed-deleted store prunes."""
+        paths = SimboxPaths(home=tmp_path / "home")
+        store_a = (tmp_path / "store-a").resolve()
+        store_b = (tmp_path / "store-b").resolve()
+        store_a.mkdir()
+        store_b.mkdir()
+
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+
+        fail_store_a_list = True
+        store_b_running = False
+
+        def _fake_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            env = kwargs.get("env") or {}
+            store = str(env.get("TART_HOME", ""))
+            if argv[1] == "list":
+                if store == str(store_a) and fail_store_a_list:
+                    return _completed(argv, returncode=1, stderr="store A unavailable")
+                if store == str(store_b):
+                    return _completed(
+                        argv,
+                        stdout=_tart_list_payload(
+                            [
+                                {
+                                    "Source": "local",
+                                    "Name": "vm-b",
+                                    "State": "running" if store_b_running else "stopped",
+                                    "Running": store_b_running,
+                                }
+                            ]
+                        ),
+                    )
+                return _completed(argv, stdout=_tart_list_payload([]))
+            if argv[1] == "ip":
+                return _completed(argv, stdout="192.168.64.77\n")
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
+
+        driver_b = MacTartVmDriver(paths=paths, tart_home=store_b, poll_interval=0.005)
+
+        def _spawn_b(argv: list[str], *, log_fd: int) -> _FakePopen:
+            nonlocal store_b_running
+            assert log_fd >= 0
+            store_b_running = True
+            return _FakePopen(argv)
+
+        monkeypatch.setattr(driver_b, "_spawn_tart_run", _spawn_b)
+
+        # Register store_a in known_stores.
+        driver_b._save_sla_ledger({}, known_stores=[str(store_a)])
+
+        # Case A: `tart list` fails on store_a -> MUST fail closed!
+        with pytest.raises(FabricError, match="Cannot verify Apple 2-VM-per-host SLA"):
+            driver_b.boot_device("vm-b", boot_timeout=5.0)
+
+        # Case B: store_a replaced with a symlink -> MUST fail closed!
+        fail_store_a_list = False
+        store_a.rmdir()
+        other_target = (tmp_path / "other-target").resolve()
+        other_target.mkdir()
+        os.symlink(other_target, store_a)
+        with pytest.raises(FabricError, match="symlinked or not a directory"):
+            driver_b.boot_device("vm-b", boot_timeout=5.0)
+        store_a.unlink()
+
+        # Case C: store_a replaced with a regular file -> MUST fail closed!
+        store_a.write_text("not a dir", encoding="utf-8")
+        with pytest.raises(FabricError, match="symlinked or not a directory"):
+            driver_b.boot_device("vm-b", boot_timeout=5.0)
+        store_a.unlink()
+
+        # Case D: transient EACCES from os.lstat on store_a -> MUST fail closed!
+        real_lstat = mac_tart_vm.os.lstat
+
+        def _eacces_on_store_a(path: Any, *args: Any, **kwargs: Any) -> Any:
+            if Path(path) == store_a:
+                raise PermissionError(errno.EACCES, "Permission denied", str(path))
+            return real_lstat(path, *args, **kwargs)
+
+        monkeypatch.setattr(mac_tart_vm.os, "lstat", _eacces_on_store_a)
+        with pytest.raises(FabricError, match="Cannot verify Apple 2-VM-per-host SLA"):
+            driver_b.boot_device("vm-b", boot_timeout=5.0)
+        monkeypatch.setattr(mac_tart_vm.os, "lstat", real_lstat)
+
+        # Case E: corrupt relative path in known_stores -> MUST fail closed!
+        ledger_path = paths.home / "fabric" / "tart-sla.json"
+        ledger_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "known_stores": ["relative/bad-store"],
+                    "reservations": {},
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(FabricError, match="Corrupt Tart SLA ledger"):
+            driver_b.boot_device("vm-b", boot_timeout=5.0)
+
+        # Case F: store_a confirmed absent (ENOENT) with no active reservations -> pruned cleanly!
+        driver_b._save_sla_ledger({}, known_stores=[str(store_a)])
+        res = driver_b.boot_device("vm-b", boot_timeout=5.0)
+        assert res.ok is True
+        final_ledger = _read_sla_ledger(paths)
+        assert str(store_a) not in final_ledger["known_stores"]
+        assert final_ledger["known_stores"] == [str(store_b)]
 
 
 # ---------------------------------------------------------------------------

@@ -1216,6 +1216,21 @@ def _callable_accepts_kwarg(fn: Any, kwarg_name: str) -> bool:
     return False
 
 
+def _callable_declares_kwarg(fn: Any, kwarg_name: str) -> bool:
+    """Return True iff ``fn`` explicitly declares ``kwarg_name`` (not bare ``**kwargs``)."""
+    if not callable(fn):
+        return False
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    param = sig.parameters.get(kwarg_name)
+    return param is not None and param.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )
+
+
 def _has_x86sim_freeze_record(paths: SimboxPaths, device_name: str) -> bool:
     freeze_path = paths.native_freeze_dir / f"{device_name}.json"
     try:
@@ -2199,6 +2214,18 @@ def _select_cool_operation(
                 f"Cannot cool {device_name!r}: no driver available for backend {backend.value!r}.",
                 (warn,),
             )
+        if not _callable_declares_kwarg(getattr(driver, "stop_device", None), "expected_serials"):
+            warn = sanitize_warning(
+                f"Android driver for {device_name!r} does not declare expected_serials on "
+                "stop_device; refusing unbound AVD-name stop."
+            )
+            return (
+                "unsupported_serial_binding",
+                "cold",
+                f"Cannot cool Android AVD {device_name!r}: driver stop_device does not support "
+                "expected_serials binding.",
+                (warn,),
+            )
         return "stop", "cold", "", ()
 
     if backend is BackendKind.MAC_TART_VM:
@@ -2458,6 +2485,16 @@ def _execute_backend_warm(
     )
 
 
+def _slot_aliases_have_multiple_uuids(
+    backend: BackendKind,
+    aliases: Iterable[str],
+) -> bool:
+    """Return True when a non-Android alias set contains more than one distinct UUID."""
+    if backend is BackendKind.ANDROID:
+        return False
+    return len({_extract_uuid(a) for a in aliases if _is_uuid(a)}) > 1
+
+
 def _slot_aliases_uniquely_identify_uuid(
     backend: BackendKind,
     aliases: Iterable[str],
@@ -2488,13 +2525,14 @@ def _execute_backend_cool(
     """Execute the pre-selected backend cooling operation.
 
     Contract for ``BackendKind.ANDROID`` stop dispatch:
-    - When ``driver.stop_device`` accepts ``expected_serials``, pass the exact ``frozenset[str]``
-      validated by ``_verify_cool_pre_dispatch_state`` (never ``None`` for Android) so the stop
-      binds strictly to the validated serial(s) and refuses any replacement emulator that started
-      under the same AVD name.
-    - For generic ``SimboxDriver`` implementations without ``expected_serials``, the warm pool's
-      ``pending_op="cooling"`` reservation and AVD-name simlock guard block pool-coordinated
-      starts of that AVD name until the stop resolves.
+    - Android cooling drivers MUST declare ``expected_serials`` on ``stop_device`` and honor it;
+      when absent (or ``expected_android_serials is None``), cooling fails closed with
+      ``transition="unsupported"`` and ``data["dispatched"] = False`` without calling
+      ``stop_device``.
+    - When declared, pass the exact ``frozenset[str]`` validated by
+      ``_verify_cool_pre_dispatch_state`` (including an empty ``frozenset()``) so the stop binds
+      strictly to the validated serial(s) and refuses any replacement emulator that started under
+      the same AVD name.
 
     Returns ``(ok, final_state, transition, detail, warnings, data)``.
     """
@@ -2586,15 +2624,29 @@ def _execute_backend_cool(
         )
 
     if op_kind == "stop":
-        stop_fn = driver.stop_device
-        if (
-            backend is BackendKind.ANDROID
-            and expected_android_serials is not None
-            and _callable_accepts_kwarg(stop_fn, "expected_serials")
-        ):
+        stop_fn = getattr(driver, "stop_device", None)
+        if backend is BackendKind.ANDROID:
+            if (
+                expected_android_serials is None
+                or not callable(stop_fn)
+                or not _callable_declares_kwarg(stop_fn, "expected_serials")
+            ):
+                warn = sanitize_warning(
+                    f"Refusing unbound Android stop for {device_name!r}: "
+                    "driver stop_device must declare expected_serials."
+                )
+                return (
+                    False,
+                    previous_state,
+                    "unsupported",
+                    f"Cannot cool Android AVD {device_name!r}: driver stop_device does not "
+                    "support expected_serials binding.",
+                    (warn,),
+                    {"dispatched": False, "missing_expected_serials": True},
+                )
             raw = stop_fn(device_name, expected_serials=expected_android_serials)
         else:
-            raw = stop_fn(device_name)
+            raw = driver.stop_device(device_name)
         if backend is BackendKind.ANDROID:
             ok_msg = f"Stopped Android emulator {device_name!r} (Quick Boot snapshot saved)"
         else:
@@ -2966,7 +3018,14 @@ def _evaluate_warm_or_acquire_locked(
         )
         > _MAX_ALIASES_PER_SLOT
     )
-    slot_has_unresolved_identity = any(s.identity_unresolved for s in matched_slots)
+    slot_has_unresolved_identity = any(
+        s.identity_unresolved
+        or (
+            not s.is_actively_leased(now=check_now)
+            and _slot_aliases_have_multiple_uuids(clean_backend, s.all_aliases())
+        )
+        for s in matched_slots
+    )
     # CodeRabbit R9 #5 & R10 #2: Never prune candidate UUIDs on an ACTIVE ambiguous lease (with >1
     # stored UUID or identity_unresolved=True) across acquire OR warm reservations!
     active_leased_slots = [slot for slot in matched_slots if slot.is_actively_leased(now=check_now)]
@@ -3455,11 +3514,17 @@ def _evaluate_warm_or_acquire_locked(
                     lease_generation=warm_slot.lease_generation + 1,
                     aliases=merged_persistent,
                     identity_unresolved=(
-                        warm_slot.identity_unresolved
-                        and not _slot_aliases_uniquely_identify_uuid(
+                        _slot_aliases_have_multiple_uuids(
                             clean_backend,
                             (warm_slot.device_name, *merged_persistent),
-                            inventory_confirmed_uuid,
+                        )
+                        or (
+                            warm_slot.identity_unresolved
+                            and not _slot_aliases_uniquely_identify_uuid(
+                                clean_backend,
+                                (warm_slot.device_name, *merged_persistent),
+                                inventory_confirmed_uuid,
+                            )
                         )
                     ),
                 )
@@ -3943,18 +4008,27 @@ def _warm_or_acquire_slot(
                 lease_generation=reserved_lease_generation,
                 aliases=final_persistent,
                 identity_unresolved=(
-                    existing_slot.identity_unresolved
-                    and (
-                        existing_active_lease
-                        or not _slot_aliases_uniquely_identify_uuid(
+                    (
+                        not existing_active_lease
+                        and _slot_aliases_have_multiple_uuids(
                             clean_backend,
                             (target_device_name, *final_persistent),
-                            probe.inventory_confirmed_uuid,
-                            ambiguous_display_name=probe.ambiguous_display_name,
                         )
                     )
-                    if existing_slot is not None
-                    else False
+                    or (
+                        existing_slot.identity_unresolved
+                        and (
+                            existing_active_lease
+                            or not _slot_aliases_uniquely_identify_uuid(
+                                clean_backend,
+                                (target_device_name, *final_persistent),
+                                probe.inventory_confirmed_uuid,
+                                ambiguous_display_name=probe.ambiguous_display_name,
+                            )
+                        )
+                        if existing_slot is not None
+                        else False
+                    )
                 ),
                 updated_at=utc_now_iso(),
                 last_error=None,
@@ -4099,14 +4173,21 @@ def _warm_or_acquire_slot(
                     cur_slot.identity_unresolved
                     if cur_active_ambiguous_lease
                     else (
-                        False
-                        if _slot_aliases_uniquely_identify_uuid(
+                        True
+                        if _slot_aliases_have_multiple_uuids(
                             clean_backend,
                             (target_device_name, *merged_post_persistent),
-                            confirmed_post_uuid,
-                            ambiguous_display_name=probe.ambiguous_display_name,
                         )
-                        else cur_slot.identity_unresolved
+                        else (
+                            False
+                            if _slot_aliases_uniquely_identify_uuid(
+                                clean_backend,
+                                (target_device_name, *merged_post_persistent),
+                                confirmed_post_uuid,
+                                ambiguous_display_name=probe.ambiguous_display_name,
+                            )
+                            else cur_slot.identity_unresolved
+                        )
                     )
                 )
             )
@@ -4745,15 +4826,18 @@ def _verify_cool_pre_dispatch_state(
     heartbeat: _CoolGuardHeartbeat,
     acquired_guard_leases: Sequence[SimlockLease],
     initial_guard_deadlines: Mapping[str, datetime],
-) -> tuple[bool, tuple[str, ...], frozenset[str]]:
+) -> tuple[bool, tuple[str, ...], frozenset[str], str | None]:
     """Run final pre-dispatch Android serial & guard-deadline checks immediately before stop.
 
-    Returns ``(dispatch_lost, failures, validated_android_serials)``. Any unreadable final
-    Android inventory fails closed even when ``guarded_android_serials`` is empty (R11 #1).
+    Returns ``(dispatch_lost, failures, validated_android_serials, state_override)``. Any
+    unreadable final Android inventory fails closed even when ``guarded_android_serials`` is
+    empty (R11 #1) and sets ``state_override="cold"`` so the aborted cooldown cannot restore a
+    stale cache-eligible ``warm`` state (R12 #1).
     """
     dispatch_lost = False
     dispatch_failures: list[str] = []
     validated_android_serials: frozenset[str] = frozenset()
+    state_override: str | None = None
 
     if backend is BackendKind.ANDROID and driver is not None:
         recheck_probe = _probe_live_device(
@@ -4766,6 +4850,7 @@ def _verify_cool_pre_dispatch_state(
         live_serials_now = frozenset(s.lower() for s in recheck_probe.live_ephemeral_aliases)
         if recheck_probe.probe_error is not None:
             dispatch_lost = True
+            state_override = "cold"
             dispatch_failures.append(
                 sanitize_detail(
                     "Android serial verification failed before dispatch "
@@ -4775,6 +4860,7 @@ def _verify_cool_pre_dispatch_state(
         elif not live_serials_now.issubset(guarded_android_serials):
             unguarded = ", ".join(sorted(live_serials_now - guarded_android_serials))
             dispatch_lost = True
+            state_override = "cold"
             dispatch_failures.append(
                 sanitize_detail(
                     "Android instance serial changed before dispatch "
@@ -4783,6 +4869,8 @@ def _verify_cool_pre_dispatch_state(
             )
         else:
             validated_android_serials = live_serials_now
+            if recheck_probe.live_state != "running":
+                state_override = "cold"
 
     hb_lost, hb_failures, hb_deadlines = heartbeat.snapshot_status()
     effective_deadlines = {**initial_guard_deadlines, **hb_deadlines}
@@ -4799,7 +4887,7 @@ def _verify_cool_pre_dispatch_state(
                     f"{res_slug}: cooling guard deadline passed immediately before dispatch"
                 )
             )
-    return dispatch_lost, tuple(dispatch_failures), validated_android_serials
+    return dispatch_lost, tuple(dispatch_failures), validated_android_serials, state_override
 
 
 def cool_pool_device(
@@ -4869,7 +4957,7 @@ def cool_pool_device(
         )
         fast_prev = initial_slot.state if initial_slot is not None else "cold"
 
-        if selected_op in {"unsupported", "noop_no_suspend"}:
+        if selected_op in {"unsupported", "unsupported_serial_binding", "noop_no_suspend"}:
             return WarmPoolActionResult(
                 ok=False,
                 action="cool",
@@ -4883,7 +4971,16 @@ def cool_pool_device(
                 slot=initial_slot,
                 duration_ms=_duration_ms(started),
                 warnings=policy_warnings,
-                data={"allow_stop": clean_allow_stop, "dry_run": clean_dry_run},
+                data={
+                    "allow_stop": clean_allow_stop,
+                    "dry_run": clean_dry_run,
+                    "dispatched": False,
+                    **(
+                        {"missing_expected_serials": True}
+                        if selected_op == "unsupported_serial_binding"
+                        else {}
+                    ),
+                },
             )
 
         if selected_op == "keep_warm" and initial_slot is not None:
@@ -5394,10 +5491,15 @@ def cool_pool_device(
                         existing_slot.lease_generation if existing_slot is not None else 0
                     ),
                     aliases=final_persistent,
-                    # CodeRabbit R11 #3: Clear identity_unresolved ONLY when the saved reservation
-                    # aliases uniquely identify the inventory-confirmed UUID (never while >1 UUIDs
-                    # remain stored on the row!).
-                    identity_unresolved=(
+                    # CodeRabbit R11 #3 & R12 #2: Mark identity_unresolved=True whenever the
+                    # saved reservation aliases contain >1 distinct UUID (even if prior flag was
+                    # False!), and clear an existing True flag ONLY when the saved aliases uniquely
+                    # identify the inventory-confirmed UUID.
+                    identity_unresolved=_slot_aliases_have_multiple_uuids(
+                        clean_backend,
+                        (target_device_name, *final_persistent),
+                    )
+                    or (
                         existing_slot.identity_unresolved
                         and not _slot_aliases_uniquely_identify_uuid(
                             clean_backend,
@@ -5424,6 +5526,7 @@ def cool_pool_device(
             else frozenset()
         )
         validated_android_serials: frozenset[str] = guarded_android_serials
+        pre_dispatch_state_override: str | None = None
         fallback_prev = _compute_cool_abort_fallback_state(
             probe.live_state,
             previous_state,
@@ -5431,14 +5534,17 @@ def cool_pool_device(
             ambiguous_display_name=probe.ambiguous_display_name,
         )
 
-        # CodeRabbit R5 #6 & R7 #4: Re-verify & renew cooling simlock guard(s) under
+        # CodeRabbit R5 #6, R7 #4 & R12 #1: Re-verify & renew cooling simlock guard(s) under
         # warm_pool_lock, and check EVERY refreshed deadline against current time after the
         # final renewal AND immediately before dispatching _execute_backend_cool!
         def _abort_pre_dispatch_locked(
             abort_snap: WarmPoolSnapshot,
             abort_slot: WarmPoolSlot | None,
             abort_failures: Sequence[str],
+            *,
+            abort_state: str | None = None,
         ) -> WarmPoolActionResult:
+            resolved_abort_state = abort_state or fallback_prev
             loss_summary = (
                 "; ".join(abort_failures) if abort_failures else "guard expired before dispatch"
             )
@@ -5453,7 +5559,7 @@ def cool_pool_device(
                     device_name=target_device_name,
                     backend=clean_backend,
                     preset=abort_slot.preset,
-                    state=fallback_prev,
+                    state=resolved_abort_state,
                     lease_owner=None,
                     lease_id=None,
                     lease_expires_at=None,
@@ -5481,7 +5587,7 @@ def cool_pool_device(
                 slot_id=target_slot_id,
                 device_name=target_device_name,
                 backend=clean_backend,
-                state=saved_slot.state if saved_slot is not None else fallback_prev,
+                state=saved_slot.state if saved_slot is not None else resolved_abort_state,
                 previous_state=previous_state,
                 transition="guard_lost",
                 detail=pre_detail,
@@ -5550,13 +5656,14 @@ def cool_pool_device(
             )
             heartbeat.start()
 
-            # CodeRabbit R7 #4, R10 #3, R11 #1 & R11 #4: Re-verify live Android emulator serials
-            # (failing closed on ANY probe error, even with empty guarded serials) and every
-            # refreshed guard deadline immediately before dispatching _execute_backend_cool!
+            # CodeRabbit R7 #4, R10 #3, R11 #1, R11 #4 & R12 #1: Re-verify live Android emulator
+            # serials (failing closed on ANY probe error and preventing stale cached 'warm'
+            # restoration) and every refreshed guard deadline immediately before dispatch!
             (
                 dispatch_lost,
                 dispatch_failures,
                 validated_android_serials,
+                pre_dispatch_state_override,
             ) = _verify_cool_pre_dispatch_state(
                 clean_paths,
                 backend=clean_backend,
@@ -5578,12 +5685,14 @@ def cool_pool_device(
                         abort_snap,
                         abort_slot,
                         dispatch_failures,
+                        abort_state=pre_dispatch_state_override,
                     )
 
         # Phase 2: Execute backend cooling outside warm_pool_lock (holding simlock guard leases!).
-        # For Android, pass validated_android_serials (never None) to serial-aware stop_device()
-        # drivers so stop binds strictly to the validated serial(s); generic drivers without
-        # expected_serials remain guarded by pending_op="cooling" + AVD-name simlock until done.
+        # Android cooling requires stop_device to declare expected_serials and receives the exact
+        # final validated_android_serials frozenset (never None) so stop binds strictly to the
+        # verified instance(s) and refuses any replacement emulator under the same AVD name.
+        effective_cool_prev = pre_dispatch_state_override or fallback_prev
         try:
             ok, final_state, transition, detail, warnings, extra_data = _execute_backend_cool(
                 clean_paths,
@@ -5591,14 +5700,14 @@ def cool_pool_device(
                 backend=clean_backend,
                 device_name=dispatch_device_name,
                 driver=resolved_driver,
-                previous_state=fallback_prev,
+                previous_state=effective_cool_prev,
                 expected_android_serials=(
                     validated_android_serials if clean_backend is BackendKind.ANDROID else None
                 ),
             )
         except (SimboxError, OSError) as exc:
             ok = False
-            final_state = fallback_prev
+            final_state = effective_cool_prev
             transition = "failed"
             detail = sanitize_detail(str(exc)) or f"Failed to cool {clean_name!r}"
             warnings = ()
@@ -5693,7 +5802,12 @@ def cool_pool_device(
                 revision=cur_slot.revision + 1,
                 lease_generation=cur_slot.lease_generation,
                 aliases=cur_slot.aliases,
-                identity_unresolved=cur_slot.identity_unresolved,
+                identity_unresolved=(
+                    _slot_aliases_have_multiple_uuids(
+                        clean_backend, (target_device_name, *cur_slot.aliases)
+                    )
+                    or cur_slot.identity_unresolved
+                ),
                 updated_at=utc_now_iso(),
                 last_error=None if result_ok else result_detail,
             )
@@ -6248,14 +6362,23 @@ def reconcile_warm_pool(
                     ),
                 )
                 next_identity_unresolved = (
-                    False
-                    if _slot_aliases_uniquely_identify_uuid(
-                        slot.backend,
-                        (slot.device_name, *merged_aliases),
-                        probe.inventory_confirmed_uuid,
-                        ambiguous_display_name=probe.ambiguous_display_name,
+                    True
+                    if (
+                        not preserve_lease
+                        and _slot_aliases_have_multiple_uuids(
+                            slot.backend, (slot.device_name, *merged_aliases)
+                        )
                     )
-                    else slot.identity_unresolved
+                    else (
+                        False
+                        if _slot_aliases_uniquely_identify_uuid(
+                            slot.backend,
+                            (slot.device_name, *merged_aliases),
+                            probe.inventory_confirmed_uuid,
+                            ambiguous_display_name=probe.ambiguous_display_name,
+                        )
+                        else slot.identity_unresolved
+                    )
                 )
             slot_mutated = (
                 slot.pending_op is not None
