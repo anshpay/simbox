@@ -2593,3 +2593,188 @@ class TestFeatureGatingAndRemoteExec:
         finally:
             th_drop.join(timeout=5.0)
             sock_drop.close()
+
+    def test_upload_worker_artifact_tls_control_traffic_and_exact_content_length_completion(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import http.client
+        import socket
+        import ssl
+
+        from simbox.deploy import mesh_worker as mw
+        from simbox.deploy.mesh_worker import MeshUploadRejected
+
+        worker_paths = SimboxPaths(home=tmp_path / "w-tls")
+        w_store = ArtifactStore(worker_paths)
+        blob = tmp_path / "TlsPayload.bin"
+        blob.write_bytes(os.urandom(200 * 1024))
+        art_m = w_store.put(blob)
+
+        # Locate openssl directly (conftest stubs shutil.which for host isolation).
+        openssl_bin = next(
+            (
+                p
+                for p in ("/usr/bin/openssl", "/bin/openssl", "/usr/local/bin/openssl")
+                if os.access(p, os.X_OK)
+            ),
+            None,
+        )
+        if openssl_bin is None:
+            pytest.skip("openssl CLI not available for loopback TLS 1.3 test")
+        cert_path = tmp_path / "loopback.crt"
+        key_path = tmp_path / "loopback.key"
+        subprocess.run(
+            [
+                openssl_bin,
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-keyout",
+                str(key_path),
+                "-out",
+                str(cert_path),
+                "-days",
+                "1",
+                "-nodes",
+                "-subj",
+                "/CN=127.0.0.1",
+            ],
+            check=True,
+            capture_output=True,
+        )
+        srv_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        srv_ctx.load_cert_chain(str(cert_path), str(key_path))
+        cli_ctx = ssl.create_default_context(cafile=str(cert_path))
+        cli_ctx.check_hostname = False
+
+        ls = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        ls.bind(("127.0.0.1", 0))
+        ls.listen(3)
+        port = ls.getsockname()[1]
+        ok_body = json.dumps({"ok": True, "artifact_id": art_m.artifact_id}).encode("utf-8")
+
+        def _read_headers(sock: Any) -> tuple[int, bytes]:
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                buf += chunk
+            head, rest = buf.split(b"\r\n\r\n", 1)
+            cl = 0
+            for line in head.decode("ascii", errors="replace").split("\r\n"):
+                if line.lower().startswith("content-length:"):
+                    cl = int(line.split(":", 1)[1].strip())
+            return cl, rest
+
+        def _serve_three() -> None:
+            try:
+                ls.settimeout(10.0)
+                # 1. Normal HTTPS TLS 1.3 upload (server sends NewSessionTicket after handshake,
+                # reads exact Content-Length, then immediately replies HTTP 200).
+                c1, _ = ls.accept()
+                with srv_ctx.wrap_socket(c1, server_side=True) as sc:
+                    sc.settimeout(5.0)
+                    cl, rest = _read_headers(sc)
+                    rem = cl - len(rest)
+                    while rem > 0:
+                        data = sc.recv(min(65536, rem))
+                        if not data:
+                            break
+                        rem -= len(data)
+                    sc.sendall(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                        + f"Content-Length: {len(ok_body)}\r\nConnection: close\r\n\r\n".encode(
+                            "ascii"
+                        )
+                        + ok_body
+                    )
+
+                # 2. Early HTTPS TLS 1.3 HTTP 413 right after headers.
+                c2, _ = ls.accept()
+                with srv_ctx.wrap_socket(c2, server_side=True) as sc:
+                    sc.settimeout(5.0)
+                    _read_headers(sc)
+                    err_body = b'{"ok":false,"error":"too large"}'
+                    sc.sendall(
+                        b"HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json\r\n"
+                        + f"Content-Length: {len(err_body)}\r\nConnection: close\r\n\r\n".encode(
+                            "ascii"
+                        )
+                        + err_body
+                    )
+
+                # 3. Premature HTTP 200 before full body sent -> client MUST reject!
+                c3, _ = ls.accept()
+                with srv_ctx.wrap_socket(c3, server_side=True) as sc:
+                    sc.settimeout(5.0)
+                    _read_headers(sc)
+                    sc.sendall(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                        + f"Content-Length: {len(ok_body)}\r\nConnection: close\r\n\r\n".encode(
+                            "ascii"
+                        )
+                        + ok_body
+                    )
+            except OSError:
+                pass
+            finally:
+                ls.close()
+
+        th = threading.Thread(target=_serve_three, daemon=True)
+        th.start()
+
+        monkeypatch.setattr(
+            mw,
+            "_open_console_connection",
+            lambda _orig, timeout=30.0: http.client.HTTPSConnection(
+                "127.0.0.1", port, context=cli_ctx, timeout=timeout
+            ),
+        )
+        try:
+            # 1. Normal HTTPS upload succeeds despite TLS 1.3 control traffic + immediate 200!
+            confirmed = upload_worker_artifact(
+                f"https://127.0.0.1:{port}",
+                "worker-tls-key",
+                session_id="s-tls-0001",
+                lease_generation=1,
+                op_id=generate_op_id(),
+                artifact_id=art_m.artifact_id,
+                store=w_store,
+                timeout=10.0,
+            )
+            assert confirmed.artifact_id == art_m.artifact_id
+
+            # 2. Early HTTPS 413 raises MeshUploadRejected without losing first byte 'H'!
+            with pytest.raises(MeshUploadRejected, match="413"):
+                upload_worker_artifact(
+                    f"https://127.0.0.1:{port}",
+                    "worker-tls-key",
+                    session_id="s-tls-0001",
+                    lease_generation=1,
+                    op_id=generate_op_id(),
+                    artifact_id=art_m.artifact_id,
+                    store=w_store,
+                    timeout=10.0,
+                )
+
+            # 3. Premature HTTPS 200 before full body is transmitted MUST be rejected!
+            big2 = tmp_path / "BigPremature.bin"
+            big2.write_bytes(os.urandom(3 * 1024 * 1024))
+            big2_m = w_store.put(big2)
+            with pytest.raises(FabricError) as exc_premature:
+                upload_worker_artifact(
+                    f"https://127.0.0.1:{port}",
+                    "worker-tls-key",
+                    session_id="s-tls-0001",
+                    lease_generation=1,
+                    op_id=generate_op_id(),
+                    artifact_id=big2_m.artifact_id,
+                    store=w_store,
+                    timeout=10.0,
+                )
+            assert not isinstance(exc_premature.value, MeshUploadRejected)
+        finally:
+            th.join(timeout=5.0)

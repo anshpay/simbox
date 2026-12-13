@@ -8,12 +8,15 @@ import errno
 import fcntl
 import hashlib
 import http.client
+import io
 import json
 import logging
 import os
 import secrets
 import select
 import shutil
+import socket
+import ssl
 import stat
 import subprocess
 import tempfile
@@ -1241,20 +1244,108 @@ def download_worker_artifact(
             tmp_path.unlink(missing_ok=True)
 
 
-def _socket_has_early_response(sock: Any) -> bool:
-    """Return True if the peer already sent bytes (e.g. early HTTP 413) on ``sock``."""
+class _PrefixedRawIO(io.RawIOBase):
+    """Read-only raw stream yielding a single probed prefix before delegating to ``raw_fp``."""
+
+    def __init__(self, raw_fp: Any, prefix: bytes) -> None:
+        self._raw_fp = raw_fp
+        self._buf = prefix
+
+    def readable(self) -> bool:
+        return True
+
+    def flush(self) -> None:
+        return None
+
+    def readinto(self, b: Any) -> int:
+        mv = memoryview(b)
+        if self._buf:
+            n = min(len(mv), len(self._buf))
+            mv[:n] = self._buf[:n]
+            self._buf = self._buf[n:]
+            return n
+        read_n = self._raw_fp.readinto(mv)
+        return 0 if read_n is None else int(read_n)
+
+    def close(self) -> None:
+        if not self.closed:
+            with contextlib.suppress(OSError):
+                self._raw_fp.close()
+            super().close()
+
+
+class _PrefixedResponseSocket:
+    """Minimal socket adapter prepending a non-blockingly probed TLS byte for ``getresponse``."""
+
+    def __init__(self, sock: Any, prefix: bytes) -> None:
+        self._sock = sock
+        self._prefix = prefix
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._sock, name)
+
+    def makefile(
+        self, mode: str = "r", buffering: int | None = None, *args: Any, **kwargs: Any
+    ) -> Any:
+        if "b" not in mode or "w" in mode:
+            return self._sock.makefile(mode, buffering, *args, **kwargs)
+        raw_fp = self._sock.makefile(mode, buffering=0)
+        prefix = self._prefix
+        self._prefix = b""
+        return io.BufferedReader(_PrefixedRawIO(raw_fp, prefix))
+
+    def close(self) -> None:
+        self._sock.close()
+
+
+def _probe_early_response(sock: Any) -> tuple[bool, bytes]:
+    """Probe non-blockingly whether the peer sent early HTTP response bytes on ``sock``.
+
+    Returns ``(has_early_response, consumed_prefix)``. On TLS sockets (``ssl.SSLSocket``),
+    socket readability alone may be TLS 1.3 control traffic (e.g. ``NewSessionTicket``);
+    this helper performs a non-blocking 1-byte TLS read so control records are processed
+    without aborting the upload, and returns any actual application byte in
+    ``consumed_prefix`` so the caller can prepend it before ``conn.getresponse()``.
+    """
     if sock is None:
-        return False
-    pending_fn = getattr(sock, "pending", None)
-    if callable(pending_fn):
+        return False, b""
+    is_ssl = isinstance(sock, ssl.SSLSocket)
+    has_pending = False
+    if is_ssl:
         with contextlib.suppress(OSError):
-            if int(pending_fn()) > 0:
-                return True
+            has_pending = sock.pending() > 0
+    if not has_pending:
+        try:
+            readable, _, _ = select.select([sock], [], [], 0.0)
+        except (OSError, ValueError, TypeError):
+            return False, b""
+        if not readable:
+            return False, b""
     try:
-        readable, _, _ = select.select([sock], [], [], 0.0)
-    except (OSError, ValueError, TypeError):
-        return False
-    return bool(readable)
+        orig_timeout = sock.gettimeout()
+    except (OSError, AttributeError):
+        return False, b""
+    try:
+        sock.settimeout(0.0)
+        if is_ssl:
+            try:
+                peek = sock.recv(1)
+            except (ssl.SSLWantReadError, ssl.SSLWantWriteError, BlockingIOError):
+                return False, b""
+            except OSError:
+                return False, b""
+            return True, peek
+        try:
+            peek = sock.recv(1, socket.MSG_PEEK)
+        except BlockingIOError:
+            return False, b""
+        except OSError:
+            return False, b""
+        # MSG_PEEK did not consume bytes from the plain TCP socket.
+        return True, b""
+    finally:
+        with contextlib.suppress(OSError):
+            sock.settimeout(orig_timeout)
 
 
 def upload_worker_artifact(
@@ -1296,17 +1387,19 @@ def upload_worker_artifact(
         conn.putheader("Connection", "close")
         conn.endheaders()
         early_send_exc: OSError | None = None
-        body_sent_complete = False
+        early_prefix = b""
+        sent_bytes = 0
         with tmp_path.open("rb") as fh:
-            while True:
-                if _socket_has_early_response(conn.sock):
+            while sent_bytes < size:
+                has_early, prefix = _probe_early_response(conn.sock)
+                if has_early:
+                    early_prefix = prefix
                     break
                 rem_time = deadline - time.monotonic()
                 if rem_time <= 0.0:
                     raise FabricError(f"Timed out uploading CAS artifact {aid}")
-                chunk = fh.read(_CAS_STREAM_CHUNK_BYTES)
+                chunk = fh.read(min(_CAS_STREAM_CHUNK_BYTES, size - sent_bytes))
                 if not chunk:
-                    body_sent_complete = True
                     break
                 if conn.sock is not None:
                     with contextlib.suppress(OSError):
@@ -1314,15 +1407,21 @@ def upload_worker_artifact(
                 try:
                     conn.send(chunk)
                 except TimeoutError:
-                    if not _socket_has_early_response(conn.sock):
+                    has_early, prefix = _probe_early_response(conn.sock)
+                    if not has_early:
                         raise
+                    early_prefix = prefix
                     break
                 except OSError as exc:
                     early_send_exc = exc
                     break
+                sent_bytes += len(chunk)
+        body_sent_complete = sent_bytes == size
         rem_resp = deadline - time.monotonic()
         if rem_resp <= 0.0:
             raise FabricError(f"Timed out waiting for CAS upload acknowledgement for {aid}")
+        if early_prefix and conn.sock is not None:
+            conn.sock = _PrefixedResponseSocket(conn.sock, early_prefix)
         if conn.sock is not None:
             with contextlib.suppress(OSError):
                 conn.sock.settimeout(max(0.05, rem_resp))
