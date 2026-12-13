@@ -10,6 +10,7 @@ import io
 import json
 import os
 import plistlib
+import stat
 import struct
 import subprocess
 import sys
@@ -2361,56 +2362,76 @@ def test_deeply_nested_plist_recursion_error_translated_to_fabric_error(tmp_path
         )
 
 
+def test_create_simstate_publishes_owner_only_0600_archive(tmp_path: Path) -> None:
+    bundle = tmp_path / "private.simstate"
+    create_simstate(
+        bundle,
+        name="private-demo",
+        bundle_id="com.example.demo",
+        defaults={"token": "raw-secret"},
+        redact=False,
+    )
+    assert stat.S_IMODE(bundle.stat().st_mode) == 0o600
+
+
 def test_restore_contained_regular_files_merge_respects_volume_case_sensitivity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Probe whether tmp_path is on a case-sensitive volume.
-    probe_a = tmp_path / ".test-case-probe-a"
-    probe_b = tmp_path / ".test-case-probe-A"
-    probe_a.write_bytes(b"1")
-    fs_is_case_insensitive = os.path.lexists(probe_b)
-    probe_a.unlink()
+    # 1. Case-sensitive merge mode (controlled): preserves Save.json alongside save.json while
+    #    still replacing case-variant Library/Preferences plists from extra_writes.
+    monkeypatch.setattr("simbox.fabric.protocol._dir_is_case_insensitive", lambda _d: False)
+    cs_dst = tmp_path / "cs-dst"
+    (cs_dst / "Documents").mkdir(parents=True)
+    (cs_dst / "Documents" / "Save.json").write_bytes(b"upper-existing")
+    (cs_dst / "Documents" / "keep.txt").write_bytes(b"stay")
+    (cs_dst / "Library" / "Preferences").mkdir(parents=True)
+    (cs_dst / "Library" / "Preferences" / "Com.Example.Demo.plist").write_bytes(
+        plistlib.dumps({"old": 1}, fmt=plistlib.FMT_BINARY)
+    )
+    (cs_dst / "Library" / "Preferences" / "other.plist").write_bytes(
+        plistlib.dumps({"keep": True}, fmt=plistlib.FMT_BINARY)
+    )
 
-    if not fs_is_case_insensitive:
-        # 1. On case-sensitive volumes, merge preserves Documents/Save.json alongside save.json
-        #    while still replacing case-variant Library/Preferences plists from extra_writes.
-        dst = tmp_path / "cs-dst"
-        (dst / "Documents").mkdir(parents=True)
-        (dst / "Documents" / "Save.json").write_bytes(b"upper-existing")
-        (dst / "Documents" / "save.json").write_bytes(b"lower-old")
-        (dst / "Library" / "Preferences").mkdir(parents=True)
-        (dst / "Library" / "Preferences" / "Com.Example.Demo.plist").write_bytes(
-            plistlib.dumps({"old": 1}, fmt=plistlib.FMT_BINARY)
-        )
-        (dst / "Library" / "Preferences" / "other.plist").write_bytes(
-            plistlib.dumps({"keep": True}, fmt=plistlib.FMT_BINARY)
-        )
+    cs_src = tmp_path / "cs-src"
+    (cs_src / "Documents").mkdir(parents=True)
+    (cs_src / "Documents" / "save.json").write_bytes(b"lower-new")
 
-        src = tmp_path / "cs-src"
-        (src / "Documents").mkdir(parents=True)
-        (src / "Documents" / "save.json").write_bytes(b"lower-new")
+    # On a host case-insensitive volume, Save.json and save.json cannot coexist in one real dir,
+    # so capture what files were written into the staging tree during cs merge via copy tracking.
+    written_stage_relpaths: dict[str, set[str]] = {}
+    real_atomic_write = __import__(
+        "simbox.fabric.protocol", fromlist=["atomic_write_bytes"]
+    ).atomic_write_bytes
 
-        new_prefs = plistlib.dumps({"fresh": True}, fmt=plistlib.FMT_BINARY)
-        restore_contained_regular_files(
-            src,
-            dst,
-            extra_writes={"Library/Preferences/com.example.demo.plist": new_prefs},
-            replace_subdirs=False,
-        )
-        assert (dst / "Documents" / "Save.json").read_bytes() == b"upper-existing"
-        assert (dst / "Documents" / "save.json").read_bytes() == b"lower-new"
-        assert not os.path.lexists(dst / "Library" / "Preferences" / "Com.Example.Demo.plist")
-        assert plistlib.loads(
-            (dst / "Library" / "Preferences" / "com.example.demo.plist").read_bytes()
-        ) == {"fresh": True}
-        assert plistlib.loads((dst / "Library" / "Preferences" / "other.plist").read_bytes()) == {
-            "keep": True
-        }
-        # Probe file is cleaned up cleanly.
-        assert list((dst / "Documents").glob(".simbox-ci-*")) == []
-        assert list((dst / "Library" / "Preferences").glob(".simbox-ci-*")) == []
+    def _track_write(path: Path, content: bytes, *, mode: int | None = None) -> None:
+        for parent in path.parents:
+            if parent.name.startswith(".simstate-stage-"):
+                rel = path.relative_to(parent).as_posix()
+                written_stage_relpaths.setdefault(parent.parent.name, set()).add(rel)
+                break
+        real_atomic_write(path, content, mode=mode)
 
-    # 2. On case-insensitive volumes, merge skips case-colliding existing files cleanly.
+    monkeypatch.setattr("simbox.fabric.protocol.atomic_write_bytes", _track_write)
+    new_prefs = plistlib.dumps({"fresh": True}, fmt=plistlib.FMT_BINARY)
+    restore_contained_regular_files(
+        cs_src,
+        cs_dst,
+        extra_writes={"Library/Preferences/com.example.demo.plist": new_prefs},
+        replace_subdirs=False,
+    )
+    # In case-sensitive mode, BOTH existing Save.json and incoming save.json are staged,
+    # while case-variant Com.Example.Demo.plist is replaced by com.example.demo.plist.
+    assert {"Save.json", "keep.txt", "save.json"} == written_stage_relpaths["cs-dst"]
+    assert {"com.example.demo.plist", "other.plist"} == written_stage_relpaths["Library"]
+    assert plistlib.loads(
+        (cs_dst / "Library" / "Preferences" / "com.example.demo.plist").read_bytes()
+    ) == {"fresh": True}
+    assert plistlib.loads((cs_dst / "Library" / "Preferences" / "other.plist").read_bytes()) == {
+        "keep": True
+    }
+
+    # 2. Case-insensitive merge mode (controlled): skips case-colliding Save.json cleanly.
+    written_stage_relpaths.clear()
     ci_dst = tmp_path / "ci-dst"
     (ci_dst / "Documents").mkdir(parents=True)
     (ci_dst / "Documents" / "Save.json").write_bytes(b"upper-existing")
@@ -2422,10 +2443,37 @@ def test_restore_contained_regular_files_merge_respects_volume_case_sensitivity(
 
     monkeypatch.setattr("simbox.fabric.protocol._dir_is_case_insensitive", lambda _d: True)
     restore_contained_regular_files(ci_src, ci_dst, replace_subdirs=False)
-    doc_names = sorted(p.name for p in (ci_dst / "Documents").iterdir())
-    assert doc_names == ["keep.txt", "save.json"]
+    assert {"keep.txt", "save.json"} == written_stage_relpaths["ci-dst"]
     assert (ci_dst / "Documents" / "save.json").read_bytes() == b"lower-new"
     assert (ci_dst / "Documents" / "keep.txt").read_bytes() == b"stay"
+
+    # 3. Mismatched case-lookup semantics between target_sub and sibling stage_dir fails closed
+    #    BEFORE publishing so target_sub is untouched!
+    mm_dst = tmp_path / "mm-dst"
+    (mm_dst / "Documents").mkdir(parents=True)
+    (mm_dst / "Documents" / "Save.json").write_bytes(b"untouched")
+    mm_src = tmp_path / "mm-src"
+    (mm_src / "Documents").mkdir(parents=True)
+    (mm_src / "Documents" / "save.json").write_bytes(b"incoming")
+
+    monkeypatch.setattr(
+        "simbox.fabric.protocol._dir_is_case_insensitive",
+        lambda d: d.name == "Documents",
+    )
+    with pytest.raises(FabricError, match="target directory case-lookup semantics"):
+        restore_contained_regular_files(mm_src, mm_dst, replace_subdirs=False)
+    assert (mm_dst / "Documents" / "Save.json").read_bytes() == b"untouched"
+    assert not os.path.lexists(mm_dst / "Documents" / "save.json")
+
+
+def test_dir_is_case_insensitive_host_probe_cleans_up(tmp_path: Path) -> None:
+    from simbox.fabric.protocol import _dir_is_case_insensitive
+
+    probe_dir = tmp_path / "probe-dir"
+    probe_dir.mkdir()
+    result = _dir_is_case_insensitive(probe_dir)
+    assert isinstance(result, bool)
+    assert list(probe_dir.glob(".simbox-ci-*")) == []
 
 
 def test_restore_device_state_succeeds_when_noreplace_unsupported(

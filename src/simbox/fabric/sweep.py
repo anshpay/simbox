@@ -966,14 +966,32 @@ def _as_finite_float(value: Any) -> float | None:
     return parsed
 
 
+def _describe_invalid_coord(value: Any) -> str:
+    """Return a bounded diagnostic reason for an invalid coordinate without calling repr(value)."""
+    if value is None:
+        return "null value"
+    if isinstance(value, bool):
+        return "boolean value"
+    if isinstance(value, float):
+        if math.isnan(value):
+            return "NaN float"
+        if math.isinf(value):
+            return "infinite float"
+        return "invalid float"
+    if isinstance(value, int):
+        return "overflowing integer"
+    return f"unsupported {type(value).__name__}"
+
+
 def _parse_element_frame(
     raw: Mapping[str, Any], *, scale: float | None = None
 ) -> tuple[dict[str, float] | None, str | None]:
     """Parse element frame geometry, flagging invalid supplied coordinates as malformed.
 
-    Omitted ``x``/``y`` origins default to ``0.0`` when valid ``width`` and ``height`` are
-    provided, whereas any supplied coordinate that is non-numeric, ``bool``, or non-finite
-    (such as ``inf`` or ``nan``) returns an error string instead of silently defaulting to ``0.0``.
+    Only absent ``x``/``y`` keys default to ``0.0`` when valid ``width`` and ``height`` are
+    provided; any present coordinate key whose value is ``None``, ``bool``, non-numeric,
+    non-finite (such as ``inf`` or ``nan``), or an overflowing integer returns a safe error
+    reason without formatting the raw value.
     """
     coords: dict[str, float] | None = None
     frame_obj = raw.get("frame")
@@ -982,10 +1000,11 @@ def _parse_element_frame(
             return None, f"frame must be an object, got {type(frame_obj).__name__}"
         parsed_coords: dict[str, float] = {}
         for k in ("x", "y", "width", "height"):
-            if k in frame_obj and frame_obj[k] is not None:
-                parsed = _as_finite_float(frame_obj[k])
+            if k in frame_obj:
+                val = frame_obj[k]
+                parsed = _as_finite_float(val)
                 if parsed is None:
-                    return None, f"invalid frame.{k} coordinate ({frame_obj[k]!r})"
+                    return None, f"invalid frame.{k} coordinate ({_describe_invalid_coord(val)})"
                 parsed_coords[k] = parsed
         if "width" in parsed_coords and "height" in parsed_coords:
             parsed_coords.setdefault("x", 0.0)
@@ -997,10 +1016,11 @@ def _parse_element_frame(
     if coords is None:
         top_coords: dict[str, float] = {}
         for k in ("x", "y", "width", "height"):
-            if k in raw and raw[k] is not None:
-                parsed = _as_finite_float(raw[k])
+            if k in raw:
+                val = raw[k]
+                parsed = _as_finite_float(val)
                 if parsed is None:
-                    return None, f"invalid {k} coordinate ({raw[k]!r})"
+                    return None, f"invalid {k} coordinate ({_describe_invalid_coord(val)})"
                 top_coords[k] = parsed
         if "width" in top_coords and "height" in top_coords:
             top_coords.setdefault("x", 0.0)

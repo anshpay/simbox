@@ -75,15 +75,17 @@ MAX_MAESTRO_STEPS = 256
 MAX_MAESTRO_RUNFLOW_DEPTH = 8
 MAX_MAESTRO_RUNFLOW_FILES = 32
 MAX_MAESTRO_RUNFLOW_VISITS = 512
-DEFAULT_WAIT_ANIMATION_MS = 5000
+DEFAULT_WAIT_ANIMATION_MS = 15_000
 MAX_WAIT_ANIMATION_SECONDS = 60.0
 MAX_XTOOL_CONFIG_BYTES = 256 * 1024  # 256 KiB
 MAX_SIMLOCK_LEASE_BYTES = 64 * 1024  # 64 KiB
 MIN_SIMLOCK_TTL_SECONDS = 5
 MAX_SIMLOCK_TTL_SECONDS = 86_400
 DEFAULT_SIMLOCK_TTL_SECONDS = 300
+_EXTERNAL_SIMLOCK_SUBPROCESS_GRACE_SECONDS = 15.0
 MAX_EXTRA_ARGS = 32
 _MAX_A11Y_TREE_NODES = 10_000
+_MAX_A11Y_TREE_VISITS = _MAX_A11Y_TREE_NODES * 4
 
 logger = logging.getLogger(__name__)
 
@@ -1049,6 +1051,25 @@ def acquire_simlock_lease(
             cs_platform, cs_device = _resolve_callstack_simlock_target(
                 clean_resource, platform=platform, device_model=device_model
             )
+            coord_dir: Path | None = None
+            coord_file: Path | None = None
+            if is_slug:
+                coord_dir = _simlock_leases_dir(paths)
+                coord_file = coord_dir / f"{clean_resource}.json"
+                with _simlock_dir_lock(coord_dir, timeout_seconds=clean_timeout):
+                    existing = _read_lease_file(coord_file, datetime.now(UTC))
+                    if existing is not None and existing.active:
+                        raise FabricError(
+                            f"Resource {clean_resource!r} is already leased via "
+                            f"{existing.backend_mode} simlock by {existing.owner!r} "
+                            f"(lease_id={existing.lease_id}, expires_at={existing.expires_at})",
+                            hint=(
+                                f"Wait until {existing.expires_at} or release it first with "
+                                f"'simbox interop simlock release {clean_resource} "
+                                f"--lease-id {existing.lease_id}'."
+                            ),
+                        )
+
             cmd = [simlock_bin, "lease", "--platform", cs_platform, "--device", cs_device]
             if ext_probe.supports_ttl:
                 cmd.extend(["--ttl", _format_simlock_duration(clean_ttl)])
@@ -1059,9 +1080,12 @@ def acquire_simlock_lease(
             cmd.append("--detach")
             if ext_probe.supports_json:
                 cmd.append("--json")
+            # Allow startup and grant-delivery headroom above Callstack's --timeout queue wait so
+            # a lease granted right at the queue deadline is not lost before its ID is printed.
+            subproc_timeout = clean_timeout + _EXTERNAL_SIMLOCK_SUBPROCESS_GRACE_SECONDS
             proc = run_argv(
                 cmd,
-                timeout=clean_timeout,
+                timeout=subproc_timeout,
                 c_locale=True,
                 error_cls=FabricError,
             )
@@ -1100,7 +1124,7 @@ def acquire_simlock_lease(
                 expires_iso = (
                     (now + timedelta(seconds=clean_ttl)).isoformat().replace("+00:00", "Z")
                 )
-            return SimlockLease(
+            ext_lease = SimlockLease(
                 lease_id=lease_info.lease_id,
                 resource=clean_resource,
                 owner=clean_owner,
@@ -1118,6 +1142,28 @@ def acquire_simlock_lease(
                     f"{clean_resource} ({cs_platform}:{cs_device})."
                 ),
             )
+            if coord_dir is not None and coord_file is not None:
+                try:
+                    with _simlock_dir_lock(coord_dir, timeout_seconds=clean_timeout):
+                        existing_after = _read_lease_file(coord_file, datetime.now(UTC))
+                        if existing_after is not None and existing_after.active:
+                            raise FabricError(
+                                f"Resource {clean_resource!r} was concurrently leased via "
+                                f"{existing_after.backend_mode} simlock by "
+                                f"{existing_after.owner!r} (lease_id={existing_after.lease_id})",
+                                hint="Retry after the conflicting lease is released or expires.",
+                            )
+                        atomic_write_json(coord_file, ext_lease.to_dict(), mode=0o600)
+                except BaseException:
+                    with contextlib.suppress(SimboxError, OSError):
+                        run_argv(
+                            [simlock_bin, "release", ext_lease.lease_id],
+                            timeout=min(clean_timeout, 10.0),
+                            c_locale=True,
+                            error_cls=FabricError,
+                        )
+                    raise
+            return ext_lease
         fallback_note = ext_probe.warning or (
             f"External simlock CLI at {simlock_bin} is unsupported; "
             "using built-in flock lease manager."
@@ -1150,6 +1196,17 @@ def acquire_simlock_lease(
         now = datetime.now(UTC)
         existing = _read_lease_file(lease_file, now)
         if existing is not None and existing.active:
+            if existing.backend_mode != "builtin":
+                raise FabricError(
+                    f"Resource {clean_resource!r} is already leased via {existing.backend_mode} "
+                    f"simlock by {existing.owner!r} "
+                    f"(lease_id={existing.lease_id}, expires_at={existing.expires_at})",
+                    hint=(
+                        f"Wait until {existing.expires_at} or release it first with "
+                        f"'simbox interop simlock release {clean_resource} "
+                        f"--lease-id {existing.lease_id}'."
+                    ),
+                )
             if not (reentrant and existing.owner == clean_owner):
                 raise FabricError(
                     f"Resource {clean_resource!r} is already leased by {existing.owner!r} "
@@ -1233,14 +1290,61 @@ def release_simlock_lease(
         )
 
     local_mismatch: SimlockLease | None = None
+    tracked_external_lease: SimlockLease | None = None
+    coord_leases_dir: Path | None = None
+    coord_lease_file: Path | None = None
     if is_slug:
-        leases_dir = _simlock_leases_dir(paths)
-        lease_file = leases_dir / f"{clean_resource}.json"
-        with _simlock_dir_lock(leases_dir, timeout_seconds=clean_timeout):
+        coord_leases_dir = _simlock_leases_dir(paths)
+        coord_lease_file = coord_leases_dir / f"{clean_resource}.json"
+        with _simlock_dir_lock(coord_leases_dir, timeout_seconds=clean_timeout):
             now = datetime.now(UTC)
-            existing = _read_lease_file(lease_file, now)
+            existing = _read_lease_file(coord_lease_file, now)
             if existing is not None:
-                if clean_lease_id is not None and existing.lease_id != clean_lease_id:
+                if existing.backend_mode == "external":
+                    if prefer_builtin:
+                        if existing.active:
+                            raise FabricError(
+                                f"Resource {clean_resource!r} is held by an active external "
+                                f"simlock lease {existing.lease_id!r}; cannot release with "
+                                "--builtin",
+                                hint=(
+                                    "Omit --builtin to release the external lease via the "
+                                    "external simlock CLI."
+                                ),
+                            )
+                        if clean_lease_id is not None and existing.lease_id != clean_lease_id:
+                            local_mismatch = existing
+                        else:
+                            coord_lease_file.unlink(missing_ok=True)
+                            return {
+                                "ok": True,
+                                "released": True,
+                                "resource": clean_resource,
+                                "lease_id": existing.lease_id,
+                                "owner": existing.owner,
+                                "backend_mode": "external",
+                                "detail": (
+                                    f"Cleaned up expired external simlock record "
+                                    f"{existing.lease_id} for {clean_resource}."
+                                ),
+                            }
+                    else:
+                        if clean_lease_id is None or existing.lease_id == clean_lease_id:
+                            if (
+                                not force
+                                and existing.active
+                                and clean_owner is not None
+                                and existing.owner != clean_owner
+                            ):
+                                raise FabricError(
+                                    f"Lease owner mismatch for {clean_resource!r}: held by "
+                                    f"{existing.owner!r}, not {clean_owner!r}",
+                                    hint="Pass the matching --owner or use --force.",
+                                )
+                            tracked_external_lease = existing
+                            if clean_lease_id is None:
+                                clean_lease_id = existing.lease_id
+                elif clean_lease_id is not None and existing.lease_id != clean_lease_id:
                     local_mismatch = existing
                 else:
                     if (
@@ -1254,7 +1358,7 @@ def release_simlock_lease(
                             f"{existing.owner!r}, not {clean_owner!r}",
                             hint="Pass the matching --owner or use --force.",
                         )
-                    lease_file.unlink(missing_ok=True)
+                    coord_lease_file.unlink(missing_ok=True)
                     return {
                         "ok": True,
                         "released": True,
@@ -1268,7 +1372,7 @@ def release_simlock_lease(
                         ),
                     }
             elif clean_lease_id is None:
-                lease_file.unlink(missing_ok=True)
+                coord_lease_file.unlink(missing_ok=True)
 
     fallback_note: str | None = None
     simlock_bin = None if prefer_builtin else shutil.which("simlock")
@@ -1292,6 +1396,15 @@ def release_simlock_lease(
                     f"simlock release failed (exit {proc.returncode}): "
                     f"{sanitize_detail(proc.stderr or proc.stdout)}"
                 )
+            if (
+                tracked_external_lease is not None
+                and coord_leases_dir is not None
+                and coord_lease_file is not None
+            ):
+                with _simlock_dir_lock(coord_leases_dir, timeout_seconds=clean_timeout):
+                    cur = _read_lease_file(coord_lease_file, datetime.now(UTC))
+                    if cur is not None and cur.lease_id == tracked_external_lease.lease_id:
+                        coord_lease_file.unlink(missing_ok=True)
             return {
                 "ok": True,
                 "released": True,
@@ -1303,6 +1416,16 @@ def release_simlock_lease(
         fallback_note = ext_probe.warning
         if fallback_note:
             logger.warning("%s", fallback_note)
+
+    if tracked_external_lease is not None and tracked_external_lease.active:
+        reason = fallback_note or "External Callstack simlock CLI is not installed on PATH."
+        raise FabricError(
+            f"Cannot release active external simlock lease {tracked_external_lease.lease_id!r} "
+            f"for {clean_resource!r}: {reason}",
+            hint=(
+                "Install or restore the external simlock CLI on PATH to release the external lease."
+            ),
+        )
 
     if local_mismatch is not None:
         raise FabricError(
@@ -2555,11 +2678,20 @@ def _tree_matches_selector(elements: Any, field: str, expected: str) -> tuple[bo
     else:
         target_keys = _A11Y_ALL_FIELDS
     stack: list[Any] = [elements]
-    visited = 0
-    while stack and visited < _MAX_A11Y_TREE_NODES:
+    nodes_visited = 0
+    total_visits = 0
+    truncated = False
+    while stack:
         cur = stack.pop()
-        visited += 1
+        total_visits += 1
+        if total_visits > _MAX_A11Y_TREE_VISITS:
+            truncated = True
+            break
         if isinstance(cur, Mapping):
+            if nodes_visited >= _MAX_A11Y_TREE_NODES:
+                truncated = True
+                break
+            nodes_visited += 1
             if cur.get("hidden") is True or cur.get("visible") is False:
                 continue
             for key in target_keys:
@@ -2572,7 +2704,7 @@ def _tree_matches_selector(elements: Any, field: str, expected: str) -> tuple[bo
                     stack.extend(child)
         elif isinstance(cur, Sequence) and not isinstance(cur, (str, bytes, bytearray)):
             stack.extend(cur)
-    return False, bool(stack)
+    return False, truncated
 
 
 def _validate_native_assertion_selector(
@@ -2904,6 +3036,8 @@ def _run_native_wait_for_animation(
                 ),
             )
         if not tree_res.ok or tree_res.data.get("parse_failed") is True:
+            if tree_res.data.get("timed_out") is True:
+                break
             return MaestroRunStepResult(
                 index=step.index,
                 command=step.command,

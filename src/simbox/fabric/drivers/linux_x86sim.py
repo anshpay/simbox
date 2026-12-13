@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import platform
 import re
+import subprocess
 import sys
 import time
 from collections.abc import Mapping, Sequence
@@ -1760,7 +1761,10 @@ class LinuxX86SimDriver:
             snap = self._get_client().snapshot(
                 clean_name, as_json=True, all_elements=True, timeout=clean_timeout
             )
-        except (SimboxError, OSError) as exc:
+        except (SimboxError, TimeoutError, OSError) as exc:
+            timed_out = isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)) or isinstance(
+                exc.__cause__, (TimeoutError, subprocess.TimeoutExpired)
+            )
             return DriverActionResult(
                 ok=False,
                 backend=self.backend,
@@ -1769,7 +1773,11 @@ class LinuxX86SimDriver:
                 device=clean_name,
                 detail=sanitize_detail(str(exc)),
                 duration_ms=self._duration_ms(started),
-                data={"elements": [], "error_type": type(exc).__name__},
+                data={
+                    "elements": [],
+                    "error_type": type(exc).__name__,
+                    "timed_out": timed_out,
+                },
             )
         raw_snap = snap.get("snapshot") if isinstance(snap, Mapping) else None
         if not isinstance(raw_snap, (list, Mapping)):

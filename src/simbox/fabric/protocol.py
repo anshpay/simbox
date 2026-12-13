@@ -1276,7 +1276,25 @@ def restore_contained_regular_files(
             os.chmod(stage_dir, 0o700)
             staged_dirs.append((sub, target_sub, stage_dir))
             if not replace_subdirs and target_sub.is_dir():
-                dest_case_insensitive = _dir_is_case_insensitive(stage_dir)
+                try:
+                    target_case_insensitive = _dir_is_case_insensitive(target_sub)
+                    stage_case_insensitive = _dir_is_case_insensitive(stage_dir)
+                except OSError as exc:
+                    raise FabricError(
+                        f"Cannot verify case-lookup semantics before merging {target_sub}: {exc}"
+                    ) from exc
+                if target_case_insensitive != stage_case_insensitive:
+                    raise FabricError(
+                        f"Refusing to merge {target_sub}: target directory case-lookup semantics "
+                        f"({'case-insensitive' if target_case_insensitive else 'case-sensitive'}) "
+                        "differ from sibling staging directory "
+                        f"({'case-insensitive' if stage_case_insensitive else 'case-sensitive'})",
+                        hint=(
+                            "Replace the directory explicitly instead of merging, or align the "
+                            "directory casefolding attribute with its parent."
+                        ),
+                    )
+                dest_case_insensitive = target_case_insensitive
                 staged_exact = staged_payloads[sub]
                 staged_folded = (
                     {"/".join(seg.casefold() for seg in k.split("/")) for k in staged_payloads[sub]}

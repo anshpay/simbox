@@ -1417,7 +1417,13 @@ def test_native_maestro_wait_for_animation_polls_stability_and_fails_honestly(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     paths = SimboxPaths(home=tmp_path / "simbox-home")
-    monkeypatch.setattr("simbox.fabric.interop.time.sleep", lambda _s: None)
+    clock = [1000.0]
+
+    def _fake_sleep(secs: float) -> None:
+        clock[0] += secs
+
+    monkeypatch.setattr("simbox.fabric.interop.time.monotonic", lambda: clock[0])
+    monkeypatch.setattr("simbox.fabric.interop.time.sleep", _fake_sleep)
 
     wait_flow = tmp_path / "wait.yaml"
     wait_flow.write_text(
@@ -1425,7 +1431,7 @@ def test_native_maestro_wait_for_animation_polls_stability_and_fails_honestly(
         encoding="utf-8",
     )
 
-    # 1. Tree changes on poll 1->2, then stabilizes on poll 2==3 -> succeeds
+    # 1. Tree changes on poll 1->2, then stabilizes on poll 2==3 -> succeeds deterministically
     stable_drv = _InteropFakeDriver(
         node_id="local-x86sim",
         backend=BackendKind.LINUX_X86SIM,
@@ -1447,6 +1453,7 @@ def test_native_maestro_wait_for_animation_polls_stability_and_fails_honestly(
     assert res_ok.ok is True
     assert stable_drv.a11y_capture_count == 3
     assert res_ok.step_results[0].data["polls"] == 3
+    assert res_ok.step_results[0].data["stabilized"] is True
 
     # 2. Unsupported backend (supported=False) fails honestly instead of blind 50ms sleep
     unsup_drv = _InteropFakeDriver(
@@ -1484,13 +1491,7 @@ def test_native_maestro_wait_for_animation_polls_stability_and_fails_honestly(
         "appId: com.example.demo\n---\n- waitForAnimationToEnd:\n    timeout: 500\n- launchApp\n",
         encoding="utf-8",
     )
-    tick = [0.0]
-
-    def _advancing_monotonic() -> float:
-        tick[0] += 0.2
-        return tick[0]
-
-    monkeypatch.setattr("simbox.fabric.interop.time.monotonic", _advancing_monotonic)
+    clock[0] = 2000.0
     jitter_drv = _InteropFakeDriver(
         node_id="local-x86sim",
         backend=BackendKind.LINUX_X86SIM,
@@ -2461,7 +2462,8 @@ def test_simlock_probes_lease_help_for_detach_and_refuses_attached_lease(
     monkeypatch.setattr("simbox.fabric.interop.run_argv", _no_detach_anywhere)
 
     # Slug-only falls back to built-in without ever invoking attached 'simlock lease'
-    fb = acquire_simlock_lease(paths, "iphone18", owner="ci-2", ttl_seconds=60)
+    paths_fb = SimboxPaths(home=tmp_path / "simbox-home-fb")
+    fb = acquire_simlock_lease(paths_fb, "iphone18", owner="ci-2", ttl_seconds=60)
     assert fb.backend_mode == "builtin"
     assert "--detach" in fb.detail
     assert ["/usr/local/bin/simlock", "lease", "--help"] in invoked
@@ -2469,7 +2471,7 @@ def test_simlock_probes_lease_help_for_detach_and_refuses_attached_lease(
 
     # Explicit --platform fails closed without falling back or launching attached lease
     with pytest.raises(FabricError, match="--detach"):
-        acquire_simlock_lease(paths, "iphone18", owner="ci-3", ttl_seconds=60, platform="ios")
+        acquire_simlock_lease(paths_fb, "iphone18", owner="ci-3", ttl_seconds=60, platform="ios")
 
     # probe_interop_status honestly reports simlock unavailable when --detach is missing
     status = probe_interop_status(paths)
@@ -2481,7 +2483,6 @@ def test_simlock_probes_lease_help_for_detach_and_refuses_attached_lease(
 def test_simlock_external_ttl_deadline_priority_and_already_expired_fails_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    paths = SimboxPaths(home=tmp_path / "simbox-home")
     fixed_now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
 
     class _FrozenDatetime(datetime):
@@ -2533,23 +2534,32 @@ def test_simlock_external_ttl_deadline_priority_and_already_expired_fails_closed
 
     monkeypatch.setattr("simbox.fabric.interop.run_argv", _fake_simlock)
 
-    lease_top = acquire_simlock_lease(paths, "iphone18", owner="ci-1", ttl_seconds=90)
+    lease_top = acquire_simlock_lease(
+        SimboxPaths(home=tmp_path / "simbox-home-top"), "iphone18", owner="ci-1", ttl_seconds=90
+    )
     assert lease_top.active is True
     assert lease_top.expired is False
     assert lease_top.expires_at == "2026-06-01T12:00:15Z"
     assert lease_top.ttl_seconds == 15
 
-    lease_iso = acquire_simlock_lease(paths, "iphone18", owner="ci-2", ttl_seconds=90)
+    lease_iso = acquire_simlock_lease(
+        SimboxPaths(home=tmp_path / "simbox-home-iso"), "iphone18", owner="ci-2", ttl_seconds=90
+    )
     assert lease_iso.active is True
     assert lease_iso.expired is False
     assert lease_iso.expires_at == future_25s_iso
     assert lease_iso.ttl_seconds == 25
 
-    for _ in range(3):
+    for idx in range(3):
         with pytest.raises(
             FabricError, match="External simlock returned an already-expired lease grant"
         ) as exc_info:
-            acquire_simlock_lease(paths, "iphone18", owner="ci-exp", ttl_seconds=90)
+            acquire_simlock_lease(
+                SimboxPaths(home=tmp_path / f"simbox-home-exp-{idx}"),
+                "iphone18",
+                owner="ci-exp",
+                ttl_seconds=90,
+            )
         assert exc_info.value.hint and "--ttl" in exc_info.value.hint
 
 
@@ -2650,3 +2660,221 @@ def test_native_maestro_a11y_traversal_budget_fails_inconclusive_assertions(tmp_
     assert res_complete_vis.ok is False
     assert "not visible" in res_complete_vis.step_results[0].detail.lower()
     assert "truncated" not in res_complete_vis.step_results[0].data
+
+    # Exact 10,000-element flat list must NOT count the outer list container and MUST pass
+    exact_10k_drv = _InteropFakeDriver(
+        node_id="local-x86sim",
+        backend=BackendKind.LINUX_X86SIM,
+        provenance=HardwareProvenance.LINUX_EMULATED,
+        a11y_elements=[{"role": "text", "label": f"item-{i}"} for i in range(10_000)],
+    )
+    res_10k = run_maestro_flow(
+        paths,
+        not_vis_flow,
+        device_name="iphone18",
+        prefer_native=True,
+        executors={manifest.node_id: (manifest, exact_10k_drv)},
+    )
+    assert res_10k.ok is True
+    assert "truncated" not in res_10k.step_results[0].data
+
+
+def test_simlock_mutual_exclusion_between_builtin_and_external_and_subprocess_grace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = SimboxPaths(home=tmp_path / "simbox-home")
+    monkeypatch.setattr(
+        "simbox.fabric.interop.shutil.which",
+        lambda name: "/usr/local/bin/simlock" if name == "simlock" else None,
+    )
+    invoked: list[tuple[list[str], float]] = []
+
+    def _fake_simlock(argv: Sequence[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        cmd = list(argv)
+        invoked.append((cmd, float(kw.get("timeout", 0.0))))
+        if cmd[1:] == ["--help"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=(
+                    "Commands:\n"
+                    "  lease (--platform --device --ttl --timeout --detach --json)\n"
+                    "  release\n"
+                ),
+                stderr="",
+            )
+        if cmd[1] == "lease":
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=json.dumps({"lease": {"id": "cs-excl-1"}}),
+                stderr="",
+            )
+        if cmd[1] == "release":
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="unexpected")
+
+    monkeypatch.setattr("simbox.fabric.interop.run_argv", _fake_simlock)
+
+    # 1. Active built-in lease blocks external acquisition before invoking 'simlock lease'
+    local_lease = acquire_simlock_lease(
+        paths, "iphone18", owner="job-a", ttl_seconds=60, prefer_builtin=True
+    )
+    assert local_lease.backend_mode == "builtin"
+    with pytest.raises(FabricError, match="already leased via builtin simlock"):
+        acquire_simlock_lease(paths, "iphone18", owner="job-b", ttl_seconds=60)
+    assert not any(len(c) > 1 and c[1] == "lease" and "--help" not in c for c, _ in invoked)
+
+    release_simlock_lease(paths, "iphone18", owner="job-a", prefer_builtin=True)
+    invoked.clear()
+
+    # 2. External lease passes --timeout 10s while granting >10s subprocess grace headroom,
+    #    and blocks subsequent built-in (even reentrant!) and external acquisitions.
+    ext_lease = acquire_simlock_lease(
+        paths, "iphone18", owner="job-b", ttl_seconds=60, timeout_seconds=10.0
+    )
+    assert ext_lease.backend_mode == "external"
+    lease_calls = [
+        (c, to) for c, to in invoked if len(c) > 1 and c[1] == "lease" and "--help" not in c
+    ]
+    assert len(lease_calls) == 1
+    assert "--timeout" in lease_calls[0][0]
+    assert lease_calls[0][0][lease_calls[0][0].index("--timeout") + 1] == "10s"
+    assert lease_calls[0][1] > 10.0
+
+    with pytest.raises(FabricError, match="already leased via external simlock"):
+        acquire_simlock_lease(
+            paths, "iphone18", owner="job-b", ttl_seconds=60, reentrant=True, prefer_builtin=True
+        )
+    with pytest.raises(FabricError, match="already leased via external simlock"):
+        acquire_simlock_lease(paths, "iphone18", owner="job-c", ttl_seconds=60)
+    with pytest.raises(FabricError, match="cannot release with --builtin"):
+        release_simlock_lease(paths, "iphone18", prefer_builtin=True)
+
+    # 3. Releasing external lease delegates to external CLI and clears local coordination record
+    rel = release_simlock_lease(paths, "iphone18", lease_id=ext_lease.lease_id)
+    assert rel["released"] is True
+    assert rel["backend_mode"] == "external"
+    assert any(c == ["/usr/local/bin/simlock", "release", ext_lease.lease_id] for c, _ in invoked)
+
+    # Now built-in acquisition succeeds cleanly
+    reacquired = acquire_simlock_lease(
+        paths, "iphone18", owner="job-d", ttl_seconds=60, prefer_builtin=True
+    )
+    assert reacquired.backend_mode == "builtin"
+
+
+def test_native_maestro_default_animation_wait_15s_and_capture_timeout_continues_flow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from simbox.errors import SubprocessError
+    from simbox.fabric.drivers.linux_x86sim import LinuxX86SimDriver
+    from simbox.fabric.interop import DEFAULT_WAIT_ANIMATION_MS
+
+    assert DEFAULT_WAIT_ANIMATION_MS == 15_000
+
+    # 1. Verify LinuxX86SimDriver.capture_accessibility_tree marks timeout explicitly
+    paths = SimboxPaths(home=tmp_path / "simbox-home")
+    x86_drv = LinuxX86SimDriver(paths=paths)
+
+    class _TimeoutClient:
+        def snapshot(self, *_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            cause = subprocess.TimeoutExpired(cmd=["x86sim", "snapshot"], timeout=0.5)
+            raise SubprocessError("x86sim command timed out after 0.5s") from cause
+
+    monkeypatch.setattr(x86_drv, "_get_client", lambda: _TimeoutClient())
+    cap_res = x86_drv.capture_accessibility_tree("iphone18", timeout=0.5)
+    assert cap_res.ok is False
+    assert cap_res.data.get("timed_out") is True
+
+    # 2. Omitted timeout defaults to 15s (waits past 5s and settles at 8s)
+    clock = [5000.0]
+
+    def _sleep_step(secs: float) -> None:
+        clock[0] += secs
+
+    monkeypatch.setattr("simbox.fabric.interop.time.monotonic", lambda: clock[0])
+    monkeypatch.setattr("simbox.fabric.interop.time.sleep", _sleep_step)
+
+    class _SlowSettleDriver(_InteropFakeDriver):
+        def capture_accessibility_tree(
+            self, device_name: str, *, timeout: float = 30.0
+        ) -> DriverActionResult:
+            clock[0] += 4.0  # poll 1 @ +4s, poll 2 @ +8s, poll 3 @ +12s (within 15s default!)
+            return super().capture_accessibility_tree(device_name, timeout=timeout)
+
+    slow_drv = _SlowSettleDriver(
+        node_id="local-x86sim",
+        backend=BackendKind.LINUX_X86SIM,
+        provenance=HardwareProvenance.LINUX_EMULATED,
+        a11y_sequence=[
+            [{"label": "Animating"}],
+            [{"label": "Ready"}],
+            [{"label": "Ready"}],
+        ],
+    )
+    manifest = slow_drv.probe_capabilities()
+    default_wait_flow = tmp_path / "default-wait.yaml"
+    default_wait_flow.write_text(
+        "appId: com.example.demo\n---\n- waitForAnimationToEnd\n- launchApp\n",
+        encoding="utf-8",
+    )
+    res_15s = run_maestro_flow(
+        paths,
+        default_wait_flow,
+        device_name="iphone18",
+        prefer_native=True,
+        executors={manifest.node_id: (manifest, slow_drv)},
+    )
+    assert res_15s.ok is True
+    assert res_15s.step_results[0].data["stabilized"] is True
+    assert res_15s.step_results[0].data["polls"] == 3
+
+    # 3. Capture returning timed_out=True at wait deadline continues flow to subsequent steps,
+    #    whereas non-timeout capture failure (timed_out=False) stops the flow.
+    class _TimedOutCaptureDriver(_InteropFakeDriver):
+        def __init__(self, *, timed_out: bool) -> None:
+            super().__init__(
+                node_id="local-x86sim",
+                backend=BackendKind.LINUX_X86SIM,
+                provenance=HardwareProvenance.LINUX_EMULATED,
+            )
+            self._timed_out = timed_out
+
+        def capture_accessibility_tree(
+            self, device_name: str, *, timeout: float = 30.0
+        ) -> DriverActionResult:
+            return DriverActionResult(
+                ok=False,
+                backend=self.backend,
+                node_id=self.node_id,
+                action="capture-a11y",
+                device=device_name,
+                detail="timed out" if self._timed_out else "daemon crashed",
+                data={"elements": [], "timed_out": self._timed_out},
+            )
+
+    to_drv = _TimedOutCaptureDriver(timed_out=True)
+    res_to_cont = run_maestro_flow(
+        paths,
+        default_wait_flow,
+        device_name="iphone18",
+        prefer_native=True,
+        executors={manifest.node_id: (manifest, to_drv)},
+    )
+    assert res_to_cont.ok is True
+    assert res_to_cont.steps_executed == 2
+    assert res_to_cont.step_results[0].data["timed_out"] is True
+    assert ("launch", ("iphone18", "com.example.demo")) in to_drv.calls
+
+    err_drv = _TimedOutCaptureDriver(timed_out=False)
+    res_non_to = run_maestro_flow(
+        paths,
+        default_wait_flow,
+        device_name="iphone18",
+        prefer_native=True,
+        executors={manifest.node_id: (manifest, err_drv)},
+    )
+    assert res_non_to.ok is False
+    assert res_non_to.steps_executed == 1
+    assert err_drv.calls == []

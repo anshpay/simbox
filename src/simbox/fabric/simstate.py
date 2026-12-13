@@ -907,7 +907,7 @@ def create_simstate(
                     f"MAX_SIMSTATE_WIRE_BYTES ({MAX_SIMSTATE_WIRE_BYTES})"
                 )
             os.fsync(raw_fh.fileno())
-        os.chmod(tmp_path, 0o644)
+        os.chmod(tmp_path, 0o600)
         os.replace(tmp_path, dest)
         tmp_path = None
         fsync_dir(dest.parent)

@@ -2027,7 +2027,62 @@ def test_audit_accessibility_tree_flags_malformed_geometry_and_defaults_omitted_
     assert nan_top_rep.passed is False
     assert any(v.kind == "malformed_geometry" for v in nan_top_rep.violations)
 
-    # 3. Omitted x/y still defaults cleanly to 0.0 when width/height are valid
+    # 3. Explicit null coordinates (both frame and top-level) fail with malformed_geometry
+    null_frame_rep = audit_accessibility_tree(
+        [
+            {
+                "role": "AXButton",
+                "label": "NullX",
+                "identifier": "btn-null-x",
+                "frame": {"x": None, "width": 50, "height": 50},
+            }
+        ],
+        viewport=(390.0, 844.0),
+    )
+    assert null_frame_rep.passed is False
+    assert any(
+        v.kind == "malformed_geometry" and "null" in v.detail.lower()
+        for v in null_frame_rep.violations
+    )
+
+    null_top_rep = audit_accessibility_tree(
+        [
+            {
+                "role": "AXButton",
+                "label": "NullTopY",
+                "identifier": "btn-null-top-y",
+                "y": None,
+                "width": 50,
+                "height": 50,
+            }
+        ],
+        viewport=(390.0, 844.0),
+    )
+    assert null_top_rep.passed is False
+    assert any(
+        v.kind == "malformed_geometry" and "null" in v.detail.lower()
+        for v in null_top_rep.violations
+    )
+
+    # 4. Huge overflowing int (10**5000) returns malformed_geometry without ValueError on str/repr
+    huge_int_rep = audit_accessibility_tree(
+        [
+            {
+                "role": "AXButton",
+                "label": "HugeInt",
+                "identifier": "btn-huge",
+                "frame": {"x": 10**5000, "y": 10, "width": 50, "height": 50},
+            }
+        ],
+        viewport=(390.0, 844.0),
+    )
+    assert huge_int_rep.passed is False
+    assert any(
+        v.kind == "malformed_geometry" and "overflowing integer" in v.detail.lower()
+        for v in huge_int_rep.violations
+    )
+
+    # 5. Omitted x/y still defaults cleanly to 0.0 when width/height are valid
     omitted_origin_rep = audit_accessibility_tree(
         [
             {
