@@ -1309,6 +1309,30 @@ def restore_contained_regular_files(
                     dirnames.sort()
                     filenames.sort()
                     cur_dir = Path(dirpath)
+                    if cur_dir != target_sub:
+                        try:
+                            nested_case_insensitive = _dir_is_case_insensitive(cur_dir)
+                        except OSError as exc:
+                            raise FabricError(
+                                f"Cannot verify case-lookup semantics before merging "
+                                f"{cur_dir}: {exc}"
+                            ) from exc
+                        if nested_case_insensitive != target_case_insensitive:
+                            nested_mode = (
+                                "case-insensitive" if nested_case_insensitive else "case-sensitive"
+                            )
+                            parent_mode = (
+                                "case-insensitive" if target_case_insensitive else "case-sensitive"
+                            )
+                            raise FabricError(
+                                f"Refusing to merge {target_sub}: nested directory {cur_dir} "
+                                f"case-lookup semantics ({nested_mode}) differ from containing "
+                                f"directory ({parent_mode})",
+                                hint=(
+                                    "Replace the directory explicitly instead of merging, or "
+                                    "align nested directory casefolding with the target subdir."
+                                ),
+                            )
                     for dname in dirnames:
                         dpath = cur_dir / dname
                         if dpath.is_symlink():

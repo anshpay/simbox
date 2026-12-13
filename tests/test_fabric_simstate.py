@@ -2463,7 +2463,24 @@ def test_restore_contained_regular_files_merge_respects_volume_case_sensitivity(
     with pytest.raises(FabricError, match="target directory case-lookup semantics"):
         restore_contained_regular_files(mm_src, mm_dst, replace_subdirs=False)
     assert (mm_dst / "Documents" / "Save.json").read_bytes() == b"untouched"
-    assert not os.path.lexists(mm_dst / "Documents" / "save.json")
+    assert [p.name for p in (mm_dst / "Documents").iterdir()] == ["Save.json"]
+
+    # 4. Nested directory with differing case-lookup semantics also fails closed BEFORE publishing
+    nested_dst = tmp_path / "nested-dst"
+    (nested_dst / "Documents" / "Saves").mkdir(parents=True)
+    (nested_dst / "Documents" / "Saves" / "Save.json").write_bytes(b"nested-untouched")
+    nested_src = tmp_path / "nested-src"
+    (nested_src / "Documents" / "Saves").mkdir(parents=True)
+    (nested_src / "Documents" / "Saves" / "save.json").write_bytes(b"nested-incoming")
+
+    monkeypatch.setattr(
+        "simbox.fabric.protocol._dir_is_case_insensitive",
+        lambda d: d.name == "Saves",
+    )
+    with pytest.raises(FabricError, match=r"nested directory .* case-lookup semantics"):
+        restore_contained_regular_files(nested_src, nested_dst, replace_subdirs=False)
+    assert (nested_dst / "Documents" / "Saves" / "Save.json").read_bytes() == b"nested-untouched"
+    assert [p.name for p in (nested_dst / "Documents" / "Saves").iterdir()] == ["Save.json"]
 
 
 def test_dir_is_case_insensitive_host_probe_cleans_up(tmp_path: Path) -> None:

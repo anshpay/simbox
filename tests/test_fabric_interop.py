@@ -2830,20 +2830,37 @@ def test_native_maestro_default_animation_wait_15s_and_capture_timeout_continues
     assert res_15s.step_results[0].data["stabilized"] is True
     assert res_15s.step_results[0].data["polls"] == 3
 
-    # 3. Capture returning timed_out=True at wait deadline continues flow to subsequent steps,
-    #    whereas non-timeout capture failure (timed_out=False) stops the flow.
+    # 3. Capture returning timed_out=True retries while budget remains and exits only once the
+    #    wait deadline passes; non-timeout capture failure (timed_out=False) stops the flow.
     class _TimedOutCaptureDriver(_InteropFakeDriver):
-        def __init__(self, *, timed_out: bool) -> None:
+        def __init__(self, *, timed_out: bool, fail_before_deadline: bool = False) -> None:
             super().__init__(
                 node_id="local-x86sim",
                 backend=BackendKind.LINUX_X86SIM,
                 provenance=HardwareProvenance.LINUX_EMULATED,
             )
             self._timed_out = timed_out
+            self._fail_before_deadline = fail_before_deadline
+            self.capture_attempts = 0
 
         def capture_accessibility_tree(
             self, device_name: str, *, timeout: float = 30.0
         ) -> DriverActionResult:
+            self.capture_attempts += 1
+            if self._timed_out:
+                if self._fail_before_deadline and self.capture_attempts == 1:
+                    # Simulate a capture timeout when wait budget still remains -> must retry!
+                    clock[0] += 1.0
+                    return DriverActionResult(
+                        ok=False,
+                        backend=self.backend,
+                        node_id=self.node_id,
+                        action="capture-a11y",
+                        device=device_name,
+                        detail="early capture timeout",
+                        data={"elements": [], "timed_out": True},
+                    )
+                clock[0] += timeout
             return DriverActionResult(
                 ok=False,
                 backend=self.backend,
@@ -2854,7 +2871,8 @@ def test_native_maestro_default_animation_wait_15s_and_capture_timeout_continues
                 data={"elements": [], "timed_out": self._timed_out},
             )
 
-    to_drv = _TimedOutCaptureDriver(timed_out=True)
+    clock[0] = 6000.0
+    to_drv = _TimedOutCaptureDriver(timed_out=True, fail_before_deadline=True)
     res_to_cont = run_maestro_flow(
         paths,
         default_wait_flow,
@@ -2863,6 +2881,7 @@ def test_native_maestro_default_animation_wait_15s_and_capture_timeout_continues
         executors={manifest.node_id: (manifest, to_drv)},
     )
     assert res_to_cont.ok is True
+    assert to_drv.capture_attempts >= 2
     assert res_to_cont.steps_executed == 2
     assert res_to_cont.step_results[0].data["timed_out"] is True
     assert ("launch", ("iphone18", "com.example.demo")) in to_drv.calls
@@ -2878,3 +2897,128 @@ def test_native_maestro_default_animation_wait_15s_and_capture_timeout_continues
     assert res_non_to.ok is False
     assert res_non_to.steps_executed == 1
     assert err_drv.calls == []
+
+
+def test_simlock_grace_only_with_timeout_flag_lock_expiry_recheck_and_tombstone_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Without --timeout advertised by external CLI, subprocess timeout stays at clean_timeout.
+    paths_no_to = SimboxPaths(home=tmp_path / "no-timeout-flag")
+    monkeypatch.setattr(
+        "simbox.fabric.interop.shutil.which",
+        lambda name: "/usr/local/bin/simlock" if name == "simlock" else None,
+    )
+    recorded_timeouts: list[float] = []
+
+    def _no_timeout_flag_cli(argv: Sequence[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        cmd = list(argv)
+        if cmd[1:] == ["--help"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=(
+                    "Commands:\n  lease (--platform --device --ttl --detach --json)\n  release\n"
+                ),
+                stderr="",
+            )
+        if cmd[1] == "lease":
+            recorded_timeouts.append(float(kw.get("timeout", 0.0)))
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=json.dumps({"lease": {"id": "cs-no-to"}}), stderr=""
+            )
+        if cmd[1] == "release":
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="unexpected")
+
+    monkeypatch.setattr("simbox.fabric.interop.run_argv", _no_timeout_flag_cli)
+    no_to_lease = acquire_simlock_lease(
+        paths_no_to, "iphone18", owner="job-1", ttl_seconds=60, timeout_seconds=10.0
+    )
+    assert no_to_lease.backend_mode == "external"
+    assert recorded_timeouts == [10.0]
+
+    # 2. If lock contention delays cleanup after external 'simlock release' succeeds, a tombstone
+    #    immediately unblocks the next locked acquire without re-running external release!
+    ext_release_calls: list[list[str]] = []
+
+    def _track_rel_cli(argv: Sequence[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        cmd = list(argv)
+        if cmd[1] == "release":
+            ext_release_calls.append(cmd)
+        return _no_timeout_flag_cli(argv, **kw)
+
+    monkeypatch.setattr("simbox.fabric.interop.run_argv", _track_rel_cli)
+    real_dir_lock = __import__(
+        "simbox.fabric.interop", fromlist=["_simlock_dir_lock"]
+    )._simlock_dir_lock
+    lock_call_count = [0]
+
+    @contextlib.contextmanager
+    def _contended_second_lock(leases_dir: Path, *, timeout_seconds: float = 10.0) -> Any:
+        lock_call_count[0] += 1
+        if lock_call_count[0] == 2:
+            raise FabricError("Simulated lock contention during post-release cleanup")
+        with real_dir_lock(leases_dir, timeout_seconds=timeout_seconds):
+            yield
+
+    monkeypatch.setattr("simbox.fabric.interop._simlock_dir_lock", _contended_second_lock)
+    rel = release_simlock_lease(paths_no_to, "iphone18", lease_id="cs-no-to")
+    assert rel["released"] is True
+    assert len(ext_release_calls) == 1
+
+    # Restore normal lock -> subsequent built-in acquire sees tombstone and succeeds immediately!
+    monkeypatch.setattr("simbox.fabric.interop._simlock_dir_lock", real_dir_lock)
+    next_lease = acquire_simlock_lease(
+        paths_no_to, "iphone18", owner="job-2", ttl_seconds=60, prefer_builtin=True
+    )
+    assert next_lease.backend_mode == "builtin"
+    assert len(ext_release_calls) == 1
+
+    # 3. External grant that expires while waiting for registry lock fails closed & releases grant!
+    paths_exp = SimboxPaths(home=tmp_path / "expire-during-lock")
+    base_time = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
+    now_samples = [
+        base_time,  # pre-check
+        base_time,  # post-grant expiry check (still 10s left)
+        base_time + timedelta(seconds=15),  # inside post-grant lock (now expired!)
+    ]
+    idx_now = [0]
+
+    class _AdvancingDatetime(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:
+            pos = min(idx_now[0], len(now_samples) - 1)
+            idx_now[0] += 1
+            return now_samples[pos]
+
+    monkeypatch.setattr("simbox.fabric.interop.datetime", _AdvancingDatetime)
+    exp_deadline_ms = int((base_time + timedelta(seconds=10)).timestamp() * 1000)
+    released_expired: list[list[str]] = []
+
+    def _short_ttl_cli(argv: Sequence[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        cmd = list(argv)
+        if cmd[1:] == ["--help"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=(
+                    "Commands:\n  lease (--platform --device --ttl --detach --json)\n  release\n"
+                ),
+                stderr="",
+            )
+        if cmd[1] == "lease":
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=json.dumps({"lease": {"id": "cs-exp-lock", "ttlDeadline": exp_deadline_ms}}),
+                stderr="",
+            )
+        if cmd[1] == "release":
+            released_expired.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="unexpected")
+
+    monkeypatch.setattr("simbox.fabric.interop.run_argv", _short_ttl_cli)
+    with pytest.raises(FabricError, match="expired before it was published"):
+        acquire_simlock_lease(paths_exp, "iphone18", owner="job-3", ttl_seconds=60)
+    assert released_expired == [["/usr/local/bin/simlock", "release", "cs-exp-lock"]]

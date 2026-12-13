@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import fcntl
+import hashlib
 import logging
 import math
 import os
@@ -20,7 +21,12 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from simbox.core.fs import atomic_write_json, read_bounded_regular_bytes, remove_path_force
+from simbox.core.fs import (
+    atomic_write_json,
+    fsync_dir,
+    read_bounded_regular_bytes,
+    remove_path_force,
+)
 from simbox.core.subproc import run_argv
 from simbox.core.validate import (
     has_control_chars,
@@ -498,6 +504,11 @@ def _parse_iso_utc(raw: str) -> datetime | None:
     return dt.astimezone(UTC)
 
 
+def _released_tombstone_path(leases_dir: Path, lease_id: str) -> Path:
+    digest = hashlib.sha256(lease_id.encode("utf-8")).hexdigest()[:24]
+    return leases_dir / f".released-{digest}"
+
+
 def _read_lease_file(lease_path: Path, now: datetime) -> SimlockLease | None:
     if not lease_path.is_file() or lease_path.is_symlink():
         return None
@@ -517,6 +528,13 @@ def _read_lease_file(lease_path: Path, now: datetime) -> SimlockLease | None:
     if not all(
         isinstance(x, str) and x for x in (resource, lease_id, owner, acquired_at, expires_at)
     ):
+        return None
+    tomb = _released_tombstone_path(lease_path.parent, str(lease_id))
+    if tomb.is_file() and not tomb.is_symlink():
+        with contextlib.suppress(OSError):
+            lease_path.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            tomb.unlink(missing_ok=True)
         return None
     if isinstance(ttl, bool) or not isinstance(ttl, int) or ttl < 1:
         return None
@@ -1080,9 +1098,13 @@ def acquire_simlock_lease(
             cmd.append("--detach")
             if ext_probe.supports_json:
                 cmd.append("--json")
-            # Allow startup and grant-delivery headroom above Callstack's --timeout queue wait so
-            # a lease granted right at the queue deadline is not lost before its ID is printed.
-            subproc_timeout = clean_timeout + _EXTERNAL_SIMLOCK_SUBPROCESS_GRACE_SECONDS
+            # Add startup/grant-delivery grace headroom only when Callstack receives --timeout to
+            # enforce the queue deadline; otherwise bound the subprocess directly at clean_timeout.
+            subproc_timeout = (
+                clean_timeout + _EXTERNAL_SIMLOCK_SUBPROCESS_GRACE_SECONDS
+                if ext_probe.supports_timeout
+                else clean_timeout
+            )
             proc = run_argv(
                 cmd,
                 timeout=subproc_timeout,
@@ -1145,7 +1167,8 @@ def acquire_simlock_lease(
             if coord_dir is not None and coord_file is not None:
                 try:
                     with _simlock_dir_lock(coord_dir, timeout_seconds=clean_timeout):
-                        existing_after = _read_lease_file(coord_file, datetime.now(UTC))
+                        commit_now = datetime.now(UTC)
+                        existing_after = _read_lease_file(coord_file, commit_now)
                         if existing_after is not None and existing_after.active:
                             raise FabricError(
                                 f"Resource {clean_resource!r} was concurrently leased via "
@@ -1153,6 +1176,15 @@ def acquire_simlock_lease(
                                 f"{existing_after.owner!r} (lease_id={existing_after.lease_id})",
                                 hint="Retry after the conflicting lease is released or expires.",
                             )
+                        commit_exp = _parse_iso_utc(ext_lease.expires_at)
+                        if commit_exp is None or commit_now >= commit_exp:
+                            raise FabricError(
+                                "External simlock lease expired before it was published",
+                                hint="Increase --ttl or retry lease acquisition.",
+                            )
+                        _released_tombstone_path(coord_dir, ext_lease.lease_id).unlink(
+                            missing_ok=True
+                        )
                         atomic_write_json(coord_file, ext_lease.to_dict(), mode=0o600)
                 except BaseException:
                     with contextlib.suppress(SimboxError, OSError):
@@ -1401,10 +1433,36 @@ def release_simlock_lease(
                 and coord_leases_dir is not None
                 and coord_lease_file is not None
             ):
-                with _simlock_dir_lock(coord_leases_dir, timeout_seconds=clean_timeout):
-                    cur = _read_lease_file(coord_lease_file, datetime.now(UTC))
-                    if cur is not None and cur.lease_id == tracked_external_lease.lease_id:
-                        coord_lease_file.unlink(missing_ok=True)
+                try:
+                    with _simlock_dir_lock(coord_leases_dir, timeout_seconds=clean_timeout):
+                        cur = _read_lease_file(coord_lease_file, datetime.now(UTC))
+                        if cur is not None and cur.lease_id == tracked_external_lease.lease_id:
+                            coord_lease_file.unlink(missing_ok=True)
+                except FabricError:
+                    # External release already succeeded; record an ID-scoped tombstone (0o600)
+                    # so subsequent locked reads immediately unblock this resource without
+                    # re-running external release or ever affecting a newer lease ID.
+                    tomb = _released_tombstone_path(
+                        coord_leases_dir, tracked_external_lease.lease_id
+                    )
+                    tomb_flags = (
+                        os.O_CREAT
+                        | os.O_WRONLY
+                        | getattr(os, "O_NOFOLLOW", 0)
+                        | getattr(os, "O_CLOEXEC", 0)
+                    )
+                    try:
+                        tomb_fd = os.open(tomb, tomb_flags, 0o600)
+                        try:
+                            os.fsync(tomb_fd)
+                        finally:
+                            os.close(tomb_fd)
+                        fsync_dir(coord_leases_dir)
+                    except OSError as tomb_exc:
+                        raise FabricError(
+                            f"External simlock lease {clean_lease_id} was released, but local "
+                            f"registry cleanup failed: {tomb_exc}"
+                        ) from tomb_exc
             return {
                 "ok": True,
                 "released": True,
@@ -3037,7 +3095,11 @@ def _run_native_wait_for_animation(
             )
         if not tree_res.ok or tree_res.data.get("parse_failed") is True:
             if tree_res.data.get("timed_out") is True:
-                break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(poll_interval, remaining))
+                continue
             return MaestroRunStepResult(
                 index=step.index,
                 command=step.command,
