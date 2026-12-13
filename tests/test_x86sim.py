@@ -2590,3 +2590,40 @@ def test_start_device_settles_transient_starting_state_after_wait_home(
     assert boot.reached_home is True
     assert boot.state == "running"
     assert len(run_calls) == 2
+
+    # If a follow-up settle list_devices() raises SimboxError, preserve the last observed state
+    # (never fabricate "running"), and propagate bounded timeout into timeout-aware list_devices().
+    observed_timeouts: list[float] = []
+    calls = 0
+
+    def failing_retry_list(*, timeout: float = 30.0) -> list[X86SimDevice]:
+        nonlocal calls
+        observed_timeouts.append(timeout)
+        calls += 1
+        if calls == 1:
+            return [
+                X86SimDevice(
+                    id="dev-1",
+                    name="iphone18",
+                    model="iPhone 18 Pro",
+                    os_version="27.2",
+                    installed=True,
+                    state="starting",
+                    home=True,
+                    responsive=True,
+                    hung=False,
+                    memory_mb=512.0,
+                    gpu_memory_mb=64.0,
+                    cpu_pct=1.0,
+                    processes=12,
+                    uptime_ms=1000,
+                    path=str(tmp_path / "iphone18"),
+                )
+            ]
+        raise IphoneBridgeError("transient list_devices failure")
+
+    monkeypatch.setattr(client, "list_devices", failing_retry_list)
+    boot_preserved = client.start_device("iphone18", wait_home=True, home_timeout=5.0)
+    assert boot_preserved.state == "starting"
+    assert len(observed_timeouts) == 2
+    assert all(0.0 < t <= 2.5 for t in observed_timeouts)

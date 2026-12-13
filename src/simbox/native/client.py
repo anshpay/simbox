@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import inspect
 import json
 import logging
 import math
@@ -650,21 +651,43 @@ class NativeSimulatorClient:
                 output=start_proc.stdout.strip(),
             )
         dev_info: X86SimDevice | None = None
-        settle_deadline = time.monotonic() + min(2.5, max(0.5, clean_home_timeout))
+        settle_budget = min(2.5, max(0.5, clean_home_timeout))
+        settle_deadline = time.monotonic() + settle_budget
+        try:
+            list_sig = inspect.signature(self.list_devices)
+            list_accepts_timeout = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD or p.name == "timeout"
+                for p in list_sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            list_accepts_timeout = False
+
+        first_attempt = True
         while True:
-            try:
-                dev_info = next((d for d in self.list_devices() if d.name == clean_name), None)
-            except SimboxError:
-                dev_info = None
+            rem_query = settle_deadline - time.monotonic()
+            if not first_attempt and rem_query <= 0.0:
                 break
+            first_attempt = False
+            query_timeout = max(0.05, min(DEFAULT_X86SIM_TIMEOUT, max(rem_query, 0.05)))
+            try:
+                devices = (
+                    self.list_devices(timeout=query_timeout)
+                    if list_accepts_timeout
+                    else self.list_devices()
+                )
+            except SimboxError:
+                # Preserve the last successful observation instead of clearing dev_info.
+                break
+            dev_info = next((d for d in devices if d.name == clean_name), None)
             if dev_info is None:
                 break
             state_norm = dev_info.state.strip().lower()
             if state_norm not in {"starting", "booting", "booting..."}:
                 break
-            if time.monotonic() >= settle_deadline:
+            rem_sleep = settle_deadline - time.monotonic()
+            if rem_sleep <= 0.0:
                 break
-            time.sleep(0.2)
+            time.sleep(min(0.2, rem_sleep))
         return NativeBootResult(
             device=clean_name,
             elapsed_seconds=elapsed,

@@ -29,6 +29,10 @@ MAX_JSON_DEPTH = 32
 MAX_POSIX_MODE = 0o177777
 
 _FABRIC_SLUG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
+_TART_OCI_REF_RE = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9._-]*(?::[0-9]{1,5})?(?:/[A-Za-z0-9._-]+)+(?::[A-Za-z0-9._-]+)?(?:@sha256:[0-9a-f]{64})?\Z",
+    re.ASCII,
+)
 _FABRIC_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:=/-]{0,127}\Z")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}\Z")
 _SSH_HOST_RE = re.compile(r"^[A-Za-z0-9._:\[\]-]{1,253}\Z")
@@ -526,6 +530,38 @@ def _validate_unique_names(names: tuple[str, ...], field_name: str) -> None:
         seen.add(name)
 
 
+def _validate_device_preset(
+    value: object,
+    field_name: str,
+    *,
+    backend: BackendKind | None,
+) -> str:
+    """Validate ``DeviceSpec.preset`` (allowing OCI refs strictly for ``mac-tart-vm``)."""
+    if backend is BackendKind.MAC_TART_VM and isinstance(value, str) and "/" in value:
+        if not value or len(value) > 256:
+            raise FabricError(f"{field_name} OCI reference length must be between 1 and 256 chars")
+        if "\x00" in value or has_control_chars(value) or has_surrogates(value):
+            raise FabricError(f"{field_name} must not contain control or surrogate characters")
+        if (
+            value.startswith("-")
+            or ".." in value
+            or "//" in value
+            or "\\" in value
+            or "://" in value
+        ):
+            raise FabricError(f"Invalid {field_name} OCI reference: {value!r}")
+        if not _TART_OCI_REF_RE.match(value):
+            raise FabricError(
+                f"Invalid {field_name} Tart OCI reference: {value!r}",
+                hint=(
+                    "Use a valid OCI image reference such as "
+                    "'ghcr.io/cirruslabs/macos-tahoe-base:latest'."
+                ),
+            )
+        return value
+    return _validate_safe_token(value, field_name, max_len=128)
+
+
 @dataclass(frozen=True)
 class DeviceSpec:
     """Declarative specification for a target simulator, VM, or physical device."""
@@ -545,11 +581,11 @@ class DeviceSpec:
     def __post_init__(self) -> None:
         validate_fabric_slug(self.name, "DeviceSpec.name")
         validate_fabric_slug(self.platform, "DeviceSpec.platform")
-        _validate_safe_token(self.preset, "DeviceSpec.preset", max_len=128)
-        if self.runtime is not None:
-            _validate_safe_token(self.runtime, "DeviceSpec.runtime", max_len=128)
         if self.backend is not None:
             _require_enum(BackendKind, self.backend, "DeviceSpec.backend")
+        _validate_device_preset(self.preset, "DeviceSpec.preset", backend=self.backend)
+        if self.runtime is not None:
+            _validate_safe_token(self.runtime, "DeviceSpec.runtime", max_len=128)
         if self.paired_with is not None:
             validate_fabric_slug(self.paired_with, "DeviceSpec.paired_with")
             if self.paired_with == self.name:
@@ -583,6 +619,7 @@ class DeviceSpec:
     def from_dict(cls, data: Mapping[str, Any]) -> DeviceSpec:
         mapping = _require_mapping(data, "DeviceSpec")
         raw_env = mapping.get("env", ())
+        backend = _parse_optional_enum(BackendKind, mapping.get("backend"), "DeviceSpec.backend")
         return cls(
             name=validate_fabric_slug(
                 _require_field(mapping, "name", "DeviceSpec"), "DeviceSpec.name"
@@ -590,15 +627,17 @@ class DeviceSpec:
             platform=validate_fabric_slug(
                 _require_field(mapping, "platform", "DeviceSpec"), "DeviceSpec.platform"
             ),
-            preset=_validate_safe_token(
-                _require_field(mapping, "preset", "DeviceSpec"), "DeviceSpec.preset"
+            preset=_validate_device_preset(
+                _require_field(mapping, "preset", "DeviceSpec"),
+                "DeviceSpec.preset",
+                backend=backend,
             ),
             runtime=(
                 None
                 if mapping.get("runtime") is None
                 else _validate_safe_token(mapping.get("runtime"), "DeviceSpec.runtime")
             ),
-            backend=_parse_optional_enum(BackendKind, mapping.get("backend"), "DeviceSpec.backend"),
+            backend=backend,
             paired_with=(
                 None
                 if mapping.get("paired_with") is None
@@ -1523,9 +1562,9 @@ class RouteRequirements:
     required_arch: str | None = None
     require_gpu: bool = False
     preferred_backends: tuple[BackendKind, ...] = ()
-    required_backends: tuple[BackendKind, ...] = ()
     required_labels: tuple[str, ...] = ()
     exclude_nodes: tuple[str, ...] = ()
+    required_backends: tuple[BackendKind, ...] = ()
 
     def __post_init__(self) -> None:
         _require_enum(StepKind, self.step, "RouteRequirements.step")

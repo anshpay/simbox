@@ -11,9 +11,10 @@ Security & Licensing Boundaries
   and unverified/non-Apple hosts fail closed with ``NodeStatus.UNSUPPORTED`` and
   ``supported_steps=()``. ``HardwareProvenance.APPLE_HARDWARE`` is advertised ONLY on
   verified bare-metal Apple Silicon.
-- **No host-side build/sign conflation**: This driver advertises ONLY VM lifecycle and
-  verification steps (``BOOT``, ``DEV_RUN``, ``VERIFY``) when ``READY`` and NEVER
-  advertises host-executed ``BUILD``, ``SIGN``, ``ARCHIVE``, ``RELEASE``, ``KMP_LINK``,
+- **No host-side build/sign conflation**: This driver advertises ONLY VM lifecycle
+  steps (``BOOT``, ``DEV_RUN``) when ``READY`` and NEVER advertises ``VERIFY``
+  (guest screenshots are disabled without an explicit guest SSH session) or
+  host-executed ``BUILD``, ``SIGN``, ``ARCHIVE``, ``RELEASE``, ``KMP_LINK``,
   ``XCODE_ASSET``, ``XCTEST``, ``TEST``, or ``SWEEP`` steps. Guest app operations
   (``install_app``, ``launch_app``, ``screenshot``) fail closed rather than executing on
   the macOS host.
@@ -23,10 +24,16 @@ Security & Licensing Boundaries
   sharing ``SIMBOX_HOME`` via a cross-process ``fcntl.flock`` lock
   (``SIMBOX_HOME/fabric/tart-sla.lock``) and an atomic ``0o600`` reservation ledger
   (``SIMBOX_HOME/fabric/tart-sla.json``) combined with live ``tart list`` running state.
+  Reservations are released strictly by their owning boot token (or stale-PID/expired
+  reconciliation); ``stop_device`` never clears another live boot's in-flight reservation.
   It cannot prevent out-of-band external or other-user ``tart`` launches outside
   ``simbox``, though live ``tart list`` running VMs are always counted before admission.
-- **Non-destructive lifecycle**: ``ensure_device`` never modifies pre-existing VMs and
-  ``stop_device`` never invokes ``tart delete``.
+- **Non-destructive lifecycle**: ``ensure_device`` serializes inventory check and clone
+  across ``simbox`` processes sharing ``SIMBOX_HOME`` via ``SIMBOX_HOME/fabric/tart-ensure.lock``
+  (note: out-of-band external ``tart clone`` commands outside ``simbox`` cannot be prevented
+  from invoking Tart's ``replaceItemAt``), never modifies pre-existing VMs, and
+  ``stop_device`` never invokes ``tart delete``. Failed resumes of suspended VMs never
+  invoke ``tart stop`` unless the VM actually entered running state.
 """
 
 from __future__ import annotations
@@ -91,6 +98,7 @@ from simbox.fabric.protocol import (
     validate_driver_launch_args,
     validate_driver_path,
 )
+from simbox.fabric.router import runtime_matches
 from simbox.paths import SimboxPaths
 
 logger = logging.getLogger(__name__)
@@ -101,7 +109,6 @@ MAC_TART_VM_SUPPORTED_PLATFORMS: tuple[str, ...] = ("macos",)
 MAC_TART_VM_SUPPORTED_STEPS: tuple[StepKind, ...] = (
     StepKind.BOOT,
     StepKind.DEV_RUN,
-    StepKind.VERIFY,
 )
 
 _DEFAULT_NODE_ID = "local-mac-tart-vm"
@@ -119,6 +126,7 @@ _MAX_TIMEOUT_SECONDS = 86400.0
 _MAX_TART_JSON_BYTES = 4 * 1024 * 1024
 _MAX_TOOL_OUTPUT_BYTES = 256 * 1024
 _MAX_SLA_LEDGER_BYTES = 256 * 1024
+_MAX_TRACKED_BOOT_OPS = 128
 _SLA_LEDGER_SCHEMA_VERSION = 1
 _TRUNCATED_OUTPUT_PREFIX = "[output truncated]\n"
 
@@ -185,7 +193,13 @@ def _validate_tart_source(source: object, field_name: str = "preset") -> str:
         raise FabricError(f"{field_name} must not contain whitespace: {source!r}")
     if source.startswith("-"):
         raise FabricError(f"{field_name} must not start with '-': {source!r}")
-    if ".." in source or "\\" in source or "//" in source or source.startswith("/"):
+    if (
+        ".." in source
+        or "\\" in source
+        or "//" in source
+        or "://" in source
+        or source.startswith("/")
+    ):
         raise FabricError(f"Invalid {field_name} {source!r}: path traversal is not permitted")
     if len(source) > 256:
         raise FabricError(f"{field_name} exceeds maximum length of 256 characters")
@@ -413,6 +427,49 @@ def _resolve_tart_provenance(check: DarwinHardwareCheck) -> HardwareProvenance:
     return HardwareProvenance.EXTERNAL_PROVIDER
 
 
+def _is_conclusive_hardware_check(check: DarwinHardwareCheck) -> bool:
+    """Return True when ``check`` reached a conclusive hardware classification.
+
+    Incomplete probes (missing ``sysctl`` binary, bounded-deadline timeout, or
+    partial ``sysctl`` failure without a positively matched non-Apple hypervisor
+    or CPU vendor marker) are inconclusive and must not overwrite a previously
+    verified provenance cache entry.
+    """
+    if not check.is_darwin:
+        return True
+    if check.is_bare_metal_apple_silicon or check.is_bare_metal_apple or check.is_apple_virtual_mac:
+        return True
+    if check.provenance is HardwareProvenance.LINUX_KVM:
+        return True
+    if (
+        check.hv_vmm_present is not None
+        and check.hw_model is not None
+        and check.cpu_brand is not None
+    ):
+        return True
+    warning_lower = (check.warning or "").lower()
+    return "detected non-apple" in warning_lower or "detected linux/kvm" in warning_lower
+
+
+def _validate_tart_runtime_matches(
+    requested_runtime: str,
+    target_name: str,
+    *,
+    target_label: str,
+) -> None:
+    """Fail closed when ``requested_runtime`` does not match the Tart source or existing VM."""
+    advertised = derive_tart_runtimes([{"name": target_name}], include_generic_macos=True)
+    if not runtime_matches(requested_runtime, advertised, platform="macos"):
+        raise FabricError(
+            f"Requested runtime {requested_runtime!r} does not match {target_label} "
+            f"{target_name!r} (derived runtimes: {', '.join(advertised) or 'none'})",
+            hint=(
+                "Align DeviceSpec.runtime with the Tart VM name/source macOS version "
+                "(e.g. 'macos-26' with a macos-26/tahoe VM or template), or omit runtime."
+            ),
+        )
+
+
 def _unsupported_hardware_warning(check: DarwinHardwareCheck) -> str:
     if check.is_apple_virtual_mac:
         return sanitize_warning(
@@ -497,6 +554,8 @@ class MacTartVmDriver:
         self._transition_lock = threading.Lock()
         self._probed_provenance: HardwareProvenance | None = None
         self._last_boot_transition: dict[str, Any] | None = None
+        self._last_boot_op_id: str | None = None
+        self._boot_transitions_by_op: dict[str, dict[str, Any]] = {}
 
     @property
     def node_id(self) -> str:
@@ -517,8 +576,9 @@ class MacTartVmDriver:
         host_arch = normalize_host_arch()
         check = self._probe_hardware_provenance(host_arch=host_arch, deadline=None)
         probed = _resolve_tart_provenance(check)
-        with self._state_lock:
-            self._probed_provenance = probed
+        if _is_conclusive_hardware_check(check):
+            with self._state_lock:
+                self._probed_provenance = probed
         return probed
 
     @property
@@ -531,25 +591,59 @@ class MacTartVmDriver:
     @last_boot_transition.setter
     def last_boot_transition(self, value: dict[str, Any] | None) -> None:
         with self._transition_lock:
+            self._last_boot_op_id = None
             self._last_boot_transition = dict(value) if value is not None else None
 
-    def _reset_boot_transition(self, device: str) -> None:
+    def get_boot_transition(self, op_id: str | None = None) -> dict[str, Any] | None:
+        """Return the operation-scoped boot transition record for ``op_id`` (or latest)."""
         with self._transition_lock:
-            self._last_boot_transition = {
-                "device": device,
-                "prior_state": "unknown",
-                "did_transition": False,
-                "partial_boot": False,
-                "attempted": False,
-                "cleanup_attempted": False,
-                "cleanup_succeeded": None,
-            }
+            if op_id is None:
+                if self._last_boot_transition is None:
+                    return None
+                return dict(self._last_boot_transition)
+            record = self._boot_transitions_by_op.get(op_id)
+            return dict(record) if record is not None else None
 
-    def _update_boot_transition(self, **fields: Any) -> None:
+    def _begin_boot_transition(self, op_id: str, device: str) -> None:
+        record: dict[str, Any] = {
+            "op_id": op_id,
+            "device": device,
+            "prior_state": "unknown",
+            "did_transition": False,
+            "partial_boot": False,
+            "attempted": False,
+            "cleanup_attempted": False,
+            "cleanup_succeeded": None,
+        }
         with self._transition_lock:
-            if self._last_boot_transition is None:
-                self._last_boot_transition = {}
-            self._last_boot_transition.update(fields)
+            self._boot_transitions_by_op[op_id] = record
+            if len(self._boot_transitions_by_op) > _MAX_TRACKED_BOOT_OPS:
+                oldest_key = next(iter(self._boot_transitions_by_op))
+                if oldest_key != op_id:
+                    self._boot_transitions_by_op.pop(oldest_key, None)
+            self._last_boot_op_id = op_id
+            self._last_boot_transition = record
+
+    def _update_boot_transition(self, op_id: str, **fields: Any) -> None:
+        """Update ONLY the operation-scoped transition record belonging to ``op_id``."""
+        with self._transition_lock:
+            record = self._boot_transitions_by_op.get(op_id)
+            if record is None:
+                return
+            record.update(fields)
+            if self._last_boot_op_id == op_id:
+                self._last_boot_transition = record
+
+    def _snapshot_boot_transition(self, op_id: str) -> dict[str, Any]:
+        with self._transition_lock:
+            record = self._boot_transitions_by_op.get(op_id)
+            return dict(record) if record is not None else {"op_id": op_id}
+
+    def _attach_exception_boot_context(self, exc: BaseException, op_id: str) -> None:
+        snapshot = self._snapshot_boot_transition(op_id)
+        with contextlib.suppress(AttributeError, TypeError):
+            object.__setattr__(exc, "boot_op_id", op_id)
+            object.__setattr__(exc, "boot_transition", snapshot)
 
     def _duration_ms(self, started: float) -> float:
         return round(max(0.0, (time.monotonic() - started) * 1000.0), 2)
@@ -557,6 +651,10 @@ class MacTartVmDriver:
     @property
     def _sla_lock_path(self) -> Path:
         return self.paths.home / "fabric" / "tart-sla.lock"
+
+    @property
+    def _ensure_lock_path(self) -> Path:
+        return self.paths.home / "fabric" / "tart-ensure.lock"
 
     @property
     def _sla_ledger_path(self) -> Path:
@@ -657,13 +755,15 @@ class MacTartVmDriver:
         return parse_tart_list_json(proc.stdout)
 
     @contextlib.contextmanager
-    def _sla_lock(self, *, timeout: float | None = None) -> Iterator[None]:
-        """Acquire cross-process ``fcntl.flock`` on ``SIMBOX_HOME/fabric/tart-sla.lock``."""
-        lock_timeout = self._sla_lock_timeout if timeout is None else timeout
-        fabric_dir = self._sla_lock_path.parent
-        _ensure_private_directory(fabric_dir)
-
-        lock_path = self._sla_lock_path
+    def _advisory_file_lock(
+        self,
+        lock_path: Path,
+        *,
+        label: str,
+        timeout: float,
+    ) -> Iterator[None]:
+        """Acquire a cross-process ``fcntl.flock`` lock on a private ``0o600`` regular file."""
+        _ensure_private_directory(lock_path.parent)
         flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
         fd = -1
         acquired = False
@@ -672,13 +772,13 @@ class MacTartVmDriver:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
                 raise FabricError(
-                    f"Refusing non-regular Tart SLA lock file {lock_path}",
+                    f"Refusing non-regular {label} file {lock_path}",
                     hint="Remove the unexpected non-regular lock file and retry.",
                 )
             with contextlib.suppress(OSError):
                 os.fchmod(fd, 0o600)
 
-            wait_deadline = time.monotonic() + lock_timeout
+            wait_deadline = time.monotonic() + timeout
             backoff = 0.01
             while True:
                 try:
@@ -689,9 +789,8 @@ class MacTartVmDriver:
                     rem = wait_deadline - time.monotonic()
                     if rem <= 0.0:
                         raise FabricError(
-                            f"Timed out after {lock_timeout:g}s acquiring Tart SLA lock "
-                            f"{lock_path}",
-                            hint="Wait for concurrent Tart VM admission operations to complete.",
+                            f"Timed out after {timeout:g}s acquiring {label} {lock_path}",
+                            hint="Wait for concurrent Tart operations to complete.",
                         ) from None
                     time.sleep(min(backoff, rem))
                     backoff = min(backoff * 2.0, 0.05)
@@ -700,23 +799,18 @@ class MacTartVmDriver:
                         rem = wait_deadline - time.monotonic()
                         if rem <= 0.0:
                             raise FabricError(
-                                f"Timed out after {lock_timeout:g}s acquiring Tart SLA lock "
-                                f"{lock_path}",
-                                hint=(
-                                    "Wait for concurrent Tart VM admission operations to complete."
-                                ),
+                                f"Timed out after {timeout:g}s acquiring {label} {lock_path}",
+                                hint="Wait for concurrent Tart operations to complete.",
                             ) from exc
                         time.sleep(min(backoff, rem))
                         backoff = min(backoff * 2.0, 0.05)
                         continue
-                    raise FabricError(
-                        f"Failed to lock Tart SLA lock file {lock_path}: {exc}"
-                    ) from exc
+                    raise FabricError(f"Failed to lock {label} file {lock_path}: {exc}") from exc
         except OSError as exc:
             if fd >= 0:
                 with contextlib.suppress(OSError):
                     os.close(fd)
-            raise FabricError(f"Failed to open Tart SLA lock file {lock_path}: {exc}") from exc
+            raise FabricError(f"Failed to open {label} file {lock_path}: {exc}") from exc
         except BaseException:
             if fd >= 0:
                 if acquired:
@@ -733,6 +827,28 @@ class MacTartVmDriver:
                 fcntl.flock(fd, fcntl.LOCK_UN)
             with contextlib.suppress(OSError):
                 os.close(fd)
+
+    @contextlib.contextmanager
+    def _sla_lock(self, *, timeout: float | None = None) -> Iterator[None]:
+        """Acquire cross-process ``fcntl.flock`` on ``SIMBOX_HOME/fabric/tart-sla.lock``."""
+        lock_timeout = self._sla_lock_timeout if timeout is None else timeout
+        with self._advisory_file_lock(
+            self._sla_lock_path,
+            label="Tart SLA lock",
+            timeout=lock_timeout,
+        ):
+            yield
+
+    @contextlib.contextmanager
+    def _ensure_lock(self, *, timeout: float | None = None) -> Iterator[None]:
+        """Acquire cross-process ``fcntl.flock`` on ``SIMBOX_HOME/fabric/tart-ensure.lock``."""
+        lock_timeout = self._clone_timeout if timeout is None else timeout
+        with self._advisory_file_lock(
+            self._ensure_lock_path,
+            label="Tart ensure lock",
+            timeout=lock_timeout,
+        ):
+            yield
 
     def _load_and_reconcile_sla_ledger(
         self,
@@ -841,18 +957,28 @@ class MacTartVmDriver:
         self,
         vm_name: str,
         *,
-        expected_token: str | None = None,
+        expected_token: str,
     ) -> None:
-        """Remove a reservation for ``vm_name`` under the SLA lock."""
+        """Remove ONLY the reservation for ``vm_name`` matching ``expected_token``."""
+        if not expected_token:
+            raise FabricError("expected_token must be non-empty when releasing an SLA reservation")
         with self._sla_lock():
             now = time.time()
             active, mutated = self._load_and_reconcile_sla_ledger(now=now)
             existing = active.get(vm_name)
-            if existing is not None and (
-                expected_token is None or existing.get("token") == expected_token
-            ):
+            if existing is not None and existing.get("token") == expected_token:
                 active.pop(vm_name, None)
                 mutated = True
+            if mutated:
+                self._save_sla_ledger(active)
+
+    def _reconcile_stale_sla_reservations(self) -> None:
+        """Prune ONLY dead-PID or expired reservations without touching live boot tokens."""
+        if not os.path.lexists(self._sla_ledger_path):
+            return
+        with self._sla_lock():
+            now = time.time()
+            active, mutated = self._load_and_reconcile_sla_ledger(now=now)
             if mutated:
                 self._save_sla_ledger(active)
 
@@ -928,13 +1054,47 @@ class MacTartVmDriver:
         tart_bin: str,
         vm_name: str,
         proc: subprocess.Popen[bytes] | None,
+        *,
+        prior_state: str,
+        running_confirmed: bool,
     ) -> bool:
-        """Stop a spawned Tart VM and terminate its process on failed/interrupted boot."""
+        """Clean up a failed/interrupted boot with a dedicated bounded cleanup budget.
+
+        When ``prior_state == "suspended"`` and the VM was never confirmed running,
+        ``tart stop`` MUST NOT be invoked unless live inventory positively confirms
+        ``Running: true`` — otherwise Tart's ``stop`` command would delete the saved
+        suspended VM state on disk.
+        """
+        cleanup_timeout = min(self._tart_timeout, _DEFAULT_STOP_CONFIRM_TIMEOUT)
+
+        if prior_state == "suspended" and not running_confirmed:
+            proc_reaped = True
+            if proc is not None:
+                proc_reaped = self._terminate_spawned_proc(proc)
+            is_live_running = False
+            try:
+                vms = self._list_local_vms(tart_bin, timeout=cleanup_timeout)
+                vm = next((entry for entry in vms if entry["name"] == vm_name), None)
+                is_live_running = vm is not None and vm["running"] is True
+            except (FabricError, OSError):
+                is_live_running = False
+            if not is_live_running:
+                return proc_reaped
+            try:
+                stop_proc = self._run_tool(
+                    [tart_bin, "stop", vm_name],
+                    timeout=cleanup_timeout,
+                    max_bytes=_MAX_TOOL_OUTPUT_BYTES,
+                )
+                return stop_proc.returncode == 0 and proc_reaped
+            except (FabricError, OSError):
+                return False
+
         stop_ok = False
         try:
             stop_proc = self._run_tool(
                 [tart_bin, "stop", vm_name],
-                timeout=min(self._tart_timeout, _DEFAULT_STOP_CONFIRM_TIMEOUT),
+                timeout=cleanup_timeout,
                 max_bytes=_MAX_TOOL_OUTPUT_BYTES,
             )
             stop_ok = stop_proc.returncode == 0
@@ -948,9 +1108,7 @@ class MacTartVmDriver:
         if stop_ok and proc_reaped:
             return True
         try:
-            vms = self._list_local_vms(
-                tart_bin, timeout=min(self._tart_timeout, _DEFAULT_STOP_CONFIRM_TIMEOUT)
-            )
+            vms = self._list_local_vms(tart_bin, timeout=cleanup_timeout)
             vm = next((entry for entry in vms if entry["name"] == vm_name), None)
             if vm is None or vm["running"] is False:
                 return proc_reaped
@@ -1011,8 +1169,9 @@ class MacTartVmDriver:
 
         check = self._probe_hardware_provenance(host_arch=host_arch, deadline=clean_deadline)
         probed_provenance = _resolve_tart_provenance(check)
-        with self._state_lock:
-            self._probed_provenance = probed_provenance
+        if _is_conclusive_hardware_check(check):
+            with self._state_lock:
+                self._probed_provenance = probed_provenance
 
         memory_gb = probe_darwin_memory_gb(
             run_tool=lambda argv, timeout, max_bytes: self._run_tool(
@@ -1174,6 +1333,10 @@ class MacTartVmDriver:
     def ensure_device(self, spec: DeviceSpec, *, dry_run: bool = False) -> DriverActionResult:
         """Ensure a local Tart VM exists, cloning from ``spec.preset`` only if absent.
 
+        Serializes inventory check and ``tart clone`` across ``simbox`` processes sharing
+        ``SIMBOX_HOME`` via ``SIMBOX_HOME/fabric/tart-ensure.lock`` so concurrent ensures
+        cannot overwrite a newly cloned VM via Tart's ``replaceItemAt``. External
+        out-of-band ``tart clone`` invocations outside ``simbox`` cannot be prevented.
         Never modifies or deletes pre-existing local VMs or source templates.
         """
         if not isinstance(spec, DeviceSpec):
@@ -1187,6 +1350,12 @@ class MacTartVmDriver:
             )
         clean_name = validate_driver_device_name(spec.name)
         source = _validate_tart_source(spec.preset, "spec.preset")
+        if spec.runtime is not None:
+            _validate_tart_runtime_matches(
+                spec.runtime,
+                source,
+                target_label="Tart clone source",
+            )
 
         started = time.monotonic()
         if dry_run:
@@ -1207,6 +1376,7 @@ class MacTartVmDriver:
                     "device_id": clean_name,
                     "source": source,
                     "platform": "macos",
+                    "runtime": spec.runtime,
                     "created": False,
                     "lifecycle_transition": "noop",
                     "prior_state": "unknown",
@@ -1218,82 +1388,89 @@ class MacTartVmDriver:
             "tart",
             hint="Install Tart on bare-metal Apple Silicon ('brew install cirruslabs/cli/tart').",
         )
-        local_vms = self._list_local_vms(tart_bin, timeout=self._tart_timeout)
-        existing = next((vm for vm in local_vms if vm["name"] == clean_name), None)
-        if existing is not None:
+        with self._ensure_lock(timeout=self._clone_timeout):
+            local_vms = self._list_local_vms(tart_bin, timeout=self._tart_timeout)
+            existing = next((vm for vm in local_vms if vm["name"] == clean_name), None)
+            if existing is not None:
+                if spec.runtime is not None:
+                    _validate_tart_runtime_matches(
+                        spec.runtime,
+                        str(existing["name"]),
+                        target_label="existing Tart VM",
+                    )
+                return DriverActionResult(
+                    ok=True,
+                    backend=self.backend,
+                    node_id=self._node_id,
+                    action="ensure-device",
+                    device=clean_name,
+                    detail=f"Tart VM {clean_name!r} already exists (state={existing['state']})",
+                    duration_ms=self._duration_ms(started),
+                    data={
+                        "action": "exists",
+                        "created": False,
+                        "device_id": clean_name,
+                        "lifecycle_transition": "already_exists",
+                        "prior_state": existing["state"],
+                        "state": existing["state"],
+                        "running": existing["running"],
+                        "vm": sanitize_json_data(existing),
+                    },
+                )
+
+            # Neither source nor clean_name can start with '-' (validated above).
+            clone_proc = self._run_tool(
+                [tart_bin, "clone", source, clean_name],
+                timeout=self._clone_timeout,
+                max_bytes=_MAX_TOOL_OUTPUT_BYTES,
+            )
+            if clone_proc.returncode != 0:
+                detail = sanitize_single_line(clone_proc.stderr or clone_proc.stdout)
+                msg = (
+                    f"Failed to clone Tart VM {clean_name!r} from {source!r} "
+                    f"(exit {clone_proc.returncode})"
+                )
+                if detail:
+                    msg = f"{msg}: {detail}"
+                return DriverActionResult(
+                    ok=False,
+                    backend=self.backend,
+                    node_id=self._node_id,
+                    action="ensure-device",
+                    device=clean_name,
+                    detail=sanitize_detail(msg),
+                    duration_ms=self._duration_ms(started),
+                    data={
+                        "action": "clone_failed",
+                        "created": False,
+                        "device_id": clean_name,
+                        "source": source,
+                        "returncode": clone_proc.returncode,
+                        "lifecycle_transition": "noop",
+                        "prior_state": "absent",
+                        "state": "absent",
+                    },
+                )
+
             return DriverActionResult(
                 ok=True,
                 backend=self.backend,
                 node_id=self._node_id,
                 action="ensure-device",
                 device=clean_name,
-                detail=f"Tart VM {clean_name!r} already exists (state={existing['state']})",
+                detail=f"Cloned Tart VM {clean_name!r} from {source!r}",
                 duration_ms=self._duration_ms(started),
                 data={
-                    "action": "exists",
-                    "created": False,
-                    "device_id": clean_name,
-                    "lifecycle_transition": "already_exists",
-                    "prior_state": existing["state"],
-                    "state": existing["state"],
-                    "running": existing["running"],
-                    "vm": sanitize_json_data(existing),
-                },
-            )
-
-        # Neither source nor clean_name can start with '-' (validated above).
-        clone_proc = self._run_tool(
-            [tart_bin, "clone", source, clean_name],
-            timeout=self._clone_timeout,
-            max_bytes=_MAX_TOOL_OUTPUT_BYTES,
-        )
-        if clone_proc.returncode != 0:
-            detail = sanitize_single_line(clone_proc.stderr or clone_proc.stdout)
-            msg = (
-                f"Failed to clone Tart VM {clean_name!r} from {source!r} "
-                f"(exit {clone_proc.returncode})"
-            )
-            if detail:
-                msg = f"{msg}: {detail}"
-            return DriverActionResult(
-                ok=False,
-                backend=self.backend,
-                node_id=self._node_id,
-                action="ensure-device",
-                device=clean_name,
-                detail=sanitize_detail(msg),
-                duration_ms=self._duration_ms(started),
-                data={
-                    "action": "clone_failed",
-                    "created": False,
+                    "action": "cloned",
+                    "created": True,
                     "device_id": clean_name,
                     "source": source,
-                    "returncode": clone_proc.returncode,
                     "lifecycle_transition": "noop",
                     "prior_state": "absent",
-                    "state": "absent",
+                    "state": "stopped",
+                    "running": False,
                 },
             )
-
-        return DriverActionResult(
-            ok=True,
-            backend=self.backend,
-            node_id=self._node_id,
-            action="ensure-device",
-            device=clean_name,
-            detail=f"Cloned Tart VM {clean_name!r} from {source!r}",
-            duration_ms=self._duration_ms(started),
-            data={
-                "action": "cloned",
-                "created": True,
-                "device_id": clean_name,
-                "source": source,
-                "lifecycle_transition": "noop",
-                "prior_state": "absent",
-                "state": "stopped",
-                "running": False,
-            },
-        )
 
     def boot_device(
         self,
@@ -1305,21 +1482,26 @@ class MacTartVmDriver:
         boot_timeout: float = _DEFAULT_BOOT_TIMEOUT,
     ) -> DriverActionResult:
         """Boot a local Tart VM headless under Apple 2-VM-per-host SLA admission control."""
-        self._reset_boot_transition(device_name if isinstance(device_name, str) else "")
+        boot_op_id = secrets.token_hex(12)
+        self._begin_boot_transition(boot_op_id, device_name if isinstance(device_name, str) else "")
 
-        clean_name = validate_driver_device_name(device_name)
-        self._update_boot_transition(device=clean_name)
-        clean_preset = _validate_tart_source(preset, "preset") if preset is not None else None
-        if not isinstance(dry_run, bool):
-            raise FabricError(f"dry_run must be a bool, got {type(dry_run).__name__}")
-        if not isinstance(suspendable, bool):
-            raise FabricError(f"suspendable must be a bool, got {type(suspendable).__name__}")
-        clean_timeout = validate_positive_timeout(
-            boot_timeout,
-            "boot_timeout",
-            max_value=_MAX_TIMEOUT_SECONDS,
-            error_cls=FabricError,
-        )
+        try:
+            clean_name = validate_driver_device_name(device_name)
+            self._update_boot_transition(boot_op_id, device=clean_name)
+            clean_preset = _validate_tart_source(preset, "preset") if preset is not None else None
+            if not isinstance(dry_run, bool):
+                raise FabricError(f"dry_run must be a bool, got {type(dry_run).__name__}")
+            if not isinstance(suspendable, bool):
+                raise FabricError(f"suspendable must be a bool, got {type(suspendable).__name__}")
+            clean_timeout = validate_positive_timeout(
+                boot_timeout,
+                "boot_timeout",
+                max_value=_MAX_TIMEOUT_SECONDS,
+                error_cls=FabricError,
+            )
+        except BaseException as exc:
+            self._attach_exception_boot_context(exc, boot_op_id)
+            raise
 
         started = time.monotonic()
         if dry_run:
@@ -1340,6 +1522,8 @@ class MacTartVmDriver:
                 duration_ms=self._duration_ms(started),
                 data={
                     "dry_run": True,
+                    "boot_op_id": boot_op_id,
+                    "boot_transition": self._snapshot_boot_transition(boot_op_id),
                     "device_id": clean_name,
                     "preset": clean_preset,
                     "suspendable": suspendable,
@@ -1353,121 +1537,234 @@ class MacTartVmDriver:
                 },
             )
 
-        tart_bin = self._require_binary(
-            "tart",
-            hint="Install Tart on bare-metal Apple Silicon ('brew install cirruslabs/cli/tart').",
-        )
+        # Single monotonic startup deadline shared across admission lock, VM list,
+        # readiness polling, and `tart ip --wait`. Rollback uses its own bounded budget.
+        deadline = started + clean_timeout
+        try:
+            tart_bin = self._require_binary(
+                "tart",
+                hint=(
+                    "Install Tart on bare-metal Apple Silicon ('brew install cirruslabs/cli/tart')."
+                ),
+            )
+        except BaseException as exc:
+            self._attach_exception_boot_context(exc, boot_op_id)
+            raise
 
         reservation_token: str | None = None
         reservation_held = False
         prior_state = "unknown"
 
         # 1. Inspect live VMs and enforce Apple's 2-VM-per-host SLA under cross-process lock.
-        with self._sla_lock(timeout=min(self._sla_lock_timeout, clean_timeout)):
-            vms = self._list_local_vms(tart_bin, timeout=min(self._tart_timeout, clean_timeout))
-            existing = next((vm for vm in vms if vm["name"] == clean_name), None)
-            if existing is None:
-                self._update_boot_transition(
-                    prior_state="absent",
-                    did_transition=False,
-                    partial_boot=False,
-                    attempted=False,
-                )
-                return DriverActionResult(
-                    ok=False,
-                    backend=self.backend,
-                    node_id=self._node_id,
-                    action="boot-device",
-                    device=clean_name,
-                    detail=(
-                        f"Tart VM {clean_name!r} does not exist locally; clone it first via "
-                        "ensure_device() or 'tart clone'."
-                    ),
-                    duration_ms=self._duration_ms(started),
-                    data={
-                        "device_id": clean_name,
-                        "prior_state": "absent",
-                        "state": "absent",
-                        "running": False,
-                        "lifecycle_transition": "noop",
-                        "did_transition": False,
-                        "partial_boot": False,
-                        "guest_exec_ready": False,
-                    },
-                )
+        rem_for_lock = deadline - time.monotonic()
+        if rem_for_lock <= 0.0:
+            return DriverActionResult(
+                ok=False,
+                backend=self.backend,
+                node_id=self._node_id,
+                action="boot-device",
+                device=clean_name,
+                detail=(
+                    f"Timed out after {clean_timeout:g}s before acquiring Tart SLA lock "
+                    f"for {clean_name!r}"
+                ),
+                duration_ms=self._duration_ms(started),
+                data={
+                    "boot_op_id": boot_op_id,
+                    "boot_transition": self._snapshot_boot_transition(boot_op_id),
+                    "device_id": clean_name,
+                    "prior_state": "unknown",
+                    "lifecycle_transition": "noop",
+                    "did_transition": False,
+                    "partial_boot": False,
+                    "guest_exec_ready": False,
+                },
+            )
 
-            prior_state = str(existing["state"])
-            self._update_boot_transition(prior_state=prior_state)
-
-            if existing["running"] is True:
-                self._update_boot_transition(
-                    prior_state="running",
-                    did_transition=False,
-                    partial_boot=False,
-                    attempted=False,
+        try:
+            with self._sla_lock(timeout=min(self._sla_lock_timeout, rem_for_lock)):
+                rem_for_list = deadline - time.monotonic()
+                if rem_for_list <= 0.0:
+                    return DriverActionResult(
+                        ok=False,
+                        backend=self.backend,
+                        node_id=self._node_id,
+                        action="boot-device",
+                        device=clean_name,
+                        detail=(
+                            f"Timed out after {clean_timeout:g}s before inspecting local Tart VMs "
+                            f"for {clean_name!r}"
+                        ),
+                        duration_ms=self._duration_ms(started),
+                        data={
+                            "boot_op_id": boot_op_id,
+                            "boot_transition": self._snapshot_boot_transition(boot_op_id),
+                            "device_id": clean_name,
+                            "prior_state": "unknown",
+                            "lifecycle_transition": "noop",
+                            "did_transition": False,
+                            "partial_boot": False,
+                            "guest_exec_ready": False,
+                        },
+                    )
+                vms = self._list_local_vms(
+                    tart_bin,
+                    timeout=min(self._tart_timeout, rem_for_list),
                 )
-                return DriverActionResult(
-                    ok=True,
-                    backend=self.backend,
-                    node_id=self._node_id,
-                    action="boot-device",
-                    device=clean_name,
-                    detail=f"Tart VM {clean_name!r} is already running",
-                    duration_ms=self._duration_ms(started),
-                    data={
-                        "device_id": clean_name,
-                        "prior_state": "running",
-                        "state": "running",
-                        "running": True,
-                        "lifecycle_transition": "already_running",
-                        "already_booted": True,
-                        "did_transition": False,
-                        "partial_boot": False,
-                        "guest_exec_ready": False,
-                    },
-                )
+                existing = next((vm for vm in vms if vm["name"] == clean_name), None)
+                if existing is None:
+                    self._update_boot_transition(
+                        boot_op_id,
+                        prior_state="absent",
+                        did_transition=False,
+                        partial_boot=False,
+                        attempted=False,
+                    )
+                    return DriverActionResult(
+                        ok=False,
+                        backend=self.backend,
+                        node_id=self._node_id,
+                        action="boot-device",
+                        device=clean_name,
+                        detail=(
+                            f"Tart VM {clean_name!r} does not exist locally; clone it first via "
+                            "ensure_device() or 'tart clone'."
+                        ),
+                        duration_ms=self._duration_ms(started),
+                        data={
+                            "boot_op_id": boot_op_id,
+                            "boot_transition": self._snapshot_boot_transition(boot_op_id),
+                            "device_id": clean_name,
+                            "prior_state": "absent",
+                            "state": "absent",
+                            "running": False,
+                            "lifecycle_transition": "noop",
+                            "did_transition": False,
+                            "partial_boot": False,
+                            "guest_exec_ready": False,
+                        },
+                    )
 
-            now = time.time()
-            active_reservations, mutated = self._load_and_reconcile_sla_ledger(now=now)
-            live_running_vm_names = {vm["name"] for vm in vms if vm["running"] is True}
-            active_reserved_vm_names = set(active_reservations.keys())
-            active_vms = live_running_vm_names | active_reserved_vm_names
+                prior_state = str(existing["state"])
+                self._update_boot_transition(boot_op_id, prior_state=prior_state)
 
-            if clean_name in active_reservations:
-                if mutated:
+                if existing["running"] is True:
+                    self._update_boot_transition(
+                        boot_op_id,
+                        prior_state="running",
+                        did_transition=False,
+                        partial_boot=False,
+                        attempted=False,
+                    )
+                    return DriverActionResult(
+                        ok=True,
+                        backend=self.backend,
+                        node_id=self._node_id,
+                        action="boot-device",
+                        device=clean_name,
+                        detail=f"Tart VM {clean_name!r} is already running",
+                        duration_ms=self._duration_ms(started),
+                        data={
+                            "boot_op_id": boot_op_id,
+                            "boot_transition": self._snapshot_boot_transition(boot_op_id),
+                            "device_id": clean_name,
+                            "prior_state": "running",
+                            "state": "running",
+                            "running": True,
+                            "lifecycle_transition": "already_running",
+                            "already_booted": True,
+                            "did_transition": False,
+                            "partial_boot": False,
+                            "guest_exec_ready": False,
+                        },
+                    )
+
+                if deadline - time.monotonic() <= 0.0:
+                    return DriverActionResult(
+                        ok=False,
+                        backend=self.backend,
+                        node_id=self._node_id,
+                        action="boot-device",
+                        device=clean_name,
+                        detail=(
+                            f"Timed out after {clean_timeout:g}s during SLA admission "
+                            f"for Tart VM {clean_name!r}"
+                        ),
+                        duration_ms=self._duration_ms(started),
+                        data={
+                            "boot_op_id": boot_op_id,
+                            "boot_transition": self._snapshot_boot_transition(boot_op_id),
+                            "device_id": clean_name,
+                            "prior_state": prior_state,
+                            "lifecycle_transition": "noop",
+                            "did_transition": False,
+                            "partial_boot": False,
+                            "guest_exec_ready": False,
+                        },
+                    )
+
+                now = time.time()
+                active_reservations, mutated = self._load_and_reconcile_sla_ledger(now=now)
+                live_running_vm_names = {vm["name"] for vm in vms if vm["running"] is True}
+                active_reserved_vm_names = set(active_reservations.keys())
+                active_vms = live_running_vm_names | active_reserved_vm_names
+
+                if clean_name in active_reservations:
+                    if mutated:
+                        self._save_sla_ledger(active_reservations)
+                    owner_pid = active_reservations[clean_name]["pid"]
+                    raise FabricError(
+                        f"Tart VM {clean_name!r} already has an active startup reservation "
+                        f"(pid={owner_pid}); concurrent boot of the same VM is not permitted",
+                        hint=(
+                            "Wait for the in-flight startup to finish or stop the VM "
+                            "before retrying."
+                        ),
+                    )
+
+                if len(active_vms | {clean_name}) > MAX_CONCURRENT_TART_VMS:
+                    if mutated:
+                        self._save_sla_ledger(active_reservations)
+                    active_names = ", ".join(sorted(active_vms))
+                    raise FabricError(
+                        f"Cannot boot Tart VM {clean_name!r}: Apple macOS SLA permits at most "
+                        f"{MAX_CONCURRENT_TART_VMS} concurrent macOS VMs per physical Mac host; "
+                        f"active VMs: {active_names}",
+                        hint=(
+                            "Stop or suspend one of the active Tart VMs before booting another "
+                            "(e.g. 'tart stop <vm>' or driver.suspend_device('<vm>'))."
+                        ),
+                    )
+
+                reservation_token = secrets.token_hex(16)
+                ttl = max(clean_timeout + 60.0, self._sla_reservation_ttl)
+                active_reservations[clean_name] = {
+                    "vm_name": clean_name,
+                    "pid": os.getpid(),
+                    "token": reservation_token,
+                    "acquired_at": now,
+                    "expires_at": now + ttl,
+                }
+                try:
                     self._save_sla_ledger(active_reservations)
-                owner_pid = active_reservations[clean_name]["pid"]
-                raise FabricError(
-                    f"Tart VM {clean_name!r} already has an active startup reservation "
-                    f"(pid={owner_pid}); concurrent boot of the same VM is not permitted",
-                    hint="Wait for the in-flight startup to finish or stop the VM before retrying.",
-                )
-
-            if len(active_vms | {clean_name}) > MAX_CONCURRENT_TART_VMS:
-                if mutated:
-                    self._save_sla_ledger(active_reservations)
-                active_names = ", ".join(sorted(active_vms))
-                raise FabricError(
-                    f"Cannot boot Tart VM {clean_name!r}: Apple macOS SLA permits at most "
-                    f"{MAX_CONCURRENT_TART_VMS} concurrent macOS VMs per physical Mac host; "
-                    f"active VMs: {active_names}",
-                    hint=(
-                        "Stop or suspend one of the active Tart VMs before booting another "
-                        "(e.g. 'tart stop <vm>' or driver.suspend_device('<vm>'))."
-                    ),
-                )
-
-            reservation_token = secrets.token_hex(16)
-            ttl = max(clean_timeout + 60.0, self._sla_reservation_ttl)
-            active_reservations[clean_name] = {
-                "vm_name": clean_name,
-                "pid": os.getpid(),
-                "token": reservation_token,
-                "acquired_at": now,
-                "expires_at": now + ttl,
-            }
-            self._save_sla_ledger(active_reservations)
-            reservation_held = True
+                except BaseException:
+                    # `atomic_write_json` may have published our reservation before a
+                    # post-replace failure (e.g. directory `fsync`). Recover ONLY our own
+                    # token while still holding the SLA lock so retries are not blocked
+                    # and other reservations stay intact.
+                    with contextlib.suppress(FabricError, OSError):
+                        reloaded, _ = self._load_and_reconcile_sla_ledger(now=time.time())
+                        if (
+                            clean_name in reloaded
+                            and reloaded[clean_name].get("token") == reservation_token
+                        ):
+                            reloaded.pop(clean_name, None)
+                            self._save_sla_ledger(reloaded)
+                    raise
+                reservation_held = True
+        except BaseException as exc:
+            self._attach_exception_boot_context(exc, boot_op_id)
+            raise
 
         # 2. Spawn detached `tart run --no-graphics [--suspendable] <clean_name>`.
         run_argv = [tart_bin, "run", "--no-graphics"]
@@ -1477,22 +1774,27 @@ class MacTartVmDriver:
 
         proc: subprocess.Popen[bytes] | None = None
         spawned = False
+        running_confirmed = False
         log_path: Path | None = None
-        deadline = time.monotonic() + clean_timeout
 
         try:
+            if deadline - time.monotonic() <= 0.0:
+                raise _TartBootFailure(
+                    f"Timed out after {clean_timeout:g}s before spawning 'tart run' "
+                    f"for Tart VM {clean_name!r}"
+                )
+
             log_fd, log_path = self._open_vm_log_fd(clean_name)
             try:
-                self._update_boot_transition(attempted=True)
+                self._update_boot_transition(boot_op_id, attempted=True)
                 proc = self._spawn_tart_run(run_argv, log_fd=log_fd)
                 spawned = True
-                self._update_boot_transition(did_transition=True)
+                self._update_boot_transition(boot_op_id, did_transition=True)
             finally:
                 with contextlib.suppress(OSError):
                     os.close(log_fd)
 
             # 3. Poll `tart list` until `Running: true`, verifying `proc` has not exited early.
-            running_confirmed = False
             while True:
                 early_rc = proc.poll()
                 if early_rc is not None:
@@ -1529,7 +1831,7 @@ class MacTartVmDriver:
                 )
 
             # Live `tart list` now reports Running=True; release startup reservation.
-            if reservation_held:
+            if reservation_held and reservation_token is not None:
                 self._release_sla_reservation(clean_name, expected_token=reservation_token)
                 reservation_held = False
 
@@ -1576,8 +1878,17 @@ class MacTartVmDriver:
                     f"'tart ip' returned invalid IP address {raw_ip!r} for Tart VM {clean_name!r}"
                 ) from exc
 
+            # Re-verify child liveness after IP lookup so a post-lease crash never returns ok=True.
+            post_ip_rc = proc.poll()
+            if post_ip_rc is not None:
+                raise _TartBootFailure(
+                    f"'tart run' exited with status {post_ip_rc} after IP lease "
+                    f"{validated_ip!r} was acquired for Tart VM {clean_name!r} (log: {log_path})"
+                )
+
             transition = "woken" if prior_state == "suspended" else "started"
             self._update_boot_transition(
+                boot_op_id,
                 prior_state=prior_state,
                 did_transition=True,
                 partial_boot=False,
@@ -1597,6 +1908,8 @@ class MacTartVmDriver:
                 ),
                 duration_ms=self._duration_ms(started),
                 data={
+                    "boot_op_id": boot_op_id,
+                    "boot_transition": self._snapshot_boot_transition(boot_op_id),
                     "device_id": clean_name,
                     "ip": validated_ip,
                     "guest_exec_ready": False,
@@ -1618,12 +1931,19 @@ class MacTartVmDriver:
         except (_TartBootFailure, SimboxError, OSError) as exc:
             cleanup_ok: bool | None = None
             if spawned:
-                cleanup_ok = self._cleanup_failed_boot(tart_bin, clean_name, proc)
-            if reservation_held:
+                cleanup_ok = self._cleanup_failed_boot(
+                    tart_bin,
+                    clean_name,
+                    proc,
+                    prior_state=prior_state,
+                    running_confirmed=running_confirmed,
+                )
+            if reservation_held and reservation_token is not None:
                 with contextlib.suppress(FabricError, OSError):
                     self._release_sla_reservation(clean_name, expected_token=reservation_token)
                     reservation_held = False
             self._update_boot_transition(
+                boot_op_id,
                 prior_state=prior_state,
                 did_transition=spawned,
                 partial_boot=spawned,
@@ -1640,6 +1960,8 @@ class MacTartVmDriver:
                 detail=sanitize_detail(str(exc)),
                 duration_ms=self._duration_ms(started),
                 data={
+                    "boot_op_id": boot_op_id,
+                    "boot_transition": self._snapshot_boot_transition(boot_op_id),
                     "device_id": clean_name,
                     "error_type": type(exc).__name__,
                     "prior_state": prior_state,
@@ -1652,15 +1974,22 @@ class MacTartVmDriver:
                     "log_path": str(log_path) if log_path is not None else None,
                 },
             )
-        except BaseException:
+        except BaseException as exc:
             cleanup_ok = None
             if spawned:
-                cleanup_ok = self._cleanup_failed_boot(tart_bin, clean_name, proc)
-            if reservation_held:
+                cleanup_ok = self._cleanup_failed_boot(
+                    tart_bin,
+                    clean_name,
+                    proc,
+                    prior_state=prior_state,
+                    running_confirmed=running_confirmed,
+                )
+            if reservation_held and reservation_token is not None:
                 with contextlib.suppress(FabricError, OSError):
                     self._release_sla_reservation(clean_name, expected_token=reservation_token)
                     reservation_held = False
             self._update_boot_transition(
+                boot_op_id,
                 prior_state=prior_state,
                 did_transition=spawned,
                 partial_boot=spawned,
@@ -1668,6 +1997,7 @@ class MacTartVmDriver:
                 cleanup_attempted=spawned,
                 cleanup_succeeded=cleanup_ok,
             )
+            self._attach_exception_boot_context(exc, boot_op_id)
             raise
 
     def suspend_device(
@@ -1814,7 +2144,7 @@ class MacTartVmDriver:
                 last_running = bool(matched["running"])
                 if last_running is False and last_state.lower() == "suspended":
                     with contextlib.suppress(FabricError, OSError):
-                        self._release_sla_reservation(clean_name)
+                        self._reconcile_stale_sla_reservations()
                     return DriverActionResult(
                         ok=True,
                         backend=self.backend,
@@ -1893,7 +2223,7 @@ class MacTartVmDriver:
         existing = next((vm for vm in vms if vm["name"] == clean_name), None)
         if existing is None:
             with contextlib.suppress(FabricError, OSError):
-                self._release_sla_reservation(clean_name)
+                self._reconcile_stale_sla_reservations()
             return DriverActionResult(
                 ok=False,
                 backend=self.backend,
@@ -1913,7 +2243,8 @@ class MacTartVmDriver:
 
         prior_state = str(existing["state"])
         if existing["running"] is False and prior_state == "stopped":
-            self._release_sla_reservation(clean_name)
+            with contextlib.suppress(FabricError, OSError):
+                self._reconcile_stale_sla_reservations()
             return DriverActionResult(
                 ok=True,
                 backend=self.backend,
@@ -1963,6 +2294,7 @@ class MacTartVmDriver:
         confirm_deadline = time.monotonic() + min(self._tart_timeout, _DEFAULT_STOP_CONFIRM_TIMEOUT)
         post_state = "unknown"
         post_running = True
+        stop_confirmed = False
         while True:
             rem = confirm_deadline - time.monotonic()
             if rem <= 0.0:
@@ -1975,39 +2307,52 @@ class MacTartVmDriver:
             if matched is None:
                 post_state = "absent"
                 post_running = False
+                stop_confirmed = True
                 break
             post_state = str(matched["state"])
             post_running = bool(matched["running"])
-            if post_running is False:
+            # Confirm BOTH not running AND saved suspend state is cleared (not still "suspended").
+            if post_running is False and post_state.lower() != "suspended":
+                stop_confirmed = True
                 break
             rem_after = confirm_deadline - time.monotonic()
             if rem_after <= 0.0:
                 break
             time.sleep(min(self._poll_interval, rem_after))
 
-        if post_running:
+        if not stop_confirmed:
+            if post_running:
+                fail_detail = (
+                    f"Tart VM {clean_name!r} remained running after 'tart stop' "
+                    f"(state={post_state!r})"
+                )
+            else:
+                fail_detail = (
+                    f"Tart VM {clean_name!r} remained in {post_state!r} state after 'tart stop'; "
+                    "saved suspend state was not cleared"
+                )
             return DriverActionResult(
                 ok=False,
                 backend=self.backend,
                 node_id=self._node_id,
                 action="stop-device",
                 device=clean_name,
-                detail=(
-                    f"Tart VM {clean_name!r} remained running after 'tart stop' "
-                    f"(state={post_state!r})"
-                ),
+                detail=fail_detail,
                 duration_ms=self._duration_ms(started),
                 data={
                     "device_id": clean_name,
                     "prior_state": prior_state,
                     "state": post_state,
-                    "running": True,
+                    "running": post_running,
+                    "cleared_suspended_state": False,
                     "lifecycle_transition": "unknown",
                 },
             )
 
-        self._release_sla_reservation(clean_name)
-        cleared_suspended = prior_state == "suspended"
+        # Prune only dead/expired entries; NEVER remove another live boot's active SLA token.
+        with contextlib.suppress(FabricError, OSError):
+            self._reconcile_stale_sla_reservations()
+        cleared_suspended = prior_state == "suspended" and post_state.lower() != "suspended"
         stop_detail = (
             f"Stopped Tart VM {clean_name!r} and cleared suspended state"
             if cleared_suspended

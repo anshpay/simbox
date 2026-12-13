@@ -393,8 +393,10 @@ def probe_darwin_memory_gb(
     )
     if err is not None or raw_bytes is None or not _ASCII_DIGITS_RE.match(raw_bytes):
         return 1.0
+    if len(raw_bytes) > 20:
+        return 1.0
     mem_bytes = int(raw_bytes)
-    if mem_bytes <= 0:
+    if mem_bytes <= 0 or mem_bytes > (1 << 64) - 1:
         return 1.0
     return max(0.01, round(mem_bytes / (1024.0**3), 2))
 

@@ -30,7 +30,7 @@ from simbox.fabric.models import (
 )
 from simbox.fabric.protocol import DriverRegistry, SimboxDriver, reconcile_boot_ownership
 from simbox.fabric.router import PolicyRouter, runtime_matches
-from simbox.fabric.topology import apply_topology
+from simbox.fabric.topology import apply_topology, load_topology_state, teardown_topology
 from simbox.paths import SimboxPaths
 
 _COREDEVICE_IPHONE_ID = "11111111-2222-3333-4444-555555555555"
@@ -359,6 +359,47 @@ class TestParseDevicectlDevicesJson:
         assert runtime_matches("visionOS 2.3", [vision["runtime"]], platform="visionos")
 
     @pytest.mark.parametrize(
+        ("tunnel_state", "transport_type", "expected_state"),
+        [
+            ("connected", "wired", "connected"),
+            ("available", "localNetwork", "available"),
+            (None, "wired", "available"),
+            (None, "localNetwork", "available"),
+            (None, None, "disconnected"),
+            ("disconnected", "wired", "disconnected"),
+            ("unavailable", "localNetwork", "disconnected"),
+            # Unrecognized non-empty / non-null tunnelState values MUST fail closed.
+            ("connecting", "wired", "disconnected"),
+            ("initializing", "localNetwork", "disconnected"),
+            ("failed", "wired", "disconnected"),
+            ("unknown", "wired", "disconnected"),
+            ("unknown", "localNetwork", "disconnected"),
+            ("", "wired", "disconnected"),
+            ("   ", "wired", "disconnected"),
+        ],
+    )
+    def test_unrecognized_tunnel_states_fail_closed(
+        self,
+        tunnel_state: str | None,
+        transport_type: str | None,
+        expected_state: str,
+    ) -> None:
+        raw = json.dumps(
+            _devicectl_list_envelope(
+                [
+                    _make_device_entry(
+                        pairing_state="paired",
+                        tunnel_state=tunnel_state,
+                        transport_type=transport_type,
+                    )
+                ]
+            )
+        )
+        devices = parse_devicectl_devices_json(raw)
+        assert len(devices) == 1
+        assert devices[0]["state"] == expected_state
+
+    @pytest.mark.parametrize(
         "raw",
         [
             "",
@@ -609,9 +650,10 @@ class TestProbeCapabilities:
         assert manifest.supported_platforms == ("ios", "ipados")
         assert manifest.supported_runtimes == ("iOS-27.2", "iPadOS-18.3")
         assert manifest.supported_steps == PHYSICAL_IOS_SUPPORTED_STEPS
-        assert manifest.supported_steps == (StepKind.BOOT, StepKind.DEV_RUN, StepKind.VERIFY)
+        assert manifest.supported_steps == (StepKind.BOOT, StepKind.DEV_RUN)
 
         forbidden_steps = {
+            StepKind.VERIFY,
             StepKind.SIGN,
             StepKind.ARCHIVE,
             StepKind.RELEASE,
@@ -883,6 +925,9 @@ class TestLifecycleAndTargetResolution:
         commands: list[list[str]] = []
 
         def _fake_run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            resp = _sysctl_response(argv)
+            if resp is not None:
+                return resp
             commands.append(list(argv))
             out_path = _extract_json_output_path(argv)
             out_path.write_text(json.dumps(_devicectl_list_envelope(devices)), encoding="utf-8")
@@ -1039,6 +1084,167 @@ class TestLifecycleAndTargetResolution:
         assert driver.last_boot_transition is not None
         assert driver.last_boot_transition["did_transition"] is False
 
+    @pytest.mark.parametrize("collision_kind", ["device_id", "udid"])
+    def test_explicit_id_or_udid_of_unavailable_device_never_falls_back_to_other_display_name(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        tmp_path: Path,
+        collision_kind: str,
+    ) -> None:
+        """CodeRabbit R1 (499-501): explicit ID/UDID match takes precedence over readiness."""
+        target_token = (
+            _COREDEVICE_DISCONNECTED_ID if collision_kind == "device_id" else _UDID_UNPAIRED
+        )
+        unavailable_dev = _make_device_entry(
+            identifier=_COREDEVICE_DISCONNECTED_ID,
+            udid=_UDID_UNPAIRED,
+            name="Disconnected Target",
+            pairing_state="paired" if collision_kind == "device_id" else "unpaired",
+            tunnel_state="disconnected" if collision_kind == "device_id" else "connected",
+        )
+        connected_decoy = _make_device_entry(
+            identifier=_COREDEVICE_IPHONE_ID,
+            udid=_UDID_IPHONE,
+            name=target_token,
+            pairing_state="paired",
+            tunnel_state="connected",
+        )
+        self._mock_devices(monkeypatch, [unavailable_dev, connected_decoy])
+        driver = PhysicalIosDriver()
+
+        ipa_file = tmp_path / "App.ipa"
+        ipa_file.write_bytes(b"PK\x03\x04fake")
+
+        with pytest.raises(FabricError, match="is not ready"):
+            driver.boot_device(target_token)
+        with pytest.raises(FabricError, match="is not ready"):
+            driver.install_app(target_token, ipa_file)
+        with pytest.raises(FabricError, match="is not ready"):
+            driver.launch_app(target_token, "com.example.demo")
+        with pytest.raises(FabricError, match="is not ready"):
+            driver.ensure_device(
+                DeviceSpec(name=target_token, platform="ios", preset="iPhone 16 Pro")
+            )
+        with pytest.raises(FabricError, match="is not ready"):
+            driver.ensure_device(DeviceSpec(name="lab-phone", platform="ios", preset=target_token))
+
+    def test_unique_display_name_still_resolves_ready_device_when_disconnected_shares_name(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._mock_devices(
+            monkeypatch,
+            [
+                _make_device_entry(
+                    identifier=_COREDEVICE_DISCONNECTED_ID,
+                    udid=_UDID_DISCONNECTED,
+                    name="LabPhone",
+                    pairing_state="paired",
+                    tunnel_state="disconnected",
+                ),
+                _make_device_entry(
+                    identifier=_COREDEVICE_IPHONE_ID,
+                    udid=_UDID_IPHONE,
+                    name="LabPhone",
+                    pairing_state="paired",
+                    tunnel_state="connected",
+                ),
+            ],
+        )
+        res = PhysicalIosDriver().boot_device("LabPhone")
+        assert res.ok is True
+        assert res.data["device_id"] == _COREDEVICE_IPHONE_ID
+
+    def test_live_operations_enforce_genuine_apple_host_and_cache_positive_only(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """CodeRabbit R1 (625-631): all live operations fail closed on non-Apple Darwin."""
+        ipa_file = tmp_path / "App.ipa"
+        ipa_file.write_bytes(b"PK\x03\x04fake")
+
+        # 1. Non-Apple Darwin (KVM/QEMU) must fail closed on every live operation without devicectl.
+        _setup_genuine_darwin(monkeypatch, arch="x86_64")
+        seen_cmds: list[list[str]] = []
+
+        def _fake_kvm_darwin(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            seen_cmds.append(list(argv))
+            resp = _sysctl_response(
+                argv,
+                hv_vmm_present="1",
+                hw_model="MacPro7,1",
+                cpu_brand="Common KVM processor",
+            )
+            if resp is not None:
+                return resp
+            raise AssertionError(f"devicectl must NEVER run on non-Apple Darwin: {argv}")
+
+        monkeypatch.setattr(physical_ios, "run_bounded", _fake_kvm_darwin)
+        kvm_driver = PhysicalIosDriver()
+
+        # dry_run remains completely free of subprocess calls even on non-Apple Darwin.
+        dry_ens = kvm_driver.ensure_device(
+            DeviceSpec(name="lab-phone", platform="ios", preset="Lab iPhone"),
+            dry_run=True,
+        )
+        dry_boot = kvm_driver.boot_device("lab-phone", dry_run=True)
+        assert dry_ens.ok is True
+        assert dry_boot.ok is True
+        assert seen_cmds == []
+
+        with pytest.raises(FabricError, match="Genuine Apple hardware could not be verified"):
+            kvm_driver.list_devices()
+        with pytest.raises(FabricError, match="Genuine Apple hardware could not be verified"):
+            kvm_driver.ensure_device(
+                DeviceSpec(name="lab-phone", platform="ios", preset="Lab iPhone")
+            )
+        with pytest.raises(FabricError, match="Genuine Apple hardware could not be verified"):
+            kvm_driver.boot_device(_COREDEVICE_IPHONE_ID)
+        with pytest.raises(FabricError, match="Genuine Apple hardware could not be verified"):
+            kvm_driver.install_app(_COREDEVICE_IPHONE_ID, ipa_file)
+        with pytest.raises(FabricError, match="Genuine Apple hardware could not be verified"):
+            kvm_driver.launch_app(_COREDEVICE_IPHONE_ID, "com.example.demo")
+        assert not any("devicectl" in cmd for cmd in seen_cmds)
+
+        # 2. Transient sysctl timeout is NOT cached; positive check IS cached afterwards.
+        _setup_genuine_darwin(monkeypatch, arch="arm64")
+        sysctl_calls = 0
+        fail_sysctl = True
+
+        def _fake_transient(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            nonlocal sysctl_calls
+            if argv[0] == "/usr/sbin/sysctl":
+                sysctl_calls += 1
+                if fail_sysctl:
+                    raise subprocess.TimeoutExpired(argv, 5.0)
+                resp = _sysctl_response(argv)
+                assert resp is not None
+                return resp
+            out_path = _extract_json_output_path(argv)
+            out_path.write_text(
+                json.dumps(_devicectl_list_envelope([_make_device_entry()])),
+                encoding="utf-8",
+            )
+            return _completed(argv)
+
+        monkeypatch.setattr(physical_ios, "run_bounded", _fake_transient)
+        cached_driver = PhysicalIosDriver()
+
+        with pytest.raises(FabricError, match="Genuine Apple hardware could not be verified"):
+            cached_driver.list_devices()
+        assert sysctl_calls >= 1
+
+        # Now sysctl succeeds -> live operation succeeds and caches positive Apple hardware.
+        fail_sysctl = False
+        sysctl_before_success = sysctl_calls
+        listed1 = cached_driver.list_devices()
+        assert len(listed1) == 1
+        assert sysctl_calls > sysctl_before_success
+
+        # Second call reuses positive cache without additional sysctl invocations.
+        sysctl_after_success = sysctl_calls
+        listed2 = cached_driver.list_devices()
+        assert len(listed2) == 1
+        assert sysctl_calls == sysctl_after_success
+
     def test_ensure_device_verifies_without_mutating_and_checks_platform_and_runtime(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -1140,6 +1346,9 @@ class TestAppInstallLaunchAndScreenshot:
         seen_tmp_dirs: list[Path] = []
 
         def _fake_run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            resp = _sysctl_response(argv)
+            if resp is not None:
+                return resp
             out_path = _extract_json_output_path(argv)
             seen_tmp_dirs.append(out_path.parent)
             assert stat.S_IMODE(os.stat(out_path.parent).st_mode) == 0o700
@@ -1232,6 +1441,9 @@ class TestAppInstallLaunchAndScreenshot:
         good_ipa.write_bytes(b"ipa")
 
         def _fake_outcome_fail(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            resp = _sysctl_response(argv)
+            if resp is not None:
+                return resp
             out_path = _extract_json_output_path(argv)
             if argv[2:4] == ["list", "devices"]:
                 out_path.write_text(
@@ -1261,6 +1473,9 @@ class TestAppInstallLaunchAndScreenshot:
         seen_launch_argvs: list[list[str]] = []
 
         def _fake_run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            resp = _sysctl_response(argv)
+            if resp is not None:
+                return resp
             out_path = _extract_json_output_path(argv)
             if argv[2:4] == ["list", "devices"]:
                 out_path.write_text(
@@ -1343,6 +1558,9 @@ class TestAppInstallLaunchAndScreenshot:
             driver.launch_app(_COREDEVICE_IPHONE_ID, "com.example.demo", args=("bad\x00arg",))
 
         def _fake_fail(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            resp = _sysctl_response(argv)
+            if resp is not None:
+                return resp
             out_path = _extract_json_output_path(argv)
             if argv[2:4] == ["list", "devices"]:
                 out_path.write_text(
@@ -1412,6 +1630,9 @@ class TestAppInstallLaunchAndScreenshot:
         seen_paths: list[str] = []
 
         def _fake_run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            resp = _sysctl_response(argv)
+            if resp is not None:
+                return resp
             out_path = _extract_json_output_path(argv)
             if argv[2:4] == ["list", "devices"]:
                 out_path.write_text(
@@ -1450,6 +1671,9 @@ class TestAppInstallLaunchAndScreenshot:
         _setup_genuine_darwin(monkeypatch)
 
         def _fake_run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            resp = _sysctl_response(argv)
+            if resp is not None:
+                return resp
             out_path = _extract_json_output_path(argv)
             if argv[2:4] == ["list", "devices"]:
                 out_path.write_text(
@@ -1530,8 +1754,9 @@ class TestRouterAndTopologyIntegration:
         )
         assert explicit_decision.selected_node.node_id == "local-physical-ios"
 
-        # SIGN/ARCHIVE/BUILD/TEST/SWEEP are never routable to physical-ios.
+        # VERIFY/SIGN/ARCHIVE/BUILD/TEST/SWEEP are never routable to physical-ios.
         for disallowed_step in (
+            StepKind.VERIFY,
             StepKind.SIGN,
             StepKind.ARCHIVE,
             StepKind.RELEASE,
@@ -1556,10 +1781,20 @@ class TestRouterAndTopologyIntegration:
         assert len(probed) == 1
         assert probed[0].status is NodeStatus.READY
 
-        # End-to-end apply_topology succeeds without device identity conflict or rollback stop.
+        # Spy on stop_device to guarantee neither apply_topology nor teardown_topology invokes it.
+        stop_calls: list[tuple[str, bool]] = []
+        orig_stop = driver.stop_device
+
+        def _spy_stop(device_name: str, *, dry_run: bool = False) -> Any:
+            stop_calls.append((device_name, dry_run))
+            return orig_stop(device_name, dry_run=dry_run)
+
+        monkeypatch.setattr(driver, "stop_device", _spy_stop)
+
+        # End-to-end apply_topology -> teardown_topology -> second project apply_topology.
         paths = SimboxPaths(home=tmp_path / "simbox-home")
-        spec = SimboxProjectSpec(
-            project_name="phys-demo",
+        spec_a = SimboxProjectSpec(
+            project_name="phys-demo-a",
             devices=(
                 DeviceSpec(
                     name="lab-iphone",
@@ -1570,7 +1805,36 @@ class TestRouterAndTopologyIntegration:
                 ),
             ),
         )
-        apply_res = apply_topology(spec, paths=paths, registry=registry, record_provenance=False)
-        assert apply_res.ok is True, apply_res.errors
+        spec_b = SimboxProjectSpec(
+            project_name="phys-demo-b",
+            devices=(
+                DeviceSpec(
+                    name="lab-iphone",
+                    platform="ios",
+                    preset="Lab iPhone 16 Pro",
+                    runtime="iOS-18.3",
+                    backend=BackendKind.PHYSICAL_IOS,
+                ),
+            ),
+        )
+
+        apply_a = apply_topology(spec_a, paths=paths, registry=registry, record_provenance=False)
+        assert apply_a.ok is True, apply_a.errors
         assert driver.last_boot_transition is not None
         assert driver.last_boot_transition["did_transition"] is False
+
+        # While project A holds ownership, project B is blocked from claiming the same device.
+        with pytest.raises(FabricError):
+            apply_topology(spec_b, paths=paths, registry=registry, record_provenance=False)
+
+        # Teardown of project A releases ownership non-destructively without calling stop_device.
+        down_a = teardown_topology(spec_a, paths=paths, registry=registry)
+        assert down_a.ok is True, down_a.errors
+        assert stop_calls == []
+        state_after_down = load_topology_state(paths)
+        assert "phys-demo-a" not in state_after_down.get("projects", {})
+
+        # Project B can now cleanly claim the released physical iOS device.
+        apply_b = apply_topology(spec_b, paths=paths, registry=registry, record_provenance=False)
+        assert apply_b.ok is True, apply_b.errors
+        assert stop_calls == []

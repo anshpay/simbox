@@ -17,11 +17,10 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import xml.parsers.expat
 from collections.abc import Iterable, Mapping
-from concurrent.futures import Future, ThreadPoolExecutor
-from concurrent.futures import TimeoutError as FuturesTimeoutError
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1899,47 +1898,111 @@ class DriverRegistry:
             ]
 
         pool_size = min(len(pairs), worker_cap)
-        executor = ThreadPoolExecutor(max_workers=pool_size, thread_name_prefix="simbox-probe")
-        timed_out_any = False
-        try:
-            futures: list[tuple[BackendKind, SimboxDriver, Future[NodeCapabilityManifest]]] = [
-                (
-                    backend,
-                    driver,
-                    executor.submit(
-                        self._invoke_probe_driver,
-                        driver,
-                        labels=clean_labels,
-                        backend=backend,
-                        deadline=deadline,
-                    ),
+        slots: list[dict[str, Any]] = [
+            {
+                "backend": backend,
+                "driver": driver,
+                "done": threading.Event(),
+                "manifest": None,
+                "error": None,
+            }
+            for backend, driver in pairs
+        ]
+        stop_event = threading.Event()
+        sem = threading.Semaphore(pool_size)
+
+        def _worker(slot: dict[str, Any]) -> None:
+            acquired = False
+            try:
+                while not stop_event.is_set():
+                    if deadline is not None:
+                        rem = deadline - time.monotonic()
+                        if rem <= 0.0:
+                            return
+                        if sem.acquire(timeout=min(0.05, rem)):
+                            acquired = True
+                            break
+                    elif sem.acquire(timeout=0.05):
+                        acquired = True
+                        break
+                if not acquired or stop_event.is_set():
+                    return
+                slot["manifest"] = self._invoke_probe_driver(
+                    slot["driver"],
+                    labels=clean_labels,
+                    backend=slot["backend"],
+                    deadline=deadline,
                 )
-                for backend, driver in pairs
-            ]
+            except BaseException as exc:
+                slot["error"] = exc
+            finally:
+                if acquired:
+                    sem.release()
+                slot["done"].set()
+
+        threads: list[threading.Thread] = []
+        for idx, slot in enumerate(slots):
+            thread = threading.Thread(
+                target=_worker,
+                args=(slot,),
+                name=f"simbox-probe-{idx}",
+                daemon=True,
+            )
+            thread.start()
+            threads.append(thread)
+
+        timed_out_any = False
+        abnormal_exit = False
+        try:
             results: list[NodeCapabilityManifest] = []
-            for backend, driver, future in futures:
-                wait_s: float | None = None
+            for slot in slots:
+                done_event: threading.Event = slot["done"]
                 if deadline is not None:
                     wait_s = max(0.0, deadline - time.monotonic())
-                try:
-                    results.append(future.result(timeout=wait_s))
-                except FuturesTimeoutError:
+                    finished = done_event.wait(timeout=wait_s)
+                else:
+                    done_event.wait()
+                    finished = True
+                if not finished:
                     timed_out_any = True
-                    future.cancel()
+                    stop_event.set()
                     results.append(
                         _offline_probe_manifest(
-                            driver,
-                            backend,
+                            slot["driver"],
+                            slot["backend"],
                             clean_labels,
-                            f"Capability probe timed out for {backend.value}",
+                            f"Capability probe timed out for {slot['backend'].value}",
                         )
                     )
+                    continue
+                if slot["error"] is not None:
+                    abnormal_exit = True
+                    stop_event.set()
+                    raise slot["error"]
+                manifest = slot["manifest"]
+                if manifest is None:
+                    timed_out_any = True
+                    results.append(
+                        _offline_probe_manifest(
+                            slot["driver"],
+                            slot["backend"],
+                            clean_labels,
+                            f"Capability probe timed out for {slot['backend'].value}",
+                        )
+                    )
+                else:
+                    results.append(manifest)
             return results
+        except BaseException:
+            abnormal_exit = True
+            stop_event.set()
+            raise
         finally:
-            if timed_out_any:
-                executor.shutdown(wait=False, cancel_futures=True)
+            if timed_out_any or abnormal_exit:
+                stop_event.set()
             else:
-                executor.shutdown(wait=True)
+                for thread in threads:
+                    thread.join()
 
 
 def probe_driver_defensively(

@@ -1257,3 +1257,74 @@ class TestProtocolSanitizationAndProbeAll:
         )
         with pytest.raises(KeyboardInterrupt, match="ctrl-c"):
             probe_driver_defensively(kb_driver)
+
+    def test_route_requirements_preserves_positional_args_and_tart_oci_preset(self) -> None:
+        # Existing 8-arg positional call must still bind required_labels and exclude_nodes.
+        req = RouteRequirements(StepKind.BOOT, "ios", None, None, False, (), ("lab",), ("spare",))
+        assert req.required_labels == ("lab",)
+        assert req.exclude_nodes == ("spare",)
+        assert req.required_backends == ()
+
+        # Tart backend accepts valid OCI image references in DeviceSpec.preset.
+        tart_dev = DeviceSpec(
+            name="tahoe-ci",
+            platform="macos",
+            preset="ghcr.io/cirruslabs/macos-tahoe-base:latest",
+            backend=BackendKind.MAC_TART_VM,
+        )
+        assert DeviceSpec.from_dict(tart_dev.to_dict()) == tart_dev
+
+        # Non-Tart backends still reject slash-containing presets.
+        with pytest.raises(FabricError):
+            DeviceSpec(
+                name="bad-sim",
+                platform="ios",
+                preset="ghcr.io/cirruslabs/macos-tahoe-base:latest",
+                backend=BackendKind.MAC_NATIVE,
+            )
+
+    def test_probe_all_abnormal_exception_does_not_wait_indefinitely_on_blocked_probe(
+        self,
+    ) -> None:
+        import threading as _threading
+        import time as _time
+
+        blocker = _threading.Event()
+
+        class _TypeErrorDriver(_StubProbeDriver):
+            def probe_capabilities(
+                self, *, node_id: str | None = None, labels: tuple[str, ...] = ()
+            ) -> NodeCapabilityManifest:
+                raise TypeError("unexpected probe bug")
+
+        class _BlockedDriver(_StubProbeDriver):
+            def probe_capabilities(
+                self, *, node_id: str | None = None, labels: tuple[str, ...] = ()
+            ) -> NodeCapabilityManifest:
+                blocker.wait(timeout=10.0)
+                return super().probe_capabilities(node_id=node_id, labels=labels)
+
+        reg = DriverRegistry()
+        reg.register(_TypeErrorDriver(BackendKind.LINUX_X86SIM, HardwareProvenance.LINUX_EMULATED))
+        reg.register(_BlockedDriver(BackendKind.ANDROID, HardwareProvenance.ANDROID_HOST))
+        try:
+            started = _time.monotonic()
+            with pytest.raises(TypeError, match="unexpected probe bug"):
+                reg.probe_all(timeout=5.0)
+            elapsed = _time.monotonic() - started
+        finally:
+            blocker.set()
+        assert elapsed < 1.5
+
+    def test_darwin_memory_fallback_on_5000_digit_sysctl_output(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from simbox.fabric.darwin_host import probe_darwin_memory_gb
+
+        monkeypatch.setattr(
+            "simbox.fabric.darwin_host.shutil.which", lambda _name: "/usr/sbin/sysctl"
+        )
+        huge = subprocess.CompletedProcess(["sysctl", "-n", "hw.memsize"], 0, "9" * 5000, "")
+        assert probe_darwin_memory_gb(run_tool=lambda _a, _t, _m: huge) == 1.0
+        normal = subprocess.CompletedProcess(["sysctl", "-n", "hw.memsize"], 0, "34359738368", "")
+        assert probe_darwin_memory_gb(run_tool=lambda _a, _t, _m: normal) == 32.0

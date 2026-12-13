@@ -1477,7 +1477,12 @@ class TestSlice4ARoutingInvariants:
             runtime_matches("android-35", ("android-35", "android-34"), platform="android") is True
         )
         assert runtime_matches("android-api-35", ("android-35",), platform="android") is True
+        assert runtime_matches("Android API 35", ("android-35",), platform="android") is True
+        assert runtime_matches("API 35", ("android-35",), platform="android") is True
         assert runtime_matches("api-35", ("android-35",), platform="android") is True
+        assert runtime_matches("35", ("android-35",), platform="android") is True
+        assert runtime_matches("35", ("iOS-35",), platform="ios") is False
+        assert runtime_matches("35", ("macos-35",), platform="macos") is False
         assert runtime_matches("android-35", ("iOS-35",), platform="android") is False
         assert runtime_matches("android-35", ("android-35",), platform="ios") is False
         assert runtime_matches("ios-27.2", ("android-27.2",), platform="ios") is False

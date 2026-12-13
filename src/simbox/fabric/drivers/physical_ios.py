@@ -80,7 +80,6 @@ _MAX_TOOL_OUTPUT_BYTES = 256 * 1024
 PHYSICAL_IOS_SUPPORTED_STEPS: tuple[StepKind, ...] = (
     StepKind.BOOT,
     StepKind.DEV_RUN,
-    StepKind.VERIFY,
 )
 
 PHYSICAL_IOS_SUPPORTED_PLATFORMS: frozenset[str] = frozenset(
@@ -262,19 +261,27 @@ def _normalize_transport(raw_transport: object) -> tuple[str, str]:
 
 def _classify_device_state(
     pairing_state: str,
-    tunnel_state: str,
+    raw_tunnel_state: str,
     raw_transport_lower: str,
+    *,
+    tunnel_absent: bool = False,
 ) -> str:
-    """Classify a physical Apple device's readiness state, failing closed."""
+    """Classify a physical Apple device's readiness state, failing closed.
+
+    Only recognized positive tunnel states (``"connected"``, ``"available"``) or an
+    explicitly absent/``None`` ``tunnelState`` over a paired reachable transport
+    (``"wired"`` / ``"localNetwork"``) are treated as ready. Any unrecognized
+    non-empty ``tunnelState`` fails closed as ``"disconnected"``.
+    """
     if pairing_state != "paired":
         return "unpaired"
-    if tunnel_state in _DISCONNECTED_TUNNEL_STATES:
+    if raw_tunnel_state in _DISCONNECTED_TUNNEL_STATES:
         return "disconnected"
-    if tunnel_state == "connected":
+    if raw_tunnel_state == "connected":
         return "connected"
-    if tunnel_state == "available":
+    if raw_tunnel_state == "available":
         return "available"
-    if raw_transport_lower in _REACHABLE_TRANSPORTS:
+    if tunnel_absent and raw_transport_lower in _REACHABLE_TRANSPORTS:
         return "available"
     return "disconnected"
 
@@ -379,9 +386,17 @@ def _parse_devicectl_devices_payload(payload: Mapping[str, Any]) -> list[dict[st
         runtime = _format_runtime_token(plat, os_version)
 
         pairing_state = _clean_optional_text(conn_props.get("pairingState")).lower() or "unknown"
-        tunnel_state = _clean_optional_text(conn_props.get("tunnelState")).lower() or "unknown"
+        raw_tunnel_obj = conn_props.get("tunnelState")
+        tunnel_absent = raw_tunnel_obj is None
+        raw_tunnel = _clean_optional_text(raw_tunnel_obj).lower()
+        tunnel_state = raw_tunnel or "unknown"
         transport, raw_transport_lower = _normalize_transport(conn_props.get("transportType"))
-        state = _classify_device_state(pairing_state, tunnel_state, raw_transport_lower)
+        state = _classify_device_state(
+            pairing_state,
+            raw_tunnel,
+            raw_transport_lower,
+            tunnel_absent=tunnel_absent,
+        )
 
         cpu_raw = hw_props.get("cpuType")
         if isinstance(cpu_raw, Mapping):
@@ -448,20 +463,11 @@ def _format_candidate_devices(candidates: Sequence[Mapping[str, Any]]) -> str:
     return ", ".join(parts)
 
 
-def _match_devices_by_identifier_or_name(
+def _match_devices_by_explicit_id(
     target: str,
     devices: Sequence[dict[str, Any]],
 ) -> tuple[str, list[dict[str, Any]]]:
-    """Match ``target`` against ``devices`` in strict priority order.
-
-    Order:
-    1. Exact CoreDevice ``device_id`` (with case-insensitive fallback for canonical UUIDs).
-    2. Exact hardware ``udid``.
-    3. Exact ``name`` (case-sensitive).
-    4. Exact ``name`` (case-insensitive).
-
-    Returns ``(match_kind, matches)``.
-    """
+    """Match ``target`` against ``devices`` strictly by CoreDevice ``device_id`` or ``udid``."""
     exact_id = [d for d in devices if d.get("device_id") == target]
     if exact_id:
         return "device_id", exact_id
@@ -476,6 +482,14 @@ def _match_devices_by_identifier_or_name(
     if exact_udid:
         return "udid", exact_udid
 
+    return "none", []
+
+
+def _match_devices_by_name(
+    target: str,
+    devices: Sequence[dict[str, Any]],
+) -> tuple[str, list[dict[str, Any]]]:
+    """Match ``target`` against ``devices`` by case-sensitive then case-insensitive name."""
     exact_name = [d for d in devices if d.get("name") == target]
     if exact_name:
         return "name", exact_name
@@ -488,37 +502,76 @@ def _match_devices_by_identifier_or_name(
     return "none", []
 
 
+def _raise_device_not_ready(target: str, dev: Mapping[str, Any]) -> None:
+    raise FabricError(
+        f"Physical iOS device {target!r} ({dev['device_id']}) is not ready "
+        f"(state={dev['state']}, pairing_state={dev['pairing_state']}, "
+        f"tunnel_state={dev['tunnel_state']})",
+        hint=(
+            "Connect the device over USB or local Wi-Fi, unlock it, trust this Mac, "
+            "and verify 'xcrun devicectl list devices' reports paired + connected/available."
+        ),
+    )
+
+
+def _resolve_target_in_inventory(
+    target: str,
+    devices: Sequence[dict[str, Any]],
+    *,
+    label: str = "target",
+) -> dict[str, Any] | None:
+    """Resolve ``target`` with explicit ID/UDID precedence across the full inventory.
+
+    1. Match explicit CoreDevice ``device_id`` or hardware ``udid`` across ALL
+       discovered devices first. If matched and unavailable, raise immediately
+       without falling back to another device's display name.
+    2. If no ID or UDID matches anywhere, match uniquely by display ``name``
+       (case-sensitive first, then case-insensitive) among paired+available
+       devices, falling back to unavailable name matches to report readiness
+       diagnostics.
+    3. Return ``None`` only when ``target`` matches nothing in ``devices``.
+    """
+    id_kind, id_matches = _match_devices_by_explicit_id(target, devices)
+    if len(id_matches) > 1:
+        raise FabricError(
+            f"Ambiguous physical iOS device {label} {target!r}: matched {len(id_matches)} "
+            f"devices by {id_kind}: {_format_candidate_devices(id_matches)}",
+            hint="Specify the exact CoreDevice identifier or hardware UDID.",
+        )
+    if len(id_matches) == 1:
+        matched = id_matches[0]
+        if not _is_ready_device(matched):
+            _raise_device_not_ready(target, matched)
+        return matched
+
+    ready = [d for d in devices if _is_ready_device(d)]
+    unavailable = [d for d in devices if not _is_ready_device(d)]
+
+    _name_kind, ready_matches = _match_devices_by_name(target, ready)
+    if len(ready_matches) == 1:
+        return ready_matches[0]
+    if len(ready_matches) > 1:
+        raise FabricError(
+            f"Ambiguous physical iOS device {label} {target!r}: matched {len(ready_matches)} "
+            f"paired/available devices: {_format_candidate_devices(ready_matches)}",
+            hint="Specify the exact CoreDevice identifier or hardware UDID instead of the name.",
+        )
+
+    _unavail_kind, unavail_matches = _match_devices_by_name(target, unavailable)
+    if unavail_matches:
+        _raise_device_not_ready(target, unavail_matches[0])
+
+    return None
+
+
 def _resolve_ready_device_from_list(
     target: str,
     devices: Sequence[dict[str, Any]],
 ) -> dict[str, Any]:
     """Resolve ``target`` uniquely among paired+available devices, failing closed otherwise."""
-    ready = [d for d in devices if _is_ready_device(d)]
-    unavailable = [d for d in devices if not _is_ready_device(d)]
-
-    _kind, matches = _match_devices_by_identifier_or_name(target, ready)
-    if len(matches) == 1:
-        return matches[0]
-    if len(matches) > 1:
-        raise FabricError(
-            f"Ambiguous physical iOS device target {target!r}: matched {len(matches)} "
-            f"paired/available devices: {_format_candidate_devices(matches)}",
-            hint="Specify the exact CoreDevice identifier or hardware UDID instead of the name.",
-        )
-
-    _unavail_kind, unavail_matches = _match_devices_by_identifier_or_name(target, unavailable)
-    if unavail_matches:
-        dev = unavail_matches[0]
-        raise FabricError(
-            f"Physical iOS device {target!r} ({dev['device_id']}) is not ready "
-            f"(state={dev['state']}, pairing_state={dev['pairing_state']}, "
-            f"tunnel_state={dev['tunnel_state']})",
-            hint=(
-                "Connect the device over USB or local Wi-Fi, unlock it, trust this Mac, "
-                "and verify 'xcrun devicectl list devices' reports paired + connected/available."
-            ),
-        )
-
+    matched = _resolve_target_in_inventory(target, devices, label="target")
+    if matched is not None:
+        return matched
     raise FabricError(
         f"Physical iOS device {target!r} not found among paired, reachable devices",
         hint="Verify the device is connected and paired via 'xcrun devicectl list devices'.",
@@ -557,6 +610,8 @@ class PhysicalIosDriver:
         )
         self._transition_lock = threading.Lock()
         self._last_boot_transition: dict[str, Any] | None = None
+        self._host_check_lock = threading.Lock()
+        self._verified_apple_hardware = False
 
     @property
     def node_id(self) -> str:
@@ -622,12 +677,49 @@ class PhysicalIosDriver:
     ) -> subprocess.CompletedProcess[str]:
         return self._run_tool(argv, timeout=timeout, max_bytes=max_bytes)
 
-    def _require_darwin_xcrun(self) -> str:
+    def _verify_genuine_apple_host(
+        self,
+        *,
+        host_arch: str | None = None,
+        deadline: float | None = None,
+    ) -> None:
+        """Verify genuine Apple Darwin hardware, caching positive verification only."""
+        with self._host_check_lock:
+            if self._verified_apple_hardware:
+                return
+
+        resolved_arch = host_arch if host_arch is not None else normalize_host_arch()
+        check = probe_darwin_hardware_provenance(
+            host_os="darwin",
+            host_arch=resolved_arch,
+            run_tool=self._darwin_tool_runner,
+            timeout=_SYSCTL_TIMEOUT_SECONDS,
+            deadline=deadline,
+        )
+        if check.is_genuine_apple_hardware:
+            with self._host_check_lock:
+                self._verified_apple_hardware = True
+            return
+
+        detail = sanitize_warning(
+            check.warning
+            or "Genuine Apple hardware could not be verified on this Darwin host; failing closed"
+        )
+        raise FabricError(
+            detail,
+            hint=(
+                "Run physical-ios operations on a genuine Apple Mac or verified Apple Silicon "
+                "VirtualMac."
+            ),
+        )
+
+    def _require_darwin_xcrun(self, *, deadline: float | None = None) -> str:
         if sys.platform != "darwin":
             raise FabricError(
                 "Physical iOS driver requires a macOS (darwin) host",
                 hint="Run on a genuine Apple Mac with Xcode 15+ and 'xcrun devicectl'.",
             )
+        self._verify_genuine_apple_host(deadline=deadline)
         xcrun_bin = shutil.which("xcrun")
         if not xcrun_bin:
             raise FabricError(
@@ -772,6 +864,8 @@ class PhysicalIosDriver:
 
         # Non-Darwin hosts MUST fail closed as UNSUPPORTED with zero subprocess calls.
         if sys.platform != "darwin":
+            with self._host_check_lock:
+                self._verified_apple_hardware = False
             return NodeCapabilityManifest(
                 node_id=effective_node_id,
                 backend=self.backend,
@@ -803,6 +897,8 @@ class PhysicalIosDriver:
         )
 
         if not hw_check.is_genuine_apple_hardware:
+            with self._host_check_lock:
+                self._verified_apple_hardware = False
             warn = sanitize_warning(
                 hw_check.warning
                 or (
@@ -831,6 +927,9 @@ class PhysicalIosDriver:
                 warnings=(warn,),
                 probed_at=probed_at,
             )
+
+        with self._host_check_lock:
+            self._verified_apple_hardware = True
 
         memory_gb = probe_darwin_memory_gb(
             run_tool=self._darwin_tool_runner,
@@ -989,9 +1088,6 @@ class PhysicalIosDriver:
                 hint=f"Supported physical Apple device platforms: {allowed}.",
             )
 
-        ready = [d for d in devices if _is_ready_device(d)]
-        unavailable = [d for d in devices if not _is_ready_device(d)]
-
         def _verify_platform_and_runtime(dev: dict[str, Any]) -> dict[str, Any]:
             if dev["platform"] != req_platform:
                 raise FabricError(
@@ -1015,48 +1111,20 @@ class PhysicalIosDriver:
                     )
             return dev
 
-        # 1. Try explicit match by spec.name (CoreDevice ID, hardware UDID, or name).
-        _name_kind, name_ready = _match_devices_by_identifier_or_name(spec.name, ready)
-        if len(name_ready) == 1:
-            return _verify_platform_and_runtime(name_ready[0])
-        if len(name_ready) > 1:
-            raise FabricError(
-                f"Ambiguous physical iOS device name {spec.name!r}: matched {len(name_ready)} "
-                f"paired/available devices: {_format_candidate_devices(name_ready)}",
-                hint="Specify the exact CoreDevice identifier or hardware UDID.",
-            )
-        _u_kind, name_unavail = _match_devices_by_identifier_or_name(spec.name, unavailable)
-        if name_unavail:
-            dev = name_unavail[0]
-            raise FabricError(
-                f"Physical iOS device {spec.name!r} ({dev['device_id']}) is not ready "
-                f"(state={dev['state']}, pairing_state={dev['pairing_state']}, "
-                f"tunnel_state={dev['tunnel_state']})",
-                hint="Unlock, trust, and connect the physical device, then retry.",
-            )
+        # 1. Try explicit match by spec.name (CoreDevice ID / hardware UDID across full inventory,
+        # then unique display name).
+        name_match = _resolve_target_in_inventory(spec.name, devices, label="name")
+        if name_match is not None:
+            return _verify_platform_and_runtime(name_match)
 
-        # 2. Try matching spec.preset by CoreDevice ID, hardware UDID, or device name.
-        _preset_kind, preset_ready = _match_devices_by_identifier_or_name(spec.preset, ready)
-        if len(preset_ready) == 1:
-            return _verify_platform_and_runtime(preset_ready[0])
-        if len(preset_ready) > 1:
-            raise FabricError(
-                f"Ambiguous physical iOS device preset {spec.preset!r}: matched "
-                f"{len(preset_ready)} paired/available devices: "
-                f"{_format_candidate_devices(preset_ready)}",
-                hint="Specify the exact CoreDevice identifier or hardware UDID.",
-            )
-        _pu_kind, preset_unavail = _match_devices_by_identifier_or_name(spec.preset, unavailable)
-        if preset_unavail:
-            dev = preset_unavail[0]
-            raise FabricError(
-                f"Physical iOS device {spec.preset!r} ({dev['device_id']}) is not ready "
-                f"(state={dev['state']}, pairing_state={dev['pairing_state']}, "
-                f"tunnel_state={dev['tunnel_state']})",
-                hint="Unlock, trust, and connect the physical device, then retry.",
-            )
+        # 2. Try matching spec.preset by CoreDevice ID / hardware UDID across full inventory,
+        # then unique display name.
+        preset_match = _resolve_target_in_inventory(spec.preset, devices, label="preset")
+        if preset_match is not None:
+            return _verify_platform_and_runtime(preset_match)
 
         # 3. Try matching spec.preset against hardware marketingName / productType.
+        ready = [d for d in devices if _is_ready_device(d)]
         preset_cf = spec.preset.casefold()
         model_ready = [
             d
@@ -1344,7 +1412,7 @@ class PhysicalIosDriver:
 
         started = time.monotonic()
         deadline = started + validated_timeout
-        xcrun_bin = self._require_darwin_xcrun()
+        xcrun_bin = self._require_darwin_xcrun(deadline=deadline)
         devices = self._list_devices_with_xcrun(xcrun_bin, deadline=deadline)
         dev = _resolve_ready_device_from_list(validated_name, devices)
         identifier = dev["device_id"]
@@ -1434,7 +1502,7 @@ class PhysicalIosDriver:
 
         started = time.monotonic()
         deadline = started + validated_timeout
-        xcrun_bin = self._require_darwin_xcrun()
+        xcrun_bin = self._require_darwin_xcrun(deadline=deadline)
         devices = self._list_devices_with_xcrun(xcrun_bin, deadline=deadline)
         dev = _resolve_ready_device_from_list(validated_name, devices)
         identifier = dev["device_id"]

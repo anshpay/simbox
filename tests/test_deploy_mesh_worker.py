@@ -1335,3 +1335,22 @@ class TestPairingResumeAndServeLoop:
         assert saved["node_id"] == "retry-pair"
         assert len(seen_attempts) == 2 and seen_attempts[0] == seen_attempts[1]
         assert list((p_paths.home / "mesh").glob(".pair-attempt-*.json")) == []
+
+    def test_compute_worker_mesh_features_omits_cas_install_for_tart(self, tmp_path: Path) -> None:
+        tart_features = mesh_worker.compute_worker_mesh_features(backend=BackendKind.MAC_TART_VM)
+        assert "cas-install" not in tart_features
+        tart_exec_features = mesh_worker.compute_worker_mesh_features(
+            allow_remote_exec=True,
+            exec_root=tmp_path,
+            backend=BackendKind.MAC_TART_VM,
+        )
+        assert "cas-install" not in tart_exec_features
+        assert "run-step" in tart_exec_features
+
+        for installable in (
+            BackendKind.LINUX_X86SIM,
+            BackendKind.MAC_NATIVE,
+            BackendKind.ANDROID,
+            BackendKind.PHYSICAL_IOS,
+        ):
+            assert "cas-install" in mesh_worker.compute_worker_mesh_features(backend=installable)

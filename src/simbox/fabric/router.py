@@ -72,9 +72,10 @@ _VERSION_PATTERN = r"[0-9]+(?:[.-][0-9]+){0,3}"
 _DOTTED_VERSION_PATTERN = r"[0-9]+(?:\.[0-9]+){1,3}"
 _PLATFORM_PATTERN = r"ios|ipados|watchos|tvos|xros|visionos|macos|android"
 _ANDROID_API_RE = re.compile(
-    r"^(?:android[ -])?api[ -]?([0-9]{1,3})\Z",
+    r"^(?:android(?:[ -]api)?|api)[ -]?([0-9]{1,3})\Z",
     re.ASCII | re.IGNORECASE,
 )
+_BARE_ANDROID_API_RE = re.compile(r"^([0-9]{1,3})\Z", re.ASCII)
 _PHYSICAL_OPT_IN_STEPS: frozenset[StepKind] = frozenset(
     {
         StepKind.BOOT,
@@ -160,6 +161,33 @@ def _platforms_compatible(required: str | None, advertised: str | None) -> bool:
     return required == "ipados" and advertised == "ios"
 
 
+def normalize_android_api_level(
+    raw: str,
+    *,
+    allow_bare_number: bool = False,
+) -> str | None:
+    """Normalize Android API runtime selectors (``Android API 35``, ``api-35``, ``android-35``).
+
+    Returns the canonical numeric API level string (e.g. ``"35"``) or ``None``.
+    Bare integers such as ``"35"`` are accepted ONLY when ``allow_bare_number=True``
+    (i.e. inside an explicit ``platform="android"`` context).
+    """
+    if not isinstance(raw, str) or not raw or _has_disallowed_runtime_chars(raw):
+        return None
+    cleaned = " ".join(part for part in raw.split(" ") if part)
+    if not cleaned:
+        return None
+    match = _ANDROID_API_RE.match(cleaned)
+    if match is None and allow_bare_number:
+        match = _BARE_ANDROID_API_RE.match(cleaned)
+    if match is None:
+        return None
+    api_num = int(match.group(1))
+    if api_num <= 0:
+        return None
+    return str(api_num)
+
+
 def parse_runtime_token(raw: str) -> ParsedRuntime | None:
     """Parse a runtime token into canonical ``(platform, version, build)`` components.
 
@@ -186,12 +214,12 @@ def parse_runtime_token(raw: str) -> ParsedRuntime | None:
                 build=None,
             )
 
-    android_api_match = _ANDROID_API_RE.match(cleaned)
-    if android_api_match is not None:
+    android_api = normalize_android_api_level(cleaned, allow_bare_number=False)
+    if android_api is not None:
         return ParsedRuntime(
             normalized=lower,
             platform="android",
-            version=android_api_match.group(1),
+            version=android_api,
             build=None,
         )
 
@@ -445,6 +473,20 @@ def runtime_matches(
         return False
 
     context_platform = _normalize_platform(platform)
+    if (
+        context_platform == "android"
+        and req_parsed.platform is None
+        and req_parsed.version is None
+        and req_parsed.build is None
+    ):
+        bare_api = normalize_android_api_level(requested, allow_bare_number=True)
+        if bare_api is not None:
+            req_parsed = ParsedRuntime(
+                normalized=req_parsed.normalized,
+                platform="android",
+                version=bare_api,
+                build=None,
+            )
     if (
         context_platform is not None
         and req_parsed.platform is not None
@@ -1277,6 +1319,7 @@ __all__ = [
     "ParsedRuntime",
     "PolicyRouter",
     "append_provenance_audit",
+    "normalize_android_api_level",
     "parse_runtime_token",
     "route_step",
     "runtime_matches",

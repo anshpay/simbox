@@ -150,11 +150,23 @@ _SAFE_PASSTHROUGH_ENV_PREFIXES: tuple[str, ...] = ("XDG_", "SWIFT_")
 _SENSITIVE_ENV_SUBSTRINGS: tuple[str, ...] = ("TOKEN", "SECRET", "PASSWORD", "PASSWD", "API_KEY")
 
 
+_NON_INSTALLABLE_BACKENDS: frozenset[BackendKind] = frozenset({BackendKind.MAC_TART_VM})
+
+
 def compute_worker_mesh_features(
-    *, allow_remote_exec: bool = False, exec_root: Path | None = None
+    *,
+    allow_remote_exec: bool = False,
+    exec_root: Path | None = None,
+    backend: BackendKind | None = None,
 ) -> tuple[str, ...]:
-    """Return canonical mesh feature flags advertised by this worker."""
-    features = ["cas-install"]
+    """Return canonical mesh feature flags advertised by this worker.
+
+    Omits ``cas-install`` for backends whose ``install_app()`` is unsupported
+    (such as ``mac-tart-vm``).
+    """
+    features: list[str] = []
+    if backend is None or backend not in _NON_INSTALLABLE_BACKENDS:
+        features.append("cas-install")
     if allow_remote_exec and exec_root is not None:
         features.append("run-step")
     return validate_mesh_features(features)
@@ -2154,7 +2166,7 @@ def pair_mesh_worker(
     clean_features = (
         validate_mesh_features(mesh_features)
         if mesh_features is not None
-        else compute_worker_mesh_features()
+        else compute_worker_mesh_features(backend=manifest.backend)
     )
     explicit_id = validate_fabric_slug(node_id, "node_id") if node_id is not None else None
     req_id = (
@@ -2909,7 +2921,9 @@ def serve_mesh_worker(
     if allow_remote_exec and resolved_exec_root is None:
         raise FabricError("allow_remote_exec=True requires an explicit exec_root directory")
     advertised_features = compute_worker_mesh_features(
-        allow_remote_exec=allow_remote_exec, exec_root=resolved_exec_root
+        allow_remote_exec=allow_remote_exec,
+        exec_root=resolved_exec_root,
+        backend=driver.backend,
     )
     explicit_session = validate_session_id(session_id) if session_id is not None else None
     refresh_interval = validate_mesh_timeout(
@@ -3164,7 +3178,9 @@ def run_mesh_worker(
             labels=config.labels,
         )
         advertised_features = compute_worker_mesh_features(
-            allow_remote_exec=config.allow_remote_exec, exec_root=config.exec_root
+            allow_remote_exec=config.allow_remote_exec,
+            exec_root=config.exec_root,
+            backend=driver.backend,
         )
         record = pair_mesh_worker(
             paths,
@@ -3207,7 +3223,9 @@ def run_mesh_worker(
         "labels": list(normalized.labels),
         "mesh_features": list(
             compute_worker_mesh_features(
-                allow_remote_exec=config.allow_remote_exec, exec_root=config.exec_root
+                allow_remote_exec=config.allow_remote_exec,
+                exec_root=config.exec_root,
+                backend=driver.backend,
             )
         ),
         "resumed": config.resume,

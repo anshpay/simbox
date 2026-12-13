@@ -920,7 +920,26 @@ class TestFabricPoolAndRequireBackendCli:
             assert cool_refused["type"] == "FabricError"
             assert "lease" in cool_refused["error"].lower()
 
-            # Release succeeds
+            # Release without --lease-id, --owner, or --force must fail closed
+            assert (
+                main(
+                    [
+                        "fabric",
+                        "pool",
+                        "release",
+                        "iphone18",
+                        "--backend",
+                        "linux-x86sim",
+                        "--json",
+                    ]
+                )
+                == 1
+            )
+            no_sel = json.loads(capsys.readouterr().out)
+            assert no_sel["ok"] is False
+            assert "--force" in no_sel["error"]
+
+            # Release succeeds with explicit --lease-id
             assert (
                 main(
                     [

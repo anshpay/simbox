@@ -3173,6 +3173,41 @@ def _plan_teardown_from_state(
             )
 
         selected_supplied = supplied_by_key.get((node_id, backend))
+        if backend is BackendKind.PHYSICAL_IOS:
+            # Externally managed physical iOS devices are never powered off by teardown;
+            # validate disabled/remote policy only and release persisted topology ownership.
+            if node_id in _configured_disabled_node_ids(spec):
+                raise FabricError(
+                    f"Cannot execute 'stop' for device {dev_name!r} on node "
+                    f"{node_id!r} ({backend.value}): node is disabled (enabled=false) in spec",
+                    hint=(
+                        "Re-enable the node in simbox.toml or remove 'enabled = false' "
+                        "before executing."
+                    ),
+                )
+            if node_id in _configured_remote_node_ids(spec):
+                raise FabricError(
+                    f"Cannot execute 'stop' for device {dev_name!r} on node "
+                    f"{node_id!r} ({backend.value}): node is configured as remote in spec",
+                    hint=(
+                        "Use remote mesh teardown or remove remote configuration "
+                        "for local teardown."
+                    ),
+                )
+            actions.append(
+                TopologyAction(
+                    device_name=dev_name,
+                    action="noop",
+                    node_id=node_id,
+                    backend=backend,
+                    reason=_sanitize_reason(
+                        f"Release topology ownership of externally managed physical iOS device "
+                        f"{dev_name} (id={dev_id}) on {node_id} without powering it off"
+                    ),
+                )
+            )
+            continue
+
         _validate_local_driver_binding(
             bound_local_drivers,
             node_id=node_id,
@@ -3300,6 +3335,35 @@ def teardown_topology(
                 target_id = rec["device_id"] or dev_name
                 node_id = rec["node_id"]
                 backend = BackendKind(rec["backend"])
+                if backend is BackendKind.PHYSICAL_IOS:
+                    # Physical iOS devices are non-destructive and externally managed:
+                    # release persisted topology ownership without invoking stop_device().
+                    release_res = DriverActionResult(
+                        ok=True,
+                        backend=backend,
+                        node_id=node_id,
+                        action="detach-device",
+                        device=dev_name,
+                        detail=(
+                            f"Dry-run: would release topology ownership of externally managed "
+                            f"physical iOS device {dev_name!r} without powering it off"
+                            if dry_run
+                            else (
+                                f"Released topology ownership of externally managed physical iOS "
+                                f"device {dev_name!r} without powering it off"
+                            )
+                        ),
+                        data={
+                            "non_destructive": True,
+                            "action": "released",
+                            "device_id": target_id,
+                            "dry_run": dry_run,
+                        },
+                    )
+                    results.append(release_res)
+                    confirmed_stopped.add(_device_record_key(rec))
+                    continue
+
                 driver, _ = bound_local_drivers[(node_id, backend)]
 
                 try:

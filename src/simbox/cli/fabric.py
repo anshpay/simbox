@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from simbox.config import SimboxConfig
     from simbox.fabric.models import (
         ArtifactManifest,
+        BackendKind,
         NodeCapabilityManifest,
         SimboxProjectSpec,
         TopologyApplyResult,
@@ -799,7 +800,6 @@ def _handle_fabric_nodes(paths: SimboxPaths, args: argparse.Namespace) -> int:
 
 def _handle_fabric_route(paths: SimboxPaths, args: argparse.Namespace) -> int:
     step_kind_cls = resolve_attr("StepKind")
-    backend_kind_cls = resolve_attr("BackendKind")
     raw_step = _require_non_empty_str(args.step, "step")
     try:
         step = step_kind_cls(raw_step)
@@ -814,29 +814,13 @@ def _handle_fabric_route(paths: SimboxPaths, args: argparse.Namespace) -> int:
     runtime = _optional_non_empty_str(args.runtime, "--runtime")
     required_arch = _optional_non_empty_str(args.arch, "--arch")
 
-    preferred_backends = []
-    for raw_backend in args.prefer or ():
-        clean_backend = _require_non_empty_str(raw_backend, "--prefer")
-        try:
-            preferred_backends.append(backend_kind_cls(clean_backend))
-        except ValueError as exc:
-            allowed_backends = ", ".join(member.value for member in backend_kind_cls)
-            raise FabricError(
-                f"Invalid --prefer backend {clean_backend!r}; expected one of: {allowed_backends}",
-                hint=f"Choose one of: {allowed_backends}.",
-            ) from exc
-
-    required_backends = []
-    for raw_backend in getattr(args, "require_backend", None) or ():
-        clean_backend = _require_non_empty_str(raw_backend, "--require-backend")
-        try:
-            required_backends.append(backend_kind_cls(clean_backend))
-        except ValueError as exc:
-            allowed_backends = ", ".join(member.value for member in backend_kind_cls)
-            raise FabricError(
-                f"Invalid --require-backend {clean_backend!r}; expected one of: {allowed_backends}",
-                hint=f"Choose one of: {allowed_backends}.",
-            ) from exc
+    preferred_backends = [
+        _parse_cli_backend(raw_backend, "--prefer") for raw_backend in (args.prefer or ())
+    ]
+    required_backends = [
+        _parse_cli_backend(raw_backend, "--require-backend")
+        for raw_backend in (getattr(args, "require_backend", None) or ())
+    ]
 
     required_labels = tuple(
         _require_non_empty_str(raw_label, "--label") for raw_label in (args.label or ())
@@ -972,9 +956,9 @@ def _handle_fabric_status(paths: SimboxPaths, args: argparse.Namespace) -> int:
     return 0
 
 
-def _parse_cli_backend(raw: str, flag_name: str) -> Any:
+def _parse_cli_backend(raw: str, flag_name: str) -> BackendKind:
     clean = _require_non_empty_str(raw, flag_name)
-    backend_kind_cls = resolve_attr("BackendKind")
+    backend_kind_cls: type[BackendKind] = resolve_attr("BackendKind")
     try:
         return backend_kind_cls(clean)
     except ValueError as exc:
@@ -1107,13 +1091,19 @@ def _handle_fabric_pool(paths: SimboxPaths, args: argparse.Namespace) -> int:
         backend = _parse_cli_backend(args.backend, "--backend")
         lease_id = _optional_non_empty_str(args.lease_id, "--lease-id")
         release_owner = _optional_non_empty_str(args.owner, "--owner")
+        force_release = bool(args.force)
+        if lease_id is None and release_owner is None and not force_release:
+            raise FabricError(
+                "Refusing to release warm pool lease without --lease-id, --owner, or --force",
+                hint="Pass --lease-id <id>, --owner <owner>, or explicit --force to release.",
+            )
         res = resolve_attr("release_warm_slot")(
             paths,
             device_name=device,
             backend=backend,
             lease_id=lease_id,
             owner=release_owner,
-            force=bool(args.force),
+            force=force_release,
             cool_after=bool(args.cool_after),
             allow_stop=bool(args.allow_stop),
         )
