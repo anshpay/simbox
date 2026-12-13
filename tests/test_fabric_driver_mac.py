@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from simbox.errors import FabricError
+from simbox.errors import FabricError, PolicyViolationError
 from simbox.fabric.drivers import mac_native
 from simbox.fabric.drivers.mac_native import (
     ALL_MAC_NATIVE_STEPS,
@@ -25,10 +25,12 @@ from simbox.fabric.models import (
     DeviceSpec,
     HardwareProvenance,
     NodeStatus,
+    RouteRequirements,
     SimboxProjectSpec,
     StepKind,
 )
 from simbox.fabric.protocol import DriverRegistry
+from simbox.fabric.router import PolicyRouter
 from simbox.fabric.topology import apply_topology, load_topology_state
 from simbox.paths import SimboxPaths
 
@@ -110,6 +112,27 @@ def _completed(
     stderr: str = "",
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.CompletedProcess(argv, returncode, stdout, stderr)
+
+
+def _sysctl_apple_hardware_response(
+    argv: list[str],
+    *,
+    hv_vmm_present: str = "0",
+    hw_model: str = "Mac15,6",
+    cpu_brand: str = "Apple M3 Pro",
+    mem_bytes: int | None = 32 * 1024**3,
+) -> subprocess.CompletedProcess[str] | None:
+    if len(argv) == 3 and argv[0] == "/usr/sbin/sysctl" and argv[1] == "-n":
+        key = argv[2]
+        if key == "kern.hv_vmm_present":
+            return _completed(argv, stdout=f"{hv_vmm_present}\n")
+        if key == "hw.model":
+            return _completed(argv, stdout=f"{hw_model}\n")
+        if key == "machdep.cpu.brand_string":
+            return _completed(argv, stdout=f"{cpu_brand}\n")
+        if key == "hw.memsize" and mem_bytes is not None:
+            return _completed(argv, stdout=f"{mem_bytes}\n")
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -261,10 +284,30 @@ class TestParseSimctlRuntimesJson:
 
 
 class TestProbeCapabilities:
-    def test_properties(self) -> None:
-        driver = MacNativeDriver()
-        assert driver.backend is BackendKind.MAC_NATIVE
-        assert driver.provenance is HardwareProvenance.APPLE_HARDWARE
+    def test_properties(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(mac_native.sys, "platform", "linux")
+        linux_driver = MacNativeDriver()
+        assert linux_driver.backend is BackendKind.MAC_NATIVE
+        assert linux_driver.provenance is HardwareProvenance.EXTERNAL_PROVIDER
+
+        monkeypatch.setattr(mac_native.sys, "platform", "darwin")
+        monkeypatch.setattr(mac_native.platform, "machine", lambda: "arm64")
+        monkeypatch.setattr(
+            mac_native.shutil,
+            "which",
+            lambda name: "/usr/sbin/sysctl" if name == "sysctl" else None,
+        )
+
+        def _fake_sysctl(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            resp = _sysctl_apple_hardware_response(argv)
+            if resp is not None:
+                return resp
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_native, "run_bounded", _fake_sysctl)
+        mac_driver = MacNativeDriver()
+        assert mac_driver.backend is BackendKind.MAC_NATIVE
+        assert mac_driver.provenance is HardwareProvenance.APPLE_HARDWARE
 
     def test_linux_returns_unsupported_with_zero_subprocesses(
         self, monkeypatch: pytest.MonkeyPatch
@@ -285,11 +328,13 @@ class TestProbeCapabilities:
         assert calls == []
         assert manifest.status is NodeStatus.UNSUPPORTED
         assert manifest.backend is BackendKind.MAC_NATIVE
-        assert manifest.provenance is HardwareProvenance.APPLE_HARDWARE
+        assert manifest.provenance is HardwareProvenance.EXTERNAL_PROVIDER
+        assert driver.provenance is HardwareProvenance.EXTERNAL_PROVIDER
         assert manifest.node_id == "mac-check"
         assert manifest.supported_steps == ()
         assert manifest.supported_runtimes == ()
         assert "ci" in manifest.labels
+        assert "apple-hardware" not in manifest.labels
         assert "apple-silicon" not in manifest.labels
 
     def test_darwin_arm64_ready_with_xcode_27_2_runtimes_and_xtool(
@@ -314,8 +359,9 @@ class TestProbeCapabilities:
             assert cwd is None
             assert timeout > 0
             seen_cmds.append((list(argv), env.get("LC_ALL"), max_bytes))
-            if argv == ["/usr/sbin/sysctl", "-n", "hw.memsize"]:
-                return _completed(argv, stdout=f"{32 * 1024**3}\n")
+            sysctl_resp = _sysctl_apple_hardware_response(argv)
+            if sysctl_resp is not None:
+                return sysctl_resp
             if argv == ["/usr/bin/xcodebuild", "-version"]:
                 return _completed(argv, stdout="Xcode 27.2\nBuild version 27B123\n")
             if argv == ["/usr/bin/xcrun", "simctl", "list", "runtimes", "--json"]:
@@ -328,9 +374,12 @@ class TestProbeCapabilities:
         monkeypatch.setattr(mac_native.shutil, "which", lambda name: which_map.get(name))
         monkeypatch.setattr(mac_native, "run_bounded", _fake_run)
 
-        manifest = MacNativeDriver().probe_capabilities(labels=("team-mac",))
+        driver = MacNativeDriver()
+        manifest = driver.probe_capabilities(labels=("team-mac",))
 
         assert manifest.status is NodeStatus.READY
+        assert manifest.provenance is HardwareProvenance.APPLE_HARDWARE
+        assert driver.provenance is HardwareProvenance.APPLE_HARDWARE
         assert manifest.host_os == "darwin"
         assert manifest.host_arch == "arm64"
         assert manifest.cpu_cores == 12
@@ -357,6 +406,9 @@ class TestProbeCapabilities:
         )
         assert all(lc_all == "C" for _, lc_all, _ in seen_cmds)
         limits_by_cmd = {tuple(cmd): limit for cmd, _, limit in seen_cmds}
+        assert limits_by_cmd[("/usr/sbin/sysctl", "-n", "kern.hv_vmm_present")] == 256 * 1024
+        assert limits_by_cmd[("/usr/sbin/sysctl", "-n", "hw.model")] == 256 * 1024
+        assert limits_by_cmd[("/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string")] == 256 * 1024
         assert limits_by_cmd[("/usr/sbin/sysctl", "-n", "hw.memsize")] == 256 * 1024
         assert limits_by_cmd[("/usr/bin/xcodebuild", "-version")] == 256 * 1024
         assert (
@@ -371,14 +423,19 @@ class TestProbeCapabilities:
         monkeypatch.setattr(mac_native.platform, "machine", lambda: "arm64")
         monkeypatch.setattr(mac_native.shutil, "which", lambda _name: None)
 
-        manifest = MacNativeDriver().probe_capabilities()
+        driver = MacNativeDriver()
+        manifest = driver.probe_capabilities()
 
         assert manifest.status is NodeStatus.OFFLINE
+        assert manifest.provenance is HardwareProvenance.EXTERNAL_PROVIDER
+        assert driver.provenance is HardwareProvenance.EXTERNAL_PROVIDER
         assert manifest.memory_gb >= 1.0
         assert manifest.supported_steps == ()
         assert manifest.xcode_version is None
-        assert "apple-silicon" in manifest.labels
+        assert "apple-hardware" not in manifest.labels
+        assert "apple-silicon" not in manifest.labels
         assert "xtool" not in manifest.labels
+        assert any("Genuine Apple hardware could not be verified" in w for w in manifest.warnings)
 
     def test_darwin_xcrun_without_xcodebuild_returns_degraded(
         self, monkeypatch: pytest.MonkeyPatch
@@ -388,6 +445,9 @@ class TestProbeCapabilities:
         def _fake_run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
             if argv == ["/usr/sbin/sysctl", "-n", "hw.memsize"]:
                 return _completed(argv, returncode=1, stderr="sysctl failed")
+            sysctl_resp = _sysctl_apple_hardware_response(argv, mem_bytes=None)
+            if sysctl_resp is not None:
+                return sysctl_resp
             if argv == ["/usr/bin/xcrun", "simctl", "list", "runtimes", "--json"]:
                 return _completed(argv, stdout=_SAMPLE_RUNTIMES_JSON)
             raise AssertionError(f"Unexpected cmd: {argv}")
@@ -400,6 +460,7 @@ class TestProbeCapabilities:
         manifest = MacNativeDriver().probe_capabilities()
 
         assert manifest.status is NodeStatus.DEGRADED
+        assert manifest.provenance is HardwareProvenance.APPLE_HARDWARE
         assert manifest.memory_gb >= 1.0
         assert manifest.xcode_version is None
         assert manifest.supported_steps == (
@@ -411,6 +472,412 @@ class TestProbeCapabilities:
         assert StepKind.SIGN not in manifest.supported_steps
         assert StepKind.ARCHIVE not in manifest.supported_steps
         assert StepKind.RELEASE not in manifest.supported_steps
+
+    def test_darwin_xcode_only_without_simctl_runtimes_omits_xctest(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        which_map = {
+            "xcrun": "/usr/bin/xcrun",
+            "xcodebuild": "/usr/bin/xcodebuild",
+            "sysctl": "/usr/sbin/sysctl",
+        }
+        monkeypatch.setattr(mac_native.sys, "platform", "darwin")
+        monkeypatch.setattr(mac_native.platform, "machine", lambda: "arm64")
+        monkeypatch.setattr(mac_native.shutil, "which", lambda name: which_map.get(name))
+
+        # 1. simctl runtime discovery fails while xcodebuild succeeds.
+        def _fake_simctl_error(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            sysctl_resp = _sysctl_apple_hardware_response(argv)
+            if sysctl_resp is not None:
+                return sysctl_resp
+            if argv == ["/usr/bin/xcodebuild", "-version"]:
+                return _completed(argv, stdout="Xcode 27.2\nBuild version 27B123\n")
+            if argv == ["/usr/bin/xcrun", "simctl", "list", "runtimes", "--json"]:
+                return _completed(argv, returncode=1, stderr="CoreSimulatorService unavailable")
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_native, "run_bounded", _fake_simctl_error)
+        manifest_err = MacNativeDriver().probe_capabilities()
+        assert manifest_err.status is NodeStatus.DEGRADED
+        assert manifest_err.xcode_version == "27.2"
+        assert StepKind.XCTEST not in manifest_err.supported_steps
+        assert StepKind.BOOT not in manifest_err.supported_steps
+        assert StepKind.BUILD in manifest_err.supported_steps
+        assert StepKind.SIGN in manifest_err.supported_steps
+        assert StepKind.ARCHIVE in manifest_err.supported_steps
+        assert StepKind.RELEASE in manifest_err.supported_steps
+
+        # 2. simctl succeeds but zero available runtimes are installed.
+        no_avail_runtimes = json.dumps(
+            {
+                "runtimes": [
+                    {
+                        "identifier": "com.apple.CoreSimulator.SimRuntime.iOS-17-0",
+                        "name": "iOS 17.0",
+                        "version": "17.0",
+                        "buildversion": "21A328",
+                        "platform": "iOS",
+                        "isAvailable": False,
+                    }
+                ]
+            }
+        )
+
+        def _fake_no_runtimes(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            sysctl_resp = _sysctl_apple_hardware_response(argv)
+            if sysctl_resp is not None:
+                return sysctl_resp
+            if argv == ["/usr/bin/xcodebuild", "-version"]:
+                return _completed(argv, stdout="Xcode 27.2\nBuild version 27B123\n")
+            if argv == ["/usr/bin/xcrun", "simctl", "list", "runtimes", "--json"]:
+                return _completed(argv, stdout=no_avail_runtimes)
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_native, "run_bounded", _fake_no_runtimes)
+        manifest_empty = MacNativeDriver().probe_capabilities()
+        assert manifest_empty.status is NodeStatus.DEGRADED
+        assert manifest_empty.xcode_version == "27.2"
+        assert StepKind.XCTEST not in manifest_empty.supported_steps
+        assert StepKind.BUILD in manifest_empty.supported_steps
+        assert any("No available CoreSimulator runtimes" in w for w in manifest_empty.warnings)
+
+    def test_darwin_provenance_bare_metal_and_tart_virtualmac_accepted(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        which_map = {
+            "xcrun": "/usr/bin/xcrun",
+            "xcodebuild": "/usr/bin/xcodebuild",
+            "sysctl": "/usr/sbin/sysctl",
+        }
+        monkeypatch.setattr(mac_native.sys, "platform", "darwin")
+        monkeypatch.setattr(mac_native.shutil, "which", lambda name: which_map.get(name))
+
+        # (a) Bare-metal Apple Silicon Mac -> APPLE_HARDWARE
+        monkeypatch.setattr(mac_native.platform, "machine", lambda: "arm64")
+
+        def _fake_bare_metal(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            sysctl_resp = _sysctl_apple_hardware_response(
+                argv,
+                hv_vmm_present="0",
+                hw_model="Mac15,6",
+                cpu_brand="Apple M3 Pro",
+            )
+            if sysctl_resp is not None:
+                return sysctl_resp
+            if argv == ["/usr/bin/xcodebuild", "-version"]:
+                return _completed(argv, stdout="Xcode 27.2\nBuild version 27B123\n")
+            if argv == ["/usr/bin/xcrun", "simctl", "list", "runtimes", "--json"]:
+                return _completed(argv, stdout=_SAMPLE_RUNTIMES_JSON)
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_native, "run_bounded", _fake_bare_metal)
+        bare_driver = MacNativeDriver()
+        bare_manifest = bare_driver.probe_capabilities()
+        assert bare_manifest.provenance is HardwareProvenance.APPLE_HARDWARE
+        assert bare_driver.provenance is HardwareProvenance.APPLE_HARDWARE
+        assert "apple-hardware" in bare_manifest.labels
+        assert "apple-silicon" in bare_manifest.labels
+        assert bare_manifest.warnings == ()
+
+        router = PolicyRouter()
+        decision = router.select_node(
+            [bare_manifest], RouteRequirements(step=StepKind.SIGN, platform="ios")
+        )
+        assert decision.selected_node.node_id == bare_manifest.node_id
+
+        # (b) Tart / Apple Virtualization.framework VirtualMac2,1 on arm64 -> APPLE_HARDWARE
+        for tart_cpu_brand in ("Apple Virtualization Generic CPU", "Apple M3"):
+
+            def _fake_tart_vm(
+                argv: list[str],
+                *,
+                _brand: str = tart_cpu_brand,
+                **_kwargs: Any,
+            ) -> subprocess.CompletedProcess[str]:
+                sysctl_resp = _sysctl_apple_hardware_response(
+                    argv,
+                    hv_vmm_present="1",
+                    hw_model="VirtualMac2,1",
+                    cpu_brand=_brand,
+                )
+                if sysctl_resp is not None:
+                    return sysctl_resp
+                if argv == ["/usr/bin/xcodebuild", "-version"]:
+                    return _completed(argv, stdout="Xcode 27.2\nBuild version 27B123\n")
+                if argv == ["/usr/bin/xcrun", "simctl", "list", "runtimes", "--json"]:
+                    return _completed(argv, stdout=_SAMPLE_RUNTIMES_JSON)
+                raise AssertionError(f"Unexpected cmd: {argv}")
+
+            monkeypatch.setattr(mac_native, "run_bounded", _fake_tart_vm)
+            tart_driver = MacNativeDriver()
+            tart_manifest = tart_driver.probe_capabilities()
+            assert tart_manifest.provenance is HardwareProvenance.APPLE_HARDWARE
+            assert tart_driver.provenance is HardwareProvenance.APPLE_HARDWARE
+            assert "apple-hardware" in tart_manifest.labels
+            assert "apple-silicon" in tart_manifest.labels
+            assert tart_manifest.warnings == ()
+            tart_decision = router.select_node(
+                [tart_manifest], RouteRequirements(step=StepKind.SIGN, platform="ios")
+            )
+            assert tart_decision.selected_node.node_id == tart_manifest.node_id
+
+        # (c) Bare-metal Intel Mac (x86_64) -> APPLE_HARDWARE (without apple-silicon label)
+        monkeypatch.setattr(mac_native.platform, "machine", lambda: "x86_64")
+
+        def _fake_intel_mac(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            sysctl_resp = _sysctl_apple_hardware_response(
+                argv,
+                hv_vmm_present="0",
+                hw_model="MacBookPro16,1",
+                cpu_brand="Intel(R) Core(TM) i9-9880H CPU @ 2.30GHz",
+            )
+            if sysctl_resp is not None:
+                return sysctl_resp
+            if argv == ["/usr/bin/xcodebuild", "-version"]:
+                return _completed(argv, stdout="Xcode 27.2\nBuild version 27B123\n")
+            if argv == ["/usr/bin/xcrun", "simctl", "list", "runtimes", "--json"]:
+                return _completed(argv, stdout=_SAMPLE_RUNTIMES_JSON)
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_native, "run_bounded", _fake_intel_mac)
+        intel_driver = MacNativeDriver()
+        intel_manifest = intel_driver.probe_capabilities()
+        assert intel_manifest.provenance is HardwareProvenance.APPLE_HARDWARE
+        assert intel_driver.provenance is HardwareProvenance.APPLE_HARDWARE
+        assert "apple-hardware" in intel_manifest.labels
+        assert "apple-silicon" not in intel_manifest.labels
+        assert intel_manifest.warnings == ()
+        intel_decision = router.select_node(
+            [intel_manifest], RouteRequirements(step=StepKind.SIGN, platform="ios")
+        )
+        assert intel_decision.selected_node.node_id == intel_manifest.node_id
+
+    @pytest.mark.parametrize(
+        ("arch", "hv_vmm", "hw_model", "cpu_brand", "expected_prov"),
+        [
+            (
+                "x86_64",
+                "1",
+                "MacPro7,1",
+                "QEMU Virtual CPU version 2.5+",
+                HardwareProvenance.LINUX_KVM,
+            ),
+            (
+                "arm64",
+                "1",
+                "VirtualMac2,1",
+                "QEMU Virtual CPU",
+                HardwareProvenance.LINUX_KVM,
+            ),
+            (
+                "x86_64",
+                "1",
+                "MacPro7,1",
+                "AMD Ryzen 9 5950X 16-Core Processor",
+                HardwareProvenance.EXTERNAL_PROVIDER,
+            ),
+            (
+                "x86_64",
+                "0",
+                "MacPro7,1",
+                "AMD Ryzen 9 5950X 16-Core Processor",
+                HardwareProvenance.EXTERNAL_PROVIDER,
+            ),
+            (
+                "x86_64",
+                "0",
+                "MacPro7,1",
+                "Common KVM processor",
+                HardwareProvenance.LINUX_KVM,
+            ),
+            (
+                "x86_64",
+                "0",
+                "MacPro7,1",
+                "VIA Nano processor U2250",
+                HardwareProvenance.EXTERNAL_PROVIDER,
+            ),
+            (
+                "x86_64",
+                "0",
+                "MacPro7,1",
+                "Virtual CPU @ 2.40GHz",
+                HardwareProvenance.EXTERNAL_PROVIDER,
+            ),
+            (
+                "x86_64",
+                "1",
+                "VMware20,1",
+                "Intel(R) Core(TM) i9-9980HK CPU @ 2.40GHz",
+                HardwareProvenance.EXTERNAL_PROVIDER,
+            ),
+            (
+                "x86_64",
+                "0",
+                "Standard PC (Q35 + ICH9, 2009)",
+                "Intel(R) Xeon(R) CPU",
+                HardwareProvenance.EXTERNAL_PROVIDER,
+            ),
+            (
+                "arm64",
+                "0",
+                "Mac15,6",
+                "",
+                HardwareProvenance.EXTERNAL_PROVIDER,
+            ),
+            (
+                "arm64",
+                "0",
+                "Mac15,6",
+                "Intel(R) Core(TM) i9-9880H CPU @ 2.30GHz",
+                HardwareProvenance.EXTERNAL_PROVIDER,
+            ),
+            (
+                "x86_64",
+                "0",
+                "MacBookPro16,1",
+                "Apple M3 Pro",
+                HardwareProvenance.EXTERNAL_PROVIDER,
+            ),
+            (
+                "x86_64",
+                "0",
+                "VirtualMac2,1",
+                "Intel(R) Core(TM) i9-9880H CPU @ 2.30GHz",
+                HardwareProvenance.EXTERNAL_PROVIDER,
+            ),
+            (
+                "arm64",
+                "0",
+                "VirtualMac2,1",
+                "Apple M3 Pro",
+                HardwareProvenance.EXTERNAL_PROVIDER,
+            ),
+            (
+                "arm64",
+                "1",
+                "VirtualMac2,1",
+                "Intel(R) Xeon(R) CPU @ 2.50GHz",
+                HardwareProvenance.EXTERNAL_PROVIDER,
+            ),
+            (
+                "x86_64",
+                "1",
+                "VirtualMac2,1",
+                "Apple M3",
+                HardwareProvenance.EXTERNAL_PROVIDER,
+            ),
+            (
+                "x86_64",
+                "1",
+                "VirtualMac2,1",
+                "Intel(R) Xeon(R) CPU @ 2.50GHz",
+                HardwareProvenance.EXTERNAL_PROVIDER,
+            ),
+            (
+                "riscv64",
+                "0",
+                "Mac15,6",
+                "Apple M3 Pro",
+                HardwareProvenance.EXTERNAL_PROVIDER,
+            ),
+        ],
+    )
+    def test_darwin_provenance_rejects_non_apple_vm_and_blocks_apple_only_steps(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        arch: str,
+        hv_vmm: str,
+        hw_model: str,
+        cpu_brand: str,
+        expected_prov: HardwareProvenance,
+    ) -> None:
+        which_map = {
+            "xcrun": "/usr/bin/xcrun",
+            "xcodebuild": "/usr/bin/xcodebuild",
+            "sysctl": "/usr/sbin/sysctl",
+        }
+        monkeypatch.setattr(mac_native.sys, "platform", "darwin")
+        monkeypatch.setattr(mac_native.platform, "machine", lambda: arch)
+        monkeypatch.setattr(mac_native.shutil, "which", lambda name: which_map.get(name))
+
+        def _fake_non_apple_vm(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            sysctl_resp = _sysctl_apple_hardware_response(
+                argv,
+                hv_vmm_present=hv_vmm,
+                hw_model=hw_model,
+                cpu_brand=cpu_brand,
+            )
+            if sysctl_resp is not None:
+                return sysctl_resp
+            if argv == ["/usr/bin/xcodebuild", "-version"]:
+                return _completed(argv, stdout="Xcode 27.2\nBuild version 27B123\n")
+            if argv == ["/usr/bin/xcrun", "simctl", "list", "runtimes", "--json"]:
+                return _completed(argv, stdout=_SAMPLE_RUNTIMES_JSON)
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_native, "run_bounded", _fake_non_apple_vm)
+        driver = MacNativeDriver()
+        manifest = driver.probe_capabilities()
+
+        assert manifest.provenance is expected_prov
+        assert driver.provenance is expected_prov
+        assert manifest.provenance is not HardwareProvenance.APPLE_HARDWARE
+        assert "apple-hardware" not in manifest.labels
+        assert "apple-silicon" not in manifest.labels
+        assert any("Genuine Apple hardware could not be verified" in w for w in manifest.warnings)
+
+        router = PolicyRouter()
+        for protected_step in (
+            StepKind.SIGN,
+            StepKind.ARCHIVE,
+            StepKind.RELEASE,
+            StepKind.KMP_LINK,
+        ):
+            with pytest.raises(PolicyViolationError, match="apple-hardware-only"):
+                router.select_node(
+                    [manifest], RouteRequirements(step=protected_step, platform="ios")
+                )
+
+    def test_darwin_provenance_failed_sysctl_probe_fails_closed(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        which_map = {
+            "xcrun": "/usr/bin/xcrun",
+            "xcodebuild": "/usr/bin/xcodebuild",
+            "sysctl": "/usr/sbin/sysctl",
+        }
+        monkeypatch.setattr(mac_native.sys, "platform", "darwin")
+        monkeypatch.setattr(mac_native.platform, "machine", lambda: "arm64")
+        monkeypatch.setattr(mac_native.shutil, "which", lambda name: which_map.get(name))
+
+        def _fake_sysctl_fail(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if argv == ["/usr/sbin/sysctl", "-n", "kern.hv_vmm_present"]:
+                return _completed(argv, returncode=1, stderr="sysctl: permission denied")
+            if argv == ["/usr/sbin/sysctl", "-n", "hw.model"]:
+                return _completed(argv, stdout="Mac15,6\n")
+            if argv == ["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"]:
+                return _completed(argv, stdout="Apple M3 Pro\n")
+            if argv == ["/usr/sbin/sysctl", "-n", "hw.memsize"]:
+                return _completed(argv, stdout=f"{32 * 1024**3}\n")
+            if argv == ["/usr/bin/xcodebuild", "-version"]:
+                return _completed(argv, stdout="Xcode 27.2\nBuild version 27B123\n")
+            if argv == ["/usr/bin/xcrun", "simctl", "list", "runtimes", "--json"]:
+                return _completed(argv, stdout=_SAMPLE_RUNTIMES_JSON)
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_native, "run_bounded", _fake_sysctl_fail)
+        driver = MacNativeDriver()
+        manifest = driver.probe_capabilities()
+
+        assert manifest.provenance is HardwareProvenance.EXTERNAL_PROVIDER
+        assert driver.provenance is HardwareProvenance.EXTERNAL_PROVIDER
+        assert "apple-hardware" not in manifest.labels
+        assert any("Genuine Apple hardware could not be verified" in w for w in manifest.warnings)
+        with pytest.raises(PolicyViolationError, match="apple-hardware-only"):
+            PolicyRouter().select_node(
+                [manifest], RouteRequirements(step=StepKind.SIGN, platform="ios")
+            )
 
     def test_darwin_degraded_with_failed_discovery_sets_empty_supported_steps(
         self, monkeypatch: pytest.MonkeyPatch
@@ -798,6 +1265,7 @@ class TestDeviceLifecycle:
             "udid": _SAMPLE_UDID,
             "device": "iphone-dev",
             "prior_state": "running",
+            "attempted": False,
             "did_transition": False,
             "cleanup_attempted": False,
             "cleanup_succeeded": None,
@@ -829,6 +1297,7 @@ class TestDeviceLifecycle:
             "udid": _SAMPLE_UDID,
             "device": "iphone-dev",
             "prior_state": "running",
+            "attempted": True,
             "did_transition": False,
             "cleanup_attempted": False,
             "cleanup_succeeded": None,
@@ -854,6 +1323,7 @@ class TestDeviceLifecycle:
             "udid": _SAMPLE_UDID,
             "device": "iphone-dev",
             "prior_state": "stopped",
+            "attempted": True,
             "did_transition": True,
             "cleanup_attempted": True,
             "cleanup_succeeded": True,
@@ -878,6 +1348,7 @@ class TestDeviceLifecycle:
             "udid": _SAMPLE_UDID,
             "device": "iphone-dev",
             "prior_state": "stopped",
+            "attempted": True,
             "did_transition": True,
             "cleanup_attempted": True,
             "cleanup_succeeded": False,
@@ -902,12 +1373,14 @@ class TestDeviceLifecycle:
             "udid": _SAMPLE_UDID,
             "device": "iphone-dev",
             "prior_state": "stopped",
+            "attempted": True,
             "did_transition": True,
             "cleanup_attempted": True,
             "cleanup_succeeded": False,
         }
 
-        # 5. KeyboardInterrupt during simctl boot itself triggers shutdown cleanup.
+        # 5. KeyboardInterrupt during simctl boot itself does NOT confirm ownership
+        # or trigger shutdown (another process may have already booted it).
         calls_during_boot: list[list[str]] = []
 
         def _fake_interrupt_in_boot(
@@ -918,21 +1391,45 @@ class TestDeviceLifecycle:
                 return _completed(argv, stdout=_devices_json("Shutdown", name="iphone-dev"))
             if argv == ["/usr/bin/xcrun", "simctl", "boot", _SAMPLE_UDID]:
                 raise KeyboardInterrupt("interrupted inside simctl boot")
-            if argv == ["/usr/bin/xcrun", "simctl", "shutdown", _SAMPLE_UDID]:
-                return _completed(argv, returncode=0)
             raise AssertionError(f"Unexpected cmd: {argv}")
 
         monkeypatch.setattr(mac_native, "run_bounded", _fake_interrupt_in_boot)
         with pytest.raises(KeyboardInterrupt, match="interrupted inside simctl boot"):
             driver.boot_device("iphone-dev")
-        assert ["/usr/bin/xcrun", "simctl", "shutdown", _SAMPLE_UDID] in calls_during_boot
+        assert not any(
+            cmd[:3] == ["/usr/bin/xcrun", "simctl", "shutdown"] for cmd in calls_during_boot
+        )
         assert driver.last_boot_transition == {
             "udid": _SAMPLE_UDID,
             "device": "iphone-dev",
             "prior_state": "stopped",
-            "did_transition": True,
-            "cleanup_attempted": True,
-            "cleanup_succeeded": True,
+            "attempted": True,
+            "did_transition": False,
+            "cleanup_attempted": False,
+            "cleanup_succeeded": None,
+        }
+
+        # 5b. Timeout during simctl boot also leaves did_transition=False while attempted=True.
+        def _fake_timeout_in_boot(
+            argv: list[str], **_kwargs: Any
+        ) -> subprocess.CompletedProcess[str]:
+            if argv[:4] == ["/usr/bin/xcrun", "simctl", "list", "devices"]:
+                return _completed(argv, stdout=_devices_json("Shutdown", name="iphone-dev"))
+            if argv == ["/usr/bin/xcrun", "simctl", "boot", _SAMPLE_UDID]:
+                raise subprocess.TimeoutExpired(argv, 60.0)
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_native, "run_bounded", _fake_timeout_in_boot)
+        with pytest.raises(FabricError, match="timed out"):
+            driver.boot_device("iphone-dev")
+        assert driver.last_boot_transition == {
+            "udid": _SAMPLE_UDID,
+            "device": "iphone-dev",
+            "prior_state": "stopped",
+            "attempted": True,
+            "did_transition": False,
+            "cleanup_attempted": False,
+            "cleanup_succeeded": None,
         }
 
         # 6. Next boot_device call resets last_boot_transition upfront.
@@ -976,6 +1473,7 @@ class TestDeviceLifecycle:
             "udid": None,
             "device": "iphone-dev",
             "prior_state": "unknown",
+            "attempted": False,
             "did_transition": False,
             "cleanup_attempted": False,
             "cleanup_succeeded": None,
@@ -1014,8 +1512,9 @@ class TestDeviceLifecycle:
         def _fake_run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
             nonlocal list_devices_count
             calls.append(list(argv))
-            if argv == ["/usr/sbin/sysctl", "-n", "hw.memsize"]:
-                return _completed(argv, stdout=f"{32 * 1024**3}\n")
+            sysctl_resp = _sysctl_apple_hardware_response(argv)
+            if sysctl_resp is not None:
+                return sysctl_resp
             if argv == ["/usr/bin/xcodebuild", "-version"]:
                 return _completed(argv, stdout="Xcode 27.2\nBuild version 27B123\n")
             if argv == ["/usr/bin/xcrun", "simctl", "list", "runtimes", "--json"]:
@@ -1065,12 +1564,96 @@ class TestDeviceLifecycle:
             "udid": None,
             "device": _SAMPLE_UDID,
             "prior_state": "unknown",
+            "attempted": False,
             "did_transition": False,
             "cleanup_attempted": False,
             "cleanup_succeeded": None,
         }
         assert not any(cmd[:3] == ["/usr/bin/xcrun", "simctl", "boot"] for cmd in calls)
         assert not any(cmd[:3] == ["/usr/bin/xcrun", "simctl", "shutdown"] for cmd in calls)
+        assert load_topology_state(paths) == {}
+
+    def test_apply_topology_interrupt_during_simctl_boot_never_shuts_down_external_simulator(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        which_map = {
+            "xcrun": "/usr/bin/xcrun",
+            "xcodebuild": "/usr/bin/xcodebuild",
+            "sysctl": "/usr/sbin/sysctl",
+        }
+        existing_shutdown_devices = json.dumps(
+            {
+                "devices": {
+                    "com.apple.CoreSimulator.SimRuntime.iOS-27-2": [
+                        {
+                            "name": "iphone-dev",
+                            "udid": _SAMPLE_UDID,
+                            "state": "Shutdown",
+                            "isAvailable": True,
+                            "deviceTypeIdentifier": (
+                                "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro"
+                            ),
+                        }
+                    ]
+                }
+            }
+        )
+        calls: list[list[str]] = []
+
+        def _fake_run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            calls.append(list(argv))
+            sysctl_resp = _sysctl_apple_hardware_response(argv)
+            if sysctl_resp is not None:
+                return sysctl_resp
+            if argv == ["/usr/bin/xcodebuild", "-version"]:
+                return _completed(argv, stdout="Xcode 27.2\nBuild version 27B123\n")
+            if argv == ["/usr/bin/xcrun", "simctl", "list", "runtimes", "--json"]:
+                return _completed(argv, stdout=_SAMPLE_RUNTIMES_JSON)
+            if argv == ["/usr/bin/xcrun", "simctl", "list", "devices", "--json"]:
+                return _completed(argv, stdout=existing_shutdown_devices)
+            if argv == ["/usr/bin/xcrun", "simctl", "boot", _SAMPLE_UDID]:
+                # Simulate an interrupt before simctl boot returns (e.g. another process
+                # booted the simulator just before simctl boot could report "Booted").
+                raise KeyboardInterrupt("interrupted during simctl boot")
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_native.sys, "platform", "darwin")
+        monkeypatch.setattr(mac_native.platform, "machine", lambda: "arm64")
+        monkeypatch.setattr(mac_native.os, "cpu_count", lambda: 8)
+        monkeypatch.setattr(mac_native.shutil, "which", lambda name: which_map.get(name))
+        monkeypatch.setattr(mac_native, "run_bounded", _fake_run)
+
+        driver = MacNativeDriver()
+        registry = DriverRegistry()
+        registry.register(driver)
+        paths = SimboxPaths(home=tmp_path / "simbox-home")
+        spec = SimboxProjectSpec(
+            project_name="mac-interrupt-boot-race",
+            devices=(
+                DeviceSpec(
+                    name="iphone-dev",
+                    platform="ios",
+                    preset="iPhone 17 Pro",
+                    runtime="iOS 27.2",
+                    backend=BackendKind.MAC_NATIVE,
+                ),
+            ),
+        )
+
+        with pytest.raises(KeyboardInterrupt, match="interrupted during simctl boot"):
+            apply_topology(spec, paths=paths, registry=registry)
+
+        assert ["/usr/bin/xcrun", "simctl", "boot", _SAMPLE_UDID] in calls
+        assert not any(cmd[:3] == ["/usr/bin/xcrun", "simctl", "shutdown"] for cmd in calls)
+        assert driver.last_boot_transition == {
+            "udid": _SAMPLE_UDID,
+            "device": _SAMPLE_UDID,
+            "prior_state": "stopped",
+            "attempted": True,
+            "did_transition": False,
+            "cleanup_attempted": False,
+            "cleanup_succeeded": None,
+        }
         assert load_topology_state(paths) == {}
 
     def test_stop_device_shuts_down_booted_simulator(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1876,3 +2459,230 @@ class TestBoundedOutputAndResolutionHardening:
         install_res = driver.install_app(_SAMPLE_UDID_2, app_bundle)
         assert install_res.ok is True
         assert install_res.data["udid"] == _SAMPLE_UDID_2
+
+    def test_ensure_device_without_runtime_verifies_created_platform_and_device_type(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls: list[list[str]] = []
+        created = False
+
+        created_devices = json.dumps(
+            {
+                "devices": {
+                    "com.apple.CoreSimulator.SimRuntime.iOS-27-2": [
+                        {
+                            "name": "iphone-auto",
+                            "udid": _SAMPLE_UDID_2,
+                            "state": "Shutdown",
+                            "isAvailable": True,
+                            "deviceTypeIdentifier": (
+                                "com.apple.CoreSimulator.SimDeviceType.iPhone-17-Pro"
+                            ),
+                        }
+                    ]
+                }
+            }
+        )
+
+        def _fake_run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            nonlocal created
+            calls.append(list(argv))
+            if argv[:4] == ["/usr/bin/xcrun", "simctl", "list", "devices"]:
+                return _completed(
+                    argv, stdout=created_devices if created else json.dumps({"devices": {}})
+                )
+            if argv[:3] == ["/usr/bin/xcrun", "simctl", "create"]:
+                created = True
+                return _completed(argv, stdout=f"{_SAMPLE_UDID_2}\n")
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(
+            mac_native.shutil, "which", lambda n: "/usr/bin/xcrun" if n == "xcrun" else None
+        )
+        monkeypatch.setattr(mac_native, "run_bounded", _fake_run)
+
+        result = MacNativeDriver().ensure_device(
+            DeviceSpec(name="iphone-auto", platform="ios", preset="iPhone 17 Pro", runtime=None)
+        )
+        assert result.ok is True
+        assert result.data["created"] is True
+        assert result.data["udid"] == _SAMPLE_UDID_2
+        assert result.data["runtime"] == "com.apple.CoreSimulator.SimRuntime.iOS-27-2"
+        assert not any(cmd[:3] == ["/usr/bin/xcrun", "simctl", "delete"] for cmd in calls)
+
+    def test_ensure_device_without_runtime_deletes_mismatched_platform_simulator(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls: list[list[str]] = []
+        created = False
+
+        watch_created = json.dumps(
+            {
+                "devices": {
+                    "com.apple.CoreSimulator.SimRuntime.watchOS-27-2": [
+                        {
+                            "name": "mismatched-ios",
+                            "udid": _SAMPLE_UDID_2,
+                            "state": "Shutdown",
+                            "isAvailable": True,
+                            "deviceTypeIdentifier": (
+                                "com.apple.CoreSimulator.SimDeviceType.Apple-Watch-Series-10-46mm"
+                            ),
+                        }
+                    ]
+                }
+            }
+        )
+
+        def _fake_run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            nonlocal created
+            calls.append(list(argv))
+            if argv[:4] == ["/usr/bin/xcrun", "simctl", "list", "devices"]:
+                return _completed(
+                    argv, stdout=watch_created if created else json.dumps({"devices": {}})
+                )
+            if argv[:3] == ["/usr/bin/xcrun", "simctl", "create"]:
+                created = True
+                return _completed(argv, stdout=f"{_SAMPLE_UDID_2}\n")
+            if argv == ["/usr/bin/xcrun", "simctl", "delete", _SAMPLE_UDID_2]:
+                return _completed(argv, returncode=0)
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(
+            mac_native.shutil, "which", lambda n: "/usr/bin/xcrun" if n == "xcrun" else None
+        )
+        monkeypatch.setattr(mac_native, "run_bounded", _fake_run)
+
+        spec = DeviceSpec(
+            name="mismatched-ios",
+            platform="ios",
+            preset="Apple Watch Series 10 (46mm)",
+            runtime=None,
+        )
+        with pytest.raises(FabricError, match="does not match requested platform 'ios'"):
+            MacNativeDriver().ensure_device(spec)
+
+        assert ["/usr/bin/xcrun", "simctl", "delete", _SAMPLE_UDID_2] in calls
+
+    def test_ensure_device_without_runtime_deletes_mismatched_device_type_even_if_delete_fails(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls: list[list[str]] = []
+        created = False
+
+        ipad_created = json.dumps(
+            {
+                "devices": {
+                    "com.apple.CoreSimulator.SimRuntime.iOS-27-2": [
+                        {
+                            "name": "mismatched-preset",
+                            "udid": _SAMPLE_UDID_2,
+                            "state": "Shutdown",
+                            "isAvailable": True,
+                            "deviceTypeIdentifier": (
+                                "com.apple.CoreSimulator.SimDeviceType.iPad-Pro-13-inch-M4"
+                            ),
+                        }
+                    ]
+                }
+            }
+        )
+
+        def _fake_run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            nonlocal created
+            calls.append(list(argv))
+            if argv[:4] == ["/usr/bin/xcrun", "simctl", "list", "devices"]:
+                return _completed(
+                    argv, stdout=ipad_created if created else json.dumps({"devices": {}})
+                )
+            if argv[:3] == ["/usr/bin/xcrun", "simctl", "create"]:
+                created = True
+                return _completed(argv, stdout=f"{_SAMPLE_UDID_2}\n")
+            if argv == ["/usr/bin/xcrun", "simctl", "delete", _SAMPLE_UDID_2]:
+                # Best-effort delete failure must not mask the primary FabricError.
+                raise OSError("delete failed")
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(
+            mac_native.shutil, "which", lambda n: "/usr/bin/xcrun" if n == "xcrun" else None
+        )
+        monkeypatch.setattr(mac_native, "run_bounded", _fake_run)
+
+        spec = DeviceSpec(
+            name="mismatched-preset",
+            platform="ios",
+            preset="iPhone 17 Pro",
+            runtime=None,
+        )
+        with pytest.raises(FabricError, match="does not match requested preset"):
+            MacNativeDriver().ensure_device(spec)
+
+        assert ["/usr/bin/xcrun", "simctl", "delete", _SAMPLE_UDID_2] in calls
+
+    def test_apply_topology_timed_out_boot_of_newly_created_simulator_triggers_rollback(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        which_map = {
+            "xcrun": "/usr/bin/xcrun",
+            "xcodebuild": "/usr/bin/xcodebuild",
+            "sysctl": "/usr/sbin/sysctl",
+        }
+        created = False
+        booted = False
+        calls: list[list[str]] = []
+
+        def _fake_run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            nonlocal created, booted
+            calls.append(list(argv))
+            if argv[0] == "/usr/sbin/sysctl":
+                return _sysctl_apple_hardware_response(argv)
+            if argv == ["/usr/bin/xcodebuild", "-version"]:
+                return _completed(argv, stdout="Xcode 27.2\nBuild version 27C100\n")
+            if argv[:4] == ["/usr/bin/xcrun", "simctl", "list", "runtimes"]:
+                return _completed(argv, stdout=_SAMPLE_RUNTIMES_JSON)
+            if argv[:4] == ["/usr/bin/xcrun", "simctl", "list", "devices"]:
+                if created:
+                    state = "Booted" if booted else "Shutdown"
+                    return _completed(
+                        argv,
+                        stdout=_devices_json(state, name="fresh-iphone"),
+                    )
+                return _completed(argv, stdout=json.dumps({"devices": {}}))
+            if argv[:3] == ["/usr/bin/xcrun", "simctl", "create"]:
+                created = True
+                return _completed(argv, stdout=f"{_SAMPLE_UDID}\n")
+            if argv == ["/usr/bin/xcrun", "simctl", "boot", _SAMPLE_UDID]:
+                booted = True
+                raise subprocess.TimeoutExpired(argv, timeout=30.0)
+            if argv == ["/usr/bin/xcrun", "simctl", "shutdown", _SAMPLE_UDID]:
+                booted = False
+                return _completed(argv, returncode=0)
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_native.sys, "platform", "darwin")
+        monkeypatch.setattr(mac_native.platform, "machine", lambda: "arm64")
+        monkeypatch.setattr(mac_native.shutil, "which", lambda n: which_map.get(n))
+        monkeypatch.setattr(mac_native, "run_bounded", _fake_run)
+
+        paths = SimboxPaths(home=tmp_path / "simbox-home")
+        driver = MacNativeDriver(paths=paths)
+        registry = DriverRegistry()
+        registry.register(driver)
+        spec = SimboxProjectSpec(
+            project_name="fresh-mac-timeout",
+            devices=(
+                DeviceSpec(
+                    name="fresh-iphone",
+                    platform="ios",
+                    preset="iPhone 17 Pro",
+                    runtime="iOS 27.2",
+                    backend=BackendKind.MAC_NATIVE,
+                ),
+            ),
+        )
+
+        res = apply_topology(spec, paths=paths, registry=registry, record_provenance=False)
+        assert res.ok is False
+        assert ["/usr/bin/xcrun", "simctl", "boot", _SAMPLE_UDID] in calls
+        # Newly created simulator MUST be rolled back via shutdown on timed-out boot!
+        assert ["/usr/bin/xcrun", "simctl", "shutdown", _SAMPLE_UDID] in calls

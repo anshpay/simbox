@@ -259,16 +259,12 @@ def _reconcile_advertised_runtimes(advertised: Sequence[str]) -> tuple[ParsedRun
         return tuple(parsed)
 
     platforms_by_build: dict[str, set[str]] = {}
-    versions_by_build: dict[str, set[str]] = {}
     platforms_by_version: dict[str, set[str]] = {}
     builds_by_plat_ver: dict[tuple[str, str], set[str]] = {}
 
     for rec in parsed:
-        if rec.build is not None:
-            if rec.platform is not None:
-                platforms_by_build.setdefault(rec.build, set()).add(rec.platform)
-            if rec.version is not None:
-                versions_by_build.setdefault(rec.build, set()).add(rec.version)
+        if rec.build is not None and rec.platform is not None:
+            platforms_by_build.setdefault(rec.build, set()).add(rec.platform)
         if rec.version is not None and rec.platform is not None:
             platforms_by_version.setdefault(rec.version, set()).add(rec.platform)
             if rec.build is not None:
@@ -282,13 +278,38 @@ def _reconcile_advertised_runtimes(advertised: Sequence[str]) -> tuple[ParsedRun
 
         if bld is not None:
             if plat is None:
-                known_plats = platforms_by_build.get(bld)
-                if known_plats is not None and len(known_plats) == 1:
-                    plat = next(iter(known_plats))
+                candidate_plats = {
+                    other.platform
+                    for other in parsed
+                    if other.build == bld
+                    and other.platform is not None
+                    and (ver is None or other.version is None or other.version == ver)
+                }
+                if len(candidate_plats) == 1:
+                    plat = next(iter(candidate_plats))
             if ver is None:
-                known_vers = versions_by_build.get(bld)
-                if known_vers is not None and len(known_vers) == 1:
-                    ver = next(iter(known_vers))
+                all_build_plats = platforms_by_build.get(bld, set())
+                if plat is not None:
+                    allow_unqualified = all_build_plats <= {plat}
+                    candidate_vers = {
+                        other.version
+                        for other in parsed
+                        if other.build == bld
+                        and other.version is not None
+                        and (
+                            other.platform == plat or (allow_unqualified and other.platform is None)
+                        )
+                    }
+                elif not all_build_plats:
+                    candidate_vers = {
+                        other.version
+                        for other in parsed
+                        if other.build == bld and other.version is not None
+                    }
+                else:
+                    candidate_vers = set()
+                if len(candidate_vers) == 1:
+                    ver = next(iter(candidate_vers))
         elif ver is not None:
             if plat is None:
                 known_plats = platforms_by_version.get(ver)
@@ -432,7 +453,10 @@ def _truncate_reason(text: str) -> str:
 
 
 def _is_local_node(node: NodeCapabilityManifest) -> bool:
-    return "local" in node.labels or node.node_id.startswith("local-")
+    normalized_labels = {label.strip().lower() for label in node.labels}
+    if "remote" in normalized_labels:
+        return False
+    return "local" in normalized_labels or node.node_id.startswith("local-")
 
 
 def _is_linux_node(node: NodeCapabilityManifest) -> bool:
@@ -805,7 +829,7 @@ class PolicyRouter:
             score += 15
             reasons.append(f"runtime match '{requirements.runtime}' (+15)")
 
-        if "local" in node.labels:
+        if "local" in {label.strip().lower() for label in node.labels} and _is_local_node(node):
             score += 10
             reasons.append("local affinity label (+10)")
 

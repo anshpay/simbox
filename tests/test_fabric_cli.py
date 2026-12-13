@@ -57,6 +57,7 @@ class _FakeDriver:
         ),
         labels: tuple[str, ...] = ("local", "linux"),
         fail_boot: bool = False,
+        fail_stop: bool = False,
     ) -> None:
         self._backend = backend
         self._provenance = provenance
@@ -70,6 +71,7 @@ class _FakeDriver:
         self._supported_steps = supported_steps
         self._labels = labels
         self._fail_boot = fail_boot
+        self._fail_stop = fail_stop
         self.calls: list[tuple[str, str, bool]] = []
 
     @property
@@ -140,6 +142,15 @@ class _FakeDriver:
 
     def stop_device(self, device_name: str, *, dry_run: bool = False) -> DriverActionResult:
         self.calls.append(("stop", device_name, dry_run))
+        if self._fail_stop:
+            return DriverActionResult(
+                ok=False,
+                backend=self._backend,
+                node_id=self._node_id,
+                action="stop-device",
+                device=device_name,
+                detail=f"Simulated stop failure for {device_name}",
+            )
         return DriverActionResult(
             ok=True,
             backend=self._backend,
@@ -191,12 +202,15 @@ class _FakeDriver:
         )
 
 
-def _make_linux_registry(*, fail_boot: bool = False) -> tuple[DriverRegistry, _FakeDriver]:
+def _make_linux_registry(
+    *, fail_boot: bool = False, fail_stop: bool = False
+) -> tuple[DriverRegistry, _FakeDriver]:
     driver = _FakeDriver(
         backend=BackendKind.LINUX_X86SIM,
         provenance=HardwareProvenance.LINUX_EMULATED,
         node_id="local-linux-x86sim",
         fail_boot=fail_boot,
+        fail_stop=fail_stop,
     )
     reg = DriverRegistry()
     reg.register(driver)
@@ -590,16 +604,20 @@ class TestFabricArtifacts:
         verified = json.loads(capsys.readouterr().out)
         assert verified["ok"] is True
         assert verified["valid"] is True
+        assert "error" not in verified
+        assert "type" not in verified
 
         assert main(["fabric", "artifact", "verify", artifact_id]) == 0
         assert "verified" in capsys.readouterr().out
 
-        # Tamper with stored payload -> verify returns exit 1 and ok=False.
+        # Tamper with stored payload -> verify returns exit 1 and ok=False with error/type.
         (stored_payload / "Demo").write_bytes(b"tampered\n")
         assert main(["fabric", "artifact", "verify", artifact_id, "--json"]) == 1
         tampered = json.loads(capsys.readouterr().out)
         assert tampered["ok"] is False
         assert tampered["valid"] is False
+        assert tampered["type"] == "FabricError"
+        assert artifact_id in tampered["error"]
 
         assert main(["fabric", "artifact", "verify", artifact_id]) == 1
         assert "failed" in capsys.readouterr().out
@@ -666,6 +684,8 @@ class TestTopologyUpDownAndStatus:
             up_res = json.loads(capsys.readouterr().out)
             assert up_res["ok"] is True
             assert up_res["dry_run"] is False
+            assert "error" not in up_res
+            assert "type" not in up_res
             assert ("ensure", "iphone18", False) in driver.calls
             assert ("boot", "iphone18", False) in driver.calls
 
@@ -698,6 +718,8 @@ class TestTopologyUpDownAndStatus:
             assert main(["down", "--json"]) == 0
             down_res = json.loads(capsys.readouterr().out)
             assert down_res["ok"] is True
+            assert "error" not in down_res
+            assert "type" not in down_res
             assert ("stop", "iphone18", False) in driver.calls
 
         assert main(["fabric", "status", "--json"]) == 0
@@ -727,7 +749,35 @@ class TestTopologyUpDownAndStatus:
             assert main(["up", "--no-rollback", "--json"]) == 1
             payload = json.loads(capsys.readouterr().out)
             assert payload["ok"] is False
+            assert payload["type"] == "FabricError"
             assert payload["errors"]
+            assert payload["error"] == "; ".join(payload["errors"])
+            assert "results" in payload
+            assert "plan" in payload
+
+    def test_down_failure_returns_nonzero_and_json_ok_false(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        assert main(["fabric", "init", "--name", "fail-down-app", "--no-mac-node", "--no-duo"]) == 0
+        capsys.readouterr()
+
+        reg, _ = _make_linux_registry(fail_stop=True)
+        with patch("simbox.fabric.topology.build_default_registry", return_value=reg):
+            assert main(["up", "--json"]) == 0
+            capsys.readouterr()
+
+            assert main(["down", "--json"]) == 1
+            payload = json.loads(capsys.readouterr().out)
+            assert payload["ok"] is False
+            assert payload["type"] == "FabricError"
+            assert payload["errors"]
+            assert payload["error"] == "; ".join(payload["errors"])
+            assert "results" in payload
+            assert "plan" in payload
 
     def test_status_translates_non_finite_json_serialization_error_to_fabric_error(
         self,

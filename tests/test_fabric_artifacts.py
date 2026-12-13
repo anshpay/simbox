@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ctypes
+import dataclasses
 import errno
 import json
 import logging
@@ -11,6 +13,7 @@ import struct
 import sys
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -482,14 +485,21 @@ class TestSymlinkAndPathSecurity:
             "/tmp/has\x1bctrl.app",
         ],
     )
-    def test_control_char_paths_rejected_before_resolve(self, bad_path: str) -> None:
+    def test_control_char_paths_rejected_before_resolve(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        bad_path: str,
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        if bad_path == "":
+            with pytest.raises(FabricError, match="Artifact path must not be empty"):
+                fingerprint_artifact(bad_path)
+            return
         with pytest.raises(FabricError):
             fingerprint_artifact(bad_path)
-        if bad_path:
-            # Path("") normalizes to Path(".") in Python; non-empty bad paths must also
-            # be rejected when passed as Path instances before Path.resolve().
-            with pytest.raises(FabricError):
-                fingerprint_artifact(Path(bad_path))
+        with pytest.raises(FabricError):
+            fingerprint_artifact(Path(bad_path))
 
     def test_nonexistent_path_rejected(self, tmp_path: Path) -> None:
         with pytest.raises(FabricError, match="does not exist"):
@@ -660,7 +670,13 @@ class TestArtifactStore:
         src.write_bytes(b"fresh-payload")
         expected = fingerprint_artifact(src)
 
-        def fail_manifest(_self: ArtifactStore, _staged: Path, _dest: Path) -> None:
+        def fail_manifest(
+            _self: ArtifactStore,
+            _staged: Path,
+            _dest: Path,
+            *,
+            had_existing_manifest: bool = True,
+        ) -> None:
             raise OSError("simulated manifest publish failure")
 
         monkeypatch.setattr(ArtifactStore, "_publish_staged_manifest", fail_manifest)
@@ -694,7 +710,13 @@ class TestArtifactStore:
         if not use_exchange:
             monkeypatch.setattr(fabric_artifacts, "try_atomic_dir_exchange", lambda _a, _b: False)
 
-        def fail_manifest(_self: ArtifactStore, _staged: Path, _dest: Path) -> None:
+        def fail_manifest(
+            _self: ArtifactStore,
+            _staged: Path,
+            _dest: Path,
+            *,
+            had_existing_manifest: bool = True,
+        ) -> None:
             raise OSError("simulated manifest write failure")
 
         monkeypatch.setattr(ArtifactStore, "_publish_staged_manifest", fail_manifest)
@@ -765,36 +787,38 @@ class TestArtifactStore:
         dest_blob_dir = store.blobs_dir / aid
 
         monkeypatch.setattr(fabric_artifacts, "try_atomic_dir_exchange", lambda _a, _b: False)
-        if restore_mode == "noreplace_oserror":
+        real_noreplace = fabric_artifacts._try_rename_noreplace
 
-            def failing_noreplace(src_p: Path, dst_p: Path) -> bool | None:
-                if dst_p == dest_blob_dir and src_p.parent.name == "backup":
+        def failing_noreplace(src_p: Path, dst_p: Path) -> bool | None:
+            if src_p.name.startswith(".noreplace-probe-src-"):
+                return real_noreplace(src_p, dst_p)
+            if (
+                dst_p == dest_blob_dir
+                and src_p.name == "blob"
+                and src_p.parent.name.startswith(".staging-")
+            ):
+                raise OSError("simulated publish replace error")
+            if dst_p == dest_blob_dir and src_p.parent.name == "backup":
+                if restore_mode == "noreplace_oserror":
                     raise OSError("simulated restore rename error")
                 return None
+            return real_noreplace(src_p, dst_p)
 
-            monkeypatch.setattr(fabric_artifacts, "_try_rename_noreplace", failing_noreplace)
-        else:
-            monkeypatch.setattr(fabric_artifacts, "_try_rename_noreplace", lambda _a, _b: None)
+        monkeypatch.setattr(fabric_artifacts, "_try_rename_noreplace", failing_noreplace)
 
         real_replace = os.replace
         captured_backup_path: list[Path] = []
 
-        def failing_replace_and_restore(
+        def spy_backup_replace(
             src_p: str | os.PathLike[str], dst_p: str | os.PathLike[str]
         ) -> None:
             src_path = Path(src_p)
             dst_path = Path(dst_p)
             if src_path == dest_blob_dir and dst_path.parent.name == "backup":
                 captured_backup_path.append(dst_path)
-                real_replace(src_p, dst_p)
-                return
-            if dst_path == dest_blob_dir and src_path.parent.name.startswith(".staging-"):
-                raise OSError("simulated publish replace error")
-            if dst_path == dest_blob_dir and src_path.parent.name == "backup":
-                raise OSError("simulated restore rename error")
             real_replace(src_p, dst_p)
 
-        monkeypatch.setattr(os, "replace", failing_replace_and_restore)
+        monkeypatch.setattr(os, "replace", spy_backup_replace)
         with pytest.raises(FabricError) as exc_info:
             store.put(src)
 
@@ -823,21 +847,26 @@ class TestArtifactStore:
         prior_manifest_bytes = manifest_path.read_bytes()
 
         real_replace = os.replace
+        real_noreplace = fabric_artifacts._try_rename_noreplace
         captured_manifest_backup: list[Path] = []
 
-        def fail_manifest_publish_and_restore(
+        def fail_manifest_publish(
             src_p: str | os.PathLike[str], dst_p: str | os.PathLike[str]
         ) -> None:
             src_path = Path(src_p)
             dst_path = Path(dst_p)
             if dst_path == manifest_path and src_path.parent.name.startswith(".staging-"):
                 raise OSError("simulated manifest publish failure")
-            if dst_path == manifest_path and src_path.parent.name == "backup":
-                captured_manifest_backup.append(src_path)
-                raise OSError("simulated manifest restore failure")
             real_replace(src_p, dst_p)
 
-        monkeypatch.setattr(os, "replace", fail_manifest_publish_and_restore)
+        def fail_manifest_restore(src_p: Path, dst_p: Path) -> bool | None:
+            if dst_p == manifest_path and src_p.parent.name == "backup":
+                captured_manifest_backup.append(src_p)
+                raise OSError("simulated manifest restore failure")
+            return real_noreplace(src_p, dst_p)
+
+        monkeypatch.setattr(os, "replace", fail_manifest_publish)
+        monkeypatch.setattr(fabric_artifacts, "_try_rename_noreplace", fail_manifest_restore)
         with pytest.raises(FabricError) as exc_info:
             store.put(src)
 
@@ -867,7 +896,13 @@ class TestArtifactStore:
 
         monkeypatch.setattr(fabric_artifacts, "try_atomic_dir_exchange", lambda _a, _b: False)
 
-        def fail_manifest(_self: ArtifactStore, _staged: Path, _dest: Path) -> None:
+        def fail_manifest(
+            _self: ArtifactStore,
+            _staged: Path,
+            _dest: Path,
+            *,
+            had_existing_manifest: bool = True,
+        ) -> None:
             raise OSError("manifest publish error")
 
         monkeypatch.setattr(ArtifactStore, "_publish_staged_manifest", fail_manifest)
@@ -928,7 +963,13 @@ class TestArtifactStore:
         fresh_src.write_bytes(b"fresh-interrupt")
         expected_fresh = fingerprint_artifact(fresh_src)
 
-        def raise_sigint(_self: ArtifactStore, _staged: Path, _dest: Path) -> None:
+        def raise_sigint(
+            _self: ArtifactStore,
+            _staged: Path,
+            _dest: Path,
+            *,
+            had_existing_manifest: bool = True,
+        ) -> None:
             raise KeyboardInterrupt
 
         monkeypatch.setattr(ArtifactStore, "_publish_staged_manifest", raise_sigint)
@@ -985,10 +1026,11 @@ class TestArtifactStore:
             monkeypatch.setattr(fabric_artifacts, "try_atomic_dir_exchange", lambda _a, _b: False)
 
         real_replace = os.replace
+        real_noreplace = fabric_artifacts._try_rename_noreplace
         captured_blob_backup: list[Path] = []
         captured_manifest_backup: list[Path] = []
 
-        def interrupt_on_manifest_restore(
+        def fail_manifest_publish_capture_blob(
             src_p: str | os.PathLike[str], dst_p: str | os.PathLike[str]
         ) -> None:
             src_path = Path(src_p)
@@ -999,12 +1041,18 @@ class TestArtifactStore:
                 return
             if dst_path == manifest_path and src_path.parent.name.startswith(".staging-"):
                 raise OSError("simulated manifest publish failure")
-            if dst_path == manifest_path and src_path.parent.name == "backup":
-                captured_manifest_backup.append(src_path)
-                raise KeyboardInterrupt
             real_replace(src_p, dst_p)
 
-        monkeypatch.setattr(os, "replace", interrupt_on_manifest_restore)
+        def interrupt_on_manifest_restore(src_p: Path, dst_p: Path) -> bool | None:
+            if dst_p == manifest_path and src_p.parent.name == "backup":
+                captured_manifest_backup.append(src_p)
+                raise KeyboardInterrupt
+            return real_noreplace(src_p, dst_p)
+
+        monkeypatch.setattr(os, "replace", fail_manifest_publish_capture_blob)
+        monkeypatch.setattr(
+            fabric_artifacts, "_try_rename_noreplace", interrupt_on_manifest_restore
+        )
         with (
             caplog.at_level(logging.ERROR, logger="simbox.fabric.artifacts"),
             pytest.raises(KeyboardInterrupt),
@@ -1034,17 +1082,17 @@ class TestArtifactStore:
         expected = fingerprint_artifact(src)
         manifest_path = store.manifests_dir / f"{expected.artifact_id}.json"
 
-        real_replace = os.replace
+        real_noreplace = fabric_artifacts._try_rename_noreplace
 
-        def spawn_dir_before_manifest_replace(
-            src_p: str | os.PathLike[str], dst_p: str | os.PathLike[str]
-        ) -> None:
-            if Path(dst_p) == manifest_path and Path(src_p).parent.name.startswith(".staging-"):
+        def spawn_dir_before_manifest_publish(src_p: Path, dst_p: Path) -> bool | None:
+            if dst_p == manifest_path and src_p.parent.name.startswith(".staging-"):
                 manifest_path.mkdir(parents=True, exist_ok=False)
                 (manifest_path / "keep.txt").write_bytes(b"do-not-delete")
-            real_replace(src_p, dst_p)
+            return real_noreplace(src_p, dst_p)
 
-        monkeypatch.setattr(os, "replace", spawn_dir_before_manifest_replace)
+        monkeypatch.setattr(
+            fabric_artifacts, "_try_rename_noreplace", spawn_dir_before_manifest_publish
+        )
         with pytest.raises(FabricError):
             store.put(src)
 
@@ -1067,7 +1115,13 @@ class TestArtifactStore:
         manifest_path = store.manifests_dir / f"{expected.artifact_id}.json"
         unrelated_identity: list[tuple[int, int]] = []
 
-        def spawn_unrelated_file_and_fail(_self: ArtifactStore, _staged: Path, dest: Path) -> None:
+        def spawn_unrelated_file_and_fail(
+            _self: ArtifactStore,
+            _staged: Path,
+            dest: Path,
+            *,
+            had_existing_manifest: bool = True,
+        ) -> None:
             assert dest == manifest_path
             dest.write_bytes(b"unrelated-manifest-content")
             st = os.lstat(dest)
@@ -1101,7 +1155,13 @@ class TestArtifactStore:
         expected_own = fingerprint_artifact(src_own)
         manifest_own = store_own.manifests_dir / f"{expected_own.artifact_id}.json"
 
-        def publish_then_fail_fsync(_self: ArtifactStore, staged: Path, dest: Path) -> None:
+        def publish_then_fail_fsync(
+            _self: ArtifactStore,
+            staged: Path,
+            dest: Path,
+            *,
+            had_existing_manifest: bool = True,
+        ) -> None:
             os.replace(staged, dest)
             raise OSError("simulated post-replace fsync failure")
 
@@ -1160,7 +1220,11 @@ class TestArtifactStore:
         unrelated_identity: list[tuple[int, int]] = []
 
         def spawn_unrelated_manifest_and_fail(
-            _self: ArtifactStore, _staged: Path, dest: Path
+            _self: ArtifactStore,
+            _staged: Path,
+            dest: Path,
+            *,
+            had_existing_manifest: bool = True,
         ) -> None:
             assert dest == manifest_path
             if unrelated_kind == "file":
@@ -1242,7 +1306,11 @@ class TestArtifactStore:
         monkeypatch.setattr(fabric_artifacts, "try_atomic_dir_exchange", spy_exchange)
 
         def spawn_unrelated_blob_dir_and_fail(
-            _self: ArtifactStore, _staged: Path, _dest: Path
+            _self: ArtifactStore,
+            _staged: Path,
+            _dest: Path,
+            *,
+            had_existing_manifest: bool = True,
         ) -> None:
             moved_aside = tmp_path / "removed-staged-blob"
             os.replace(dest_blob_dir, moved_aside)
@@ -1332,7 +1400,13 @@ class TestArtifactStore:
             fabric_artifacts, "try_atomic_dir_exchange", race_during_rollback_exchange
         )
 
-        def fail_manifest(_self: ArtifactStore, _staged: Path, _dest: Path) -> None:
+        def fail_manifest(
+            _self: ArtifactStore,
+            _staged: Path,
+            _dest: Path,
+            *,
+            had_existing_manifest: bool = True,
+        ) -> None:
             raise OSError("simulated manifest publish failure")
 
         monkeypatch.setattr(ArtifactStore, "_publish_staged_manifest", fail_manifest)
@@ -1493,6 +1567,7 @@ class TestArtifactStore:
 
         monkeypatch.setattr(fabric_artifacts, "try_atomic_dir_exchange", lambda _a, _b: False)
         real_replace = os.replace
+        real_noreplace = fabric_artifacts._try_rename_noreplace
         displaced_identity: list[tuple[int, int]] = []
         captured_backup_path: list[Path] = []
         staged_publish_attempted = False
@@ -1517,7 +1592,18 @@ class TestArtifactStore:
                 staged_publish_attempted = True
             real_replace(src_p, dst_p)
 
+        def spy_noreplace_publish(src_p: Path, dst_p: Path) -> bool | None:
+            nonlocal staged_publish_attempted
+            if (
+                dst_p == dest_blob_dir
+                and src_p.name == "blob"
+                and src_p.parent.name.startswith(".staging-")
+            ):
+                staged_publish_attempted = True
+            return real_noreplace(src_p, dst_p)
+
         monkeypatch.setattr(os, "replace", race_before_fallback_backup)
+        monkeypatch.setattr(fabric_artifacts, "_try_rename_noreplace", spy_noreplace_publish)
 
         with (
             caplog.at_level(logging.ERROR, logger="simbox.fabric.artifacts"),
@@ -1526,6 +1612,7 @@ class TestArtifactStore:
             store.put(src)
 
         assert staged_publish_attempted is False
+        assert not os.path.lexists(dest_blob_dir)
         assert len(captured_backup_path) == 1
         assert len(displaced_identity) == 1
         displaced_backup = captured_backup_path[0]
@@ -1639,7 +1726,13 @@ class TestArtifactStore:
         monkeypatch.setattr(fabric_artifacts, "_remove_path_strict", spy_remove)
         monkeypatch.setattr(fabric_artifacts, "_try_rename_noreplace", maybe_occupy_before_restore)
 
-        def fail_manifest(_self: ArtifactStore, _staged: Path, _dest: Path) -> None:
+        def fail_manifest(
+            _self: ArtifactStore,
+            _staged: Path,
+            _dest: Path,
+            *,
+            had_existing_manifest: bool = True,
+        ) -> None:
             raise OSError("simulated manifest publish failure")
 
         monkeypatch.setattr(ArtifactStore, "_publish_staged_manifest", fail_manifest)
@@ -1728,7 +1821,13 @@ class TestArtifactStore:
 
         monkeypatch.setattr(fabric_artifacts, "try_atomic_dir_exchange", lambda _a, _b: False)
 
-        def fail_manifest(_self: ArtifactStore, _staged: Path, _dest: Path) -> None:
+        def fail_manifest(
+            _self: ArtifactStore,
+            _staged: Path,
+            _dest: Path,
+            *,
+            had_existing_manifest: bool = True,
+        ) -> None:
             raise OSError("simulated manifest publish failure")
 
         monkeypatch.setattr(ArtifactStore, "_publish_staged_manifest", fail_manifest)
@@ -1794,12 +1893,19 @@ class TestArtifactStore:
 
         monkeypatch.setattr(fabric_artifacts, "try_atomic_dir_exchange", lambda _a, _b: False)
 
-        def fail_manifest(_self: ArtifactStore, _staged: Path, _dest: Path) -> None:
+        def fail_manifest(
+            _self: ArtifactStore,
+            _staged: Path,
+            _dest: Path,
+            *,
+            had_existing_manifest: bool = True,
+        ) -> None:
             raise OSError("simulated manifest publish failure")
 
         monkeypatch.setattr(ArtifactStore, "_publish_staged_manifest", fail_manifest)
 
         real_replace = os.replace
+        real_noreplace = fabric_artifacts._try_rename_noreplace
         restore_replace_calls: list[tuple[Path, Path]] = []
 
         def spy_replace(src_p: str | os.PathLike[str], dst_p: str | os.PathLike[str]) -> None:
@@ -1810,9 +1916,11 @@ class TestArtifactStore:
             real_replace(src_p, dst_p)
 
         def noreplace_unavailable(src_p: Path, dst_p: Path) -> bool | None:
-            if concurrent_file and dst_p == dest_blob_dir and src_p.parent.name == "backup":
-                dest_blob_dir.write_bytes(b"concurrent-writer-file")
-            return None
+            if dst_p == dest_blob_dir and src_p.parent.name == "backup":
+                if concurrent_file:
+                    dest_blob_dir.write_bytes(b"concurrent-writer-file")
+                return None
+            return real_noreplace(src_p, dst_p)
 
         monkeypatch.setattr(os, "replace", spy_replace)
         monkeypatch.setattr(fabric_artifacts, "_try_rename_noreplace", noreplace_unavailable)
@@ -1859,6 +1967,18 @@ class TestArtifactStore:
 
         real_exchange = fabric_artifacts.try_atomic_dir_exchange
         displaced_identity: list[tuple[int, int]] = []
+        swap_counter = 0
+
+        def _do_exchange(path_a: Path, path_b: Path) -> bool:
+            nonlocal swap_counter
+            if real_exchange(path_a, path_b):
+                return True
+            swap_counter += 1
+            tmp_swap = path_a.parent / f".test-swap-{swap_counter}"
+            os.replace(path_a, tmp_swap)
+            os.replace(path_b, path_a)
+            os.replace(tmp_swap, path_b)
+            return True
 
         def fail_rollback_exchange_after_unrelated_file(src_dir: Path, dst_dir: Path) -> bool:
             if src_dir.parent.name == "backup" and dst_dir == dest_blob_dir:
@@ -1867,9 +1987,15 @@ class TestArtifactStore:
                 st = os.lstat(dest_blob_dir)
                 displaced_identity.append((int(st.st_dev), int(st.st_ino)))
                 return False
-            return real_exchange(src_dir, dst_dir)
+            return _do_exchange(src_dir, dst_dir)
 
-        def fail_manifest(_self: ArtifactStore, _staged: Path, _dest: Path) -> None:
+        def fail_manifest(
+            _self: ArtifactStore,
+            _staged: Path,
+            _dest: Path,
+            *,
+            had_existing_manifest: bool = True,
+        ) -> None:
             raise OSError("simulated manifest publish failure")
 
         real_replace = os.replace
@@ -1933,7 +2059,13 @@ class TestArtifactStore:
         expected = fingerprint_artifact(src)
         dest_blob_dir = store.blobs_dir / expected.artifact_id
 
-        def fail_manifest(_self: ArtifactStore, _staged: Path, _dest: Path) -> None:
+        def fail_manifest(
+            _self: ArtifactStore,
+            _staged: Path,
+            _dest: Path,
+            *,
+            had_existing_manifest: bool = True,
+        ) -> None:
             raise OSError("simulated manifest publish failure")
 
         monkeypatch.setattr(ArtifactStore, "_publish_staged_manifest", fail_manifest)
@@ -2051,7 +2183,7 @@ class TestArtifactStore:
 
         expected_match = (
             "RENAME_NOREPLACE"
-            if noreplace_mode == "unsupported_none" or sys.platform != "linux"
+            if noreplace_mode == "unsupported_none" or sys.platform not in ("linux", "darwin")
             else "Concurrent artifact blob creation conflict"
         )
         with pytest.raises(FabricError, match=expected_match) as exc_info:
@@ -2060,7 +2192,7 @@ class TestArtifactStore:
         assert publish_replace_calls == []
         assert len(concurrent_dir_identity) == 1
         assert len(noreplace_results) == 1
-        if noreplace_mode == "real_eexist" and sys.platform == "linux":
+        if noreplace_mode == "real_eexist" and sys.platform in ("linux", "darwin"):
             assert noreplace_results[0] is False
         elif noreplace_mode == "unsupported_none":
             assert noreplace_results[0] is None
@@ -2119,7 +2251,7 @@ class TestArtifactStore:
         def spy_replace(src_p: str | os.PathLike[str], dst_p: str | os.PathLike[str]) -> None:
             src_path = Path(src_p)
             dst_path = Path(dst_p)
-            if dst_path == dest_blob_dir:
+            if src_path == dest_blob_dir or dst_path == dest_blob_dir:
                 blob_dest_replace_calls.append((src_path, dst_path))
             real_replace(src_p, dst_p)
 
@@ -2130,21 +2262,19 @@ class TestArtifactStore:
             store.put(src)
 
         assert blob_dest_replace_calls == []
-        assert not os.path.lexists(dest_blob_dir)
+        assert [p for p in store.root.iterdir() if p.name.startswith(".staging-")] == []
+        assert exc_info.value.hint is not None
+        assert "RENAME_NOREPLACE" in exc_info.value.hint
         if mode == "fresh":
+            assert not os.path.lexists(dest_blob_dir)
             assert not os.path.lexists(manifest_path)
-            assert [p for p in store.root.iterdir() if p.name.startswith(".staging-")] == []
-            assert exc_info.value.hint is not None
-            assert "RENAME_NOREPLACE" in exc_info.value.hint
         else:
+            # Pre-check fails closed BEFORE moving the live blob directory, so the
+            # existing live blob and manifest remain completely untouched on disk.
             assert prior_manifest_bytes is not None
+            assert dest_blob_dir.is_dir()
+            assert (dest_blob_dir / "payload").read_bytes() == b"tampered-prior"
             assert manifest_path.read_bytes() == prior_manifest_bytes
-            staging_dirs = [p for p in store.root.iterdir() if p.name.startswith(".staging-")]
-            assert len(staging_dirs) == 1
-            preserved_backup = staging_dirs[0] / "backup" / "blob"
-            assert preserved_backup.is_dir()
-            assert (preserved_backup / "payload").read_bytes() == b"tampered-prior"
-            assert str(preserved_backup) in str(exc_info.value)
 
     def test_rollback_fresh_blob_cleanup_oserror_preserves_and_reports_displaced_live(
         self,
@@ -2161,7 +2291,13 @@ class TestArtifactStore:
         dest_blob_dir = store.blobs_dir / aid
         manifest_path = store.manifests_dir / f"{aid}.json"
 
-        def fail_manifest(_self: ArtifactStore, _staged: Path, _dest: Path) -> None:
+        def fail_manifest(
+            _self: ArtifactStore,
+            _staged: Path,
+            _dest: Path,
+            *,
+            had_existing_manifest: bool = True,
+        ) -> None:
             raise OSError("simulated manifest publish failure")
 
         real_remove = fabric_artifacts._remove_path_strict
@@ -2221,7 +2357,13 @@ class TestArtifactStore:
 
         monkeypatch.setattr(fabric_artifacts, "try_atomic_dir_exchange", lambda _a, _b: False)
 
-        def fail_manifest(_self: ArtifactStore, _staged: Path, _dest: Path) -> None:
+        def fail_manifest(
+            _self: ArtifactStore,
+            _staged: Path,
+            _dest: Path,
+            *,
+            had_existing_manifest: bool = True,
+        ) -> None:
             raise OSError("simulated manifest publish failure")
 
         real_remove = fabric_artifacts._remove_path_strict
@@ -2279,9 +2421,13 @@ class TestArtifactStore:
         real_publish = ArtifactStore._publish_staged_manifest
 
         def publish_then_delete_manifest(
-            store_self: ArtifactStore, staged: Path, dest: Path
+            store_self: ArtifactStore,
+            staged: Path,
+            dest: Path,
+            *,
+            had_existing_manifest: bool = True,
         ) -> None:
-            real_publish(store_self, staged, dest)
+            real_publish(store_self, staged, dest, had_existing_manifest=had_existing_manifest)
             dest.unlink()
 
         monkeypatch.setattr(ArtifactStore, "_publish_staged_manifest", publish_then_delete_manifest)
@@ -2331,9 +2477,13 @@ class TestArtifactStore:
         dest_blob_c = store_conflict.blobs_dir / aid_c
 
         def publish_delete_manifest_and_replace_blob(
-            store_self: ArtifactStore, staged: Path, dest: Path
+            store_self: ArtifactStore,
+            staged: Path,
+            dest: Path,
+            *,
+            had_existing_manifest: bool = True,
         ) -> None:
-            real_publish(store_self, staged, dest)
+            real_publish(store_self, staged, dest, had_existing_manifest=had_existing_manifest)
             dest.unlink()
             os.replace(dest_blob_c, tmp_path / "staged-aside-blob")
             dest_blob_c.mkdir(exist_ok=False)
@@ -2375,37 +2525,33 @@ class TestArtifactStore:
         manifest_path = store.manifests_dir / f"{aid}.json"
 
         real_publish = ArtifactStore._publish_staged_manifest
-        real_unlink = os.unlink
         real_rename = os.rename
 
-        def publish_then_fail(store_self: ArtifactStore, staged: Path, dest: Path) -> None:
-            real_publish(store_self, staged, dest)
+        def publish_then_fail(
+            store_self: ArtifactStore,
+            staged: Path,
+            dest: Path,
+            *,
+            had_existing_manifest: bool = True,
+        ) -> None:
+            real_publish(store_self, staged, dest, had_existing_manifest=had_existing_manifest)
             raise FabricError("simulated post-publication verification failure")
 
-        def fail_manifest_unlink(
-            path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
-            *,
-            dir_fd: int | None = None,
-        ) -> None:
-            if dir_fd is None and not isinstance(path, bytes) and Path(path) == manifest_path:
-                raise PermissionError(errno.EACCES, "simulated manifest unlink denied", str(path))
-            if dir_fd is None:
-                real_unlink(path)
-            else:
-                real_unlink(path, dir_fd=dir_fd)
-
-        def fail_blob_isolate_rename(
+        def fail_isolate_renames(
             src_p: str | os.PathLike[str], dst_p: str | os.PathLike[str]
         ) -> None:
             src_path = Path(src_p)
             dst_path = Path(dst_p)
+            if src_path == manifest_path and dst_path.name == "displaced-manifest.json":
+                raise PermissionError(
+                    errno.EACCES, "simulated manifest unlink denied", str(src_path)
+                )
             if src_path == dest_blob_dir and dst_path.name.startswith("rollback-displaced-"):
                 raise PermissionError(errno.EACCES, "simulated blob isolate denied", str(src_path))
             real_rename(src_p, dst_p)
 
         monkeypatch.setattr(ArtifactStore, "_publish_staged_manifest", publish_then_fail)
-        monkeypatch.setattr(os, "unlink", fail_manifest_unlink)
-        monkeypatch.setattr(os, "rename", fail_blob_isolate_rename)
+        monkeypatch.setattr(os, "rename", fail_isolate_renames)
 
         with (
             caplog.at_level(logging.ERROR, logger="simbox.fabric.artifacts"),
@@ -2453,8 +2599,14 @@ class TestArtifactStore:
         real_publish = ArtifactStore._publish_staged_manifest
         real_rename = os.rename
 
-        def publish_then_fail(store_self: ArtifactStore, staged: Path, dest: Path) -> None:
-            real_publish(store_self, staged, dest)
+        def publish_then_fail(
+            store_self: ArtifactStore,
+            staged: Path,
+            dest: Path,
+            *,
+            had_existing_manifest: bool = True,
+        ) -> None:
+            real_publish(store_self, staged, dest, had_existing_manifest=had_existing_manifest)
             raise FabricError("simulated post-publication verification failure")
 
         def fail_blob_isolate_rename(
@@ -2508,26 +2660,31 @@ class TestArtifactStore:
         manifest_path = store.manifests_dir / f"{aid}.json"
 
         real_publish = ArtifactStore._publish_staged_manifest
-        real_unlink = os.unlink
+        real_rename = os.rename
 
-        def publish_then_fail(store_self: ArtifactStore, staged: Path, dest: Path) -> None:
-            real_publish(store_self, staged, dest)
+        def publish_then_fail(
+            store_self: ArtifactStore,
+            staged: Path,
+            dest: Path,
+            *,
+            had_existing_manifest: bool = True,
+        ) -> None:
+            real_publish(store_self, staged, dest, had_existing_manifest=had_existing_manifest)
             raise FabricError("simulated post-publication verification failure")
 
-        def fail_manifest_unlink(
-            path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
-            *,
-            dir_fd: int | None = None,
+        def fail_manifest_isolate_rename(
+            src_p: str | os.PathLike[str], dst_p: str | os.PathLike[str]
         ) -> None:
-            if dir_fd is None and not isinstance(path, bytes) and Path(path) == manifest_path:
-                raise PermissionError(errno.EACCES, "simulated manifest unlink denied", str(path))
-            if dir_fd is None:
-                real_unlink(path)
-            else:
-                real_unlink(path, dir_fd=dir_fd)
+            src_path = Path(src_p)
+            dst_path = Path(dst_p)
+            if src_path == manifest_path and dst_path.name == "displaced-manifest.json":
+                raise PermissionError(
+                    errno.EACCES, "simulated manifest unlink denied", str(src_path)
+                )
+            real_rename(src_p, dst_p)
 
         monkeypatch.setattr(ArtifactStore, "_publish_staged_manifest", publish_then_fail)
-        monkeypatch.setattr(os, "unlink", fail_manifest_unlink)
+        monkeypatch.setattr(os, "rename", fail_manifest_isolate_rename)
 
         with (
             caplog.at_level(logging.ERROR, logger="simbox.fabric.artifacts"),
@@ -2573,9 +2730,15 @@ class TestArtifactStore:
         real_lstat = os.lstat
         inject_lstat_error = False
 
-        def publish_then_fail(store_self: ArtifactStore, staged: Path, dest: Path) -> None:
+        def publish_then_fail(
+            store_self: ArtifactStore,
+            staged: Path,
+            dest: Path,
+            *,
+            had_existing_manifest: bool = True,
+        ) -> None:
             nonlocal inject_lstat_error
-            real_publish(store_self, staged, dest)
+            real_publish(store_self, staged, dest, had_existing_manifest=had_existing_manifest)
             inject_lstat_error = True
             raise FabricError("simulated post-publication verification failure")
 
@@ -2665,9 +2828,15 @@ class TestArtifactStore:
         inject_lstat_error = False
         mutated_uninspectable: list[Path] = []
 
-        def publish_then_fail(store_self: ArtifactStore, staged: Path, dest: Path) -> None:
+        def publish_then_fail(
+            store_self: ArtifactStore,
+            staged: Path,
+            dest: Path,
+            *,
+            had_existing_manifest: bool = True,
+        ) -> None:
             nonlocal inject_lstat_error
-            real_publish(store_self, staged, dest)
+            real_publish(store_self, staged, dest, had_existing_manifest=had_existing_manifest)
             inject_lstat_error = True
             raise FabricError("simulated post-publication verification failure")
 
@@ -2801,7 +2970,1054 @@ class TestArtifactStore:
             store.get_manifest(aid)
         assert store.verify(aid) is False
 
-        # Manifest with NaN rejected by strict_json_loads.
-        mpath.write_text(json.dumps({"artifact_id": aid}) + " ", encoding="utf-8")
-        with pytest.raises(FabricError):
+        # Manifest with literal NaN rejected by strict_json_loads as a JSON parse error.
+        valid_dict = manifest.to_dict()
+        valid_dict["total_bytes"] = float("nan")
+        mpath.write_text(json.dumps(valid_dict, allow_nan=True), encoding="utf-8")
+        with pytest.raises(FabricError, match="Corrupted artifact manifest JSON"):
             store.get_manifest(aid)
+
+    def test_darwin_renamex_np_noreplace_outcomes(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        src = tmp_path / "src_dir"
+        dst = tmp_path / "dst_dir"
+        monkeypatch.setattr(fabric_artifacts.sys, "platform", "darwin")
+
+        calls: list[tuple[bytes, bytes, int]] = []
+        cdll_args: list[tuple[object, bool]] = []
+        fake_errno = 0
+        fake_rc = 0
+
+        class _FakeRenamex:
+            def __init__(self) -> None:
+                self.argtypes: list[object] = []
+                self.restype: object = None
+
+            def __call__(self, src_b: bytes, dst_b: bytes, flags: int) -> int:
+                calls.append((src_b, dst_b, flags))
+                return fake_rc
+
+        fake_lib = SimpleNamespace(renamex_np=_FakeRenamex())
+
+        def fake_cdll(name: object, *, use_errno: bool = False) -> SimpleNamespace:
+            cdll_args.append((name, use_errno))
+            return fake_lib
+
+        def fake_set_errno(val: int) -> None:
+            nonlocal fake_errno
+            fake_errno = val
+
+        monkeypatch.setattr(ctypes, "CDLL", fake_cdll)
+        monkeypatch.setattr(ctypes, "set_errno", fake_set_errno)
+        monkeypatch.setattr(ctypes, "get_errno", lambda: fake_errno)
+
+        # Success (rc == 0) -> True
+        fake_rc = 0
+        assert fabric_artifacts._try_rename_noreplace(src, dst) is True
+        assert cdll_args[-1] == ("libSystem.B.dylib", True)
+        assert calls[-1] == (os.fsencode(src), os.fsencode(dst), 0x00000004)
+
+        # Conflict (EEXIST / ENOTEMPTY) -> False
+        for conflict_err in (errno.EEXIST, errno.ENOTEMPTY):
+            fake_rc = -1
+            monkeypatch.setattr(ctypes, "get_errno", lambda e=conflict_err: e)
+            assert fabric_artifacts._try_rename_noreplace(src, dst) is False
+
+        # Unsupported filesystem / syscall (ENOTSUP, EOPNOTSUPP, EINVAL, ENOSYS) -> None
+        for unsup_err in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL, errno.ENOSYS):
+            fake_rc = -1
+            monkeypatch.setattr(ctypes, "get_errno", lambda e=unsup_err: e)
+            assert fabric_artifacts._try_rename_noreplace(src, dst) is None
+
+        # Unexpected OS error (EACCES) -> re-raised as OSError
+        fake_rc = -1
+        monkeypatch.setattr(ctypes, "get_errno", lambda: errno.EACCES)
+        with pytest.raises(PermissionError) as exc_info:
+            fabric_artifacts._try_rename_noreplace(src, dst)
+        assert exc_info.value.errno == errno.EACCES
+
+        # Missing library -> fail closed with None
+        def missing_cdll(_name: object, *, use_errno: bool = False) -> SimpleNamespace:
+            raise OSError("libSystem.B.dylib not found")
+
+        monkeypatch.setattr(ctypes, "CDLL", missing_cdll)
+        assert fabric_artifacts._try_rename_noreplace(src, dst) is None
+
+    def test_oversized_staged_manifest_rejected_before_publication(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # Case 1: Fresh put rejected before mutating live blobs or manifests.
+        store_fresh = self._make_store(tmp_path / "fresh")
+        src = tmp_path / "oversized.bin"
+        src.write_bytes(b"oversized-manifest-payload")
+        os.chmod(src, 0o644)
+        expected = fingerprint_artifact(src)
+
+        monkeypatch.setattr(fabric_artifacts, "_MAX_MANIFEST_JSON_BYTES", 32)
+        with pytest.raises(FabricError, match="exceeds maximum size"):
+            store_fresh.put(src)
+
+        assert not os.path.lexists(store_fresh.blobs_dir / expected.artifact_id)
+        assert not os.path.lexists(store_fresh.manifests_dir / f"{expected.artifact_id}.json")
+        assert [p for p in store_fresh.root.iterdir() if p.name.startswith(".staging-")] == []
+
+        # Case 2: Repair of existing artifact rejected BEFORE mutating live blob or manifest.
+        monkeypatch.undo()
+        store_existing = self._make_store(tmp_path / "existing")
+        original = store_existing.put(src)
+        aid = original.artifact_id
+        payload = store_existing.payload_path(aid)
+        payload.write_bytes(b"prior-tampered-blob")
+        dest_blob_dir = store_existing.blobs_dir / aid
+        manifest_path = store_existing.manifests_dir / f"{aid}.json"
+        orig_blob_st = os.lstat(dest_blob_dir)
+        orig_manifest_st = os.lstat(manifest_path)
+        orig_manifest_bytes = manifest_path.read_bytes()
+
+        monkeypatch.setattr(fabric_artifacts, "_MAX_MANIFEST_JSON_BYTES", 32)
+        with pytest.raises(FabricError, match="exceeds maximum size"):
+            store_existing.put(src)
+
+        cur_blob_st = os.lstat(dest_blob_dir)
+        cur_manifest_st = os.lstat(manifest_path)
+        assert (cur_blob_st.st_dev, cur_blob_st.st_ino) == (
+            orig_blob_st.st_dev,
+            orig_blob_st.st_ino,
+        )
+        assert payload.read_bytes() == b"prior-tampered-blob"
+        assert (cur_manifest_st.st_dev, cur_manifest_st.st_ino) == (
+            orig_manifest_st.st_dev,
+            orig_manifest_st.st_ino,
+        )
+        assert manifest_path.read_bytes() == orig_manifest_bytes
+        assert [p for p in store_existing.root.iterdir() if p.name.startswith(".staging-")] == []
+
+    def test_fallback_probes_noreplace_before_moving_existing_live_blob(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        store = self._make_store(tmp_path)
+        src = tmp_path / "fallback_probe.bin"
+        src.write_bytes(b"clean-payload")
+        os.chmod(src, 0o644)
+        original = store.put(src)
+        aid = original.artifact_id
+
+        payload = store.payload_path(aid)
+        payload.write_bytes(b"existing-live-blob")
+        dest_blob_dir = store.blobs_dir / aid
+        manifest_path = store.manifests_dir / f"{aid}.json"
+        orig_blob_st = os.lstat(dest_blob_dir)
+        orig_manifest_bytes = manifest_path.read_bytes()
+
+        monkeypatch.setattr(fabric_artifacts, "try_atomic_dir_exchange", lambda _a, _b: False)
+        probe_calls: list[tuple[Path, Path]] = []
+        live_replace_calls: list[tuple[Path, Path]] = []
+        real_replace = os.replace
+
+        def spy_replace(src_p: str | os.PathLike[str], dst_p: str | os.PathLike[str]) -> None:
+            s_path = Path(src_p)
+            d_path = Path(dst_p)
+            if s_path == dest_blob_dir or d_path == dest_blob_dir:
+                live_replace_calls.append((s_path, d_path))
+            real_replace(src_p, dst_p)
+
+        def fail_noreplace_probe(src_p: Path, dst_p: Path) -> bool | None:
+            probe_calls.append((src_p, dst_p))
+            return None
+
+        monkeypatch.setattr(os, "replace", spy_replace)
+        monkeypatch.setattr(fabric_artifacts, "_try_rename_noreplace", fail_noreplace_probe)
+
+        with pytest.raises(FabricError, match="RENAME_NOREPLACE"):
+            store.put(src)
+
+        assert len(probe_calls) == 1
+        assert probe_calls[0][0].name.startswith(".noreplace-probe-src-")
+        assert live_replace_calls == []
+        cur_blob_st = os.lstat(dest_blob_dir)
+        assert (cur_blob_st.st_dev, cur_blob_st.st_ino) == (
+            orig_blob_st.st_dev,
+            orig_blob_st.st_ino,
+        )
+        assert payload.read_bytes() == b"existing-live-blob"
+        assert manifest_path.read_bytes() == orig_manifest_bytes
+        assert [p for p in store.root.iterdir() if p.name.startswith(".staging-")] == []
+
+    @pytest.mark.parametrize("failure_mode", ["conflict_eexist", "unsupported_none"])
+    def test_fresh_manifest_uses_noreplace_and_does_not_clobber_concurrent_manifest(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        failure_mode: str,
+    ) -> None:
+        store = self._make_store(tmp_path)
+        src = tmp_path / f"fresh_manifest_{failure_mode}.bin"
+        src.write_bytes(b"fresh-manifest-noclobber")
+        os.chmod(src, 0o644)
+        expected = fingerprint_artifact(src)
+        aid = expected.artifact_id
+        dest_blob_dir = store.blobs_dir / aid
+        manifest_path = store.manifests_dir / f"{aid}.json"
+
+        real_noreplace = fabric_artifacts._try_rename_noreplace
+        real_replace = os.replace
+        manifest_replace_calls: list[tuple[Path, Path]] = []
+        concurrent_identity: list[tuple[int, int]] = []
+
+        def spy_replace(src_p: str | os.PathLike[str], dst_p: str | os.PathLike[str]) -> None:
+            if Path(dst_p) == manifest_path:
+                manifest_replace_calls.append((Path(src_p), Path(dst_p)))
+            real_replace(src_p, dst_p)
+
+        def intercept_manifest_noreplace(src_p: Path, dst_p: Path) -> bool | None:
+            if dst_p == manifest_path and src_p.parent.name.startswith(".staging-"):
+                if failure_mode == "conflict_eexist":
+                    manifest_path.write_bytes(b"concurrent-manifest-owner")
+                    st = os.lstat(manifest_path)
+                    concurrent_identity.append((int(st.st_dev), int(st.st_ino)))
+                    return real_noreplace(src_p, dst_p)
+                return None
+            return real_noreplace(src_p, dst_p)
+
+        monkeypatch.setattr(os, "replace", spy_replace)
+        monkeypatch.setattr(fabric_artifacts, "_try_rename_noreplace", intercept_manifest_noreplace)
+
+        expected_match = (
+            "Concurrent artifact manifest creation conflict"
+            if failure_mode == "conflict_eexist"
+            else "RENAME_NOREPLACE"
+        )
+        with pytest.raises(FabricError, match=expected_match):
+            store.put(src)
+
+        assert manifest_replace_calls == []
+        assert not os.path.lexists(dest_blob_dir)
+        assert [p for p in store.root.iterdir() if p.name.startswith(".staging-")] == []
+        if failure_mode == "conflict_eexist":
+            assert len(concurrent_identity) == 1
+            assert manifest_path.read_bytes() == b"concurrent-manifest-owner"
+            cur_st = os.lstat(manifest_path)
+            assert (int(cur_st.st_dev), int(cur_st.st_ino)) == concurrent_identity[0]
+        else:
+            assert not os.path.lexists(manifest_path)
+
+    @pytest.mark.parametrize(
+        "restore_outcome",
+        ["restored", "slot_occupied", "noreplace_none"],
+    )
+    def test_fresh_manifest_isolated_rollback_preserves_unrelated_file(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        restore_outcome: str,
+    ) -> None:
+        store = self._make_store(tmp_path)
+        src = tmp_path / f"fresh_manifest_toctou_{restore_outcome}.bin"
+        src.write_bytes(b"fresh-manifest-toctou-payload")
+        os.chmod(src, 0o644)
+        expected = fingerprint_artifact(src)
+        aid = expected.artifact_id
+        manifest_path = store.manifests_dir / f"{aid}.json"
+
+        real_publish = ArtifactStore._publish_staged_manifest
+        real_rename = os.rename
+        real_noreplace = fabric_artifacts._try_rename_noreplace
+        unrelated_identity: list[tuple[int, int]] = []
+
+        def publish_then_fail(
+            store_self: ArtifactStore,
+            staged: Path,
+            dest: Path,
+            *,
+            had_existing_manifest: bool = True,
+        ) -> None:
+            real_publish(store_self, staged, dest, had_existing_manifest=had_existing_manifest)
+            raise FabricError("simulated post-publication verification failure")
+
+        def swap_before_manifest_isolate(
+            src_p: str | os.PathLike[str], dst_p: str | os.PathLike[str]
+        ) -> None:
+            if Path(src_p) == manifest_path and Path(dst_p).name == "displaced-manifest.json":
+                # Simulate TOCTOU race: concurrent writer replaces dest_manifest_path
+                # between rollback pre-check lstat and isolation os.rename.
+                os.replace(manifest_path, tmp_path / "own-staged-manifest-moved-aside")
+                manifest_path.write_bytes(b"unrelated-fresh-toctou-manifest")
+                st = os.lstat(manifest_path)
+                unrelated_identity.append((int(st.st_dev), int(st.st_ino)))
+            real_rename(src_p, dst_p)
+
+        def control_unrelated_restore(src_p: Path, dst_p: Path) -> bool | None:
+            if src_p.name == "displaced-manifest.json" and dst_p == manifest_path:
+                if restore_outcome == "slot_occupied":
+                    manifest_path.write_bytes(b"third-writer-manifest")
+                elif restore_outcome == "noreplace_none":
+                    return None
+            return real_noreplace(src_p, dst_p)
+
+        monkeypatch.setattr(ArtifactStore, "_publish_staged_manifest", publish_then_fail)
+        monkeypatch.setattr(os, "rename", swap_before_manifest_isolate)
+        monkeypatch.setattr(fabric_artifacts, "_try_rename_noreplace", control_unrelated_restore)
+
+        with (
+            caplog.at_level(logging.ERROR, logger="simbox.fabric.artifacts"),
+            pytest.raises(FabricError) as exc_info,
+        ):
+            store.put(src)
+
+        assert len(unrelated_identity) == 1
+        assert not os.path.lexists(store.blobs_dir / aid)
+        err_text = str(exc_info.value)
+
+        if restore_outcome == "restored":
+            assert manifest_path.is_file()
+            assert manifest_path.read_bytes() == b"unrelated-fresh-toctou-manifest"
+            cur_st = os.lstat(manifest_path)
+            assert (int(cur_st.st_dev), int(cur_st.st_ino)) == unrelated_identity[0]
+            assert "isolated and restored" in err_text
+        else:
+            staging_dirs = [p for p in store.root.iterdir() if p.name.startswith(".staging-")]
+            assert len(staging_dirs) == 1
+            displaced_path = staging_dirs[0] / "displaced-manifest.json"
+            assert displaced_path.is_file()
+            assert displaced_path.read_bytes() == b"unrelated-fresh-toctou-manifest"
+            cur_st = os.lstat(displaced_path)
+            assert (int(cur_st.st_dev), int(cur_st.st_ino)) == unrelated_identity[0]
+            assert str(displaced_path) in err_text
+            assert str(displaced_path) in caplog.text
+            if restore_outcome == "slot_occupied":
+                assert manifest_path.read_bytes() == b"third-writer-manifest"
+            else:
+                assert "RENAME_NOREPLACE" in err_text
+
+    @pytest.mark.parametrize("restore_outcome", ["restored", "slot_occupied"])
+    def test_existing_manifest_isolated_rollback_preserves_unrelated_file(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        restore_outcome: str,
+    ) -> None:
+        store = self._make_store(tmp_path)
+        src = tmp_path / f"existing_manifest_toctou_{restore_outcome}.bin"
+        src.write_bytes(b"new-clean-payload")
+        os.chmod(src, 0o644)
+        original = store.put(src)
+        aid = original.artifact_id
+
+        payload = store.payload_path(aid)
+        payload.write_bytes(b"prior-gen-blob")
+        manifest_path = store.manifests_dir / f"{aid}.json"
+        prior_manifest_bytes = manifest_path.read_bytes()
+
+        real_publish = ArtifactStore._publish_staged_manifest
+        real_rename = os.rename
+        real_noreplace = fabric_artifacts._try_rename_noreplace
+        unrelated_identity: list[tuple[int, int]] = []
+
+        def publish_then_fail(
+            store_self: ArtifactStore,
+            staged: Path,
+            dest: Path,
+            *,
+            had_existing_manifest: bool = True,
+        ) -> None:
+            real_publish(store_self, staged, dest, had_existing_manifest=had_existing_manifest)
+            raise FabricError("simulated post-publication verification failure")
+
+        def swap_before_existing_manifest_isolate(
+            src_p: str | os.PathLike[str], dst_p: str | os.PathLike[str]
+        ) -> None:
+            if Path(src_p) == manifest_path and Path(dst_p).name == "displaced-manifest.json":
+                os.replace(manifest_path, tmp_path / "staged-manifest-moved-aside")
+                manifest_path.write_bytes(b"unrelated-existing-toctou-manifest")
+                st = os.lstat(manifest_path)
+                unrelated_identity.append((int(st.st_dev), int(st.st_ino)))
+            real_rename(src_p, dst_p)
+
+        def control_unrelated_restore(src_p: Path, dst_p: Path) -> bool | None:
+            if (
+                restore_outcome == "slot_occupied"
+                and src_p.name == "displaced-manifest.json"
+                and dst_p == manifest_path
+            ):
+                manifest_path.write_bytes(b"third-writer-existing-manifest")
+            return real_noreplace(src_p, dst_p)
+
+        monkeypatch.setattr(ArtifactStore, "_publish_staged_manifest", publish_then_fail)
+        monkeypatch.setattr(os, "rename", swap_before_existing_manifest_isolate)
+        monkeypatch.setattr(fabric_artifacts, "_try_rename_noreplace", control_unrelated_restore)
+
+        with (
+            caplog.at_level(logging.ERROR, logger="simbox.fabric.artifacts"),
+            pytest.raises(FabricError) as exc_info,
+        ):
+            store.put(src)
+
+        assert len(unrelated_identity) == 1
+        assert payload.read_bytes() == b"prior-gen-blob"
+        staging_dirs = [p for p in store.root.iterdir() if p.name.startswith(".staging-")]
+        assert len(staging_dirs) == 1
+        manifest_backup = staging_dirs[0] / "backup" / "manifest.json"
+        assert manifest_backup.is_file()
+        assert manifest_backup.read_bytes() == prior_manifest_bytes
+        err_text = str(exc_info.value)
+        assert str(manifest_backup) in err_text
+
+        if restore_outcome == "restored":
+            assert manifest_path.read_bytes() == b"unrelated-existing-toctou-manifest"
+            cur_st = os.lstat(manifest_path)
+            assert (int(cur_st.st_dev), int(cur_st.st_ino)) == unrelated_identity[0]
+        else:
+            displaced_path = staging_dirs[0] / "displaced-manifest.json"
+            assert displaced_path.is_file()
+            assert displaced_path.read_bytes() == b"unrelated-existing-toctou-manifest"
+            cur_st = os.lstat(displaced_path)
+            assert (int(cur_st.st_dev), int(cur_st.st_ino)) == unrelated_identity[0]
+            assert manifest_path.read_bytes() == b"third-writer-existing-manifest"
+            assert str(displaced_path) in err_text
+            assert str(displaced_path) in caplog.text
+
+    def test_deeply_nested_binary_plist_recursion_error_does_not_crash(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        # Build a valid bplist00 with nesting depth exceeding Python's recursion limit.
+        depth = sys.getrecursionlimit() + 200
+        objs = bytearray(b"bplist00")
+        offsets: list[int] = []
+        for idx in range(depth):
+            offsets.append(len(objs))
+            objs.extend(struct.pack(">BH", 0xA1, idx + 1))
+        offsets.append(len(objs))
+        objs.append(0x09)
+        offset_table_offset = len(objs)
+        offset_table = b"".join(struct.pack(">H", off) for off in offsets)
+        trailer = struct.pack(">6xBBQQQ", 2, 2, depth + 1, 0, offset_table_offset)
+        recursive_bplist = bytes(objs) + offset_table + trailer
+
+        with pytest.raises(RecursionError):
+            plistlib.loads(recursive_bplist)
+
+        app_dir = tmp_path / "DeepNested.app"
+        app_dir.mkdir()
+        (app_dir / "Info.plist").write_bytes(recursive_bplist)
+        (app_dir / "DeepNested").write_bytes(_make_macho64_le(0x0100000C))
+
+        manifest = fingerprint_artifact(app_dir)
+        assert manifest.kind == "app-bundle"
+        assert manifest.bundle_id is None
+        assert manifest.arch is None
+        assert verify_artifact_path(app_dir, manifest) is True
+
+    def test_verify_detects_tampered_arch_and_bundle_id(self, tmp_path: Path) -> None:
+        store = self._make_store(tmp_path)
+        app_dir = _create_app_bundle(
+            tmp_path,
+            name="VerifyMeta.app",
+            bundle_id="com.example.verifymeta",
+            exe_name="VerifyMeta",
+            exe_bytes=_make_macho64_le(0x0100000C),
+        )
+        manifest = store.put(app_dir)
+        assert manifest.bundle_id == "com.example.verifymeta"
+        assert manifest.arch == "arm64"
+        assert verify_artifact_path(app_dir, manifest) is True
+        assert store.verify(manifest.artifact_id) is True
+
+        tampered_arch = dataclasses.replace(manifest, arch="x86_64")
+        tampered_bundle_id = dataclasses.replace(manifest, bundle_id="com.example.other")
+        assert verify_artifact_path(app_dir, tampered_arch) is False
+        assert verify_artifact_path(app_dir, tampered_bundle_id) is False
+
+        # Tampering arch or bundle_id inside stored manifest JSON fails store.verify().
+        mpath = store.manifests_dir / f"{manifest.artifact_id}.json"
+        for field_name, fake_value in (
+            ("arch", "x86_64"),
+            ("bundle_id", "com.example.forged"),
+        ):
+            tampered_dict = manifest.to_dict()
+            tampered_dict[field_name] = fake_value
+            mpath.write_text(json.dumps(tampered_dict), encoding="utf-8")
+            assert store.verify(manifest.artifact_id) is False
+
+        # Regular binary file arch tamper is also caught by verify_artifact_path.
+        elf = tmp_path / "bin_x64"
+        elf.write_bytes(_make_elf64_le(62))
+        elf_manifest = fingerprint_artifact(elf)
+        assert elf_manifest.arch == "x86_64"
+        assert verify_artifact_path(elf, dataclasses.replace(elf_manifest, arch="arm64")) is False
+
+    @pytest.mark.parametrize("escaped_subdir", ["blobs", "manifests", "root"])
+    def test_symlinked_store_directory_escape_rejected(
+        self,
+        tmp_path: Path,
+        escaped_subdir: str,
+    ) -> None:
+        outside_dir = tmp_path / "outside_escape_target"
+        outside_dir.mkdir()
+        store = self._make_store(tmp_path)
+        src = tmp_path / "contained.bin"
+        src.write_bytes(b"store-containment-check")
+        expected = fingerprint_artifact(src)
+
+        if escaped_subdir == "root":
+            store.paths.home.mkdir(parents=True, exist_ok=True)
+            os.symlink(outside_dir, store.root)
+            expected_match = "escapes SIMBOX_HOME"
+        else:
+            store.root.mkdir(parents=True, exist_ok=True)
+            target_dir = store.blobs_dir if escaped_subdir == "blobs" else store.manifests_dir
+            os.symlink(outside_dir, target_dir)
+            expected_match = "escapes store root"
+
+        with pytest.raises(FabricError, match=expected_match):
+            store._ensure_layout()
+        with pytest.raises(FabricError, match=expected_match):
+            store.put(src)
+        if escaped_subdir in ("blobs", "root"):
+            with pytest.raises(FabricError, match=expected_match):
+                store.payload_path(expected.artifact_id)
+        if escaped_subdir in ("manifests", "root"):
+            with pytest.raises(FabricError, match=expected_match):
+                store.get_manifest(expected.artifact_id)
+            with pytest.raises(FabricError, match=expected_match):
+                store.list_manifests()
+        assert list(outside_dir.iterdir()) == []
+
+    def test_list_manifests_sorts_by_parsed_utc_timestamp_across_precision_and_offsets(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        # Notice: lexicographically "2026-12-13T10:00:00Z" > "2026-12-13T10:00:00.5Z"
+        # because 'Z' (90) > '.' (46). Parsed UTC sorting must place newer instants first.
+        timestamps = iter(
+            [
+                "2026-12-13T10:00:00Z",  # oldest
+                "2026-12-13T10:00:00.250000Z",  # 2nd oldest
+                "2026-12-13T10:00:00.5Z",  # 2nd newest
+                "2026-12-13T12:00:00.750000+02:00",  # newest (== 10:00:00.750000Z)
+            ]
+        )
+        store = self._make_store(tmp_path, clock=lambda: next(timestamps))
+
+        created = []
+        for idx in range(4):
+            f = tmp_path / f"ts_item_{idx}.bin"
+            f.write_bytes(f"payload-{idx}".encode())
+            created.append(store.put(f))
+
+        listed = store.list_manifests()
+        assert [m.artifact_id for m in listed] == [
+            created[3].artifact_id,
+            created[2].artifact_id,
+            created[1].artifact_id,
+            created[0].artifact_id,
+        ]
+
+        # Equivalent UTC instants with different offset representations tiebreak by artifact_id.
+        eq_timestamps = iter(
+            [
+                "2026-12-13T10:00:00Z",
+                "2026-12-13T12:00:00+02:00",
+            ]
+        )
+        eq_store = self._make_store(tmp_path / "eq_ts", clock=lambda: next(eq_timestamps))
+        eq_manifests = []
+        for idx, data in enumerate((b"eq-one", b"eq-two")):
+            f = tmp_path / f"eq_{idx}.bin"
+            f.write_bytes(data)
+            eq_manifests.append(eq_store.put(f))
+        expected_eq_order = sorted((m.artifact_id for m in eq_manifests), reverse=True)
+        assert [m.artifact_id for m in eq_store.list_manifests()] == expected_eq_order
+
+    @pytest.mark.parametrize("artifact_kind", ["file", "app_bundle"])
+    def test_valid_existing_blob_with_missing_manifest_repairs_only_manifest(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        artifact_kind: str,
+    ) -> None:
+        store = self._make_store(tmp_path)
+        if artifact_kind == "app_bundle":
+            src = _create_app_bundle(
+                tmp_path,
+                name="MissingManifest.app",
+                bundle_id="com.example.missingmanifest",
+                exe_bytes=_make_macho64_le(0x0100000C),
+            )
+        else:
+            src = tmp_path / "missing_manifest.bin"
+            src.write_bytes(b"immutable-blob-payload")
+            os.chmod(src, 0o644)
+
+        original = store.put(src)
+        aid = original.artifact_id
+        dest_blob_dir = store.blobs_dir / aid
+        payload_path = store.payload_path(aid)
+        manifest_path = store.manifests_dir / f"{aid}.json"
+
+        orig_blob_st = os.lstat(dest_blob_dir)
+        orig_payload_st = os.lstat(payload_path)
+        manifest_path.unlink()
+        assert not os.path.lexists(manifest_path)
+
+        blob_mutations: list[tuple[str, Path, Path | None]] = []
+        real_exchange = fabric_artifacts.try_atomic_dir_exchange
+        real_replace = os.replace
+        real_rename = os.rename
+        real_noreplace = fabric_artifacts._try_rename_noreplace
+        real_stage = fabric_artifacts._stage_artifact_payload
+
+        def spy_exchange(a: Path, b: Path) -> bool:
+            if a == dest_blob_dir or b == dest_blob_dir:
+                blob_mutations.append(("exchange", a, b))
+            return real_exchange(a, b)
+
+        def spy_replace(src_p: str | os.PathLike[str], dst_p: str | os.PathLike[str]) -> None:
+            s_path, d_path = Path(src_p), Path(dst_p)
+            if s_path == dest_blob_dir or d_path == dest_blob_dir:
+                blob_mutations.append(("replace", s_path, d_path))
+            real_replace(src_p, dst_p)
+
+        def spy_rename(src_p: str | os.PathLike[str], dst_p: str | os.PathLike[str]) -> None:
+            s_path, d_path = Path(src_p), Path(dst_p)
+            if s_path == dest_blob_dir or d_path == dest_blob_dir:
+                blob_mutations.append(("rename", s_path, d_path))
+            real_rename(src_p, dst_p)
+
+        def spy_noreplace(src_p: Path, dst_p: Path) -> bool | None:
+            if src_p == dest_blob_dir or dst_p == dest_blob_dir:
+                blob_mutations.append(("noreplace", src_p, dst_p))
+            return real_noreplace(src_p, dst_p)
+
+        def spy_stage(resolved_source: Path, staged_payload: Path, *, is_dir: bool) -> None:
+            blob_mutations.append(("stage_payload", resolved_source, staged_payload))
+            real_stage(resolved_source, staged_payload, is_dir=is_dir)
+
+        monkeypatch.setattr(fabric_artifacts, "try_atomic_dir_exchange", spy_exchange)
+        monkeypatch.setattr(os, "replace", spy_replace)
+        monkeypatch.setattr(os, "rename", spy_rename)
+        monkeypatch.setattr(fabric_artifacts, "_try_rename_noreplace", spy_noreplace)
+        monkeypatch.setattr(fabric_artifacts, "_stage_artifact_payload", spy_stage)
+
+        repaired = store.put(src)
+
+        assert repaired.artifact_id == aid
+        assert blob_mutations == []
+        assert store.verify(aid) is True
+        cur_blob_st = os.lstat(dest_blob_dir)
+        cur_payload_st = os.lstat(payload_path)
+        assert (cur_blob_st.st_dev, cur_blob_st.st_ino) == (
+            orig_blob_st.st_dev,
+            orig_blob_st.st_ino,
+        )
+        assert (cur_payload_st.st_dev, cur_payload_st.st_ino) == (
+            orig_payload_st.st_dev,
+            orig_payload_st.st_ino,
+        )
+        assert [p for p in store.root.iterdir() if p.name.startswith(".staging-")] == []
+
+    @pytest.mark.parametrize("corruption_kind", ["invalid_json", "tampered_arch"])
+    def test_valid_existing_blob_with_corrupt_manifest_repairs_only_manifest(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        corruption_kind: str,
+    ) -> None:
+        store = self._make_store(tmp_path)
+        app_dir = _create_app_bundle(
+            tmp_path,
+            name="CorruptManifest.app",
+            bundle_id="com.example.corruptmanifest",
+            exe_bytes=_make_macho64_le(0x0100000C),
+        )
+        original = store.put(app_dir)
+        aid = original.artifact_id
+        dest_blob_dir = store.blobs_dir / aid
+        manifest_path = store.manifests_dir / f"{aid}.json"
+        orig_blob_st = os.lstat(dest_blob_dir)
+
+        if corruption_kind == "invalid_json":
+            manifest_path.write_text("{corrupt-manifest-json", encoding="utf-8")
+        else:
+            tampered = original.to_dict()
+            tampered["arch"] = "x86_64"
+            manifest_path.write_text(json.dumps(tampered), encoding="utf-8")
+        assert store.verify(aid) is False
+
+        blob_mutations: list[tuple[str, Path, Path | None]] = []
+        real_exchange = fabric_artifacts.try_atomic_dir_exchange
+        real_replace = os.replace
+        real_rename = os.rename
+        real_noreplace = fabric_artifacts._try_rename_noreplace
+        real_stage = fabric_artifacts._stage_artifact_payload
+
+        def spy_exchange(a: Path, b: Path) -> bool:
+            if a == dest_blob_dir or b == dest_blob_dir:
+                blob_mutations.append(("exchange", a, b))
+            return real_exchange(a, b)
+
+        def spy_replace(src_p: str | os.PathLike[str], dst_p: str | os.PathLike[str]) -> None:
+            s_path, d_path = Path(src_p), Path(dst_p)
+            if s_path == dest_blob_dir or d_path == dest_blob_dir:
+                blob_mutations.append(("replace", s_path, d_path))
+            real_replace(src_p, dst_p)
+
+        def spy_rename(src_p: str | os.PathLike[str], dst_p: str | os.PathLike[str]) -> None:
+            s_path, d_path = Path(src_p), Path(dst_p)
+            if s_path == dest_blob_dir or d_path == dest_blob_dir:
+                blob_mutations.append(("rename", s_path, d_path))
+            real_rename(src_p, dst_p)
+
+        def spy_noreplace(src_p: Path, dst_p: Path) -> bool | None:
+            if src_p == dest_blob_dir or dst_p == dest_blob_dir:
+                blob_mutations.append(("noreplace", src_p, dst_p))
+            return real_noreplace(src_p, dst_p)
+
+        def spy_stage(resolved_source: Path, staged_payload: Path, *, is_dir: bool) -> None:
+            blob_mutations.append(("stage_payload", resolved_source, staged_payload))
+            real_stage(resolved_source, staged_payload, is_dir=is_dir)
+
+        monkeypatch.setattr(fabric_artifacts, "try_atomic_dir_exchange", spy_exchange)
+        monkeypatch.setattr(os, "replace", spy_replace)
+        monkeypatch.setattr(os, "rename", spy_rename)
+        monkeypatch.setattr(fabric_artifacts, "_try_rename_noreplace", spy_noreplace)
+        monkeypatch.setattr(fabric_artifacts, "_stage_artifact_payload", spy_stage)
+
+        repaired = store.put(app_dir)
+
+        assert repaired.artifact_id == aid
+        assert repaired.arch == "arm64"
+        assert repaired.bundle_id == "com.example.corruptmanifest"
+        assert blob_mutations == []
+        assert store.verify(aid) is True
+        cur_blob_st = os.lstat(dest_blob_dir)
+        assert (cur_blob_st.st_dev, cur_blob_st.st_ino) == (
+            orig_blob_st.st_dev,
+            orig_blob_st.st_ino,
+        )
+        assert [p for p in store.root.iterdir() if p.name.startswith(".staging-")] == []
+
+        # If manifest publication fails while repairing a corrupt manifest alongside a valid
+        # existing blob, rollback restores the prior manifest and never touches dest_blob_dir.
+        manifest_path.write_text("{corrupt-again", encoding="utf-8")
+        prior_corrupt_bytes = manifest_path.read_bytes()
+
+        def fail_manifest(
+            _self: ArtifactStore,
+            _staged: Path,
+            _dest: Path,
+            *,
+            had_existing_manifest: bool = True,
+        ) -> None:
+            raise OSError("simulated manifest repair failure")
+
+        monkeypatch.setattr(ArtifactStore, "_publish_staged_manifest", fail_manifest)
+        with pytest.raises(FabricError, match="simulated manifest repair failure"):
+            store.put(app_dir)
+
+        assert blob_mutations == []
+        assert manifest_path.read_bytes() == prior_corrupt_bytes
+        cur_blob_st = os.lstat(dest_blob_dir)
+        assert (cur_blob_st.st_dev, cur_blob_st.st_ino) == (
+            orig_blob_st.st_dev,
+            orig_blob_st.st_ino,
+        )
+        assert [p for p in store.root.iterdir() if p.name.startswith(".staging-")] == []
+
+    def test_concurrent_fresh_blob_eexist_reuses_verified_winning_blob(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        # Case 1: Concurrent writer wins RENAME_NOREPLACE with a valid immutable blob ->
+        # put() succeeds, reuses the winning blob without clobbering it, and publishes manifest.
+        store_ok = self._make_store(tmp_path / "reuse_ok", clock=lambda: "2026-12-13T11:00:00Z")
+        src = tmp_path / "concurrent_valid.bin"
+        src.write_bytes(b"concurrent-immutable-payload")
+        os.chmod(src, 0o644)
+        expected = fingerprint_artifact(src, clock=lambda: "2026-12-13T10:00:00Z")
+        aid = expected.artifact_id
+        dest_blob_dir = store_ok.blobs_dir / aid
+        manifest_path = store_ok.manifests_dir / f"{aid}.json"
+
+        real_noreplace = fabric_artifacts._try_rename_noreplace
+        winning_blob_id: list[tuple[int, int]] = []
+        blob_noreplace_results: list[bool | None] = []
+
+        def spawn_verified_blob_before_noreplace(src_p: Path, dst_p: Path) -> bool | None:
+            if (
+                dst_p == dest_blob_dir
+                and src_p.name == "blob"
+                and src_p.parent.name.startswith(".staging-")
+            ):
+                dest_blob_dir.mkdir(mode=0o755, exist_ok=False)
+                winner_payload = dest_blob_dir / "payload"
+                winner_payload.write_bytes(b"concurrent-immutable-payload")
+                os.chmod(winner_payload, 0o644)
+                st = os.lstat(dest_blob_dir)
+                winning_blob_id.append((int(st.st_dev), int(st.st_ino)))
+                res = real_noreplace(src_p, dst_p)
+                blob_noreplace_results.append(res)
+                return res
+            return real_noreplace(src_p, dst_p)
+
+        monkeypatch.setattr(
+            fabric_artifacts, "_try_rename_noreplace", spawn_verified_blob_before_noreplace
+        )
+        result = store_ok.put(src)
+
+        assert result.artifact_id == aid
+        assert len(winning_blob_id) == 1
+        assert blob_noreplace_results == [False]
+        cur_st = os.lstat(dest_blob_dir)
+        assert (int(cur_st.st_dev), int(cur_st.st_ino)) == winning_blob_id[0]
+        assert manifest_path.is_file()
+        assert store_ok.verify(aid) is True
+        assert [p for p in store_ok.root.iterdir() if p.name.startswith(".staging-")] == []
+
+        # Case 2: Concurrent writer wins BOTH blob and manifest with verified matching entries ->
+        # put() succeeds, preserves BOTH winning inodes, and returns the winning manifest.
+        monkeypatch.undo()
+        store_both = self._make_store(tmp_path / "reuse_both", clock=lambda: "2026-12-13T11:00:00Z")
+        dest_blob_both = store_both.blobs_dir / aid
+        manifest_both = store_both.manifests_dir / f"{aid}.json"
+        winning_both_blob: list[tuple[int, int]] = []
+        winning_both_manifest: list[tuple[int, int]] = []
+
+        def spawn_verified_blob_and_manifest(src_p: Path, dst_p: Path) -> bool | None:
+            if (
+                dst_p == dest_blob_both
+                and src_p.name == "blob"
+                and src_p.parent.name.startswith(".staging-")
+            ):
+                dest_blob_both.mkdir(mode=0o755, exist_ok=False)
+                winner_payload = dest_blob_both / "payload"
+                winner_payload.write_bytes(b"concurrent-immutable-payload")
+                os.chmod(winner_payload, 0o644)
+                st = os.lstat(dest_blob_both)
+                winning_both_blob.append((int(st.st_dev), int(st.st_ino)))
+            elif dst_p == manifest_both and src_p.parent.name.startswith(".staging-"):
+                manifest_both.write_text(json.dumps(expected.to_dict()), encoding="utf-8")
+                st = os.lstat(manifest_both)
+                winning_both_manifest.append((int(st.st_dev), int(st.st_ino)))
+            return real_noreplace(src_p, dst_p)
+
+        monkeypatch.setattr(
+            fabric_artifacts, "_try_rename_noreplace", spawn_verified_blob_and_manifest
+        )
+        result_both = store_both.put(src)
+
+        assert result_both == expected
+        assert result_both.created_at == "2026-12-13T10:00:00Z"
+        assert len(winning_both_blob) == 1
+        assert len(winning_both_manifest) == 1
+        cur_blob_both = os.lstat(dest_blob_both)
+        cur_manifest_both = os.lstat(manifest_both)
+        assert (int(cur_blob_both.st_dev), int(cur_blob_both.st_ino)) == winning_both_blob[0]
+        assert (
+            int(cur_manifest_both.st_dev),
+            int(cur_manifest_both.st_ino),
+        ) == winning_both_manifest[0]
+        assert store_both.verify(aid) is True
+        assert [p for p in store_both.root.iterdir() if p.name.startswith(".staging-")] == []
+
+        # Case 3: Concurrent writer wins blob EEXIST with a verified blob, then manifest publish
+        # fails -> rollback MUST NOT remove or touch the winning concurrent blob!
+        monkeypatch.undo()
+        store_fail = self._make_store(tmp_path / "reuse_fail")
+        dest_blob_fail = store_fail.blobs_dir / aid
+        manifest_fail = store_fail.manifests_dir / f"{aid}.json"
+        winning_fail_blob: list[tuple[int, int]] = []
+
+        def spawn_verified_blob_then_collide(src_p: Path, dst_p: Path) -> bool | None:
+            if (
+                dst_p == dest_blob_fail
+                and src_p.name == "blob"
+                and src_p.parent.name.startswith(".staging-")
+            ):
+                dest_blob_fail.mkdir(mode=0o755, exist_ok=False)
+                winner_payload = dest_blob_fail / "payload"
+                winner_payload.write_bytes(b"concurrent-immutable-payload")
+                os.chmod(winner_payload, 0o644)
+                st = os.lstat(dest_blob_fail)
+                winning_fail_blob.append((int(st.st_dev), int(st.st_ino)))
+            return real_noreplace(src_p, dst_p)
+
+        def fail_manifest(
+            _self: ArtifactStore,
+            _staged: Path,
+            _dest: Path,
+            *,
+            had_existing_manifest: bool = True,
+        ) -> None:
+            raise OSError("simulated manifest failure after verified blob collision")
+
+        monkeypatch.setattr(
+            fabric_artifacts, "_try_rename_noreplace", spawn_verified_blob_then_collide
+        )
+        monkeypatch.setattr(ArtifactStore, "_publish_staged_manifest", fail_manifest)
+        with pytest.raises(
+            FabricError, match="simulated manifest failure after verified blob collision"
+        ):
+            store_fail.put(src)
+
+        assert len(winning_fail_blob) == 1
+        assert dest_blob_fail.is_dir()
+        cur_fail_st = os.lstat(dest_blob_fail)
+        assert (int(cur_fail_st.st_dev), int(cur_fail_st.st_ino)) == winning_fail_blob[0]
+        assert (dest_blob_fail / "payload").read_bytes() == b"concurrent-immutable-payload"
+        assert not os.path.lexists(manifest_fail)
+        assert [p for p in store_fail.root.iterdir() if p.name.startswith(".staging-")] == []
+
+    @pytest.mark.parametrize(
+        "collision_kind",
+        ["corrupt_payload", "symlink_payload", "unrelated_dir"],
+    )
+    def test_concurrent_fresh_blob_eexist_rejects_corrupt_or_unrelated_blob(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        collision_kind: str,
+    ) -> None:
+        store = self._make_store(tmp_path)
+        src = tmp_path / f"concurrent_bad_{collision_kind}.bin"
+        src.write_bytes(b"expected-clean-payload")
+        os.chmod(src, 0o644)
+        expected = fingerprint_artifact(src)
+        aid = expected.artifact_id
+        dest_blob_dir = store.blobs_dir / aid
+        manifest_path = store.manifests_dir / f"{aid}.json"
+
+        outside_valid = tmp_path / "outside_valid.bin"
+        outside_valid.write_bytes(b"expected-clean-payload")
+        os.chmod(outside_valid, 0o644)
+
+        real_noreplace = fabric_artifacts._try_rename_noreplace
+        colliding_id: list[tuple[int, int]] = []
+
+        def spawn_invalid_blob_before_noreplace(src_p: Path, dst_p: Path) -> bool | None:
+            if (
+                dst_p == dest_blob_dir
+                and src_p.name == "blob"
+                and src_p.parent.name.startswith(".staging-")
+            ):
+                dest_blob_dir.mkdir(mode=0o755, exist_ok=False)
+                if collision_kind == "corrupt_payload":
+                    (dest_blob_dir / "payload").write_bytes(b"corrupted-wrong-bytes")
+                elif collision_kind == "symlink_payload":
+                    os.symlink(outside_valid, dest_blob_dir / "payload")
+                else:
+                    (dest_blob_dir / "sentinel.txt").write_bytes(b"unrelated-owner")
+                st = os.lstat(dest_blob_dir)
+                colliding_id.append((int(st.st_dev), int(st.st_ino)))
+            return real_noreplace(src_p, dst_p)
+
+        monkeypatch.setattr(
+            fabric_artifacts, "_try_rename_noreplace", spawn_invalid_blob_before_noreplace
+        )
+        with pytest.raises(FabricError, match="Concurrent artifact blob creation conflict"):
+            store.put(src)
+
+        assert len(colliding_id) == 1
+        assert dest_blob_dir.is_dir()
+        cur_st = os.lstat(dest_blob_dir)
+        assert (int(cur_st.st_dev), int(cur_st.st_ino)) == colliding_id[0]
+        if collision_kind == "corrupt_payload":
+            assert (dest_blob_dir / "payload").read_bytes() == b"corrupted-wrong-bytes"
+        elif collision_kind == "symlink_payload":
+            assert (dest_blob_dir / "payload").is_symlink()
+        else:
+            assert (dest_blob_dir / "sentinel.txt").read_bytes() == b"unrelated-owner"
+        assert not os.path.lexists(manifest_path)
+        assert [p for p in store.root.iterdir() if p.name.startswith(".staging-")] == []
+
+    def test_concurrent_fresh_manifest_eexist_rejects_tampered_metadata(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        store = self._make_store(tmp_path)
+        app_dir = _create_app_bundle(
+            tmp_path,
+            name="TamperedRace.app",
+            bundle_id="com.example.tamperedrace",
+            exe_bytes=_make_macho64_le(0x0100000C),
+        )
+        expected = fingerprint_artifact(app_dir)
+        aid = expected.artifact_id
+        dest_blob_dir = store.blobs_dir / aid
+        manifest_path = store.manifests_dir / f"{aid}.json"
+
+        tampered = expected.to_dict()
+        tampered["arch"] = "x86_64"
+        tampered_bytes = json.dumps(tampered).encode("utf-8")
+
+        real_noreplace = fabric_artifacts._try_rename_noreplace
+        colliding_manifest_id: list[tuple[int, int]] = []
+
+        def spawn_tampered_manifest(src_p: Path, dst_p: Path) -> bool | None:
+            if dst_p == manifest_path and src_p.parent.name.startswith(".staging-"):
+                manifest_path.write_bytes(tampered_bytes)
+                st = os.lstat(manifest_path)
+                colliding_manifest_id.append((int(st.st_dev), int(st.st_ino)))
+            return real_noreplace(src_p, dst_p)
+
+        monkeypatch.setattr(fabric_artifacts, "_try_rename_noreplace", spawn_tampered_manifest)
+        with pytest.raises(FabricError, match="Concurrent artifact manifest creation conflict"):
+            store.put(app_dir)
+
+        assert len(colliding_manifest_id) == 1
+        assert manifest_path.read_bytes() == tampered_bytes
+        cur_st = os.lstat(manifest_path)
+        assert (int(cur_st.st_dev), int(cur_st.st_ino)) == colliding_manifest_id[0]
+        assert not os.path.lexists(dest_blob_dir)
+        assert [p for p in store.root.iterdir() if p.name.startswith(".staging-")] == []
+
+    def test_existing_blob_repair_fallback_accepts_verified_concurrent_eexist_winner(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store = self._make_store(tmp_path)
+        src = tmp_path / "fallback_eexist_winner.bin"
+        src.write_bytes(b"verified-cas-content")
+        os.chmod(src, 0o644)
+
+        original = store.put(src)
+        aid = original.artifact_id
+        dest_blob_dir = store.blobs_dir / aid
+        # Corrupt the existing blob so put() enters the existing-blob repair path.
+        (dest_blob_dir / "payload").write_bytes(b"corrupt-prior-bytes")
+
+        # Force fallback path (no RENAME_EXCHANGE) and inject a verified concurrent winner
+        # right after backup moves the corrupt blob aside and before noreplace publishes.
+        monkeypatch.setattr(fabric_artifacts, "try_atomic_dir_exchange", lambda _s, _d: False)
+        real_noreplace = fabric_artifacts._try_rename_noreplace
+        winner_id: list[tuple[int, int]] = []
+
+        def spawn_verified_winner(src_p: Path, dst_p: Path) -> bool | None:
+            if dst_p == dest_blob_dir and src_p.parent.name.startswith(".staging-"):
+                dst_p.mkdir(parents=True, exist_ok=False)
+                winner_payload = dst_p / "payload"
+                winner_payload.write_bytes(b"verified-cas-content")
+                os.chmod(winner_payload, 0o644)
+                st = os.lstat(dst_p)
+                winner_id.append((int(st.st_dev), int(st.st_ino)))
+            return real_noreplace(src_p, dst_p)
+
+        monkeypatch.setattr(fabric_artifacts, "_try_rename_noreplace", spawn_verified_winner)
+
+        repaired = store.put(src)
+        assert repaired.artifact_id == aid
+        assert len(winner_id) == 1
+        cur_st = os.lstat(dest_blob_dir)
+        assert (int(cur_st.st_dev), int(cur_st.st_ino)) == winner_id[0]
+        assert store.verify(aid) is True
+        assert [p for p in store.root.iterdir() if p.name.startswith(".staging-")] == []

@@ -2,7 +2,9 @@
 
 Bridges genuine Apple macOS hosts (``xcrun simctl`` and ``xcodebuild``) into the
 ``SimboxDriver`` structural protocol with ``BackendKind.MAC_NATIVE`` and
-``HardwareProvenance.APPLE_HARDWARE``.
+verified hardware provenance (``HardwareProvenance.APPLE_HARDWARE`` only when
+genuine Apple hardware or an Apple Silicon Virtualization.framework / Tart VM
+is verified, failing closed otherwise).
 """
 
 from __future__ import annotations
@@ -85,7 +87,6 @@ _SIMCTL_ONLY_STEPS: tuple[StepKind, ...] = (
 _XCODE_NON_SIMCTL_STEPS: tuple[StepKind, ...] = (
     StepKind.BUILD,
     StepKind.TEST,
-    StepKind.XCTEST,
     StepKind.KMP_LINK,
     StepKind.XCODE_ASSET,
     StepKind.SIGN,
@@ -106,6 +107,47 @@ _ASCII_DIGITS_RE = re.compile(r"^[0-9]+\Z")
 _LAUNCH_PID_RE = re.compile(r":[ \t]*([0-9]+)[ \t]*\Z")
 
 _APPLE_SILICON_ARCHES: frozenset[str] = frozenset({"arm64", "aarch64"})
+_INTEL_MAC_ARCHES: frozenset[str] = frozenset({"x86_64", "amd64"})
+_APPLE_BARE_METAL_MODEL_RE = re.compile(
+    r"^(?:Mac(?:Book(?:Air|Pro)?|mini|Pro|Studio)?|iMac(?:Pro)?|Xserve)(?:[0-9]+,[0-9]+)?\Z",
+    re.ASCII,
+)
+_APPLE_VIRTUAL_MAC_MODEL_RE = re.compile(
+    r"^VirtualMac(?:[0-9]+,[0-9]+)?\Z",
+    re.ASCII,
+)
+_LINUX_KVM_HYPERVISOR_MARKERS: tuple[str, ...] = (
+    "common kvm",
+    "qemu",
+    "kvm",
+    "bochs",
+    "reims",
+)
+_OTHER_NON_APPLE_HYPERVISOR_MARKERS: tuple[str, ...] = (
+    "vmware",
+    "virtualbox",
+    "vbox",
+    "parallels",
+    "xen",
+    "hyper-v",
+    "hyperv",
+    "bhyve",
+)
+_NON_APPLE_CPU_VENDOR_MARKERS: tuple[str, ...] = (
+    "amd",
+    "ryzen",
+    "epyc",
+    "athlon",
+    "threadripper",
+    "cyrix",
+    "via",
+    "centaur",
+    "hygon",
+    "zhaoxin",
+    "virtual cpu",
+)
+_XEN_MARKER_RE = re.compile(r"(?<![a-z])xen", re.ASCII)
+_VIA_MARKER_RE = re.compile(r"(?<![a-z])via(?![a-z])", re.ASCII)
 _PLATFORM_ALIASES: dict[str, tuple[str, ...]] = {
     "ios": ("ios", "ipados"),
     "ipados": ("ipados",),
@@ -634,6 +676,7 @@ class MacNativeDriver:
             max_value=_MAX_TIMEOUT_SECONDS,
             error_cls=FabricError,
         )
+        self._probed_provenance: HardwareProvenance | None = None
         self.last_boot_transition: dict[str, Any] | None = None
 
     @property
@@ -642,7 +685,14 @@ class MacNativeDriver:
 
     @property
     def provenance(self) -> HardwareProvenance:
-        return HardwareProvenance.APPLE_HARDWARE
+        if self._probed_provenance is not None:
+            return self._probed_provenance
+        if sys.platform != "darwin":
+            return HardwareProvenance.EXTERNAL_PROVIDER
+        host_arch = _normalize_host_arch(platform.machine() or "unknown")
+        probed, _warning = self._probe_darwin_hardware_provenance(host_arch=host_arch)
+        self._probed_provenance = probed
+        return probed
 
     def _require_binary(self, name: str, *, hint: str) -> str:
         located = shutil.which(name)
@@ -680,6 +730,197 @@ class MacNativeDriver:
                 f"Failed to execute {argv[0]!r}: {exc}",
                 hint="Inspect command arguments and simulator/Xcode health, or increase timeout.",
             ) from exc
+
+    def _read_sysctl(self, sysctl_bin: str, key: str) -> tuple[str | None, str | None]:
+        """Read a single Darwin sysctl value with explicit timeout and LC_ALL=C."""
+        try:
+            proc = self._run_tool(
+                [sysctl_bin, "-n", key],
+                timeout=_SYSCTL_TIMEOUT_SECONDS,
+                max_bytes=_MAX_TOOL_OUTPUT_BYTES,
+            )
+        except FabricError as exc:
+            return None, _sanitize_single_line(f"sysctl -n {key} failed: {exc}")
+        if proc.returncode != 0:
+            detail = _sanitize_single_line(proc.stderr or proc.stdout)
+            msg = f"sysctl -n {key} exited with status {proc.returncode}"
+            if detail:
+                msg = f"{msg}: {detail}"
+            return None, msg
+        if _is_stdout_truncated(proc):
+            return None, f"sysctl -n {key} output was truncated"
+        value = proc.stdout.strip()
+        if not value:
+            return None, f"sysctl -n {key} returned empty output"
+        if "\x00" in value or has_control_chars(value) or has_surrogates(value):
+            return None, f"sysctl -n {key} returned disallowed control characters"
+        return value, None
+
+    def _probe_darwin_hardware_provenance(
+        self,
+        *,
+        host_arch: str | None = None,
+    ) -> tuple[HardwareProvenance, str | None]:
+        """Verify genuine Apple hardware on Darwin hosts, failing closed on non-Apple hosts/VMs.
+
+        Returns ``(HardwareProvenance.APPLE_HARDWARE, None)`` only when:
+        - bare-metal macOS (``kern.hv_vmm_present == "0"``) with a genuine
+          non-virtual Apple Mac ``hw.model`` family, architecture-consistent
+          Apple Silicon (``arm64``/``aarch64`` + Apple CPU brand) or Intel
+          (``x86_64``/``amd64`` + Intel CPU brand) CPU brand, and zero
+          non-Apple hypervisor or CPU vendor markers; or
+        - an Apple Virtualization.framework / Tart Apple Silicon VM
+          (``kern.hv_vmm_present == "1"``, ``hw.model`` starting with
+          ``VirtualMac``, ``arm64``/``aarch64`` arch, Apple CPU brand, and
+          zero non-Apple hypervisor or CPU vendor markers).
+
+        Otherwise fails closed with ``HardwareProvenance.LINUX_KVM`` (when
+        QEMU/KVM/reims/Bochs markers are detected) or
+        ``HardwareProvenance.EXTERNAL_PROVIDER`` along with an explanatory
+        warning.
+        """
+        normalized_arch = (
+            (host_arch if host_arch is not None else (platform.machine() or "unknown"))
+            .strip()
+            .lower()
+        )
+        sysctl_bin = shutil.which("sysctl")
+        if not sysctl_bin:
+            return (
+                HardwareProvenance.EXTERNAL_PROVIDER,
+                "Genuine Apple hardware could not be verified: 'sysctl' not found on PATH; "
+                "failing closed",
+            )
+
+        hv_vmm_present, hv_err = self._read_sysctl(sysctl_bin, "kern.hv_vmm_present")
+        hw_model, model_err = self._read_sysctl(sysctl_bin, "hw.model")
+        cpu_brand, cpu_err = self._read_sysctl(sysctl_bin, "machdep.cpu.brand_string")
+
+        combined_lower = f"{hw_model or ''} {cpu_brand or ''}".lower()
+        for marker in _LINUX_KVM_HYPERVISOR_MARKERS:
+            if marker in combined_lower:
+                return (
+                    HardwareProvenance.LINUX_KVM,
+                    _sanitize_single_line(
+                        "Genuine Apple hardware could not be verified: detected Linux/KVM/QEMU "
+                        f"hypervisor marker {marker!r} (hv_vmm_present={hv_vmm_present!r}, "
+                        f"hw.model={hw_model!r}, cpu={cpu_brand!r}); failing closed"
+                    ),
+                )
+        for marker in _OTHER_NON_APPLE_HYPERVISOR_MARKERS:
+            matched = (
+                _XEN_MARKER_RE.search(combined_lower) is not None
+                if marker == "xen"
+                else marker in combined_lower
+            )
+            if matched:
+                return (
+                    HardwareProvenance.EXTERNAL_PROVIDER,
+                    _sanitize_single_line(
+                        "Genuine Apple hardware could not be verified: detected non-Apple "
+                        f"hypervisor marker {marker!r} (hv_vmm_present={hv_vmm_present!r}, "
+                        f"hw.model={hw_model!r}, cpu={cpu_brand!r}); failing closed"
+                    ),
+                )
+        for marker in _NON_APPLE_CPU_VENDOR_MARKERS:
+            matched = (
+                _VIA_MARKER_RE.search(combined_lower) is not None
+                if marker == "via"
+                else marker in combined_lower
+            )
+            if matched:
+                return (
+                    HardwareProvenance.EXTERNAL_PROVIDER,
+                    _sanitize_single_line(
+                        "Genuine Apple hardware could not be verified: detected non-Apple "
+                        f"CPU vendor marker {marker!r} (hv_vmm_present={hv_vmm_present!r}, "
+                        f"hw.model={hw_model!r}, cpu={cpu_brand!r}); failing closed"
+                    ),
+                )
+
+        probe_errors = [err for err in (hv_err, model_err, cpu_err) if err is not None]
+        if probe_errors or hv_vmm_present is None or hw_model is None or cpu_brand is None:
+            detail = "; ".join(probe_errors) if probe_errors else "incomplete sysctl output"
+            return (
+                HardwareProvenance.EXTERNAL_PROVIDER,
+                _sanitize_single_line(
+                    "Genuine Apple hardware could not be verified "
+                    f"(sysctl probe failed: {detail}); failing closed"
+                ),
+            )
+
+        cpu_brand_lower = cpu_brand.lower()
+        is_arm64 = normalized_arch in _APPLE_SILICON_ARCHES
+        is_x86_64 = normalized_arch in _INTEL_MAC_ARCHES
+        cpu_mentions_apple = "apple" in cpu_brand_lower
+        cpu_mentions_intel = "intel" in cpu_brand_lower
+
+        if hv_vmm_present == "0":
+            if not _APPLE_BARE_METAL_MODEL_RE.match(hw_model):
+                return (
+                    HardwareProvenance.EXTERNAL_PROVIDER,
+                    _sanitize_single_line(
+                        "Genuine Apple hardware could not be verified: unrecognized bare-metal "
+                        f"hw.model={hw_model!r} (arch={normalized_arch!r}, cpu={cpu_brand!r}); "
+                        "failing closed"
+                    ),
+                )
+            if is_arm64:
+                if cpu_mentions_apple and not cpu_mentions_intel:
+                    return HardwareProvenance.APPLE_HARDWARE, None
+                return (
+                    HardwareProvenance.EXTERNAL_PROVIDER,
+                    _sanitize_single_line(
+                        "Genuine Apple hardware could not be verified: bare-metal Apple Silicon "
+                        f"host requires an Apple CPU brand (hw.model={hw_model!r}, "
+                        f"arch={normalized_arch!r}, cpu={cpu_brand!r}); failing closed"
+                    ),
+                )
+            if is_x86_64:
+                if cpu_mentions_intel and not cpu_mentions_apple:
+                    return HardwareProvenance.APPLE_HARDWARE, None
+                return (
+                    HardwareProvenance.EXTERNAL_PROVIDER,
+                    _sanitize_single_line(
+                        "Genuine Apple hardware could not be verified: bare-metal x86_64 Mac "
+                        f"requires an Intel CPU brand (hw.model={hw_model!r}, "
+                        f"arch={normalized_arch!r}, cpu={cpu_brand!r}); failing closed"
+                    ),
+                )
+            return (
+                HardwareProvenance.EXTERNAL_PROVIDER,
+                _sanitize_single_line(
+                    "Genuine Apple hardware could not be verified: unsupported bare-metal "
+                    f"architecture arch={normalized_arch!r} (hw.model={hw_model!r}, "
+                    f"cpu={cpu_brand!r}); failing closed"
+                ),
+            )
+
+        if hv_vmm_present == "1":
+            if (
+                _APPLE_VIRTUAL_MAC_MODEL_RE.match(hw_model)
+                and is_arm64
+                and cpu_mentions_apple
+                and not cpu_mentions_intel
+            ):
+                return HardwareProvenance.APPLE_HARDWARE, None
+            return (
+                HardwareProvenance.EXTERNAL_PROVIDER,
+                _sanitize_single_line(
+                    "Genuine Apple hardware could not be verified: virtualized macOS host is not "
+                    "a verified Apple Virtualization.framework / Tart Apple Silicon VM "
+                    f"(hw.model={hw_model!r}, arch={normalized_arch!r}, cpu={cpu_brand!r}); "
+                    "failing closed"
+                ),
+            )
+
+        return (
+            HardwareProvenance.EXTERNAL_PROVIDER,
+            _sanitize_single_line(
+                "Genuine Apple hardware could not be verified: unexpected "
+                f"kern.hv_vmm_present={hv_vmm_present!r} (hw.model={hw_model!r}); failing closed"
+            ),
+        )
 
     def _probe_memory_gb(self) -> float:
         sysctl_bin = shutil.which("sysctl")
@@ -721,10 +962,11 @@ class MacNativeDriver:
 
         # Non-darwin hosts MUST return UNSUPPORTED cleanly with zero subprocess calls.
         if sys.platform != "darwin":
+            self._probed_provenance = HardwareProvenance.EXTERNAL_PROVIDER
             return NodeCapabilityManifest(
                 node_id=effective_node_id,
                 backend=self.backend,
-                provenance=self.provenance,
+                provenance=HardwareProvenance.EXTERNAL_PROVIDER,
                 status=NodeStatus.UNSUPPORTED,
                 host_os=sys.platform or "unknown",
                 host_arch=host_arch,
@@ -746,17 +988,26 @@ class MacNativeDriver:
         xcrun_bin = shutil.which("xcrun")
         xcodebuild_bin = shutil.which("xcodebuild")
         xtool_bin = shutil.which("xtool")
+        probed_provenance, provenance_warning = self._probe_darwin_hardware_provenance(
+            host_arch=host_arch
+        )
+        self._probed_provenance = probed_provenance
         memory_gb = self._probe_memory_gb()
         is_apple_silicon = host_arch.lower() in _APPLE_SILICON_ARCHES
+        verified_apple_hw = probed_provenance is HardwareProvenance.APPLE_HARDWARE
 
-        detected_labels = ["local", "macos", "apple-hardware"]
-        if is_apple_silicon:
-            detected_labels.append("apple-silicon")
+        detected_labels = ["local", "macos"]
+        if verified_apple_hw:
+            detected_labels.append("apple-hardware")
+            if is_apple_silicon:
+                detected_labels.append("apple-silicon")
         if xtool_bin is not None:
             detected_labels.append("xtool")
         detected_labels.extend(labels)
 
         warnings: list[str] = []
+        if provenance_warning is not None:
+            warnings.append(provenance_warning)
         xcode_version: str | None = None
         if xcodebuild_bin is not None:
             try:
@@ -863,14 +1114,16 @@ class MacNativeDriver:
         return NodeCapabilityManifest(
             node_id=effective_node_id,
             backend=self.backend,
-            provenance=self.provenance,
+            provenance=probed_provenance,
             status=status,
             host_os="darwin",
             host_arch=host_arch,
             cpu_cores=cpu_cores,
             memory_gb=memory_gb,
             gpu_available=True,
-            gpu_name="Apple Silicon Metal" if is_apple_silicon else "macOS Metal",
+            gpu_name=(
+                "Apple Silicon Metal" if (is_apple_silicon and verified_apple_hw) else "macOS Metal"
+            ),
             kvm_available=False,
             xcode_version=xcode_version,
             engine_version=f"xcode-{xcode_version}" if xcode_version is not None else None,
@@ -1253,6 +1506,73 @@ class MacNativeDriver:
             )
 
         created_udid = _validate_udid(proc.stdout.strip(), "created simulator udid")
+        created_runtime: str | None = runtime_id
+        if runtime_id is None:
+
+            def _delete_mismatched_simulator(target_udid: str) -> None:
+                with contextlib.suppress(Exception):
+                    self._run_tool(
+                        [xcrun_bin, "simctl", "delete", target_udid],
+                        timeout=min(self._simctl_timeout, 30.0),
+                        max_bytes=_MAX_TOOL_OUTPUT_BYTES,
+                    )
+
+            try:
+                refreshed_devices = self.list_devices()
+            except FabricError as exc:
+                _delete_mismatched_simulator(created_udid)
+                raise FabricError(
+                    f"Created simulator {spec.name!r} ({created_udid}) could not be verified "
+                    f"via 'xcrun simctl list devices': {exc}",
+                    hint=(
+                        "Deleted the unverified simulator; inspect CoreSimulator health or "
+                        "specify an explicit runtime in simbox.toml."
+                    ),
+                ) from exc
+
+            created_lower = created_udid.lower()
+            created_dev = next(
+                (dev for dev in refreshed_devices if str(dev["udid"]).lower() == created_lower),
+                None,
+            )
+            if created_dev is None:
+                _delete_mismatched_simulator(created_udid)
+                raise FabricError(
+                    f"Created simulator {spec.name!r} ({created_udid}) was not found in "
+                    "'xcrun simctl list devices' output",
+                    hint=(
+                        "Deleted the unverified simulator; inspect CoreSimulator health or "
+                        "specify an explicit runtime in simbox.toml."
+                    ),
+                )
+
+            dev_runtime = str(created_dev.get("runtime") or "")
+            dev_plat = _infer_runtime_platform("", dev_runtime)
+            if not dev_plat or not _runtime_matches_platform(dev_plat, spec.platform):
+                _delete_mismatched_simulator(created_udid)
+                raise FabricError(
+                    f"Created simulator {spec.name!r} ({created_udid}) resolved to runtime "
+                    f"{dev_runtime!r} (platform={dev_plat or 'unknown'!r}), which does not match "
+                    f"requested platform {spec.platform!r}",
+                    hint=(
+                        "Deleted the mismatched simulator. Ensure preset matches the declared "
+                        "platform or specify an explicit runtime in simbox.toml."
+                    ),
+                )
+
+            dev_type = created_dev.get("deviceTypeIdentifier")
+            if not isinstance(dev_type, str) or not _device_type_matches_preset(dev_type, preset):
+                _delete_mismatched_simulator(created_udid)
+                raise FabricError(
+                    f"Created simulator {spec.name!r} ({created_udid}) has device type "
+                    f"{dev_type!r}, which does not match requested preset {preset!r}",
+                    hint=(
+                        "Deleted the mismatched simulator. Verify the device preset name or "
+                        "CoreSimulator deviceTypeIdentifier in simbox.toml."
+                    ),
+                )
+            created_runtime = dev_runtime
+
         return DriverActionResult(
             ok=True,
             backend=self.backend,
@@ -1268,7 +1588,7 @@ class MacNativeDriver:
                 "state": "Shutdown",
                 "udid": created_udid,
                 "preset": preset,
-                "runtime": runtime_id,
+                "runtime": created_runtime,
             },
         )
 
@@ -1284,6 +1604,7 @@ class MacNativeDriver:
             "udid": None,
             "device": device_name,
             "prior_state": "unknown",
+            "attempted": False,
             "did_transition": False,
             "cleanup_attempted": False,
             "cleanup_succeeded": None,
@@ -1379,33 +1700,29 @@ class MacNativeDriver:
 
         did_transition = False
         if not already_booted:
-            did_transition = True
-            boot_transition["did_transition"] = True
+            boot_transition["attempted"] = True
             try:
                 boot_proc = self._run_tool(
                     [xcrun_bin, "simctl", "boot", udid],
                     timeout=self._simctl_timeout,
                     max_bytes=_MAX_TOOL_OUTPUT_BYTES,
                 )
-            except FabricError as exc:
-                if not isinstance(exc.__cause__, subprocess.TimeoutExpired):
-                    did_transition = False
-                    boot_transition["did_transition"] = False
-                raise
             except BaseException:
-                _cleanup_interrupted_boot()
+                if prior_state == "absent":
+                    # This boot_device() call just created this simulator; no external owner
+                    # existed, so an uncertain/interrupted boot retains ownership for cleanup.
+                    boot_transition["did_transition"] = True
                 raise
-            if boot_proc.returncode != 0:
+            if boot_proc.returncode == 0:
+                did_transition = True
+                boot_transition["did_transition"] = True
+            else:
                 stderr_lower = (boot_proc.stderr or "").lower()
                 if "current state: booted" in stderr_lower:
                     already_booted = True
                     prior_state = "running"
-                    did_transition = False
                     boot_transition["prior_state"] = "running"
-                    boot_transition["did_transition"] = False
                 else:
-                    did_transition = False
-                    boot_transition["did_transition"] = False
                     detail = _sanitize_single_line(boot_proc.stderr or boot_proc.stdout)
                     raise FabricError(
                         f"Failed to boot simulator {validated_name!r} ({udid}) "

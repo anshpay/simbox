@@ -19,7 +19,7 @@ from typing import Any
 
 from simbox.core.fs import atomic_write_json, read_bounded_regular_bytes
 from simbox.core.validate import has_control_chars, has_surrogates, strict_json_loads
-from simbox.errors import FabricError, PolicyViolationError, SimboxError
+from simbox.errors import FabricError, PolicyViolationError, ProfileError, SimboxError
 from simbox.fabric.drivers import build_default_registry
 from simbox.fabric.models import (
     MAX_JSON_DEPTH,
@@ -42,19 +42,16 @@ from simbox.fabric.models import (
 from simbox.fabric.protocol import (
     DriverRegistry,
     SimboxDriver,
-    host_cpu_cores,
-    host_memory_gb,
     merge_labels,
-    normalize_host_arch,
-    normalize_host_os,
     sanitize_detail,
     sanitize_single_line,
     sanitize_warning,
     utc_now_iso,
 )
-from simbox.fabric.router import PolicyRouter, append_provenance_audit
+from simbox.fabric.router import PolicyRouter, append_provenance_audit, runtime_matches
 from simbox.fabric.spec import validate_project_spec
 from simbox.paths import SimboxPaths
+from simbox.profiles import VmProfile, get_profile
 
 TOPOLOGY_STATE_SCHEMA_VERSION = 2
 TOPOLOGY_STATE_FILENAME = "topology-state.json"
@@ -248,37 +245,6 @@ def _topology_state_lock(fabric_dir: Path) -> Iterator[None]:
             os.close(fd)
 
 
-def _probe_single_driver(
-    backend: BackendKind,
-    driver: SimboxDriver,
-) -> NodeCapabilityManifest:
-    try:
-        return driver.probe_capabilities()
-    except (SimboxError, OSError) as exc:
-        unsupported_errnos = {errno.ENOSYS}
-        enotsup = getattr(errno, "ENOTSUP", None)
-        if isinstance(enotsup, int):
-            unsupported_errnos.add(enotsup)
-        status = (
-            NodeStatus.UNSUPPORTED
-            if isinstance(exc, OSError) and exc.errno in unsupported_errnos
-            else NodeStatus.OFFLINE
-        )
-        return NodeCapabilityManifest(
-            node_id=f"local-{backend.value}",
-            backend=backend,
-            provenance=driver.provenance,
-            status=status,
-            host_os=normalize_host_os(),
-            host_arch=normalize_host_arch(),
-            cpu_cores=host_cpu_cores(),
-            memory_gb=host_memory_gb(),
-            labels=("local",),
-            warnings=(sanitize_warning(f"Capability probe failed for {backend.value}: {exc}"),),
-            probed_at=utc_now_iso(),
-        )
-
-
 def _probe_registry_parallel(registry: DriverRegistry) -> list[NodeCapabilityManifest]:
     """Probe registered drivers concurrently while preserving deterministic registration order."""
     if type(registry).probe_all is not DriverRegistry.probe_all or "probe_all" in registry.__dict__:
@@ -294,7 +260,8 @@ def _probe_registry_parallel(registry: DriverRegistry) -> list[NodeCapabilityMan
     max_workers = min(len(pairs), _MAX_PROBE_WORKERS)
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
         futures = [
-            executor.submit(_probe_single_driver, backend, driver) for backend, driver in pairs
+            executor.submit(registry.probe_driver, driver, backend=backend)
+            for backend, driver in pairs
         ]
         return [future.result() for future in futures]
 
@@ -324,12 +291,34 @@ def _validate_local_driver_binding(
     action: str,
     device_name: str,
     selected_node: NodeCapabilityManifest | None = None,
+    device: DeviceSpec | None = None,
+    configured_remote_node_ids: Collection[str] = (),
+    configured_disabled_node_ids: Collection[str] = (),
 ) -> tuple[SimboxDriver, NodeCapabilityManifest]:
     """Verify a target action binds to a genuine, operational locally probed driver.
 
-    Prevents remote or spoofed manifests sharing a local driver's ``(node_id, backend)``
-    from executing locally, and rejects ``OFFLINE`` / ``UNSUPPORTED`` local drivers upfront.
+    Prevents remote, disabled, or spoofed manifests sharing a local driver's
+    ``(node_id, backend)`` from executing locally, and rejects ``OFFLINE`` / ``UNSUPPORTED``
+    local drivers upfront.
     """
+    if configured_disabled_node_ids and node_id in configured_disabled_node_ids:
+        raise FabricError(
+            f"Cannot execute {action!r} for device {device_name!r} on node "
+            f"{node_id!r} ({backend.value}): node is disabled (enabled=false) in spec",
+            hint="Re-enable the node in simbox.toml or remove 'enabled = false' before executing.",
+        )
+
+    if configured_remote_node_ids and node_id in configured_remote_node_ids:
+        raise FabricError(
+            f"Cannot execute {action!r} for device {device_name!r} on node "
+            f"{node_id!r} ({backend.value}): node is configured as remote in spec and "
+            "cannot bind to a local driver",
+            hint=(
+                "Remote node execution requires a bound remote executor; a node configured as "
+                "remote in simbox.toml cannot execute against a local driver."
+            ),
+        )
+
     bound_entry = bound_local_drivers.get((node_id, backend))
     if bound_entry is None:
         raise FabricError(
@@ -381,14 +370,120 @@ def _validate_local_driver_binding(
             ),
         )
 
-    if action == "boot" and StepKind.BOOT not in local_manifest.supported_steps:
-        raise FabricError(
-            f"Cannot execute {action!r} for device {device_name!r} on node "
-            f"{node_id!r} ({backend.value}): local driver does not support step 'boot'",
-            hint="Inspect local driver readiness with 'simbox doctor'.",
-        )
+    if action == "boot":
+        if StepKind.BOOT not in local_manifest.supported_steps:
+            raise FabricError(
+                f"Cannot execute {action!r} for device {device_name!r} on node "
+                f"{node_id!r} ({backend.value}): local driver does not support step 'boot'",
+                hint="Inspect local driver readiness with 'simbox doctor'.",
+            )
+        if device is not None:
+            if device.platform not in local_manifest.supported_platforms:
+                raise FabricError(
+                    f"Cannot execute {action!r} for device {device_name!r} on node "
+                    f"{node_id!r} ({backend.value}): local driver does not support platform "
+                    f"{device.platform!r}",
+                    hint=(
+                        "Ensure the bound local driver supports the requested platform or "
+                        "inspect local driver capabilities with 'simbox doctor'."
+                    ),
+                )
+            if device.runtime is not None and (
+                not local_manifest.supported_runtimes
+                or not runtime_matches(
+                    device.runtime,
+                    local_manifest.supported_runtimes,
+                    platform=device.platform,
+                )
+            ):
+                raise FabricError(
+                    f"Cannot execute {action!r} for device {device_name!r} on node "
+                    f"{node_id!r} ({backend.value}): local driver does not support runtime "
+                    f"{device.runtime!r}",
+                    hint=(
+                        "Install the requested runtime on the local host or inspect "
+                        "available runtimes with 'simbox doctor'."
+                    ),
+                )
+            kvm_profile_err = _kvm_profile_rejection_reason(device, local_manifest)
+            if kvm_profile_err is not None:
+                raise FabricError(
+                    f"Cannot execute {action!r} for device {device_name!r} on node "
+                    f"{node_id!r} ({backend.value}): {kvm_profile_err}",
+                    hint=(
+                        "Install the matching QEMU architecture binary or choose a compatible "
+                        "macOS VM profile preset."
+                    ),
+                )
 
     return driver, local_manifest
+
+
+def _configured_disabled_node_ids(spec: SimboxProjectSpec) -> frozenset[str]:
+    """Return node IDs explicitly configured with ``enabled=False`` in ``spec.nodes``."""
+    return frozenset(ns.name for ns in spec.nodes if not ns.enabled)
+
+
+def _resolve_requested_kvm_profile(dev: DeviceSpec) -> VmProfile | None:
+    """Resolve ``dev.preset`` to a built-in VM profile when targeting macOS."""
+    if dev.platform.lower() != "macos":
+        return None
+    try:
+        return get_profile(dev.preset)
+    except ProfileError:
+        return None
+
+
+def _kvm_profile_tokens(profile: VmProfile) -> tuple[str, ...]:
+    tokens: list[str] = [profile.name]
+    version = profile.macos_version.strip()
+    build = profile.macos_build.strip()
+    if version:
+        if build and build.lower() != "latest":
+            tokens.append(f"macOS {version} ({build})")
+        else:
+            tokens.append(f"macOS {version}")
+    return tuple(tokens)
+
+
+def _kvm_profile_rejection_reason(
+    dev: DeviceSpec,
+    node: NodeCapabilityManifest,
+) -> str | None:
+    """Return a rejection reason if ``node`` is KVM and cannot satisfy ``dev``'s VM profile."""
+    if node.backend is not BackendKind.LINUX_KVM_VM:
+        return None
+    profile = _resolve_requested_kvm_profile(dev)
+    if profile is None:
+        return None
+    advertised = {rt.strip().lower() for rt in node.supported_runtimes}
+    if profile.name.lower() not in advertised:
+        return (
+            f"node {node.node_id!r} does not advertise required KVM profile "
+            f"{profile.name!r} (arch={profile.arch.value})"
+        )
+    if dev.runtime is not None and not runtime_matches(
+        dev.runtime,
+        _kvm_profile_tokens(profile),
+        platform="macos",
+    ):
+        return (
+            f"requested runtime {dev.runtime!r} does not match KVM profile "
+            f"{profile.name!r} (macOS {profile.macos_version}, build {profile.macos_build})"
+        )
+    return None
+
+
+def _is_configured_remote_node(node_spec: NodeSpec) -> bool:
+    """Return True if a configured ``[nodes.<name>]`` entry is declared as remote."""
+    if node_spec.endpoint is not None or node_spec.ssh_host is not None:
+        return True
+    return any(label.strip().lower() == "remote" for label in node_spec.labels)
+
+
+def _configured_remote_node_ids(spec: SimboxProjectSpec) -> frozenset[str]:
+    """Return node IDs configured as remote in ``spec.nodes``."""
+    return frozenset(ns.name for ns in spec.nodes if _is_configured_remote_node(ns))
 
 
 def _manifest_from_node_spec(node_spec: NodeSpec) -> NodeCapabilityManifest:
@@ -409,8 +504,13 @@ def _manifest_from_node_spec(node_spec: NodeSpec) -> NodeCapabilityManifest:
     else:
         host_arch = default_arch
 
-    is_remote = node_spec.endpoint is not None or node_spec.ssh_host is not None
+    is_remote = _is_configured_remote_node(node_spec)
     meta_labels: tuple[str, ...] = ("configured", "remote") if is_remote else ("configured",)
+    spec_labels = (
+        tuple(lbl for lbl in node_spec.labels if lbl.strip().lower() != "local")
+        if is_remote
+        else node_spec.labels
+    )
     warnings: list[str] = []
     if not node_spec.enabled:
         warnings.append(sanitize_warning(f"Configured node {node_spec.name!r} is disabled in spec"))
@@ -431,10 +531,74 @@ def _manifest_from_node_spec(node_spec: NodeSpec) -> NodeCapabilityManifest:
         supported_platforms=(),
         supported_runtimes=(),
         supported_steps=(),
-        labels=merge_labels(node_spec.labels, meta_labels),
+        labels=merge_labels(spec_labels, meta_labels),
         warnings=tuple(warnings),
         probed_at=utc_now_iso(),
     )
+
+
+def _apply_spec_node_policies(
+    spec: SimboxProjectSpec,
+    manifests: Sequence[NodeCapabilityManifest],
+) -> list[NodeCapabilityManifest]:
+    """Enforce configured ``[nodes.*]`` disabled/remote/label restrictions onto manifests.
+
+    Authoritatively prevents explicit ``nodes`` or ``extra_nodes`` manifests from bypassing
+    ``enabled = false`` or stripping remote placement markers on configured remote nodes.
+    """
+    spec_by_name: dict[str, NodeSpec] = {node_spec.name: node_spec for node_spec in spec.nodes}
+    if not spec_by_name:
+        return list(manifests)
+
+    enforced: list[NodeCapabilityManifest] = []
+    for manifest in manifests:
+        node_spec = spec_by_name.get(manifest.node_id)
+        if node_spec is None:
+            enforced.append(manifest)
+            continue
+
+        is_remote = _is_configured_remote_node(node_spec)
+        is_disabled = not node_spec.enabled
+
+        base_labels = manifest.labels
+        spec_labels = node_spec.labels
+        if is_remote:
+            base_labels = tuple(lbl for lbl in base_labels if lbl.strip().lower() != "local")
+            spec_labels = tuple(lbl for lbl in spec_labels if lbl.strip().lower() != "local")
+            meta_labels: tuple[str, ...] = ("configured", "remote") if is_disabled else ("remote",)
+            updated_labels = merge_labels(base_labels, spec_labels, meta_labels)
+        elif is_disabled:
+            updated_labels = merge_labels(base_labels, spec_labels, ("configured",))
+        elif spec_labels:
+            updated_labels = merge_labels(base_labels, spec_labels)
+        else:
+            updated_labels = base_labels
+
+        updated_status = NodeStatus.OFFLINE if is_disabled else manifest.status
+        updated_warnings = manifest.warnings
+        if is_disabled:
+            disabled_warn = sanitize_warning(
+                f"Configured node {node_spec.name!r} is disabled in spec"
+            )
+            if disabled_warn not in updated_warnings:
+                updated_warnings = (*updated_warnings, disabled_warn)
+
+        if (
+            updated_status is manifest.status
+            and updated_labels == manifest.labels
+            and updated_warnings == manifest.warnings
+        ):
+            enforced.append(manifest)
+        else:
+            enforced.append(
+                replace(
+                    manifest,
+                    status=updated_status,
+                    labels=updated_labels,
+                    warnings=updated_warnings,
+                )
+            )
+    return enforced
 
 
 def _merge_node_manifests(
@@ -449,32 +613,14 @@ def _merge_node_manifests(
 
     for node_spec in spec.nodes:
         existing = by_id.get(node_spec.name)
-        is_remote = node_spec.endpoint is not None or node_spec.ssh_host is not None
+        is_remote = _is_configured_remote_node(node_spec)
         if existing is None or is_remote or node_spec.backend is not existing.backend:
             by_id[node_spec.name] = _manifest_from_node_spec(node_spec)
-            continue
-
-        if node_spec.labels or not node_spec.enabled:
-            updated_labels = merge_labels(existing.labels, node_spec.labels)
-            updated_status = existing.status if node_spec.enabled else NodeStatus.OFFLINE
-            updated_warnings = existing.warnings
-            if not node_spec.enabled:
-                disabled_warn = sanitize_warning(
-                    f"Configured node {node_spec.name!r} is disabled in spec"
-                )
-                if disabled_warn not in updated_warnings:
-                    updated_warnings = (*updated_warnings, disabled_warn)
-            by_id[node_spec.name] = replace(
-                existing,
-                status=updated_status,
-                labels=updated_labels,
-                warnings=updated_warnings,
-            )
 
     for extra in extra_nodes:
         by_id[extra.node_id] = extra
 
-    return list(by_id.values())
+    return _apply_spec_node_policies(spec, list(by_id.values()))
 
 
 def collect_node_manifests(
@@ -509,14 +655,20 @@ def _route_requirements_for_device(dev: DeviceSpec) -> RouteRequirements:
 def _fallback_node_for_teardown(
     dev: DeviceSpec,
     nodes: Sequence[NodeCapabilityManifest],
+    *,
+    disabled_node_ids: Collection[str] = (),
 ) -> tuple[str, BackendKind] | None:
+    eligible_nodes = [n for n in nodes if n.node_id not in disabled_node_ids]
     if dev.backend is not None:
-        for node in nodes:
+        for node in eligible_nodes:
             if node.backend is dev.backend:
                 return node.node_id, node.backend
-        return f"local-{dev.backend.value}", dev.backend
-    if nodes:
-        first = nodes[0]
+        synth_id = f"local-{dev.backend.value}"
+        if synth_id in disabled_node_ids:
+            return None
+        return synth_id, dev.backend
+    if eligible_nodes:
+        first = eligible_nodes[0]
         return first.node_id, first.backend
     return None
 
@@ -646,15 +798,161 @@ def _ensure_unique_route_provenance(
     return decision
 
 
+def _is_node_bound_to_local_driver(
+    node: NodeCapabilityManifest,
+    driver: SimboxDriver,
+) -> bool:
+    """Return True when ``node`` targets the locally registered ``driver``."""
+    labels_lower = {lbl.strip().lower() for lbl in node.labels}
+    if "remote" in labels_lower:
+        return False
+    if "local" in labels_lower or node.node_id.startswith("local-"):
+        return True
+    try:
+        driver_node_id = getattr(driver, "node_id", None)
+    except (SimboxError, OSError, ValueError, RuntimeError, AttributeError):
+        driver_node_id = None
+    return isinstance(driver_node_id, str) and driver_node_id == node.node_id
+
+
+def _node_pairing_rejection_reason(
+    node: NodeCapabilityManifest,
+    registry: DriverRegistry | None,
+) -> str | None:
+    """Return a rejection reason if ``registry`` proves ``node`` cannot execute ``pair_devices``."""
+    if registry is None or not registry.has(node.backend):
+        return None
+    driver = registry.get(node.backend)
+    if not _is_node_bound_to_local_driver(node, driver):
+        return None
+    if callable(getattr(driver, "pair_devices", None)):
+        return None
+    return (
+        f"driver {type(driver).__name__} for backend '{node.backend.value}' on node "
+        f"'{node.node_id}' does not support device pairing (pair_devices)"
+    )
+
+
+def _select_common_node_for_pair(
+    router: PolicyRouter,
+    nodes: Sequence[NodeCapabilityManifest],
+    watch_dev: DeviceSpec,
+    phone_dev: DeviceSpec,
+    *,
+    registry: DriverRegistry | None = None,
+) -> tuple[int, NodeCapabilityManifest]:
+    """Select the highest-ranked common eligible node satisfying both devices in a pair."""
+    if (
+        watch_dev.backend is not None
+        and phone_dev.backend is not None
+        and watch_dev.backend is not phone_dev.backend
+    ):
+        raise FabricError(
+            f"Paired devices {watch_dev.name!r} (backend={watch_dev.backend.value}) and "
+            f"{phone_dev.name!r} (backend={phone_dev.backend.value}) must be placed on the "
+            "same node and backend",
+            hint=(
+                "Pin both paired devices to the same backend/node or adjust routing constraints."
+            ),
+        )
+
+    watch_req = _route_requirements_for_device(watch_dev)
+    phone_req = _route_requirements_for_device(phone_dev)
+
+    common_candidates: list[tuple[int, str, int, NodeCapabilityManifest]] = []
+    pairing_rejected: list[tuple[str, str]] = []
+    for idx, node in enumerate(nodes):
+        watch_ok, watch_score, _ = router.evaluate_node(node, watch_req)
+        if not watch_ok:
+            continue
+        phone_ok, phone_score, _ = router.evaluate_node(node, phone_req)
+        if not phone_ok:
+            continue
+        pair_reject_reason = _node_pairing_rejection_reason(node, registry)
+        if pair_reject_reason is not None:
+            pairing_rejected.append((node.node_id, pair_reject_reason))
+            continue
+        common_candidates.append((-(watch_score + phone_score), node.node_id, idx, node))
+
+    if common_candidates:
+        common_candidates.sort(key=lambda item: (item[0], item[1], item[2]))
+        _, _, winner_idx, winner_node = common_candidates[0]
+        return winner_idx, winner_node
+
+    if pairing_rejected:
+        details = "; ".join(f"{node_id}: {reason}" for node_id, reason in pairing_rejected)
+        raise FabricError(
+            f"Paired devices {watch_dev.name!r} and {phone_dev.name!r} cannot be placed: "
+            f"no common eligible node supports device pairing (pair_devices) ({details})",
+            hint=(
+                "Use a backend driver that implements pair_devices() or remove "
+                "paired_with from simbox.toml."
+            ),
+        )
+
+    # Surface the exact policy/capability error if either device has no eligible node at all.
+    watch_solo = router.select_node(nodes, watch_req)
+    phone_solo = router.select_node(nodes, phone_req)
+    raise FabricError(
+        f"Paired devices {watch_dev.name!r} and {phone_dev.name!r} must be placed on the "
+        "same node and backend, but no common eligible node satisfies both devices "
+        f"({watch_dev.name!r} matched {watch_solo.selected_node.node_id}/"
+        f"{watch_solo.selected_node.backend.value}; {phone_dev.name!r} matched "
+        f"{phone_solo.selected_node.node_id}/{phone_solo.selected_node.backend.value})",
+        hint=(
+            "Ensure at least one ready node supports both paired devices' platforms and "
+            "runtimes, or adjust routing constraints in simbox.toml."
+        ),
+    )
+
+
+def _route_paired_device_on_node(
+    router: PolicyRouter,
+    nodes: Sequence[NodeCapabilityManifest],
+    *,
+    winner_idx: int,
+    winner_node: NodeCapabilityManifest,
+    req: RouteRequirements,
+    partner_req: RouteRequirements,
+    partner_name: str,
+    registry: DriverRegistry | None = None,
+) -> RouteDecision:
+    decision = router.select_node((winner_node,), req)
+    rejected: list[tuple[str, str]] = []
+    for idx, node in enumerate(nodes):
+        if idx == winner_idx:
+            continue
+        eligible, _score, reasons = router.evaluate_node(node, req)
+        if not eligible:
+            rejected.append((node.node_id, reasons[0] if reasons else "ineligible"))
+            continue
+        partner_ok, _partner_score, _partner_reasons = router.evaluate_node(node, partner_req)
+        if not partner_ok:
+            rejected.append(
+                (
+                    node.node_id,
+                    f"node '{node.node_id}' does not satisfy paired companion '{partner_name}'",
+                )
+            )
+            continue
+        pair_reject_reason = _node_pairing_rejection_reason(node, registry)
+        if pair_reject_reason is not None:
+            rejected.append((node.node_id, pair_reject_reason))
+    return replace(decision, rejected_nodes=tuple(rejected))
+
+
 def plan_topology(
     spec: SimboxProjectSpec,
     *,
     nodes: Sequence[NodeCapabilityManifest],
     action: str = "up",
+    registry: DriverRegistry | None = None,
 ) -> TopologyPlan:
     """Build a declarative :class:`TopologyPlan` for ``action`` (``"up"`` or ``"down"``)."""
     clean_spec = _validate_spec_arg(spec)
-    clean_nodes = _validate_nodes_arg(nodes, field_name="nodes")
+    validated_nodes = _validate_nodes_arg(nodes, field_name="nodes")
+    clean_nodes = tuple(_apply_spec_node_policies(clean_spec, validated_nodes))
+    clean_registry = _validate_registry_arg(registry) if registry is not None else None
     if not isinstance(action, str) or action not in _VALID_PLAN_ACTIONS:
         raise FabricError(
             f"Unsupported topology action {action!r}",
@@ -668,12 +966,68 @@ def plan_topology(
     routes: list[RouteDecision] = []
 
     if action == "up":
+        validated_pairs = _resolve_validated_pairs(clean_spec)
+        pair_info_by_device: dict[str, tuple[DeviceSpec, DeviceSpec, str]] = {}
+        for watch_dev, phone_dev in validated_pairs:
+            pair_info_by_device[watch_dev.name] = (watch_dev, phone_dev, phone_dev.name)
+            pair_info_by_device[phone_dev.name] = (watch_dev, phone_dev, watch_dev.name)
+
+        pair_node_by_device: dict[str, tuple[int, NodeCapabilityManifest]] = {}
         routed_by_device: dict[str, RouteDecision] = {}
         seen_provenance_payloads: set[str] = set()
         for dev in clean_spec.devices:
             req = _route_requirements_for_device(dev)
+            kvm_rejections = [
+                (node.node_id, reason)
+                for node in clean_nodes
+                if (reason := _kvm_profile_rejection_reason(dev, node)) is not None
+            ]
+            if kvm_rejections:
+                kvm_excluded = tuple(nid for nid, _ in kvm_rejections)
+                req = replace(
+                    req,
+                    exclude_nodes=tuple(dict.fromkeys((*req.exclude_nodes, *kvm_excluded))),
+                )
+            pair_info = pair_info_by_device.get(dev.name)
+            if pair_info is not None:
+                watch_dev, phone_dev, partner_name = pair_info
+                chosen = pair_node_by_device.get(dev.name)
+                if chosen is None:
+                    chosen = _select_common_node_for_pair(
+                        router,
+                        clean_nodes,
+                        watch_dev,
+                        phone_dev,
+                        registry=clean_registry,
+                    )
+                    pair_node_by_device[watch_dev.name] = chosen
+                    pair_node_by_device[phone_dev.name] = chosen
+                winner_idx, winner_node = chosen
+                partner_dev = phone_dev if dev.name == watch_dev.name else watch_dev
+                raw_decision = _route_paired_device_on_node(
+                    router,
+                    clean_nodes,
+                    winner_idx=winner_idx,
+                    winner_node=winner_node,
+                    req=req,
+                    partner_req=_route_requirements_for_device(partner_dev),
+                    partner_name=partner_name,
+                    registry=clean_registry,
+                )
+            else:
+                try:
+                    raw_decision = router.select_node(clean_nodes, req)
+                except FabricError as exc:
+                    if kvm_rejections and not isinstance(exc, PolicyViolationError):
+                        details = "; ".join(reason for _, reason in kvm_rejections)
+                        raise FabricError(
+                            f"{exc.message} (KVM profile constraints: {details})",
+                            hint=exc.hint,
+                        ) from exc
+                    raise
+
             decision = _ensure_unique_route_provenance(
-                router.select_node(clean_nodes, req),
+                raw_decision,
                 seen_provenance_payloads,
             )
             routes.append(decision)
@@ -707,6 +1061,7 @@ def plan_topology(
                 )
             )
     else:
+        disabled_node_ids = _configured_disabled_node_ids(clean_spec)
         for dev in reversed(clean_spec.devices):
             req = _route_requirements_for_device(dev)
             try:
@@ -714,7 +1069,11 @@ def plan_topology(
             except PolicyViolationError:
                 raise
             except FabricError:
-                fallback = _fallback_node_for_teardown(dev, clean_nodes)
+                fallback = _fallback_node_for_teardown(
+                    dev,
+                    clean_nodes,
+                    disabled_node_ids=disabled_node_ids,
+                )
                 if fallback is None:
                     raise
                 node_id, backend = fallback
@@ -1135,6 +1494,23 @@ def load_topology_state(paths: SimboxPaths) -> dict[str, Any]:
 def _write_topology_state_unlocked(paths: SimboxPaths, payload: dict[str, Any]) -> None:
     """Persist ``topology-state.json`` atomically while ``_topology_state_lock`` is held."""
     state_path = _topology_state_path(paths)
+    try:
+        serialized = json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n"
+        serialized_size = len(serialized.encode("utf-8"))
+    except (ValueError, TypeError) as exc:
+        raise FabricError(
+            f"Failed to serialize topology state for {state_path}: {exc}",
+            hint="Check topology state payload for non-JSON or non-finite values.",
+        ) from exc
+    if serialized_size > MAX_TOPOLOGY_STATE_BYTES:
+        raise FabricError(
+            f"Serialized topology state ({serialized_size} bytes) exceeds maximum size of "
+            f"{MAX_TOPOLOGY_STATE_BYTES} bytes: {state_path}",
+            hint=(
+                "Prune or remove stale project entries from topology-state.json "
+                "(e.g. via 'simbox down') before retrying."
+            ),
+        )
     try:
         atomic_write_json(state_path, payload, mode=0o600)
     except (OSError, ValueError, TypeError) as exc:
@@ -1595,123 +1971,153 @@ def _rollback_and_persist_apply_state(
     record_errors: bool,
 ) -> None:
     """Run best-effort rollback, non-duplicating provenance append, and degraded state save."""
-    if rollback_on_error and rollback_targets:
-        for dev_name, stop_target_id, backend, node_id in reversed(rollback_targets):
-            target_key = _make_device_record_key(dev_name, node_id, backend.value, stop_target_id)
-            if target_key in rolled_back_keys or target_key in failed_rollback_keys:
-                continue
-            try:
-                rb_driver, _ = bound_local_drivers[(node_id, backend)]
-                rb_res = rb_driver.stop_device(stop_target_id, dry_run=False)
-            except (SimboxError, OSError) as exc:
-                if record_errors:
-                    rb_err = _sanitize_error_message(
-                        f"Rollback stop-device failed for {dev_name!r} on {node_id}: {exc}"
-                    )
-                    results.append(
-                        DriverActionResult(
-                            ok=False,
-                            backend=backend,
-                            node_id=node_id,
-                            action="rollback-stop",
-                            device=dev_name,
-                            detail=rb_err,
-                            data={"rollback": True, "error_type": type(exc).__name__},
+    rollback_keys = {
+        _make_device_record_key(dev_name, node_id, backend.value, stop_target_id)
+        for dev_name, stop_target_id, backend, node_id in rollback_targets
+    }
+    interrupted = False
+    try:
+        if rollback_on_error and rollback_targets:
+            for dev_name, stop_target_id, backend, node_id in reversed(rollback_targets):
+                target_key = _make_device_record_key(
+                    dev_name, node_id, backend.value, stop_target_id
+                )
+                if target_key in rolled_back_keys or target_key in failed_rollback_keys:
+                    continue
+                try:
+                    rb_driver, _ = bound_local_drivers[(node_id, backend)]
+                    rb_res = rb_driver.stop_device(stop_target_id, dry_run=False)
+                except (SimboxError, OSError) as exc:
+                    if record_errors:
+                        rb_err = _sanitize_error_message(
+                            f"Rollback stop-device failed for {dev_name!r} on {node_id}: {exc}"
                         )
-                    )
-                    errors.append(rb_err)
-                failed_rollback_keys.add(target_key)
-                continue
-            except Exception:
-                if record_errors:
+                        results.append(
+                            DriverActionResult(
+                                ok=False,
+                                backend=backend,
+                                node_id=node_id,
+                                action="rollback-stop",
+                                device=dev_name,
+                                detail=rb_err,
+                                data={"rollback": True, "error_type": type(exc).__name__},
+                            )
+                        )
+                        errors.append(rb_err)
+                    failed_rollback_keys.add(target_key)
+                    continue
+                except Exception:
+                    if record_errors:
+                        interrupted = True
+                        failed_rollback_keys.add(target_key)
+                        raise
+                    failed_rollback_keys.add(target_key)
+                    continue
+                except BaseException:
+                    interrupted = True
+                    failed_rollback_keys.add(target_key)
                     raise
-                failed_rollback_keys.add(target_key)
-                continue
 
-            if record_errors:
-                results.append(rb_res)
-            rb_mismatch = _node_id_mismatch_error(
-                rb_res,
-                expected_node_id=node_id,
-                action="rollback-stop",
-                device=dev_name,
-            )
-            if rb_mismatch is not None:
                 if record_errors:
-                    errors.append(rb_mismatch)
-                failed_rollback_keys.add(target_key)
-            elif rb_res.ok:
-                rolled_back_keys.add(target_key)
-                active_devices_state.pop(target_key, None)
-                prior_owned_devices.pop(target_key, None)
-            else:
-                if record_errors:
-                    errors.append(
-                        _sanitize_error_message(
-                            f"Rollback stop-device failed for {dev_name!r} on {node_id}: "
-                            f"{rb_res.detail or 'driver reported failure'}"
+                    results.append(rb_res)
+                rb_mismatch = _node_id_mismatch_error(
+                    rb_res,
+                    expected_node_id=node_id,
+                    action="rollback-stop",
+                    device=dev_name,
+                )
+                if rb_mismatch is not None:
+                    if record_errors:
+                        errors.append(rb_mismatch)
+                    failed_rollback_keys.add(target_key)
+                elif rb_res.ok:
+                    rolled_back_keys.add(target_key)
+                    active_devices_state.pop(target_key, None)
+                    prior_owned_devices.pop(target_key, None)
+                else:
+                    if record_errors:
+                        errors.append(
+                            _sanitize_error_message(
+                                f"Rollback stop-device failed for {dev_name!r} on {node_id}: "
+                                f"{rb_res.detail or 'driver reported failure'}"
+                            )
                         )
-                    )
-                failed_rollback_keys.add(target_key)
-
-    remaining_from_this_run: dict[_DeviceRecordKey, dict[str, Any]] = {}
-    if not rollback_on_error:
-        remaining_from_this_run = dict(active_devices_state)
-    elif failed_rollback_keys:
-        for key in failed_rollback_keys:
-            if key in active_devices_state:
-                remaining_from_this_run[key] = active_devices_state[key]
-
-    if remaining_from_this_run and record_provenance and clean_spec.policy.require_provenance_audit:
-        remaining_device_names = {rec["device_name"] for rec in remaining_from_this_run.values()}
-        _append_unwritten_provenance(
-            paths=clean_paths,
-            executed_routes_by_device=executed_routes_by_device,
-            target_devices=remaining_device_names,
-            appended_provenance_devices=appended_provenance_devices,
-            errors=errors,
-            record_errors=record_errors,
-        )
-
-    prior_changed = set(prior_owned_devices.keys()) != prior_owned_initial_keys
-    if state_loaded and (remaining_from_this_run or prior_changed or state_publication_attempted):
-        merged_remaining = dict(prior_owned_devices)
-        merged_remaining.update(remaining_from_this_run)
-        now_ts = utc_now_iso()
-        degraded_projects = dict(existing_projects)
-        if merged_remaining:
-            if (
-                not remaining_from_this_run
-                and not prior_changed
-                and clean_spec.project_name in existing_projects
-            ):
-                degraded_projects[clean_spec.project_name] = existing_projects[
-                    clean_spec.project_name
-                ]
-            else:
-                degraded_projects[clean_spec.project_name] = {
-                    "project_name": clean_spec.project_name,
-                    "source_path": clean_spec.source_path,
-                    "status": "degraded",
-                    "updated_at": now_ts,
-                    "devices": list(merged_remaining.values()),
-                }
+                    failed_rollback_keys.add(target_key)
+    finally:
+        remaining_from_this_run: dict[_DeviceRecordKey, dict[str, Any]] = {}
+        if not rollback_on_error:
+            remaining_from_this_run = dict(active_devices_state)
         else:
-            degraded_projects.pop(clean_spec.project_name, None)
+            unconfirmed_keys = failed_rollback_keys | (rollback_keys - rolled_back_keys)
+            for key in unconfirmed_keys:
+                if key in active_devices_state:
+                    remaining_from_this_run[key] = active_devices_state[key]
 
-        degraded_payload: dict[str, Any] = {
-            "schema_version": TOPOLOGY_STATE_SCHEMA_VERSION,
-            "updated_at": now_ts,
-            "projects": degraded_projects,
-        }
+        effective_record_errors = record_errors and not interrupted
+        provenance_interrupted = False
         try:
-            _write_topology_state_unlocked(clean_paths, degraded_payload)
-        except (FabricError, OSError) as exc:
-            if record_errors:
-                errors.append(_sanitize_error_message(str(exc)))
-        except Exception:
-            if record_errors:
-                raise
+            if (
+                remaining_from_this_run
+                and record_provenance
+                and clean_spec.policy.require_provenance_audit
+            ):
+                remaining_device_names = {
+                    rec["device_name"] for rec in remaining_from_this_run.values()
+                }
+                _append_unwritten_provenance(
+                    paths=clean_paths,
+                    executed_routes_by_device=executed_routes_by_device,
+                    target_devices=remaining_device_names,
+                    appended_provenance_devices=appended_provenance_devices,
+                    errors=errors,
+                    record_errors=effective_record_errors,
+                )
+        except BaseException:
+            provenance_interrupted = True
+            raise
+        finally:
+            persist_record_errors = effective_record_errors and not provenance_interrupted
+            prior_changed = set(prior_owned_devices.keys()) != prior_owned_initial_keys
+            if state_loaded and (
+                remaining_from_this_run or prior_changed or state_publication_attempted
+            ):
+                merged_remaining = dict(prior_owned_devices)
+                merged_remaining.update(remaining_from_this_run)
+                now_ts = utc_now_iso()
+                degraded_projects = dict(existing_projects)
+                if merged_remaining:
+                    if (
+                        not remaining_from_this_run
+                        and not prior_changed
+                        and clean_spec.project_name in existing_projects
+                    ):
+                        degraded_projects[clean_spec.project_name] = existing_projects[
+                            clean_spec.project_name
+                        ]
+                    else:
+                        degraded_projects[clean_spec.project_name] = {
+                            "project_name": clean_spec.project_name,
+                            "source_path": clean_spec.source_path,
+                            "status": "degraded",
+                            "updated_at": now_ts,
+                            "devices": list(merged_remaining.values()),
+                        }
+                else:
+                    degraded_projects.pop(clean_spec.project_name, None)
+
+                degraded_payload: dict[str, Any] = {
+                    "schema_version": TOPOLOGY_STATE_SCHEMA_VERSION,
+                    "updated_at": now_ts,
+                    "projects": degraded_projects,
+                }
+                try:
+                    _write_topology_state_unlocked(clean_paths, degraded_payload)
+                except (FabricError, OSError) as exc:
+                    if persist_record_errors:
+                        errors.append(_sanitize_error_message(str(exc)))
+                except Exception:
+                    if persist_record_errors:
+                        raise
 
 
 def _init_driver_last_boot_transition(driver: Any, resolved_id: str) -> None:
@@ -1820,14 +2226,21 @@ class _BootProvisionalTracker:
         other_owners_by_id: Mapping[tuple[str, str, str], str],
         prior_owned_devices: dict[_DeviceRecordKey, dict[str, Any]],
         clear_if_unknown: bool,
+        created_by_ensure: bool = False,
     ) -> None:
         transition = getattr(driver, "last_boot_transition", None)
         if isinstance(transition, dict):
             did_transition = transition.get("did_transition")
+            attempted = transition.get("attempted") is True
             if did_transition is False:
-                self.remove_rollback()
-                self.remove_active()
-                return
+                if (created_by_ensure or transition.get("prior_state") == "absent") and attempted:
+                    # A newly created simulator has no external owner; retain provisional
+                    # rollback/degraded tracking on uncertain/timed-out/interrupted boot.
+                    did_transition = True
+                else:
+                    self.remove_rollback()
+                    self.remove_active()
+                    return
             if did_transition is True:
                 trans_id = _resolve_transition_device_id(transition, resolved_id)
                 if transition.get("cleanup_succeeded") is True:
@@ -2031,6 +2444,7 @@ def _execute_apply_boot_step(
     )
 
     _init_driver_last_boot_transition(driver, resolved_id)
+    created_by_ensure = ensure_res.data.get("created") is True
 
     boot_res: DriverActionResult | None = None
     post_boot_finalized = False
@@ -2049,6 +2463,7 @@ def _execute_apply_boot_step(
                 other_owners_by_id=other_owners_by_id,
                 prior_owned_devices=prior_owned_devices,
                 clear_if_unknown=True,
+                created_by_ensure=created_by_ensure,
             )
             err_msg = _sanitize_error_message(
                 f"boot-device failed for {dev.name!r} on {act.node_id}: {exc}"
@@ -2074,6 +2489,7 @@ def _execute_apply_boot_step(
                 other_owners_by_id=other_owners_by_id,
                 prior_owned_devices=prior_owned_devices,
                 clear_if_unknown=False,
+                created_by_ensure=created_by_ensure,
             )
             raise
 
@@ -2421,9 +2837,11 @@ def apply_topology(
             clean_spec, local_manifests
         )
     else:
-        active_nodes = _validate_nodes_arg(nodes, field_name="nodes")
+        active_nodes = _apply_spec_node_policies(
+            clean_spec, _validate_nodes_arg(nodes, field_name="nodes")
+        )
 
-    plan = plan_topology(clean_spec, nodes=active_nodes, action="up")
+    plan = plan_topology(clean_spec, nodes=active_nodes, action="up", registry=active_registry)
     if dry_run:
         return TopologyApplyResult(
             ok=True,
@@ -2435,6 +2853,8 @@ def apply_topology(
     if local_manifests is None:
         local_manifests = _probe_registry_parallel(active_registry)
     bound_local_drivers = _build_bound_local_drivers(active_registry, local_manifests)
+    configured_remotes = _configured_remote_node_ids(clean_spec)
+    configured_disabled = _configured_disabled_node_ids(clean_spec)
 
     device_map = {dev.name: dev for dev in clean_spec.devices}
     route_by_device: dict[str, RouteDecision] = {
@@ -2458,6 +2878,9 @@ def apply_topology(
             action=act.action,
             device_name=act.device_name,
             selected_node=selected_node,
+            device=device_map.get(act.device_name),
+            configured_remote_node_ids=configured_remotes,
+            configured_disabled_node_ids=configured_disabled,
         )
         if act.action == "pair" and not callable(getattr(driver, "pair_devices", None)):
             raise FabricError(
@@ -2484,6 +2907,7 @@ def apply_topology(
     prior_owned_initial_keys: set[_DeviceRecordKey] = set()
     state_loaded = False
     state_publication_attempted = False
+    rollback_started = False
 
     fabric_dir = _fabric_dir(clean_paths)
     lock_cm = _topology_state_lock(fabric_dir)
@@ -2614,6 +3038,7 @@ def apply_topology(
                 errors.append(_sanitize_error_message(str(exc)))
 
         if errors:
+            rollback_started = True
             _rollback_and_persist_apply_state(
                 clean_spec=clean_spec,
                 clean_paths=clean_paths,
@@ -2636,27 +3061,28 @@ def apply_topology(
                 record_errors=True,
             )
     except BaseException:
-        _rollback_and_persist_apply_state(
-            clean_spec=clean_spec,
-            clean_paths=clean_paths,
-            bound_local_drivers=bound_local_drivers,
-            rollback_on_error=rollback_on_error,
-            record_provenance=record_provenance,
-            rollback_targets=rollback_targets,
-            rolled_back_keys=rolled_back_keys,
-            failed_rollback_keys=failed_rollback_keys,
-            active_devices_state=active_devices_state,
-            prior_owned_devices=prior_owned_devices,
-            prior_owned_initial_keys=prior_owned_initial_keys,
-            existing_projects=existing_projects,
-            executed_routes_by_device=executed_routes_by_device,
-            appended_provenance_devices=appended_provenance_devices,
-            results=results,
-            errors=errors,
-            state_loaded=state_loaded,
-            state_publication_attempted=state_publication_attempted,
-            record_errors=False,
-        )
+        if not rollback_started:
+            _rollback_and_persist_apply_state(
+                clean_spec=clean_spec,
+                clean_paths=clean_paths,
+                bound_local_drivers=bound_local_drivers,
+                rollback_on_error=rollback_on_error,
+                record_provenance=record_provenance,
+                rollback_targets=rollback_targets,
+                rolled_back_keys=rolled_back_keys,
+                failed_rollback_keys=failed_rollback_keys,
+                active_devices_state=active_devices_state,
+                prior_owned_devices=prior_owned_devices,
+                prior_owned_initial_keys=prior_owned_initial_keys,
+                existing_projects=existing_projects,
+                executed_routes_by_device=executed_routes_by_device,
+                appended_provenance_devices=appended_provenance_devices,
+                results=results,
+                errors=errors,
+                state_loaded=state_loaded,
+                state_publication_attempted=state_publication_attempted,
+                record_errors=False,
+            )
         raise
     finally:
         lock_cm.__exit__(None, None, None)
@@ -2686,9 +3112,7 @@ def _plan_teardown_from_state(
     owned_devices: list[dict[str, Any]] = (
         list(project_entry.get("devices", [])) if isinstance(project_entry, dict) else []
     )
-    owned_names = {entry["device_name"] for entry in owned_devices}
 
-    # Refuse teardown if any spec device is owned by another project.
     other_project_owners: dict[str, str] = {}
     other_project_identities: dict[tuple[str, str, str], str] = {}
     for other_proj, other_entry in projects.items():
@@ -2706,17 +3130,16 @@ def _plan_teardown_from_state(
                 )
             ] = other_proj
 
-    for dev in spec.devices:
-        norm_dev_name = _normalize_physical_id(dev.name)
-        if dev.name not in owned_names and norm_dev_name in other_project_owners:
-            owner = other_project_owners[norm_dev_name]
-            raise FabricError(
-                f"Refusing teardown for project {spec.project_name!r}: device {dev.name!r} "
-                f"is owned by project {owner!r}",
-                hint=f"Run teardown using the spec for project {owner!r} instead.",
-            )
-
     if not owned_devices:
+        for dev in spec.devices:
+            norm_dev_name = _normalize_physical_id(dev.name)
+            if norm_dev_name in other_project_owners:
+                owner = other_project_owners[norm_dev_name]
+                raise FabricError(
+                    f"Refusing teardown for project {spec.project_name!r}: device {dev.name!r} "
+                    f"is owned by project {owner!r}",
+                    hint=f"Run teardown using the spec for project {owner!r} instead.",
+                )
         if spec.devices:
             raise FabricError(
                 f"Refusing teardown for project {spec.project_name!r}: no persisted active "
@@ -2760,6 +3183,8 @@ def _plan_teardown_from_state(
             action="stop",
             device_name=dev_name,
             selected_node=selected_supplied,
+            configured_remote_node_ids=_configured_remote_node_ids(spec),
+            configured_disabled_node_ids=_configured_disabled_node_ids(spec),
         )
 
         actions.append(
@@ -2807,7 +3232,11 @@ def teardown_topology(
         if registry is not None
         else build_default_registry(clean_paths)
     )
-    validated_nodes = _validate_nodes_arg(nodes, field_name="nodes") if nodes is not None else None
+    validated_nodes = (
+        tuple(_apply_spec_node_policies(clean_spec, _validate_nodes_arg(nodes, field_name="nodes")))
+        if nodes is not None
+        else None
+    )
 
     local_manifests = _probe_registry_parallel(active_registry)
     bound_local_drivers = _build_bound_local_drivers(active_registry, local_manifests)

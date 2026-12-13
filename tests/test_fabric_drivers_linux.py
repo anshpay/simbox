@@ -7,7 +7,7 @@ import errno
 import json
 import linecache
 import os
-import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -38,6 +38,7 @@ from simbox.fabric.models import (
     HardwareProvenance,
     NodeCapabilityManifest,
     NodeStatus,
+    RouteRequirements,
     SimboxProjectSpec,
     StepKind,
 )
@@ -48,7 +49,8 @@ from simbox.fabric.protocol import (
     host_cpu_cores,
     host_memory_gb,
 )
-from simbox.fabric.topology import apply_topology
+from simbox.fabric.router import PolicyRouter
+from simbox.fabric.topology import apply_topology, plan_topology
 from simbox.native.client import NativeSimulatorClient
 from simbox.native.models import (
     NativeBootResult,
@@ -62,6 +64,7 @@ from simbox.native.models import (
 )
 from simbox.paths import SimboxPaths
 from simbox.qmp import QmpClient
+from simbox.turbo.client import NativeTurboClient
 from simbox.turbo.freeze import FrozenDeviceRecord
 from simbox.vm import VmManager, VmRecord, VmWakeResult, register_vm
 
@@ -86,6 +89,7 @@ def _make_x86sim_device(
     *,
     os_version: str = "27.2",
     home: bool | None = None,
+    hung: bool = False,
 ) -> X86SimDevice:
     return X86SimDevice(
         id="DEV-001",
@@ -95,8 +99,8 @@ def _make_x86sim_device(
         installed=True,
         state=state,
         home=(state == "running") if home is None else home,
-        responsive=state == "running",
-        hung=False,
+        responsive=state == "running" and not hung,
+        hung=hung,
         memory_mb=1200.0,
         gpu_memory_mb=256.0,
         cpu_pct=1.2,
@@ -1479,6 +1483,384 @@ class TestLinuxX86SimDriver:
         assert "device not running" in res.detail
         assert res.data["error_type"] == "IphoneBridgeError"
 
+    def test_boot_device_post_thaw_unready_and_hung_preserves_transition(
+        self, tmp_path: Path
+    ) -> None:
+        """Thawing verifies running + not hung + home=True and preserves transition on failure."""
+        frozen_rec = FrozenDeviceRecord(
+            device="iphone-1",
+            method="sigstop",
+            frozen_at="2026-01-01T00:00:00+00:00",
+            cgroup_freeze_file=None,
+            pids=((1234, 99),),
+        )
+        live_thaw_res = {
+            "device": "iphone-1",
+            "method": "sigstop",
+            "recorded_pids": 1,
+            "resumed_processes": 1,
+            "wake_ms": 8.0,
+        }
+
+        # 1. Thawed simulator running but hung=True -> fails closed & preserves did_transition=True.
+        mock_client_hung = MagicMock()
+        mock_client_hung.list_devices.return_value = [
+            _make_x86sim_device("iphone-1", state="running", home=True, hung=True)
+        ]
+        mock_turbo_hung = MagicMock()
+        mock_turbo_hung.list_frozen_devices.return_value = [frozen_rec]
+        mock_turbo_hung.thaw_device.return_value = dict(live_thaw_res)
+
+        driver_hung = LinuxX86SimDriver(
+            paths=_make_paths(tmp_path),
+            client=mock_client_hung,
+            turbo_client=mock_turbo_hung,
+        )
+        res_hung = driver_hung.boot_device("iphone-1")
+        assert res_hung.ok is False
+        assert res_hung.data["action"] == "thawed"
+        assert res_hung.data["lifecycle_transition"] == "partial_boot"
+        assert res_hung.data["prior_state"] == "frozen"
+        assert res_hung.data["partial_boot"] is True
+        assert "hung=True" in res_hung.detail
+        assert driver_hung.last_boot_transition == {
+            "device": "iphone-1",
+            "prior_state": "frozen",
+            "did_transition": True,
+            "cleanup_attempted": False,
+            "cleanup_succeeded": None,
+        }
+        mock_client_hung.start_device.assert_not_called()
+
+        # 2. Thawed simulator running but home=False -> fails closed & keeps did_transition=True.
+        mock_client_nohome = MagicMock()
+        mock_client_nohome.list_devices.return_value = [
+            _make_x86sim_device("iphone-1", state="running", home=False, hung=False)
+        ]
+        mock_turbo_nohome = MagicMock()
+        mock_turbo_nohome.list_frozen_devices.return_value = [frozen_rec]
+        mock_turbo_nohome.thaw_device.return_value = dict(live_thaw_res)
+
+        driver_nohome = LinuxX86SimDriver(
+            paths=_make_paths(tmp_path),
+            client=mock_client_nohome,
+            turbo_client=mock_turbo_nohome,
+        )
+        res_nohome = driver_nohome.boot_device("iphone-1")
+        assert res_nohome.ok is False
+        assert res_nohome.data["action"] == "thawed"
+        assert res_nohome.data["lifecycle_transition"] == "partial_boot"
+        assert res_nohome.data["prior_state"] == "frozen"
+        assert res_nohome.data["partial_boot"] is True
+        assert "home=False" in res_nohome.detail
+        assert driver_nohome.last_boot_transition == {
+            "device": "iphone-1",
+            "prior_state": "frozen",
+            "did_transition": True,
+            "cleanup_attempted": False,
+            "cleanup_succeeded": None,
+        }
+        mock_client_nohome.start_device.assert_not_called()
+
+        # 3. Post-thaw list_devices() raising KeyboardInterrupt still preserves transition.
+        mock_client_int = MagicMock()
+        mock_client_int.list_devices.side_effect = KeyboardInterrupt("interrupted post-thaw")
+        mock_turbo_int = MagicMock()
+        mock_turbo_int.list_frozen_devices.return_value = [frozen_rec]
+        mock_turbo_int.thaw_device.return_value = dict(live_thaw_res)
+
+        driver_int = LinuxX86SimDriver(
+            paths=_make_paths(tmp_path),
+            client=mock_client_int,
+            turbo_client=mock_turbo_int,
+        )
+        with pytest.raises(KeyboardInterrupt, match="interrupted post-thaw"):
+            driver_int.boot_device("iphone-1")
+        assert driver_int.last_boot_transition == {
+            "device": "iphone-1",
+            "prior_state": "frozen",
+            "did_transition": True,
+            "cleanup_attempted": False,
+            "cleanup_succeeded": None,
+        }
+
+    def test_ensure_device_verified_runtime_build_requires_device_evidence(
+        self, tmp_path: Path
+    ) -> None:
+        """verified_runtime_build comes strictly from post-create device evidence, not preflight."""
+        two_builds_catalog = [
+            X86SimRuntime(
+                build="24B8117",
+                name="iOS 27.2",
+                version="27.2",
+                platform="ios",
+                size_gb=8.1,
+                downloaded=True,
+            ),
+            X86SimRuntime(
+                build="24B8200",
+                name="iOS 27.2",
+                version="27.2",
+                platform="ios",
+                size_gb=8.2,
+                downloaded=True,
+            ),
+        ]
+
+        # 1. Version-only device metadata with multiple builds -> verified_runtime_build=None.
+        devices_ambig: list[X86SimDevice] = []
+        mock_ambig = MagicMock()
+        mock_ambig.list_runtimes.return_value = list(two_builds_catalog)
+        mock_ambig.list_devices.side_effect = lambda: list(devices_ambig)
+        mock_ambig.create_device.side_effect = lambda name, model: (
+            devices_ambig.append(_make_x86sim_device(name, state="stopped", os_version="27.2"))
+            or {"name": name, "model": model}
+        )
+        driver_ambig = LinuxX86SimDriver(paths=_make_paths(tmp_path), client=mock_ambig)
+        res_ambig = driver_ambig.ensure_device(
+            DeviceSpec(
+                name="iphone-vonly",
+                platform="ios",
+                preset="iphone18-pro",
+                runtime="iOS 27.2",
+            )
+        )
+        assert res_ambig.ok is True
+        assert res_ambig.data["created"] is True
+        assert res_ambig.data["verified_runtime_build"] is None
+
+        # 2. Created device reports second build -> reports actual device build, not preflight.
+        devices_exact: list[X86SimDevice] = []
+        mock_exact = MagicMock()
+        mock_exact.list_runtimes.return_value = list(two_builds_catalog)
+        mock_exact.list_devices.side_effect = lambda: list(devices_exact)
+        mock_exact.create_device.side_effect = lambda name, model: (
+            devices_exact.append(
+                _make_x86sim_device(name, state="stopped", os_version="iOS 27.2 (24B8200)")
+            )
+            or {"name": name, "model": model}
+        )
+        driver_exact = LinuxX86SimDriver(paths=_make_paths(tmp_path), client=mock_exact)
+        res_exact = driver_exact.ensure_device(
+            DeviceSpec(name="iphone-b2", platform="ios", preset="iphone18-pro", runtime="iOS 27.2")
+        )
+        assert res_exact.ok is True
+        assert res_exact.data["created"] is True
+        assert res_exact.data["verified_runtime_build"] == "24B8200"
+
+    def test_ensure_device_post_create_list_failure_preserves_created_true(
+        self, tmp_path: Path
+    ) -> None:
+        """If create_device succeeds and post-create list_devices raises, preserve created=True."""
+        catalog = [
+            X86SimRuntime(
+                build="24B8117",
+                name="iOS 27.2",
+                version="27.2",
+                platform="ios",
+                size_gb=8.1,
+                downloaded=True,
+            ),
+        ]
+        mock_client = MagicMock()
+        mock_client.list_runtimes.return_value = list(catalog)
+        mock_client.list_devices.side_effect = [
+            [],
+            SubprocessError("x86sim list timed out after create"),
+        ]
+        mock_client.create_device.return_value = {
+            "name": "iphone-created",
+            "model": "iPhone 18 Pro",
+        }
+
+        driver = LinuxX86SimDriver(paths=_make_paths(tmp_path), client=mock_client)
+        res = driver.ensure_device(
+            DeviceSpec(
+                name="iphone-created",
+                platform="ios",
+                preset="iphone18-pro",
+                runtime="iOS 27.2",
+            )
+        )
+        assert res.ok is False
+        assert res.data["created"] is True
+        assert res.data["prior_state"] == "absent"
+        assert res.data["state"] == "unknown"
+        assert res.data["error_type"] == "SubprocessError"
+        assert res.data["result"] == {"name": "iphone-created", "model": "iPhone 18 Pro"}
+        mock_client.create_device.assert_called_once_with("iphone-created", "iphone18-pro")
+
+    def test_partial_sigstop_thaw_rollback_and_driver_transition_ownership(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Partial SIGCONT failure re-stops resumed PIDs; unrecovered PIDs preserve ownership."""
+        paths = _make_paths(tmp_path)
+        paths.native_freeze_dir.mkdir(parents=True, exist_ok=True)
+        fake_proc = tmp_path / "proc"
+        uid = os.geteuid()
+
+        for pid, starttime in ((10001, 1111), (10002, 2222)):
+            pid_dir = fake_proc / str(pid)
+            pid_dir.mkdir(parents=True, exist_ok=True)
+            (pid_dir / "status").write_text(
+                f"Name:\tx86sim\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n",
+                encoding="utf-8",
+            )
+            (pid_dir / "stat").write_text(
+                f"{pid} (x86sim) T " + " ".join(["0"] * 18) + f" {starttime} 0 0\n",
+                encoding="utf-8",
+            )
+
+        freeze_rec = FrozenDeviceRecord(
+            device="iphone-1",
+            method="sigstop",
+            frozen_at="2026-01-01T00:00:00+00:00",
+            cgroup_freeze_file=None,
+            pids=((10001, 1111), (10002, 2222)),
+        )
+        freeze_file = paths.native_freeze_dir / "iphone-1.json"
+        freeze_file.write_text(json.dumps(freeze_rec.to_dict()), encoding="utf-8")
+
+        fake_bin = tmp_path / "x86sim"
+        fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_bin.chmod(0o755)
+
+        monkeypatch.setattr("simbox.turbo.freeze._PROC_ROOT", fake_proc)
+
+        fd_to_pid: dict[int, int] = {}
+        opened_fds: list[int] = []
+        closed_fds: list[int] = []
+        signals_sent: list[tuple[int, int]] = []
+        next_fd = [9100]
+        real_close = os.close
+        fail_refreeze: dict[str, BaseException | None] = {"exc": None}
+
+        def fake_pidfd_open(pid: int, _flags: int = 0) -> int:
+            fd = next_fd[0]
+            next_fd[0] += 1
+            fd_to_pid[fd] = pid
+            opened_fds.append(fd)
+            fdinfo_dir = fake_proc / "self" / "fdinfo"
+            fdinfo_dir.mkdir(parents=True, exist_ok=True)
+            (fdinfo_dir / str(fd)).write_text(f"Pid:\t{pid}\n", encoding="utf-8")
+            return fd
+
+        def fake_pidfd_send_signal(fd: int, sig: int) -> None:
+            pid = fd_to_pid[fd]
+            signals_sent.append((pid, int(sig)))
+            if pid == 10002 and sig == signal.SIGCONT:
+                raise PermissionError(errno.EPERM, "cannot resume pid 2")
+            if pid == 10001 and sig == signal.SIGSTOP and fail_refreeze["exc"] is not None:
+                raise fail_refreeze["exc"]
+
+        def fake_close(fd: int) -> None:
+            if fd in fd_to_pid:
+                closed_fds.append(fd)
+                return
+            real_close(fd)
+
+        monkeypatch.setattr("os.pidfd_open", fake_pidfd_open, raising=False)
+        monkeypatch.setattr("signal.pidfd_send_signal", fake_pidfd_send_signal, raising=False)
+        monkeypatch.setattr("os.close", fake_close)
+
+        mock_client = MagicMock()
+        turbo = NativeTurboClient(binary_path=fake_bin, paths=paths)
+        driver = LinuxX86SimDriver(paths=paths, client=mock_client, turbo_client=turbo)
+
+        # 1. PID 1 resumed, PID 2 fails SIGCONT, PID 1 cleanly re-stopped -> stays frozen (noop).
+        res_clean = driver.boot_device("iphone-1")
+        assert signals_sent == [
+            (10001, int(signal.SIGCONT)),
+            (10002, int(signal.SIGCONT)),
+            (10001, int(signal.SIGSTOP)),
+        ]
+        assert set(closed_fds) == set(opened_fds)
+        assert turbo.last_thaw_left_running is False
+        assert freeze_file.is_file()
+        assert res_clean.ok is False
+        assert res_clean.data["error_type"] == "IphoneBridgeError"
+        assert res_clean.data["lifecycle_transition"] == "noop"
+        assert res_clean.data["partial_boot"] is False
+        assert res_clean.data["prior_state"] == "frozen"
+        assert driver.last_boot_transition == {
+            "device": "iphone-1",
+            "prior_state": "frozen",
+            "did_transition": False,
+            "cleanup_attempted": False,
+            "cleanup_succeeded": None,
+        }
+
+        # 2. PID 1 resumed, PID 2 fails SIGCONT, AND re-stopping PID 1 ALSO fails -> partial_boot!
+        signals_sent.clear()
+        opened_fds.clear()
+        closed_fds.clear()
+        fail_refreeze["exc"] = PermissionError(errno.EPERM, "cannot re-stop pid 1")
+
+        res_left_running = driver.boot_device("iphone-1")
+        assert signals_sent == [
+            (10001, int(signal.SIGCONT)),
+            (10002, int(signal.SIGCONT)),
+            (10001, int(signal.SIGSTOP)),
+        ]
+        assert set(closed_fds) == set(opened_fds)
+        assert turbo.last_thaw_left_running is True
+        assert res_left_running.ok is False
+        assert res_left_running.data["error_type"] == "IphoneBridgeError"
+        assert res_left_running.data["lifecycle_transition"] == "partial_boot"
+        assert res_left_running.data["partial_boot"] is True
+        assert res_left_running.data["prior_state"] == "frozen"
+        assert driver.last_boot_transition == {
+            "device": "iphone-1",
+            "prior_state": "frozen",
+            "did_transition": True,
+            "cleanup_attempted": False,
+            "cleanup_succeeded": None,
+        }
+
+        # 3. KeyboardInterrupt during rollback SIGSTOP leaves last_thaw_left_running=True.
+        signals_sent.clear()
+        opened_fds.clear()
+        closed_fds.clear()
+        fail_refreeze["exc"] = KeyboardInterrupt("interrupted during refreeze")
+
+        with pytest.raises(KeyboardInterrupt, match="interrupted during refreeze"):
+            driver.boot_device("iphone-1")
+        assert set(closed_fds) == set(opened_fds)
+        assert turbo.last_thaw_left_running is True
+        assert driver.last_boot_transition == {
+            "device": "iphone-1",
+            "prior_state": "frozen",
+            "did_transition": True,
+            "cleanup_attempted": False,
+            "cleanup_succeeded": None,
+        }
+
+        # 4. Custom/mock turbo client without last_thaw_left_running fails closed as partial_boot.
+        class _OpaqueTurboClient:
+            def list_frozen_devices(self) -> list[FrozenDeviceRecord]:
+                return [freeze_rec]
+
+            def thaw_device(self, _device: str) -> dict[str, Any]:
+                raise IphoneBridgeError("partial thaw from custom client")
+
+        opaque_driver = LinuxX86SimDriver(
+            paths=paths,
+            client=mock_client,
+            turbo_client=_OpaqueTurboClient(),  # type: ignore[arg-type]
+        )
+        res_opaque = opaque_driver.boot_device("iphone-1")
+        assert res_opaque.ok is False
+        assert res_opaque.data["lifecycle_transition"] == "partial_boot"
+        assert res_opaque.data["partial_boot"] is True
+        assert res_opaque.data["prior_state"] == "frozen"
+        assert opaque_driver.last_boot_transition == {
+            "device": "iphone-1",
+            "prior_state": "frozen",
+            "did_transition": True,
+            "cleanup_attempted": False,
+            "cleanup_succeeded": None,
+        }
+
 
 # ---------------------------------------------------------------------------
 # LinuxKvmVmDriver
@@ -1530,7 +1912,13 @@ class TestLinuxKvmVmDriver:
         assert manifest.memory_gb == 32.0
         assert manifest.supported_platforms == ("macos",)
         assert manifest.supported_platforms == LINUX_KVM_VM_SUPPORTED_PLATFORMS
-        assert manifest.supported_runtimes == ("macos26-x64", "macos27-arm64")
+        assert manifest.supported_runtimes == (
+            "macos26-x64",
+            "macos27-arm64",
+            "macOS 26.6",
+            "macOS 27.2.1 (26B131)",
+            "macos27-x64-hybrid",
+        )
         assert manifest.supported_steps == (StepKind.BOOT, StepKind.DEV_RUN)
         assert manifest.supported_steps == LINUX_KVM_VM_SUPPORTED_STEPS
         assert set(manifest.supported_steps).isdisjoint(_APPLE_ONLY_STEPS)
@@ -1582,6 +1970,147 @@ class TestLinuxKvmVmDriver:
         assert manifest.kvm_available is True
         assert manifest.supported_steps == ()
         assert any("reims-vgpu" in w for w in manifest.warnings)
+
+    def test_probe_kvm_supported_runtimes_route_version_build_and_profile_selectors(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """probe_capabilities() advertises profile version/build tokens for routing."""
+        fake_meminfo = tmp_path / "meminfo"
+        fake_meminfo.write_text("MemTotal:       33554432 kB\n", encoding="utf-8")
+        fake_kvm = tmp_path / "dev-kvm"
+        fake_kvm.write_text("", encoding="utf-8")
+
+        monkeypatch.setattr(sys, "platform", "linux")
+        monkeypatch.setattr("platform.machine", lambda: "x86_64")
+        monkeypatch.setattr("simbox.fabric.protocol._PROC_MEMINFO", fake_meminfo)
+        monkeypatch.setattr("simbox.fabric.drivers.linux_kvm_vm._DEV_KVM", fake_kvm)
+
+        # 1. Both x86_64 and aarch64 QEMU present: profile names first, deduplicated tokens.
+        monkeypatch.setattr(
+            "simbox.fabric.drivers.linux_kvm_vm.get_engine_status",
+            lambda _paths: _make_engine_status(installed=True, with_qemu=True, version="0.9.1"),
+        )
+        driver = LinuxKvmVmDriver(paths=_make_paths(tmp_path))
+        manifest = driver.probe_capabilities()
+        assert manifest.supported_runtimes == (
+            "macos26-x64",
+            "macos27-arm64",
+            "macOS 26.6",
+            "macOS 27.2.1 (26B131)",
+            "macos27-x64-hybrid",
+        )
+        assert len(manifest.supported_runtimes) == len(set(manifest.supported_runtimes))
+
+        router = PolicyRouter()
+        for selector, preset in (
+            ("macOS 26.6", "macos26-x64"),
+            ("26B131", "macos27-arm64"),
+            ("macos26-x64", "macos26-x64"),
+            ("macos27-arm64", "macos27-arm64"),
+            ("macOS 27.2.1", "macos27-arm64"),
+            ("macos27-x64-hybrid", "macos27-x64-hybrid"),
+        ):
+            decision = router.select_node(
+                [manifest],
+                RouteRequirements(step=StepKind.BOOT, platform="macos", runtime=selector),
+            )
+            assert decision.selected_node.backend is BackendKind.LINUX_KVM_VM
+            assert decision.selected_node.node_id == manifest.node_id
+
+            spec = SimboxProjectSpec(
+                project_name="kvm-runtime-routing",
+                devices=(
+                    DeviceSpec(
+                        name="macos-dev",
+                        platform="macos",
+                        preset=preset,
+                        runtime=selector,
+                    ),
+                ),
+            )
+            plan = plan_topology(spec, nodes=[manifest])
+            assert plan.actions
+            assert plan.routes
+            assert all(r.selected_node.backend is BackendKind.LINUX_KVM_VM for r in plan.routes)
+
+        # 2. Only qemu-system-x86_64 available: excludes arm64-only macos27-arm64.
+        x64_only_status = EngineStatus(
+            installed=True,
+            version="0.9.1",
+            tag="v0.9.1",
+            source="github-release",
+            engine_root=Path("/isolated/engine"),
+            reims_ctl=Path("/isolated/engine/bin/reims-ctl"),
+            qemu_x86_64=Path("/isolated/engine/qemu/bin/qemu-system-x86_64"),
+            qemu_aarch64=None,
+            tools={},
+            manifest_path=None,
+        )
+        monkeypatch.setattr(
+            "simbox.fabric.drivers.linux_kvm_vm.get_engine_status",
+            lambda _paths: x64_only_status,
+        )
+        x64_manifest = driver.probe_capabilities()
+        assert x64_manifest.supported_runtimes == (
+            "macos26-x64",
+            "macOS 26.6",
+            "macos27-x64-hybrid",
+            "macOS 27.2.1 (26B131)",
+        )
+        assert (
+            router.select_node(
+                [x64_manifest],
+                RouteRequirements(step=StepKind.BOOT, platform="macos", runtime="macOS 26.6"),
+            ).selected_node.backend
+            is BackendKind.LINUX_KVM_VM
+        )
+        assert (
+            router.select_node(
+                [x64_manifest],
+                RouteRequirements(step=StepKind.BOOT, platform="macos", runtime="26B131"),
+            ).selected_node.backend
+            is BackendKind.LINUX_KVM_VM
+        )
+        with pytest.raises(FabricError):
+            router.select_node(
+                [x64_manifest],
+                RouteRequirements(step=StepKind.BOOT, platform="macos", runtime="macos27-arm64"),
+            )
+
+        # 3. Only qemu-system-aarch64 available: advertises arm64 profile and rejects x64-only.
+        arm64_only_status = EngineStatus(
+            installed=True,
+            version="0.9.1",
+            tag="v0.9.1",
+            source="github-release",
+            engine_root=Path("/isolated/engine"),
+            reims_ctl=Path("/isolated/engine/bin/reims-ctl"),
+            qemu_x86_64=None,
+            qemu_aarch64=Path("/isolated/engine/qemu/bin/qemu-system-aarch64"),
+            tools={},
+            manifest_path=None,
+        )
+        monkeypatch.setattr(
+            "simbox.fabric.drivers.linux_kvm_vm.get_engine_status",
+            lambda _paths: arm64_only_status,
+        )
+        arm64_manifest = driver.probe_capabilities()
+        assert arm64_manifest.supported_runtimes == (
+            "macos27-arm64",
+            "macOS 27.2.1 (26B131)",
+        )
+        assert (
+            router.select_node(
+                [arm64_manifest],
+                RouteRequirements(step=StepKind.BOOT, platform="macos", runtime="26B131"),
+            ).selected_node.backend
+            is BackendKind.LINUX_KVM_VM
+        )
+        with pytest.raises(FabricError):
+            router.select_node(
+                [arm64_manifest],
+                RouteRequirements(step=StepKind.BOOT, platform="macos", runtime="macOS 26.6"),
+            )
 
     def test_ensure_device_rejects_non_macos_and_invalid_profiles(self, tmp_path: Path) -> None:
         mock_mgr = MagicMock()
@@ -2505,16 +3034,45 @@ class TestLinuxKvmVmDriver:
             "cleanup_succeeded": None,
         }
 
-        # Subcase 2: start_vm invokes reims-ctl start and fails -> partial_boot=True.
+        # Subcase 2: start_vm spawns subprocess.Popen then fails in communicate() -> partial_boot.
         fake_reims = tmp_path / "reims-ctl"
         fake_reims.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        fake_reims.chmod(0o755)
         monkeypatch.setattr("simbox.vm.find_reims_ctl", lambda _paths: fake_reims)
-        monkeypatch.setattr(
-            mgr,
-            "_run_cmd",
-            MagicMock(side_effect=VmError("reims-ctl start macos-stopped timed out")),
-        )
+
+        spawned_argvs: list[list[str]] = []
+
+        class _FakeTimeoutPopen:
+            def __init__(self, argv: list[str], **_kwargs: Any) -> None:
+                self.argv = list(argv)
+                spawned_argvs.append(self.argv)
+                self.stdout = None
+                self.stderr = None
+                self.stdin = None
+                self.returncode: int | None = None
+                self.killed = False
+
+            def communicate(self, timeout: float | None = None) -> tuple[str, str]:
+                raise subprocess.TimeoutExpired(cmd=self.argv, timeout=timeout or 1.0)
+
+            def poll(self) -> int | None:
+                return self.returncode
+
+            def kill(self) -> None:
+                self.killed = True
+                self.returncode = -9
+
+            def terminate(self) -> None:
+                self.returncode = -15
+
+            def wait(self, timeout: float | None = None) -> int:
+                del timeout
+                return self.returncode if self.returncode is not None else -9
+
+        monkeypatch.setattr(subprocess, "Popen", _FakeTimeoutPopen)
         res_mid_start = driver.boot_device("macos-stopped")
+        assert len(spawned_argvs) == 1
+        assert spawned_argvs[0][0] == str(fake_reims)
         assert mgr.last_wake_resumed is False
         assert mgr.last_wake_started is True
         assert res_mid_start.ok is False
@@ -3890,13 +4448,9 @@ class TestLinuxKvmVmDriver:
         mgr = VmManager(paths)
         driver = LinuxKvmVmDriver(paths=paths, vm_manager=mgr)
 
-        false_bin = shutil.which("false")
-        if false_bin is not None:
-            fake_reims_fail = Path(false_bin)
-        else:
-            fake_reims_fail = tmp_path / "reims-ctl-fail"
-            fake_reims_fail.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
-            fake_reims_fail.chmod(0o755)
+        fake_reims_fail = tmp_path / "reims-ctl-fail"
+        fake_reims_fail.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        fake_reims_fail.chmod(0o755)
 
         fake_kvm = tmp_path / "dev-kvm"
         fake_kvm.write_text("", encoding="utf-8")
@@ -4308,13 +4862,9 @@ class TestLinuxKvmVmDriver:
         mgr = VmManager(paths)
         driver = LinuxKvmVmDriver(paths=paths, vm_manager=mgr)
 
-        true_bin = shutil.which("true")
-        if true_bin is not None:
-            fake_reims = Path(true_bin)
-        else:
-            fake_reims = tmp_path / "reims-ctl"
-            fake_reims.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-            fake_reims.chmod(0o755)
+        fake_reims = tmp_path / "reims-ctl"
+        fake_reims.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_reims.chmod(0o755)
 
         monkeypatch.setattr(
             mgr,
@@ -4667,3 +5217,307 @@ class TestLinuxKvmVmDriver:
         bad_driver = LinuxKvmVmDriver(paths=paths, vm_manager=bad_mgr)
         with pytest.raises(FabricError, match="Failed to list KVM VMs"):
             bad_driver.list_devices()
+
+    def test_ensure_device_rejects_runtime_preset_conflict(self, tmp_path: Path) -> None:
+        """Explicit DeviceSpec.runtime must match the resolved VM profile preset."""
+        paths = _make_paths(tmp_path)
+        mock_mgr = MagicMock()
+        mock_mgr.list_vms.return_value = []
+        mock_mgr.create_vm.return_value = VmRecord(
+            name="macos-ok",
+            profile="macos26-x64",
+            arch="x86_64",
+            ssh_port=2223,
+        )
+        driver = LinuxKvmVmDriver(paths=paths, vm_manager=mock_mgr)
+
+        # Conflicting runtime vs preset fails fast with FabricError (both live and dry_run).
+        with pytest.raises(FabricError, match="conflicts with macOS VM profile preset"):
+            driver.ensure_device(
+                DeviceSpec(
+                    name="macos-bad",
+                    platform="macos",
+                    preset="macos26-x64",
+                    runtime="macos27-arm64",
+                )
+            )
+        with pytest.raises(FabricError, match="conflicts with macOS VM profile preset"):
+            driver.ensure_device(
+                DeviceSpec(
+                    name="macos-bad",
+                    platform="macos",
+                    preset="macos26-x64",
+                    runtime="macos27-arm64",
+                ),
+                dry_run=True,
+            )
+        with pytest.raises(FabricError, match="conflicts with macOS VM profile preset"):
+            driver.ensure_device(
+                DeviceSpec(
+                    name="macos-bad-arm",
+                    platform="macos",
+                    preset="macos27-arm64",
+                    runtime="macos26-x64",
+                )
+            )
+        with pytest.raises(FabricError, match="conflicts with macOS VM profile preset"):
+            driver.ensure_device(
+                DeviceSpec(
+                    name="macos-bad-hybrid",
+                    platform="macos",
+                    preset="macos27-x64-hybrid",
+                    runtime="macos27-arm64",
+                )
+            )
+        mock_mgr.list_vms.assert_not_called()
+        mock_mgr.create_vm.assert_not_called()
+
+        # Matching runtime or omitted runtime succeeds normally.
+        ok_match = driver.ensure_device(
+            DeviceSpec(
+                name="macos-ok",
+                platform="macos",
+                preset="macos26-x64",
+                runtime="macos26-x64",
+            )
+        )
+        assert ok_match.ok is True
+        assert ok_match.data["created"] is True
+        mock_mgr.create_vm.assert_called_once_with("macos-ok", "macos26-x64")
+
+        ok_ver = driver.ensure_device(
+            DeviceSpec(
+                name="macos-ok-ver",
+                platform="macos",
+                preset="macos26-x64",
+                runtime="macOS 26.6",
+            ),
+            dry_run=True,
+        )
+        assert ok_ver.ok is True
+
+        ok_preset_only = driver.ensure_device(
+            DeviceSpec(name="macos-preset-only", platform="macos", preset="macos27-arm64"),
+            dry_run=True,
+        )
+        assert ok_preset_only.ok is True
+
+    def test_missing_engine_vm_fails_closed_in_ensure_and_boot(self, tmp_path: Path) -> None:
+        """Registration-only missing VMs must fail closed in ensure_device() and boot_device()."""
+        paths = _make_paths(tmp_path)
+        mock_mgr = MagicMock()
+        driver = LinuxKvmVmDriver(paths=paths, vm_manager=mock_mgr)
+
+        for entry in (
+            {
+                "name": "macos-ghost",
+                "state": "missing",
+                "running": False,
+                "present_in_reims": False,
+                "registered": True,
+                "profile": "macos26-x64",
+                "arch": "x86_64",
+            },
+            {
+                "name": "macos-ghost",
+                "state": "stopped",
+                "running": False,
+                "present_in_reims": False,
+                "registered": True,
+                "profile": "macos26-x64",
+                "arch": "x86_64",
+            },
+        ):
+            mock_mgr.reset_mock()
+            mock_mgr.list_vms.return_value = [entry]
+
+            res_ensure = driver.ensure_device(
+                DeviceSpec(name="macos-ghost", platform="macos", preset="macos26-x64")
+            )
+            assert res_ensure.ok is False
+            assert res_ensure.data["created"] is False
+            assert res_ensure.data["missing_in_engine"] is True
+            assert res_ensure.data["present_in_reims"] is False
+            assert res_ensure.data["prior_state"] == "missing"
+            assert res_ensure.data["state"] == "missing"
+            assert "reims-ctl" in res_ensure.detail
+            mock_mgr.create_vm.assert_not_called()
+
+            res_boot = driver.boot_device("macos-ghost", preset="macos26-x64")
+            assert res_boot.ok is False
+            assert res_boot.data["missing_in_engine"] is True
+            assert res_boot.data["present_in_reims"] is False
+            assert res_boot.data["lifecycle_transition"] == "noop"
+            assert res_boot.data["prior_state"] == "missing"
+            assert res_boot.data["partial_boot"] is False
+            assert res_boot.data["created_vm"] is False
+            assert "reims-ctl" in res_boot.detail
+            assert driver.last_boot_transition == {
+                "device": "macos-ghost",
+                "prior_state": "missing",
+                "did_transition": False,
+                "cleanup_attempted": False,
+                "cleanup_succeeded": None,
+            }
+            mock_mgr.create_vm.assert_not_called()
+            mock_mgr.wake_vm.assert_not_called()
+            mock_mgr.query_vm_status_qmp.assert_not_called()
+
+        # Present VM in reims-ctl still reuses normally.
+        mock_mgr.reset_mock()
+        mock_mgr.list_vms.return_value = [
+            {
+                "name": "macos-real",
+                "state": "stopped",
+                "running": False,
+                "present_in_reims": True,
+                "registered": True,
+                "profile": "macos26-x64",
+                "arch": "x86_64",
+            }
+        ]
+        res_ok = driver.ensure_device(
+            DeviceSpec(name="macos-real", platform="macos", preset="macos26-x64")
+        )
+        assert res_ok.ok is True
+        assert res_ok.data["created"] is False
+        mock_mgr.create_vm.assert_not_called()
+
+    def test_ensure_device_normalizes_reims_engine_profiles(self, tmp_path: Path) -> None:
+        """Unregistered engine profiles (q35-x86_64, vmapple-arm64) normalize before matching."""
+        paths = _make_paths(tmp_path)
+        mock_mgr = MagicMock()
+        driver = LinuxKvmVmDriver(paths=paths, vm_manager=mock_mgr)
+
+        # 1. q35-x86_64 normalizes to macos26-x64 and reuses cleanly.
+        mock_mgr.list_vms.return_value = [
+            {
+                "name": "macos-unreg-x64",
+                "state": "stopped",
+                "running": False,
+                "present_in_reims": True,
+                "registered": False,
+                "profile": "q35-x86_64",
+                "arch": "x86_64",
+            }
+        ]
+        res_q35_ok = driver.ensure_device(
+            DeviceSpec(name="macos-unreg-x64", platform="macos", preset="macos26-x64")
+        )
+        assert res_q35_ok.ok is True
+        assert res_q35_ok.data["created"] is False
+        mock_mgr.create_vm.assert_not_called()
+
+        # 2. vmapple-arm64 normalizes to macos27-arm64 and reuses cleanly.
+        mock_mgr.list_vms.return_value = [
+            {
+                "name": "macos-unreg-arm",
+                "state": "stopped",
+                "running": False,
+                "present_in_reims": True,
+                "registered": False,
+                "profile": "vmapple-arm64",
+                "arch": "arm64",
+            }
+        ]
+        res_vmapple_ok = driver.ensure_device(
+            DeviceSpec(name="macos-unreg-arm", platform="macos", preset="macos27-arm64")
+        )
+        assert res_vmapple_ok.ok is True
+        assert res_vmapple_ok.data["created"] is False
+        mock_mgr.create_vm.assert_not_called()
+
+        # 3. q35-x86_64 still rejects genuinely different presets (including same-arch hybrid).
+        mock_mgr.list_vms.return_value = [
+            {
+                "name": "macos-unreg-x64",
+                "state": "stopped",
+                "running": False,
+                "present_in_reims": True,
+                "registered": False,
+                "profile": "q35-x86_64",
+                "arch": "x86_64",
+            }
+        ]
+        res_q35_conflict = driver.ensure_device(
+            DeviceSpec(name="macos-unreg-x64", platform="macos", preset="macos27-x64-hybrid")
+        )
+        assert res_q35_conflict.ok is False
+        assert res_q35_conflict.data["conflict"] is True
+        assert res_q35_conflict.data["actual_profile"] == "macos26-x64"
+        assert res_q35_conflict.data["raw_profile"] == "q35-x86_64"
+        assert res_q35_conflict.data["expected_profile"] == "macos27-x64-hybrid"
+        mock_mgr.create_vm.assert_not_called()
+
+    def test_qmp_partial_cont_send_keeps_last_resume_sent_false(self, tmp_path: Path) -> None:
+        """A partial QMP 'cont' write followed by send error/EOF never marks last_resume_sent."""
+
+        class _PartialErrorSock:
+            def __init__(self, *, eof_second: bool = False) -> None:
+                self._calls = 0
+                self._eof_second = eof_second
+                self.closed = False
+
+            def settimeout(self, _timeout: float) -> None:
+                pass
+
+            def send(self, data: memoryview) -> int:
+                self._calls += 1
+                if self._calls == 1:
+                    assert bytes(data[:1]) == b"{"
+                    return 1
+                if self._eof_second:
+                    return 0
+                raise OSError(errno.EPIPE, "Broken pipe")
+
+            def close(self) -> None:
+                self.closed = True
+
+        # 1. Partial '{' write then OSError -> last_resume_sent remains False.
+        qmp_err = QmpClient(tmp_path / "qmp-err.sock", timeout=5.0)
+        qmp_err._sock = _PartialErrorSock(eof_second=False)  # type: ignore[assignment]
+        with pytest.raises(QmpError, match="Failed writing to QMP socket"):
+            qmp_err.resume()
+        assert qmp_err.last_resume_sent is False
+
+        # 2. Partial '{' write then EOF (0 bytes) -> last_resume_sent remains False.
+        qmp_eof = QmpClient(tmp_path / "qmp-eof.sock", timeout=5.0)
+        qmp_eof._sock = _PartialErrorSock(eof_second=True)  # type: ignore[assignment]
+        with pytest.raises(QmpError, match="Unexpected EOF writing to QMP socket"):
+            qmp_eof.resume()
+        assert qmp_eof.last_resume_sent is False
+
+        # 3. Multi-chunk complete write -> last_resume_sent becomes True.
+        class _ChunkedSuccessSock:
+            def __init__(self) -> None:
+                self._sent_chunks: list[bytes] = []
+                self._resp = b'{"return": {}}\n'
+
+            def settimeout(self, _timeout: float) -> None:
+                pass
+
+            def send(self, data: memoryview) -> int:
+                take = min(4, len(data))
+                self._sent_chunks.append(bytes(data[:take]))
+                return take
+
+            def recv(self, _size: int) -> bytes:
+                out = self._resp
+                self._resp = b""
+                return out
+
+            def close(self) -> None:
+                pass
+
+        qmp_ok = QmpClient(tmp_path / "qmp-ok.sock", timeout=5.0)
+        sock_ok = _ChunkedSuccessSock()
+        qmp_ok._sock = sock_ok  # type: ignore[assignment]
+        qmp_ok.resume()
+        assert b"".join(sock_ok._sent_chunks) == b'{"execute": "cont"}\n'
+        assert qmp_ok.last_resume_sent is True
+
+        # 4. Explicit setter override remains intact.
+        qmp_ok.last_resume_sent = False
+        assert qmp_ok.last_resume_sent is False
+        qmp_ok.last_resume_sent = True
+        assert qmp_ok.last_resume_sent is True

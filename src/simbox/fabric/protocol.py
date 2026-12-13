@@ -7,8 +7,9 @@ import math
 import os
 import platform
 import re
+import subprocess
 import sys
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -18,6 +19,7 @@ from simbox.core.validate import has_control_chars, has_surrogates
 from simbox.errors import FabricError, SimboxError
 from simbox.fabric.models import (
     MAX_DETAIL_LENGTH,
+    MAX_JSON_DEPTH,
     BackendKind,
     DeviceSpec,
     DriverActionResult,
@@ -295,8 +297,19 @@ def validate_driver_launch_args(args: object) -> tuple[str, ...]:
     return tuple(validated)
 
 
-def sanitize_json_data(value: object) -> Any:
-    """Convert arbitrary driver metadata into JSON-safe values accepted by DriverActionResult."""
+_JSON_CYCLE_PLACEHOLDER = "[cycle]"
+_JSON_DEPTH_LIMIT_PLACEHOLDER = "[depth-limit-exceeded]"
+
+
+def _sanitize_json_value(
+    value: object,
+    *,
+    depth: int,
+    max_depth: int,
+    seen: set[int],
+) -> Any:
+    if depth > max_depth:
+        return _JSON_DEPTH_LIMIT_PLACEHOLDER
     if value is None or isinstance(value, (bool, int)):
         return value
     if isinstance(value, float):
@@ -306,13 +319,57 @@ def sanitize_json_data(value: object) -> Any:
     if isinstance(value, str):
         return sanitize_detail(value)
     if isinstance(value, (list, tuple)):
-        return [sanitize_json_data(item) for item in value]
-    if isinstance(value, dict):
-        return {
-            sanitize_single_line(str(k), max_len=256): sanitize_json_data(v)
-            for k, v in value.items()
-        }
+        obj_id = id(value)
+        if obj_id in seen:
+            return _JSON_CYCLE_PLACEHOLDER
+        if depth >= max_depth:
+            return _JSON_DEPTH_LIMIT_PLACEHOLDER
+        seen.add(obj_id)
+        try:
+            return [
+                _sanitize_json_value(
+                    item,
+                    depth=depth + 1,
+                    max_depth=max_depth,
+                    seen=seen,
+                )
+                for item in value
+            ]
+        finally:
+            seen.discard(obj_id)
+    if isinstance(value, Mapping):
+        obj_id = id(value)
+        if obj_id in seen:
+            return _JSON_CYCLE_PLACEHOLDER
+        if depth >= max_depth:
+            return _JSON_DEPTH_LIMIT_PLACEHOLDER
+        seen.add(obj_id)
+        try:
+            return {
+                sanitize_single_line(str(k), max_len=256): _sanitize_json_value(
+                    v,
+                    depth=depth + 1,
+                    max_depth=max_depth,
+                    seen=seen,
+                )
+                for k, v in value.items()
+            }
+        finally:
+            seen.discard(obj_id)
     return sanitize_detail(str(value))
+
+
+def sanitize_json_data(value: object, *, max_depth: int = MAX_JSON_DEPTH) -> Any:
+    """Convert arbitrary driver metadata into JSON-safe values accepted by DriverActionResult.
+
+    Enforces a maximum container nesting depth matching :data:`MAX_JSON_DEPTH` (32) and
+    tracks active container object IDs to break cycles. Cyclic containers are replaced with
+    ``"[cycle]"`` and containers exceeding the nesting limit are replaced with
+    ``"[depth-limit-exceeded]"``.
+    """
+    if isinstance(max_depth, bool) or not isinstance(max_depth, int) or max_depth < 0:
+        raise FabricError(f"max_depth must be a non-negative integer, got {max_depth!r}")
+    return _sanitize_json_value(value, depth=0, max_depth=max_depth, seen=set())
 
 
 @runtime_checkable
@@ -434,46 +491,91 @@ class DriverRegistry:
         """Return all registered driver instances in registration order."""
         return tuple(self._drivers.values())
 
+    @staticmethod
+    def _fallback_node_id(driver: SimboxDriver, backend: BackendKind) -> str:
+        try:
+            raw_node_id = getattr(driver, "node_id", None)
+        except (SimboxError, OSError, ValueError, RuntimeError, AttributeError):
+            raw_node_id = None
+        if isinstance(raw_node_id, str) and raw_node_id:
+            try:
+                return validate_fabric_slug(raw_node_id, "node_id")
+            except FabricError:
+                pass
+        return f"local-{backend.value}"
+
+    def probe_driver(
+        self,
+        driver: SimboxDriver,
+        *,
+        labels: tuple[str, ...] = (),
+        backend: BackendKind | None = None,
+    ) -> NodeCapabilityManifest:
+        """Probe a single driver defensively with the same error isolation as :meth:`probe_all`."""
+        return probe_driver_defensively(driver, labels=labels, backend=backend)
+
     def probe_all(self, *, labels: tuple[str, ...] = ()) -> list[NodeCapabilityManifest]:
         """Probe every registered driver defensively, isolating per-driver probe failures."""
         if not isinstance(labels, tuple):
             raise FabricError(f"labels must be a tuple of strings, got {type(labels).__name__}")
         clean_labels = merge_labels(labels)
 
-        manifests: list[NodeCapabilityManifest] = []
-        for backend, driver in self._drivers.items():
-            try:
-                manifest = driver.probe_capabilities(labels=clean_labels)
-            except (SimboxError, OSError) as exc:
-                unsupported_errnos = {errno.ENOSYS}
-                enotsup = getattr(errno, "ENOTSUP", None)
-                if isinstance(enotsup, int):
-                    unsupported_errnos.add(enotsup)
-                status = (
-                    NodeStatus.UNSUPPORTED
-                    if isinstance(exc, OSError) and exc.errno in unsupported_errnos
-                    else NodeStatus.OFFLINE
-                )
-                manifests.append(
-                    NodeCapabilityManifest(
-                        node_id=f"local-{backend.value}",
-                        backend=backend,
-                        provenance=driver.provenance,
-                        status=status,
-                        host_os=normalize_host_os(),
-                        host_arch=normalize_host_arch(),
-                        cpu_cores=host_cpu_cores(),
-                        memory_gb=host_memory_gb(),
-                        labels=merge_labels(("local",), clean_labels),
-                        warnings=(
-                            sanitize_warning(f"Capability probe failed for {backend.value}: {exc}"),
-                        ),
-                        probed_at=utc_now_iso(),
-                    )
-                )
-                continue
-            manifests.append(manifest)
-        return manifests
+        return [
+            self.probe_driver(driver, labels=clean_labels, backend=backend)
+            for backend, driver in self._drivers.items()
+        ]
+
+
+def probe_driver_defensively(
+    driver: SimboxDriver,
+    *,
+    labels: tuple[str, ...] = (),
+    backend: BackendKind | None = None,
+) -> NodeCapabilityManifest:
+    """Probe a single driver defensively, isolating expected probe failures into a manifest.
+
+    Catches ``(SimboxError, OSError, subprocess.TimeoutExpired, ValueError, RuntimeError)``,
+    preserves any valid ``driver.node_id``, and allows fatal ``BaseException`` subclasses
+    such as ``KeyboardInterrupt`` and ``SystemExit`` to propagate.
+    """
+    if not isinstance(labels, tuple):
+        raise FabricError(f"labels must be a tuple of strings, got {type(labels).__name__}")
+    clean_labels = merge_labels(labels)
+    resolved_backend = backend if backend is not None else driver.backend
+
+    try:
+        return driver.probe_capabilities(labels=clean_labels)
+    except (
+        SimboxError,
+        OSError,
+        subprocess.TimeoutExpired,
+        ValueError,
+        RuntimeError,
+    ) as exc:
+        unsupported_errnos = {errno.ENOSYS}
+        enotsup = getattr(errno, "ENOTSUP", None)
+        if isinstance(enotsup, int):
+            unsupported_errnos.add(enotsup)
+        status = (
+            NodeStatus.UNSUPPORTED
+            if isinstance(exc, OSError) and exc.errno in unsupported_errnos
+            else NodeStatus.OFFLINE
+        )
+        return NodeCapabilityManifest(
+            node_id=DriverRegistry._fallback_node_id(driver, resolved_backend),
+            backend=resolved_backend,
+            provenance=driver.provenance,
+            status=status,
+            host_os=normalize_host_os(),
+            host_arch=normalize_host_arch(),
+            cpu_cores=host_cpu_cores(),
+            memory_gb=host_memory_gb(),
+            labels=merge_labels(("local",), clean_labels),
+            warnings=(
+                sanitize_warning(f"Capability probe failed for {resolved_backend.value}: {exc}"),
+            ),
+            probed_at=utc_now_iso(),
+        )
 
 
 __all__ = [
@@ -485,6 +587,7 @@ __all__ = [
     "merge_labels",
     "normalize_host_arch",
     "normalize_host_os",
+    "probe_driver_defensively",
     "sanitize_detail",
     "sanitize_json_data",
     "sanitize_single_line",

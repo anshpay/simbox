@@ -7,6 +7,7 @@ import json
 import linecache
 import os
 import stat
+import subprocess
 import sys
 import threading
 from pathlib import Path
@@ -351,6 +352,7 @@ def _make_manifest(
     host_os: str = "linux",
     host_arch: str = "x86_64",
     platforms: tuple[str, ...] = ("ios", "watchos", "ipados", "macos"),
+    runtimes: tuple[str, ...] = (),
     labels: tuple[str, ...] = ("local",),
 ) -> NodeCapabilityManifest:
     return NodeCapabilityManifest(
@@ -364,6 +366,7 @@ def _make_manifest(
         memory_gb=32.0,
         gpu_available=True,
         supported_platforms=platforms,
+        supported_runtimes=runtimes,
         supported_steps=(StepKind.BOOT, StepKind.DEV_RUN, StepKind.TEST, StepKind.VERIFY),
         labels=labels,
         probed_at="2026-01-01T00:00:00Z",
@@ -485,9 +488,13 @@ class TestCollectNodeManifests:
         assert "gpu" in by_id["local-linux-x86sim"].labels
         assert by_id["local-linux-x86sim"].cpu_cores == 8
 
-        # extra_nodes overrode the configured mac-studio manifest
-        assert by_id["mac-studio"] is override_mac
+        # extra_nodes overrode mac-studio while preserving remote and configured spec labels
+        assert by_id["mac-studio"].status is NodeStatus.READY
+        assert by_id["mac-studio"].cpu_cores == override_mac.cpu_cores
         assert "probed-live" in by_id["mac-studio"].labels
+        assert "signing" in by_id["mac-studio"].labels
+        assert "remote" in by_id["mac-studio"].labels
+        assert "local" not in by_id["mac-studio"].labels
 
         # disabled configured node is OFFLINE with Apple hardware provenance
         assert by_id["old-mac"].status is NodeStatus.OFFLINE
@@ -3614,6 +3621,7 @@ class TestRound9RegressionFixes:
             BackendKind.LINUX_KVM_VM,
             HardwareProvenance.LINUX_EMULATED,
             node_id="local-linux-kvm-vm",
+            supported_runtimes=("macos26-x64",),
             ensure_data_by_device={
                 "paused-vm": {
                     "prior_state": "paused",
@@ -3771,6 +3779,7 @@ class TestRound10RegressionFixes:
             BackendKind.LINUX_KVM_VM,
             HardwareProvenance.LINUX_EMULATED,
             node_id="local-linux-kvm-vm",
+            supported_runtimes=("macos26-x64",),
             ensure_data_by_device={
                 "paused-vm": {
                     "prior_state": "paused",
@@ -3835,6 +3844,7 @@ class TestRound10RegressionFixes:
             BackendKind.LINUX_KVM_VM,
             HardwareProvenance.LINUX_EMULATED,
             node_id="local-linux-kvm-vm",
+            supported_runtimes=("macos26-x64",),
             ensure_data_by_device={
                 "paused-vm": {
                     "state": "running",
@@ -3862,3 +3872,1201 @@ class TestRound10RegressionFixes:
             ("paused-vm", False)
         ]
         assert load_topology_state(paths) == {}
+
+
+class TestCodeRabbitTopologyFixes:
+    """Targeted regression tests for Writer Group 4 CodeRabbit findings."""
+
+    def test_collect_node_manifests_preserves_disabled_nodes_after_live_extra_probe(self) -> None:
+        registry = DriverRegistry()
+        registry.register(
+            _FakeDriver(
+                BackendKind.LINUX_X86SIM,
+                HardwareProvenance.LINUX_EMULATED,
+                node_id="local-linux-x86sim",
+                labels=("local",),
+            )
+        )
+        spec = SimboxProjectSpec(
+            project_name="disabled-node-preservation",
+            nodes=(
+                NodeSpec(
+                    name="local-linux-x86sim",
+                    backend=BackendKind.LINUX_X86SIM,
+                    labels=("local-disabled",),
+                    enabled=False,
+                ),
+                NodeSpec(
+                    name="old-mac",
+                    backend=BackendKind.MAC_NATIVE,
+                    ssh_host="old-mac.internal",
+                    labels=("ci",),
+                    enabled=False,
+                ),
+                NodeSpec(
+                    name="active-mac",
+                    backend=BackendKind.MAC_NATIVE,
+                    ssh_host="active-mac.internal",
+                    labels=("signing",),
+                    enabled=True,
+                ),
+            ),
+        )
+        ready_local_extra = _make_manifest(
+            "local-linux-x86sim",
+            BackendKind.LINUX_X86SIM,
+            HardwareProvenance.LINUX_EMULATED,
+            status=NodeStatus.READY,
+            labels=("local", "probed"),
+        )
+        ready_disabled_mac_extra = _make_manifest(
+            "old-mac",
+            BackendKind.MAC_NATIVE,
+            HardwareProvenance.APPLE_HARDWARE,
+            host_os="darwin",
+            host_arch="arm64",
+            status=NodeStatus.READY,
+            labels=("apple-silicon",),
+        )
+        ready_enabled_mac_extra = _make_manifest(
+            "active-mac",
+            BackendKind.MAC_NATIVE,
+            HardwareProvenance.APPLE_HARDWARE,
+            host_os="darwin",
+            host_arch="arm64",
+            status=NodeStatus.READY,
+            labels=("apple-silicon", "live"),
+        )
+
+        manifests = collect_node_manifests(
+            spec,
+            registry,
+            extra_nodes=(
+                ready_local_extra,
+                ready_disabled_mac_extra,
+                ready_enabled_mac_extra,
+            ),
+        )
+        by_id = {m.node_id: m for m in manifests}
+
+        # Both disabled nodes must remain OFFLINE despite READY extra manifests.
+        assert by_id["old-mac"].status is NodeStatus.OFFLINE
+        assert "remote" in by_id["old-mac"].labels
+        assert "ci" in by_id["old-mac"].labels
+        assert any("disabled in spec" in w for w in by_id["old-mac"].warnings)
+
+        assert by_id["local-linux-x86sim"].status is NodeStatus.OFFLINE
+        assert "local-disabled" in by_id["local-linux-x86sim"].labels
+        assert any("disabled in spec" in w for w in by_id["local-linux-x86sim"].warnings)
+
+        # Enabled remote node continues merging live probe data while preserving remote/spec labels.
+        assert by_id["active-mac"].status is NodeStatus.READY
+        assert "live" in by_id["active-mac"].labels
+        assert "signing" in by_id["active-mac"].labels
+        assert "remote" in by_id["active-mac"].labels
+        assert "local" not in by_id["active-mac"].labels
+
+        # PolicyRouter must reject disabled nodes and route only to the enabled node.
+        router = PolicyRouter(PolicyConfig())
+        decision = router.select_node(manifests, RouteRequirements(step=StepKind.BOOT))
+        assert decision.selected_node.node_id == "active-mac"
+        rejected_ids = {nid for nid, _ in decision.rejected_nodes}
+        assert {"old-mac", "local-linux-x86sim"} <= rejected_ids
+
+    def test_apply_rechecks_bound_local_driver_capabilities_before_mutation(
+        self, tmp_path: Path
+    ) -> None:
+        # 1. Spoofed/stale supplied manifest claims watchOS platform not supported by live driver.
+        ios_only_driver = _FakeDriver(
+            BackendKind.LINUX_X86SIM,
+            HardwareProvenance.LINUX_EMULATED,
+            node_id="local-linux-x86sim",
+            supported_platforms=("ios",),
+            supported_runtimes=("iOS 26.0",),
+            supported_steps=(StepKind.BOOT, StepKind.DEV_RUN),
+        )
+        reg = DriverRegistry()
+        reg.register(ios_only_driver)
+
+        spoofed_platform_manifest = _make_manifest(
+            "local-linux-x86sim",
+            BackendKind.LINUX_X86SIM,
+            HardwareProvenance.LINUX_EMULATED,
+            platforms=("ios", "watchos"),
+            runtimes=("iOS 26.0", "watchOS 27.2"),
+            labels=("local", "team-custom"),
+        )
+        watch_spec = SimboxProjectSpec(
+            project_name="cap-check-platform",
+            devices=(DeviceSpec(name="watch11", platform="watchos", preset="apple-watch-s11"),),
+        )
+        with pytest.raises(FabricError, match="does not support platform 'watchos'"):
+            apply_topology(
+                watch_spec,
+                paths=_make_paths(tmp_path / "plat"),
+                registry=reg,
+                nodes=(spoofed_platform_manifest,),
+                dry_run=False,
+            )
+        assert [c for c in ios_only_driver.calls if c[0] in ("ensure_device", "boot_device")] == []
+
+        # 2. Spoofed/stale supplied manifest claims runtime iOS 27.2 not installed on live driver.
+        spoofed_runtime_manifest = _make_manifest(
+            "local-linux-x86sim",
+            BackendKind.LINUX_X86SIM,
+            HardwareProvenance.LINUX_EMULATED,
+            platforms=("ios",),
+            runtimes=("iOS 27.2",),
+            labels=("local", "team-custom"),
+        )
+        runtime_spec = SimboxProjectSpec(
+            project_name="cap-check-runtime",
+            devices=(
+                DeviceSpec(
+                    name="iphone18",
+                    platform="ios",
+                    preset="iphone-18-pro",
+                    runtime="iOS 27.2",
+                ),
+            ),
+        )
+        with pytest.raises(FabricError, match=r"does not support runtime 'iOS 27\.2'"):
+            apply_topology(
+                runtime_spec,
+                paths=_make_paths(tmp_path / "rt"),
+                registry=reg,
+                nodes=(spoofed_runtime_manifest,),
+                dry_run=False,
+            )
+        assert [c for c in ios_only_driver.calls if c[0] in ("ensure_device", "boot_device")] == []
+
+        # 3. Supplied manifest claims BOOT step while live driver does not support BOOT.
+        no_boot_driver = _FakeDriver(
+            BackendKind.LINUX_X86SIM,
+            HardwareProvenance.LINUX_EMULATED,
+            node_id="local-linux-x86sim",
+            supported_platforms=("ios",),
+            supported_runtimes=("iOS 26.0",),
+            supported_steps=(StepKind.VERIFY,),
+        )
+        no_boot_reg = DriverRegistry()
+        no_boot_reg.register(no_boot_driver)
+        ios_spec = SimboxProjectSpec(
+            project_name="cap-check-boot",
+            devices=(
+                DeviceSpec(
+                    name="iphone18",
+                    platform="ios",
+                    preset="iphone-18-pro",
+                    runtime="iOS 26.0",
+                ),
+            ),
+        )
+        valid_supplied = _make_manifest(
+            "local-linux-x86sim",
+            BackendKind.LINUX_X86SIM,
+            HardwareProvenance.LINUX_EMULATED,
+            platforms=("ios",),
+            runtimes=("iOS 26.0",),
+            labels=("local", "team-custom"),
+        )
+        with pytest.raises(FabricError, match="does not support step 'boot'"):
+            apply_topology(
+                ios_spec,
+                paths=_make_paths(tmp_path / "boot"),
+                registry=no_boot_reg,
+                nodes=(valid_supplied,),
+                dry_run=False,
+            )
+        assert [c for c in no_boot_driver.calls if c[0] in ("ensure_device", "boot_device")] == []
+
+        # 4. Matching live capabilities succeed while preserving extra config labels in placement.
+        ok_res = apply_topology(
+            ios_spec,
+            paths=_make_paths(tmp_path / "ok"),
+            registry=reg,
+            nodes=(valid_supplied,),
+            dry_run=False,
+            record_provenance=False,
+        )
+        assert ok_res.ok is True
+        assert "team-custom" in ok_res.plan.routes[0].selected_node.labels
+
+    def test_plan_topology_selects_common_node_for_paired_devices(self) -> None:
+        # linux-x86sim supports only iOS (and wins BOOT bonus for iOS alone), while
+        # mac-native supports both iOS and watchOS.
+        linux_ios_only = _make_manifest(
+            "local-linux-x86sim",
+            BackendKind.LINUX_X86SIM,
+            HardwareProvenance.LINUX_EMULATED,
+            platforms=("ios", "ipados"),
+            runtimes=("iOS 27.2",),
+            labels=("local",),
+        )
+        mac_degraded = _make_manifest(
+            "mac-degraded",
+            BackendKind.MAC_NATIVE,
+            HardwareProvenance.APPLE_HARDWARE,
+            host_os="darwin",
+            host_arch="arm64",
+            status=NodeStatus.DEGRADED,
+            platforms=("ios", "watchos"),
+            runtimes=("iOS 27.2", "watchOS 27.2"),
+            labels=("apple-silicon",),
+        )
+        mac_ready = _make_manifest(
+            "mac-ready",
+            BackendKind.MAC_NATIVE,
+            HardwareProvenance.APPLE_HARDWARE,
+            host_os="darwin",
+            host_arch="arm64",
+            status=NodeStatus.READY,
+            platforms=("ios", "watchos"),
+            runtimes=("iOS 27.2", "watchOS 27.2"),
+            labels=("apple-silicon",),
+        )
+
+        spec = SimboxProjectSpec(
+            project_name="joint-pair",
+            devices=(
+                DeviceSpec(
+                    name="iphone18",
+                    platform="ios",
+                    preset="iphone-18-pro",
+                    runtime="iOS 27.2",
+                ),
+                DeviceSpec(
+                    name="watch11",
+                    platform="watchos",
+                    preset="apple-watch-series-11",
+                    runtime="watchOS 27.2",
+                    paired_with="iphone18",
+                ),
+            ),
+        )
+        plan = plan_topology(
+            spec,
+            nodes=(linux_ios_only, mac_degraded, mac_ready),
+            action="up",
+        )
+        assert [(a.action, a.device_name, a.node_id) for a in plan.actions] == [
+            ("boot", "iphone18", "mac-ready"),
+            ("boot", "watch11", "mac-ready"),
+            ("pair", "watch11", "mac-ready"),
+        ]
+        assert [r.selected_node.node_id for r in plan.routes] == ["mac-ready", "mac-ready"]
+        # Lower-ranked common eligible node (mac-degraded) is NOT falsely marked ineligible.
+        iphone_rejected = dict(plan.routes[0].rejected_nodes)
+        assert "local-linux-x86sim" in iphone_rejected
+        assert "mac-degraded" not in iphone_rejected
+
+        # Disjoint capabilities (no common eligible node) raise a clear FabricError.
+        mac_watch_only = _make_manifest(
+            "mac-watch-only",
+            BackendKind.MAC_NATIVE,
+            HardwareProvenance.APPLE_HARDWARE,
+            host_os="darwin",
+            host_arch="arm64",
+            platforms=("watchos",),
+            runtimes=("watchOS 27.2",),
+        )
+        with pytest.raises(FabricError, match="no common eligible node"):
+            plan_topology(spec, nodes=(linux_ios_only, mac_watch_only), action="up")
+
+    def test_write_topology_state_checks_serialized_size_before_writing(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        paths = _make_paths(tmp_path / "size-guard")
+        state_path = paths.home / "fabric" / TOPOLOGY_STATE_FILENAME
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        existing_payload = {
+            "schema_version": TOPOLOGY_STATE_SCHEMA_VERSION,
+            "updated_at": "2026-01-01T00:00:00Z",
+            "projects": {},
+        }
+        state_path.write_text(json.dumps(existing_payload) + "\n", encoding="utf-8")
+        initial_bytes = state_path.read_bytes()
+
+        write_calls = 0
+        real_atomic_write_json = topology_mod.atomic_write_json
+
+        def _spy_write(path: Path, payload: Any, **kwargs: Any) -> None:
+            nonlocal write_calls
+            write_calls += 1
+            real_atomic_write_json(path, payload, **kwargs)
+
+        monkeypatch.setattr(topology_mod, "atomic_write_json", _spy_write)
+        monkeypatch.setattr(topology_mod, "MAX_TOPOLOGY_STATE_BYTES", 128)
+
+        oversized_payload = {
+            "schema_version": TOPOLOGY_STATE_SCHEMA_VERSION,
+            "updated_at": "2026-01-01T00:00:00Z",
+            "projects": {"big-proj": {"blob": "x" * 512}},
+        }
+        with pytest.raises(FabricError) as exc_info:
+            topology_mod._write_topology_state_unlocked(paths, oversized_payload)
+
+        assert "exceeds maximum size" in exc_info.value.message
+        assert "prune" in (exc_info.value.hint or "").lower()
+        assert write_calls == 0
+        assert state_path.read_bytes() == initial_bytes
+
+        # End-to-end apply_topology rolls back newly started device without clobbering state.
+        driver = _FakeDriver(
+            BackendKind.LINUX_X86SIM,
+            HardwareProvenance.LINUX_EMULATED,
+            boot_data_by_device={"dev1": {"lifecycle_transition": "started", "udid": "UDID-SZ-1"}},
+        )
+        registry = DriverRegistry()
+        registry.register(driver)
+        spec = SimboxProjectSpec(
+            project_name="size-overflow-proj",
+            devices=(DeviceSpec(name="dev1", platform="ios", preset="iphone-18-pro"),),
+        )
+        res = apply_topology(
+            spec,
+            paths=paths,
+            registry=registry,
+            dry_run=False,
+            record_provenance=False,
+        )
+        assert res.ok is False
+        assert any("exceeds maximum size" in err for err in res.errors)
+        assert [args for name, args in driver.calls if name == "stop_device"] == [
+            ("UDID-SZ-1", False)
+        ]
+        # Existing state file remains readable and within the size limit (oversized write rejected).
+        assert state_path.stat().st_size <= 128
+        assert load_topology_state(paths)["projects"] == {}
+
+    def test_rollback_survives_second_keyboard_interrupt_and_persists_unstopped_devices(
+        self, tmp_path: Path
+    ) -> None:
+        class _InterruptOnStopDriver(_FakeDriver):
+            def __init__(
+                self,
+                *args: Any,
+                interrupt_stop_devices: set[str],
+                **kwargs: Any,
+            ) -> None:
+                super().__init__(*args, **kwargs)
+                self._interrupt_stop_devices = interrupt_stop_devices
+
+            def stop_device(self, device_name: str, *, dry_run: bool = False) -> DriverActionResult:
+                self.calls.append(("stop_device", (device_name, dry_run)))
+                if device_name in self._interrupt_stop_devices:
+                    raise KeyboardInterrupt(f"second ctrl-c stopping {device_name}")
+                return DriverActionResult(
+                    ok=True,
+                    backend=self._backend,
+                    node_id=self._effective_result_node_id,
+                    action="stop-device",
+                    device=device_name,
+                    detail="stopped",
+                )
+
+        # Scenario A: First KeyboardInterrupt mid-boot, SECOND KeyboardInterrupt during rollback.
+        paths_a = _make_paths(tmp_path / "double-kb")
+        # Seed an unrelated project to confirm it is also preserved untouched.
+        seed_driver = _FakeDriver(
+            BackendKind.LINUX_X86SIM,
+            HardwareProvenance.LINUX_EMULATED,
+            boot_data_by_device={
+                "other-phone": {"lifecycle_transition": "started", "udid": "UDID-OTHER"}
+            },
+        )
+        seed_reg = DriverRegistry()
+        seed_reg.register(seed_driver)
+        other_spec = SimboxProjectSpec(
+            project_name="other-proj",
+            devices=(DeviceSpec(name="other-phone", platform="ios", preset="iphone-18-pro"),),
+        )
+        assert (
+            apply_topology(
+                other_spec,
+                paths=paths_a,
+                registry=seed_reg,
+                dry_run=False,
+                record_provenance=False,
+            ).ok
+            is True
+        )
+
+        driver_a = _InterruptOnStopDriver(
+            BackendKind.LINUX_X86SIM,
+            HardwareProvenance.LINUX_EMULATED,
+            ensure_data_by_device={"dev3": {"udid": "UDID-3", "state": "shutdown"}},
+            boot_data_by_device={
+                "dev1": {"lifecycle_transition": "started", "udid": "UDID-1"},
+                "dev2": {"lifecycle_transition": "started", "udid": "UDID-2"},
+            },
+            raise_boot_devices={"UDID-3": KeyboardInterrupt("first ctrl-c booting dev3")},
+            interrupt_stop_devices={"UDID-2"},
+        )
+        reg_a = DriverRegistry()
+        reg_a.register(driver_a)
+        spec_a = SimboxProjectSpec(
+            project_name="double-kb-proj",
+            devices=(
+                DeviceSpec(name="dev1", platform="ios", preset="iphone-18-pro"),
+                DeviceSpec(name="dev2", platform="ios", preset="iphone-18-pro"),
+                DeviceSpec(name="dev3", platform="ios", preset="iphone-18-pro"),
+            ),
+        )
+        with pytest.raises(KeyboardInterrupt, match="second ctrl-c stopping UDID-2"):
+            apply_topology(
+                spec_a,
+                paths=paths_a,
+                registry=reg_a,
+                dry_run=False,
+                record_provenance=False,
+            )
+
+        # dev3 stopped cleanly before UDID-2 raised the second interrupt; UDID-1 was never reached.
+        assert [args for name, args in driver_a.calls if name == "stop_device"] == [
+            ("UDID-3", False),
+            ("UDID-2", False),
+        ]
+        state_a = load_topology_state(paths_a)
+        assert "other-proj" in state_a["projects"]
+        proj_a = state_a["projects"]["double-kb-proj"]
+        assert proj_a["status"] == "degraded"
+        assert {d["device_id"] for d in proj_a["devices"]} == {"UDID-1", "UDID-2"}
+
+        # Scenario B: Normal boot error triggers rollback, then KeyboardInterrupt hits stop_device.
+        paths_b = _make_paths(tmp_path / "err-then-kb")
+        driver_b = _InterruptOnStopDriver(
+            BackendKind.LINUX_X86SIM,
+            HardwareProvenance.LINUX_EMULATED,
+            boot_data_by_device={
+                "dev1": {"lifecycle_transition": "started", "udid": "UDID-B1"},
+                "dev2": {"lifecycle_transition": "started", "udid": "UDID-B2"},
+            },
+            fail_boot_devices={"dev3"},
+            interrupt_stop_devices={"UDID-B2"},
+        )
+        reg_b = DriverRegistry()
+        reg_b.register(driver_b)
+        with pytest.raises(KeyboardInterrupt, match="second ctrl-c stopping UDID-B2"):
+            apply_topology(
+                spec_a,
+                paths=paths_b,
+                registry=reg_b,
+                dry_run=False,
+                record_provenance=False,
+            )
+        # Must NOT re-enter rollback on UDID-B1 after KeyboardInterrupt.
+        assert [args for name, args in driver_b.calls if name == "stop_device"] == [
+            ("UDID-B2", False),
+        ]
+        state_b = load_topology_state(paths_b)
+        proj_b = state_b["projects"]["double-kb-proj"]
+        assert proj_b["status"] == "degraded"
+        assert {d["device_id"] for d in proj_b["devices"]} == {"UDID-B1", "UDID-B2"}
+
+    def test_teardown_with_owned_devices_ignores_unrelated_spec_entries_but_keeps_guards(
+        self, tmp_path: Path
+    ) -> None:
+        paths = _make_paths(tmp_path / "teardown-edited-spec")
+        driver = _FakeDriver(
+            BackendKind.LINUX_X86SIM,
+            HardwareProvenance.LINUX_EMULATED,
+            boot_data_by_device={
+                "app-a-phone": {"lifecycle_transition": "started", "udid": "UDID-A"},
+                "app-b-phone": {"lifecycle_transition": "started", "udid": "UDID-B"},
+            },
+        )
+        registry = DriverRegistry()
+        registry.register(driver)
+
+        spec_a = SimboxProjectSpec(
+            project_name="proj-a",
+            devices=(DeviceSpec(name="app-a-phone", platform="ios", preset="iphone-18-pro"),),
+        )
+        spec_b = SimboxProjectSpec(
+            project_name="proj-b",
+            devices=(DeviceSpec(name="app-b-phone", platform="ios", preset="iphone-18-pro"),),
+        )
+        assert (
+            apply_topology(
+                spec_a, paths=paths, registry=registry, dry_run=False, record_provenance=False
+            ).ok
+            is True
+        )
+        assert (
+            apply_topology(
+                spec_b, paths=paths, registry=registry, dry_run=False, record_provenance=False
+            ).ok
+            is True
+        )
+
+        # Edited simbox.toml for proj-a mentions proj-b's device name 'app-b-phone', yet proj-a
+        # still owns UDID-A -> teardown must stop ONLY proj-a's persisted UDID-A!
+        edited_spec_a = SimboxProjectSpec(
+            project_name="proj-a",
+            devices=(
+                DeviceSpec(name="app-a-phone", platform="ios", preset="iphone-18-pro"),
+                DeviceSpec(name="app-b-phone", platform="ios", preset="iphone-18-pro"),
+            ),
+        )
+        driver.calls.clear()
+        down_res = teardown_topology(edited_spec_a, paths=paths, registry=registry, dry_run=False)
+        assert down_res.ok is True
+        assert [args for name, args in driver.calls if name == "stop_device"] == [("UDID-A", False)]
+
+        state_after = load_topology_state(paths)
+        assert list(state_after["projects"].keys()) == ["proj-b"]
+        assert state_after["projects"]["proj-b"]["devices"][0]["device_id"] == "UDID-B"
+
+        # Now proj-a has NO recorded ownership -> device-name diagnostic still triggers!
+        driver.calls.clear()
+        with pytest.raises(FabricError, match="owned by project 'proj-b'"):
+            teardown_topology(edited_spec_a, paths=paths, registry=registry, dry_run=False)
+        assert [args for name, args in driver.calls if name == "stop_device"] == []
+
+        # Shared-physical-ID guard STILL blocks teardown when two projects share a physical ID.
+        paths_shared = _make_paths(tmp_path / "teardown-shared-id")
+        shared_state_file = paths_shared.home / "fabric" / TOPOLOGY_STATE_FILENAME
+        shared_state_file.parent.mkdir(parents=True, exist_ok=True)
+        shared_state = {
+            "schema_version": TOPOLOGY_STATE_SCHEMA_VERSION,
+            "updated_at": "2026-01-01T00:00:00Z",
+            "projects": {
+                "proj-a": {
+                    "project_name": "proj-a",
+                    "source_path": None,
+                    "status": "active",
+                    "updated_at": "2026-01-01T00:00:00Z",
+                    "devices": [
+                        {
+                            "device_name": "app-a-phone",
+                            "device_id": "UDID-SHARED",
+                            "node_id": "local-linux-x86sim",
+                            "backend": "linux-x86sim",
+                            "platform": "ios",
+                            "preset": "iphone-18-pro",
+                        }
+                    ],
+                },
+                "proj-b": {
+                    "project_name": "proj-b",
+                    "source_path": None,
+                    "status": "active",
+                    "updated_at": "2026-01-01T00:00:00Z",
+                    "devices": [
+                        {
+                            "device_name": "app-b-phone",
+                            "device_id": "UDID-SHARED",
+                            "node_id": "local-linux-x86sim",
+                            "backend": "linux-x86sim",
+                            "platform": "ios",
+                            "preset": "iphone-18-pro",
+                        }
+                    ],
+                },
+            },
+        }
+        shared_state_file.write_text(json.dumps(shared_state), encoding="utf-8")
+        driver.calls.clear()
+        with pytest.raises(FabricError, match="ambiguous ownership shared with project 'proj-b'"):
+            teardown_topology(edited_spec_a, paths=paths_shared, registry=registry, dry_run=False)
+        assert [args for name, args in driver.calls if name == "stop_device"] == []
+
+
+class TestAstraReviewFixes:
+    """Regression tests for GPT-6.3 Astra P1/P2 findings on fabric topology & probing."""
+
+    def test_explicit_nodes_enforce_disabled_spec_nodes_in_plan_and_apply(
+        self, tmp_path: Path
+    ) -> None:
+        driver = _FakeDriver(
+            BackendKind.LINUX_X86SIM,
+            HardwareProvenance.LINUX_EMULATED,
+            node_id="local-linux-x86sim",
+        )
+        registry = DriverRegistry()
+        registry.register(driver)
+
+        spec = SimboxProjectSpec(
+            project_name="disabled-explicit-nodes",
+            devices=(DeviceSpec(name="iphone18", platform="ios", preset="iphone-18-pro"),),
+            nodes=(
+                NodeSpec(
+                    name="local-linux-x86sim",
+                    backend=BackendKind.LINUX_X86SIM,
+                    labels=("maintenance",),
+                    enabled=False,
+                ),
+            ),
+        )
+        ready_disabled_manifest = _make_manifest(
+            "local-linux-x86sim",
+            BackendKind.LINUX_X86SIM,
+            HardwareProvenance.LINUX_EMULATED,
+            status=NodeStatus.READY,
+            labels=("local", "gpu"),
+        )
+
+        # plan_topology MUST force configured enabled=False node OFFLINE even with explicit nodes=.
+        with pytest.raises(FabricError, match="status=offline"):
+            plan_topology(spec, nodes=(ready_disabled_manifest,), action="up")
+
+        # apply_topology (both dry_run=True and dry_run=False) MUST reject and never mutate driver.
+        paths = _make_paths(tmp_path / "disabled")
+        with pytest.raises(FabricError, match="status=offline"):
+            apply_topology(
+                spec,
+                paths=paths,
+                registry=registry,
+                nodes=(ready_disabled_manifest,),
+                dry_run=True,
+            )
+        with pytest.raises(FabricError, match="status=offline"):
+            apply_topology(
+                spec,
+                paths=paths,
+                registry=registry,
+                nodes=(ready_disabled_manifest,),
+                dry_run=False,
+            )
+        assert [c for c in driver.calls if c[0] in ("ensure_device", "boot_device")] == []
+
+        # When another enabled node is supplied alongside the disabled node, routing skips disabled.
+        enabled_backup = _make_manifest(
+            "local-linux-kvm-vm",
+            BackendKind.LINUX_KVM_VM,
+            HardwareProvenance.LINUX_KVM,
+            status=NodeStatus.READY,
+            labels=("local", "kvm"),
+        )
+        plan = plan_topology(spec, nodes=(ready_disabled_manifest, enabled_backup), action="up")
+        assert plan.routes[0].selected_node.node_id == "local-linux-kvm-vm"
+        rejected = dict(plan.routes[0].rejected_nodes)
+        assert "local-linux-x86sim" in rejected
+        assert "status=offline" in rejected["local-linux-x86sim"]
+
+    @pytest.mark.parametrize(
+        "remote_node_spec",
+        [
+            NodeSpec(
+                name="local-linux-x86sim",
+                backend=BackendKind.LINUX_X86SIM,
+                ssh_host="remote-linux.internal",
+                labels=("ci",),
+                enabled=True,
+            ),
+            NodeSpec(
+                name="local-linux-x86sim",
+                backend=BackendKind.LINUX_X86SIM,
+                endpoint="https://remote-linux.internal:9443",
+                labels=("ci",),
+                enabled=True,
+            ),
+            NodeSpec(
+                name="local-linux-x86sim",
+                backend=BackendKind.LINUX_X86SIM,
+                labels=("remote", "ci"),
+                enabled=True,
+            ),
+        ],
+    )
+    def test_configured_remote_local_prefix_node_cannot_bypass_local_only_or_bind_local_driver(
+        self, tmp_path: Path, remote_node_spec: NodeSpec
+    ) -> None:
+        local_driver = _FakeDriver(
+            BackendKind.LINUX_X86SIM,
+            HardwareProvenance.LINUX_EMULATED,
+            node_id="local-linux-x86sim",
+            labels=("local",),
+        )
+        registry = DriverRegistry()
+        registry.register(local_driver)
+
+        spoofed_local_manifest = _make_manifest(
+            "local-linux-x86sim",
+            BackendKind.LINUX_X86SIM,
+            HardwareProvenance.LINUX_EMULATED,
+            status=NodeStatus.READY,
+            labels=("local", "gpu"),
+        )
+
+        # 1. collect_node_manifests with extra_nodes MUST keep 'remote' and strip 'local'.
+        local_only_spec = SimboxProjectSpec(
+            project_name="remote-local-only",
+            devices=(DeviceSpec(name="iphone18", platform="ios", preset="iphone-18-pro"),),
+            policy=PolicyConfig(default_rule=PolicyRule.LOCAL_ONLY),
+            nodes=(remote_node_spec,),
+        )
+        collected = collect_node_manifests(
+            local_only_spec,
+            registry,
+            extra_nodes=(spoofed_local_manifest,),
+        )
+        by_id = {m.node_id: m for m in collected}
+        assert "remote" in by_id["local-linux-x86sim"].labels
+        assert all(lbl.lower() != "local" for lbl in by_id["local-linux-x86sim"].labels)
+        assert "ci" in by_id["local-linux-x86sim"].labels
+
+        # 2. Under LOCAL_ONLY, plan_topology and apply_topology reject via PolicyViolationError.
+        with pytest.raises(PolicyViolationError, match="local"):
+            plan_topology(local_only_spec, nodes=(spoofed_local_manifest,), action="up")
+        with pytest.raises(PolicyViolationError, match="local"):
+            apply_topology(
+                local_only_spec,
+                paths=_make_paths(tmp_path / "local-only"),
+                registry=registry,
+                nodes=(spoofed_local_manifest,),
+                dry_run=True,
+            )
+
+        # 3. Even under PolicyRule.ANY, apply_topology refuses to execute against the local driver.
+        any_policy_spec = SimboxProjectSpec(
+            project_name="remote-any-policy",
+            devices=(DeviceSpec(name="iphone18", platform="ios", preset="iphone-18-pro"),),
+            policy=PolicyConfig(default_rule=PolicyRule.ANY),
+            nodes=(remote_node_spec,),
+        )
+        with pytest.raises(FabricError, match=r"configured as remote|non-local"):
+            apply_topology(
+                any_policy_spec,
+                paths=_make_paths(tmp_path / "any-policy"),
+                registry=registry,
+                nodes=(spoofed_local_manifest,),
+                dry_run=False,
+            )
+        assert [c for c in local_driver.calls if c[0] in ("ensure_device", "boot_device")] == []
+
+        # 4. Direct _validate_local_driver_binding rejects configured remote with selected_node=None
+        bound = topology_mod._build_bound_local_drivers(
+            registry, [local_driver.probe_capabilities()]
+        )
+        with pytest.raises(FabricError, match="configured as remote"):
+            topology_mod._validate_local_driver_binding(
+                bound,
+                node_id="local-linux-x86sim",
+                backend=BackendKind.LINUX_X86SIM,
+                action="boot",
+                device_name="iphone18",
+                selected_node=None,
+                configured_remote_node_ids=topology_mod._configured_remote_node_ids(
+                    any_policy_spec
+                ),
+            )
+
+    def test_collect_node_manifests_parallel_probe_isolates_timeout_and_preserves_custom_node_id(
+        self,
+    ) -> None:
+        class _CustomNodeIdDriver(_FakeDriver):
+            def __init__(
+                self,
+                *args: Any,
+                custom_node_id: str,
+                probe_base_exc: BaseException | None = None,
+                **kwargs: Any,
+            ) -> None:
+                super().__init__(*args, node_id=custom_node_id, **kwargs)
+                self._probe_base_exc = probe_base_exc
+
+            @property
+            def node_id(self) -> str:
+                return self._node_id
+
+            def probe_capabilities(
+                self, *, node_id: str | None = None, labels: tuple[str, ...] = ()
+            ) -> NodeCapabilityManifest:
+                if self._probe_base_exc is not None:
+                    raise self._probe_base_exc
+                return super().probe_capabilities(node_id=node_id, labels=labels)
+
+        registry = DriverRegistry()
+        registry.register(
+            _CustomNodeIdDriver(
+                BackendKind.LINUX_KVM_VM,
+                HardwareProvenance.LINUX_KVM,
+                custom_node_id="healthy-kvm-node",
+            )
+        )
+        registry.register(
+            _CustomNodeIdDriver(
+                BackendKind.LINUX_X86SIM,
+                HardwareProvenance.LINUX_EMULATED,
+                custom_node_id="custom-x86sim-node",
+                probe_error=subprocess.TimeoutExpired(cmd=["x86sim", "list"], timeout=5.0),
+            )
+        )
+        registry.register(
+            _CustomNodeIdDriver(
+                BackendKind.MAC_NATIVE,
+                HardwareProvenance.APPLE_HARDWARE,
+                custom_node_id="custom-mac-node",
+                probe_error=ValueError("corrupt simctl json"),
+            )
+        )
+
+        spec = SimboxProjectSpec(project_name="parallel-timeout")
+        manifests = collect_node_manifests(spec, registry)
+        assert [(m.node_id, m.status) for m in manifests] == [
+            ("healthy-kvm-node", NodeStatus.READY),
+            ("custom-x86sim-node", NodeStatus.OFFLINE),
+            ("custom-mac-node", NodeStatus.OFFLINE),
+        ]
+        assert any("timed out" in w.lower() for w in manifests[1].warnings)
+        assert any("corrupt simctl json" in w for w in manifests[2].warnings)
+
+        # Fatal BaseException (KeyboardInterrupt) MUST still propagate in parallel probe path.
+        kb_reg = DriverRegistry()
+        kb_reg.register(
+            _CustomNodeIdDriver(
+                BackendKind.LINUX_KVM_VM,
+                HardwareProvenance.LINUX_KVM,
+                custom_node_id="healthy-kvm-node",
+            )
+        )
+        kb_reg.register(
+            _CustomNodeIdDriver(
+                BackendKind.LINUX_X86SIM,
+                HardwareProvenance.LINUX_EMULATED,
+                custom_node_id="kb-x86sim-node",
+                probe_base_exc=KeyboardInterrupt("ctrl-c during parallel probe"),
+            )
+        )
+        with pytest.raises(KeyboardInterrupt, match="ctrl-c during parallel probe"):
+            collect_node_manifests(spec, kb_reg)
+
+    def test_rollback_keyboard_interrupt_during_provenance_still_persists_degraded_state(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        paths = _make_paths(tmp_path / "kb-rollback-prov")
+        driver = _FakeDriver(
+            BackendKind.LINUX_X86SIM,
+            HardwareProvenance.LINUX_EMULATED,
+            boot_data_by_device={"dev1": {"lifecycle_transition": "started", "udid": "UDID-1"}},
+            fail_ensure_devices={"dev2"},
+            fail_stop_devices={"UDID-1"},
+        )
+        registry = DriverRegistry()
+        registry.register(driver)
+
+        spec = SimboxProjectSpec(
+            project_name="kb-prov-proj",
+            devices=(
+                DeviceSpec(name="dev1", platform="ios", preset="iphone-18-pro"),
+                DeviceSpec(name="dev2", platform="ios", preset="iphone-18-pro"),
+            ),
+            policy=PolicyConfig(require_provenance_audit=True),
+        )
+
+        write_calls: list[dict[str, Any]] = []
+        real_write = topology_mod._write_topology_state_unlocked
+
+        def _spy_write(target_paths: SimboxPaths, payload: dict[str, Any]) -> None:
+            write_calls.append(payload)
+            real_write(target_paths, payload)
+
+        def _interrupt_provenance(*_args: Any, **_kwargs: Any) -> None:
+            raise KeyboardInterrupt("ctrl-c during rollback provenance append")
+
+        monkeypatch.setattr(topology_mod, "_write_topology_state_unlocked", _spy_write)
+        monkeypatch.setattr(topology_mod, "append_provenance_audit", _interrupt_provenance)
+
+        with pytest.raises(KeyboardInterrupt, match="ctrl-c during rollback provenance append"):
+            apply_topology(
+                spec,
+                paths=paths,
+                registry=registry,
+                dry_run=False,
+                record_provenance=True,
+                rollback_on_error=True,
+            )
+
+        # Rollback stop was attempted once and NOT replayed after the provenance interrupt.
+        assert [args for name, args in driver.calls if name == "stop_device"] == [
+            ("UDID-1", False),
+        ]
+        # Degraded ownership state MUST have been persisted despite KeyboardInterrupt in provenance.
+        assert len(write_calls) == 1
+        persisted = load_topology_state(paths)
+        proj = persisted["projects"]["kb-prov-proj"]
+        assert proj["status"] == "degraded"
+        assert [d["device_id"] for d in proj["devices"]] == ["UDID-1"]
+
+    def test_paired_devices_skip_pairing_incapable_builtin_mac_native_driver(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        paths = _make_paths(tmp_path / "pair-capability")
+        real_mac_driver = MacNativeDriver(paths=paths)
+        assert not callable(getattr(real_mac_driver, "pair_devices", None))
+
+        ready_mac_manifest = _make_manifest(
+            "local-mac-native",
+            BackendKind.MAC_NATIVE,
+            HardwareProvenance.APPLE_HARDWARE,
+            host_os="darwin",
+            host_arch="arm64",
+            status=NodeStatus.READY,
+            platforms=("ios", "watchos"),
+            runtimes=("iOS 27.2", "watchOS 27.2"),
+            labels=("local", "apple-silicon"),
+        )
+        monkeypatch.setattr(
+            real_mac_driver,
+            "probe_capabilities",
+            lambda *, node_id=None, labels=(): ready_mac_manifest,
+        )
+
+        degraded_x86sim_driver = _FakeDriver(
+            BackendKind.LINUX_X86SIM,
+            HardwareProvenance.LINUX_EMULATED,
+            node_id="local-linux-x86sim",
+            status=NodeStatus.DEGRADED,
+            supported_platforms=("ios", "watchos"),
+            supported_runtimes=("iOS 27.2", "watchOS 27.2"),
+            labels=("local",),
+        )
+
+        spec = SimboxProjectSpec(
+            project_name="watch-pair-cap",
+            devices=(
+                DeviceSpec(
+                    name="iphone18",
+                    platform="ios",
+                    preset="iphone-18-pro",
+                    runtime="iOS 27.2",
+                ),
+                DeviceSpec(
+                    name="watch11",
+                    platform="watchos",
+                    preset="apple-watch-series-11",
+                    runtime="watchOS 27.2",
+                    paired_with="iphone18",
+                ),
+            ),
+        )
+
+        # With READY MacNativeDriver (no pair_devices) + DEGRADED pairing-capable linux-x86sim:
+        # BOTH dry-run and live apply MUST choose local-linux-x86sim!
+        mixed_registry = DriverRegistry()
+        mixed_registry.register(real_mac_driver)
+        mixed_registry.register(degraded_x86sim_driver)
+
+        dry_res = apply_topology(
+            spec,
+            paths=paths,
+            registry=mixed_registry,
+            dry_run=True,
+        )
+        assert dry_res.ok is True
+        assert [(a.action, a.device_name, a.node_id) for a in dry_res.plan.actions] == [
+            ("boot", "iphone18", "local-linux-x86sim"),
+            ("boot", "watch11", "local-linux-x86sim"),
+            ("pair", "watch11", "local-linux-x86sim"),
+        ]
+        rejected_by_node = dict(dry_res.plan.routes[0].rejected_nodes)
+        assert "local-mac-native" in rejected_by_node
+        assert "pair_devices" in rejected_by_node["local-mac-native"]
+
+        live_res = apply_topology(
+            spec,
+            paths=paths,
+            registry=mixed_registry,
+            dry_run=False,
+            record_provenance=False,
+        )
+        assert live_res.ok is True
+        assert [(a.action, a.device_name, a.node_id) for a in live_res.plan.actions] == [
+            ("boot", "iphone18", "local-linux-x86sim"),
+            ("boot", "watch11", "local-linux-x86sim"),
+            ("pair", "watch11", "local-linux-x86sim"),
+        ]
+        assert [args for name, args in degraded_x86sim_driver.calls if name == "pair_devices"] == [
+            ("watch11", "iphone18", False)
+        ]
+
+        # When ONLY MacNativeDriver is present, dry-run and live apply both fail on pair_devices.
+        mac_only_registry = DriverRegistry()
+        mac_only_registry.register(real_mac_driver)
+        with pytest.raises(FabricError, match="pair_devices"):
+            apply_topology(
+                spec,
+                paths=_make_paths(tmp_path / "mac-only-dry"),
+                registry=mac_only_registry,
+                dry_run=True,
+            )
+        with pytest.raises(FabricError, match="pair_devices"):
+            apply_topology(
+                spec,
+                paths=_make_paths(tmp_path / "mac-only-live"),
+                registry=mac_only_registry,
+                dry_run=False,
+            )
+
+    def test_disabled_node_rejected_in_teardown_and_down_plan_fallback(
+        self, tmp_path: Path
+    ) -> None:
+        paths = _make_paths(tmp_path / "disabled-teardown")
+        driver = _FakeDriver(
+            BackendKind.LINUX_X86SIM,
+            HardwareProvenance.LINUX_EMULATED,
+            node_id="local-linux-x86sim",
+            labels=("local", "linux"),
+        )
+        registry = DriverRegistry()
+        registry.register(driver)
+
+        enabled_spec = SimboxProjectSpec(
+            project_name="disabled-down",
+            devices=(DeviceSpec(name="iphone18", platform="ios", preset="iphone-18-pro"),),
+        )
+        up_res = apply_topology(
+            enabled_spec, paths=paths, registry=registry, record_provenance=False
+        )
+        assert up_res.ok is True
+        driver.calls.clear()
+
+        disabled_spec = SimboxProjectSpec(
+            project_name="disabled-down",
+            devices=(DeviceSpec(name="iphone18", platform="ios", preset="iphone-18-pro"),),
+            nodes=(
+                NodeSpec(
+                    name="local-linux-x86sim",
+                    backend=BackendKind.LINUX_X86SIM,
+                    enabled=False,
+                ),
+            ),
+        )
+        explicit_ready = driver.probe_capabilities()
+
+        with pytest.raises(FabricError, match="disabled"):
+            teardown_topology(
+                disabled_spec,
+                paths=paths,
+                registry=registry,
+                nodes=[explicit_ready],
+                dry_run=True,
+            )
+        with pytest.raises(FabricError, match="disabled"):
+            teardown_topology(
+                disabled_spec,
+                paths=paths,
+                registry=registry,
+                nodes=[explicit_ready],
+                dry_run=False,
+            )
+        assert not any(name == "stop_device" for name, _ in driver.calls)
+        assert len(load_topology_state(paths)["projects"]["disabled-down"]["devices"]) == 1
+
+        # plan_topology(action="down") fallback must also refuse disabled nodes.
+        with pytest.raises(FabricError):
+            plan_topology(disabled_spec, nodes=[explicit_ready], action="down")
+
+    def test_kvm_runtime_alias_enforces_matching_profile_in_plan_and_binding(
+        self, tmp_path: Path
+    ) -> None:
+        # Node with ONLY x86_64 QEMU advertises macos27-x64-hybrid + 26B131, NOT macos27-arm64.
+        x86_only_kvm = _make_manifest(
+            "local-linux-kvm-vm",
+            BackendKind.LINUX_KVM_VM,
+            HardwareProvenance.LINUX_KVM,
+            platforms=("macos",),
+            runtimes=("macos26-x64", "macOS 26.6", "macos27-x64-hybrid", "macOS 27.2.1 (26B131)"),
+            labels=("local", "linux", "kvm"),
+        )
+        arm_spec = SimboxProjectSpec(
+            project_name="kvm-arch-check",
+            devices=(
+                DeviceSpec(
+                    name="mac-arm",
+                    platform="macos",
+                    preset="macos27-arm64",
+                    runtime="26B131",
+                    backend=BackendKind.LINUX_KVM_VM,
+                ),
+            ),
+        )
+        with pytest.raises(FabricError, match="macos27-arm64"):
+            plan_topology(arm_spec, nodes=[x86_only_kvm], action="up")
+
+        # Reverse: ARM64-only QEMU node must reject x86_64 preset macos27-x64-hybrid with 26B131.
+        arm_only_kvm = _make_manifest(
+            "local-linux-kvm-vm",
+            BackendKind.LINUX_KVM_VM,
+            HardwareProvenance.LINUX_KVM,
+            platforms=("macos",),
+            runtimes=("macos27-arm64", "macOS 27.2.1 (26B131)"),
+            labels=("local", "linux", "kvm"),
+        )
+        x86_hybrid_spec = SimboxProjectSpec(
+            project_name="kvm-arch-check-rev",
+            devices=(
+                DeviceSpec(
+                    name="mac-x64",
+                    platform="macos",
+                    preset="macos27-x64-hybrid",
+                    runtime="26B131",
+                    backend=BackendKind.LINUX_KVM_VM,
+                ),
+            ),
+        )
+        with pytest.raises(FabricError, match="macos27-x64-hybrid"):
+            plan_topology(x86_hybrid_spec, nodes=[arm_only_kvm], action="up")
+
+        # Live binding also rejects when a supplied manifest advertises macos27-arm64
+        # but the bound local KVM driver lacks it.
+        local_x86_driver = _FakeDriver(
+            BackendKind.LINUX_KVM_VM,
+            HardwareProvenance.LINUX_KVM,
+            node_id="local-linux-kvm-vm",
+            supported_platforms=("macos",),
+            supported_runtimes=(
+                "macos26-x64",
+                "macOS 26.6",
+                "macos27-x64-hybrid",
+                "macOS 27.2.1 (26B131)",
+            ),
+            labels=("local", "linux", "kvm"),
+        )
+        registry = DriverRegistry()
+        registry.register(local_x86_driver)
+        spoofed_arm_manifest = _make_manifest(
+            "local-linux-kvm-vm",
+            BackendKind.LINUX_KVM_VM,
+            HardwareProvenance.LINUX_KVM,
+            platforms=("macos",),
+            runtimes=("macos27-arm64", "macOS 27.2.1 (26B131)"),
+            labels=("local", "linux", "kvm"),
+        )
+        with pytest.raises(FabricError, match="macos27-arm64"):
+            apply_topology(
+                arm_spec,
+                paths=_make_paths(tmp_path / "kvm-spoof"),
+                registry=registry,
+                nodes=[spoofed_arm_manifest],
+                record_provenance=False,
+            )
+        assert not any(name == "ensure_device" for name, _ in local_x86_driver.calls)
+
+        # DEGRADED KVM node with zero QEMU binaries (empty supported_runtimes) must also
+        # be rejected even when dev.runtime is omitted.
+        no_qemu_kvm = _make_manifest(
+            "local-linux-kvm-vm",
+            BackendKind.LINUX_KVM_VM,
+            HardwareProvenance.LINUX_KVM,
+            status=NodeStatus.DEGRADED,
+            platforms=("macos",),
+            runtimes=(),
+            labels=("local", "linux", "kvm"),
+        )
+        arm_no_runtime_spec = SimboxProjectSpec(
+            project_name="kvm-no-qemu",
+            devices=(
+                DeviceSpec(
+                    name="mac-arm",
+                    platform="macos",
+                    preset="macos27-arm64",
+                    runtime=None,
+                    backend=BackendKind.LINUX_KVM_VM,
+                ),
+            ),
+        )
+        with pytest.raises(FabricError, match="macos27-arm64"):
+            plan_topology(arm_no_runtime_spec, nodes=[no_qemu_kvm], action="up")

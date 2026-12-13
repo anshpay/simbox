@@ -40,12 +40,18 @@ from simbox.fabric.protocol import (
     validate_driver_path,
     validate_driver_preset,
 )
+from simbox.fabric.router import runtime_matches
 from simbox.iphone import GuestSshClient, IphoneBridge, SshConfig
 from simbox.paths import SimboxPaths
-from simbox.profiles import VmProfile, get_profile
+from simbox.profiles import VmProfile, get_profile, list_profiles
 from simbox.vm import VmManager, VmRecord, get_vm_record
 
 _DEV_KVM = Path("/dev/kvm")
+
+_REIMS_TO_SIMBOX_PROFILE: dict[str, str] = {
+    "vmapple-arm64": "macos27-arm64",
+    "q35-x86_64": "macos26-x64",
+}
 
 LINUX_KVM_VM_SUPPORTED_PLATFORMS: tuple[str, ...] = ("macos",)
 
@@ -127,6 +133,87 @@ def _validate_kvm_profile_preset(preset: str) -> VmProfile:
             or "Use a valid macOS VM profile such as 'macos26-x64' or 'macos27-arm64' "
             "('simbox profiles list').",
         ) from exc
+
+
+def _profile_runtime_tokens(profile: VmProfile) -> tuple[str, ...]:
+    """Return canonical runtime tokens satisfied by ``profile``."""
+    tokens: list[str] = [profile.name]
+    version = profile.macos_version.strip()
+    build = profile.macos_build.strip()
+    if version:
+        if build and build.lower() != "latest":
+            tokens.append(f"macOS {version} ({build})")
+        else:
+            tokens.append(f"macOS {version}")
+    return tuple(tokens)
+
+
+def _supported_kvm_runtimes(
+    *,
+    has_qemu_x86_64: bool,
+    has_qemu_aarch64: bool,
+) -> tuple[str, ...]:
+    """Return deterministic, deduplicated runtime tokens for available QEMU architectures."""
+    available_profiles: list[VmProfile] = []
+    for profile in list_profiles():
+        arch = profile.arch.value.lower()
+        if (arch in {"x86_64", "amd64"} and has_qemu_x86_64) or (
+            arch in {"arm64", "aarch64"} and has_qemu_aarch64
+        ):
+            available_profiles.append(profile)
+
+    if not available_profiles:
+        return ()
+
+    # Keep canonical primary profile names first so existing ordering remains stable.
+    by_name = {profile.name: profile for profile in available_profiles}
+    ordered_profiles: list[VmProfile] = []
+    for preferred in ("macos26-x64", "macos27-arm64"):
+        prof = by_name.pop(preferred, None)
+        if prof is not None:
+            ordered_profiles.append(prof)
+    ordered_profiles.extend(by_name.values())
+
+    tokens: list[str] = []
+    seen: set[str] = set()
+
+    def _add(token: str) -> None:
+        key = token.lower()
+        if token and key not in seen:
+            seen.add(key)
+            tokens.append(token)
+
+    for preferred in ("macos26-x64", "macos27-arm64"):
+        if any(profile.name == preferred for profile in ordered_profiles):
+            _add(preferred)
+    for profile in ordered_profiles:
+        for token in _profile_runtime_tokens(profile):
+            _add(token)
+    return tuple(tokens)
+
+
+def _validate_kvm_runtime_matches_profile(runtime: str, profile: VmProfile) -> None:
+    """Validate that an explicit ``DeviceSpec.runtime`` matches the resolved VM profile."""
+    if not runtime_matches(runtime, _profile_runtime_tokens(profile), platform="macos"):
+        raise FabricError(
+            f"Requested runtime {runtime!r} conflicts with macOS VM profile preset "
+            f"{profile.name!r} (macOS {profile.macos_version}, arch={profile.arch.value})",
+            hint=(
+                f"Align DeviceSpec.runtime with preset {profile.name!r} "
+                f"(for example runtime={profile.name!r} or omit runtime to use the preset)."
+            ),
+        )
+
+
+def _is_missing_engine_vm(vm: Mapping[str, Any]) -> bool:
+    """Return True when a ``list_vms()`` entry is registration-only and absent from reims-ctl."""
+    return vm.get("present_in_reims") is False or _normalize_vm_state(vm) == "missing"
+
+
+def _normalize_existing_vm_profile(raw_profile: str) -> str:
+    """Normalize a raw ``reims-ctl`` engine profile name to its Simbox preset name."""
+    cleaned = raw_profile.strip()
+    return _REIMS_TO_SIMBOX_PROFILE.get(cleaned.lower(), cleaned)
 
 
 def _validate_guest_simulator_target(guest_simulator: object) -> str:
@@ -341,11 +428,10 @@ class LinuxKvmVmDriver:
             else None
         )
 
-        supported_runtimes: list[str] = []
-        if engine_status.qemu_x86_64 is not None:
-            supported_runtimes.append("macos26-x64")
-        if engine_status.qemu_aarch64 is not None:
-            supported_runtimes.append("macos27-arm64")
+        supported_runtimes = _supported_kvm_runtimes(
+            has_qemu_x86_64=engine_status.qemu_x86_64 is not None,
+            has_qemu_aarch64=engine_status.qemu_aarch64 is not None,
+        )
 
         warnings: list[str] = [sanitize_warning(w) for w in engine_status.warnings if w]
         if not engine_status.installed:
@@ -386,7 +472,7 @@ class LinuxKvmVmDriver:
             kvm_available=kvm_available,
             engine_version=engine_version,
             supported_platforms=LINUX_KVM_VM_SUPPORTED_PLATFORMS,
-            supported_runtimes=tuple(supported_runtimes),
+            supported_runtimes=supported_runtimes,
             supported_steps=supported_steps,
             labels=merge_labels(("local", "linux", accel_label), caller_labels),
             warnings=tuple(warnings),
@@ -418,6 +504,8 @@ class LinuxKvmVmDriver:
                 ),
             )
         profile = _validate_kvm_profile_preset(spec.preset)
+        if spec.runtime is not None:
+            _validate_kvm_runtime_matches_profile(spec.runtime, profile)
 
         started = time.monotonic()
         if dry_run:
@@ -448,6 +536,30 @@ class LinuxKvmVmDriver:
             mgr = self._get_vm_manager()
             existing = next((vm for vm in mgr.list_vms() if vm.get("name") == spec.name), None)
             if existing is not None:
+                if _is_missing_engine_vm(existing):
+                    return DriverActionResult(
+                        ok=False,
+                        backend=self.backend,
+                        node_id=self._node_id,
+                        action="ensure-device",
+                        device=spec.name,
+                        detail=(
+                            f"KVM VM {spec.name!r} is registered in Simbox state but missing from "
+                            "reims-ctl. Remove the stale registration or recreate/re-register the "
+                            f"VM ('simbox vm delete {spec.name}' / 'simbox vm create {spec.name} "
+                            f"--profile {profile.name}' or 'simbox vm register {spec.name}')."
+                        ),
+                        duration_ms=self._duration_ms(started),
+                        data={
+                            "created": False,
+                            "missing_in_engine": True,
+                            "present_in_reims": False,
+                            "lifecycle_transition": "noop",
+                            "prior_state": "missing",
+                            "state": "missing",
+                            "vm": sanitize_json_data(existing),
+                        },
+                    )
                 prior_state = _normalize_vm_state(existing)
                 existing_profile = existing.get("profile")
                 if not (isinstance(existing_profile, str) and existing_profile.strip()):
@@ -459,36 +571,44 @@ class LinuxKvmVmDriver:
                         rec_profile = getattr(record, "profile", None)
                         if isinstance(rec_profile, str) and rec_profile.strip():
                             existing_profile = rec_profile
-                if (
-                    isinstance(existing_profile, str)
-                    and existing_profile.strip()
-                    and existing_profile.strip().lower() != profile.name.lower()
-                ):
+                if isinstance(existing_profile, str) and existing_profile.strip():
                     clean_existing_profile = existing_profile.strip()
-                    return DriverActionResult(
-                        ok=False,
-                        backend=self.backend,
-                        node_id=self._node_id,
-                        action="ensure-device",
-                        device=spec.name,
-                        detail=(
-                            f"Existing KVM VM {spec.name!r} uses registered profile "
-                            f"{clean_existing_profile!r}, which conflicts with requested "
-                            f"profile {profile.name!r}."
-                        ),
-                        duration_ms=self._duration_ms(started),
-                        data={
+                    normalized_existing_profile = _normalize_existing_vm_profile(
+                        clean_existing_profile
+                    )
+                    if normalized_existing_profile.lower() != profile.name.lower():
+                        profile_desc = (
+                            f"engine profile {clean_existing_profile!r} "
+                            f"(normalized to {normalized_existing_profile!r})"
+                            if normalized_existing_profile != clean_existing_profile
+                            else f"registered profile {clean_existing_profile!r}"
+                        )
+                        conflict_data: dict[str, Any] = {
                             "created": False,
                             "conflict": True,
                             "conflict_field": "preset",
                             "expected_profile": profile.name,
-                            "actual_profile": clean_existing_profile,
+                            "actual_profile": normalized_existing_profile,
                             "lifecycle_transition": "noop",
                             "prior_state": prior_state,
                             "state": prior_state,
                             "vm": sanitize_json_data(existing),
-                        },
-                    )
+                        }
+                        if normalized_existing_profile != clean_existing_profile:
+                            conflict_data["raw_profile"] = clean_existing_profile
+                        return DriverActionResult(
+                            ok=False,
+                            backend=self.backend,
+                            node_id=self._node_id,
+                            action="ensure-device",
+                            device=spec.name,
+                            detail=(
+                                f"Existing KVM VM {spec.name!r} uses {profile_desc}, "
+                                f"which conflicts with requested profile {profile.name!r}."
+                            ),
+                            duration_ms=self._duration_ms(started),
+                            data=conflict_data,
+                        )
                 existing_arch = existing.get("arch")
                 if (
                     isinstance(existing_arch, str)
@@ -682,6 +802,41 @@ class LinuxKvmVmDriver:
             except (SimboxError, OSError) as exc:
                 listed_ok = False
                 list_error = exc
+
+            if existing is not None and _is_missing_engine_vm(existing):
+                existing_prior_state = "missing"
+                boot_transition["prior_state"] = "missing"
+                boot_transition["did_transition"] = False
+                boot_ctx["existing_prior_state"] = "missing"
+                boot_ctx["finalized"] = True
+                self._active_boot_ctx = None
+                recreate_cmd = (
+                    f"simbox vm create {clean_name} --profile {clean_preset}"
+                    if clean_preset is not None
+                    else f"simbox vm create {clean_name}"
+                )
+                return DriverActionResult(
+                    ok=False,
+                    backend=self.backend,
+                    node_id=self._node_id,
+                    action="boot-device",
+                    device=clean_name,
+                    detail=(
+                        f"KVM VM {clean_name!r} is registered in Simbox state but missing from "
+                        f"reims-ctl. Recreate or re-register the VM before booting "
+                        f"('{recreate_cmd}' or 'simbox vm register {clean_name}')."
+                    ),
+                    duration_ms=self._duration_ms(started),
+                    data={
+                        "missing_in_engine": True,
+                        "present_in_reims": False,
+                        "lifecycle_transition": "noop",
+                        "prior_state": "missing",
+                        "partial_boot": False,
+                        "created_vm": False,
+                        "vm": sanitize_json_data(existing),
+                    },
+                )
 
             if existing is not None:
                 existing_prior_state = _normalize_vm_state(existing)

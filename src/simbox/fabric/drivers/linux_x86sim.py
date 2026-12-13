@@ -261,6 +261,21 @@ def _device_runtime_tokens(
     return (actual,)
 
 
+def _verified_runtime_build_from_evidence(
+    device_os_version: str,
+    runtime_tokens: Sequence[str],
+) -> str | None:
+    """Extract a verified runtime build ID strictly from post-create device evidence."""
+    direct = _extract_runtime_build(device_os_version)
+    if direct is not None:
+        return direct
+    for token in runtime_tokens:
+        extracted = _extract_runtime_build(token)
+        if extracted is not None:
+            return extracted
+    return None
+
+
 def _thaw_result_indicates_live_resume(thaw_res: object) -> bool:
     """Return True only when a ``thaw_device()`` result proves live processes were resumed."""
     if not isinstance(thaw_res, Mapping):
@@ -328,6 +343,7 @@ class LinuxX86SimDriver:
         self._env_overrides = dict(env_overrides) if env_overrides is not None else None
         self._client_override = client
         self._turbo_client_override = turbo_client
+        self.last_boot_transition: dict[str, Any] | None = None
 
     @property
     def backend(self) -> BackendKind:
@@ -649,6 +665,8 @@ class LinuxX86SimDriver:
             )
 
         prior_state = "unknown"
+        created_here = False
+        created_result: Any = None
         try:
             client = self._get_client()
             existing = next((d for d in client.list_devices() if d.name == spec.name), None)
@@ -793,7 +811,6 @@ class LinuxX86SimDriver:
                 )
 
             prior_state = "absent"
-            verified_runtime_build: str | None = None
             installed_rts_for_create: list[X86SimRuntime] = []
             if spec.runtime is not None:
                 # NativeSimulatorClient.create_device does not accept a runtime selector;
@@ -857,15 +874,16 @@ class LinuxX86SimDriver:
                             "state": "absent",
                         },
                     )
-                verified_runtime_build = matched_rt.build
 
             created = client.create_device(spec.name, spec.preset)
+            created_here = True
+            created_result = sanitize_json_data(created)
             created_data: dict[str, Any] = {
                 "created": True,
                 "lifecycle_transition": "noop",
                 "prior_state": "absent",
                 "state": "stopped",
-                "result": sanitize_json_data(created),
+                "result": created_result,
             }
             if spec.runtime is not None:
                 created_dev = next(
@@ -929,6 +947,10 @@ class LinuxX86SimDriver:
                             "device": sanitize_json_data(created_dev.to_dict()),
                         },
                     )
+                verified_runtime_build = _verified_runtime_build_from_evidence(
+                    created_dev.os_version,
+                    created_runtime_tokens,
+                )
                 created_data["requested_runtime"] = spec.runtime
                 created_data["verified_runtime_build"] = verified_runtime_build
                 created_data["device"] = sanitize_json_data(created_dev.to_dict())
@@ -943,6 +965,16 @@ class LinuxX86SimDriver:
                 data=created_data,
             )
         except (SimboxError, OSError) as exc:
+            err_data: dict[str, Any] = {
+                "error_type": type(exc).__name__,
+                "lifecycle_transition": "noop",
+                "prior_state": prior_state,
+                "state": "unknown" if created_here else prior_state,
+            }
+            if created_here:
+                err_data["created"] = True
+                if created_result is not None:
+                    err_data["result"] = created_result
             return DriverActionResult(
                 ok=False,
                 backend=self.backend,
@@ -951,12 +983,7 @@ class LinuxX86SimDriver:
                 device=spec.name,
                 detail=sanitize_detail(str(exc)),
                 duration_ms=self._duration_ms(started),
-                data={
-                    "error_type": type(exc).__name__,
-                    "lifecycle_transition": "noop",
-                    "prior_state": prior_state,
-                    "state": prior_state,
-                },
+                data=err_data,
             )
 
     def _is_device_frozen(self, device_name: str) -> bool:
@@ -975,13 +1002,23 @@ class LinuxX86SimDriver:
     def boot_device(
         self, device_name: str, *, preset: str | None = None, dry_run: bool = False
     ) -> DriverActionResult:
+        boot_transition: dict[str, Any] = {
+            "device": device_name,
+            "prior_state": "unknown",
+            "did_transition": False,
+            "cleanup_attempted": False,
+            "cleanup_succeeded": None,
+        }
+        self.last_boot_transition = boot_transition
         clean_name = validate_driver_device_name(device_name)
+        boot_transition["device"] = clean_name
         clean_preset = validate_driver_preset(preset) if preset is not None else None
         if not isinstance(dry_run, bool):
             raise FabricError(f"dry_run must be a bool, got {type(dry_run).__name__}")
 
         started = time.monotonic()
         if dry_run:
+            self.last_boot_transition = None
             return DriverActionResult(
                 ok=True,
                 backend=self.backend,
@@ -1008,14 +1045,32 @@ class LinuxX86SimDriver:
 
             if self._is_device_frozen(clean_name):
                 prior_state = "frozen"
-                thaw_res = self._get_turbo_client().thaw_device(clean_name)
+                boot_transition["prior_state"] = "frozen"
+                turbo_client = self._get_turbo_client()
+                try:
+                    thaw_res = turbo_client.thaw_device(clean_name)
+                except BaseException:
+                    raw_left_running = getattr(turbo_client, "last_thaw_left_running", None)
+                    left_running = raw_left_running if isinstance(raw_left_running, bool) else None
+                    if left_running is not False:
+                        did_transition = True
+                        boot_transition["did_transition"] = True
+                    raise
                 if _thaw_result_indicates_live_resume(thaw_res):
                     did_transition = True
+                    boot_transition["did_transition"] = True
                     cached_devices = list(client.list_devices())
                     post_dev = next((d for d in cached_devices if d.name == clean_name), None)
+                    post_state = (
+                        _normalize_x86sim_state(post_dev.state)
+                        if post_dev is not None
+                        else "absent"
+                    )
                     if (
                         post_dev is not None
-                        and _normalize_x86sim_state(post_dev.state) == "running"
+                        and post_state == "running"
+                        and not post_dev.hung
+                        and post_dev.home
                     ):
                         return DriverActionResult(
                             ok=True,
@@ -1034,7 +1089,35 @@ class LinuxX86SimDriver:
                                 "device": sanitize_json_data(post_dev.to_dict()),
                             },
                         )
+                    if post_dev is not None and post_state == "running":
+                        reasons: list[str] = []
+                        if post_dev.hung:
+                            reasons.append("hung=True")
+                        if not post_dev.home:
+                            reasons.append("home=False")
+                        reason_desc = ", ".join(reasons) or "unready"
+                        return DriverActionResult(
+                            ok=False,
+                            backend=self.backend,
+                            node_id=self._node_id,
+                            action="boot-device",
+                            device=clean_name,
+                            detail=(
+                                f"Thawed x86sim device {clean_name!r} failed post-thaw "
+                                f"readiness verification ({reason_desc})"
+                            ),
+                            duration_ms=self._duration_ms(started),
+                            data={
+                                "action": "thawed",
+                                "lifecycle_transition": "partial_boot",
+                                "prior_state": "frozen",
+                                "partial_boot": True,
+                                "thaw": sanitize_json_data(thaw_res),
+                                "device": sanitize_json_data(post_dev.to_dict()),
+                            },
+                        )
                     did_transition = False
+                    boot_transition["did_transition"] = False
                 # Freeze record was stale/retired, resumed zero processes, or device did not
                 # come back running; fall back cleanly to a normal cold boot.
                 thaw_fallback_payload = sanitize_json_data(thaw_res)
@@ -1044,8 +1127,10 @@ class LinuxX86SimDriver:
             prior_state = (
                 _normalize_x86sim_state(existing.state) if existing is not None else "absent"
             )
+            boot_transition["prior_state"] = prior_state
 
             if existing is not None and prior_state == "running" and not existing.hung:
+                boot_transition["did_transition"] = False
                 if existing.home:
                     return DriverActionResult(
                         ok=True,
@@ -1098,9 +1183,11 @@ class LinuxX86SimDriver:
                 client.create_device(clean_name, clean_preset)
                 created_here = True
                 did_transition = True
+                boot_transition["did_transition"] = True
 
             if prior_state in {"stopped", "absent", "frozen", "paused"}:
                 did_transition = True
+                boot_transition["did_transition"] = True
             boot_res = client.start_device(clean_name)
             ready = _normalize_x86sim_state(boot_res.state) == "running" and bool(
                 boot_res.reached_home
@@ -1109,18 +1196,22 @@ class LinuxX86SimDriver:
                 transition = "already_running"
                 partial_boot = False
                 ok = ready
+                boot_transition["did_transition"] = False
             elif ready:
                 transition = "created_and_started" if created_here else "started"
                 partial_boot = False
                 ok = True
+                boot_transition["did_transition"] = True
             elif did_transition or created_here:
                 transition = "partial_boot"
                 partial_boot = True
                 ok = False
+                boot_transition["did_transition"] = True
             else:
                 transition = "noop"
                 partial_boot = False
                 ok = False
+                boot_transition["did_transition"] = False
 
             boot_data: dict[str, Any] = {
                 "action": "already_running" if prior_state == "running" else "booted",
@@ -1160,12 +1251,16 @@ class LinuxX86SimDriver:
             if prior_state == "running":
                 err_transition = "already_running"
                 partial_boot = False
+                boot_transition["did_transition"] = False
             elif did_transition or created_here:
                 err_transition = "partial_boot"
                 partial_boot = True
+                boot_transition["did_transition"] = True
             else:
                 err_transition = "noop"
                 partial_boot = False
+                boot_transition["did_transition"] = False
+            boot_transition["prior_state"] = prior_state
             return DriverActionResult(
                 ok=False,
                 backend=self.backend,
@@ -1181,6 +1276,12 @@ class LinuxX86SimDriver:
                     "partial_boot": partial_boot,
                 },
             )
+        except BaseException:
+            boot_transition["prior_state"] = prior_state
+            boot_transition["did_transition"] = (
+                False if prior_state == "running" else bool(did_transition or created_here)
+            )
+            raise
 
     def stop_device(self, device_name: str, *, dry_run: bool = False) -> DriverActionResult:
         clean_name = validate_driver_device_name(device_name)

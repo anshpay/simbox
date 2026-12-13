@@ -327,6 +327,54 @@ class TestPolicyRules:
         assert decision.selected_node.node_id == "local-kvm"
         assert [nid for nid, _ in decision.rejected_nodes] == ["ci-mac-01"]
 
+    def test_local_only_rejects_explicit_remote_label_even_with_local_prefix(self) -> None:
+        policy = PolicyConfig(
+            default_rule=PolicyRule.LOCAL_ONLY,
+            require_apple_hardware_for=(),
+        )
+        router = PolicyRouter(policy)
+        remote_prefixed = _make_node(
+            "local-build-mac",
+            backend=BackendKind.MAC_NATIVE,
+            provenance=HardwareProvenance.APPLE_HARDWARE,
+            labels=("remote",),
+        )
+        remote_mixed_case = _make_node(
+            "local-ci-mac",
+            backend=BackendKind.MAC_NATIVE,
+            provenance=HardwareProvenance.APPLE_HARDWARE,
+            labels=("local", "REMOTE"),
+        )
+        local_prefixed = _make_node("local-kvm", backend=BackendKind.LINUX_KVM_VM)
+        reqs = RouteRequirements(step=StepKind.TEST)
+
+        for remote_node in (remote_prefixed, remote_mixed_case):
+            ok, score, reasons = router.evaluate_node(remote_node, reqs)
+            assert ok is False
+            assert score == 0
+            assert "local-only" in reasons[0]
+
+        with pytest.raises(PolicyViolationError, match="local-only"):
+            router.select_node([remote_prefixed, remote_mixed_case], reqs)
+
+        # Prefix-only local node without "remote" remains eligible.
+        decision = router.select_node([remote_prefixed, remote_mixed_case, local_prefixed], reqs)
+        assert decision.selected_node.node_id == "local-kvm"
+        assert [nid for nid, _ in decision.rejected_nodes] == ["local-build-mac", "local-ci-mac"]
+
+        # Also rejected under combined APPLE_HARDWARE_ONLY + LOCAL_ONLY.
+        apple_local_router = PolicyRouter(
+            PolicyConfig(
+                default_rule=PolicyRule.LOCAL_ONLY,
+                require_apple_hardware_for=(StepKind.SIGN,),
+            )
+        )
+        with pytest.raises(PolicyViolationError, match="local Apple-hardware"):
+            apple_local_router.select_node(
+                [remote_prefixed],
+                RouteRequirements(step=StepKind.SIGN),
+            )
+
     def test_allow_linux_emulation_false_rejects_x86sim_but_allows_kvm(self) -> None:
         policy = PolicyConfig(allow_linux_emulation=False, allow_linux_kvm=True)
         router = PolicyRouter(policy)
@@ -743,6 +791,42 @@ class TestCanonicalRuntimeMatching:
         assert runtime_matches("watchOS 27.2 (24B8117)", advertised, platform="watchos") is False
         assert runtime_matches("27.2", advertised, platform="tvos") is False
 
+    def test_sibling_reconciliation_does_not_borrow_version_across_platforms(self) -> None:
+        # watchOS shares a build token with iOS 27.2, but must NEVER borrow iOS's 27.2 version.
+        shared_build_advertised = ("iOS 27.2 (24R5325f)", "watchOS 24R5325f")
+        assert (
+            runtime_matches("watchOS 27.2 (24R5325f)", shared_build_advertised, platform="watchos")
+            is False
+        )
+        assert runtime_matches("watchOS 27.2", shared_build_advertised, platform="watchos") is False
+        assert runtime_matches("27.2", shared_build_advertised, platform="watchos") is False
+
+        # Genuine matches for each platform remain intact.
+        assert runtime_matches("watchOS 24R5325f", shared_build_advertised, platform="watchos")
+        assert runtime_matches("24R5325f", shared_build_advertised, platform="watchos")
+        assert runtime_matches("iOS 27.2 (24R5325f)", shared_build_advertised, platform="ios")
+        assert runtime_matches("27.2", shared_build_advertised, platform="ios")
+
+        # Even if a bare build alias or platform-less version+build alias is also present,
+        # watchOS must still not borrow iOS's 27.2 version.
+        with_bare_aliases = (
+            "iOS 27.2 (24R5325f)",
+            "watchOS 24R5325f",
+            "24R5325f",
+            "27.2 (24R5325f)",
+        )
+        assert (
+            runtime_matches("watchOS 27.2 (24R5325f)", with_bare_aliases, platform="watchos")
+            is False
+        )
+        assert runtime_matches("27.2", with_bare_aliases, platform="watchos") is False
+
+        # Unambiguous unqualified build-alias resolution still works when platform is unknown.
+        assert runtime_matches("iOS 27.2 (24B8117)", ("iOS 27.2 (24B8117)", "24B8117")) is True
+        assert runtime_matches("24B8117", ("iOS 27.2 (24B8117)", "24B8117"), platform="ios") is True
+        assert runtime_matches("27.2 (24B8117)", ("27.2 (24B8117)", "24B8117")) is True
+        assert runtime_matches("watchOS 12.2 (24R5325f)", ("watchOS 24R5325f", "12.2 (24R5325f)"))
+
     def test_router_enforces_alias_reconciliation_for_node_selection(self) -> None:
         router = PolicyRouter(PolicyConfig())
         x86sim_node = _make_node(
@@ -1126,8 +1210,13 @@ class TestAppendProvenanceAudit:
         with pytest.raises(FabricError):
             append_provenance_audit(dir_path, self._sample_record())
 
-        with pytest.raises(FabricError):
-            append_provenance_audit(Path("/dev/null"), self._sample_record())
+        chr_path = tmp_path / "stubbed-chr.jsonl"
+        chr_stat = os.stat_result((stat.S_IFCHR | 0o600, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+        with (
+            patch("simbox.fabric.router.os.fstat", return_value=chr_stat),
+            pytest.raises(FabricError, match="not a regular file"),
+        ):
+            append_provenance_audit(chr_path, self._sample_record())
 
         with pytest.raises(FabricError):
             append_provenance_audit(Path("bad\x00path.jsonl"), self._sample_record())
@@ -1251,6 +1340,7 @@ class TestAppendProvenanceAudit:
         rec1 = self._sample_record("mac-first", recorded_at="2026-12-13T03:00:00Z")
         rec2 = self._sample_record("mac-second", recorded_at="2026-12-13T03:00:05Z")
         append_provenance_audit(log_path, rec1)
+        initial_bytes = log_path.read_bytes()
 
         real_write = os.write
         call_num = 0
@@ -1267,6 +1357,9 @@ class TestAppendProvenanceAudit:
             pytest.raises(FabricError, match="simulated mid-write disk full"),
         ):
             append_provenance_audit(log_path, rec2)
+
+        # Torn bytes must already be rolled back immediately after FabricError, before retry.
+        assert log_path.read_bytes() == initial_bytes
 
         # Retry succeeds with zero torn bytes and both records intact.
         append_provenance_audit(log_path, rec2)

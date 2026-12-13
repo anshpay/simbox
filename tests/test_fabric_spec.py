@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import stat
 from pathlib import Path
 
 import pytest
@@ -211,6 +212,28 @@ class TestInitAndDiscovery:
         init_project_spec(target, project_name="other-app", force=True)
         assert load_project_spec(target).project_name == "other-app"
 
+    def test_init_project_spec_force_false_concurrent_create_preserves_existing(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        project_dir = tmp_path / "project"
+        target = project_dir / DEFAULT_SPEC_FILENAME
+        existing_toml = render_default_simbox_toml(project_name="winner-app")
+        real_link = os.link
+
+        def racing_link(src: os.PathLike[str] | str, dst: os.PathLike[str] | str) -> None:
+            if Path(dst) == target:
+                target.write_text(existing_toml, encoding="utf-8")
+            real_link(src, dst)
+
+        monkeypatch.setattr(os, "link", racing_link)
+
+        with pytest.raises(FabricError, match="already exists") as exc_info:
+            init_project_spec(target, project_name="loser-app", force=False)
+        assert exc_info.value.hint is not None
+        assert load_project_spec(target).project_name == "winner-app"
+        # Ensure the staging temp file was unlinked in finally.
+        assert list(project_dir.iterdir()) == [target]
+
     def test_init_project_spec_handles_dangling_symlink_via_lexists(self, tmp_path: Path) -> None:
         dangling = tmp_path / DEFAULT_SPEC_FILENAME
         os.symlink(tmp_path / "does-not-exist.toml", dangling)
@@ -250,9 +273,21 @@ class TestInitAndDiscovery:
         src_file.write_text("// swift\n", encoding="utf-8")
         assert discover_project_spec(src_file) == nested_spec.resolve()
 
-    def test_discover_project_spec_returns_none_when_absent(self, tmp_path: Path) -> None:
-        unique_name = ".simbox-nonexistent-spec-test-sentinel.toml"
-        assert discover_project_spec(tmp_path, filename=unique_name) is None
+    def test_discover_project_spec_returns_none_when_absent(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        nested = tmp_path / "a" / "b"
+        nested.mkdir(parents=True)
+        resolved_root = tmp_path.resolve()
+        real_is_file = Path.is_file
+
+        def bounded_is_file(self: Path) -> bool:
+            if self != resolved_root and resolved_root not in self.parents:
+                return False
+            return real_is_file(self)
+
+        monkeypatch.setattr(Path, "is_file", bounded_is_file)
+        assert discover_project_spec(nested) is None
 
     def test_discover_project_spec_ignores_permission_errors(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -335,7 +370,9 @@ preset = "iphone-18-pro"
             load_project_spec(big)
         assert exc_info.value.hint is not None
 
-    def test_special_files_and_directories_rejected_without_hanging(self, tmp_path: Path) -> None:
+    def test_special_files_and_directories_rejected_without_hanging(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         with pytest.raises(FabricError, match="not a regular file") as dir_exc:
             load_project_spec(tmp_path)
         assert dir_exc.value.hint is not None
@@ -346,11 +383,34 @@ preset = "iphone-18-pro"
             load_project_spec(fifo)
         assert fifo_exc.value.hint is not None
 
-        dev_zero = Path("/dev/zero")
-        if dev_zero.exists():
-            with pytest.raises(FabricError, match="not a regular file") as dev_exc:
-                load_project_spec(dev_zero)
-            assert dev_exc.value.hint is not None
+        fake_char = tmp_path / "char.dev"
+        fake_char.write_text("", encoding="utf-8")
+        target_stat = fake_char.stat()
+        real_fstat = os.fstat
+
+        def fake_fstat(fd: int) -> os.stat_result:
+            st = real_fstat(fd)
+            if os.path.samestat(st, target_stat):
+                return os.stat_result(
+                    (
+                        stat.S_IFCHR | 0o666,
+                        st.st_ino,
+                        st.st_dev,
+                        st.st_nlink,
+                        st.st_uid,
+                        st.st_gid,
+                        st.st_size,
+                        st.st_atime,
+                        st.st_mtime,
+                        st.st_ctime,
+                    )
+                )
+            return st
+
+        monkeypatch.setattr(os, "fstat", fake_fstat)
+        with pytest.raises(FabricError, match="not a regular file") as dev_exc:
+            load_project_spec(fake_char)
+        assert dev_exc.value.hint is not None
 
     @pytest.mark.parametrize("bad_path_str", ["bad\x00path/simbox.toml", "bad\npath/simbox.toml"])
     def test_control_chars_in_paths_rejected_before_resolve(self, bad_path_str: str) -> None:

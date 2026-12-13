@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
+import subprocess
+import sys
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -17,9 +21,11 @@ from simbox.errors import (
     classify_error_exit_code,
 )
 from simbox.fabric import models as fabric_models
+from simbox.fabric import protocol as fabric_protocol
 from simbox.fabric.models import (
     DEFAULT_APPLE_HARDWARE_STEPS,
     EMPTY_SHA256,
+    MAX_JSON_DEPTH,
     VALID_ARTIFACT_KINDS,
     VALID_ARTIFACT_ROOT_TYPES,
     VALID_TOPOLOGY_ACTIONS,
@@ -47,6 +53,11 @@ from simbox.fabric.models import (
     WorkflowStepSpec,
     is_apple_hardware_provenance,
     validate_fabric_slug,
+)
+from simbox.fabric.protocol import (
+    DriverRegistry,
+    probe_driver_defensively,
+    sanitize_json_data,
 )
 
 SAMPLE_SHA256 = "a" * 64
@@ -470,7 +481,7 @@ class TestModelRoundTrips:
         assert RouteDecision.from_dict(as_dict) == decision
 
     def test_driver_action_result_roundtrip_and_isolation(self) -> None:
-        payload = {"booted": True, "nested": {"count": 2, "tags": ["a", "b"]}}
+        payload: dict[str, Any] = {"booted": True, "nested": {"count": 2, "tags": ["a", "b"]}}
         res = DriverActionResult(
             ok=True,
             backend=BackendKind.LINUX_X86SIM,
@@ -482,6 +493,19 @@ class TestModelRoundTrips:
             artifacts=("/tmp/screen.png",),
             data=payload,
         )
+        # Mutating the original caller dict must not mutate res.data.
+        payload["booted"] = False
+        payload["nested"]["count"] = 777
+        payload["nested"]["tags"].append("caller-mutated")
+        assert res.data == {"booted": True, "nested": {"count": 2, "tags": ["a", "b"]}}
+
+        # Mutating the dict returned directly by to_dict() must not mutate res.data.
+        direct_exported = res.to_dict()
+        direct_exported["data"]["booted"] = False
+        direct_exported["data"]["nested"]["count"] = 888
+        direct_exported["data"]["nested"]["tags"].append("direct-mutated")
+        assert res.data == {"booted": True, "nested": {"count": 2, "tags": ["a", "b"]}}
+
         exported = _json_roundtrip(res.to_dict())
         assert DriverActionResult.from_dict(exported) == res
         exported["data"]["nested"]["count"] = 999
@@ -807,6 +831,66 @@ class TestValidationGuardrails:
                 mode=0o755,
                 is_dir=1,  # type: ignore[arg-type]
             )
+        # ArtifactManifest total_bytes and file_count must match entries.
+        sample_entry = ArtifactEntry(
+            rel_path="demo.bin",
+            sha256=SAMPLE_SHA256,
+            size_bytes=512,
+            mode=0o644,
+        )
+        with pytest.raises(FabricError, match="total_bytes"):
+            ArtifactManifest(
+                schema_version=1,
+                artifact_id=SAMPLE_SHA256,
+                kind="file",
+                name="demo.bin",
+                bundle_id=None,
+                arch=None,
+                total_bytes=999,
+                file_count=1,
+                entries=(sample_entry,),
+                created_at="",
+            )
+        with pytest.raises(FabricError, match="file_count"):
+            ArtifactManifest(
+                schema_version=1,
+                artifact_id=SAMPLE_SHA256,
+                kind="file",
+                name="demo.bin",
+                bundle_id=None,
+                arch=None,
+                total_bytes=512,
+                file_count=2,
+                entries=(sample_entry,),
+                created_at="",
+            )
+        with pytest.raises(FabricError, match="total_bytes"):
+            ArtifactManifest.from_dict(
+                {
+                    "schema_version": 1,
+                    "artifact_id": SAMPLE_SHA256,
+                    "kind": "file",
+                    "name": "demo.bin",
+                    "total_bytes": 1,
+                    "file_count": 0,
+                    "entries": [],
+                    "created_at": "",
+                }
+            )
+        with pytest.raises(FabricError, match="file_count"):
+            ArtifactManifest.from_dict(
+                {
+                    "schema_version": 1,
+                    "artifact_id": SAMPLE_SHA256,
+                    "kind": "file",
+                    "name": "demo.bin",
+                    "total_bytes": 0,
+                    "file_count": 1,
+                    "entries": [],
+                    "created_at": "",
+                }
+            )
+
         # Invalid artifact kind, root_type, and topology action.
         with pytest.raises(FabricError):
             ArtifactManifest(
@@ -911,3 +995,265 @@ class TestValidationGuardrails:
                 action="boot",
                 duration_ms=-0.1,
             )
+
+
+class _StubProbeDriver:
+    def __init__(
+        self,
+        backend: BackendKind,
+        provenance: HardwareProvenance,
+        *,
+        probe_exc: BaseException | None = None,
+        node_id: object = None,
+        expose_node_id: bool = False,
+    ) -> None:
+        self._backend = backend
+        self._provenance = provenance
+        self._probe_exc = probe_exc
+        if expose_node_id:
+            self.node_id = node_id
+
+    @property
+    def backend(self) -> BackendKind:
+        return self._backend
+
+    @property
+    def provenance(self) -> HardwareProvenance:
+        return self._provenance
+
+    def probe_capabilities(
+        self, *, node_id: str | None = None, labels: tuple[str, ...] = ()
+    ) -> NodeCapabilityManifest:
+        if self._probe_exc is not None:
+            raise self._probe_exc
+        resolved_id = node_id or getattr(self, "node_id", None) or f"local-{self._backend.value}"
+        return NodeCapabilityManifest(
+            node_id=str(resolved_id),
+            backend=self._backend,
+            provenance=self._provenance,
+            status=NodeStatus.READY,
+            host_os="linux",
+            host_arch="x86_64",
+            cpu_cores=4,
+            memory_gb=8.0,
+            labels=labels,
+            probed_at="2026-01-01T00:00:00Z",
+        )
+
+    def list_devices(self) -> list[dict[str, Any]]:
+        return []
+
+    def ensure_device(self, spec: DeviceSpec, *, dry_run: bool = False) -> DriverActionResult:
+        _ = dry_run
+        return DriverActionResult(
+            ok=True, backend=self._backend, node_id="n1", action="ensure", device=spec.name
+        )
+
+    def boot_device(
+        self, device_name: str, *, preset: str | None = None, dry_run: bool = False
+    ) -> DriverActionResult:
+        _ = (preset, dry_run)
+        return DriverActionResult(
+            ok=True, backend=self._backend, node_id="n1", action="boot", device=device_name
+        )
+
+    def stop_device(self, device_name: str, *, dry_run: bool = False) -> DriverActionResult:
+        _ = dry_run
+        return DriverActionResult(
+            ok=True, backend=self._backend, node_id="n1", action="stop", device=device_name
+        )
+
+    def install_app(
+        self, device_name: str, app_path: Path, *, timeout: float = 120.0
+    ) -> DriverActionResult:
+        _ = (app_path, timeout)
+        return DriverActionResult(
+            ok=True, backend=self._backend, node_id="n1", action="install", device=device_name
+        )
+
+    def launch_app(
+        self,
+        device_name: str,
+        bundle_id: str,
+        *,
+        args: tuple[str, ...] = (),
+        timeout: float = 60.0,
+    ) -> DriverActionResult:
+        _ = (bundle_id, args, timeout)
+        return DriverActionResult(
+            ok=True, backend=self._backend, node_id="n1", action="launch", device=device_name
+        )
+
+    def screenshot(
+        self, device_name: str, output_path: Path, *, timeout: float = 30.0
+    ) -> DriverActionResult:
+        _ = (output_path, timeout)
+        return DriverActionResult(
+            ok=True, backend=self._backend, node_id="n1", action="screenshot", device=device_name
+        )
+
+
+class TestProtocolSanitizationAndProbeAll:
+    def test_sanitize_json_data_enforces_depth_limit_and_cycles(self) -> None:
+        # Deeply nested dict exceeding MAX_JSON_DEPTH (32) must truncate cleanly
+        # without RecursionError.
+        deep: dict[str, Any] = {"leaf": "ok"}
+        for _ in range(MAX_JSON_DEPTH + 10):
+            deep = {"nested": deep}
+
+        sanitized_deep = sanitize_json_data(deep)
+        # Must be accepted directly by DriverActionResult without raising FabricError.
+        result_deep = DriverActionResult(
+            ok=True,
+            backend=BackendKind.LINUX_X86SIM,
+            node_id="local-linux",
+            action="probe",
+            data=sanitized_deep,
+        )
+        cur: Any = result_deep.data
+        for _ in range(MAX_JSON_DEPTH):
+            assert isinstance(cur, dict)
+            cur = cur["nested"]
+        assert cur == "[depth-limit-exceeded]"
+
+        # Cyclic dict and cyclic list must resolve cleanly with "[cycle]" placeholders.
+        cyclic_dict: dict[str, Any] = {"name": "root"}
+        cyclic_dict["self"] = cyclic_dict
+        cyclic_list: list[Any] = ["item"]
+        cyclic_list.append(cyclic_list)
+        shared = {"k": "v"}
+
+        sanitized_cyclic = sanitize_json_data(
+            {
+                "cyclic_dict": cyclic_dict,
+                "cyclic_list": cyclic_list,
+                "shared_a": shared,
+                "shared_b": shared,
+            }
+        )
+        result_cyclic = DriverActionResult(
+            ok=True,
+            backend=BackendKind.LINUX_X86SIM,
+            node_id="local-linux",
+            action="probe",
+            data=sanitized_cyclic,
+        )
+        assert result_cyclic.data["cyclic_dict"]["self"] == "[cycle]"
+        assert result_cyclic.data["cyclic_list"] == ["item", "[cycle]"]
+        # Non-cyclic shared references (DAG) must NOT be misclassified as cycles.
+        assert result_cyclic.data["shared_a"] == {"k": "v"}
+        assert result_cyclic.data["shared_b"] == {"k": "v"}
+
+    def test_probe_all_catches_timeout_value_runtime_and_preserves_node_id(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(sys, "platform", "linux")
+        monkeypatch.setattr("platform.machine", lambda: "x86_64")
+        monkeypatch.setattr("simbox.fabric.protocol._PROC_MEMINFO", tmp_path / "missing")
+        monkeypatch.setattr(os, "sysconf", lambda _name: -1)
+
+        reg = DriverRegistry()
+        reg.register(
+            _StubProbeDriver(
+                BackendKind.LINUX_X86SIM,
+                HardwareProvenance.LINUX_EMULATED,
+                probe_exc=subprocess.TimeoutExpired(cmd=["x86sim"], timeout=5.0),
+                node_id="custom-x86sim-node",
+                expose_node_id=True,
+            )
+        )
+        reg.register(
+            _StubProbeDriver(
+                BackendKind.LINUX_KVM_VM,
+                HardwareProvenance.LINUX_KVM,
+                probe_exc=ValueError("corrupt probe json"),
+                node_id="",
+                expose_node_id=True,
+            )
+        )
+        reg.register(
+            _StubProbeDriver(
+                BackendKind.MAC_NATIVE,
+                HardwareProvenance.APPLE_HARDWARE,
+                probe_exc=RuntimeError("unexpected probe runtime failure"),
+                expose_node_id=False,
+            )
+        )
+        reg.register(
+            _StubProbeDriver(
+                BackendKind.MAC_TART_VM,
+                HardwareProvenance.APPLE_HARDWARE,
+                node_id="healthy-tart-node",
+                expose_node_id=True,
+            )
+        )
+
+        manifests = reg.probe_all(labels=("ci",))
+        by_backend = {m.backend: m for m in manifests}
+
+        assert by_backend[BackendKind.LINUX_X86SIM].status is NodeStatus.OFFLINE
+        assert by_backend[BackendKind.LINUX_X86SIM].node_id == "custom-x86sim-node"
+
+        assert by_backend[BackendKind.LINUX_KVM_VM].status is NodeStatus.OFFLINE
+        assert by_backend[BackendKind.LINUX_KVM_VM].node_id == "local-linux-kvm-vm"
+
+        assert by_backend[BackendKind.MAC_NATIVE].status is NodeStatus.OFFLINE
+        assert by_backend[BackendKind.MAC_NATIVE].node_id == "local-mac-native"
+
+        assert by_backend[BackendKind.MAC_TART_VM].status is NodeStatus.READY
+        assert by_backend[BackendKind.MAC_TART_VM].node_id == "healthy-tart-node"
+
+    @pytest.mark.parametrize("fatal_exc", [KeyboardInterrupt(), SystemExit(2)])
+    def test_probe_all_propagates_keyboard_interrupt_and_system_exit(
+        self, fatal_exc: BaseException
+    ) -> None:
+        reg = DriverRegistry()
+        reg.register(
+            _StubProbeDriver(
+                BackendKind.LINUX_X86SIM,
+                HardwareProvenance.LINUX_EMULATED,
+                probe_exc=fatal_exc,
+            )
+        )
+        with pytest.raises(type(fatal_exc)):
+            reg.probe_all()
+
+    def test_probe_driver_defensively_and_registry_probe_driver(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        assert "probe_driver_defensively" in fabric_protocol.__all__
+        monkeypatch.setattr(sys, "platform", "linux")
+        monkeypatch.setattr("platform.machine", lambda: "x86_64")
+        monkeypatch.setattr("simbox.fabric.protocol._PROC_MEMINFO", tmp_path / "missing")
+        monkeypatch.setattr(os, "sysconf", lambda _name: -1)
+
+        timeout_driver = _StubProbeDriver(
+            BackendKind.LINUX_X86SIM,
+            HardwareProvenance.LINUX_EMULATED,
+            probe_exc=subprocess.TimeoutExpired(cmd=["x86sim"], timeout=3.0),
+            node_id="custom-timeout-node",
+            expose_node_id=True,
+        )
+        manifest = probe_driver_defensively(timeout_driver, labels=("ci",))
+        assert manifest.status is NodeStatus.OFFLINE
+        assert manifest.node_id == "custom-timeout-node"
+        assert "local" in manifest.labels
+        assert "ci" in manifest.labels
+
+        reg = DriverRegistry()
+        reg.register(timeout_driver)
+        reg_manifest = reg.probe_driver(timeout_driver, labels=("gpu",))
+        assert reg_manifest.status is NodeStatus.OFFLINE
+        assert reg_manifest.node_id == "custom-timeout-node"
+        assert "gpu" in reg_manifest.labels
+
+        with pytest.raises(FabricError, match="labels must be a tuple"):
+            probe_driver_defensively(timeout_driver, labels="ci")  # type: ignore[arg-type]
+
+        kb_driver = _StubProbeDriver(
+            BackendKind.MAC_NATIVE,
+            HardwareProvenance.APPLE_HARDWARE,
+            probe_exc=KeyboardInterrupt("ctrl-c"),
+        )
+        with pytest.raises(KeyboardInterrupt, match="ctrl-c"):
+            probe_driver_defensively(kb_driver)

@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import json
 import os
+import tempfile
 import tomllib
 from collections.abc import Callable, Mapping
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-from simbox.core.fs import atomic_write_text, read_bounded_regular_bytes
+from simbox.core.fs import atomic_write_text, fsync_dir, read_bounded_regular_bytes
 from simbox.core.validate import (
     has_control_chars,
     has_surrogates,
@@ -1281,13 +1283,49 @@ def init_project_spec(
             hint="Verify directory permissions and path validity.",
         ) from exc
 
-    try:
-        atomic_write_text(validated_target, content, mode=0o644 if is_symlink else None)
-    except OSError as exc:
-        raise FabricError(
-            f"Failed to write {validated_target}: {exc}",
-            hint="Check directory permissions and available disk space.",
-        ) from exc
+    if force:
+        try:
+            atomic_write_text(validated_target, content, mode=0o644 if is_symlink else None)
+        except OSError as exc:
+            raise FabricError(
+                f"Failed to write {validated_target}: {exc}",
+                hint="Check directory permissions and available disk space.",
+            ) from exc
+    else:
+        tmp_path: Path | None = None
+        linked = False
+        try:
+            validated_target.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=validated_target.parent,
+                prefix=".simbox-",
+                suffix=".tmp",
+                delete=False,
+            ) as handle:
+                tmp_path = Path(handle.name)
+                handle.write(content)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.link(tmp_path, validated_target)
+            linked = True
+        except FileExistsError as exc:
+            raise FabricError(
+                f"Spec file already exists at {validated_target}",
+                hint="Pass force=True (or --force) to overwrite the existing file.",
+            ) from exc
+        except OSError as exc:
+            raise FabricError(
+                f"Failed to write {validated_target}: {exc}",
+                hint="Check directory permissions and available disk space.",
+            ) from exc
+        finally:
+            if tmp_path is not None:
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink(missing_ok=True)
+        if linked:
+            fsync_dir(validated_target.parent)
 
     try:
         return validated_target.resolve()

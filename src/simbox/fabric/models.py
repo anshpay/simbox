@@ -1397,6 +1397,18 @@ class ArtifactManifest:
                     f"ArtifactManifest.entries[{idx}] must be an ArtifactEntry, "
                     f"got {type(entry).__name__}"
                 )
+        expected_file_count = len(self.entries)
+        if self.file_count != expected_file_count:
+            raise FabricError(
+                f"ArtifactManifest.file_count ({self.file_count}) does not match "
+                f"entry count ({expected_file_count})"
+            )
+        expected_total_bytes = sum(entry.size_bytes for entry in self.entries)
+        if self.total_bytes != expected_total_bytes:
+            raise FabricError(
+                f"ArtifactManifest.total_bytes ({self.total_bytes}) does not match "
+                f"sum of entry sizes ({expected_total_bytes})"
+            )
         _validate_str(self.created_at, "ArtifactManifest.created_at", allow_empty=True, max_len=64)
 
     def to_dict(self) -> dict[str, Any]:
@@ -1845,7 +1857,8 @@ class DriverActionResult:
             raise FabricError(
                 f"DriverActionResult.data must be a dict, got {type(self.data).__name__}"
             )
-        _clone_json_value(self.data, "DriverActionResult.data")
+        cloned_data = _clone_json_value(self.data, "DriverActionResult.data")
+        object.__setattr__(self, "data", cloned_data)
 
     def to_dict(self) -> dict[str, Any]:
         return {

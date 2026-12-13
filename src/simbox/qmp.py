@@ -364,19 +364,24 @@ class QmpClient:
         self.greeting: dict[str, Any] | None = None
         self.events: deque[dict[str, Any]] = deque(maxlen=DEFAULT_MAX_EVENTS)
         self._last_resume_bytes: list[int] = []
+        self._last_resume_expected_bytes: int = 0
         self._last_resume_sent_override: bool | None = None
 
     @property
     def last_resume_sent(self) -> bool:
         if self._last_resume_sent_override is not None:
             return self._last_resume_sent_override
-        return any(n > 0 for n in self._last_resume_bytes)
+        return (
+            self._last_resume_expected_bytes > 0
+            and sum(n for n in self._last_resume_bytes if n > 0) >= self._last_resume_expected_bytes
+        )
 
     @last_resume_sent.setter
     def last_resume_sent(self, value: bool) -> None:
         self._last_resume_sent_override = value
         if not value:
             self._last_resume_bytes = []
+            self._last_resume_expected_bytes = 0
 
     @property
     def connected(self) -> bool:
@@ -477,6 +482,7 @@ class QmpClient:
         resume_bytes: list[int] = []
         if is_resume:
             self._last_resume_bytes = resume_bytes
+            self._last_resume_expected_bytes = len(encoded)
             self._last_resume_sent_override = None
         try:
             sock.settimeout(remaining)

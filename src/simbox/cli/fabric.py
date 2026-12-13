@@ -740,6 +740,7 @@ def _handle_fabric_artifact(paths: SimboxPaths, args: argparse.Namespace) -> int
             }
             if not valid:
                 verify_payload["error"] = f"Artifact verification failed for {artifact_id}"
+                verify_payload["type"] = "FabricError"
             _emit_json(verify_payload)
         else:
             if valid:
@@ -799,6 +800,14 @@ def handle_fabric_command(
     raise SimboxError(f"Unhandled fabric subcommand: {args.fabric_cmd!r}")
 
 
+def _topology_json_payload(result: TopologyApplyResult) -> dict[str, Any]:
+    payload: dict[str, Any] = result.to_dict()
+    if not result.ok:
+        payload["error"] = "; ".join(result.errors) or "Topology operation failed"
+        payload["type"] = "FabricError"
+    return payload
+
+
 def handle_topology_command(
     paths: SimboxPaths,
     args: argparse.Namespace,
@@ -818,7 +827,7 @@ def handle_topology_command(
             rollback_on_error=not bool(args.no_rollback),
         )
         if args.json:
-            _emit_json(result.to_dict())
+            _emit_json(_topology_json_payload(result))
         else:
             print_output(_format_topology_apply("up", result))
         return 0 if result.ok else 1
@@ -830,7 +839,7 @@ def handle_topology_command(
             dry_run=bool(args.dry_run),
         )
         if args.json:
-            _emit_json(result.to_dict())
+            _emit_json(_topology_json_payload(result))
         else:
             print_output(_format_topology_apply("down", result))
         return 0 if result.ok else 1
