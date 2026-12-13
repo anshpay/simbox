@@ -70,15 +70,19 @@ _SIMRUNTIME_PREFIX = "com.apple.coresimulator.simruntime."
 _BUILD_ID_PATTERN = r"[0-9]{1,3}[A-Za-z][0-9]{1,6}[A-Za-z]{0,2}"
 _VERSION_PATTERN = r"[0-9]+(?:[.-][0-9]+){0,3}"
 _DOTTED_VERSION_PATTERN = r"[0-9]+(?:\.[0-9]+){1,3}"
-_PLATFORM_PATTERN = r"ios|ipados|watchos|tvos|xros|visionos|macos|android"
+_APPLE_PLATFORM_PATTERN = r"ios|ipados|watchos|tvos|xros|visionos|macos"
 _ANDROID_API_RE = re.compile(
     r"^(?:android(?:[ -]api)?|api)[ -]?([0-9]{1,3}(?:\.[0-9]{1,2})?)\Z",
     re.ASCII | re.IGNORECASE,
 )
 _BARE_ANDROID_API_RE = re.compile(r"^([0-9]{1,3}(?:\.[0-9]{1,2})?)\Z", re.ASCII)
-_TART_MACOS_NAME_VERSION_RE = re.compile(
-    r"(?<![A-Za-z0-9])macos[-_.]?([0-9]{1,2}(?:\.[0-9]{1,2}){0,3})(?![0-9]|\.[0-9])",
+_TART_MACOS_VERSION_CANDIDATE_RE = re.compile(
+    r"(?<![A-Za-z0-9])macos([-_.]*)(v?[0-9]+(?:\.+[0-9]+)*)",
     re.ASCII | re.IGNORECASE,
+)
+_TART_MACOS_SUPPORTED_VERSION_RE = re.compile(
+    r"^[0-9]{1,2}(?:\.[0-9]{1,2}){0,3}\Z",
+    re.ASCII,
 )
 _TART_MACOS_CODENAME_TOKENS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?<![A-Za-z0-9])ventura(?![A-Za-z0-9])", re.ASCII | re.IGNORECASE), "macos-13"),
@@ -104,15 +108,15 @@ _PHYSICAL_OPT_IN_STEPS: frozenset[StepKind] = frozenset(
 _PHYSICAL_OPT_IN_LABELS: frozenset[str] = frozenset({"physical", "physical-ios", "physical-device"})
 
 _SIMRUNTIME_SUFFIX_RE = re.compile(
-    rf"^({_PLATFORM_PATTERN})-({_VERSION_PATTERN})\Z",
+    rf"^({_APPLE_PLATFORM_PATTERN})-({_VERSION_PATTERN})\Z",
     re.ASCII | re.IGNORECASE,
 )
 _PLATFORM_VERSION_RE = re.compile(
-    rf"^({_PLATFORM_PATTERN})[ -]({_VERSION_PATTERN})(?: ?\(({_BUILD_ID_PATTERN})\))?\Z",
+    rf"^({_APPLE_PLATFORM_PATTERN})[ -]({_VERSION_PATTERN})(?: ?\(({_BUILD_ID_PATTERN})\))?\Z",
     re.ASCII | re.IGNORECASE,
 )
 _PLATFORM_BUILD_RE = re.compile(
-    rf"^({_PLATFORM_PATTERN})(?:[ -]({_BUILD_ID_PATTERN})| ?\(({_BUILD_ID_PATTERN})\))\Z",
+    rf"^({_APPLE_PLATFORM_PATTERN})(?:[ -]({_BUILD_ID_PATTERN})| ?\(({_BUILD_ID_PATTERN})\))\Z",
     re.ASCII | re.IGNORECASE,
 )
 _VERSION_WITH_BUILD_RE = re.compile(
@@ -245,6 +249,13 @@ def parse_runtime_token(raw: str) -> ParsedRuntime | None:
             normalized=lower,
             platform="android",
             version=android_api,
+            build=None,
+        )
+    if lower == "android" or lower.startswith(("android-", "android ")):
+        return ParsedRuntime(
+            normalized=lower,
+            platform="android",
+            version=None,
             build=None,
         )
 
@@ -515,17 +526,45 @@ def runtime_matches(
         return False
 
     reconciled_advertised = _reconcile_advertised_runtimes(advertised)
+    if context_platform == "android":
+        android_reconciled: list[ParsedRuntime] = []
+        for adv_parsed in reconciled_advertised:
+            if adv_parsed.platform is None and adv_parsed.build is None:
+                adv_bare_api = normalize_android_api_level(
+                    adv_parsed.normalized,
+                    allow_bare_number=True,
+                )
+                if adv_bare_api is not None:
+                    android_reconciled.append(
+                        ParsedRuntime(
+                            normalized=adv_parsed.normalized,
+                            platform="android",
+                            version=adv_bare_api,
+                            build=None,
+                        )
+                    )
+                    continue
+            android_reconciled.append(adv_parsed)
+        reconciled_advertised = tuple(android_reconciled)
     return any(
         _single_runtime_matches(req_parsed, adv_parsed, context_platform)
         for adv_parsed in reconciled_advertised
     )
 
 
-def _extract_tart_segment_versions(segment: str) -> list[str]:
-    """Extract raw macOS version strings (e.g. ``'15.7.1'``, ``'26'``) from one OCI segment."""
+def _extract_tart_segment_versions(segment: str) -> list[str] | None:
+    """Extract raw macOS version strings (e.g. ``'15.7.1'``, ``'26'``) from one OCI segment.
+
+    Returns ``None`` when the segment contains an unreadable/unsupported ``macos-`` version
+    candidate (e.g. five-component ``macos-26.2.1.2.3`` or ``macos-v26.2``) so callers fail
+    closed instead of silently ignoring contradictory or malformed version evidence.
+    """
     versions: list[str] = []
-    for match in _TART_MACOS_NAME_VERSION_RE.finditer(segment):
-        versions.append(match.group(1))
+    for match in _TART_MACOS_VERSION_CANDIDATE_RE.finditer(segment):
+        sep, raw_version = match.group(1), match.group(2)
+        if len(sep) > 1 or _TART_MACOS_SUPPORTED_VERSION_RE.match(raw_version) is None:
+            return None
+        versions.append(raw_version)
     for pattern, version_token in _TART_MACOS_CODENAME_TOKENS:
         if pattern.search(segment) is not None:
             versions.append(version_token.removeprefix("macos-"))
@@ -541,16 +580,22 @@ def extract_tart_source_runtimes(source: str) -> tuple[str, ...]:
     """Extract canonical macOS runtime tokens evidenced by a Tart OCI ref or template name.
 
     Inspects only the final OCI path segment (ignoring registry/namespace segments) and
-    separates the repository basename from any ``:tag``. Contradictory version evidence
-    between basename and tag (e.g. ``macos-15-base:macos-26.2``) fails closed with ``()``.
+    separates the repository basename from any ``:tag``. Contradictory or unsupported
+    ``macos-`` version evidence in either basename or tag fails closed with ``()``.
     """
     if not isinstance(source, str) or not source or _has_disallowed_runtime_chars(source):
         return ()
     final_segment = source.rsplit("/", 1)[-1].split("@", 1)[0]
     repo_name, has_tag, tag = final_segment.partition(":")
-    versions = _extract_tart_segment_versions(repo_name)
+    repo_versions = _extract_tart_segment_versions(repo_name)
+    if repo_versions is None:
+        return ()
+    versions = list(repo_versions)
     if has_tag and tag:
-        versions.extend(_extract_tart_segment_versions(tag))
+        tag_versions = _extract_tart_segment_versions(tag)
+        if tag_versions is None:
+            return ()
+        versions.extend(tag_versions)
     if not versions:
         return ()
     for idx, v1 in enumerate(versions):

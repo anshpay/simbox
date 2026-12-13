@@ -155,6 +155,7 @@ _EMULATOR_BOOT_FILE_GROUPS: tuple[tuple[str, ...], ...] = (
     _SYSTEM_IMAGE_KERNEL_FILES,
     ("vendor.img", "vendor-qemu.img"),
 )
+_CORE_BOOT_FILE_GROUP_INDICES: frozenset[int] = frozenset({0, 1, 2})
 _AVD_DUPLICATE_MARKERS: tuple[str, ...] = (
     "already exists",
     "use --force",
@@ -227,6 +228,7 @@ class _AvdDiskMetadata:
     avd_data_dir: Path | None = None
     pointer_ini: Path | None = None
     runtime_unverified: bool = False
+    selected_sdk_root: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -822,17 +824,18 @@ def _is_complete_system_image_dir(abi_dir: Path) -> bool:
     )
 
 
-def _has_bootable_image_files(abi_dir: Path) -> bool:
-    """Return True if ``abi_dir`` contains emulator boot files (system, ramdisk, kernel).
-
-    Does not require SDK Manager's ``source.properties`` marker, because the emulator
-    resolves boot files directly from ``image.sysdir.<N>``.
-    """
-    return (
-        any(_is_regular_non_symlink_file(abi_dir / f) for f in ("system.img", "system-qemu.img"))
-        and _is_regular_non_symlink_file(abi_dir / "ramdisk.img")
-        and any(_is_regular_non_symlink_file(abi_dir / k) for k in _SYSTEM_IMAGE_KERNEL_FILES)
-    )
+def _dedupe_sdk_roots(roots: Sequence[Path | None]) -> tuple[Path, ...]:
+    """Deduplicate non-None SDK roots by canonical path while preserving priority order."""
+    unique: list[Path] = []
+    seen: set[str] = set()
+    for root in roots:
+        if root is None:
+            continue
+        key = _canonical_path_key(root)
+        if key not in seen:
+            seen.add(key)
+            unique.append(root)
+    return tuple(unique)
 
 
 def _canonical_path_key(path: Path) -> str:
@@ -1279,28 +1282,16 @@ class _SysdirCandidate:
     configured_path: Path | None
 
 
-def _resolve_sysdir_dirs_in_roots(
-    sdk_roots: Sequence[Path],
-    sysdir_rel: str,
-) -> list[Path]:
-    """Return all safe non-symlink directories resolving ``sysdir_rel`` under ``sdk_roots``."""
-    rel_path = Path(sysdir_rel)
-    if rel_path.is_absolute() or ".." in rel_path.parts:
-        return []
-    matched: list[Path] = []
-    for root in sdk_roots:
-        try:
-            img_dir = root / rel_path
-            if (
-                os.path.lexists(img_dir)
-                and not img_dir.is_symlink()
-                and img_dir.is_dir()
-                and img_dir.resolve().is_relative_to(root.resolve())
-            ):
-                matched.append(img_dir)
-        except (OSError, RuntimeError, ValueError):
-            continue
-    return matched
+@dataclass(frozen=True)
+class _SysdirRootEvaluation:
+    sdk_root: Path | None
+    runtime: str | None
+    package_id: str | None
+    sysdir_rel: str | None
+    unverified: bool
+    has_boot_files: bool
+    has_complete_boot_files: bool
+    has_existing_dir: bool
 
 
 def _default_sdk_roots_from_env(env: Mapping[str, str]) -> tuple[Path, ...]:
@@ -1338,13 +1329,13 @@ def _sanitize_sysdir_config_path(raw_val: str) -> Path | None:
     return cand
 
 
-def _resolve_configured_sysdir_dirs(
+def _resolve_configured_sysdir_dir_for_root(
     configured_path: Path | None,
-    sdk_roots: Sequence[Path],
-) -> list[Path]:
-    """Return existing safe directory path(s) for a configured ``image.sysdir`` value."""
+    sdk_root: Path | None,
+) -> Path | None:
+    """Resolve ``configured_path`` safely against one SDK root (or directly if absolute)."""
     if configured_path is None or ".." in configured_path.parts:
-        return []
+        return None
     if configured_path.is_absolute():
         try:
             if (
@@ -1352,18 +1343,127 @@ def _resolve_configured_sysdir_dirs(
                 and not configured_path.is_symlink()
                 and configured_path.is_dir()
             ):
-                return [configured_path]
+                return configured_path
         except OSError:
-            return []
-        return []
-    if not sdk_roots:
-        return []
-    return _resolve_sysdir_dirs_in_roots(sdk_roots, configured_path.as_posix())
+            return None
+        return None
+    if sdk_root is None:
+        return None
+    try:
+        img_dir = sdk_root / configured_path
+        if (
+            os.path.lexists(img_dir)
+            and not img_dir.is_symlink()
+            and img_dir.is_dir()
+            and img_dir.resolve().is_relative_to(sdk_root.resolve())
+        ):
+            return img_dir
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return None
 
 
-def _dirs_have_any_regular_file(dirs: Sequence[Path], filenames: Sequence[str]) -> bool:
-    return any(
-        _is_regular_non_symlink_file(directory / name) for directory in dirs for name in filenames
+def _dir_has_any_regular_file(directory: Path, filenames: Sequence[str]) -> bool:
+    return any(_is_regular_non_symlink_file(directory / name) for name in filenames)
+
+
+def _evaluate_sysdir_candidates_for_root(
+    candidates: Sequence[_SysdirCandidate],
+    sdk_root: Path | None,
+) -> _SysdirRootEvaluation:
+    """Evaluate ordered ``image.sysdir`` candidates against a single launch SDK root."""
+    resolved_entries: list[tuple[_SysdirCandidate, Path | None]] = [
+        (cand, _resolve_configured_sysdir_dir_for_root(cand.configured_path, sdk_root))
+        for cand in candidates
+    ]
+
+    # Resolve each emulator boot file group across existing search paths under this
+    # single SDK root in strict numeric order (matching avd/info.c searchPaths).
+    boot_winners: list[tuple[int, _SysdirCandidate]] = []
+    for group_idx, file_group in enumerate(_EMULATOR_BOOT_FILE_GROUPS):
+        for cand, resolved_dir in resolved_entries:
+            if resolved_dir is not None and _dir_has_any_regular_file(resolved_dir, file_group):
+                boot_winners.append((group_idx, cand))
+                break
+
+    if boot_winners:
+        matched_groups = {idx for idx, _ in boot_winners}
+        has_core_complete = _CORE_BOOT_FILE_GROUP_INDICES.issubset(matched_groups)
+        if any(cand.runtime is None for _, cand in boot_winners):
+            return _SysdirRootEvaluation(
+                sdk_root=None,
+                runtime=None,
+                package_id=None,
+                sysdir_rel=None,
+                unverified=True,
+                has_boot_files=True,
+                has_complete_boot_files=False,
+                has_existing_dir=True,
+            )
+        distinct_identities = {
+            (cand.runtime, cand.package_id.lower() if cand.package_id is not None else None)
+            for _, cand in boot_winners
+        }
+        if len(distinct_identities) > 1 or not has_core_complete:
+            return _SysdirRootEvaluation(
+                sdk_root=None,
+                runtime=None,
+                package_id=None,
+                sysdir_rel=None,
+                unverified=True,
+                has_boot_files=True,
+                has_complete_boot_files=False,
+                has_existing_dir=True,
+            )
+        winner = boot_winners[0][1]
+        selected_root = sdk_root if winner.sysdir_rel is not None else None
+        return _SysdirRootEvaluation(
+            sdk_root=selected_root,
+            runtime=winner.runtime,
+            package_id=winner.package_id,
+            sysdir_rel=winner.sysdir_rel,
+            unverified=False,
+            has_boot_files=True,
+            has_complete_boot_files=True,
+            has_existing_dir=True,
+        )
+
+    for cand, resolved_dir in resolved_entries:
+        if resolved_dir is not None and cand.runtime is not None:
+            selected_root = sdk_root if cand.sysdir_rel is not None else None
+            return _SysdirRootEvaluation(
+                sdk_root=selected_root,
+                runtime=cand.runtime,
+                package_id=cand.package_id,
+                sysdir_rel=cand.sysdir_rel,
+                unverified=False,
+                has_boot_files=False,
+                has_complete_boot_files=False,
+                has_existing_dir=True,
+            )
+
+    for cand in candidates:
+        if cand.runtime is not None:
+            return _SysdirRootEvaluation(
+                sdk_root=None,
+                runtime=cand.runtime,
+                package_id=cand.package_id,
+                sysdir_rel=cand.sysdir_rel,
+                unverified=False,
+                has_boot_files=False,
+                has_complete_boot_files=False,
+                has_existing_dir=False,
+            )
+
+    return _SysdirRootEvaluation(
+        sdk_root=None,
+        runtime=None,
+        package_id=None,
+        sysdir_rel=None,
+        unverified=False,
+        has_boot_files=False,
+        has_complete_boot_files=False,
+        has_existing_dir=any(resolved_dir is not None for _, resolved_dir in resolved_entries),
     )
 
 
@@ -1371,15 +1471,14 @@ def _extract_sysdir_metadata(
     entries: Mapping[str, str],
     *,
     sdk_roots: Sequence[Path] = (),
-) -> tuple[str | None, str | None, str | None, bool]:
-    """Extract ``(runtime, package_id, sysdir_rel, unverified)`` in emulator search order.
+) -> tuple[str | None, str | None, str | None, bool, Path | None]:
+    """Extract ``(runtime, package_id, sysdir_rel, unverified, selected_sdk_root)``.
 
-    Mirrors the Android Emulator's ``image.sysdir.<N>`` per-file search order without
-    requiring SDK Manager's ``source.properties`` marker: resolves each boot image file
-    group across existing configured paths in numeric order, reports the runtime as
-    unverified when resolved boot files provide conflicting or unidentifiable runtime
-    evidence, and falls back to the first declared valid path when no boot files exist
-    locally.
+    Evaluates each candidate SDK root independently (never combining boot files across
+    separate SDK roots) in priority order, matching the Android Emulator's single-root
+    ``image.sysdir.<N>`` per-file search without requiring ``source.properties``. Reports
+    ``unverified=True`` whenever winning boot-file paths have no parsed runtime identity,
+    conflict across entries, or lack a complete core boot file set under any single root.
     """
     ordered: list[tuple[tuple[int, int, str], str]] = []
     for key_l, val_s in entries.items():
@@ -1442,47 +1541,31 @@ def _extract_sysdir_metadata(
             )
 
     if not candidates:
-        return None, None, None, False
+        return None, None, None, False, None
 
-    resolved_entries: list[tuple[_SysdirCandidate, list[Path]]] = [
-        (cand, _resolve_configured_sysdir_dirs(cand.configured_path, sdk_roots))
-        for cand in candidates
-    ]
+    eval_roots: Sequence[Path | None] = _dedupe_sdk_roots(sdk_roots) if sdk_roots else (None,)
+    evaluations = [_evaluate_sysdir_candidates_for_root(candidates, root) for root in eval_roots]
 
-    # Resolve each emulator boot file group across existing search paths in strict
-    # numeric order (matching Android Emulator's avd/info.c searchPaths behavior).
-    boot_winners: list[_SysdirCandidate] = []
-    for file_group in _EMULATOR_BOOT_FILE_GROUPS:
-        for cand, dirs in resolved_entries:
-            if dirs and _dirs_have_any_regular_file(dirs, file_group):
-                boot_winners.append(cand)
-                break
+    # Tier 1: first single SDK root providing a complete, consistent, verified boot layout.
+    for ev in evaluations:
+        if ev.has_complete_boot_files and not ev.unverified:
+            return ev.runtime, ev.package_id, ev.sysdir_rel, False, ev.sdk_root
 
-    if boot_winners:
-        has_any_parsed = any(c.runtime is not None for c in candidates)
-        if any(w.runtime is None for w in boot_winners):
-            return None, None, None, has_any_parsed
-        distinct_identities = {
-            (w.runtime, w.package_id.lower() if w.package_id is not None else None)
-            for w in boot_winners
-        }
-        if len(distinct_identities) > 1:
-            return None, None, None, True
-        winner = boot_winners[0]
-        return winner.runtime, winner.package_id, winner.sysdir_rel, False
+    # Tier 2: boot files exist locally under at least one root, but no single root provides
+    # a verified complete layout (conflicting entries, unidentified path, or incomplete files).
+    for ev in evaluations:
+        if ev.has_boot_files:
+            return None, None, None, True, None
 
-    # No boot image files exist locally under any configured path: check existing
-    # configured directories in numeric order, then fall back to the first declared
-    # candidate with parsed runtime metadata.
-    for cand, dirs in resolved_entries:
-        if dirs and cand.runtime is not None:
-            return cand.runtime, cand.package_id, cand.sysdir_rel, False
+    # Tier 3: no boot files exist locally; prefer the first root with an existing directory.
+    for ev in evaluations:
+        if ev.has_existing_dir and ev.runtime is not None:
+            return ev.runtime, ev.package_id, ev.sysdir_rel, False, ev.sdk_root
 
-    for cand in candidates:
-        if cand.runtime is not None:
-            return cand.runtime, cand.package_id, cand.sysdir_rel, False
-
-    return None, None, None, False
+    # Tier 4: fall back to the first declared candidate with parsed runtime metadata (or None
+    # with unverified=False so pointer target= fallback still works when no boot files won).
+    first = evaluations[0]
+    return first.runtime, first.package_id, first.sysdir_rel, first.unverified, first.sdk_root
 
 
 def _read_avd_metadata_from_disk(
@@ -1506,6 +1589,7 @@ def _read_avd_metadata_from_disk(
     found_data_dir: Path | None = None
     found_pointer_ini: Path | None = None
     runtime_unverified = False
+    selected_sdk_root: Path | None = None
     effective_sdk_roots: Sequence[Path] = (
         sdk_roots if sdk_roots is not None else _default_sdk_roots_from_env(env)
     )
@@ -1568,10 +1652,10 @@ def _read_avd_metadata_from_disk(
         if not has_pointer_ini and not has_config_ini:
             continue
 
-        cfg_rt, cfg_pkg, cfg_sysdir, cfg_unverified = _extract_sysdir_metadata(
+        cfg_rt, cfg_pkg, cfg_sysdir, cfg_unverified, cfg_sdk_root = _extract_sysdir_metadata(
             config_entries, sdk_roots=effective_sdk_roots
         )
-        ptr_rt, ptr_pkg, ptr_sysdir, ptr_unverified = _extract_sysdir_metadata(
+        ptr_rt, ptr_pkg, ptr_sysdir, ptr_unverified, ptr_sdk_root = _extract_sysdir_metadata(
             pointer_entries, sdk_roots=effective_sdk_roots
         )
 
@@ -1580,15 +1664,35 @@ def _read_avd_metadata_from_disk(
         if target_val and _is_valid_android_runtime_token(target_val):
             target_rt = _normalize_android_runtime_request(target_val) or target_val.lower()
 
-        if cfg_unverified or (cfg_rt is None and ptr_unverified):
+        if cfg_unverified:
             runtime = None
             package_id = None
             sysdir_rel = None
+            selected_sdk_root = None
             runtime_unverified = True
+        elif cfg_rt is not None:
+            runtime = cfg_rt
+            package_id = cfg_pkg
+            sysdir_rel = cfg_sysdir
+            selected_sdk_root = cfg_sdk_root
+            runtime_unverified = False
+        elif ptr_unverified:
+            runtime = None
+            package_id = None
+            sysdir_rel = None
+            selected_sdk_root = None
+            runtime_unverified = True
+        elif ptr_rt is not None:
+            runtime = ptr_rt
+            package_id = ptr_pkg
+            sysdir_rel = ptr_sysdir
+            selected_sdk_root = ptr_sdk_root
+            runtime_unverified = False
         else:
-            runtime = cfg_rt or target_rt or ptr_rt
-            package_id = cfg_pkg or ptr_pkg
-            sysdir_rel = cfg_sysdir or ptr_sysdir
+            runtime = target_rt
+            package_id = None
+            sysdir_rel = None
+            selected_sdk_root = None
             runtime_unverified = False
 
         raw_dev_name = config_entries.get("hw.device.name") or pointer_entries.get("hw.device.name")
@@ -1606,6 +1710,7 @@ def _read_avd_metadata_from_disk(
         avd_data_dir=found_data_dir,
         pointer_ini=found_pointer_ini,
         runtime_unverified=runtime_unverified,
+        selected_sdk_root=selected_sdk_root,
     )
 
 
@@ -2478,30 +2583,27 @@ class AndroidDriver:
             return None
         return cand
 
-    def _find_sdk_root_for_sysdir(
+    def _resolve_avd_metadata_and_root(
         self,
-        candidate_roots: Sequence[Path],
-        sysdir_rel: str,
-    ) -> Path | None:
-        """Find the highest-priority SDK root containing ``sysdir_rel`` safely."""
-        rel_path = Path(sysdir_rel)
-        if rel_path.is_absolute() or ".." in rel_path.parts:
-            return None
-        for require_bootable in (True, False):
-            for root in candidate_roots:
-                try:
-                    img_dir = root / rel_path
-                    if (
-                        os.path.lexists(img_dir)
-                        and not img_dir.is_symlink()
-                        and img_dir.is_dir()
-                        and img_dir.resolve().is_relative_to(root.resolve())
-                        and (not require_bootable or _has_bootable_image_files(img_dir))
-                    ):
-                        return root
-                except (OSError, RuntimeError, ValueError):
-                    continue
-        return None
+        avd_name: str,
+        *,
+        env: Mapping[str, str],
+        discovered_roots: Sequence[Path],
+    ) -> tuple[_AvdDiskMetadata, str, Path | None]:
+        """Resolve AVD disk metadata, directory-scoped identity, and recorded SDK root.
+
+        Evaluates each candidate SDK root (recorded sidecar root first, then ``discovered_roots``)
+        independently so ``probe_capabilities()``, ``ensure_device()``, sidecar repair, and
+        ``boot_device()`` all select the exact same launch SDK root and verified runtime.
+        """
+        initial_meta = _read_avd_metadata_from_disk(avd_name, env=env, sdk_roots=discovered_roots)
+        avd_identity = _resolve_avd_identity(avd_name, env=env, meta=initial_meta)
+        recorded_root = self._load_avd_sdk_root(avd_name, avd_identity=avd_identity)
+        if recorded_root is None:
+            return initial_meta, avd_identity, None
+        candidate_roots = _dedupe_sdk_roots((recorded_root, *discovered_roots))
+        meta = _read_avd_metadata_from_disk(avd_name, env=env, sdk_roots=candidate_roots)
+        return meta, avd_identity, recorded_root
 
     def _resolve_boot_sdk_root(
         self,
@@ -2512,28 +2614,13 @@ class AndroidDriver:
     ) -> Path | None:
         """Resolve the SDK root holding ``avd_name``'s system image for ``emulator`` launch."""
         primary_sdk_root = tools.sdk_roots[0] if tools.sdk_roots else None
-        meta = _read_avd_metadata_from_disk(avd_name, env=base_env, sdk_roots=tools.sdk_roots)
-        avd_identity = _resolve_avd_identity(avd_name, env=base_env, meta=meta)
-        recorded_root = self._load_avd_sdk_root(avd_name, avd_identity=avd_identity)
-
-        candidate_roots: list[Path] = []
-        seen_keys: set[str] = set()
-        for root in (recorded_root, *tools.sdk_roots):
-            if root is None:
-                continue
-            key = _canonical_path_key(root)
-            if key not in seen_keys:
-                seen_keys.add(key)
-                candidate_roots.append(root)
-
-        if recorded_root is not None:
-            meta = _read_avd_metadata_from_disk(avd_name, env=base_env, sdk_roots=candidate_roots)
-
-        if meta.sysdir_rel is not None:
-            matched = self._find_sdk_root_for_sysdir(candidate_roots, meta.sysdir_rel)
-            if matched is not None:
-                return matched
-
+        meta, _avd_identity, recorded_root = self._resolve_avd_metadata_and_root(
+            avd_name,
+            env=base_env,
+            discovered_roots=tools.sdk_roots,
+        )
+        if meta.selected_sdk_root is not None:
+            return meta.selected_sdk_root
         if recorded_root is not None:
             return recorded_root
         return primary_sdk_root
@@ -3097,17 +3184,11 @@ class AndroidDriver:
             incompatible_avds: list[tuple[str, str]] = []
             for avd in avds:
                 _check_deadline(clean_deadline)
-                avd_meta = _read_avd_metadata_from_disk(
-                    avd, env=env_snapshot, sdk_roots=tools.sdk_roots
+                avd_meta, _avd_identity, _avd_recorded_root = self._resolve_avd_metadata_and_root(
+                    avd,
+                    env=env_snapshot,
+                    discovered_roots=tools.sdk_roots,
                 )
-                avd_identity = _resolve_avd_identity(avd, env=env_snapshot, meta=avd_meta)
-                avd_recorded_root = self._load_avd_sdk_root(avd, avd_identity=avd_identity)
-                if avd_recorded_root is not None:
-                    avd_meta = _read_avd_metadata_from_disk(
-                        avd,
-                        env=env_snapshot,
-                        sdk_roots=(avd_recorded_root, *tools.sdk_roots),
-                    )
                 avd_pkg = avd_meta.package_id
                 if avd_pkg is not None:
                     parsed_pkg = _parse_system_image_package_id(avd_pkg)
@@ -3370,7 +3451,8 @@ class AndroidDriver:
                     f"targets runtime {actual_rt_desc!r}"
                     if actual_rt_desc is not None
                     else (
-                        "has conflicting runtime evidence across configured image.sysdir paths"
+                        "has unverified or conflicting runtime evidence across configured "
+                        "image.sysdir paths"
                         if meta.runtime_unverified
                         else "has no verifiable runtime metadata"
                     )
@@ -3529,21 +3611,10 @@ class AndroidDriver:
                         sdk_root=primary_sdk_root,
                     )
                     env_snapshot = self._build_env(sdk_root=primary_sdk_root)
-                    initial_meta = _read_avd_metadata_from_disk(
-                        clean_name, env=env_snapshot, sdk_roots=tools.sdk_roots
-                    )
-                    avd_identity = _resolve_avd_identity(
-                        clean_name, env=env_snapshot, meta=initial_meta
-                    )
-                    recorded_root = self._load_avd_sdk_root(clean_name, avd_identity=avd_identity)
-                    meta = (
-                        _read_avd_metadata_from_disk(
-                            clean_name,
-                            env=env_snapshot,
-                            sdk_roots=(recorded_root, *tools.sdk_roots),
-                        )
-                        if recorded_root is not None
-                        else initial_meta
+                    meta, avd_identity, recorded_root = self._resolve_avd_metadata_and_root(
+                        clean_name,
+                        env=env_snapshot,
+                        discovered_roots=tools.sdk_roots,
                     )
                     conflict = self._verify_existing_avd_matches_spec(
                         spec=spec,
@@ -3558,47 +3629,48 @@ class AndroidDriver:
                     if conflict is not None:
                         return conflict
 
-                    # Repair missing directory-scoped SDK sidecar without recreating the AVD.
+                    # Repair missing or stale directory-scoped SDK sidecar with the exact
+                    # root selected during runtime verification.
                     repaired_root: Path | None = None
-                    if recorded_root is None and meta.sysdir_rel is not None:
-                        repaired_root = self._find_sdk_root_for_sysdir(
-                            tools.sdk_roots, meta.sysdir_rel
-                        )
-                        if repaired_root is not None:
-                            try:
-                                self._save_avd_sdk_root(
-                                    clean_name,
-                                    avd_identity=avd_identity,
-                                    sdk_root=repaired_root,
-                                    package_id=meta.package_id,
-                                    runtime=meta.runtime,
-                                )
-                            except (SimboxError, OSError) as meta_exc:
-                                return DriverActionResult(
-                                    ok=False,
-                                    backend=self.backend,
-                                    node_id=self._node_id,
-                                    action="ensure-device",
-                                    device=clean_name,
-                                    detail=(
-                                        f"Android AVD {clean_name!r} exists (state={prior_state}), "
-                                        "but failed to persist SDK root metadata: "
-                                        f"{sanitize_detail(str(meta_exc))}"
-                                    ),
-                                    duration_ms=self._duration_ms(started),
-                                    data={
-                                        "created": False,
-                                        "metadata_persisted": False,
-                                        "device_id": clean_name,
-                                        "serial": serial,
-                                        "preset": meta.device_name or clean_preset,
-                                        "sdk_root": str(repaired_root),
-                                        "error_type": type(meta_exc).__name__,
-                                        "lifecycle_transition": "noop",
-                                        "prior_state": prior_state,
-                                        "state": prior_state,
-                                    },
-                                )
+                    if meta.selected_sdk_root is not None and (
+                        recorded_root is None
+                        or not _paths_same_dir(recorded_root, meta.selected_sdk_root)
+                    ):
+                        repaired_root = meta.selected_sdk_root
+                        try:
+                            self._save_avd_sdk_root(
+                                clean_name,
+                                avd_identity=avd_identity,
+                                sdk_root=repaired_root,
+                                package_id=meta.package_id,
+                                runtime=meta.runtime,
+                            )
+                        except (SimboxError, OSError) as meta_exc:
+                            return DriverActionResult(
+                                ok=False,
+                                backend=self.backend,
+                                node_id=self._node_id,
+                                action="ensure-device",
+                                device=clean_name,
+                                detail=(
+                                    f"Android AVD {clean_name!r} exists (state={prior_state}), "
+                                    "but failed to persist SDK root metadata: "
+                                    f"{sanitize_detail(str(meta_exc))}"
+                                ),
+                                duration_ms=self._duration_ms(started),
+                                data={
+                                    "created": False,
+                                    "metadata_persisted": False,
+                                    "device_id": clean_name,
+                                    "serial": serial,
+                                    "preset": meta.device_name or clean_preset,
+                                    "sdk_root": str(repaired_root),
+                                    "error_type": type(meta_exc).__name__,
+                                    "lifecycle_transition": "noop",
+                                    "prior_state": prior_state,
+                                    "state": prior_state,
+                                },
+                            )
 
                     existing_data: dict[str, Any] = {
                         "created": False,
@@ -3745,10 +3817,14 @@ class AndroidDriver:
                             clean_name,
                             sdk_root=primary_sdk_root,
                         )
-                        race_meta = _read_avd_metadata_from_disk(
-                            clean_name,
-                            env=env_selected,
-                            sdk_roots=(selected.sdk_root, *tools.sdk_roots),
+                        race_meta, race_identity, race_recorded = (
+                            self._resolve_avd_metadata_and_root(
+                                clean_name,
+                                env=env_selected,
+                                discovered_roots=_dedupe_sdk_roots(
+                                    (selected.sdk_root, *tools.sdk_roots)
+                                ),
+                            )
                         )
                         race_conflict = self._verify_existing_avd_matches_spec(
                             spec=spec,
@@ -3763,53 +3839,46 @@ class AndroidDriver:
                         if race_conflict is not None:
                             return race_conflict
                         if clean_name in race_avds:
-                            race_identity = _resolve_avd_identity(
-                                clean_name, env=env_selected, meta=race_meta
-                            )
-                            race_recorded = self._load_avd_sdk_root(
-                                clean_name, avd_identity=race_identity
-                            )
-                            if race_recorded is None and race_meta.sysdir_rel is not None:
-                                race_sdk = self._find_sdk_root_for_sysdir(
-                                    (selected.sdk_root, *tools.sdk_roots),
-                                    race_meta.sysdir_rel,
-                                )
-                                if race_sdk is not None:
-                                    try:
-                                        self._save_avd_sdk_root(
-                                            clean_name,
-                                            avd_identity=race_identity,
-                                            sdk_root=race_sdk,
-                                            package_id=race_meta.package_id,
-                                            runtime=race_meta.runtime,
-                                        )
-                                    except (SimboxError, OSError) as meta_exc:
-                                        return DriverActionResult(
-                                            ok=False,
-                                            backend=self.backend,
-                                            node_id=self._node_id,
-                                            action="ensure-device",
-                                            device=clean_name,
-                                            detail=(
-                                                f"Android AVD {clean_name!r} exists after "
-                                                "concurrent creation, but failed to persist SDK "
-                                                f"root metadata: {sanitize_detail(str(meta_exc))}"
-                                            ),
-                                            duration_ms=self._duration_ms(started),
-                                            data={
-                                                "created": False,
-                                                "metadata_persisted": False,
-                                                "device_id": clean_name,
-                                                "serial": race_serial,
-                                                "preset": race_meta.device_name or clean_preset,
-                                                "runtime": race_meta.runtime or selected.runtime,
-                                                "sdk_root": str(race_sdk),
-                                                "error_type": type(meta_exc).__name__,
-                                                "lifecycle_transition": "noop",
-                                                "prior_state": race_prior_state,
-                                                "state": race_prior_state,
-                                            },
-                                        )
+                            race_sdk = race_meta.selected_sdk_root
+                            if race_sdk is not None and (
+                                race_recorded is None
+                                or not _paths_same_dir(race_recorded, race_sdk)
+                            ):
+                                try:
+                                    self._save_avd_sdk_root(
+                                        clean_name,
+                                        avd_identity=race_identity,
+                                        sdk_root=race_sdk,
+                                        package_id=race_meta.package_id,
+                                        runtime=race_meta.runtime,
+                                    )
+                                except (SimboxError, OSError) as meta_exc:
+                                    return DriverActionResult(
+                                        ok=False,
+                                        backend=self.backend,
+                                        node_id=self._node_id,
+                                        action="ensure-device",
+                                        device=clean_name,
+                                        detail=(
+                                            f"Android AVD {clean_name!r} exists after "
+                                            "concurrent creation, but failed to persist SDK "
+                                            f"root metadata: {sanitize_detail(str(meta_exc))}"
+                                        ),
+                                        duration_ms=self._duration_ms(started),
+                                        data={
+                                            "created": False,
+                                            "metadata_persisted": False,
+                                            "device_id": clean_name,
+                                            "serial": race_serial,
+                                            "preset": race_meta.device_name or clean_preset,
+                                            "runtime": race_meta.runtime or selected.runtime,
+                                            "sdk_root": str(race_sdk),
+                                            "error_type": type(meta_exc).__name__,
+                                            "lifecycle_transition": "noop",
+                                            "prior_state": race_prior_state,
+                                            "state": race_prior_state,
+                                        },
+                                    )
                             return DriverActionResult(
                                 ok=True,
                                 backend=self.backend,

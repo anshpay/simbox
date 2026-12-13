@@ -1571,6 +1571,40 @@ class TestSlice4ARoutingInvariants:
             is False
         )
 
+        # Non-canonical Android tokens (e.g. hyphenated android-36-1) stay exact opaque tokens
+        # on both requested and advertised sides rather than falling into Apple hyphen-to-dot
+        # parsing, while CoreSimulator hyphen-to-dot conversion remains intact.
+        assert parse_runtime_token("android-36-1") == ParsedRuntime(
+            normalized="android-36-1",
+            platform="android",
+            version=None,
+            build=None,
+        )
+        assert runtime_matches("android-36-1", ("android-36.1",), platform="android") is False
+        assert runtime_matches("android-36-1", ("android-36.1",), platform=None) is False
+        assert runtime_matches("android-36.1", ("android-36-1",), platform="android") is False
+        assert runtime_matches("36.1", ("android-36-1",), platform="android") is False
+        assert runtime_matches("android-36-1", ("android-36-1",), platform="android") is True
+        assert runtime_matches("android-36-1", ("android-36-1",), platform="ios") is False
+        assert runtime_matches("android-36.1", ("36.01",), platform="android") is True
+        assert runtime_matches("android-35", ("35",), platform="android") is True
+        assert (
+            runtime_matches(
+                "android-27.2",
+                ("27.2", "iOS 27.2 (24B8117)"),
+                platform="android",
+            )
+            is False
+        )
+        assert (
+            runtime_matches(
+                "com.apple.CoreSimulator.SimRuntime.iOS-27-2",
+                ("iOS 27.2",),
+                platform="ios",
+            )
+            is True
+        )
+
     def test_fresh_tart_host_oci_source_routing(self) -> None:
         from simbox.fabric.router import (
             extract_tart_source_runtimes,
@@ -1641,12 +1675,43 @@ class TestSlice4ARoutingInvariants:
             "macos-15",
             fresh_tart.supported_runtimes,
         )
-        # Dot-separated nonnumeric suffix works; truncated numeric prefixes are still rejected.
+        # Dot-separated nonnumeric suffix works; truncated numeric prefixes and unreadable
+        # macOS version tags reject the entire source rather than falling back to the basename.
         assert extract_tart_source_runtimes("registry.example/team/macos-26.2.stable:latest") == (
             "macos-26.2",
             "macos-26",
         )
+        assert extract_tart_source_runtimes(
+            "registry.example/team/macos-base:macos-26.2.stable"
+        ) == (
+            "macos-26.2",
+            "macos-26",
+        )
+        assert extract_tart_source_runtimes(
+            "registry.example/team/macos-26-base:macos-26.2.stable"
+        ) == (
+            "macos-26.2",
+            "macos-26",
+        )
         assert extract_tart_source_runtimes("registry.example/team/macos-15.7.1.2.3:latest") == ()
+        assert (
+            extract_tart_source_runtimes("registry.example/team/macos-15-base:macos-26.2.1.2.3")
+            == ()
+        )
+        assert (
+            extract_tart_source_runtimes("registry.example/team/macos-15-base:macos-15.7.1.2.3")
+            == ()
+        )
+        assert (
+            extract_tart_source_runtimes("registry.example/team/macos-15-base:macos-15.7.100") == ()
+        )
+        assert extract_tart_source_runtimes("registry.example/team/macos-15-base:macos-v26.2") == ()
+        assert extract_tart_source_runtimes("registry.example/team/macos-15-base:macos--26.2") == ()
+        assert not tart_source_satisfies_runtime(
+            "registry.example/team/macos-15-base:macos-26.2.1.2.3",
+            "macos-15",
+            fresh_tart.supported_runtimes,
+        )
         assert extract_tart_source_runtimes("registry.example/team/macos-15-base:tahoe") == ()
         assert extract_tart_source_runtimes("registry.example/team/macos-26-base:macos-26.2") == (
             "macos-26.2",
