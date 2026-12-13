@@ -549,6 +549,11 @@ def capture_app_preferences_defaults(
         raise FabricError(f"Failed to read preferences plist {actual_name!r}: {exc}") from exc
     try:
         parsed_plist = plistlib.loads(raw_plist)
+    except RecursionError as exc:
+        raise FabricError(
+            f"Preferences plist exceeds maximum nesting depth: {actual_name!r}",
+            hint="Reduce nesting depth in the app preferences plist before capturing state.",
+        ) from exc
     except (
         plistlib.InvalidFileException,
         ValueError,
@@ -1120,12 +1125,37 @@ def _check_path_components_no_symlink(root: Path, rel_posix: str) -> None:
             raise FabricError(f"Refusing symlinked path inside state container: {cur}")
 
 
+def _dir_is_case_insensitive(directory: Path) -> bool:
+    """Return True when ``directory`` resides on a case-insensitive filesystem."""
+    token = secrets.token_hex(8)
+    probe_lower = directory / f".simbox-ci-a-{token}"
+    probe_upper = directory / f".simbox-ci-A-{token}"
+    flags = (
+        os.O_CREAT
+        | os.O_EXCL
+        | os.O_WRONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = os.open(probe_lower, flags, 0o600)
+    try:
+        os.close(fd)
+        fd = -1
+        return os.path.lexists(probe_upper)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        with contextlib.suppress(OSError):
+            os.unlink(probe_lower)
+
+
 def restore_contained_regular_files(
     src_root: Path | None,
     dst_root: Path,
     *,
     subdirs: tuple[str, ...] = SIMSTATE_ALLOWED_SUBDIRS,
     extra_writes: Mapping[str, bytes] | None = None,
+    case_insensitive_extra_writes: bool = True,
     replace_subdirs: bool = True,
     max_files: int = _MAX_STATE_COPY_FILES,
     max_bytes: int = _MAX_STATE_COPY_BYTES,
@@ -1137,6 +1167,8 @@ def restore_contained_regular_files(
     touched. On failure or ``KeyboardInterrupt``, previously swapped subdirs are restored from
     preserved sibling backups (reporting preserved backup paths if rollback fails).
     """
+    if not isinstance(case_insensitive_extra_writes, bool):
+        raise FabricError("case_insensitive_extra_writes must be a bool")
     dst_root.mkdir(mode=0o700, parents=True, exist_ok=True)
     if dst_root.is_symlink() or not dst_root.is_dir():
         raise FabricError(f"State destination root is not a real directory: {dst_root}")
@@ -1144,6 +1176,7 @@ def restore_contained_regular_files(
 
     # 1. Read and validate all incoming payloads completely before mutating dst_root.
     staged_payloads: dict[str, dict[str, bytes]] = {sub: {} for sub in subdirs}
+    extra_writes_folded: dict[str, set[str]] = {sub: set() for sub in subdirs}
     total_files = 0
     total_bytes = 0
 
@@ -1193,11 +1226,17 @@ def restore_contained_regular_files(
                     f"extra_writes[{rel_path!r}] must be bytes, got {type(payload).__name__}"
                 )
             rel_in_sub_cf = "/".join(seg.casefold() for seg in rel_in_sub.split("/"))
-            existing_matches = [
-                existing_key
-                for existing_key in staged_payloads[matched_sub]
-                if "/".join(seg.casefold() for seg in existing_key.split("/")) == rel_in_sub_cf
-            ]
+            if case_insensitive_extra_writes:
+                extra_writes_folded[matched_sub].add(rel_in_sub_cf)
+                existing_matches = [
+                    existing_key
+                    for existing_key in staged_payloads[matched_sub]
+                    if "/".join(seg.casefold() for seg in existing_key.split("/")) == rel_in_sub_cf
+                ]
+            else:
+                existing_matches = (
+                    [rel_in_sub] if rel_in_sub in staged_payloads[matched_sub] else []
+                )
             if not existing_matches:
                 if total_files >= max_files:
                     raise FabricError(f"App state exceeds maximum file limit ({max_files})")
@@ -1237,9 +1276,14 @@ def restore_contained_regular_files(
             os.chmod(stage_dir, 0o700)
             staged_dirs.append((sub, target_sub, stage_dir))
             if not replace_subdirs and target_sub.is_dir():
-                staged_folded = {
-                    "/".join(seg.casefold() for seg in k.split("/")) for k in staged_payloads[sub]
-                }
+                dest_case_insensitive = _dir_is_case_insensitive(stage_dir)
+                staged_exact = staged_payloads[sub]
+                staged_folded = (
+                    {"/".join(seg.casefold() for seg in k.split("/")) for k in staged_payloads[sub]}
+                    if dest_case_insensitive
+                    else set()
+                )
+                extra_folded = extra_writes_folded[sub] if case_insensitive_extra_writes else set()
                 # Preserve existing files when merging.
                 for dirpath, dirnames, filenames in os.walk(
                     target_sub, topdown=True, followlinks=False, onerror=_raise_walk_error
@@ -1258,7 +1302,13 @@ def restore_contained_regular_files(
                             rel_existing_cf = "/".join(
                                 seg.casefold() for seg in rel_existing.split("/")
                             )
-                            if rel_existing_cf not in staged_folded:
+                            replaced_by_incoming = (
+                                (rel_existing_cf in staged_folded)
+                                if dest_case_insensitive
+                                else (rel_existing in staged_exact)
+                            )
+                            replaced_by_extra = rel_existing_cf in extra_folded
+                            if not replaced_by_incoming and not replaced_by_extra:
                                 dst_file = stage_dir / rel_existing
                                 dst_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                                 atomic_write_bytes(

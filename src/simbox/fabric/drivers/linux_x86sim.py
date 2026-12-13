@@ -1689,9 +1689,7 @@ class LinuxX86SimDriver:
         unsupported_axes: dict[str, str] = {}
 
         if clean_posture is not None:
-            if clean_posture == "default":
-                applied["posture"] = "default"
-            elif clean_posture in {"folded", "unfolded", "half-portrait", "half-landscape"}:
+            if clean_posture in {"folded", "unfolded", "half-portrait", "half-landscape"}:
                 try:
                     self._get_client().fold(
                         clean_name, posture=clean_posture, timeout=clean_timeout
@@ -1712,6 +1710,10 @@ class LinuxX86SimDriver:
                         },
                     )
                 applied["posture"] = clean_posture
+            elif clean_posture == "default":
+                unsupported_axes["posture"] = (
+                    "x86sim does not expose a CLI command to reset posture to 'default'"
+                )
             else:
                 unsupported_axes["posture"] = (
                     f"posture {clean_posture!r} must be expanded into folded/unfolded cells"

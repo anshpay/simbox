@@ -10,7 +10,9 @@ import io
 import json
 import os
 import plistlib
+import struct
 import subprocess
+import sys
 import tarfile
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
@@ -37,6 +39,7 @@ from simbox.fabric.models import (
 from simbox.fabric.protocol import (
     MAX_SIMSTATE_DATA_BYTES,
     MAX_SIMSTATE_FILES,
+    capture_app_preferences_defaults,
     copy_contained_regular_files,
     decode_plist_defaults,
     encode_plist_defaults,
@@ -185,7 +188,40 @@ class _FakeStateDriver:
         )
 
 
-def test_create_load_extract_deterministic_and_secret_redaction(tmp_path: Path) -> None:
+def _stub_noreplace_ok(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stub ``try_rename_noreplace`` for tests unrelated to host syscall probing."""
+    real_rename = os.rename
+
+    def _fake_noreplace(src: Path, dst: Path) -> bool:
+        if os.path.lexists(dst):
+            return False
+        real_rename(src, dst)
+        return True
+
+    monkeypatch.setattr("simbox.fabric.simstate.try_rename_noreplace", _fake_noreplace)
+
+
+def _deep_bplist_bytes(depth: int) -> bytes:
+    """Build a valid binary plist nested ``depth`` levels deep to trigger ``RecursionError``."""
+    body = bytearray(b"bplist00")
+    offsets: list[int] = []
+    for idx in range(depth - 1):
+        offsets.append(len(body))
+        body.append(0xA1)
+        body.extend(struct.pack(">H", idx + 1))
+    offsets.append(len(body))
+    body.extend(b"\x10\x00")
+    offset_table_offset = len(body)
+    for off in offsets:
+        body.extend(struct.pack(">I", off))
+    body.extend(struct.pack(">6xBBQQQ", 4, 2, depth, 0, offset_table_offset))
+    return bytes(body)
+
+
+def test_create_load_extract_deterministic_and_secret_redaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _stub_noreplace_ok(monkeypatch)
     files_dir = tmp_path / "seed"
     (files_dir / "Documents").mkdir(parents=True)
     (files_dir / "Documents" / "db.json").write_text('{"ok":true}\n', encoding="utf-8")
@@ -447,6 +483,7 @@ def test_driver_native_capture_and_restore_app_state(
 def test_cli_state_pack_verify_extract_diff_json(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    _stub_noreplace_ok(monkeypatch)
     monkeypatch.setenv("SIMBOX_HOME", str(tmp_path / "simbox-home"))
     seed_dir = tmp_path / "seed"
     (seed_dir / "Documents").mkdir(parents=True)
@@ -1023,8 +1060,9 @@ def test_restore_fallback_preserves_backup_and_exchange_interrupt_recovers(
 
 
 def test_x86sim_symlink_parent_malformed_stage_strict_permissions_and_redaction(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    _stub_noreplace_ok(monkeypatch)
     paths = SimboxPaths(home=tmp_path / "simbox-home")
     x86_data = tmp_path / "x86-data"
     dev_dir = x86_data / "devices" / "sim1"
@@ -1681,14 +1719,42 @@ def test_case_insensitive_prefs_plist_capture_redaction_ambiguity_and_empty_dict
     assert "files/Library/Preferences/Com.Example.Demo.plist" not in cap_res.fixture.member_hashes
     assert b"sk-mixed-case-secret" not in gzip.decompress(cap_state.read_bytes())
 
-    # 2. Ambiguous case-colliding plists fail closed in BOTH x86sim and MacNativeDriver.
-    (x86_container / "Library" / "Preferences" / "com.example.demo.plist").write_bytes(
-        plistlib.dumps({"other": 1}, fmt=plistlib.FMT_BINARY)
-    )
+    # 2. Ambiguous case-colliding plists fail closed in BOTH x86sim and MacNativeDriver
+    #    (use a scoped os.scandir double so this runs identically on case-insensitive APFS).
+    prefs_dir_resolved = (x86_container / "Library" / "Preferences").resolve(strict=True)
+    real_scandir = os.scandir
+
+    class _FakeDirEntry:
+        def __init__(self, parent: Path, name: str) -> None:
+            self.name = name
+            self.path = str(parent / name)
+
+    class _FakeScandirCtx:
+        def __init__(self, entries: list[_FakeDirEntry]) -> None:
+            self._entries = entries
+
+        def __enter__(self) -> list[_FakeDirEntry]:
+            return self._entries
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+    def _ambiguous_scandir(path: Any = ".") -> Any:
+        try:
+            resolved = Path(os.fspath(path)).resolve(strict=False)
+        except (TypeError, OSError):
+            return real_scandir(path)
+        if resolved == prefs_dir_resolved:
+            return _FakeScandirCtx(
+                [
+                    _FakeDirEntry(prefs_dir_resolved, "com.example.demo.plist"),
+                    _FakeDirEntry(prefs_dir_resolved, "Com.Example.Demo.plist"),
+                ]
+            )
+        return real_scandir(path)
+
     amb_stage = tmp_path / "amb-stage"
     amb_stage.mkdir()
-    with pytest.raises(FabricError, match="Ambiguous preferences plist"):
-        x86.capture_app_state("sim1", "com.example.demo", amb_stage)
 
     mac = MacNativeDriver()
     monkeypatch.setattr(mac, "_require_binary", lambda name, hint="": "/usr/bin/xcrun")
@@ -1700,11 +1766,15 @@ def test_case_insensitive_prefs_plist_capture_redaction_ambiguity_and_empty_dict
             list(cmd), 0, stdout=f"{x86_container}\n", stderr=""
         ),
     )
-    with pytest.raises(FabricError, match="Ambiguous preferences plist"):
-        mac.capture_app_state("iPhone 18", "com.example.demo", amb_stage)
 
-    # Remove one duplicate so MacNativeDriver captures mixed-case plist cleanly.
-    (x86_container / "Library" / "Preferences" / "com.example.demo.plist").unlink()
+    with monkeypatch.context() as amb_mp:
+        amb_mp.setattr("simbox.fabric.protocol.os.scandir", _ambiguous_scandir)
+        with pytest.raises(FabricError, match="Ambiguous preferences plist"):
+            x86.capture_app_state("sim1", "com.example.demo", amb_stage)
+        with pytest.raises(FabricError, match="Ambiguous preferences plist"):
+            mac.capture_app_state("iPhone 18", "com.example.demo", amb_stage)
+
+    # Without the ambiguity double, MacNativeDriver captures the mixed-case plist cleanly.
     mac_stage = tmp_path / "mac-mixed-stage"
     mac_stage.mkdir()
     mac_cap = mac.capture_app_state("iPhone 18", "com.example.demo", mac_stage)
@@ -1722,7 +1792,9 @@ def test_case_insensitive_prefs_plist_capture_redaction_ambiguity_and_empty_dict
     )
     assert b"sk-mixed-case-secret" not in gzip.decompress(direct_out.read_bytes())
     direct_ext = tmp_path / "direct-mixed-ext"
-    extract_simstate(direct_out, direct_ext)
+    with monkeypatch.context() as ext_mp:
+        _stub_noreplace_ok(ext_mp)
+        extract_simstate(direct_out, direct_ext)
     redacted_plist = plistlib.loads(
         (direct_ext / "files" / "Library" / "Preferences" / "Com.Example.Demo.plist").read_bytes()
     )
@@ -1919,6 +1991,10 @@ def test_restore_device_state_preserves_partial_permission_failure_details(
     assert "timed out" in err_msg
     assert "privacy" in err_hint.lower()
     assert "app is installed" not in err_hint.lower()
+    assert (mac_container / "Documents" / "a.txt").read_bytes() == b"hello"
+    assert plistlib.loads(
+        (mac_container / "Library" / "Preferences" / "com.example.demo.plist").read_bytes()
+    ) == {"flag": True}
 
     # Alternate structured result keys (restored_file_count / files_restored) also surface clearly.
     class _PartialCustomDriver(_FakeStateDriver):
@@ -2132,3 +2208,417 @@ def test_cli_state_pack_defaults_json_raw_default_and_encoded_opt_in(
     enc_decoded = decode_plist_defaults(enc_fix.defaults)
     assert isinstance(enc_decoded["entry"], bytes)
     assert enc_decoded["entry"] == b"abc"
+
+
+def test_x86sim_configure_ui_posture_default_unsupported_and_omitted_noop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = SimboxPaths(home=tmp_path / "simbox-home")
+    x86 = LinuxX86SimDriver(paths=paths)
+    fold_calls: list[tuple[str, str]] = []
+
+    class _FakeClient:
+        def fold(self, name: str, *, posture: str, timeout: float = 30.0) -> None:
+            fold_calls.append((name, posture))
+
+    monkeypatch.setattr(x86, "_get_client", lambda: _FakeClient())
+
+    # 1. Explicitly requesting posture="default" reports unsupported without claiming applied.
+    res_default = x86.configure_ui("duo", posture="default")
+    assert res_default.ok is True
+    assert "posture" not in res_default.data["applied"]
+    assert "posture" in res_default.data["unsupported_axes"]
+    assert "default" in res_default.data["unsupported_axes"]["posture"]
+    assert fold_calls == []
+
+    # 2. Omitting posture (posture=None) remains a no-op.
+    res_none = x86.configure_ui("duo")
+    assert res_none.ok is True
+    assert res_none.data["applied"] == {}
+    assert res_none.data["unsupported_axes"] == {}
+    assert fold_calls == []
+
+    # 3. Supported explicit foldable postures still delegate to client.fold().
+    res_folded = x86.configure_ui("duo", posture="folded")
+    assert res_folded.ok is True
+    assert res_folded.data["applied"] == {"posture": "folded"}
+    assert res_folded.data["unsupported_axes"] == {}
+    assert fold_calls == [("duo", "folded")]
+
+
+def test_mac_native_locale_truncated_read_rejected_before_write(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mac = MacNativeDriver()
+    monkeypatch.setattr(mac, "_require_binary", lambda name, hint="": "/usr/bin/xcrun")
+    monkeypatch.setattr(mac, "_resolve_device_udid", lambda name: "UDID-TRUNC")
+
+    # 1. Prefix-truncated defaults read output fails closed BEFORE writing AppleLocale.
+    seen_cmds: list[list[str]] = []
+
+    def _prefix_truncated_read(
+        cmd: Sequence[str], *, timeout: float = 30.0, max_bytes: int = 1024
+    ) -> subprocess.CompletedProcess[str]:
+        seen_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(
+            list(cmd), 0, stdout="[output truncated]\nen_US\n", stderr=""
+        )
+
+    monkeypatch.setattr(mac, "_run_tool", _prefix_truncated_read)
+    with pytest.raises(FabricError, match="truncated"):
+        mac.configure_ui("iPhone 18", locale="ja_JP")
+    assert len(seen_cmds) == 1
+    assert not any("write" in cmd for cmd in seen_cmds)
+
+    # 2. Attribute-flagged stdout_truncated=True also fails closed BEFORE writing AppleLocale.
+    seen_cmds.clear()
+
+    class _TruncatedProc(subprocess.CompletedProcess[str]):
+        stdout_truncated = True
+
+    def _flag_truncated_read(
+        cmd: Sequence[str], *, timeout: float = 30.0, max_bytes: int = 1024
+    ) -> subprocess.CompletedProcess[str]:
+        seen_cmds.append(list(cmd))
+        return _TruncatedProc(list(cmd), 0, stdout="en_US\n", stderr="")
+
+    monkeypatch.setattr(mac, "_run_tool", _flag_truncated_read)
+    with pytest.raises(FabricError, match="truncated"):
+        mac.configure_ui("iPhone 18", locale="ja_JP")
+    assert len(seen_cmds) == 1
+    assert not any("write" in cmd for cmd in seen_cmds)
+
+    # 3. Complete read and confirmed-absent read both continue succeeding.
+    for read_proc in (
+        subprocess.CompletedProcess(["xcrun"], 0, stdout="en_US\n", stderr=""),
+        subprocess.CompletedProcess(
+            ["xcrun"], 1, stdout="", stderr="The domain/default pair does not exist"
+        ),
+    ):
+        seen_cmds.clear()
+
+        def _ok_run(
+            cmd: Sequence[str],
+            *,
+            timeout: float = 30.0,
+            max_bytes: int = 1024,
+            _rp: subprocess.CompletedProcess[str] = read_proc,
+        ) -> subprocess.CompletedProcess[str]:
+            seen_cmds.append(list(cmd))
+            if "read" in cmd and "AppleLocale" in cmd:
+                return _rp
+            return subprocess.CompletedProcess(list(cmd), 0, stdout="", stderr="")
+
+        monkeypatch.setattr(mac, "_run_tool", _ok_run)
+        ok_res = mac.configure_ui("iPhone 18", locale="ja_JP")
+        assert ok_res.ok is True
+        assert ok_res.data["applied"]["locale"] == "ja_JP"
+        assert any("write" in cmd and "AppleLocale" in cmd for cmd in seen_cmds)
+        assert any("write" in cmd and "AppleLanguages" in cmd for cmd in seen_cmds)
+
+
+def test_deeply_nested_plist_recursion_error_translated_to_fabric_error(tmp_path: Path) -> None:
+    deep_bytes = _deep_bplist_bytes(min(sys.getrecursionlimit() + 100, 65000))
+    container = tmp_path / "deep-container"
+    prefs = container / "Library" / "Preferences"
+    prefs.mkdir(parents=True)
+    (prefs / "com.example.demo.plist").write_bytes(deep_bytes)
+
+    # 1. capture_app_preferences_defaults translates RecursionError to FabricError.
+    with pytest.raises(
+        FabricError, match="Preferences plist exceeds maximum nesting depth"
+    ) as cap_exc:
+        capture_app_preferences_defaults(container, "com.example.demo")
+    assert cap_exc.value.hint
+
+    # 2. create_simstate(..., redact=True) translates RecursionError to FabricError.
+    with pytest.raises(
+        FabricError, match="Preferences plist exceeds maximum nesting depth"
+    ) as pack_exc:
+        create_simstate(
+            tmp_path / "deep.simstate",
+            name="deep",
+            bundle_id="com.example.demo",
+            files_dir=container,
+            redact=True,
+        )
+    assert pack_exc.value.hint
+
+    # 3. Parseable-but-deep plists (> max_depth=32) still hit encode_plist_defaults depth guard.
+    nested: dict[str, Any] = {"leaf": "v"}
+    for _ in range(40):
+        nested = {"nested": nested}
+    (prefs / "com.example.demo.plist").write_bytes(plistlib.dumps(nested, fmt=plistlib.FMT_BINARY))
+    with pytest.raises(FabricError, match="exceeds maximum nesting depth"):
+        capture_app_preferences_defaults(container, "com.example.demo")
+    with pytest.raises(FabricError, match="exceeds maximum nesting depth"):
+        create_simstate(
+            tmp_path / "deep40.simstate",
+            name="deep40",
+            bundle_id="com.example.demo",
+            files_dir=container,
+            redact=True,
+        )
+
+
+def test_restore_contained_regular_files_merge_respects_volume_case_sensitivity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Probe whether tmp_path is on a case-sensitive volume.
+    probe_a = tmp_path / ".test-case-probe-a"
+    probe_b = tmp_path / ".test-case-probe-A"
+    probe_a.write_bytes(b"1")
+    fs_is_case_insensitive = os.path.lexists(probe_b)
+    probe_a.unlink()
+
+    if not fs_is_case_insensitive:
+        # 1. On case-sensitive volumes, merge preserves Documents/Save.json alongside save.json
+        #    while still replacing case-variant Library/Preferences plists from extra_writes.
+        dst = tmp_path / "cs-dst"
+        (dst / "Documents").mkdir(parents=True)
+        (dst / "Documents" / "Save.json").write_bytes(b"upper-existing")
+        (dst / "Documents" / "save.json").write_bytes(b"lower-old")
+        (dst / "Library" / "Preferences").mkdir(parents=True)
+        (dst / "Library" / "Preferences" / "Com.Example.Demo.plist").write_bytes(
+            plistlib.dumps({"old": 1}, fmt=plistlib.FMT_BINARY)
+        )
+        (dst / "Library" / "Preferences" / "other.plist").write_bytes(
+            plistlib.dumps({"keep": True}, fmt=plistlib.FMT_BINARY)
+        )
+
+        src = tmp_path / "cs-src"
+        (src / "Documents").mkdir(parents=True)
+        (src / "Documents" / "save.json").write_bytes(b"lower-new")
+
+        new_prefs = plistlib.dumps({"fresh": True}, fmt=plistlib.FMT_BINARY)
+        restore_contained_regular_files(
+            src,
+            dst,
+            extra_writes={"Library/Preferences/com.example.demo.plist": new_prefs},
+            replace_subdirs=False,
+        )
+        assert (dst / "Documents" / "Save.json").read_bytes() == b"upper-existing"
+        assert (dst / "Documents" / "save.json").read_bytes() == b"lower-new"
+        assert not os.path.lexists(dst / "Library" / "Preferences" / "Com.Example.Demo.plist")
+        assert plistlib.loads(
+            (dst / "Library" / "Preferences" / "com.example.demo.plist").read_bytes()
+        ) == {"fresh": True}
+        assert plistlib.loads((dst / "Library" / "Preferences" / "other.plist").read_bytes()) == {
+            "keep": True
+        }
+        # Probe file is cleaned up cleanly.
+        assert list((dst / "Documents").glob(".simbox-ci-*")) == []
+        assert list((dst / "Library" / "Preferences").glob(".simbox-ci-*")) == []
+
+    # 2. On case-insensitive volumes, merge skips case-colliding existing files cleanly.
+    ci_dst = tmp_path / "ci-dst"
+    (ci_dst / "Documents").mkdir(parents=True)
+    (ci_dst / "Documents" / "Save.json").write_bytes(b"upper-existing")
+    (ci_dst / "Documents" / "keep.txt").write_bytes(b"stay")
+
+    ci_src = tmp_path / "ci-src"
+    (ci_src / "Documents").mkdir(parents=True)
+    (ci_src / "Documents" / "save.json").write_bytes(b"lower-new")
+
+    monkeypatch.setattr("simbox.fabric.protocol._dir_is_case_insensitive", lambda _d: True)
+    restore_contained_regular_files(ci_src, ci_dst, replace_subdirs=False)
+    doc_names = sorted(p.name for p in (ci_dst / "Documents").iterdir())
+    assert doc_names == ["keep.txt", "save.json"]
+    assert (ci_dst / "Documents" / "save.json").read_bytes() == b"lower-new"
+    assert (ci_dst / "Documents" / "keep.txt").read_bytes() == b"stay"
+
+
+def test_restore_device_state_succeeds_when_noreplace_unsupported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = SimboxPaths(home=tmp_path / "simbox-home")
+    x86_data = tmp_path / "x86-data"
+    (x86_data / "devices" / "sim1").mkdir(parents=True)
+    x86 = LinuxX86SimDriver(paths=paths, env_overrides={"X86SIM_DATA": str(x86_data)})
+    x86_manifest = NodeCapabilityManifest(
+        node_id=x86.node_id,
+        backend=BackendKind.LINUX_X86SIM,
+        provenance=HardwareProvenance.LINUX_EMULATED,
+        status=NodeStatus.READY,
+        host_os="linux",
+        host_arch="x86_64",
+        cpu_cores=4,
+        memory_gb=8.0,
+        supported_platforms=("ios",),
+        supported_steps=(StepKind.DEV_RUN,),
+        labels=("local",),
+    )
+
+    state_file = tmp_path / "ok.simstate"
+    create_simstate(
+        state_file,
+        name="ok-restore",
+        bundle_id="com.example.demo",
+        files_map={"Documents/hello.txt": b"world"},
+        defaults={"mode": "pro"},
+    )
+
+    noreplace_calls: list[tuple[Path, Path]] = []
+
+    def _unsupported_noreplace(src: Path, dst: Path) -> None:
+        noreplace_calls.append((src, dst))
+        return None
+
+    monkeypatch.setattr("simbox.fabric.simstate.try_rename_noreplace", _unsupported_noreplace)
+
+    res = restore_device_state(
+        paths,
+        state_path=state_file,
+        device_name="sim1",
+        executors={x86_manifest.node_id: (x86_manifest, x86)},
+    )
+    assert res.ok is True
+    assert noreplace_calls == []
+    container = x86_data / "devices" / "sim1" / "app-state" / "com.example.demo"
+    assert (container / "Documents" / "hello.txt").read_bytes() == b"world"
+    assert plistlib.loads(
+        (container / "Library" / "Preferences" / "com.example.demo.plist").read_bytes()
+    ) == {"mode": "pro"}
+
+    # Tampered archive still fails verification BEFORE invoking the driver.
+    tampered = tmp_path / "tampered.simstate"
+    with (
+        tarfile.open(state_file, "r:gz") as src_tf,
+        gzip.GzipFile(tampered, "wb", mtime=0) as gz,
+        tarfile.open(fileobj=gz, mode="w|", format=tarfile.PAX_FORMAT) as dst_tf,
+    ):
+        for m in src_tf.getmembers():
+            ef = src_tf.extractfile(m)
+            assert ef is not None
+            data = ef.read()
+            if m.name == "files/Documents/hello.txt":
+                data = b"tampered"
+            info = tarfile.TarInfo(name=m.name)
+            info.size = len(data)
+            info.mode = 0o644
+            dst_tf.addfile(info, io.BytesIO(data))
+
+    driver_called = False
+
+    class _SpyDriver(_FakeStateDriver):
+        def restore_app_state(self, *args: Any, **kwargs: Any) -> DriverActionResult:
+            nonlocal driver_called
+            driver_called = True
+            return super().restore_app_state(*args, **kwargs)
+
+    spy = _SpyDriver()
+    spy_manifest = spy.probe_capabilities()
+    with pytest.raises(FabricError, match="SHA-256 tamper verification failed"):
+        restore_device_state(
+            paths,
+            state_path=tampered,
+            device_name="sim1",
+            executors={spy_manifest.node_id: (spy_manifest, spy)},
+        )
+    assert driver_called is False
+    assert noreplace_calls == []
+
+
+def test_restore_device_state_unconfirmed_file_outcome_does_not_infer_from_manifest(
+    tmp_path: Path,
+) -> None:
+    paths = SimboxPaths(home=tmp_path / "simbox-home")
+    state_file = tmp_path / "with-files.simstate"
+    create_simstate(
+        state_file,
+        name="unconfirmed",
+        bundle_id="com.example.demo",
+        files_map={"Documents/a.txt": b"hello"},
+        permissions={"camera": "grant", "photos": "grant"},
+    )
+
+    class _ConfigurablePermFailDriver(_FakeStateDriver):
+        def __init__(self, payload: dict[str, Any]) -> None:
+            super().__init__()
+            self._payload = payload
+
+        def restore_app_state(
+            self,
+            name: str,
+            bundle_id: str,
+            files_root: Path,
+            *,
+            defaults: Mapping[str, Any] | None = None,
+            permissions: Mapping[str, str] | None = None,
+            strict_permissions: bool = False,
+            timeout: float = 60.0,
+        ) -> DriverActionResult:
+            return DriverActionResult(
+                ok=False,
+                action="restore_app_state",
+                node_id=self.node_id,
+                backend=self.backend,
+                device=name,
+                detail="permission error",
+                data=self._payload,
+            )
+
+    # 1. No file-write confirmation and no applied permissions: never claims files were restored.
+    drv_unknown = _ConfigurablePermFailDriver({"permissions_failed": {"photos": "exit 1: denied"}})
+    m_unknown = drv_unknown.probe_capabilities()
+    with pytest.raises(FabricError) as exc_unknown:
+        restore_device_state(
+            paths,
+            state_path=state_file,
+            device_name="sim1",
+            executors={m_unknown.node_id: (m_unknown, drv_unknown)},
+        )
+    msg_unknown = exc_unknown.value.message
+    assert "app container files restored" not in msg_unknown
+    assert "container file(s) restored" not in msg_unknown
+    assert not msg_unknown.startswith("Partially restored")
+    assert (
+        "app container state may have been modified (driver did not confirm file write outcome)"
+        in msg_unknown
+    )
+    assert "photos (exit 1: denied)" in msg_unknown
+
+    # 2. Applied permission present + unconfirmed file write outcome reports BOTH honestly.
+    drv_mixed = _ConfigurablePermFailDriver(
+        {
+            "permissions_applied": {"camera": "grant"},
+            "permissions_failed": {"photos": "exit 1: denied"},
+        }
+    )
+    m_mixed = drv_mixed.probe_capabilities()
+    with pytest.raises(FabricError) as exc_mixed:
+        restore_device_state(
+            paths,
+            state_path=state_file,
+            device_name="sim1",
+            executors={m_mixed.node_id: (m_mixed, drv_mixed)},
+        )
+    msg_mixed = exc_mixed.value.message
+    assert msg_mixed.startswith("Partially restored")
+    assert "permissions applied: camera=grant" in msg_mixed
+    assert (
+        "app container state may have been modified (driver did not confirm file write outcome)"
+        in msg_mixed
+    )
+    assert "container file(s) restored" not in msg_mixed
+
+    # 3. Driver explicitly confirming 0 files written does not claim partial restore or unknown.
+    drv_zero = _ConfigurablePermFailDriver(
+        {
+            "restored_file_count": 0,
+            "permissions_failed": {"photos": "exit 1: denied"},
+        }
+    )
+    m_zero = drv_zero.probe_capabilities()
+    with pytest.raises(FabricError) as exc_zero:
+        restore_device_state(
+            paths,
+            state_path=state_file,
+            device_name="sim1",
+            executors={m_zero.node_id: (m_zero, drv_zero)},
+        )
+    msg_zero = exc_zero.value.message
+    assert "container file(s) restored" not in msg_zero
+    assert "driver did not confirm file write outcome" not in msg_zero
+    assert not msg_zero.startswith("Partially restored")
+    assert "photos (exit 1: denied)" in msg_zero

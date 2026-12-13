@@ -2440,6 +2440,15 @@ class MacNativeDriver:
                     ),
                 ) from exc
             if read_proc.returncode == 0:
+                if _is_stdout_truncated(read_proc):
+                    raise FabricError(
+                        "Failed to read prior AppleLocale before changing locale: "
+                        "defaults read output was truncated",
+                        hint=(
+                            "Refused to overwrite AppleLocale because the existing value could "
+                            "not be determined safely."
+                        ),
+                    )
                 prior_locale = read_proc.stdout.strip()
             else:
                 read_stderr_lower = (read_proc.stderr or "").lower()

@@ -83,6 +83,7 @@ MIN_SIMLOCK_TTL_SECONDS = 5
 MAX_SIMLOCK_TTL_SECONDS = 86_400
 DEFAULT_SIMLOCK_TTL_SECONDS = 300
 MAX_EXTRA_ARGS = 32
+_MAX_A11Y_TREE_NODES = 10_000
 
 logger = logging.getLogger(__name__)
 
@@ -179,6 +180,7 @@ _SIMLOCK_SUBCMD_RELEASE_RE = re.compile(r"(?m)^[ \t]*(?:simlock[ \t]+)?release(?
 _SIMLOCK_TEXT_LEASE_ID_RE = re.compile(
     r"(?i)\blease[ _-]?id[ \t]*[:=][ \t]*([A-Za-z0-9][A-Za-z0-9._-]{3,63})\b"
 )
+_SIMLOCK_TEXT_TTL_DEADLINE_RE = re.compile(r"(?i)\bttl[ _-]?deadline[ \t]*[:=][ \t]*([^\s,;]+)")
 _SIMLOCK_TEXT_EXPIRES_RE = re.compile(
     r"(?i)\b(?:expires[ _-]?at|deadline|expiration)[ \t]*[:=][ \t]*([^\s,;]+)"
 )
@@ -723,19 +725,40 @@ def _parse_simlock_duration_value(raw: Any, *, default_unit: str = "s") -> float
     return None
 
 
-def _parse_simlock_deadline_value(raw: Any) -> datetime | None:
+def _has_cli_flag(help_text: str, flag: str) -> bool:
+    return re.search(rf"(?<![A-Za-z0-9-]){re.escape(flag)}(?![A-Za-z0-9-])", help_text) is not None
+
+
+def _parse_simlock_deadline_value(raw: Any, *, epoch_unit: str = "auto") -> datetime | None:
     if isinstance(raw, bool):
         return None
     if isinstance(raw, str):
-        return _parse_iso_utc(raw.strip())
+        stripped = raw.strip()
+        if not stripped:
+            return None
+        parsed_iso = _parse_iso_utc(stripped)
+        if parsed_iso is not None:
+            return parsed_iso
+        if epoch_unit == "ms" and re.match(r"^[0-9]+(?:\.[0-9]+)?\Z", stripped):
+            try:
+                num = float(stripped)
+            except (OverflowError, ValueError):
+                return None
+            if not math.isfinite(num):
+                return None
+            try:
+                return datetime.fromtimestamp(num / 1000.0, tz=UTC)
+            except (OverflowError, OSError, ValueError):
+                return None
+        return None
     if isinstance(raw, (int, float)):
         try:
             num = float(raw)
         except OverflowError:
             return None
-        if not math.isfinite(num) or num <= 0.0:
+        if not math.isfinite(num):
             return None
-        if num >= 1e11:
+        if epoch_unit == "ms" or num >= 1e11:
             num /= 1000.0
         try:
             return datetime.fromtimestamp(num, tz=UTC)
@@ -749,6 +772,7 @@ def _probe_external_simlock_cli(
     *,
     timeout: float = 5.0,
     include_version: bool = False,
+    require_detach: bool = True,
 ) -> _ExternalSimlockProbe:
     """Probe ``<simlock_bin> --help`` under ``LC_ALL=C`` to verify Callstack simlock CLI."""
     probe_timeout = min(max(timeout, 0.5), 5.0)
@@ -793,17 +817,7 @@ def _probe_external_simlock_cli(
             ),
         )
     flag_text = help_text
-    if not any(
-        tok in flag_text
-        for tok in (
-            "--timeout",
-            "--ttl",
-            "--duration",
-            "--detach",
-            "--device",
-            "--platform",
-        )
-    ):
+    if require_detach and not _has_cli_flag(flag_text, "--detach"):
         with contextlib.suppress(SimboxError, OSError):
             lease_help = run_argv(
                 [simlock_bin, "lease", "--help"],
@@ -813,57 +827,75 @@ def _probe_external_simlock_cli(
             )
             if lease_help.returncode == 0:
                 flag_text = f"{flag_text}\n{lease_help.stdout or ''}\n{lease_help.stderr or ''}"
+    supports_detach = _has_cli_flag(flag_text, "--detach")
     version = _probe_tool_version(simlock_bin) if include_version else None
+    if require_detach and not supports_detach:
+        return _ExternalSimlockProbe(
+            supported=False,
+            adapter="callstack-simlock",
+            binary_path=simlock_bin,
+            version=version,
+            supports_json=_has_cli_flag(flag_text, "--json"),
+            supports_timeout=_has_cli_flag(flag_text, "--timeout"),
+            supports_ttl=_has_cli_flag(flag_text, "--ttl"),
+            supports_duration=_has_cli_flag(flag_text, "--duration"),
+            supports_detach=False,
+            supports_device=_has_cli_flag(flag_text, "--device"),
+            supports_platform=_has_cli_flag(flag_text, "--platform"),
+            warning=sanitize_warning(
+                f"External simlock CLI at {simlock_bin} does not advertise '--detach' "
+                "required for one-shot lease acquisition; using built-in flock lease manager."
+            ),
+        )
     return _ExternalSimlockProbe(
         supported=True,
         adapter="callstack-simlock",
         binary_path=simlock_bin,
         version=version,
-        supports_json="--json" in flag_text,
-        supports_timeout="--timeout" in flag_text,
-        supports_ttl="--ttl" in flag_text,
-        supports_duration="--duration" in flag_text,
-        supports_detach="--detach" in flag_text,
-        supports_device="--device" in flag_text,
-        supports_platform="--platform" in flag_text,
+        supports_json=_has_cli_flag(flag_text, "--json"),
+        supports_timeout=_has_cli_flag(flag_text, "--timeout"),
+        supports_ttl=_has_cli_flag(flag_text, "--ttl"),
+        supports_duration=_has_cli_flag(flag_text, "--duration"),
+        supports_detach=supports_detach,
+        supports_device=_has_cli_flag(flag_text, "--device"),
+        supports_platform=_has_cli_flag(flag_text, "--platform"),
     )
 
 
 def _extract_lease_metadata_from_mapping(
     sources: Sequence[Mapping[str, Any]],
 ) -> tuple[datetime | None, float | None]:
-    expires_at: datetime | None = None
-    ttl_seconds: float | None = None
     for src in sources:
-        if expires_at is None:
-            for exp_key in ("expiresAt", "expires_at", "deadline", "expiration", "expires"):
-                if exp_key in src:
-                    parsed_exp = _parse_simlock_deadline_value(src[exp_key])
-                    if parsed_exp is not None:
-                        expires_at = parsed_exp
-                        break
-        if ttl_seconds is None:
-            for ms_key in ("ttlMs", "ttl_ms", "durationMs", "duration_ms"):
-                if ms_key in src:
-                    parsed_ttl = _parse_simlock_duration_value(src[ms_key], default_unit="ms")
-                    if parsed_ttl is not None:
-                        ttl_seconds = parsed_ttl
-                        break
-        if ttl_seconds is None:
-            for sec_key in (
-                "ttlSeconds",
-                "ttl_seconds",
-                "durationSeconds",
-                "duration_seconds",
-                "ttl",
-                "duration",
-            ):
-                if sec_key in src:
-                    parsed_ttl = _parse_simlock_duration_value(src[sec_key], default_unit="s")
-                    if parsed_ttl is not None:
-                        ttl_seconds = parsed_ttl
-                        break
-    return expires_at, ttl_seconds
+        for dl_key in ("ttlDeadline", "ttl_deadline"):
+            if dl_key in src:
+                parsed_dl = _parse_simlock_deadline_value(src[dl_key], epoch_unit="ms")
+                if parsed_dl is not None:
+                    return parsed_dl, None
+    for src in sources:
+        for exp_key in ("expiresAt", "expires_at", "deadline", "expiration", "expires"):
+            if exp_key in src:
+                parsed_exp = _parse_simlock_deadline_value(src[exp_key])
+                if parsed_exp is not None:
+                    return parsed_exp, None
+    for src in sources:
+        for ms_key in ("ttlMs", "ttl_ms", "durationMs", "duration_ms"):
+            if ms_key in src:
+                parsed_ttl = _parse_simlock_duration_value(src[ms_key], default_unit="ms")
+                if parsed_ttl is not None:
+                    return None, parsed_ttl
+        for sec_key in (
+            "ttlSeconds",
+            "ttl_seconds",
+            "durationSeconds",
+            "duration_seconds",
+            "ttl",
+            "duration",
+        ):
+            if sec_key in src:
+                parsed_ttl = _parse_simlock_duration_value(src[sec_key], default_unit="s")
+                if parsed_ttl is not None:
+                    return None, parsed_ttl
+    return None, None
 
 
 def _parse_external_simlock_lease_output(stdout: str) -> _ExternalSimlockLeaseInfo | None:
@@ -913,17 +945,22 @@ def _parse_external_simlock_lease_output(stdout: str) -> _ExternalSimlockLeaseIn
         return None
 
     expires_at = None
-    exp_match = _SIMLOCK_TEXT_EXPIRES_RE.search(text)
-    if exp_match is not None:
-        expires_at = _parse_simlock_deadline_value(exp_match.group(1))
+    ttl_dl_match = _SIMLOCK_TEXT_TTL_DEADLINE_RE.search(text)
+    if ttl_dl_match is not None:
+        expires_at = _parse_simlock_deadline_value(ttl_dl_match.group(1), epoch_unit="ms")
+    if expires_at is None:
+        exp_match = _SIMLOCK_TEXT_EXPIRES_RE.search(text)
+        if exp_match is not None:
+            expires_at = _parse_simlock_deadline_value(exp_match.group(1))
     ttl_seconds = None
-    ttl_ms_match = _SIMLOCK_TEXT_TTL_MS_RE.search(text)
-    if ttl_ms_match is not None:
-        ttl_seconds = _parse_simlock_duration_value(ttl_ms_match.group(1), default_unit="ms")
-    else:
-        ttl_match = _SIMLOCK_TEXT_TTL_RE.search(text)
-        if ttl_match is not None:
-            ttl_seconds = _parse_simlock_duration_value(ttl_match.group(1), default_unit="s")
+    if expires_at is None:
+        ttl_ms_match = _SIMLOCK_TEXT_TTL_MS_RE.search(text)
+        if ttl_ms_match is not None:
+            ttl_seconds = _parse_simlock_duration_value(ttl_ms_match.group(1), default_unit="ms")
+        else:
+            ttl_match = _SIMLOCK_TEXT_TTL_RE.search(text)
+            if ttl_match is not None:
+                ttl_seconds = _parse_simlock_duration_value(ttl_match.group(1), default_unit="s")
     return _ExternalSimlockLeaseInfo(
         lease_id=lease_id,
         expires_at=expires_at,
@@ -951,7 +988,14 @@ def acquire_simlock_lease(
     platform: str | None = None,
     device_model: str | None = None,
 ) -> SimlockLease:
-    """Acquire an exclusive lease for ``resource`` via external ``simlock`` or built-in flock."""
+    """Acquire an exclusive lease for ``resource`` via external ``simlock`` or built-in flock.
+
+    Explicit ``platform`` / ``device_model`` targets require a supported external Callstack
+    ``simlock`` CLI advertising ``--detach`` and are rejected whenever acquisition would use
+    the built-in slug lock manager. When an external ``simlock`` grant includes an absolute
+    deadline (such as ``ttlDeadline`` or ``expiresAt``) that is already at or before ``now``,
+    acquisition fails closed with :class:`FabricError` rather than returning an active lease.
+    """
     clean_resource, is_slug = _validate_simlock_resource(resource)
     clean_owner = validate_fabric_slug(owner or f"pid-{os.getpid()}", "owner")
     clean_ttl = validate_int_range(
@@ -977,19 +1021,25 @@ def acquire_simlock_lease(
             hint="Omit --no-process-scoped or omit --owner-pid.",
         )
 
+    has_explicit_callstack_target = platform is not None or device_model is not None
+    if prefer_builtin and has_explicit_callstack_target:
+        raise FabricError(
+            "Explicit --platform / --device-model targets require a supported external "
+            "Callstack simlock CLI and cannot be satisfied by the built-in slug lock",
+            hint=(
+                "Omit --builtin to delegate to external Callstack simlock, or omit "
+                "--platform and --device-model for a built-in slug lock."
+            ),
+        )
+
     fallback_note: str | None = None
     simlock_bin = None if prefer_builtin else shutil.which("simlock")
     if simlock_bin is not None:
         ext_probe = _probe_external_simlock_cli(simlock_bin, timeout=clean_timeout)
-        if ext_probe.supported:
+        if ext_probe.supported and ext_probe.supports_detach:
             if process_scoped is True or clean_owner_pid is not None:
-                mode_label = (
-                    "Detached external Callstack simlock"
-                    if ext_probe.supports_detach
-                    else "External Callstack simlock"
-                )
                 raise FabricError(
-                    f"{mode_label} leases cannot enforce PID-scoped lifetime "
+                    "Detached external Callstack simlock leases cannot enforce PID-scoped lifetime "
                     "(--process-scoped / --owner-pid)",
                     hint=(
                         "Pass --builtin to use the built-in PID-scoped flock lease manager, "
@@ -1006,8 +1056,7 @@ def acquire_simlock_lease(
                 cmd.extend(["--duration", _format_simlock_duration(clean_ttl)])
             if ext_probe.supports_timeout:
                 cmd.extend(["--timeout", _format_simlock_duration(clean_timeout)])
-            if ext_probe.supports_detach:
-                cmd.append("--detach")
+            cmd.append("--detach")
             if ext_probe.supports_json:
                 cmd.append("--json")
             proc = run_argv(
@@ -1031,12 +1080,14 @@ def acquire_simlock_lease(
             now = datetime.now(UTC)
             acquired_iso = now.isoformat().replace("+00:00", "Z")
             if lease_info.expires_at is not None:
-                expires_dt = lease_info.expires_at
-                expires_iso = expires_dt.astimezone(UTC).isoformat().replace("+00:00", "Z")
-                if lease_info.ttl_seconds is not None:
-                    effective_ttl = max(1, round(lease_info.ttl_seconds))
-                else:
-                    effective_ttl = max(1, round((expires_dt - now).total_seconds()))
+                expires_dt = lease_info.expires_at.astimezone(UTC)
+                if expires_dt <= now:
+                    raise FabricError(
+                        "External simlock returned an already-expired lease grant",
+                        hint="Increase --ttl or retry lease acquisition.",
+                    )
+                expires_iso = expires_dt.isoformat().replace("+00:00", "Z")
+                effective_ttl = max(1, round((expires_dt - now).total_seconds()))
             elif lease_info.ttl_seconds is not None:
                 effective_ttl = max(1, round(lease_info.ttl_seconds))
                 expires_iso = (
@@ -1071,11 +1122,25 @@ def acquire_simlock_lease(
             f"External simlock CLI at {simlock_bin} is unsupported; "
             "using built-in flock lease manager."
         )
-        logger.warning("%s", fallback_note)
+        if not has_explicit_callstack_target:
+            logger.warning("%s", fallback_note)
+
+    if has_explicit_callstack_target:
+        reason = fallback_note or "External Callstack simlock CLI is not installed on PATH."
+        raise FabricError(
+            "Explicit --platform / --device-model targets require a supported external "
+            f"Callstack simlock CLI and cannot be satisfied by the built-in slug lock ({reason})",
+            hint=(
+                "Install a supported Callstack simlock CLI with --detach support, "
+                "or omit --platform and --device-model for a built-in slug lock."
+            ),
+        )
 
     if not is_slug:
+        suffix = f" ({fallback_note})" if fallback_note else ""
         raise FabricError(
-            f"Built-in simlock lease resource must be a valid fabric slug, got {clean_resource!r}",
+            f"Built-in simlock lease resource must be a valid fabric slug, "
+            f"got {clean_resource!r}{suffix}",
             hint="Use a slug like 'iphone-18-pro' for local built-in leases.",
         )
 
@@ -1208,7 +1273,9 @@ def release_simlock_lease(
     fallback_note: str | None = None
     simlock_bin = None if prefer_builtin else shutil.which("simlock")
     if simlock_bin is not None:
-        ext_probe = _probe_external_simlock_cli(simlock_bin, timeout=clean_timeout)
+        ext_probe = _probe_external_simlock_cli(
+            simlock_bin, timeout=clean_timeout, require_detach=False
+        )
         if ext_probe.supported:
             if clean_lease_id is None:
                 raise FabricError(
@@ -1859,6 +1926,7 @@ def _verify_subflow_file(
     root_dir: Path,
     depth: int,
     parsed_cache: dict[Path, tuple[MaestroFlow, bytes]],
+    nested_files: set[Path],
     active_stack: frozenset[Path],
     visit_counter: list[int],
 ) -> None:
@@ -1874,7 +1942,7 @@ def _verify_subflow_file(
     if cached is not None:
         sub_flow, _raw = cached
     else:
-        if len(parsed_cache) >= MAX_MAESTRO_RUNFLOW_FILES:
+        if len(nested_files) >= MAX_MAESTRO_RUNFLOW_FILES:
             raise FabricError(
                 f"Maestro flow exceeds maximum of {MAX_MAESTRO_RUNFLOW_FILES} nested runFlow files",
                 hint=(
@@ -1888,12 +1956,14 @@ def _verify_subflow_file(
             raise FabricError(f"Maestro sub-flow {subflow_path} is not valid UTF-8: {exc}") from exc
         sub_flow = _parse_maestro_flow_raw(text, path=str(subflow_path), allow_run_script=False)
         parsed_cache[subflow_path] = (sub_flow, raw)
+        nested_files.add(subflow_path)
     _verify_flow_runflows(
         sub_flow,
         current_dir=subflow_path.parent,
         root_dir=root_dir,
         depth=depth,
         parsed_cache=parsed_cache,
+        nested_files=nested_files,
         active_stack=active_stack | {subflow_path},
         visit_counter=visit_counter,
     )
@@ -1907,6 +1977,7 @@ def _verify_runflow_step(
     root_dir: Path | None,
     depth: int,
     parsed_cache: dict[Path, tuple[MaestroFlow, bytes]],
+    nested_files: set[Path],
     active_stack: frozenset[Path],
     visit_counter: list[int],
 ) -> None:
@@ -1939,6 +2010,7 @@ def _verify_runflow_step(
             root_dir=resolved_root,
             depth=next_depth,
             parsed_cache=parsed_cache,
+            nested_files=nested_files,
             active_stack=active_stack,
             visit_counter=visit_counter,
         )
@@ -2008,6 +2080,7 @@ def _verify_runflow_step(
             root_dir=resolved_root,
             depth=next_depth,
             parsed_cache=parsed_cache,
+            nested_files=nested_files,
             active_stack=active_stack,
             visit_counter=visit_counter,
         )
@@ -2048,6 +2121,7 @@ def _verify_runflow_step(
                 root_dir=root_dir,
                 depth=next_depth,
                 parsed_cache=parsed_cache,
+                nested_files=nested_files,
                 active_stack=active_stack,
                 visit_counter=visit_counter,
             )
@@ -2060,6 +2134,7 @@ def _verify_flow_runflows(
     root_dir: Path | None,
     depth: int = 0,
     parsed_cache: dict[Path, tuple[MaestroFlow, bytes]],
+    nested_files: set[Path],
     active_stack: frozenset[Path],
     visit_counter: list[int],
 ) -> None:
@@ -2072,6 +2147,7 @@ def _verify_flow_runflows(
                 root_dir=root_dir,
                 depth=depth,
                 parsed_cache=parsed_cache,
+                nested_files=nested_files,
                 active_stack=active_stack,
                 visit_counter=visit_counter,
             )
@@ -2348,6 +2424,7 @@ def parse_maestro_flow(
             current_dir=None,
             root_dir=None,
             parsed_cache={},
+            nested_files=set(),
             active_stack=frozenset(),
             visit_counter=[0],
         )
@@ -2381,6 +2458,7 @@ def _load_maestro_flow_bundle(
             root_dir=root_dir,
             depth=0,
             parsed_cache=parsed_cache,
+            nested_files=set(),
             active_stack=frozenset({resolved_file}),
             visit_counter=[0],
         )
@@ -2465,10 +2543,11 @@ def _materialize_maestro_snapshot(
         remove_path_force(snap_dir)
 
 
-def _tree_matches_selector(elements: Any, field: str, expected: str) -> bool:
+def _tree_matches_selector(elements: Any, field: str, expected: str) -> tuple[bool, bool]:
+    """Return ``(matched, truncated)`` while searching an accessibility tree under a node cap."""
     needle = expected.strip().lower()
     if not needle:
-        return False
+        return False, False
     if field == "id":
         target_keys = _A11Y_ID_FIELDS
     elif field in ("text", "label", "title"):
@@ -2477,7 +2556,7 @@ def _tree_matches_selector(elements: Any, field: str, expected: str) -> bool:
         target_keys = _A11Y_ALL_FIELDS
     stack: list[Any] = [elements]
     visited = 0
-    while stack and visited < 10_000:
+    while stack and visited < _MAX_A11Y_TREE_NODES:
         cur = stack.pop()
         visited += 1
         if isinstance(cur, Mapping):
@@ -2486,14 +2565,14 @@ def _tree_matches_selector(elements: Any, field: str, expected: str) -> bool:
             for key in target_keys:
                 val = cur.get(key)
                 if isinstance(val, str) and needle in val.lower():
-                    return True
+                    return True, False
             for ck in ("children", "elements", "subviews"):
                 child = cur.get(ck)
-                if isinstance(child, Sequence) and not isinstance(child, (str, bytes)):
+                if isinstance(child, Sequence) and not isinstance(child, (str, bytes, bytearray)):
                     stack.extend(child)
-        elif isinstance(cur, Sequence) and not isinstance(cur, (str, bytes)):
+        elif isinstance(cur, Sequence) and not isinstance(cur, (str, bytes, bytearray)):
             stack.extend(cur)
-    return False
+    return False, bool(stack)
 
 
 def _validate_native_assertion_selector(
@@ -2681,19 +2760,63 @@ def _run_native_assertion_step(
     raw_tree = tree_res.data.get("elements")
     if raw_tree is None:
         raw_tree = tree_res.data.get("tree", [])
-    found = _tree_matches_selector(raw_tree, field, needle)
-    passed = found if step.command == "assertVisible" else (not found)
+    matched, truncated = _tree_matches_selector(raw_tree, field, needle)
     sel_desc = f"{needle!r}" if field == "any" else f"{field}={needle!r}"
+    if step.command == "assertNotVisible":
+        if matched:
+            return MaestroRunStepResult(
+                index=step.index,
+                command=step.command,
+                ok=False,
+                skipped=False,
+                detail=f"{step.command}({sel_desc}) failed: element was visible.",
+            )
+        if truncated:
+            return MaestroRunStepResult(
+                index=step.index,
+                command=step.command,
+                ok=False,
+                skipped=False,
+                detail=(
+                    f"{step.command}({sel_desc}) failed: accessibility tree exceeded traversal "
+                    f"budget ({_MAX_A11Y_TREE_NODES} nodes); assertNotVisible is inconclusive."
+                ),
+                data={"truncated": True},
+            )
+        return MaestroRunStepResult(
+            index=step.index,
+            command=step.command,
+            ok=True,
+            skipped=False,
+            detail=f"{step.command}({sel_desc}) passed.",
+        )
+
+    if matched:
+        return MaestroRunStepResult(
+            index=step.index,
+            command=step.command,
+            ok=True,
+            skipped=False,
+            detail=f"{step.command}({sel_desc}) passed.",
+        )
+    if truncated:
+        return MaestroRunStepResult(
+            index=step.index,
+            command=step.command,
+            ok=False,
+            skipped=False,
+            detail=(
+                f"{step.command}({sel_desc}) failed: accessibility tree exceeded traversal "
+                f"budget ({_MAX_A11Y_TREE_NODES} nodes) before a match was found."
+            ),
+            data={"truncated": True},
+        )
     return MaestroRunStepResult(
         index=step.index,
         command=step.command,
-        ok=passed,
+        ok=False,
         skipped=False,
-        detail=(
-            f"{step.command}({sel_desc}) passed."
-            if passed
-            else f"{step.command}({sel_desc}) failed (found={found})."
-        ),
+        detail=f"{step.command}({sel_desc}) failed: element not visible.",
     )
 
 
@@ -2800,7 +2923,12 @@ def _run_native_wait_for_animation(
                 ok=True,
                 skipped=False,
                 detail=f"Accessibility tree stabilized after {polls} poll(s).",
-                data={"polls": polls},
+                data={
+                    "polls": polls,
+                    "stabilized": True,
+                    "timed_out": False,
+                    "status": "stabilized",
+                },
             )
         prev_tree = cur_tree
         has_prev = True
@@ -2811,13 +2939,19 @@ def _run_native_wait_for_animation(
     return MaestroRunStepResult(
         index=step.index,
         command=step.command,
-        ok=False,
+        ok=True,
         skipped=False,
         detail=(
             f"waitForAnimationToEnd timed out after {wait_seconds:.2f}s ({polls} poll(s)) "
-            "before accessibility tree stabilized."
+            "before accessibility tree stabilized; continuing flow."
         ),
-        data={"polls": polls, "timeout_seconds": round(wait_seconds, 3)},
+        data={
+            "polls": polls,
+            "timeout_seconds": round(wait_seconds, 3),
+            "stabilized": False,
+            "timed_out": True,
+            "status": "timed_out",
+        },
     )
 
 

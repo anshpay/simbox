@@ -740,6 +740,14 @@ def create_simstate(
             raw_plist = embedded[actual_prefs_member]
             try:
                 parsed_plist = plistlib.loads(raw_plist)
+            except RecursionError as exc:
+                raise FabricError(
+                    f"Preferences plist exceeds maximum nesting depth: {actual_prefs_member!r}",
+                    hint=(
+                        "Reduce nesting depth in the preferences plist or pass --no-redact "
+                        "only for non-sensitive fixtures."
+                    ),
+                ) from exc
             except (
                 plistlib.InvalidFileException,
                 ValueError,
@@ -1580,7 +1588,10 @@ def restore_device_state(
 
     with tempfile.TemporaryDirectory(prefix="restore-", dir=work_root) as tmp_str:
         extracted_dir = Path(tmp_str) / "extracted"
-        fixture = extract_simstate(clean_src, extracted_dir)
+        extracted_dir.mkdir(mode=0o700)
+        with contextlib.suppress(OSError):
+            os.chmod(extracted_dir, 0o700)
+        fixture = _stream_verify_simstate(clean_src, stage_dir=extracted_dir)
         effective_bundle = requested_bundle if requested_bundle is not None else fixture.bundle_id
         if requested_bundle is not None and requested_bundle != fixture.bundle_id:
             raise FabricError(
@@ -1638,14 +1649,14 @@ def restore_device_state(
         unsup_map = dict(raw_unsup) if isinstance(raw_unsup, Mapping) else {}
         failed_map = dict(raw_failed) if isinstance(raw_failed, Mapping) else {}
 
-        restored_files_count: int | None = None
+        confirmed_files_written: int | None = None
         raw_file_count = rest_res.data.get("restored_file_count")
         if (
             isinstance(raw_file_count, int)
             and not isinstance(raw_file_count, bool)
             and raw_file_count >= 0
         ):
-            restored_files_count = raw_file_count
+            confirmed_files_written = raw_file_count
         else:
             for files_key in ("files_restored", "restored_files", "files"):
                 raw_files = rest_res.data.get(files_key)
@@ -1654,34 +1665,49 @@ def restore_device_state(
                     and not isinstance(raw_files, bool)
                     and raw_files >= 0
                 ):
-                    restored_files_count = raw_files
+                    confirmed_files_written = raw_files
                     break
                 if isinstance(raw_files, Sequence) and not isinstance(raw_files, (str, bytes)):
-                    restored_files_count = len(raw_files)
+                    confirmed_files_written = len(raw_files)
                     break
 
         if failed_map:
             applied_parts: list[str] = []
-            if restored_files_count is not None:
-                applied_parts.append(f"{restored_files_count} container file(s) restored")
-            elif fixture.member_hashes:
-                applied_parts.append("app container files restored")
+            if confirmed_files_written is not None and confirmed_files_written > 0:
+                applied_parts.append(f"{confirmed_files_written} container file(s) restored")
             if rest_res.data.get("defaults_written") is True:
                 applied_parts.append("defaults written")
             if applied_map:
                 applied_summary = ", ".join(f"{k}={v}" for k, v in sorted(applied_map.items()))
                 applied_parts.append(f"permissions applied: {applied_summary}")
-            failed_summary = ", ".join(f"{k} ({v})" for k, v in sorted(failed_map.items()))
-            prefix = (
-                f"Partially restored {effective_bundle!r} on {clean_dev!r} "
-                f"({'; '.join(applied_parts)}), but failed to apply TCC permissions: "
-                if applied_parts
-                else f"Failed to apply TCC permissions for {effective_bundle!r} on {clean_dev!r}: "
+            file_outcome_note = (
+                "app container state may have been modified "
+                "(driver did not confirm file write outcome)"
+                if confirmed_files_written is None
+                else ""
             )
+            failed_summary = ", ".join(f"{k} ({v})" for k, v in sorted(failed_map.items()))
+            if applied_parts:
+                summary_parts = list(applied_parts)
+                if file_outcome_note:
+                    summary_parts.append(file_outcome_note)
+                prefix = (
+                    f"Partially restored {effective_bundle!r} on {clean_dev!r} "
+                    f"({'; '.join(summary_parts)}), but failed to apply TCC permissions: "
+                )
+            elif file_outcome_note:
+                prefix = (
+                    f"Failed to apply TCC permissions for {effective_bundle!r} on {clean_dev!r} "
+                    f"({file_outcome_note}): "
+                )
+            else:
+                prefix = (
+                    f"Failed to apply TCC permissions for {effective_bundle!r} on {clean_dev!r}: "
+                )
             raise FabricError(
                 sanitize_detail(prefix + failed_summary),
                 hint=(
-                    "App container files and earlier permissions may already be applied on the "
+                    "App container state and earlier permissions may already be modified on the "
                     "simulator; inspect or retry the failed TCC services with xcrun simctl privacy."
                 ),
             )

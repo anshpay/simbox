@@ -1804,7 +1804,7 @@ def test_sweep_baseline_verification_blocks_unsupported_axes_unless_allowed(
     assert a11y_rep.cells[0].status == "axis_unsupported"
     assert "--allow-degraded-baselines" in a11y_rep.cells[0].detail
 
-    # 3. With allow_degraded_baselines=True (and strict_axes=False), verification passes
+    # 3. With allow_degraded_baselines=True (strict_axes=False), matching verify passes
     allowed_verify = SweepPlan(
         name="allowed-verify",
         bundle_id="com.example.demo",
@@ -1819,6 +1819,18 @@ def test_sweep_baseline_verification_blocks_unsupported_axes_unless_allowed(
     )
     assert allowed_rep.ok is True
     assert allowed_rep.cells[0].status == "degraded"
+
+    # 3b. Opt-in must still run the visual baseline comparison and catch regressions
+    light_png = _solid_png(120, 120, (240, 240, 240, 255))
+    drv_unsup_diff = _FakeSweepDriver(
+        unsupported_axes=("appearance=dark",),
+        screenshot_by_appearance={"light": light_png, "dark": light_png},
+    )
+    diff_rep = run_visual_sweep(
+        paths, allowed_verify, executors={manifest.node_id: (manifest, drv_unsup_diff)}
+    )
+    assert diff_rep.ok is False
+    assert diff_rep.cells[0].status == "visual_regression"
 
     # 4. strict_axes=True still fails even if allow_degraded_baselines=True
     strict_verify = SweepPlan(
@@ -1979,3 +1991,53 @@ def test_sweep_accounts_for_written_visual_baseline_when_a11y_write_fails(
 
     # Accurately counts 1 PNG from failed cell 1 + 2 files (PNG + a11y JSON) from cell 2
     assert report.baselines_updated == 3
+
+
+def test_audit_accessibility_tree_flags_malformed_geometry_and_defaults_omitted_origin() -> None:
+    # 1. Invalid supplied frame.x (inf) fails with malformed_geometry instead of defaulting to 0.0
+    inf_frame_rep = audit_accessibility_tree(
+        [
+            {
+                "role": "AXButton",
+                "label": "Save",
+                "identifier": "btn-save",
+                "frame": {"x": float("inf"), "y": 10, "width": 50, "height": 50},
+            }
+        ],
+        viewport=(390.0, 844.0),
+    )
+    assert inf_frame_rep.passed is False
+    assert any(v.kind == "malformed_geometry" for v in inf_frame_rep.violations)
+
+    # 2. Invalid top-level coordinate (nan) also fails with malformed_geometry
+    nan_top_rep = audit_accessibility_tree(
+        [
+            {
+                "role": "AXButton",
+                "label": "Cancel",
+                "identifier": "btn-cancel",
+                "x": 10,
+                "y": float("nan"),
+                "width": 50,
+                "height": 50,
+            }
+        ],
+        viewport=(390.0, 844.0),
+    )
+    assert nan_top_rep.passed is False
+    assert any(v.kind == "malformed_geometry" for v in nan_top_rep.violations)
+
+    # 3. Omitted x/y still defaults cleanly to 0.0 when width/height are valid
+    omitted_origin_rep = audit_accessibility_tree(
+        [
+            {
+                "role": "AXButton",
+                "label": "Continue",
+                "identifier": "btn-continue",
+                "frame": {"width": 60, "height": 50},
+            }
+        ],
+        viewport=(390.0, 844.0),
+    )
+    assert omitted_origin_rep.passed is True
+    assert omitted_origin_rep.violations == ()

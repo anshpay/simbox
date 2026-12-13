@@ -245,6 +245,15 @@ def _handle_simlock(paths: SimboxPaths, args: argparse.Namespace) -> int:
     sub = args.simlock_cmd
     want_json = bool(getattr(args, "json", False))
     if sub == "acquire":
+        if bool(args.builtin) and (args.platform is not None or args.device_model is not None):
+            raise FabricError(
+                "Explicit --platform / --device-model targets require a supported external "
+                "Callstack simlock CLI and cannot be satisfied by the built-in slug lock",
+                hint=(
+                    "Omit --builtin to delegate to external Callstack simlock, or omit "
+                    "--platform and --device-model for a built-in slug lock."
+                ),
+            )
         process_scoped_arg: bool | None = args.process_scoped
         if process_scoped_arg is None and args.owner_pid is not None:
             process_scoped_arg = True

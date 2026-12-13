@@ -110,6 +110,7 @@ VALID_A11Y_VIOLATION_KINDS: frozenset[str] = frozenset(
         "duplicate_label",
         "small_touch_target",
         "zero_or_clipped_frame",
+        "malformed_geometry",
         "missing_baseline_element",
         "a11y_tree_truncated",
     }
@@ -965,40 +966,63 @@ def _as_finite_float(value: Any) -> float | None:
     return parsed
 
 
-def _extract_frame(
+def _parse_element_frame(
     raw: Mapping[str, Any], *, scale: float | None = None
-) -> dict[str, float] | None:
+) -> tuple[dict[str, float] | None, str | None]:
+    """Parse element frame geometry, flagging invalid supplied coordinates as malformed.
+
+    Omitted ``x``/``y`` origins default to ``0.0`` when valid ``width`` and ``height`` are
+    provided, whereas any supplied coordinate that is non-numeric, ``bool``, or non-finite
+    (such as ``inf`` or ``nan``) returns an error string instead of silently defaulting to ``0.0``.
+    """
     coords: dict[str, float] | None = None
     frame_obj = raw.get("frame")
-    if isinstance(frame_obj, Mapping):
+    if frame_obj is not None:
+        if not isinstance(frame_obj, Mapping):
+            return None, f"frame must be an object, got {type(frame_obj).__name__}"
         parsed_coords: dict[str, float] = {}
         for k in ("x", "y", "width", "height"):
-            parsed = _as_finite_float(frame_obj.get(k))
-            if parsed is not None:
+            if k in frame_obj and frame_obj[k] is not None:
+                parsed = _as_finite_float(frame_obj[k])
+                if parsed is None:
+                    return None, f"invalid frame.{k} coordinate ({frame_obj[k]!r})"
                 parsed_coords[k] = parsed
         if "width" in parsed_coords and "height" in parsed_coords:
             parsed_coords.setdefault("x", 0.0)
             parsed_coords.setdefault("y", 0.0)
             coords = parsed_coords
+        elif parsed_coords:
+            missing = [k for k in ("width", "height") if k not in parsed_coords]
+            return None, f"incomplete frame geometry (missing {', '.join(missing)})"
     if coords is None:
-        w = _as_finite_float(raw.get("width"))
-        h = _as_finite_float(raw.get("height"))
-        if w is not None and h is not None:
-            x = _as_finite_float(raw.get("x", 0.0))
-            y = _as_finite_float(raw.get("y", 0.0))
-            coords = {
-                "x": 0.0 if x is None else x,
-                "y": 0.0 if y is None else y,
-                "width": w,
-                "height": h,
-            }
+        top_coords: dict[str, float] = {}
+        for k in ("x", "y", "width", "height"):
+            if k in raw and raw[k] is not None:
+                parsed = _as_finite_float(raw[k])
+                if parsed is None:
+                    return None, f"invalid {k} coordinate ({raw[k]!r})"
+                top_coords[k] = parsed
+        if "width" in top_coords and "height" in top_coords:
+            top_coords.setdefault("x", 0.0)
+            top_coords.setdefault("y", 0.0)
+            coords = top_coords
+        elif top_coords:
+            missing = [k for k in ("width", "height") if k not in top_coords]
+            return None, f"incomplete frame geometry (missing {', '.join(missing)})"
     if coords is None:
-        return None
+        return None, None
     if scale is not None:
         scaled = {k: v / scale for k, v in coords.items()}
         if not all(math.isfinite(v) for v in scaled.values()):
-            return None
-        return scaled
+            return None, "scaled frame coordinates are non-finite"
+        return scaled, None
+    return coords, None
+
+
+def _extract_frame(
+    raw: Mapping[str, Any], *, scale: float | None = None
+) -> dict[str, float] | None:
+    coords, _err = _parse_element_frame(raw, scale=scale)
     return coords
 
 
@@ -1159,7 +1183,7 @@ def audit_accessibility_tree(
         norm_role = _normalize_role(role_str)
         label = _element_label(elem)
         elem_id = _element_identifier(elem)
-        frame = _extract_frame(elem, scale=frame_scale)
+        frame, frame_error = _parse_element_frame(elem, scale=frame_scale)
 
         if hidden:
             continue
@@ -1195,7 +1219,20 @@ def audit_accessibility_tree(
                 elem_id
             )
 
-        if enabled and frame is not None:
+        if enabled and frame_error is not None:
+            tag = label or elem_id or f"#{idx}"
+            violations.append(
+                A11yViolation(
+                    kind="malformed_geometry",
+                    severity="error",
+                    element_id=elem_id or f"element[{idx}]",
+                    role=role_str or norm_role or "interactive",
+                    label=label or None,
+                    frame=None,
+                    detail=f"Interactive element {tag} has malformed geometry: {frame_error}.",
+                )
+            )
+        elif enabled and frame is not None:
             w, h, x, y = frame["width"], frame["height"], frame["x"], frame["y"]
             tag = label or elem_id or f"#{idx}"
             if w <= 0.0 or h <= 0.0:
