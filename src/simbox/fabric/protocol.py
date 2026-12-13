@@ -1510,6 +1510,21 @@ def resolve_boot_transition_record(
     return None
 
 
+def _forbids_stop_rollback(record: Mapping[str, Any]) -> bool:
+    """Return True when rollback via name-based ``stop_device`` is forbidden.
+
+    Applies to failed suspended resumes (where ``tart stop`` would discard saved VM state)
+    and live boots whose release publication succeeded or is inconclusive (where another
+    caller may have already adopted the running VM).
+    """
+    if record.get("published_live") is True or record.get("preserve_saved_state") is True:
+        return True
+    nested = record.get("boot_transition")
+    return isinstance(nested, Mapping) and (
+        nested.get("published_live") is True or nested.get("preserve_saved_state") is True
+    )
+
+
 def reconcile_boot_ownership(
     driver: SimboxDriver,
     *,
@@ -1521,12 +1536,15 @@ def reconcile_boot_ownership(
 
     Returns ``(started_by_us, already_booted, boot_uncertain, ownership_unknown)``.
     """
+    is_failed_or_exc = boot_exc is not None or (boot_res is not None and not boot_res.ok)
     transition_rec = resolve_boot_transition_record(
         driver,
         boot_res=boot_res,
         boot_exc=boot_exc,
     )
     if isinstance(transition_rec, Mapping):
+        if is_failed_or_exc and _forbids_stop_rollback(transition_rec):
+            return (False, False, False, False)
         if "did_transition" in transition_rec:
             did_trans = transition_rec.get("did_transition")
             attempted = transition_rec.get("attempted") is True
@@ -1556,6 +1574,9 @@ def reconcile_boot_ownership(
 
     if boot_res is None:
         return (False, False, True, False)
+
+    if not boot_res.ok and _forbids_stop_rollback(boot_res.data):
+        return (False, False, False, False)
 
     if boot_res.data.get("outcome") == "uncertain":
         return (False, False, True, False)

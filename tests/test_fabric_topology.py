@@ -5324,3 +5324,150 @@ class TestAstraReviewFixes:
                 record_provenance=False,
             )
         assert not any(name == "ensure_device" for name, _ in stale_tart_driver.calls)
+
+    @pytest.mark.parametrize(
+        ("flag_key", "exc_mode"),
+        [
+            ("preserve_saved_state", False),
+            ("published_live", False),
+            ("preserve_saved_state", True),
+            ("published_live", True),
+        ],
+    )
+    def test_topology_rollback_suppressed_for_preserved_saved_state_and_published_live(
+        self,
+        tmp_path: Path,
+        flag_key: str,
+        exc_mode: bool,
+    ) -> None:
+        """CR R16 #4 + #5: topology rollback never invokes stop_device on flagged failure/exc."""
+        from simbox.fabric.topology import _should_rollback_boot_result
+
+        # Direct helper check: failed result with flag suppresses rollback; normal ok=True still
+        # participates in rollback tracking.
+        failed_res = DriverActionResult(
+            ok=False,
+            backend=BackendKind.MAC_TART_VM,
+            node_id="local-mac-tart-vm",
+            action="boot-device",
+            device="mac-vm",
+            detail="failed with suppression flag",
+            data={
+                "lifecycle_transition": "partial_boot",
+                "partial_boot": True,
+                "cleanup_succeeded": False,
+                flag_key: True,
+                "boot_transition": {
+                    "did_transition": True,
+                    "partial_boot": True,
+                    "cleanup_succeeded": False,
+                    flag_key: True,
+                },
+            },
+        )
+        assert _should_rollback_boot_result(failed_res) is False
+
+        ok_res = DriverActionResult(
+            ok=True,
+            backend=BackendKind.MAC_TART_VM,
+            node_id="local-mac-tart-vm",
+            action="boot-device",
+            device="mac-vm",
+            data={
+                "lifecycle_transition": "started",
+                "did_transition": True,
+                "published_live": True,
+            },
+        )
+        assert _should_rollback_boot_result(ok_res) is True
+
+        # End-to-end apply_topology check: stop_device is NEVER called.
+        stopped: list[str] = []
+
+        class _SuppressedRollbackDriver(_FakeDriver):
+            def __init__(self) -> None:
+                super().__init__(
+                    BackendKind.MAC_TART_VM,
+                    HardwareProvenance.APPLE_HARDWARE,
+                    node_id="local-mac-tart-vm",
+                    supported_platforms=("macos",),
+                    supported_runtimes=("macos", "macos-26"),
+                    labels=("local", "apple-silicon"),
+                )
+                self.last_boot_transition: dict[str, Any] | None = None
+
+            def boot_device(
+                self, device_name: str, *, preset: str | None = None, dry_run: bool = False
+            ) -> DriverActionResult:
+                _ = preset, dry_run
+                transition: dict[str, Any] = {
+                    "op_id": "op-suppress",
+                    "device": device_name,
+                    "prior_state": "suspended" if flag_key == "preserve_saved_state" else "stopped",
+                    "did_transition": True,
+                    "partial_boot": flag_key == "preserve_saved_state",
+                    "attempted": True,
+                    "cleanup_attempted": flag_key == "preserve_saved_state",
+                    "cleanup_succeeded": False if flag_key == "preserve_saved_state" else None,
+                    flag_key: True,
+                }
+                self.last_boot_transition = transition
+                if exc_mode:
+                    exc = KeyboardInterrupt(f"interrupted ({flag_key})")
+                    object.__setattr__(exc, "boot_op_id", "op-suppress")
+                    object.__setattr__(exc, "boot_transition", dict(transition))
+                    raise exc
+                return DriverActionResult(
+                    ok=False,
+                    backend=self.backend,
+                    node_id=self._node_id,
+                    action="boot-device",
+                    device=device_name,
+                    detail=f"failed ({flag_key})",
+                    data={
+                        "boot_op_id": "op-suppress",
+                        "boot_transition": dict(transition),
+                        "lifecycle_transition": "partial_boot",
+                        "partial_boot": True,
+                        "cleanup_succeeded": False,
+                        flag_key: True,
+                    },
+                )
+
+            def stop_device(self, device_name: str, *, dry_run: bool = False) -> DriverActionResult:
+                _ = dry_run
+                stopped.append(device_name)
+                return super().stop_device(device_name)
+
+        drv = _SuppressedRollbackDriver()
+        reg = DriverRegistry()
+        reg.register(drv)
+        spec = SimboxProjectSpec(
+            project_name=f"suppress-{flag_key}-{exc_mode}",
+            devices=(
+                DeviceSpec(
+                    name="mac-vm",
+                    platform="macos",
+                    preset="macos-26-base",
+                    runtime="macos-26",
+                    backend=BackendKind.MAC_TART_VM,
+                ),
+            ),
+        )
+        if exc_mode:
+            with pytest.raises(KeyboardInterrupt, match=flag_key):
+                apply_topology(
+                    spec,
+                    paths=_make_paths(tmp_path / f"topo-{flag_key}-exc"),
+                    registry=reg,
+                    record_provenance=False,
+                )
+        else:
+            apply_res = apply_topology(
+                spec,
+                paths=_make_paths(tmp_path / f"topo-{flag_key}-res"),
+                registry=reg,
+                record_provenance=False,
+            )
+            assert apply_res.ok is False
+        assert stopped == []

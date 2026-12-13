@@ -4418,7 +4418,7 @@ class TestListAndEnsureDevice:
     def test_first_staging_journal_syncs_parent_meta_dir_before_clone(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """CR R15 #3: newly created parent metadata dirs (incl. meta_dir) sync before clone."""
+        """CR R15 #3 + R16 #1/BODY #1: sync parent hierarchy BEFORE clone & across drivers."""
         tart_home = (tmp_path / "tart-home-meta-sync").resolve()
         (tart_home / "vms").mkdir(parents=True)
         # Fresh non-existent SIMBOX_HOME inside a new parent to test full parent hierarchy sync!
@@ -4429,7 +4429,24 @@ class TestListAndEnsureDevice:
             lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
         )
 
+        driver = MacTartVmDriver(paths=paths, tart_home=tart_home)
+        meta_dir = driver._vm_meta_dir_for_store(tart_home)
+        meta_root = driver._vm_meta_root_dir
+        fabric_dir = paths.home / "fabric"
+        staging_dir = driver._vm_staging_dir_for_store(tart_home)
+        vm_staging_dir = driver._vm_staging_dir_for("durable-stage-vm", tart_home=tart_home)
+
+        real_fsync_strict = mac_tart_vm._fsync_dir_strict
+        fail_meta_dir_sync = True
+        synced_dirs: list[Path] = []
         clone_calls: list[list[str]] = []
+        synced_before_clone: list[Path] = []
+
+        def _spy_fsync_strict(directory: Path) -> None:
+            synced_dirs.append(directory.resolve())
+            if fail_meta_dir_sync and directory.resolve() == meta_dir.resolve():
+                raise OSError(errno.EIO, f"simulated meta_dir sync failure on {directory}")
+            real_fsync_strict(directory)
 
         def _fake_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
             env = kwargs.get("env") or {}
@@ -4437,28 +4454,26 @@ class TestListAndEnsureDevice:
             if argv[1] == "list":
                 return _completed(argv, stdout=_tart_list_payload(_list_fake_tart_vms(child_store)))
             if argv[1] == "clone":
+                # CR R16 BODY #1: Assert EVERY required parent sync completed BEFORE `tart clone`
+                # begins creating the staged VM!
+                synced_before_clone.extend(synced_dirs)
+                for required_parent in (
+                    vm_staging_dir.resolve(),
+                    staging_dir.resolve(),
+                    meta_dir.resolve(),
+                    meta_root.resolve(),
+                    fabric_dir.resolve(),
+                    paths.home.resolve(),
+                    paths.home.parent.resolve(),
+                    tmp_path.resolve(),
+                ):
+                    assert required_parent in synced_before_clone
                 clone_calls.append(list(argv))
                 _write_fake_tart_vm_config(child_store, argv[3])
                 return _completed(argv, returncode=0)
             raise AssertionError(f"Unexpected cmd: {argv}")
 
         monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
-        driver = MacTartVmDriver(paths=paths, tart_home=tart_home)
-        meta_dir = driver._vm_meta_dir_for_store(tart_home)
-        meta_root = driver._vm_meta_root_dir
-        fabric_dir = paths.home / "fabric"
-        staging_dir = driver._vm_staging_dir_for_store(tart_home)
-
-        real_fsync_strict = mac_tart_vm._fsync_dir_strict
-        fail_meta_dir_sync = True
-        synced_dirs: list[Path] = []
-
-        def _spy_fsync_strict(directory: Path) -> None:
-            synced_dirs.append(directory)
-            if fail_meta_dir_sync and directory == meta_dir:
-                raise OSError(errno.EIO, f"simulated meta_dir sync failure on {directory}")
-            real_fsync_strict(directory)
-
         monkeypatch.setattr(mac_tart_vm, "_fsync_dir_strict", _spy_fsync_strict)
         spec = DeviceSpec(
             name="durable-stage-vm",
@@ -4471,7 +4486,7 @@ class TestListAndEnsureDevice:
         with pytest.raises(FabricError, match="Failed to persist Tart VM staging record"):
             driver.ensure_device(spec)
         assert clone_calls == []
-        assert meta_dir in synced_dirs
+        assert meta_dir.resolve() in synced_dirs
         assert staging_dir.is_dir()
 
         # Attempt 2: `staging_dir` ALREADY exists on disk, `meta_dir` sync STILL fails ->
@@ -4480,25 +4495,92 @@ class TestListAndEnsureDevice:
         with pytest.raises(FabricError, match="Failed to persist Tart VM staging record"):
             driver.ensure_device(spec)
         assert clone_calls == []
-        assert meta_dir in synced_dirs
+        assert meta_dir.resolve() in synced_dirs
 
-        # Attempt 3: Once `meta_dir` sync succeeds, full parent hierarchy is synced and clone
-        # succeeds cleanly!
+        # Attempt 3: Once `meta_dir` sync succeeds, full parent hierarchy is synced BEFORE clone
+        # starts and the clone succeeds cleanly!
         fail_meta_dir_sync = False
         synced_dirs.clear()
+        synced_before_clone.clear()
         res = driver.ensure_device(spec)
         assert res.ok is True
         assert res.data["action"] == "cloned"
         assert len(clone_calls) == 1
-        for required_parent in (
-            staging_dir,
-            meta_dir,
-            meta_root,
-            fabric_dir,
-            paths.home,
-            paths.home.parent,
-        ):
-            assert required_parent in synced_dirs
+        assert (paths.home / "fabric" / ".tart-home-synced").is_file()
+        assert not (paths.home / "fabric" / ".tart-pending-ancestors.json").exists()
+
+        # Part B (CR R16 #1): Cross-process retry when `SIMBOX_HOME.parent` strict sync fails!
+        # A brand-new driver instance on the now-existing `SIMBOX_HOME` MUST still enforce
+        # `SIMBOX_HOME.parent` (and persisted multi-level ancestors) BEFORE starting `tart clone`.
+        tart_home2 = (tmp_path / "tart-home-cross-proc-sync").resolve()
+        (tart_home2 / "vms").mkdir(parents=True)
+        paths2 = SimboxPaths(home=tmp_path / "retry-parent" / "simbox-home")
+        retry_parent_dir = paths2.home.parent.resolve()
+        retry_grandparent_dir = tmp_path.resolve()
+        fail_home_parent_sync = True
+        synced2: list[Path] = []
+        clones2: list[list[str]] = []
+
+        def _spy_fsync_parent(directory: Path) -> None:
+            resolved_dir = directory.resolve()
+            synced2.append(resolved_dir)
+            if fail_home_parent_sync and resolved_dir == retry_parent_dir:
+                raise OSError(
+                    errno.EIO, f"simulated SIMBOX_HOME.parent sync failure on {directory}"
+                )
+            real_fsync_strict(directory)
+
+        def _fake_run2(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            env = kwargs.get("env") or {}
+            child_store = Path(str(env["TART_HOME"]))
+            if argv[1] == "list":
+                return _completed(argv, stdout=_tart_list_payload(_list_fake_tart_vms(child_store)))
+            if argv[1] == "clone":
+                assert retry_parent_dir in synced2
+                assert retry_grandparent_dir in synced2
+                clones2.append(list(argv))
+                _write_fake_tart_vm_config(child_store, argv[3])
+                return _completed(argv, returncode=0)
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "_fsync_dir_strict", _spy_fsync_parent)
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run2)
+        spec2 = DeviceSpec(
+            name="cross-proc-sync-vm",
+            platform="macos",
+            preset="macos-26-base",
+            runtime="macos-26",
+        )
+
+        # Driver A (missing SIMBOX_HOME): creates SIMBOX_HOME, fails syncing SIMBOX_HOME.parent!
+        driver_a = MacTartVmDriver(paths=paths2, tart_home=tart_home2)
+        with pytest.raises(FabricError, match="Failed to persist Tart VM staging record"):
+            driver_a.ensure_device(spec2)
+        assert clones2 == []
+        assert paths2.home.is_dir()
+        assert not (paths2.home / "fabric" / ".tart-home-synced").exists()
+
+        # Driver B (brand-new instance, SIMBOX_HOME ALREADY exists on disk, empty in-memory state!):
+        # MUST still retry `SIMBOX_HOME.parent` sync and block `tart clone` while it fails!
+        synced2.clear()
+        driver_b = MacTartVmDriver(paths=paths2, tart_home=tart_home2)
+        with pytest.raises(FabricError, match="Failed to persist Tart VM staging record"):
+            driver_b.ensure_device(spec2)
+        assert clones2 == []
+        assert retry_parent_dir in synced2
+        assert not (paths2.home / "fabric" / ".tart-home-synced").exists()
+
+        # Driver C (brand-new instance once parent sync recovers): syncs parent + grandparent
+        # BEFORE starting `tart clone`, writes sentinel, removes pending journal, and succeeds!
+        fail_home_parent_sync = False
+        synced2.clear()
+        driver_c = MacTartVmDriver(paths=paths2, tart_home=tart_home2)
+        res_c = driver_c.ensure_device(spec2)
+        assert res_c.ok is True
+        assert res_c.data["action"] == "cloned"
+        assert len(clones2) == 1
+        assert (paths2.home / "fabric" / ".tart-home-synced").is_file()
+        assert not (paths2.home / "fabric" / ".tart-pending-ancestors.json").exists()
 
     def test_ensure_device_dry_run_rejects_incomplete_destination_missing_nvram(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -6283,6 +6365,152 @@ class TestTartLifecycleAndRollback:
         assert ["/opt/homebrew/bin/tart", "stop", "vm-dl-rel"] in seen_cmds
         assert _read_sla_ledger(paths)["reservations"] == {}
 
+        # Case 5 (CR R16 #2): Slow ledger load/reconcile exceeds `commit_deadline` AFTER
+        # acquiring `_sla_lock` -> MUST abort BEFORE writing ledger (token stays intact for
+        # rollback, Boot A rolls back safely, and terminates `fake_proc`)!
+        monkeypatch.setattr(mac_tart_vm, "atomic_write_bytes", real_atomic_write)
+        vm_running = False
+        seen_cmds.clear()
+        now_box[0] = 2000.0
+        fake_proc = _FakePopen(["tart", "run", "vm-dl-rel"])
+        real_load_ledger = driver._load_and_reconcile_sla_ledger
+        load_calls = 0
+
+        def _slow_reconcile_on_release(
+            *, now: float
+        ) -> tuple[dict[str, dict[str, Any]], list[str], bool]:
+            nonlocal load_calls
+            load_calls += 1
+            res = real_load_ledger(now=now)
+            # Call 1 = admission, Call 2 = post-spawn child_pid, Call 3 = release load!
+            if load_calls == 3:
+                now_box[0] = 2010.5
+            return res
+
+        monkeypatch.setattr(driver, "_load_and_reconcile_sla_ledger", _slow_reconcile_on_release)
+        res_slow_load = driver.boot_device("vm-dl-rel", boot_timeout=10.0)
+        assert res_slow_load.ok is False
+        assert "Timed out before releasing SLA reservation" in res_slow_load.detail
+        assert res_slow_load.data["partial_boot"] is True
+        assert fake_proc.terminated is True
+        assert ["/opt/homebrew/bin/tart", "stop", "vm-dl-rel"] in seen_cmds
+        assert _read_sla_ledger(paths)["reservations"] == {}
+
+        # Case 6 (CR R16 #3): Post-replace sync fails AND readback ALSO fails -> INCONCLUSIVE!
+        # Publication remains possible, so Boot A MUST NOT terminate `fake_proc` or call
+        # `tart stop`, and MUST emit `published_live=True, release_outcome="inconclusive"`!
+        monkeypatch.setattr(driver, "_load_and_reconcile_sla_ledger", real_load_ledger)
+        vm_running = False
+        seen_cmds.clear()
+        now_box[0] = 2000.0
+        fake_proc = _FakePopen(["tart", "run", "vm-dl-rel"])
+        fail_sync_and_readback = False
+        fail_next_readback = False
+
+        def _arm_inconclusive_release(path: Path, data: bytes, *, mode: int | None = None) -> None:
+            nonlocal fail_sync_and_readback
+            real_atomic_write(path, data, mode=mode)
+            if path.name == "tart-sla.json" and b'"reservations": {}' in data:
+                fail_sync_and_readback = True
+
+        def _fail_sync_then_arm_readback(directory: Path) -> None:
+            nonlocal fail_sync_and_readback, fail_next_readback
+            if fail_sync_and_readback:
+                fail_sync_and_readback = False
+                fail_next_readback = True
+                raise OSError(errno.EIO, "simulated post-replace sync failure")
+            real_fsync_strict(directory)
+
+        def _fail_readback_once(*, now: float) -> tuple[dict[str, dict[str, Any]], list[str], bool]:
+            nonlocal fail_next_readback
+            if fail_next_readback:
+                fail_next_readback = False
+                raise FabricError("simulated readback EIO after sync failure")
+            return real_load_ledger(now=now)
+
+        monkeypatch.setattr(mac_tart_vm, "atomic_write_bytes", _arm_inconclusive_release)
+        monkeypatch.setattr(mac_tart_vm, "_fsync_dir_strict", _fail_sync_then_arm_readback)
+        monkeypatch.setattr(driver, "_load_and_reconcile_sla_ledger", _fail_readback_once)
+
+        res_inconclusive = driver.boot_device("vm-dl-rel", boot_timeout=10.0)
+        assert res_inconclusive.ok is False
+        assert res_inconclusive.data["published_live"] is True
+        assert res_inconclusive.data["release_outcome"] == "inconclusive"
+        assert res_inconclusive.data["cleanup_attempted"] is False
+        assert res_inconclusive.data["boot_transition"]["published_live"] is True
+        assert fake_proc.terminated is False
+        assert ["/opt/homebrew/bin/tart", "stop", "vm-dl-rel"] not in seen_cmds
+        assert reconcile_boot_ownership(
+            driver,
+            boot_res=res_inconclusive,
+            boot_exc=None,
+            created_by_ensure=False,
+        ) == (False, False, False, False)
+
+        # Case 7 (CR R16 #3 + #5): KeyboardInterrupt escaping release when publication succeeded
+        # OR readback fails (inconclusive) -> MUST NOT kill `fake_proc`, MUST set
+        # `boot_transition["published_live"] = True`!
+        def _run_ki_subcase(subcase: str) -> None:
+            nonlocal vm_running, fake_proc
+            monkeypatch.setattr(mac_tart_vm, "atomic_write_bytes", real_atomic_write)
+            monkeypatch.setattr(mac_tart_vm, "_fsync_dir_strict", real_fsync_strict)
+            monkeypatch.setattr(driver, "_load_and_reconcile_sla_ledger", real_load_ledger)
+            vm_running = False
+            seen_cmds.clear()
+            now_box[0] = 2000.0
+            fake_proc = _FakePopen(["tart", "run", "vm-dl-rel"])
+            ki_armed = False
+            ki_raised = False
+            fail_ki_readback = subcase == "inconclusive"
+
+            def _arm_ki_write(path: Path, data: bytes, *, mode: int | None = None) -> None:
+                nonlocal ki_armed
+                real_atomic_write(path, data, mode=mode)
+                if path.name == "tart-sla.json" and b'"reservations": {}' in data:
+                    ki_armed = True
+
+            def _raise_ki_on_sync(directory: Path) -> None:
+                nonlocal ki_armed, ki_raised
+                if ki_armed:
+                    ki_armed = False
+                    ki_raised = True
+                    raise KeyboardInterrupt(f"interrupt after replace ({subcase})")
+                real_fsync_strict(directory)
+
+            def _maybe_fail_ki_readback(
+                *, now: float
+            ) -> tuple[dict[str, dict[str, Any]], list[str], bool]:
+                nonlocal fail_ki_readback
+                if fail_ki_readback and ki_raised:
+                    fail_ki_readback = False
+                    raise FabricError("simulated readback EIO during interrupt")
+                return real_load_ledger(now=now)
+
+            monkeypatch.setattr(mac_tart_vm, "atomic_write_bytes", _arm_ki_write)
+            monkeypatch.setattr(mac_tart_vm, "_fsync_dir_strict", _raise_ki_on_sync)
+            if subcase == "inconclusive":
+                monkeypatch.setattr(
+                    driver, "_load_and_reconcile_sla_ledger", _maybe_fail_ki_readback
+                )
+
+            with pytest.raises(KeyboardInterrupt, match=subcase) as ki_info:
+                driver.boot_device("vm-dl-rel", boot_timeout=10.0)
+            tr = getattr(ki_info.value, "boot_transition", {})
+            assert tr["published_live"] is True
+            assert tr["release_outcome"] == subcase
+            assert tr["cleanup_attempted"] is False
+            assert fake_proc.terminated is False
+            assert ["/opt/homebrew/bin/tart", "stop", "vm-dl-rel"] not in seen_cmds
+            assert reconcile_boot_ownership(
+                driver,
+                boot_res=None,
+                boot_exc=ki_info.value,
+                created_by_ensure=False,
+            ) == (False, False, False, False)
+
+        for _subcase in ("published", "inconclusive"):
+            _run_ki_subcase(_subcase)
+
     def test_boot_device_happy_path_sets_guest_exec_ready_false_and_private_log(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -6709,6 +6937,229 @@ class TestTartLifecycleAndRollback:
         assert res_ok.data["ip"] == "192.168.64.71"
         assert resume_proc.terminated is False
         assert _read_sla_ledger(paths)["reservations"] == {}
+
+    def test_failed_suspended_resume_with_unconfirmed_inventory_suppresses_topology_stop_rollback(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """CR R16 #4: failed suspended resume with failing post-cleanup inventory never triggers
+        `apply_topology` rollback `stop_device()` / `tart stop`."""
+        tart_home = (tmp_path / "tart-home-susp-topo").resolve()
+        (tart_home / "vms").mkdir(parents=True)
+        _write_fake_tart_vm_config(tart_home, "vm-susp-topo")
+        paths = SimboxPaths(home=tmp_path / "home")
+        monkeypatch.setattr(mac_tart_vm.sys, "platform", "darwin")
+        monkeypatch.setattr(mac_tart_vm, "normalize_host_arch", lambda: "arm64")
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: {
+                "sysctl": "/usr/sbin/sysctl",
+                "tart": "/opt/homebrew/bin/tart",
+            }.get(name),
+        )
+
+        list_calls = 0
+        seen_cmds: list[list[str]] = []
+
+        def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            nonlocal list_calls
+            seen_cmds.append(list(argv))
+            resp = _sysctl_response(argv)
+            if resp is not None:
+                return resp
+            if argv[1] == "--version":
+                return _completed(argv, stdout="2.24.0\n")
+            if argv[1] == "list":
+                list_calls += 1
+                # Calls: 1=probe, 2=ensure, 3=boot admission -> suspended;
+                # Call 4=post-cleanup inventory inside `_cleanup_failed_boot` -> FAILS!
+                if list_calls >= 4:
+                    return _completed(argv, returncode=1, stderr="transient tart list failure")
+                return _completed(
+                    argv,
+                    stdout=_tart_list_payload(
+                        [
+                            {
+                                "Source": "local",
+                                "Name": "vm-susp-topo",
+                                "State": "suspended",
+                                "Running": False,
+                            }
+                        ]
+                    ),
+                )
+            if argv[1] == "stop":
+                raise AssertionError(
+                    "apply_topology rollback MUST NOT invoke tart stop on failed suspended resume"
+                )
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
+        driver = MacTartVmDriver(paths=paths, tart_home=tart_home, poll_interval=0.005)
+        monkeypatch.setattr(
+            driver,
+            "_spawn_tart_run",
+            lambda argv, **_kw: _FakePopen(argv, poll_sequence=[1]),
+        )
+        stop_calls: list[str] = []
+        real_stop = driver.stop_device
+
+        def _spy_stop(device_name: str, *, dry_run: bool = False) -> Any:
+            stop_calls.append(device_name)
+            return real_stop(device_name, dry_run=dry_run)
+
+        monkeypatch.setattr(driver, "stop_device", _spy_stop)
+
+        registry = DriverRegistry()
+        registry.register(driver)
+        spec = SimboxProjectSpec(
+            project_name="tart-susp-rollback",
+            devices=(
+                DeviceSpec(
+                    name="vm-susp-topo",
+                    platform="macos",
+                    preset="macos-26-base",
+                    backend=BackendKind.MAC_TART_VM,
+                ),
+            ),
+        )
+        apply_res = apply_topology(
+            spec,
+            paths=paths,
+            registry=registry,
+            record_provenance=False,
+        )
+        assert apply_res.ok is False
+        boot_results = [r for r in apply_res.results if r.action == "boot-device"]
+        assert len(boot_results) == 1
+        assert boot_results[0].data["cleanup_succeeded"] is False
+        assert boot_results[0].data["preserve_saved_state"] is True
+        assert boot_results[0].data["boot_transition"]["preserve_saved_state"] is True
+        assert stop_calls == []
+        assert all(cmd[1] != "stop" for cmd in seen_cmds)
+        assert reconcile_boot_ownership(
+            driver,
+            boot_res=boot_results[0],
+            boot_exc=None,
+            created_by_ensure=False,
+        ) == (False, False, False, False)
+
+    def test_interrupted_boot_after_publication_suppresses_topology_stop_rollback(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """CR R16 #5: KeyboardInterrupt after publication/inconclusive release never triggers
+        `apply_topology` rollback `stop_device()` / `tart stop`."""
+        tart_home = (tmp_path / "tart-home-pub-ki").resolve()
+        (tart_home / "vms").mkdir(parents=True)
+        _write_fake_tart_vm_config(tart_home, "vm-pub-ki")
+        paths = SimboxPaths(home=tmp_path / "home")
+        monkeypatch.setattr(mac_tart_vm.sys, "platform", "darwin")
+        monkeypatch.setattr(mac_tart_vm, "normalize_host_arch", lambda: "arm64")
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: {
+                "sysctl": "/usr/sbin/sysctl",
+                "tart": "/opt/homebrew/bin/tart",
+            }.get(name),
+        )
+
+        vm_running = False
+        seen_cmds: list[list[str]] = []
+
+        def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            seen_cmds.append(list(argv))
+            resp = _sysctl_response(argv)
+            if resp is not None:
+                return resp
+            if argv[1] == "--version":
+                return _completed(argv, stdout="2.24.0\n")
+            if argv[1] == "list":
+                return _completed(
+                    argv,
+                    stdout=_tart_list_payload(
+                        [
+                            {
+                                "Source": "local",
+                                "Name": "vm-pub-ki",
+                                "State": "running" if vm_running else "stopped",
+                                "Running": vm_running,
+                            }
+                        ]
+                    ),
+                )
+            if argv[1] == "ip":
+                return _completed(argv, stdout="192.168.64.99\n")
+            if argv[1] == "stop":
+                raise AssertionError(
+                    "apply_topology rollback MUST NOT stop a VM after release publication!"
+                )
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
+        driver = MacTartVmDriver(paths=paths, tart_home=tart_home, poll_interval=0.005)
+        live_proc = _FakePopen(["tart", "run", "vm-pub-ki"])
+
+        def _fake_spawn(argv: list[str], **_kw: Any) -> _FakePopen:
+            nonlocal vm_running
+            vm_running = True
+            return live_proc
+
+        monkeypatch.setattr(driver, "_spawn_tart_run", _fake_spawn)
+
+        real_atomic_write = mac_tart_vm.atomic_write_bytes
+        real_fsync_strict = mac_tart_vm._fsync_dir_strict
+        ki_armed = False
+
+        def _arm_ki_after_release(path: Path, data: bytes, *, mode: int | None = None) -> None:
+            nonlocal ki_armed
+            real_atomic_write(path, data, mode=mode)
+            if path.name == "tart-sla.json" and b'"reservations": {}' in data:
+                ki_armed = True
+
+        def _raise_ki_after_release(directory: Path) -> None:
+            nonlocal ki_armed
+            if ki_armed:
+                ki_armed = False
+                raise KeyboardInterrupt("interrupted right after publication")
+            real_fsync_strict(directory)
+
+        monkeypatch.setattr(mac_tart_vm, "atomic_write_bytes", _arm_ki_after_release)
+        monkeypatch.setattr(mac_tart_vm, "_fsync_dir_strict", _raise_ki_after_release)
+
+        stop_calls: list[str] = []
+        monkeypatch.setattr(
+            driver,
+            "stop_device",
+            lambda name, **_kw: (
+                stop_calls.append(name),
+                AssertionError("stop_device must not be called after publication"),
+            ),
+        )
+
+        registry = DriverRegistry()
+        registry.register(driver)
+        spec = SimboxProjectSpec(
+            project_name="tart-pub-ki-proj",
+            devices=(
+                DeviceSpec(
+                    name="vm-pub-ki",
+                    platform="macos",
+                    preset="macos-26-base",
+                    backend=BackendKind.MAC_TART_VM,
+                ),
+            ),
+        )
+        with pytest.raises(KeyboardInterrupt, match="interrupted right after publication"):
+            apply_topology(
+                spec,
+                paths=paths,
+                registry=registry,
+                record_provenance=False,
+            )
+        assert live_proc.terminated is False
+        assert stop_calls == []
+        assert all(cmd[1] != "stop" for cmd in seen_cmds)
 
     def test_boot_device_outer_boundary_attaches_context_on_keyboard_interrupt_in_cleanup(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

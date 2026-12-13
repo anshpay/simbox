@@ -63,7 +63,7 @@ import threading
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Any, TypeGuard
+from typing import Any, Literal, TypeGuard
 
 from simbox.core.fs import (
     atomic_write_bytes,
@@ -232,6 +232,16 @@ def _sla_reservation_key(
 
 class _TartBootFailure(Exception):
     """Internal sentinel for Tart VM boot/readiness failure requiring rollback."""
+
+
+class _TartInconclusiveReleaseError(_TartBootFailure):
+    """Raised when release ledger write failed AND readback could not confirm token retention."""
+
+
+_ReleaseOutcome = Literal["published", "confirmed_not_published", "inconclusive"]
+_HOME_SYNC_SENTINEL_FILE = ".tart-home-synced"
+_PENDING_ANCESTORS_FILE = ".tart-pending-ancestors.json"
+_MAX_HOME_SYNC_FILE_BYTES = 16 * 1024
 
 
 def _is_stdout_truncated(proc: subprocess.CompletedProcess[str]) -> bool:
@@ -899,6 +909,9 @@ class MacTartVmDriver:
             "attempted": False,
             "cleanup_attempted": False,
             "cleanup_succeeded": None,
+            "preserve_saved_state": False,
+            "published_live": False,
+            "release_outcome": None,
         }
         with self._transition_lock:
             # Active records are never evicted while in flight; history caps apply only
@@ -1303,6 +1316,14 @@ class MacTartVmDriver:
             )
         return parse_tart_list_json(proc.stdout)
 
+    @property
+    def _home_sync_sentinel_path(self) -> Path:
+        return self.paths.home / "fabric" / _HOME_SYNC_SENTINEL_FILE
+
+    @property
+    def _pending_ancestors_path(self) -> Path:
+        return self.paths.home / "fabric" / _PENDING_ANCESTORS_FILE
+
     def _record_missing_home_ancestors(self) -> list[Path]:
         """Record any missing ancestors of ``self.paths.home`` before ``mkdir`` creates them."""
         missing = _collect_missing_ancestors(self.paths.home)
@@ -1315,16 +1336,175 @@ class MacTartVmDriver:
                         existing.add(anc)
         return missing
 
-    def _sync_metadata_dir_hierarchy(self, inner_dirs: Sequence[Path]) -> None:
-        """Strictly fsync ``inner_dirs`` plus ``self.paths.home`` and any created home ancestors."""
+    def _load_persisted_pending_ancestors(self, home_sync: Path) -> list[Path]:
+        """Load persisted strict ancestor directories of ``home_sync`` pending parent sync."""
+        pending_path = self._pending_ancestors_path
+        if not os.path.lexists(pending_path):
+            return []
+        if pending_path.is_symlink():
+            raise FabricError(f"Refusing symlinked Tart ancestor-sync journal: {pending_path}")
+        try:
+            raw = read_bounded_regular_bytes(pending_path, _MAX_HOME_SYNC_FILE_BYTES)
+        except FileNotFoundError:
+            return []
+        except OSError as exc:
+            raise FabricError(
+                f"Failed to read Tart ancestor-sync journal {pending_path}: {exc}"
+            ) from exc
+        try:
+            doc = strict_json_loads(raw.decode("utf-8"))
+        except (
+            UnicodeDecodeError,
+            json.JSONDecodeError,
+            ValueError,
+            TypeError,
+            RecursionError,
+        ) as exc:
+            raise FabricError(
+                f"Corrupt Tart ancestor-sync journal {pending_path}: {exc}",
+                hint=f"Inspect or remove {pending_path} and retry.",
+            ) from exc
+        if not isinstance(doc, Mapping):
+            raise FabricError(
+                f"Corrupt Tart ancestor-sync journal {pending_path}: expected JSON object"
+            )
+        raw_ancestors = doc.get("ancestors")
+        if not isinstance(raw_ancestors, list):
+            raise FabricError(
+                f"Corrupt Tart ancestor-sync journal {pending_path}: 'ancestors' must be a list"
+            )
+        valid_parents = set(home_sync.parents)
+        out: list[Path] = []
+        for item in raw_ancestors:
+            if not isinstance(item, str) or not _is_valid_tart_store_path_str(item):
+                continue
+            cand = Path(item).resolve()
+            if cand in valid_parents and cand not in out:
+                out.append(cand)
+        return out
+
+    def _persist_pending_home_ancestors(self) -> None:
+        """Best-effort persist newly created multi-level home ancestors across CLI invocations."""
         with self._state_lock:
-            pending_ancestors = list(self._pending_home_ancestors)
-        home_sync = self.paths.home.resolve() if self.paths.home.is_symlink() else self.paths.home
-        ancestor_syncs = [anc.resolve() if anc.is_symlink() else anc for anc in pending_ancestors]
-        _fsync_dir_chain_strict((*inner_dirs, home_sync, *ancestor_syncs))
-        if pending_ancestors:
+            pending = list(self._pending_home_ancestors)
+        if not pending:
+            return
+        pending_path = self._pending_ancestors_path
+        if os.path.lexists(pending_path) and pending_path.is_symlink():
+            raise FabricError(f"Refusing symlinked Tart ancestor-sync journal: {pending_path}")
+        with contextlib.suppress(FabricError, OSError):
+            home_sync = self.paths.home.resolve()
+            valid_parents = set(home_sync.parents)
+            merged: list[Path] = list(self._load_persisted_pending_ancestors(home_sync))
+            for anc in pending:
+                resolved_anc = anc.resolve()
+                if resolved_anc in valid_parents and resolved_anc not in merged:
+                    merged.append(resolved_anc)
+            if not merged:
+                return
+            merged.sort(key=lambda p: len(p.parts), reverse=True)
+            payload = _serialize_bounded_json(
+                {
+                    "schema_version": 1,
+                    "simbox_home": str(home_sync),
+                    "ancestors": [str(p) for p in merged],
+                },
+                max_bytes=_MAX_HOME_SYNC_FILE_BYTES,
+                label=f"Tart ancestor-sync journal {pending_path}",
+            )
+            atomic_write_bytes(pending_path, payload, mode=0o600)
+
+    def _is_home_synced_sentinel_valid(self, home_sync: Path, home_st: os.stat_result) -> bool:
+        """Return True iff ``.tart-home-synced`` confirms ``home_sync`` parent sync succeeded."""
+        sentinel_path = self._home_sync_sentinel_path
+        if not os.path.lexists(sentinel_path):
+            return False
+        if sentinel_path.is_symlink():
+            raise FabricError(f"Refusing symlinked Tart home-sync sentinel: {sentinel_path}")
+        try:
+            raw = read_bounded_regular_bytes(sentinel_path, _MAX_HOME_SYNC_FILE_BYTES)
+            doc = strict_json_loads(raw.decode("utf-8"))
+        except (
+            FileNotFoundError,
+            OSError,
+            UnicodeDecodeError,
+            json.JSONDecodeError,
+            ValueError,
+            TypeError,
+            RecursionError,
+        ):
+            return False
+        if not isinstance(doc, Mapping):
+            return False
+        raw_dev = doc.get("home_dev")
+        raw_ino = doc.get("home_ino")
+        return (
+            doc.get("schema_version") == 1
+            and doc.get("simbox_home") == str(home_sync)
+            and not isinstance(raw_dev, bool)
+            and isinstance(raw_dev, int)
+            and raw_dev == int(home_st.st_dev)
+            and not isinstance(raw_ino, bool)
+            and isinstance(raw_ino, int)
+            and raw_ino == int(home_st.st_ino)
+        )
+
+    def _sync_metadata_dir_hierarchy(self, inner_dirs: Sequence[Path]) -> None:
+        """Strictly fsync ``inner_dirs``, ``SIMBOX_HOME``, and unconfirmed parent ancestors.
+
+        Uses ``<SIMBOX_HOME>/fabric/.tart-home-synced`` as a cross-process durability sentinel:
+        until ``SIMBOX_HOME.parent`` (and any persisted multi-level created ancestors) have been
+        strictly fsynced and the sentinel written + synced in ``fabric/``, every fresh driver
+        instance retries the required parent syncs before allowing ``tart clone`` to start.
+        """
+        fabric_dir = self.paths.home / "fabric"
+        home_sync = self.paths.home.resolve()
+        home_st = os.stat(home_sync)
+        sentinel_valid = self._is_home_synced_sentinel_valid(home_sync, home_st)
+        persisted_ancestors = self._load_persisted_pending_ancestors(home_sync)
+        with self._state_lock:
+            in_mem_ancestors = list(self._pending_home_ancestors)
+
+        valid_parents = set(home_sync.parents)
+        ancestors_to_sync: list[Path] = []
+        for cand in (*in_mem_ancestors, *persisted_ancestors):
+            resolved_cand = cand.resolve()
+            if resolved_cand in valid_parents and resolved_cand not in ancestors_to_sync:
+                ancestors_to_sync.append(resolved_cand)
+        if not sentinel_valid and home_sync.parent != home_sync:
+            parent_sync = home_sync.parent.resolve()
+            if parent_sync not in ancestors_to_sync:
+                ancestors_to_sync.append(parent_sync)
+        # Sync child directories before their parents (deepest path first).
+        ancestors_to_sync.sort(key=lambda p: len(p.parts), reverse=True)
+
+        _fsync_dir_chain_strict((*inner_dirs, home_sync, *ancestors_to_sync))
+
+        pending_path = self._pending_ancestors_path
+        pending_exists = os.path.lexists(pending_path)
+        if not sentinel_valid or ancestors_to_sync or pending_exists:
+            sentinel_path = self._home_sync_sentinel_path
+            if os.path.lexists(sentinel_path) and sentinel_path.is_symlink():
+                raise FabricError(f"Refusing symlinked Tart home-sync sentinel: {sentinel_path}")
+            sentinel_payload = _serialize_bounded_json(
+                {
+                    "schema_version": 1,
+                    "simbox_home": str(home_sync),
+                    "home_dev": int(home_st.st_dev),
+                    "home_ino": int(home_st.st_ino),
+                },
+                max_bytes=_MAX_HOME_SYNC_FILE_BYTES,
+                label=f"Tart home-sync sentinel {sentinel_path}",
+            )
+            atomic_write_bytes(sentinel_path, sentinel_payload, mode=0o600)
+            _fsync_dir_strict(fabric_dir)
+            if pending_exists and not pending_path.is_symlink():
+                with contextlib.suppress(OSError):
+                    pending_path.unlink(missing_ok=True)
+                    fsync_dir(fabric_dir)
+        if in_mem_ancestors:
             with self._state_lock:
-                synced_set = set(pending_ancestors)
+                synced_set = set(in_mem_ancestors)
                 self._pending_home_ancestors = [
                     anc for anc in self._pending_home_ancestors if anc not in synced_set
                 ]
@@ -1340,6 +1520,7 @@ class MacTartVmDriver:
         """Acquire a cross-process ``fcntl.flock`` lock on a private ``0o600`` regular file."""
         self._record_missing_home_ancestors()
         _ensure_private_directory(lock_path.parent)
+        self._persist_pending_home_ancestors()
         flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
         fd = -1
         acquired = False
@@ -1953,6 +2134,7 @@ class MacTartVmDriver:
         meta_dir = self._vm_meta_dir_for_store(resolved_home)
         self._record_missing_home_ancestors()
         _ensure_private_directory(fabric_dir)
+        self._persist_pending_home_ancestors()
         _ensure_private_directory(meta_root)
         _ensure_private_directory(meta_dir)
         record_path = meta_dir / f"{clean_name}.json"
@@ -2188,6 +2370,7 @@ class MacTartVmDriver:
         staging_dir = self._vm_staging_dir_for_store(resolved_home)
         self._record_missing_home_ancestors()
         _ensure_private_directory(fabric_dir)
+        self._persist_pending_home_ancestors()
         _ensure_private_directory(meta_root)
         _ensure_private_directory(meta_dir)
         _ensure_private_directory(staging_dir)
@@ -3056,6 +3239,20 @@ class MacTartVmDriver:
                     )
             now = time.time()
             active, known_stores, mutated = self._load_and_reconcile_sla_ledger(now=now)
+            # Recheck deadline and child liveness AFTER ledger reconciliation and IMMEDIATELY
+            # BEFORE starting the commit write so a slow ledger load/reconcile cannot publish
+            # after `boot_timeout` has already elapsed.
+            if commit_deadline is not None and commit_deadline - time.monotonic() <= 0.0:
+                raise _TartBootFailure(
+                    f"Timed out before releasing SLA reservation for Tart VM {vm_name!r}"
+                )
+            if proc is not None:
+                early_rc = proc.poll()
+                if early_rc is not None:
+                    raise _TartBootFailure(
+                        f"'tart run' exited with status {early_rc} before releasing SLA "
+                        f"reservation for Tart VM {vm_name!r}"
+                    )
             matched_key = self._find_sla_reservation_key(
                 active,
                 store=pinned_store,
@@ -3070,7 +3267,7 @@ class MacTartVmDriver:
                 try:
                     self._save_sla_ledger(active, known_stores=known_stores)
                 except (FabricError, OSError) as exc:
-                    if matched_key is not None:
+                    if commit_deadline is not None or matched_key is not None:
                         try:
                             reloaded, _, _ = self._load_and_reconcile_sla_ledger(now=time.time())
                             still_present = (
@@ -3083,22 +3280,34 @@ class MacTartVmDriver:
                                 )
                                 is not None
                             )
-                        except (FabricError, OSError):
-                            still_present = True
+                        except (FabricError, OSError) as read_exc:
+                            # Readback failed: we CANNOT prove our token is still present on
+                            # disk, so publication remains possible and live children MUST NOT
+                            # be terminated!
+                            raise _TartInconclusiveReleaseError(
+                                f"Release ledger persistence failed ({exc}) and readback could "
+                                f"not confirm reservation retention ({read_exc})"
+                            ) from exc
                         if not still_present:
                             return str(exc)
                     raise
         return None
 
-    def _was_sla_reservation_removed(
+    def _inspect_sla_reservation_state(
         self,
         vm_name: str,
         *,
         expected_token: str,
         tart_home: Path,
         store_fs_id: tuple[int, int] | None,
-    ) -> bool:
-        """Check whether ``expected_token`` has already been removed from ``tart-sla.json``."""
+    ) -> _ReleaseOutcome:
+        """Classify ``expected_token`` presence in ``tart-sla.json`` as tri-state outcome.
+
+        - ``"confirmed_not_published"``: readback positively found ``expected_token`` still held.
+        - ``"published"``: readback positively confirmed ``expected_token`` is absent.
+        - ``"inconclusive"``: lock or readback failed; publication remains possible, so live
+          children MUST NOT be rolled back or terminated.
+        """
         pinned_store = str(tart_home)
         pinned_fs_id = (
             store_fs_id if store_fs_id is not None else _stat_store_fs_identity(tart_home)
@@ -3106,7 +3315,7 @@ class MacTartVmDriver:
         try:
             with self._sla_lock(timeout=min(self._sla_lock_timeout, 5.0)):
                 active, _, _ = self._load_and_reconcile_sla_ledger(now=time.time())
-                return (
+                still_held = (
                     self._find_sla_reservation_key(
                         active,
                         store=pinned_store,
@@ -3114,10 +3323,11 @@ class MacTartVmDriver:
                         store_fs_id=pinned_fs_id,
                         expected_token=expected_token,
                     )
-                    is None
+                    is not None
                 )
+                return "confirmed_not_published" if still_held else "published"
         except (FabricError, OSError):
-            return False
+            return "inconclusive"
 
     def _update_sla_reservation_state(
         self,
@@ -3204,22 +3414,27 @@ class MacTartVmDriver:
         reservation_token: str | None,
         tart_home: Path,
         store_fs_id: tuple[int, int] | None,
-    ) -> tuple[bool, bool]:
-        """Return ``(still_held, published_live)`` after a BaseException during/after release."""
+    ) -> tuple[bool, bool, _ReleaseOutcome | None]:
+        """Return ``(still_held, published_live, release_outcome)`` after BaseException."""
         if not release_attempted:
-            return reservation_held, False
-        already_published = not reservation_held or (
-            reservation_token is not None
-            and self._was_sla_reservation_removed(
+            return reservation_held, False, None
+        outcome: _ReleaseOutcome
+        if not reservation_held:
+            outcome = "published"
+        elif reservation_token is None:
+            outcome = "inconclusive"
+        else:
+            outcome = self._inspect_sla_reservation_state(
                 vm_name,
                 expected_token=reservation_token,
                 tart_home=tart_home,
                 store_fs_id=store_fs_id,
             )
-        )
-        if not already_published:
-            return reservation_held, False
-        return False, proc is not None and proc.poll() is None
+        if outcome == "confirmed_not_published":
+            return reservation_held, False, outcome
+        # Both "published" and "inconclusive" forbid terminating a live child because another
+        # caller can adopt the running VM once the reservation is absent or read error clears.
+        return False, proc is not None and proc.poll() is None, outcome
 
     def _build_boot_success_result(
         self,
@@ -3244,6 +3459,9 @@ class MacTartVmDriver:
             attempted=True,
             cleanup_attempted=False,
             cleanup_succeeded=None,
+            preserve_saved_state=False,
+            published_live=True,
+            release_outcome="published",
         )
         result_data: dict[str, Any] = {
             "boot_op_id": boot_op_id,
@@ -3261,6 +3479,9 @@ class MacTartVmDriver:
             "lifecycle_transition": transition,
             "did_transition": True,
             "partial_boot": False,
+            "preserve_saved_state": False,
+            "published_live": True,
+            "release_outcome": "published",
             "suspendable": suspendable,
             "pid": proc.pid,
             "log_path": str(log_path),
@@ -3279,6 +3500,65 @@ class MacTartVmDriver:
             ),
             duration_ms=self._duration_ms(started),
             data=result_data,
+        )
+
+    def _build_boot_failure_result(
+        self,
+        *,
+        boot_op_id: str,
+        clean_name: str,
+        exc: Exception,
+        prior_state: str,
+        spawned: bool,
+        do_cleanup: bool,
+        cleanup_ok: bool | None,
+        preserve_saved_state: bool,
+        published_live: bool,
+        release_outcome: _ReleaseOutcome | None,
+        log_path: Path | None,
+        started: float,
+    ) -> DriverActionResult:
+        """Finalize boot transition state and construct the ``ok=False`` boot result."""
+        self._update_boot_transition(
+            boot_op_id,
+            prior_state=prior_state,
+            did_transition=spawned,
+            partial_boot=do_cleanup,
+            attempted=spawned,
+            cleanup_attempted=do_cleanup,
+            cleanup_succeeded=cleanup_ok,
+            preserve_saved_state=preserve_saved_state,
+            published_live=published_live,
+            release_outcome=release_outcome,
+        )
+        lifecycle = (
+            "published_unconfirmed" if published_live else ("partial_boot" if spawned else "noop")
+        )
+        return DriverActionResult(
+            ok=False,
+            backend=self.backend,
+            node_id=self._node_id,
+            action="boot-device",
+            device=clean_name,
+            detail=sanitize_detail(str(exc)),
+            duration_ms=self._duration_ms(started),
+            data={
+                "boot_op_id": boot_op_id,
+                "boot_transition": self._snapshot_boot_transition(boot_op_id),
+                "device_id": clean_name,
+                "error_type": type(exc).__name__,
+                "prior_state": prior_state,
+                "lifecycle_transition": lifecycle,
+                "did_transition": spawned,
+                "partial_boot": do_cleanup,
+                "cleanup_attempted": do_cleanup,
+                "cleanup_succeeded": cleanup_ok,
+                "preserve_saved_state": preserve_saved_state,
+                "published_live": published_live,
+                "release_outcome": release_outcome,
+                "guest_exec_ready": False,
+                "log_path": str(log_path) if log_path is not None else None,
+            },
         )
 
     def _finalize_failed_boot_reservation(
@@ -5244,7 +5524,11 @@ class MacTartVmDriver:
                     )
 
                 prior_state = str(existing["state"])
-                self._update_boot_transition(boot_op_id, prior_state=prior_state)
+                self._update_boot_transition(
+                    boot_op_id,
+                    prior_state=prior_state,
+                    preserve_saved_state=prior_state == "suspended",
+                )
 
                 # Check active startup reservation for THIS (store_identity, vm_name) BEFORE
                 # returning `already_running`, even when `tart list` already reports
@@ -5650,16 +5934,29 @@ class MacTartVmDriver:
                     release_sync_warning=release_sync_warning,
                 )
             except (_TartBootFailure, SimboxError, OSError) as exc:
+                preserve_saved_state = prior_state == "suspended"
+                inconclusive_release = isinstance(exc, _TartInconclusiveReleaseError)
+                if inconclusive_release:
+                    reservation_held = False
+                    published_live = proc is not None and proc.poll() is None
+                    release_outcome: _ReleaseOutcome | None = "inconclusive"
+                else:
+                    published_live = False
+                    release_outcome = "confirmed_not_published" if release_attempted else None
+                do_cleanup = spawned and not published_live
                 self._update_boot_transition(
                     boot_op_id,
                     prior_state=prior_state,
                     did_transition=spawned,
-                    partial_boot=spawned,
+                    partial_boot=do_cleanup,
                     attempted=spawned,
-                    cleanup_attempted=spawned,
-                    cleanup_succeeded=False if spawned else None,
+                    cleanup_attempted=do_cleanup,
+                    cleanup_succeeded=False if do_cleanup else None,
+                    preserve_saved_state=preserve_saved_state,
+                    published_live=published_live,
+                    release_outcome=release_outcome,
                 )
-                if spawned:
+                if do_cleanup:
                     cleanup_ok = self._cleanup_failed_boot(
                         tart_bin,
                         clean_name,
@@ -5670,50 +5967,35 @@ class MacTartVmDriver:
                         tart_home=admitted_tart_home,
                         store_fs_id=admitted_store_fs_id,
                     )
-                self._update_boot_transition(
-                    boot_op_id,
+                return self._build_boot_failure_result(
+                    boot_op_id=boot_op_id,
+                    clean_name=clean_name,
+                    exc=exc,
                     prior_state=prior_state,
-                    did_transition=spawned,
-                    partial_boot=spawned,
-                    attempted=spawned,
-                    cleanup_attempted=spawned,
-                    cleanup_succeeded=cleanup_ok,
-                )
-                return DriverActionResult(
-                    ok=False,
-                    backend=self.backend,
-                    node_id=self._node_id,
-                    action="boot-device",
-                    device=clean_name,
-                    detail=sanitize_detail(str(exc)),
-                    duration_ms=self._duration_ms(started),
-                    data={
-                        "boot_op_id": boot_op_id,
-                        "boot_transition": self._snapshot_boot_transition(boot_op_id),
-                        "device_id": clean_name,
-                        "error_type": type(exc).__name__,
-                        "prior_state": prior_state,
-                        "lifecycle_transition": "partial_boot" if spawned else "noop",
-                        "did_transition": spawned,
-                        "partial_boot": spawned,
-                        "cleanup_attempted": spawned,
-                        "cleanup_succeeded": cleanup_ok,
-                        "guest_exec_ready": False,
-                        "log_path": str(log_path) if log_path is not None else None,
-                    },
+                    spawned=spawned,
+                    do_cleanup=do_cleanup,
+                    cleanup_ok=cleanup_ok,
+                    preserve_saved_state=preserve_saved_state,
+                    published_live=published_live,
+                    release_outcome=release_outcome,
+                    log_path=log_path,
+                    started=started,
                 )
             except BaseException as exc:
-                # If a BaseException (e.g. KeyboardInterrupt) escaped during/after release
-                # once our token was already removed from disk, publication is irrevocable:
-                # NEVER terminate an already-adoptable live child!
-                reservation_held, published_live = self._resolve_interrupted_release_state(
-                    vm_name=clean_name,
-                    proc=proc,
-                    release_attempted=release_attempted,
-                    reservation_held=reservation_held,
-                    reservation_token=reservation_token,
-                    tart_home=admitted_tart_home,
-                    store_fs_id=admitted_store_fs_id,
+                # If a BaseException (e.g. KeyboardInterrupt) escaped during/after release and
+                # publication succeeded or is inconclusive, NEVER terminate a live child and
+                # publish `published_live=True` so outer rollback loops never issue `stop_device`.
+                preserve_saved_state = prior_state == "suspended"
+                reservation_held, published_live, release_outcome = (
+                    self._resolve_interrupted_release_state(
+                        vm_name=clean_name,
+                        proc=proc,
+                        release_attempted=release_attempted,
+                        reservation_held=reservation_held,
+                        reservation_token=reservation_token,
+                        tart_home=admitted_tart_home,
+                        store_fs_id=admitted_store_fs_id,
+                    )
                 )
                 do_cleanup = spawned and not published_live
                 self._update_boot_transition(
@@ -5724,6 +6006,9 @@ class MacTartVmDriver:
                     attempted=spawned,
                     cleanup_attempted=do_cleanup,
                     cleanup_succeeded=False if do_cleanup else None,
+                    preserve_saved_state=preserve_saved_state,
+                    published_live=published_live,
+                    release_outcome=release_outcome,
                 )
                 if do_cleanup:
                     cleanup_ok = self._cleanup_failed_boot(
@@ -5744,6 +6029,9 @@ class MacTartVmDriver:
                     attempted=spawned,
                     cleanup_attempted=do_cleanup,
                     cleanup_succeeded=cleanup_ok,
+                    preserve_saved_state=preserve_saved_state,
+                    published_live=published_live,
+                    release_outcome=release_outcome,
                 )
                 self._attach_exception_boot_context(exc, boot_op_id)
                 raise

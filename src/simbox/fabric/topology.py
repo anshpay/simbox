@@ -1685,12 +1685,28 @@ def _boot_result_cleaned_up(data: Mapping[str, Any]) -> bool:
     return isinstance(boot_transition, Mapping) and boot_transition.get("cleanup_succeeded") is True
 
 
+def _forbids_stop_rollback(data: Mapping[str, Any]) -> bool:
+    """Return True when rollback via name-based ``stop_device`` is forbidden.
+
+    Covers both failed suspended resumes (where ``tart stop`` would discard saved VM state)
+    and live boots whose release publication succeeded or is inconclusive (where another
+    caller may have already adopted the running VM).
+    """
+    if data.get("published_live") is True or data.get("preserve_saved_state") is True:
+        return True
+    boot_transition = data.get("boot_transition")
+    return isinstance(boot_transition, Mapping) and (
+        boot_transition.get("published_live") is True
+        or boot_transition.get("preserve_saved_state") is True
+    )
+
+
 def _should_rollback_boot_result(result: DriverActionResult) -> bool:
     """Return True iff ``result`` indicates this run actually started/thawed/woke/partial-booted."""
     data = result.data if isinstance(result.data, dict) else {}
     if _is_prior_running(data):
         return False
-    if not result.ok and _boot_result_cleaned_up(data):
+    if not result.ok and (_boot_result_cleaned_up(data) or _forbids_stop_rollback(data)):
         return False
     transition = data.get("lifecycle_transition")
     if isinstance(transition, str) and transition == "already_running":
@@ -2260,6 +2276,10 @@ class _BootProvisionalTracker:
             boot_exc=boot_exc,
         )
         if isinstance(transition, Mapping):
+            if _forbids_stop_rollback(transition):
+                self.remove_rollback()
+                self.remove_active()
+                return
             did_transition = transition.get("did_transition")
             attempted = transition.get("attempted") is True
             if did_transition is False:
