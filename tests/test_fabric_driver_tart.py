@@ -6660,9 +6660,27 @@ class TestTartLifecycleAndRollback:
             raise AssertionError(f"Unexpected cmd: {argv}")
 
         monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
+        fake_clock = [100.0]
+        spawned = False
+
+        def _fake_monotonic() -> float:
+            return fake_clock[0]
+
+        def _fake_sleep(seconds: float) -> None:
+            if spawned:
+                fake_clock[0] += max(seconds, 0.05)
+
+        monkeypatch.setattr(mac_tart_vm.time, "monotonic", _fake_monotonic)
+        monkeypatch.setattr(mac_tart_vm.time, "sleep", _fake_sleep)
         fake_proc = _FakePopen(["tart", "run", "vm-slow"], exit_on_terminate=False)
         driver = MacTartVmDriver(paths=paths, poll_interval=0.005)
-        monkeypatch.setattr(driver, "_spawn_tart_run", lambda _argv, **_kw: fake_proc)
+
+        def _fake_spawn(_argv: list[str], **_kw: Any) -> _FakePopen:
+            nonlocal spawned
+            spawned = True
+            return fake_proc
+
+        monkeypatch.setattr(driver, "_spawn_tart_run", _fake_spawn)
 
         res = driver.boot_device("vm-slow", boot_timeout=0.03)
         assert res.ok is False
