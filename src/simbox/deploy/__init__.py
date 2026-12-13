@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from simbox.deploy.mesh import MeshBroker
 from simbox.deploy.mesh_worker import (
+    MeshLeaseSuperseded,
     MeshUploadRejected,
     MeshWorkerConfig,
     MeshWorkerRejected,
+    WorkerOpJournal,
     execute_mesh_job,
     pair_mesh_worker,
     run_mesh_worker,
@@ -62,12 +64,14 @@ __all__ = [
     "DeployConfig",
     "HostCapabilityReport",
     "MeshBroker",
+    "MeshLeaseSuperseded",
     "MeshUploadRejected",
     "MeshWorkerConfig",
     "MeshWorkerRejected",
     "OnboardingJob",
     "OnboardingManager",
     "SimboxDeployServer",
+    "WorkerOpJournal",
     "check_tcp_loopback_open",
     "create_deploy_server",
     "detect_platform_hint",

@@ -34,7 +34,6 @@ from simbox.errors import FabricError, SimboxError
 from simbox.fabric.mesh_protocol import (
     MAX_MESH_BODY_BYTES,
     MAX_MESH_FRAME_BYTES,
-    MESH_PROTOCOL_VERSION,
     VALID_MESH_OPS,
     MeshJobRequest,
     decode_and_validate_mesh_png,
@@ -704,10 +703,23 @@ class TestPairingResumeAndServeLoop:
                 assert token == _VALID_JOIN_CODE
                 assert "remote" in payload["manifest"]["labels"]
                 assert "local" not in payload["manifest"]["labels"]
-                return {"key": _VALID_WORKER_KEY, "node_id": "mac-mini", "labels": ["team-mac"]}
+                return {
+                    "key": _VALID_WORKER_KEY,
+                    "node_id": "mac-mini",
+                    "enrollment_id": "0123456789abcdef",
+                    "lease_generation": 1,
+                    "labels": ["team-mac"],
+                }
             assert route == "poll"
             assert token == _VALID_WORKER_KEY
-            return {}
+            if payload.get("action") == "establish":
+                return {
+                    "ok": True,
+                    "action": "establish",
+                    "enrollment_id": "0123456789abcdef",
+                    "lease_generation": 1,
+                }
+            return {"ok": True, "action": "lease"}
 
         monkeypatch.setattr(mesh_worker, "mesh_exchange", _fake_exchange)
 
@@ -732,7 +744,8 @@ class TestPairingResumeAndServeLoop:
             MeshWorkerConfig(resume=True, once=True),
             registry=reg,
         )
-        assert [r for r, _ in routes_called] == ["poll"]
+        assert [r for r, _ in routes_called] == ["poll", "poll"]
+        assert [p["action"] for _, p in routes_called] == ["establish", "lease"]
         assert summary["ok"] is True
         assert summary["resumed"] is True
         assert summary["node_id"] == "mac-mini"
@@ -807,35 +820,58 @@ class TestPairingResumeAndServeLoop:
         stop = threading.Event()
         sent_payloads: list[dict[str, Any]] = []
 
+        shot_req = MeshJobRequest(
+            node_id="linux-1",
+            op="screenshot",
+            op_id="op-shot413001",
+            params={"device_name": "iphone-1"},
+            timeout_seconds=15.0,
+        )
+
         def _exchange(
             origin: str, route: str, token: str, payload: dict[str, Any], **kwargs: Any
         ) -> dict[str, Any]:
             sent_payloads.append(payload)
-            idx = len(sent_payloads)
-            if idx == 1:
+            action = payload.get("action")
+            if action == "establish":
                 return {
-                    "job_id": _VALID_JOB_ID,
-                    "job": {
-                        "protocol_version": MESH_PROTOCOL_VERSION,
-                        "node_id": "linux-1",
-                        "op": "screenshot",
-                        "params": {"device_name": "iphone-1"},
-                        "timeout_seconds": 15.0,
-                    },
+                    "ok": True,
+                    "action": "establish",
+                    "enrollment_id": "0123456789abcdef",
+                    "lease_generation": 1,
                 }
-            if idx == 2:
-                assert "png_b64" in payload["result"]
-                raise MeshUploadRejected("HTTP 413")
-            if idx == 3:
+            if action == "lease":
+                if sum(1 for p in sent_payloads if p.get("action") == "lease") == 1:
+                    return {
+                        "ok": True,
+                        "action": "lease",
+                        "job_id": _VALID_JOB_ID,
+                        "op_id": shot_req.op_id,
+                        "lease_generation": 1,
+                        "request_digest": shot_req.request_digest,
+                        "job": shot_req.to_dict(),
+                    }
+                stop.set()
+                return {"ok": True, "action": "lease"}
+            if action == "complete":
+                comp_count = sum(1 for p in sent_payloads if p.get("action") == "complete")
+                if comp_count == 1:
+                    assert "png_b64" in payload["result"]
+                    raise MeshUploadRejected("HTTP 413")
                 assert payload["job_id"] == _VALID_JOB_ID
                 assert payload["result"]["ok"] is False
                 assert payload["result"]["error_type"] == "MeshUploadRejected"
                 assert "png_b64" not in payload["result"]
-                return {}
-            # Poll 4 confirms worker resumed normal polling cleanly.
-            assert "job_id" not in payload
-            stop.set()
-            return {}
+                return {
+                    "ok": True,
+                    "action": "complete",
+                    "ack": {
+                        "accepted": True,
+                        "op_id": payload["op_id"],
+                        "job_id": payload["job_id"],
+                    },
+                }
+            return {"ok": True}
 
         monkeypatch.setattr(mesh_worker, "mesh_exchange", _exchange)
         serve_mesh_worker(
@@ -847,7 +883,13 @@ class TestPairingResumeAndServeLoop:
             initial_manifest=manifest,
             stop_event=stop,
         )
-        assert len(sent_payloads) == 4
+        assert [p["action"] for p in sent_payloads] == [
+            "establish",
+            "lease",
+            "complete",
+            "complete",
+            "lease",
+        ]
 
     def test_transient_network_error_backs_off_cleanly(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -866,13 +908,23 @@ class TestPairingResumeAndServeLoop:
         stop = _RecordingEvent()
         attempts = 0
 
-        def _flaky(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        def _flaky(
+            origin: str, route: str, token: str, payload: dict[str, Any], **kwargs: Any
+        ) -> dict[str, Any]:
             nonlocal attempts
             attempts += 1
             if attempts <= 3:
                 raise FabricError("connection refused")
+            if payload.get("action") == "establish":
+                stop.set()
+                return {
+                    "ok": True,
+                    "action": "establish",
+                    "enrollment_id": "0123456789abcdef",
+                    "lease_generation": 1,
+                }
             stop.set()
-            return {}
+            return {"ok": True, "action": "lease"}
 
         monkeypatch.setattr(mesh_worker, "mesh_exchange", _flaky)
         serve_mesh_worker(
@@ -900,36 +952,54 @@ class TestPairingResumeAndServeLoop:
         reg.register(driver)
         poll_payloads: list[dict[str, Any]] = []
 
+        boot_req = MeshJobRequest(
+            node_id="mac-once",
+            op="boot_device",
+            op_id="op-onceboot01",
+            params={
+                "device_name": "iphone-1",
+                "preset": "iphone-16-pro",
+                "dry_run": True,
+            },
+            timeout_seconds=30.0,
+        )
+
         def _exchange(
             origin: str, route: str, token: str, payload: dict[str, Any], **kwargs: Any
         ) -> dict[str, Any]:
             if route == "pair":
-                return {"key": _VALID_WORKER_KEY, "node_id": "mac-once"}
-            poll_payloads.append(payload)
-            if len(poll_payloads) == 1:
                 return {
-                    "job_id": _VALID_JOB_ID,
-                    "job": {
-                        "protocol_version": MESH_PROTOCOL_VERSION,
-                        "node_id": "mac-once",
-                        "op": "boot_device",
-                        "params": {
-                            "device_name": "iphone-1",
-                            "preset": "iphone-16-pro",
-                            "dry_run": True,
-                        },
-                        "timeout_seconds": 30.0,
-                    },
-                }
-            # Even if server tries to lease a second job on the report poll, once=True exits.
-            return {
-                "job_id": "fedcba9876543210fedcba9876543210",
-                "job": {
-                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "key": _VALID_WORKER_KEY,
                     "node_id": "mac-once",
-                    "op": "list_devices",
-                    "params": {},
-                    "timeout_seconds": 30.0,
+                    "enrollment_id": "0123456789abcdef",
+                    "lease_generation": 1,
+                }
+            poll_payloads.append(payload)
+            action = payload.get("action")
+            if action == "establish":
+                return {
+                    "ok": True,
+                    "action": "establish",
+                    "enrollment_id": "0123456789abcdef",
+                    "lease_generation": 1,
+                }
+            if action == "lease":
+                return {
+                    "ok": True,
+                    "action": "lease",
+                    "job_id": _VALID_JOB_ID,
+                    "op_id": boot_req.op_id,
+                    "lease_generation": 1,
+                    "request_digest": boot_req.request_digest,
+                    "job": boot_req.to_dict(),
+                }
+            return {
+                "ok": True,
+                "action": "complete",
+                "ack": {
+                    "accepted": True,
+                    "op_id": payload["op_id"],
+                    "job_id": payload["job_id"],
                 },
             }
 
@@ -946,11 +1016,10 @@ class TestPairingResumeAndServeLoop:
         )
         assert summary["ok"] is True
         assert summary["once"] is True
-        assert len(poll_payloads) == 2
-        assert "job_id" not in poll_payloads[0]
-        assert poll_payloads[1]["job_id"] == _VALID_JOB_ID
-        assert poll_payloads[1]["result"]["ok"] is True
-        assert poll_payloads[1]["result"]["op"] == "boot_device"
+        assert [p["action"] for p in poll_payloads] == ["establish", "lease", "complete"]
+        assert poll_payloads[2]["job_id"] == _VALID_JOB_ID
+        assert poll_payloads[2]["result"]["ok"] is True
+        assert poll_payloads[2]["result"]["op"] == "boot_device"
         assert [c[0] for c in driver.calls] == ["probe", "boot_device"]
 
     def test_mismatched_job_node_id_fails_closed_without_running_driver(
@@ -961,23 +1030,45 @@ class TestPairingResumeAndServeLoop:
         manifest = driver.probe_capabilities(node_id="linux-a")
         driver.calls.clear()
         poll_payloads: list[dict[str, Any]] = []
+        wrong_req = MeshJobRequest(
+            node_id="other-node",
+            op="list_devices",
+            op_id="op-wrongnode1",
+            params={},
+            timeout_seconds=30.0,
+        )
 
         def _exchange(
             origin: str, route: str, token: str, payload: dict[str, Any], **kwargs: Any
         ) -> dict[str, Any]:
             poll_payloads.append(payload)
-            if len(poll_payloads) == 1:
+            action = payload.get("action")
+            if action == "establish":
                 return {
-                    "job_id": _VALID_JOB_ID,
-                    "job": {
-                        "protocol_version": MESH_PROTOCOL_VERSION,
-                        "node_id": "other-node",
-                        "op": "list_devices",
-                        "params": {},
-                        "timeout_seconds": 30.0,
-                    },
+                    "ok": True,
+                    "action": "establish",
+                    "enrollment_id": "0123456789abcdef",
+                    "lease_generation": 1,
                 }
-            return {}
+            if action == "lease":
+                return {
+                    "ok": True,
+                    "action": "lease",
+                    "job_id": _VALID_JOB_ID,
+                    "op_id": wrong_req.op_id,
+                    "lease_generation": 1,
+                    "request_digest": wrong_req.request_digest,
+                    "job": wrong_req.to_dict(),
+                }
+            return {
+                "ok": True,
+                "action": "complete",
+                "ack": {
+                    "accepted": True,
+                    "op_id": payload["op_id"],
+                    "job_id": payload["job_id"],
+                },
+            }
 
         monkeypatch.setattr(mesh_worker, "mesh_exchange", _exchange)
         serve_mesh_worker(
@@ -990,5 +1081,6 @@ class TestPairingResumeAndServeLoop:
             once=True,
         )
         assert driver.calls == []
-        assert poll_payloads[1]["result"]["ok"] is False
-        assert "other-node" in poll_payloads[1]["result"]["error"]
+        assert [p["action"] for p in poll_payloads] == ["establish", "lease", "complete"]
+        assert poll_payloads[2]["result"]["ok"] is False
+        assert "other-node" in poll_payloads[2]["result"]["error"]

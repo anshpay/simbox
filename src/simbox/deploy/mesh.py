@@ -1,8 +1,12 @@
-"""Thread-safe outbound multi-node mesh broker with digest-only persistence."""
+"""Thread-safe outbound multi-node mesh broker with durable delivery and lease fencing."""
 
 from __future__ import annotations
 
+import base64
+import contextlib
+import fcntl
 import hashlib
+import json
 import math
 import os
 import re
@@ -11,29 +15,49 @@ import stat
 import threading
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from simbox.core.fs import atomic_write_json, fsync_dir, read_bounded_regular_bytes
+from simbox.core.fs import atomic_write_bytes, atomic_write_json, read_bounded_regular_bytes
 from simbox.core.validate import has_control_chars, has_surrogates, strict_json_loads
 from simbox.errors import FabricError
 from simbox.fabric.mesh_protocol import (
     DEFAULT_JOIN_CODE_TTL_SECONDS,
+    MAX_BROKER_OPS,
+    MAX_CONCURRENT_MESH_WAITERS,
+    MAX_MESH_FRAME_BYTES,
     MAX_MESH_NODES,
+    MAX_MESH_TIMEOUT_SECONDS,
+    MAX_OP_TOMBSTONES,
+    MAX_OPS_JOURNAL_BYTES,
     MAX_PENDING_JOBS_PER_NODE,
+    MAX_RETAINED_FRAMES,
+    MAX_TIMING_MS,
     MESH_OFFLINE_SECONDS,
     MESH_POLL_SECONDS,
-    MeshJobRequest,
+    VALID_MESH_OPS,
+    VALID_MESH_POLL_ACTIONS,
     MeshJobResult,
     MeshNodeRecord,
+    MeshOperationError,
+    decode_and_validate_mesh_png,
+    generate_op_id,
     normalize_remote_manifest,
+    validate_enrollment_id,
     validate_job_id,
     validate_join_code,
     validate_join_ttl,
+    validate_lease_generation,
     validate_mesh_job_request,
-    validate_mesh_job_result,
     validate_mesh_labels,
+    validate_mesh_outcome,
+    validate_mesh_protocol_version,
+    validate_mesh_timings,
+    validate_op_id,
+    validate_request_digest,
+    validate_session_id,
+    validate_worker_completion_payload,
     validate_worker_token,
 )
 from simbox.fabric.models import (
@@ -42,12 +66,16 @@ from simbox.fabric.models import (
     NodeCapabilityManifest,
     validate_fabric_slug,
 )
-from simbox.fabric.protocol import merge_labels, utc_now_iso
+from simbox.fabric.protocol import merge_labels, sanitize_detail, sanitize_json_data, utc_now_iso
 
-MESH_REGISTRY_SCHEMA_VERSION = 1
+MESH_REGISTRY_SCHEMA_VERSION = 2
+MESH_OPS_SCHEMA_VERSION = 1
 MAX_REGISTRY_BYTES = 256 * 1024
 MAX_ACTIVE_JOIN_CODES = 32
+MAX_RETIRED_SESSIONS_PER_NODE = 32
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}\Z", re.ASCII)
+_TERMINAL_OP_STATES: frozenset[str] = frozenset({"completed", "failed", "uncertain"})
+_ALL_OP_STATES: frozenset[str] = frozenset({"queued", "dispatched", *_TERMINAL_OP_STATES})
 
 
 @dataclass(frozen=True)
@@ -62,31 +90,209 @@ class _JoinCodeEntry:
 class _EnrolledNode:
     node_id: str
     digest: str
+    enrollment_id: str
+    lease_generation: int
+    session_id: str | None
     backend: BackendKind
     provenance: HardwareProvenance
     forced_labels: tuple[str, ...]
     labels: tuple[str, ...]
     enrolled_at: str
+    prev_lease_generation: int | None = None
+    retired_sessions: list[str] = field(default_factory=list)
     last_seen: float = float("-inf")
     manifest: NodeCapabilityManifest | None = None
 
 
 @dataclass
-class _PendingJob:
-    job_id: str
+class _OpRecord:
+    op_id: str
     node_id: str
-    request: MeshJobRequest
-    deadline: float
-    sent: bool = False
-    result: MeshJobResult | None = None
+    enrollment_id: str
+    op: str
+    request_digest: str
+    request_dict: dict[str, Any]
+    state: str
+    created_seq: int
+    job_id: str | None = None
+    session_id: str | None = None
+    lease_generation: int | None = None
+    result_ok: bool | None = None
+    outcome: str | None = None
+    detail: str = ""
+    data: dict[str, Any] = field(default_factory=dict)
+    error: str | None = None
+    error_type: str | None = None
+    frame_stored: bool = False
+    frame_seq: int = 0
+    timings_ms: dict[str, float | None] = field(default_factory=dict)
+    # Process-local monotonic timestamps (never serialized across broker restarts).
+    accepted_mono: float | None = None
+    queue_deadline_mono: float | None = None
+    dispatched_mono: float | None = None
+
+    @property
+    def is_terminal(self) -> bool:
+        return self.state in _TERMINAL_OP_STATES
+
+    def to_persisted_dict(self) -> dict[str, Any]:
+        return {
+            "op_id": self.op_id,
+            "node_id": self.node_id,
+            "enrollment_id": self.enrollment_id,
+            "op": self.op,
+            "request_digest": self.request_digest,
+            "request": self.request_dict,
+            "state": self.state,
+            "created_seq": self.created_seq,
+            "job_id": self.job_id,
+            "session_id": self.session_id,
+            "lease_generation": self.lease_generation,
+            "result_ok": self.result_ok,
+            "outcome": self.outcome,
+            "detail": self.detail,
+            "data": sanitize_json_data(self.data),
+            "error": self.error,
+            "error_type": self.error_type,
+            "frame_stored": self.frame_stored,
+            "frame_seq": self.frame_seq,
+            "timings_ms": dict(self.timings_ms),
+        }
+
+
+@dataclass(frozen=True)
+class _OpTombstone:
+    op_id: str
+    node_id: str
+    enrollment_id: str
+    op: str
+    request_digest: str
+    outcome: str
+    result_ok: bool
+    detail: str
+    error: str | None
+    error_type: str | None
+    lease_generation: int | None
+    job_id: str | None
+    timings_ms: dict[str, float | None]
+    created_seq: int
+
+    def to_persisted_dict(self) -> dict[str, Any]:
+        return {
+            "op_id": self.op_id,
+            "node_id": self.node_id,
+            "enrollment_id": self.enrollment_id,
+            "op": self.op,
+            "request_digest": self.request_digest,
+            "outcome": self.outcome,
+            "result_ok": self.result_ok,
+            "detail": self.detail,
+            "error": self.error,
+            "error_type": self.error_type,
+            "lease_generation": self.lease_generation,
+            "job_id": self.job_id,
+            "timings_ms": dict(self.timings_ms),
+            "created_seq": self.created_seq,
+        }
+
+
+@dataclass(frozen=True)
+class _SessionReceipt:
+    """Durable per-node completion receipt retained outside op/tombstone eviction."""
+
+    node_id: str
+    op_id: str
+    job_id: str
+    op: str
+    request_digest: str
+    enrollment_id: str
+    session_id: str
+    lease_generation: int
+    outcome: str
+
+    def to_persisted_dict(self) -> dict[str, Any]:
+        return {
+            "node_id": self.node_id,
+            "op_id": self.op_id,
+            "job_id": self.job_id,
+            "op": self.op,
+            "request_digest": self.request_digest,
+            "enrollment_id": self.enrollment_id,
+            "session_id": self.session_id,
+            "lease_generation": self.lease_generation,
+            "outcome": self.outcome,
+        }
 
 
 def _strip_local_labels(labels: Sequence[object]) -> tuple[str, ...]:
     return tuple(lbl for lbl in validate_mesh_labels(labels) if lbl.strip().lower() != "local")
 
 
+def _fsync_dir_strict(directory: Path) -> None:
+    """Strictly fsync a directory, surfacing OS errors instead of suppressing them."""
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    fd = os.open(directory, flags)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+class _PostReplaceFsyncError(MeshOperationError):
+    """Raised when ``os.replace`` succeeded on disk but directory fsync failed afterwards."""
+
+
+def _persist_json_strict(
+    path: Path, payload: Mapping[str, Any], *, max_bytes: int, label: str
+) -> None:
+    """Atomically write and fsync a bounded ``0o600`` JSON state file."""
+    try:
+        encoded = json.dumps(dict(payload), indent=2, sort_keys=True, allow_nan=False).encode(
+            "utf-8"
+        )
+    except (TypeError, ValueError) as exc:
+        raise MeshOperationError(
+            f"Failed to serialize {label}: {exc}",
+            code="journal_unavailable",
+            http_status=507,
+        ) from exc
+    if len(encoded) + 1 > max_bytes:
+        raise MeshOperationError(
+            f"{label} size ({len(encoded)} bytes) exceeds {max_bytes} byte journal cap",
+            code="journal_unavailable",
+            http_status=507,
+            hint="Wait for active mesh operations to complete before submitting more work.",
+        )
+    try:
+        if os.path.lexists(path) and not stat.S_ISREG(os.lstat(path).st_mode):
+            raise MeshOperationError(
+                f"Refusing non-regular mesh state path {path}",
+                code="journal_unavailable",
+                http_status=507,
+            )
+        atomic_write_json(path, dict(payload), mode=0o600)
+    except MeshOperationError:
+        raise
+    except OSError as exc:
+        raise MeshOperationError(
+            f"Failed to persist {label} at {path}: {exc}",
+            code="journal_unavailable",
+            http_status=507,
+            hint="Check disk space and permissions for SIMBOX_HOME/mesh.",
+        ) from exc
+    try:
+        _fsync_dir_strict(path.parent)
+    except OSError as exc:
+        raise _PostReplaceFsyncError(
+            f"Failed to fsync parent directory for {label} at {path}: {exc}",
+            code="journal_unavailable",
+            http_status=507,
+            hint="Check disk space and filesystem health for SIMBOX_HOME/mesh.",
+        ) from exc
+
+
 def _parse_persisted_node(
-    raw_node_id: object, raw_entry: object, seen_digests: set[str]
+    raw_node_id: object, raw_entry: object, seen_digests: set[str], seen_enrollments: set[str]
 ) -> _EnrolledNode:
     clean_id = validate_fabric_slug(raw_node_id, "node_id")
     if not isinstance(raw_entry, Mapping):
@@ -97,6 +303,15 @@ def _parse_persisted_node(
     if digest in seen_digests:
         raise FabricError(f"Duplicate credential digest for mesh node {clean_id!r}")
     seen_digests.add(digest)
+
+    enrollment_id = validate_enrollment_id(raw_entry.get("enrollment_id"))
+    if enrollment_id in seen_enrollments:
+        raise FabricError(f"Duplicate enrollment_id for mesh node {clean_id!r}")
+    seen_enrollments.add(enrollment_id)
+
+    lease_gen = validate_lease_generation(raw_entry.get("lease_generation"))
+    raw_session = raw_entry.get("session_id")
+    session_id = validate_session_id(raw_session) if raw_session is not None else None
 
     raw_backend, raw_prov = raw_entry.get("backend"), raw_entry.get("provenance")
     if not isinstance(raw_backend, str) or not isinstance(raw_prov, str):
@@ -116,29 +331,236 @@ def _parse_persisted_node(
         or has_surrogates(enrolled_at)
     ):
         raise FabricError(f"Invalid enrolled_at timestamp for mesh node {clean_id!r}")
+    raw_prev_gen = raw_entry.get("prev_lease_generation")
+    prev_lease_gen = (
+        validate_lease_generation(raw_prev_gen, field_name="prev_lease_generation")
+        if raw_prev_gen is not None
+        else None
+    )
+    raw_retired = raw_entry.get("retired_sessions", ())
+    if not isinstance(raw_retired, list) or len(raw_retired) > MAX_RETIRED_SESSIONS_PER_NODE:
+        raise FabricError(f"Invalid retired_sessions for mesh node {clean_id!r}")
+    retired_sessions = [validate_session_id(s) for s in raw_retired]
     return _EnrolledNode(
         node_id=clean_id,
         digest=digest,
+        enrollment_id=enrollment_id,
+        lease_generation=lease_gen,
+        session_id=session_id,
         backend=backend,
         provenance=provenance,
         forced_labels=non_local,
         labels=merged,
         enrolled_at=enrolled_at,
+        prev_lease_generation=prev_lease_gen,
+        retired_sessions=retired_sessions,
+    )
+
+
+def _parse_persisted_op(raw_op_id: object, raw_entry: object) -> _OpRecord:
+    op_id = validate_op_id(raw_op_id)
+    if not isinstance(raw_entry, Mapping):
+        raise FabricError(f"Corrupt mesh op journal entry for {op_id!r}")
+    if raw_entry.get("op_id") != op_id:
+        raise FabricError(f"Mismatched op_id in mesh op journal entry {op_id!r}")
+    node_id = validate_fabric_slug(raw_entry.get("node_id"), "node_id")
+    enrollment_id = validate_enrollment_id(raw_entry.get("enrollment_id"))
+    op = raw_entry.get("op")
+    if not isinstance(op, str) or op not in VALID_MESH_OPS:
+        raise FabricError(f"Invalid op {op!r} in mesh op journal entry {op_id!r}")
+    request_digest = validate_request_digest(raw_entry.get("request_digest"))
+    raw_req = raw_entry.get("request")
+    if not isinstance(raw_req, Mapping):
+        raise FabricError(f"Missing request snapshot in mesh op journal entry {op_id!r}")
+    validated_req = validate_mesh_job_request(raw_req)
+    if validated_req.request_digest != request_digest:
+        raise FabricError(f"Digest mismatch in mesh op journal entry {op_id!r}")
+    state = raw_entry.get("state")
+    if not isinstance(state, str) or state not in _ALL_OP_STATES:
+        raise FabricError(f"Invalid state {state!r} in mesh op journal entry {op_id!r}")
+    created_seq = raw_entry.get("created_seq")
+    if isinstance(created_seq, bool) or not isinstance(created_seq, int) or created_seq < 0:
+        raise FabricError(f"Invalid created_seq in mesh op journal entry {op_id!r}")
+    raw_job = raw_entry.get("job_id")
+    job_id = validate_job_id(raw_job) if raw_job is not None else None
+    raw_sess = raw_entry.get("session_id")
+    session_id = validate_session_id(raw_sess) if raw_sess is not None else None
+    raw_gen = raw_entry.get("lease_generation")
+    lease_gen = validate_lease_generation(raw_gen) if raw_gen is not None else None
+    raw_ok = raw_entry.get("result_ok")
+    if raw_ok is not None and not isinstance(raw_ok, bool):
+        raise FabricError(f"Invalid result_ok in mesh op journal entry {op_id!r}")
+    raw_outcome = raw_entry.get("outcome")
+    outcome = validate_mesh_outcome(raw_outcome) if raw_outcome is not None else None
+    if state in _TERMINAL_OP_STATES:
+        if outcome != state:
+            raise FabricError(f"Inconsistent terminal state/outcome in op {op_id!r}")
+        if raw_ok is None or (raw_ok is True and outcome != "completed"):
+            raise FabricError(f"Inconsistent result_ok/outcome in op {op_id!r}")
+        if raw_ok is False and outcome == "completed":
+            raise FabricError(f"Inconsistent result_ok/outcome in op {op_id!r}")
+    elif state == "dispatched" and (job_id is None or lease_gen is None or session_id is None):
+        raise FabricError(f"Dispatched op {op_id!r} missing job_id/session_id/lease_generation")
+
+    detail = raw_entry.get("detail", "")
+    if not isinstance(detail, str):
+        raise FabricError(f"Invalid detail in op {op_id!r}")
+    raw_data = raw_entry.get("data", {})
+    if not isinstance(raw_data, Mapping):
+        raise FabricError(f"Invalid data in op {op_id!r}")
+    raw_err = raw_entry.get("error")
+    if raw_err is not None and not isinstance(raw_err, str):
+        raise FabricError(f"Invalid error in op {op_id!r}")
+    raw_err_type = raw_entry.get("error_type")
+    if raw_err_type is not None and not isinstance(raw_err_type, str):
+        raise FabricError(f"Invalid error_type in op {op_id!r}")
+    frame_stored = raw_entry.get("frame_stored", False)
+    if not isinstance(frame_stored, bool):
+        raise FabricError(f"Invalid frame_stored in op {op_id!r}")
+    frame_seq = raw_entry.get("frame_seq", 0)
+    if isinstance(frame_seq, bool) or not isinstance(frame_seq, int) or frame_seq < 0:
+        raise FabricError(f"Invalid frame_seq in op {op_id!r}")
+    timings = validate_mesh_timings(raw_entry.get("timings_ms", {}))
+    return _OpRecord(
+        op_id=op_id,
+        node_id=node_id,
+        enrollment_id=enrollment_id,
+        op=op,
+        request_digest=request_digest,
+        request_dict=validated_req.to_dict(),
+        state=state,
+        created_seq=created_seq,
+        job_id=job_id,
+        session_id=session_id,
+        lease_generation=lease_gen,
+        result_ok=raw_ok,
+        outcome=outcome,
+        detail=detail,
+        data=sanitize_json_data(dict(raw_data)),
+        error=raw_err,
+        error_type=raw_err_type,
+        frame_stored=frame_stored,
+        frame_seq=frame_seq,
+        timings_ms=timings,
+    )
+
+
+def _parse_persisted_tombstone(raw_op_id: object, raw_entry: object) -> _OpTombstone:
+    op_id = validate_op_id(raw_op_id)
+    if not isinstance(raw_entry, Mapping):
+        raise FabricError(f"Corrupt mesh op tombstone {op_id!r}")
+    if raw_entry.get("op_id") != op_id:
+        raise FabricError(f"Mismatched op_id in tombstone {op_id!r}")
+    node_id = validate_fabric_slug(raw_entry.get("node_id"), "node_id")
+    enrollment_id = validate_enrollment_id(raw_entry.get("enrollment_id"))
+    op = raw_entry.get("op")
+    if not isinstance(op, str) or op not in VALID_MESH_OPS:
+        raise FabricError(f"Invalid op {op!r} in tombstone {op_id!r}")
+    digest = validate_request_digest(raw_entry.get("request_digest"))
+    outcome = validate_mesh_outcome(raw_entry.get("outcome"))
+    result_ok = raw_entry.get("result_ok")
+    if not isinstance(result_ok, bool):
+        raise FabricError(f"Invalid result_ok in tombstone {op_id!r}")
+    if (result_ok and outcome != "completed") or (not result_ok and outcome == "completed"):
+        raise FabricError(f"Inconsistent result_ok/outcome in tombstone {op_id!r}")
+    detail = raw_entry.get("detail", "")
+    if not isinstance(detail, str):
+        raise FabricError(f"Invalid detail in tombstone {op_id!r}")
+    raw_err = raw_entry.get("error")
+    raw_err_type = raw_entry.get("error_type")
+    if raw_err is not None and not isinstance(raw_err, str):
+        raise FabricError(f"Invalid error in tombstone {op_id!r}")
+    if raw_err_type is not None and not isinstance(raw_err_type, str):
+        raise FabricError(f"Invalid error_type in tombstone {op_id!r}")
+    raw_gen = raw_entry.get("lease_generation")
+    lease_gen = validate_lease_generation(raw_gen) if raw_gen is not None else None
+    raw_job = raw_entry.get("job_id")
+    job_id = validate_job_id(raw_job) if raw_job is not None else None
+    timings = validate_mesh_timings(raw_entry.get("timings_ms", {}))
+    created_seq = raw_entry.get("created_seq")
+    if isinstance(created_seq, bool) or not isinstance(created_seq, int) or created_seq < 0:
+        raise FabricError(f"Invalid created_seq in tombstone {op_id!r}")
+    return _OpTombstone(
+        op_id=op_id,
+        node_id=node_id,
+        enrollment_id=enrollment_id,
+        op=op,
+        request_digest=digest,
+        outcome=outcome,
+        result_ok=result_ok,
+        detail=detail,
+        error=raw_err,
+        error_type=raw_err_type,
+        lease_generation=lease_gen,
+        job_id=job_id,
+        timings_ms=timings,
+        created_seq=created_seq,
+    )
+
+
+def _parse_persisted_receipt(raw_node_id: object, raw_entry: object) -> _SessionReceipt:
+    node_id = validate_fabric_slug(raw_node_id, "node_id")
+    if not isinstance(raw_entry, Mapping):
+        raise FabricError(f"Corrupt mesh session receipt for node {node_id!r}")
+    if raw_entry.get("node_id") != node_id:
+        raise FabricError(f"Mismatched node_id in mesh session receipt {node_id!r}")
+    op = raw_entry.get("op")
+    if not isinstance(op, str) or op not in VALID_MESH_OPS:
+        raise FabricError(f"Invalid op {op!r} in mesh session receipt {node_id!r}")
+    return _SessionReceipt(
+        node_id=node_id,
+        op_id=validate_op_id(raw_entry.get("op_id")),
+        job_id=validate_job_id(raw_entry.get("job_id")),
+        op=op,
+        request_digest=validate_request_digest(raw_entry.get("request_digest")),
+        enrollment_id=validate_enrollment_id(raw_entry.get("enrollment_id")),
+        session_id=validate_session_id(raw_entry.get("session_id")),
+        lease_generation=validate_lease_generation(raw_entry.get("lease_generation")),
+        outcome=validate_mesh_outcome(raw_entry.get("outcome")),
     )
 
 
 class MeshBroker:
-    """Thread-safe multi-node outbound worker broker persisting only SHA-256 digests."""
+    """Thread-safe multi-node outbound worker broker with durable op/lease state."""
 
     def __init__(self, home: Path) -> None:
         self.home = Path(home)
         self.mesh_dir = self.home / "mesh"
         self.registry_path = self.mesh_dir / "nodes.json"
+        self.ops_path = self.mesh_dir / "ops.json"
+        self.frames_dir = self.mesh_dir / "op-frames"
+        self.lock_path = self.mesh_dir / ".broker.lock"
+        self._lock_fd: int | None = None
         self._cond = threading.Condition()
         self._codes: dict[str, _JoinCodeEntry] = {}
-        self._pending: dict[str, _PendingJob] = {}
+        self._ops: dict[str, _OpRecord] = {}
+        self._tombstones: dict[str, _OpTombstone] = {}
+        self._session_receipts: dict[str, _SessionReceipt] = {}
+        self._op_seq = 0
+        self._frame_seq = 0
+        self._next_lease_generation = 1
+        self._active_waiters = 0
         self._closed = False
-        self._nodes: dict[str, _EnrolledNode] = self._load_nodes()
+        self._nodes: dict[str, _EnrolledNode] = {}
+
+        try:
+            self._acquire_broker_lock()
+            self._nodes, self._next_lease_generation = self._load_nodes()
+            (
+                self._ops,
+                self._tombstones,
+                self._session_receipts,
+                self._op_seq,
+                self._frame_seq,
+            ) = self._load_ops()
+            self._reconcile_ops_against_nodes_unlocked(startup=True)
+        except BaseException:
+            self._release_broker_lock()
+            raise
+
+    def __del__(self) -> None:
+        with contextlib.suppress(Exception):
+            self._release_broker_lock()
 
     def _verify_mesh_dir(self, *, create: bool) -> None:
         if create:
@@ -159,12 +581,59 @@ class MeshBroker:
         if not resolved_mesh.is_relative_to(resolved_home):
             raise FabricError(f"Mesh state directory {self.mesh_dir} escapes {self.home}")
 
-    def _load_nodes(self) -> dict[str, _EnrolledNode]:
+    def _acquire_broker_lock(self) -> None:
+        # Always create mesh_dir and lock on startup so two fresh-home brokers cannot race.
+        self._verify_mesh_dir(create=True)
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        fd = -1
+        try:
+            fd = os.open(self.lock_path, flags, 0o600)
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise FabricError(f"Refusing non-regular mesh lock file {self.lock_path}")
+            os.chmod(self.lock_path, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self._lock_fd = fd
+            fd = -1
+        except BlockingIOError as exc:
+            raise MeshOperationError(
+                f"Another Simbox mesh broker already holds {self.lock_path}",
+                code="broker_locked",
+                http_status=503,
+                hint="Stop the other console process or close the previous broker instance first.",
+            ) from exc
+        except OSError as exc:
+            raise FabricError(
+                f"Failed to acquire mesh broker lock {self.lock_path}: {exc}"
+            ) from exc
+        finally:
+            if fd != -1:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+
+    def _ensure_broker_lock_unlocked(self) -> None:
+        if self._closed or self._lock_fd is None:
+            raise MeshOperationError(
+                "Mesh broker is closed and no longer holds its exclusive state lock",
+                code="broker_restarting",
+                http_status=503,
+            )
+
+    def _release_broker_lock(self) -> None:
+        fd = self._lock_fd
+        self._lock_fd = None
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+    def _load_nodes(self) -> tuple[dict[str, _EnrolledNode], int]:
         self._verify_mesh_dir(create=False)
         try:
             raw_bytes = read_bounded_regular_bytes(self.registry_path, MAX_REGISTRY_BYTES)
         except FileNotFoundError:
-            return {}
+            return {}, 1
         except OSError as exc:
             raise FabricError(
                 f"Failed to read mesh node registry {self.registry_path}: {exc}",
@@ -187,6 +656,9 @@ class MeshBroker:
                 f"Unsupported mesh registry schema_version {version!r} "
                 f"(expected {MESH_REGISTRY_SCHEMA_VERSION})"
             )
+        next_gen = validate_lease_generation(
+            parsed.get("next_lease_generation"), field_name="next_lease_generation"
+        )
         raw_nodes = parsed.get("nodes")
         if not isinstance(raw_nodes, Mapping):
             raise FabricError(f"Corrupt mesh node registry {self.registry_path}: invalid 'nodes'")
@@ -197,45 +669,386 @@ class MeshBroker:
             )
 
         seen_digests: set[str] = set()
+        seen_enrollments: set[str] = set()
         loaded: dict[str, _EnrolledNode] = {}
+        max_seen_gen = 0
         for raw_node_id, raw_entry in raw_nodes.items():
-            node = _parse_persisted_node(raw_node_id, raw_entry, seen_digests)
+            node = _parse_persisted_node(raw_node_id, raw_entry, seen_digests, seen_enrollments)
             loaded[node.node_id] = node
-        return loaded
+            max_seen_gen = max(max_seen_gen, node.lease_generation)
+        if next_gen <= max_seen_gen:
+            raise FabricError(
+                f"Corrupt mesh node registry {self.registry_path}: "
+                f"next_lease_generation ({next_gen}) <= max node lease_generation ({max_seen_gen})"
+            )
+        return loaded, next_gen
 
-    def _save_nodes_unlocked(self, nodes: Mapping[str, _EnrolledNode]) -> None:
+    def _load_ops(
+        self,
+    ) -> tuple[dict[str, _OpRecord], dict[str, _OpTombstone], dict[str, _SessionReceipt], int, int]:
+        self._verify_mesh_dir(create=False)
         try:
-            self._verify_mesh_dir(create=True)
-            if os.path.lexists(self.registry_path) and not stat.S_ISREG(
-                os.lstat(self.registry_path).st_mode
-            ):
-                raise FabricError(f"Refusing non-regular mesh registry path {self.registry_path}")
-            payload = {
-                "schema_version": MESH_REGISTRY_SCHEMA_VERSION,
-                "nodes": {
-                    node_id: {
-                        "digest": node.digest,
-                        "backend": node.backend.value,
-                        "provenance": node.provenance.value,
-                        "labels": list(node.labels),
-                        "enrolled_at": node.enrolled_at,
-                    }
-                    for node_id, node in sorted(nodes.items())
-                },
-            }
-            atomic_write_json(self.registry_path, payload, mode=0o600)
-            fsync_dir(self.mesh_dir)
-        except FabricError:
-            raise
+            raw_bytes = read_bounded_regular_bytes(self.ops_path, MAX_OPS_JOURNAL_BYTES)
+        except FileNotFoundError:
+            return {}, {}, {}, 0, 0
         except OSError as exc:
             raise FabricError(
-                f"Failed to persist mesh node registry {self.registry_path}: {exc}",
-                hint="Check disk space and permissions for SIMBOX_HOME/mesh.",
+                f"Failed to read mesh op journal {self.ops_path}: {exc}",
+                hint="Ensure ops.json is a readable regular file (not a symlink or directory).",
             ) from exc
+
+        try:
+            parsed = strict_json_loads(raw_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise FabricError(
+                f"Corrupt mesh op journal {self.ops_path}: {exc}",
+                hint="Repair or remove the corrupted ops.json file before restarting.",
+            ) from exc
+
+        if not isinstance(parsed, Mapping):
+            raise FabricError(f"Corrupt mesh op journal {self.ops_path}: expected object")
+        version = parsed.get("schema_version")
+        if isinstance(version, bool) or version != MESH_OPS_SCHEMA_VERSION:
+            raise FabricError(
+                f"Unsupported mesh op journal schema_version {version!r} "
+                f"(expected {MESH_OPS_SCHEMA_VERSION})"
+            )
+        raw_ops = parsed.get("ops")
+        raw_tombs = parsed.get("tombstones", {})
+        raw_receipts = parsed.get("session_receipts", {})
+        if (
+            not isinstance(raw_ops, Mapping)
+            or not isinstance(raw_tombs, Mapping)
+            or not isinstance(raw_receipts, Mapping)
+        ):
+            raise FabricError(
+                f"Corrupt mesh op journal {self.ops_path}: invalid ops/tombstones/session_receipts"
+            )
+        if len(raw_ops) > MAX_BROKER_OPS:
+            raise FabricError(f"Mesh op journal exceeds cap ({len(raw_ops)} > {MAX_BROKER_OPS})")
+        if len(raw_tombs) > MAX_OP_TOMBSTONES:
+            raise FabricError(
+                f"Mesh op tombstones exceed cap ({len(raw_tombs)} > {MAX_OP_TOMBSTONES})"
+            )
+        if len(raw_receipts) > MAX_MESH_NODES:
+            raise FabricError(
+                f"Mesh session receipts exceed cap ({len(raw_receipts)} > {MAX_MESH_NODES})"
+            )
+
+        ops: dict[str, _OpRecord] = {}
+        tombstones: dict[str, _OpTombstone] = {}
+        receipts: dict[str, _SessionReceipt] = {}
+        max_seq = 0
+        max_frame_seq = 0
+        for raw_id, entry in raw_ops.items():
+            rec = _parse_persisted_op(raw_id, entry)
+            ops[rec.op_id] = rec
+            max_seq = max(max_seq, rec.created_seq)
+            max_frame_seq = max(max_frame_seq, rec.frame_seq)
+        for raw_id, entry in raw_tombs.items():
+            tomb = _parse_persisted_tombstone(raw_id, entry)
+            if tomb.op_id in ops:
+                raise FabricError(f"Duplicate op_id {tomb.op_id!r} in ops and tombstones")
+            tombstones[tomb.op_id] = tomb
+            max_seq = max(max_seq, tomb.created_seq)
+        for raw_node_id, entry in raw_receipts.items():
+            receipt = _parse_persisted_receipt(raw_node_id, entry)
+            receipts[receipt.node_id] = receipt
+        return ops, tombstones, receipts, max_seq, max_frame_seq
+
+    def _save_nodes_unlocked(
+        self, nodes: Mapping[str, _EnrolledNode], next_lease_generation: int
+    ) -> None:
+        self._verify_mesh_dir(create=True)
+        self._ensure_broker_lock_unlocked()
+        payload = {
+            "schema_version": MESH_REGISTRY_SCHEMA_VERSION,
+            "next_lease_generation": next_lease_generation,
+            "nodes": {
+                node_id: {
+                    "digest": node.digest,
+                    "enrollment_id": node.enrollment_id,
+                    "lease_generation": node.lease_generation,
+                    "prev_lease_generation": node.prev_lease_generation,
+                    "session_id": node.session_id,
+                    "backend": node.backend.value,
+                    "provenance": node.provenance.value,
+                    "labels": list(node.labels),
+                    "enrolled_at": node.enrolled_at,
+                    "retired_sessions": list(
+                        node.retired_sessions[-MAX_RETIRED_SESSIONS_PER_NODE:]
+                    ),
+                }
+                for node_id, node in sorted(nodes.items())
+            },
+        }
+        _persist_json_strict(
+            self.registry_path,
+            payload,
+            max_bytes=MAX_REGISTRY_BYTES,
+            label="mesh node registry",
+        )
+
+    def _build_ops_payload(
+        self,
+        ops: Mapping[str, _OpRecord],
+        tombstones: Mapping[str, _OpTombstone],
+        session_receipts: Mapping[str, _SessionReceipt],
+    ) -> dict[str, Any]:
+        return {
+            "schema_version": MESH_OPS_SCHEMA_VERSION,
+            "ops": {op_id: rec.to_persisted_dict() for op_id, rec in sorted(ops.items())},
+            "tombstones": {
+                op_id: tomb.to_persisted_dict() for op_id, tomb in sorted(tombstones.items())
+            },
+            "session_receipts": {
+                node_id: receipt.to_persisted_dict()
+                for node_id, receipt in sorted(session_receipts.items())
+            },
+        }
+
+    def _to_tombstone(self, rec: _OpRecord) -> _OpTombstone:
+        outcome = rec.outcome or ("completed" if rec.result_ok else "failed")
+        return _OpTombstone(
+            op_id=rec.op_id,
+            node_id=rec.node_id,
+            enrollment_id=rec.enrollment_id,
+            op=rec.op,
+            request_digest=rec.request_digest,
+            outcome=outcome,
+            result_ok=bool(rec.result_ok),
+            detail=sanitize_detail(rec.detail, max_len=160),
+            error=sanitize_detail(rec.error, max_len=160) if rec.error else None,
+            error_type=rec.error_type,
+            lease_generation=rec.lease_generation,
+            job_id=rec.job_id,
+            timings_ms=dict(rec.timings_ms),
+            created_seq=rec.created_seq,
+        )
+
+    def _frame_path(self, op_id: str) -> Path:
+        return self.frames_dir / f"{validate_op_id(op_id)}.png"
+
+    def _store_frame_unlocked(self, op_id: str, png_bytes: bytes) -> None:
+        self._verify_mesh_dir(create=True)
+        if self.frames_dir.is_symlink():
+            raise MeshOperationError(
+                f"Refusing symlinked mesh frames directory {self.frames_dir}",
+                code="journal_unavailable",
+                http_status=507,
+            )
+        self.frames_dir.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(self.frames_dir, 0o700)
+        target = self._frame_path(op_id)
+        try:
+            atomic_write_bytes(target, png_bytes, mode=0o600)
+            _fsync_dir_strict(self.frames_dir)
+        except OSError as exc:
+            raise MeshOperationError(
+                f"Failed to persist screenshot frame for {op_id!r}: {exc}",
+                code="journal_unavailable",
+                http_status=507,
+            ) from exc
+
+    def _plan_frame_pruning_unlocked(self, *, protect_op_id: str | None = None) -> list[_OpRecord]:
+        """Stage frame metadata pruning in completion order without unlinking until commit."""
+        stored = sorted(
+            (rec for rec in self._ops.values() if rec.frame_stored),
+            key=lambda r: (r.frame_seq, r.created_seq),
+        )
+        victims: list[_OpRecord] = []
+        while len(stored) > MAX_RETAINED_FRAMES:
+            victim_idx = next(
+                (idx for idx, rec in enumerate(stored) if rec.op_id != protect_op_id),
+                None,
+            )
+            if victim_idx is None:
+                break
+            victim = stored.pop(victim_idx)
+            victim.frame_stored = False
+            victims.append(victim)
+        return victims
+
+    def _save_ops_unlocked(self, *, protect_op_id: str | None = None) -> None:
+        """Evict oldest terminal records/tombstones to stay within caps, then persist strictly."""
+        self._verify_mesh_dir(create=True)
+        self._ensure_broker_lock_unlocked()
+
+        ops_copy = dict(self._ops)
+        tombs_copy = dict(self._tombstones)
+        receipts_copy = dict(self._session_receipts)
+        evicted_frames: list[str] = []
+
+        def _evict_one_tombstone() -> bool:
+            if not tombs_copy:
+                return False
+            oldest_tomb = min(tombs_copy.values(), key=lambda t: t.created_seq)
+            del tombs_copy[oldest_tomb.op_id]
+            return True
+
+        def _evict_one_terminal(*, allow_protected: bool = False) -> bool:
+            terminal = [
+                rec
+                for rec in ops_copy.values()
+                if rec.is_terminal and (allow_protected or rec.op_id != protect_op_id)
+            ]
+            if not terminal:
+                return False
+            oldest = min(terminal, key=lambda r: r.created_seq)
+            del ops_copy[oldest.op_id]
+            tombs_copy[oldest.op_id] = self._to_tombstone(oldest)
+            if oldest.frame_stored:
+                evicted_frames.append(oldest.op_id)
+            while len(tombs_copy) > MAX_OP_TOMBSTONES:
+                _evict_one_tombstone()
+            return True
+
+        while len(ops_copy) > MAX_BROKER_OPS:
+            if not _evict_one_terminal(allow_protected=False) and not _evict_one_terminal(
+                allow_protected=True
+            ):
+                raise MeshOperationError(
+                    f"Mesh broker active operation journal is full ({MAX_BROKER_OPS} active ops)",
+                    code="journal_unavailable",
+                    http_status=507,
+                    hint="Wait for in-flight operations to finish before submitting new work.",
+                )
+
+        while True:
+            payload = self._build_ops_payload(ops_copy, tombs_copy, receipts_copy)
+            encoded_len = (
+                len(json.dumps(payload, indent=2, sort_keys=True, allow_nan=False).encode("utf-8"))
+                + 1
+            )
+            if encoded_len <= MAX_OPS_JOURNAL_BYTES:
+                break
+            # Protect the currently completing record: first demote other older terminal ops,
+            # then evict oldest tombstones, and only touch protect_op_id as a last resort.
+            if (
+                not _evict_one_terminal(allow_protected=False)
+                and not _evict_one_tombstone()
+                and not _evict_one_terminal(allow_protected=True)
+            ):
+                raise MeshOperationError(
+                    f"Mesh broker op journal exceeds {MAX_OPS_JOURNAL_BYTES} byte cap "
+                    "with active ops",
+                    code="journal_unavailable",
+                    http_status=507,
+                    hint="Wait for in-flight operations to finish before submitting new work.",
+                )
+
+        try:
+            _persist_json_strict(
+                self.ops_path,
+                payload,
+                max_bytes=MAX_OPS_JOURNAL_BYTES,
+                label="mesh op journal",
+            )
+        except _PostReplaceFsyncError:
+            # ops.json was already replaced on disk; keep in-memory state synchronized
+            # with the committed file while still surfacing 507 to the caller.
+            self._ops = ops_copy
+            self._tombstones = tombs_copy
+            self._session_receipts = receipts_copy
+            raise
+        self._ops = ops_copy
+        self._tombstones = tombs_copy
+        self._session_receipts = receipts_copy
+        for op_id in evicted_frames:
+            with contextlib.suppress(OSError):
+                self._frame_path(op_id).unlink(missing_ok=True)
+
+    def _reconcile_ops_against_nodes_unlocked(self, *, startup: bool = False) -> bool:
+        """Reconcile non-terminal op records against authoritative ``nodes.json``."""
+        changed = False
+        for rec in self._ops.values():
+            if rec.is_terminal:
+                continue
+            if startup and rec.state == "queued":
+                rec.state = "failed"
+                rec.outcome = "failed"
+                rec.result_ok = False
+                rec.detail = "Broker restarted before dispatching operation to worker"
+                rec.error = rec.detail
+                rec.error_type = "FabricError"
+                changed = True
+                continue
+            node = self._nodes.get(rec.node_id)
+            if rec.state == "dispatched":
+                stale = (
+                    node is None
+                    or node.enrollment_id != rec.enrollment_id
+                    or node.lease_generation != rec.lease_generation
+                    or node.session_id != rec.session_id
+                )
+                if stale:
+                    rec.state = "uncertain"
+                    rec.outcome = "uncertain"
+                    rec.result_ok = False
+                    rec.detail = (
+                        "Operation outcome is uncertain after node revocation or worker lease "
+                        "generation change; inspect device state before retrying."
+                    )
+                    rec.error = rec.detail
+                    rec.error_type = "MeshOperationError"
+                    changed = True
+                elif startup:
+                    # Preserve dispatched record for surviving same-session recovery, but
+                    # clear monotonic timestamps since clock continuity broke across restart.
+                    rec.accepted_mono = None
+                    rec.dispatched_mono = None
+                    rec.queue_deadline_mono = None
+        stale_receipts = [
+            nid
+            for nid, receipt in self._session_receipts.items()
+            if (node := self._nodes.get(nid)) is None
+            or node.enrollment_id != receipt.enrollment_id
+            or node.lease_generation != receipt.lease_generation
+            or node.session_id != receipt.session_id
+        ]
+        for nid in stale_receipts:
+            del self._session_receipts[nid]
+            changed = True
+        if changed:
+            self._save_ops_unlocked()
+        return changed
 
     def _prune_expired_codes_unlocked(self, now: float) -> None:
         for code in [c for c, entry in self._codes.items() if entry.expires_at <= now]:
             del self._codes[code]
+
+    def _expire_queued_ops_unlocked(self, node_id: str | None, now: float) -> bool:
+        changed = False
+        for rec in self._ops.values():
+            if rec.state != "queued":
+                continue
+            if node_id is not None and rec.node_id != node_id:
+                continue
+            if rec.queue_deadline_mono is not None and now >= rec.queue_deadline_mono:
+                rec.state = "failed"
+                rec.outcome = "failed"
+                rec.result_ok = False
+                rec.detail = (
+                    f"Timed out in queue before worker leased {rec.op!r} on {rec.node_id!r}"
+                )
+                rec.error = rec.detail
+                rec.error_type = "MeshOperationError"
+                if rec.accepted_mono is not None:
+                    raw_elapsed = round(max(0.0, (now - rec.accepted_mono) * 1000.0), 3)
+                    elapsed: float | None = raw_elapsed if raw_elapsed <= MAX_TIMING_MS else None
+                    rec.timings_ms = validate_mesh_timings(
+                        {
+                            "queue_ms": elapsed,
+                            "exec_ms": None,
+                            "ack_ms": None,
+                            "total_ms": elapsed,
+                        }
+                    )
+                changed = True
+        if changed:
+            self._save_ops_unlocked()
+            self._cond.notify_all()
+        return changed
 
     def _authenticate_unlocked(self, token: object) -> str | None:
         try:
@@ -254,7 +1067,83 @@ class MeshBroker:
         return math.isfinite(entry.last_seen) and (now - entry.last_seen) < MESH_OFFLINE_SECONDS
 
     def _active_jobs_for(self, node_id: str) -> int:
-        return sum(1 for j in self._pending.values() if j.node_id == node_id and j.result is None)
+        return sum(
+            1 for rec in self._ops.values() if rec.node_id == node_id and not rec.is_terminal
+        )
+
+    def _build_terminal_result_dict(self, rec: _OpRecord) -> dict[str, Any]:
+        png_b64: str | None = None
+        if rec.op == "screenshot" and rec.result_ok is True:
+            if rec.frame_stored:
+                try:
+                    raw_png = read_bounded_regular_bytes(
+                        self._frame_path(rec.op_id), MAX_MESH_FRAME_BYTES
+                    )
+                    png_b64 = base64.b64encode(raw_png).decode("ascii")
+                except OSError:
+                    png_b64 = None
+            if png_b64 is None:
+                return MeshJobResult(
+                    ok=False,
+                    op=rec.op,
+                    outcome="failed",
+                    detail=(
+                        f"Retained screenshot frame for op_id {rec.op_id!r} expired from broker "
+                        "cache; submit a fresh operation to capture a new frame."
+                    ),
+                    data=rec.data,
+                    error=(
+                        f"Retained screenshot frame for op_id {rec.op_id!r} expired from broker "
+                        "cache."
+                    ),
+                    error_type="FabricError",
+                    op_id=rec.op_id,
+                    lease_generation=rec.lease_generation,
+                    timings_ms=rec.timings_ms or None,
+                ).to_dict()
+
+        return MeshJobResult(
+            ok=bool(rec.result_ok),
+            op=rec.op,
+            outcome=rec.outcome or ("completed" if rec.result_ok else "failed"),
+            detail=rec.detail,
+            data=rec.data,
+            error=rec.error,
+            error_type=rec.error_type,
+            png_b64=png_b64,
+            op_id=rec.op_id,
+            lease_generation=rec.lease_generation,
+            timings_ms=rec.timings_ms or None,
+        ).to_dict()
+
+    def _build_tombstone_result_dict(self, tomb: _OpTombstone) -> dict[str, Any]:
+        if tomb.op == "screenshot" and tomb.result_ok:
+            return MeshJobResult(
+                ok=False,
+                op=tomb.op,
+                outcome="failed",
+                detail=(
+                    f"Retained screenshot payload for op_id {tomb.op_id!r} was evicted from "
+                    "broker history; submit a fresh operation to capture a new frame."
+                ),
+                error="Retained screenshot payload expired from broker history.",
+                error_type="FabricError",
+                op_id=tomb.op_id,
+                lease_generation=tomb.lease_generation,
+                timings_ms=tomb.timings_ms or None,
+            ).to_dict()
+        return MeshJobResult(
+            ok=tomb.result_ok,
+            op=tomb.op,
+            outcome=tomb.outcome,
+            detail=tomb.detail,
+            data={"evicted_from_active_journal": True},
+            error=tomb.error,
+            error_type=tomb.error_type,
+            op_id=tomb.op_id,
+            lease_generation=tomb.lease_generation,
+            timings_ms=tomb.timings_ms or None,
+        ).to_dict()
 
     def issue_join_code(
         self,
@@ -270,22 +1159,30 @@ class MeshBroker:
 
         with self._cond:
             if self._closed:
-                raise FabricError("Mesh broker is closed")
+                raise MeshOperationError(
+                    "Mesh broker is closed", code="broker_restarting", http_status=503
+                )
             now = time.monotonic()
             self._prune_expired_codes_unlocked(now)
             if len(self._nodes) >= MAX_MESH_NODES:
-                raise FabricError(
+                raise MeshOperationError(
                     f"Maximum enrolled mesh nodes reached ({MAX_MESH_NODES})",
+                    code="node_limit_reached",
+                    http_status=409,
                     hint="Revoke an unused mesh node before enrolling another.",
                 )
             if clean_node_id is not None and clean_node_id in self._nodes:
-                raise FabricError(
+                raise MeshOperationError(
                     f"Mesh node {clean_node_id!r} is already enrolled",
+                    code="node_already_enrolled",
+                    http_status=409,
                     hint="Revoke it first before re-enrolling.",
                 )
             if len(self._codes) >= MAX_ACTIVE_JOIN_CODES:
-                raise FabricError(
+                raise MeshOperationError(
                     f"Too many active mesh join codes ({MAX_ACTIVE_JOIN_CODES})",
+                    code="join_code_limit_reached",
+                    http_status=429,
                     hint="Wait for existing join codes to expire or be consumed.",
                 )
             code = secrets.token_urlsafe(24)
@@ -319,6 +1216,7 @@ class MeshBroker:
 
             if not isinstance(payload, Mapping) or not isinstance(payload.get("manifest"), Mapping):
                 raise FabricError("Mesh pair payload requires a JSON object with 'manifest'")
+            validate_mesh_protocol_version(payload.get("protocol_version"))
             raw_manifest = payload["manifest"]
             raw_payload_id = payload.get("node_id")
             if matched.node_id is not None:
@@ -336,13 +1234,17 @@ class MeshBroker:
                 target_id = validate_fabric_slug(raw_manifest.get("node_id"), "node_id")
 
             if target_id in self._nodes:
-                raise FabricError(
+                raise MeshOperationError(
                     f"Mesh node {target_id!r} is already enrolled",
+                    code="node_already_enrolled",
+                    http_status=409,
                     hint="Revoke it first before re-enrolling.",
                 )
             if len(self._nodes) >= MAX_MESH_NODES:
-                raise FabricError(
+                raise MeshOperationError(
                     f"Maximum enrolled mesh nodes reached ({MAX_MESH_NODES})",
+                    code="node_limit_reached",
+                    http_status=409,
                     hint="Revoke an unused mesh node before enrolling another.",
                 )
 
@@ -351,10 +1253,20 @@ class MeshBroker:
             )
             validate_mesh_labels(normalized.labels)
 
+            raw_session = payload.get("session_id")
+            initial_session = validate_session_id(raw_session) if raw_session is not None else None
+
             token = secrets.token_urlsafe(32)
+            enrollment_id = secrets.token_hex(16)
+            assigned_gen = self._next_lease_generation
+            next_gen = assigned_gen + 1
+
             new_node = _EnrolledNode(
                 node_id=target_id,
                 digest=hashlib.sha256(token.encode("ascii")).hexdigest(),
+                enrollment_id=enrollment_id,
+                lease_generation=assigned_gen,
+                session_id=initial_session,
                 backend=normalized.backend,
                 provenance=normalized.provenance,
                 forced_labels=matched.labels,
@@ -363,13 +1275,16 @@ class MeshBroker:
                 last_seen=time.monotonic(),
                 manifest=normalized,
             )
-            self._save_nodes_unlocked({**self._nodes, target_id: new_node})
+            self._save_nodes_unlocked({**self._nodes, target_id: new_node}, next_gen)
             self._codes.pop(matched.code, None)
             self._nodes[target_id] = new_node
+            self._next_lease_generation = next_gen
             self._cond.notify_all()
             return {
                 "key": token,
                 "node_id": target_id,
+                "enrollment_id": enrollment_id,
+                "lease_generation": assigned_gen,
                 "labels": list(normalized.labels),
                 "backend": normalized.backend.value,
                 "provenance": normalized.provenance.value,
@@ -381,21 +1296,48 @@ class MeshBroker:
             return self._authenticate_unlocked(token)
 
     def revoke_node(self, node_id: str) -> bool:
-        """Revoke an enrolled mesh node and fail any of its pending jobs."""
+        """Revoke an enrolled mesh node and reconcile its active operations."""
         clean_id = validate_fabric_slug(node_id, "node_id")
         with self._cond:
+            if self._closed:
+                raise MeshOperationError(
+                    "Mesh broker is closed",
+                    code="broker_restarting",
+                    http_status=503,
+                )
             if clean_id not in self._nodes:
                 return False
-            self._save_nodes_unlocked(
-                {nid: entry for nid, entry in self._nodes.items() if nid != clean_id}
-            )
+            remaining = {nid: entry for nid, entry in self._nodes.items() if nid != clean_id}
+            # Persist registry deletion FIRST so restart reconciliation stays authoritative.
+            self._save_nodes_unlocked(remaining, self._next_lease_generation)
             del self._nodes[clean_id]
-            for jid in [jid for jid, job in self._pending.items() if job.node_id == clean_id]:
-                job = self._pending.pop(jid)
-                if job.result is None:
-                    job.result = MeshJobResult(
-                        ok=False, op=job.request.op, error="Node revoked", error_type="FabricError"
+
+            changed_ops = False
+            if self._session_receipts.pop(clean_id, None) is not None:
+                changed_ops = True
+            for rec in self._ops.values():
+                if rec.node_id != clean_id or rec.is_terminal:
+                    continue
+                if rec.state == "queued":
+                    rec.state = "failed"
+                    rec.outcome = "failed"
+                    rec.result_ok = False
+                    rec.detail = f"Mesh node {clean_id!r} was revoked before dispatch"
+                    rec.error = rec.detail
+                    rec.error_type = "FabricError"
+                else:
+                    rec.state = "uncertain"
+                    rec.outcome = "uncertain"
+                    rec.result_ok = False
+                    rec.detail = (
+                        f"Mesh node {clean_id!r} was revoked while operation was in flight; "
+                        "outcome is uncertain."
                     )
+                    rec.error = rec.detail
+                    rec.error_type = "MeshOperationError"
+                changed_ops = True
+            if changed_ops:
+                self._save_ops_unlocked()
             self._cond.notify_all()
             return True
 
@@ -423,71 +1365,660 @@ class MeshBroker:
                         last_seen_age_seconds=age,
                         active_jobs=self._active_jobs_for(node_id),
                         manifest=live_manifest,
+                        enrollment_id=entry.enrollment_id,
+                        lease_generation=entry.lease_generation,
                     ).to_dict()
                 )
             return records
 
     def submit_job(self, raw_request: Mapping[str, Any]) -> dict[str, Any]:
-        """Enqueue a validated job on an online mesh node and wait for its result."""
+        """Submit or recover an idempotent mesh operation by logical ``op_id``."""
         request = validate_mesh_job_request(raw_request)
+        op_id = request.op_id if request.op_id is not None else generate_op_id()
+        bound_request = request if request.op_id == op_id else request.with_op_id(op_id)
+        digest = bound_request.request_digest
+
         with self._cond:
             if self._closed:
-                raise FabricError("Mesh broker is closed")
-            entry = self._nodes.get(request.node_id)
-            if entry is None:
-                raise FabricError(
-                    f"Mesh node {request.node_id!r} is not enrolled",
-                    hint="Enroll the worker with 'simbox mesh code' and 'simbox mesh join'.",
+                raise MeshOperationError(
+                    "Mesh broker is closed",
+                    code="broker_restarting",
+                    http_status=503,
+                    op_id=op_id,
                 )
             now = time.monotonic()
-            if not self._is_online(entry, now):
-                raise FabricError(
-                    f"Mesh node {request.node_id!r} is offline",
-                    hint="Ensure the paired mesh worker is running and polling this console.",
-                )
-            if self._active_jobs_for(request.node_id) >= MAX_PENDING_JOBS_PER_NODE:
-                raise FabricError(
-                    f"Mesh node {request.node_id!r} is busy "
-                    f"({MAX_PENDING_JOBS_PER_NODE} pending jobs)",
-                    hint="Wait for in-flight jobs to finish and retry.",
-                )
+            self._expire_queued_ops_unlocked(None, now)
 
-            job_id = secrets.token_hex(16)
-            deadline = now + request.timeout_seconds
-            pending = _PendingJob(
-                job_id=job_id, node_id=request.node_id, request=request, deadline=deadline
-            )
-            self._pending[job_id] = pending
-            self._cond.notify_all()
-            try:
-                self._cond.wait_for(
-                    lambda: (
-                        pending.result is not None or job_id not in self._pending or self._closed
-                    ),
-                    timeout=max(0.0, deadline - time.monotonic()),
-                )
-                if pending.result is None:
-                    if self._closed:
-                        raise FabricError(
-                            f"Mesh broker closed while waiting for {request.op!r} "
-                            f"on {request.node_id!r}"
-                        )
-                    if request.node_id not in self._nodes:
-                        raise FabricError(
-                            f"Mesh node {request.node_id!r} disconnected while executing "
-                            f"{request.op!r}"
-                        )
-                    raise FabricError(
-                        f"Timed out after {request.timeout_seconds:g}s waiting for "
-                        f"{request.op!r} on mesh node {request.node_id!r}",
-                        hint="Check worker connectivity and device state before retrying.",
+            # Step 1: Identity lookup FIRST (before online/enrolled/capacity checks).
+            existing = self._ops.get(op_id)
+            if existing is not None:
+                if existing.request_digest != digest:
+                    raise MeshOperationError(
+                        f"Mesh op_id {op_id!r} was already used with different target, "
+                        "operation, or parameters",
+                        code="op_id_conflict",
+                        http_status=409,
+                        op_id=op_id,
+                        hint=(
+                            "Do not reuse an op_id with changed parameters; generate a fresh op_id."
+                        ),
                     )
-                return pending.result.to_dict()
+                if existing.is_terminal:
+                    return self._build_terminal_result_dict(existing)
+                rec = existing
+            elif op_id in self._tombstones:
+                tomb = self._tombstones[op_id]
+                if tomb.request_digest != digest:
+                    raise MeshOperationError(
+                        f"Mesh op_id {op_id!r} was previously used with different target, "
+                        "operation, or parameters",
+                        code="op_id_conflict",
+                        http_status=409,
+                        op_id=op_id,
+                        hint=(
+                            "Do not reuse an op_id with changed parameters; generate a fresh op_id."
+                        ),
+                    )
+                return self._build_tombstone_result_dict(tomb)
+            elif (
+                matching_receipt := next(
+                    (r for r in self._session_receipts.values() if r.op_id == op_id),
+                    None,
+                )
+            ) is not None:
+                if matching_receipt.request_digest != digest:
+                    raise MeshOperationError(
+                        f"Mesh op_id {op_id!r} was previously used with different target, "
+                        "operation, or parameters",
+                        code="op_id_conflict",
+                        http_status=409,
+                        op_id=op_id,
+                        hint=(
+                            "Do not reuse an op_id with changed parameters; generate a fresh op_id."
+                        ),
+                    )
+                if matching_receipt.op == "screenshot" and matching_receipt.outcome == "completed":
+                    return MeshJobResult(
+                        ok=False,
+                        op=matching_receipt.op,
+                        outcome="failed",
+                        detail=(
+                            f"Retained screenshot payload for op_id {op_id!r} was evicted from "
+                            "broker history; submit a fresh operation to capture a new frame."
+                        ),
+                        error="Retained screenshot payload expired from broker history.",
+                        error_type="FabricError",
+                        op_id=op_id,
+                        lease_generation=matching_receipt.lease_generation,
+                    ).to_dict()
+                return MeshJobResult(
+                    ok=matching_receipt.outcome == "completed",
+                    op=matching_receipt.op,
+                    outcome=matching_receipt.outcome,
+                    detail=f"Recovered {matching_receipt.outcome} receipt for {op_id!r}",
+                    data={"evicted_from_active_journal": True},
+                    error=(
+                        None
+                        if matching_receipt.outcome == "completed"
+                        else f"Operation ended with outcome {matching_receipt.outcome!r}"
+                    ),
+                    error_type=(None if matching_receipt.outcome == "completed" else "FabricError"),
+                    op_id=op_id,
+                    lease_generation=matching_receipt.lease_generation,
+                ).to_dict()
+            else:
+                # Step 2: Admit brand-new logical operation.
+                entry = self._nodes.get(bound_request.node_id)
+                if entry is None:
+                    raise MeshOperationError(
+                        f"Mesh node {bound_request.node_id!r} is not enrolled",
+                        code="node_not_enrolled",
+                        http_status=404,
+                        op_id=op_id,
+                        hint="Enroll the worker with 'simbox mesh code' and 'simbox join'.",
+                    )
+                if (
+                    bound_request.enrollment_id is not None
+                    and entry.enrollment_id != bound_request.enrollment_id
+                ):
+                    raise MeshOperationError(
+                        f"Mesh node {bound_request.node_id!r} enrollment changed "
+                        f"(expected {bound_request.enrollment_id!r}, got {entry.enrollment_id!r})",
+                        code="enrollment_mismatch",
+                        http_status=409,
+                        op_id=op_id,
+                        hint="Refresh node inventory with 'simbox mesh nodes' before dispatching.",
+                    )
+                if not self._is_online(entry, now) or entry.session_id is None:
+                    raise MeshOperationError(
+                        f"Mesh node {bound_request.node_id!r} is offline",
+                        code="node_offline",
+                        http_status=503,
+                        op_id=op_id,
+                        hint="Ensure the paired mesh worker is running and polling this console.",
+                    )
+                if self._active_jobs_for(bound_request.node_id) >= MAX_PENDING_JOBS_PER_NODE:
+                    raise MeshOperationError(
+                        f"Mesh node {bound_request.node_id!r} is busy "
+                        f"({MAX_PENDING_JOBS_PER_NODE} pending jobs)",
+                        code="node_busy",
+                        http_status=429,
+                        op_id=op_id,
+                        hint="Wait for in-flight jobs to finish and retry.",
+                    )
+                if self._active_waiters >= MAX_CONCURRENT_MESH_WAITERS:
+                    raise MeshOperationError(
+                        "Mesh broker waiter capacity reached",
+                        code="node_busy",
+                        http_status=429,
+                        op_id=op_id,
+                        hint="Retry shortly once existing requests finish waiting.",
+                    )
+
+                self._op_seq += 1
+                rec = _OpRecord(
+                    op_id=op_id,
+                    node_id=bound_request.node_id,
+                    enrollment_id=entry.enrollment_id,
+                    op=bound_request.op,
+                    request_digest=digest,
+                    request_dict=bound_request.to_dict(),
+                    state="queued",
+                    created_seq=self._op_seq,
+                    accepted_mono=now,
+                    queue_deadline_mono=now + bound_request.timeout_seconds,
+                )
+                self._ops[op_id] = rec
+                try:
+                    self._save_ops_unlocked()
+                except _PostReplaceFsyncError:
+                    self._cond.notify_all()
+                    raise
+                except BaseException:
+                    self._ops.pop(op_id, None)
+                    raise
+                self._cond.notify_all()
+
+            # Step 3: Attach independent waiter (separate from logical operation lifetime).
+            if self._active_waiters >= MAX_CONCURRENT_MESH_WAITERS:
+                raise MeshOperationError(
+                    "Mesh broker waiter capacity reached",
+                    code="node_busy",
+                    http_status=429,
+                    op_id=op_id,
+                    hint="Retry shortly with the same op_id.",
+                )
+            # Only AFTER waiter admission succeeds, extend queue expiration for longer-lived
+            # attached waiters (without altering the op's execution timeout_seconds).
+            if (
+                existing is not None
+                and rec.state == "queued"
+                and rec.queue_deadline_mono is not None
+            ):
+                max_queue_deadline = (
+                    rec.accepted_mono + MAX_MESH_TIMEOUT_SECONDS
+                    if rec.accepted_mono is not None
+                    else now + MAX_MESH_TIMEOUT_SECONDS
+                )
+                extended = min(max_queue_deadline, now + bound_request.timeout_seconds)
+                if extended > rec.queue_deadline_mono:
+                    rec.queue_deadline_mono = extended
+
+            waiter_deadline = time.monotonic() + bound_request.timeout_seconds
+            self._active_waiters += 1
+            try:
+                while not rec.is_terminal and not self._closed:
+                    now_loop = time.monotonic()
+                    if (
+                        rec.state == "queued"
+                        and rec.queue_deadline_mono is not None
+                        and now_loop >= rec.queue_deadline_mono
+                    ):
+                        self._expire_queued_ops_unlocked(rec.node_id, now_loop)
+                        break
+                    remaining = waiter_deadline - now_loop
+                    if remaining <= 0.0:
+                        break
+                    wait_slice = remaining
+                    if rec.state == "queued" and rec.queue_deadline_mono is not None:
+                        wait_slice = min(wait_slice, max(0.0, rec.queue_deadline_mono - now_loop))
+                    self._cond.wait(timeout=wait_slice)
+
+                if rec.is_terminal:
+                    if (
+                        rec.state == "failed"
+                        and rec.error
+                        and rec.error.startswith("Timed out in queue")
+                    ):
+                        raise MeshOperationError(
+                            rec.error,
+                            code="wait_timeout",
+                            http_status=504,
+                            op_id=op_id,
+                            outcome="failed",
+                            hint=(
+                                "Worker did not lease the job before timeout; safe to retry "
+                                "with a new op_id."
+                            ),
+                        )
+                    return self._build_terminal_result_dict(rec)
+
+                if self._closed:
+                    raise MeshOperationError(
+                        f"Mesh broker closed while waiting for {bound_request.op!r} "
+                        f"on {bound_request.node_id!r}",
+                        code="broker_restarting",
+                        http_status=503,
+                        op_id=op_id,
+                        hint="Retry with the same op_id once the console finishes restarting.",
+                    )
+
+                # Waiter timed out while operation remains active (queued or dispatched).
+                # Detach ONLY this waiter; never delete an active operation record!
+                raise MeshOperationError(
+                    f"Timed out after {bound_request.timeout_seconds:g}s waiting for "
+                    f"{bound_request.op!r} on mesh node {bound_request.node_id!r} (op_id={op_id})",
+                    code="wait_timeout",
+                    http_status=504,
+                    op_id=op_id,
+                    hint=(
+                        "Retry with the same op_id to recover the in-flight or completed outcome "
+                        "without duplicating execution."
+                    ),
+                )
             finally:
-                self._pending.pop(job_id, None)
+                self._active_waiters -= 1
+
+    def _validate_manifest_for_node(
+        self, entry: _EnrolledNode, raw_manifest: object, node_id: str
+    ) -> NodeCapabilityManifest | None:
+        if raw_manifest is None:
+            return None
+        if not isinstance(raw_manifest, Mapping):
+            raise FabricError("Mesh poll 'manifest' must be a JSON object")
+        normalized = normalize_remote_manifest(
+            raw_manifest, node_id=node_id, forced_labels=entry.forced_labels
+        )
+        validate_mesh_labels(normalized.labels)
+        if normalized.backend != entry.backend:
+            raise FabricError(
+                f"Mesh node {node_id!r} cannot switch backend from "
+                f"{entry.backend.value!r} to {normalized.backend.value!r}",
+                hint="Revoke and re-enroll the node to change its backend.",
+            )
+        if normalized.provenance != entry.provenance:
+            raise FabricError(
+                f"Mesh node {node_id!r} cannot switch provenance from "
+                f"{entry.provenance.value!r} to {normalized.provenance.value!r}",
+                hint="Revoke and re-enroll the node if its provenance changed.",
+            )
+        return normalized
+
+    def _update_manifest_unlocked(
+        self, entry: _EnrolledNode, raw_manifest: object, node_id: str
+    ) -> None:
+        normalized = self._validate_manifest_for_node(entry, raw_manifest, node_id)
+        if normalized is not None:
+            entry.manifest = normalized
+            entry.labels = normalized.labels
+
+    def _handle_establish_unlocked(
+        self, entry: _EnrolledNode, node_id: str, payload: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        session_id = validate_session_id(payload.get("session_id"))
+        raw_expected = payload.get("expected_generation")
+        expected_gen = (
+            validate_lease_generation(raw_expected, field_name="expected_generation")
+            if raw_expected is not None
+            else None
+        )
+        # Validate manifest without mutating live entry until fencing checks pass!
+        candidate_manifest = self._validate_manifest_for_node(
+            entry, payload.get("manifest"), node_id
+        )
+
+        # Reject any delayed establish retry for an already-superseded session_id!
+        if session_id in entry.retired_sessions and session_id != entry.session_id:
+            raise MeshOperationError(
+                f"Session {session_id!r} for {node_id!r} was already superseded",
+                code="stale_lease",
+                http_status=409,
+                hint="Start a fresh worker session rather than retrying a superseded session_id.",
+            )
+
+        if entry.session_id == session_id:
+            valid_retry_gens = {entry.lease_generation}
+            if entry.prev_lease_generation is not None:
+                valid_retry_gens.add(entry.prev_lease_generation)
+            if expected_gen is not None and expected_gen not in valid_retry_gens:
+                raise MeshOperationError(
+                    f"Session establish generation mismatch for {node_id!r}",
+                    code="stale_lease",
+                    http_status=409,
+                )
+            if candidate_manifest is not None:
+                entry.manifest = candidate_manifest
+                entry.labels = candidate_manifest.labels
+            entry.last_seen = time.monotonic()
+            return {
+                "ok": True,
+                "action": "establish",
+                "node_id": node_id,
+                "enrollment_id": entry.enrollment_id,
+                "session_id": session_id,
+                "lease_generation": entry.lease_generation,
+            }
+
+        if entry.session_id is not None:
+            # Taking over an already-established session REQUIRES matching expected_generation
+            # so delayed establish retries from long-superseded sessions can never reclaim it.
+            if expected_gen is None or expected_gen != entry.lease_generation:
+                raise MeshOperationError(
+                    f"Lease generation mismatch for {node_id!r}: expected {expected_gen}, "
+                    f"current is {entry.lease_generation}",
+                    code="stale_lease",
+                    http_status=409,
+                    hint="Supply the current expected_generation to take over an active session.",
+                )
+        elif expected_gen is not None and expected_gen != entry.lease_generation:
+            raise MeshOperationError(
+                f"Lease generation mismatch for {node_id!r}: expected {expected_gen}, "
+                f"current is {entry.lease_generation}",
+                code="stale_lease",
+                http_status=409,
+            )
+
+        prev_session = entry.session_id
+        prev_gen = entry.lease_generation
+        prev_prev_gen = entry.prev_lease_generation
+        prev_next = self._next_lease_generation
+        prev_retired = list(entry.retired_sessions)
+        # First-ever establish after pairing with session_id=None binds session to initial gen
+        # without skipping; any takeover retires prev_session and bumps generation.
+        if prev_session is None:
+            new_gen = prev_gen
+            new_prev_gen = None
+            new_next = prev_next
+            new_retired = prev_retired
+        else:
+            new_gen = prev_next
+            new_prev_gen = prev_gen
+            new_next = prev_next + 1
+            new_retired = [s for s in prev_retired if s != prev_session]
+            new_retired.append(prev_session)
+            if len(new_retired) > MAX_RETIRED_SESSIONS_PER_NODE:
+                new_retired = new_retired[-MAX_RETIRED_SESSIONS_PER_NODE:]
+
+        entry.session_id = session_id
+        entry.lease_generation = new_gen
+        entry.prev_lease_generation = new_prev_gen
+        entry.retired_sessions = new_retired
+        try:
+            self._save_nodes_unlocked(self._nodes, new_next)
+        except _PostReplaceFsyncError:
+            self._next_lease_generation = new_next
+            self._cond.notify_all()
+            raise
+        except BaseException:
+            entry.session_id = prev_session
+            entry.lease_generation = prev_gen
+            entry.prev_lease_generation = prev_prev_gen
+            entry.retired_sessions = prev_retired
+            raise
+
+        self._next_lease_generation = new_next
+        if candidate_manifest is not None:
+            entry.manifest = candidate_manifest
+            entry.labels = candidate_manifest.labels
+        entry.last_seen = time.monotonic()
+        self._reconcile_ops_against_nodes_unlocked(startup=False)
+        self._cond.notify_all()
+        return {
+            "ok": True,
+            "action": "establish",
+            "node_id": node_id,
+            "enrollment_id": entry.enrollment_id,
+            "session_id": session_id,
+            "lease_generation": new_gen,
+        }
+
+    def _require_active_lease_unlocked(
+        self, entry: _EnrolledNode, node_id: str, payload: Mapping[str, Any]
+    ) -> tuple[str, int]:
+        session_id = validate_session_id(payload.get("session_id"))
+        lease_gen = validate_lease_generation(payload.get("lease_generation"))
+        if entry.session_id != session_id or entry.lease_generation != lease_gen:
+            raise MeshOperationError(
+                f"Stale worker lease for {node_id!r} (submitted generation={lease_gen})",
+                code="stale_lease",
+                http_status=409,
+                hint="Stop using the superseded lease; re-establish a session if taking over.",
+            )
+        return session_id, lease_gen
+
+    def _handle_complete_unlocked(
+        self,
+        entry: _EnrolledNode,
+        node_id: str,
+        session_id: str,
+        lease_gen: int,
+        payload: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        comp = validate_worker_completion_payload(payload)
+        self._update_manifest_unlocked(entry, payload.get("manifest"), node_id)
+        entry.last_seen = time.monotonic()
+
+        # Check durable per-session receipt FIRST so even if the op/tombstone were evicted
+        # and the op_id was subsequently shadowed, the worker's lost completion ack retry
+        # still receives an idempotent duplicate ack instead of stalling forever.
+        receipt = self._session_receipts.get(node_id)
+        if (
+            receipt is not None
+            and receipt.op_id == comp.op_id
+            and receipt.job_id == comp.job_id
+            and receipt.op == comp.op
+            and receipt.request_digest == comp.request_digest
+            and receipt.enrollment_id == entry.enrollment_id
+            and receipt.session_id == session_id
+            and receipt.lease_generation == lease_gen
+        ):
+            return {
+                "ok": True,
+                "action": "complete",
+                "ack": {
+                    "accepted": True,
+                    "duplicate": True,
+                    "op_id": receipt.op_id,
+                    "job_id": receipt.job_id,
+                    "outcome": receipt.outcome,
+                },
+            }
+
+        rec = self._ops.get(comp.op_id)
+        if rec is None:
+            tomb = self._tombstones.get(comp.op_id)
+            if (
+                tomb is not None
+                and tomb.node_id == node_id
+                and tomb.enrollment_id == entry.enrollment_id
+                and tomb.job_id == comp.job_id
+                and tomb.op == comp.op
+                and tomb.request_digest == comp.request_digest
+                and tomb.lease_generation == lease_gen
+            ):
+                return {
+                    "ok": True,
+                    "action": "complete",
+                    "ack": {
+                        "accepted": True,
+                        "duplicate": True,
+                        "op_id": tomb.op_id,
+                        "job_id": tomb.job_id,
+                        "outcome": tomb.outcome,
+                    },
+                }
+            raise MeshOperationError(
+                f"Unknown or mismatched completion for op_id {comp.op_id!r}",
+                code="invalid_completion",
+                http_status=400,
+                op_id=comp.op_id,
+            )
+
+        if (
+            rec.node_id != node_id
+            or rec.enrollment_id != entry.enrollment_id
+            or rec.job_id != comp.job_id
+            or rec.op != comp.op
+            or rec.request_digest != comp.request_digest
+        ):
+            raise MeshOperationError(
+                f"Completion metadata mismatch for op_id {comp.op_id!r}",
+                code="invalid_completion",
+                http_status=400,
+                op_id=comp.op_id,
+            )
+        if rec.lease_generation != lease_gen or rec.session_id != session_id:
+            raise MeshOperationError(
+                f"Stale lease completion for op_id {comp.op_id!r}",
+                code="stale_lease",
+                http_status=409,
+                op_id=comp.op_id,
+            )
+
+        if rec.is_terminal:
+            # Terminal results are immutable: acknowledge duplicate identically without overwriting.
+            return {
+                "ok": True,
+                "action": "complete",
+                "ack": {
+                    "accepted": True,
+                    "duplicate": True,
+                    "op_id": rec.op_id,
+                    "job_id": rec.job_id,
+                    "outcome": rec.outcome,
+                },
+            }
+
+        now = time.monotonic()
+        queue_ms = rec.timings_ms.get("queue_ms")
+        exec_ms = comp.exec_ms
+        total_ms: float | None = None
+        ack_ms: float | None = None
+        if rec.accepted_mono is not None and rec.dispatched_mono is not None:
+            raw_total = round(max(0.0, (now - rec.accepted_mono) * 1000.0), 3)
+            total_ms = raw_total if raw_total <= MAX_TIMING_MS else None
+            if exec_ms is not None:
+                # Residual delivery + worker scheduling + ack overhead on broker's monotonic clock.
+                raw_ack = round(max(0.0, (now - rec.dispatched_mono) * 1000.0 - exec_ms), 3)
+                ack_ms = raw_ack if raw_ack <= MAX_TIMING_MS else None
+
+        validated_timings = validate_mesh_timings(
+            {
+                "queue_ms": queue_ms,
+                "exec_ms": exec_ms,
+                "ack_ms": ack_ms,
+                "total_ms": total_ms,
+            }
+        )
+
+        frame_stored = False
+        assigned_frame_seq = rec.frame_seq
+        if comp.result.png_b64 is not None:
+            png_bytes = decode_and_validate_mesh_png(comp.result.png_b64)
+            self._store_frame_unlocked(rec.op_id, png_bytes)
+            frame_stored = True
+            self._frame_seq += 1
+            assigned_frame_seq = self._frame_seq
+
+        # Snapshot prior mutable fields so a disk failure leaves dispatch untouched.
+        prev_receipt = self._session_receipts.get(node_id)
+        prev_snapshot = (
+            rec.state,
+            rec.outcome,
+            rec.result_ok,
+            rec.detail,
+            dict(rec.data),
+            rec.error,
+            rec.error_type,
+            rec.frame_stored,
+            rec.frame_seq,
+            dict(rec.timings_ms),
+        )
+        rec.state = comp.result.outcome
+        rec.outcome = comp.result.outcome
+        rec.result_ok = comp.result.ok
+        rec.detail = sanitize_detail(comp.result.detail)
+        rec.data = sanitize_json_data(dict(comp.result.data))
+        rec.error = comp.result.error
+        rec.error_type = comp.result.error_type
+        rec.frame_stored = frame_stored
+        rec.frame_seq = assigned_frame_seq
+        rec.timings_ms = validated_timings
+        self._session_receipts[node_id] = _SessionReceipt(
+            node_id=node_id,
+            op_id=rec.op_id,
+            job_id=comp.job_id,
+            op=rec.op,
+            request_digest=rec.request_digest,
+            enrollment_id=rec.enrollment_id,
+            session_id=session_id,
+            lease_generation=lease_gen,
+            outcome=comp.result.outcome,
+        )
+        pruned_frame_victims: list[_OpRecord] = []
+        try:
+            if frame_stored:
+                pruned_frame_victims = self._plan_frame_pruning_unlocked(protect_op_id=rec.op_id)
+            self._save_ops_unlocked(protect_op_id=rec.op_id)
+        except _PostReplaceFsyncError:
+            # ops.json was already replaced on disk with rec's new frame & pruned victims:
+            # preserve rec's frame and keep in-memory state consistent with disk while
+            # surfacing 507 so the worker retries completion idempotently.
+            self._cond.notify_all()
+            raise
+        except BaseException:
+            for victim in pruned_frame_victims:
+                victim.frame_stored = True
+            if prev_receipt is None:
+                self._session_receipts.pop(node_id, None)
+            else:
+                self._session_receipts[node_id] = prev_receipt
+            (
+                rec.state,
+                rec.outcome,
+                rec.result_ok,
+                rec.detail,
+                rec.data,
+                rec.error,
+                rec.error_type,
+                rec.frame_stored,
+                rec.frame_seq,
+                rec.timings_ms,
+            ) = prev_snapshot
+            if frame_stored:
+                with contextlib.suppress(OSError):
+                    self._frame_path(rec.op_id).unlink(missing_ok=True)
+            raise
+
+        for victim in pruned_frame_victims:
+            with contextlib.suppress(OSError):
+                self._frame_path(victim.op_id).unlink(missing_ok=True)
+
+        self._cond.notify_all()
+        return {
+            "ok": True,
+            "action": "complete",
+            "ack": {
+                "accepted": True,
+                "duplicate": False,
+                "op_id": rec.op_id,
+                "job_id": rec.job_id,
+                "outcome": rec.outcome,
+            },
+        }
 
     def poll(self, token: str, payload: Mapping[str, Any]) -> dict[str, Any] | None:
-        """Authenticate a worker poll, ingest heartbeat/result, and lease the next job."""
+        """Authenticate a worker poll (``establish``, ``heartbeat``, ``complete``, ``lease``)."""
         with self._cond:
             if self._closed:
                 return None
@@ -496,80 +2027,202 @@ class MeshBroker:
                 return None
             if not isinstance(payload, Mapping):
                 raise FabricError("Mesh poll payload must be a JSON object")
+            validate_mesh_protocol_version(payload.get("protocol_version"))
+
+            action = payload.get("action")
+            if not isinstance(action, str) or action not in VALID_MESH_POLL_ACTIONS:
+                raise MeshOperationError(
+                    f"Invalid mesh poll action {action!r}",
+                    code="invalid_action",
+                    http_status=400,
+                )
 
             entry = self._nodes[node_id]
             enrolled_digest = entry.digest
-            raw_manifest = payload.get("manifest")
-            if raw_manifest is not None:
-                if not isinstance(raw_manifest, Mapping):
-                    raise FabricError("Mesh poll 'manifest' must be a JSON object")
-                normalized = normalize_remote_manifest(
-                    raw_manifest, node_id=node_id, forced_labels=entry.forced_labels
+            enrolled_id = entry.enrollment_id
+
+            if action == "establish":
+                return self._handle_establish_unlocked(entry, node_id, payload)
+
+            session_id, lease_gen = self._require_active_lease_unlocked(entry, node_id, payload)
+
+            if action == "heartbeat":
+                self._update_manifest_unlocked(entry, payload.get("manifest"), node_id)
+                entry.last_seen = time.monotonic()
+                return {
+                    "ok": True,
+                    "action": "heartbeat",
+                    "node_id": node_id,
+                    "lease_generation": lease_gen,
+                }
+
+            if action == "complete":
+                return self._handle_complete_unlocked(
+                    entry, node_id, session_id, lease_gen, payload
                 )
-                validate_mesh_labels(normalized.labels)
-                if normalized.backend != entry.backend:
-                    raise FabricError(
-                        f"Mesh node {node_id!r} cannot switch backend from "
-                        f"{entry.backend.value!r} to {normalized.backend.value!r}",
-                        hint="Revoke and re-enroll the node to change its backend.",
-                    )
-                if normalized.provenance != entry.provenance:
-                    raise FabricError(
-                        f"Mesh node {node_id!r} cannot switch provenance from "
-                        f"{entry.provenance.value!r} to {normalized.provenance.value!r}",
-                        hint="Revoke and re-enroll the node if its provenance changed.",
-                    )
-                entry.manifest = normalized
-                entry.labels = normalized.labels
 
-            entry.last_seen = time.monotonic()
+            # action == "lease"
+            self._update_manifest_unlocked(entry, payload.get("manifest"), node_id)
+            now = time.monotonic()
+            entry.last_seen = now
 
-            raw_job_id, raw_result = payload.get("job_id"), payload.get("result")
-            if raw_job_id is not None and raw_result is not None:
-                job = self._pending.get(validate_job_id(raw_job_id))
-                if job is not None and job.sent and job.node_id == node_id and job.result is None:
-                    job.result = validate_mesh_job_result(job.request.op, raw_result)
-                    self._cond.notify_all()
+            # Worker has advanced to requesting its next lease, proving any prior completion
+            # acknowledgement was received; clear its durable per-session receipt.
+            cleared_receipt = self._session_receipts.pop(node_id, None)
+
+            # An idle synchronous worker requesting a new lease without reporting completion
+            # for a prior dispatched op on this exact session means the lease response was lost
+            # (or worker lost state). Never re-dispatch mutations: mark uncertain immediately.
+            lost_dispatches = [
+                rec
+                for rec in self._ops.values()
+                if rec.state == "dispatched"
+                and rec.node_id == node_id
+                and rec.enrollment_id == enrolled_id
+                and rec.session_id == session_id
+                and rec.lease_generation == lease_gen
+            ]
+            if lost_dispatches:
+                for rec in lost_dispatches:
+                    rec.state = "uncertain"
+                    rec.outcome = "uncertain"
+                    rec.result_ok = False
+                    rec.detail = (
+                        "Worker polled idle for a new lease without acknowledging previously "
+                        "dispatched operation; outcome is uncertain."
+                    )
+                    rec.error = rec.detail
+                    rec.error_type = "MeshOperationError"
+                try:
+                    self._save_ops_unlocked()
+                except BaseException:
+                    if cleared_receipt is not None:
+                        self._session_receipts[node_id] = cleared_receipt
+                    raise
+                self._cond.notify_all()
+            elif cleared_receipt is not None:
+                try:
+                    self._save_ops_unlocked()
+                except BaseException:
+                    self._session_receipts[node_id] = cleared_receipt
+                    raise
+
+            self._expire_queued_ops_unlocked(node_id, now)
 
             def _should_wake() -> bool:
                 if self._closed:
                     return True
                 cur = self._nodes.get(node_id)
-                if cur is None or not secrets.compare_digest(cur.digest, enrolled_digest):
+                if (
+                    cur is None
+                    or not secrets.compare_digest(cur.digest, enrolled_digest)
+                    or cur.enrollment_id != enrolled_id
+                    or cur.session_id != session_id
+                    or cur.lease_generation != lease_gen
+                ):
                     return True
                 now_inner = time.monotonic()
                 return any(
-                    j.node_id == node_id and not j.sent and now_inner < j.deadline
-                    for j in self._pending.values()
+                    rec.node_id == node_id
+                    and rec.state == "queued"
+                    and (rec.queue_deadline_mono is None or now_inner < rec.queue_deadline_mono)
+                    for rec in self._ops.values()
                 )
 
             self._cond.wait_for(_should_wake, timeout=MESH_POLL_SECONDS)
             if self._closed:
                 return None
             current = self._nodes.get(node_id)
-            if current is None or not secrets.compare_digest(current.digest, enrolled_digest):
+            if (
+                current is None
+                or not secrets.compare_digest(current.digest, enrolled_digest)
+                or current.enrollment_id != enrolled_id
+            ):
                 return None
+            if current.session_id != session_id or current.lease_generation != lease_gen:
+                raise MeshOperationError(
+                    f"Worker lease for {node_id!r} was superseded while polling",
+                    code="stale_lease",
+                    http_status=409,
+                )
 
             now_after = time.monotonic()
             current.last_seen = now_after
-            for jid, pending in self._pending.items():
-                if pending.node_id == node_id and not pending.sent and now_after < pending.deadline:
-                    pending.sent = True
-                    return {"job_id": jid, "job": pending.request.to_dict()}
-            return {}
+            self._expire_queued_ops_unlocked(node_id, now_after)
+
+            queued_candidates = sorted(
+                (
+                    rec
+                    for rec in self._ops.values()
+                    if rec.node_id == node_id
+                    and rec.state == "queued"
+                    and (rec.queue_deadline_mono is None or now_after < rec.queue_deadline_mono)
+                ),
+                key=lambda r: r.created_seq,
+            )
+            if not queued_candidates:
+                return {"ok": True, "action": "lease"}
+
+            chosen = queued_candidates[0]
+            job_id = secrets.token_hex(16)
+            raw_queue_ms = (
+                round(max(0.0, (now_after - chosen.accepted_mono) * 1000.0), 3)
+                if chosen.accepted_mono is not None
+                else None
+            )
+            queue_ms = (
+                raw_queue_ms if raw_queue_ms is not None and raw_queue_ms <= MAX_TIMING_MS else None
+            )
+            chosen.state = "dispatched"
+            chosen.job_id = job_id
+            chosen.session_id = session_id
+            chosen.lease_generation = lease_gen
+            chosen.dispatched_mono = now_after
+            chosen.timings_ms = validate_mesh_timings(
+                {
+                    "queue_ms": queue_ms,
+                    "exec_ms": None,
+                    "ack_ms": None,
+                    "total_ms": None,
+                }
+            )
+            try:
+                self._save_ops_unlocked()
+            except _PostReplaceFsyncError:
+                raise
+            except BaseException:
+                chosen.state = "queued"
+                chosen.job_id = None
+                chosen.session_id = None
+                chosen.lease_generation = None
+                chosen.dispatched_mono = None
+                chosen.timings_ms = {}
+                raise
+
+            return {
+                "ok": True,
+                "action": "lease",
+                "job_id": job_id,
+                "op_id": chosen.op_id,
+                "enrollment_id": enrolled_id,
+                "lease_generation": lease_gen,
+                "request_digest": chosen.request_digest,
+                "job": dict(chosen.request_dict),
+            }
 
     def close(self) -> None:
-        """Close the broker, clearing pending jobs and unblocking all waiters."""
+        """Close the broker, unblocking all waiters and releasing its lock."""
         with self._cond:
             self._closed = True
             self._codes.clear()
-            self._pending.clear()
             self._cond.notify_all()
+            self._release_broker_lock()
 
 
 __all__ = [
     "MAX_ACTIVE_JOIN_CODES",
     "MAX_REGISTRY_BYTES",
+    "MESH_OPS_SCHEMA_VERSION",
     "MESH_REGISTRY_SCHEMA_VERSION",
     "MeshBroker",
 ]

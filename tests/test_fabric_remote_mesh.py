@@ -293,26 +293,42 @@ class TestRemoteMeshClientHttp:
     def test_revoke_node_and_submit_job_timeout_and_envelope(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        responses = iter(
-            [
-                _json_response({"ok": True, "revoked": True}),
-                _json_response({"ok": True, "revoked": False}),
-                _json_response({"ok": True, "op": "probe", "detail": "ok", "data": {"x": 1}}),
-                _json_response(
+        call_idx = 0
+
+        def _handler(rec: _RecordedCall) -> _FakeResponse:
+            nonlocal call_idx
+            call_idx += 1
+            if call_idx == 1:
+                return _json_response({"ok": True, "revoked": True})
+            if call_idx == 2:
+                return _json_response({"ok": True, "revoked": False})
+            payload = json.loads((rec.body or b"{}").decode("utf-8"))
+            req_op_id = payload["op_id"]
+            if call_idx == 3:
+                return _json_response(
                     {
                         "ok": True,
-                        "job_id": "0123456789abcdef",
-                        "result": {
-                            "ok": True,
-                            "op": "probe",
-                            "detail": "wrapped",
-                            "data": {"y": 2},
-                        },
+                        "op": "probe",
+                        "op_id": req_op_id,
+                        "detail": "ok",
+                        "data": {"x": 1},
                     }
-                ),
-            ]
-        )
-        calls = _install_fake_http(monkeypatch, lambda _rec: next(responses))
+                )
+            return _json_response(
+                {
+                    "ok": True,
+                    "job_id": "0123456789abcdef",
+                    "result": {
+                        "ok": True,
+                        "op": "probe",
+                        "op_id": req_op_id,
+                        "detail": "wrapped",
+                        "data": {"y": 2},
+                    },
+                }
+            )
+
+        calls = _install_fake_http(monkeypatch, _handler)
         client = RemoteMeshClient("http://127.0.0.1:8080", "tok-1")
 
         assert client.revoke_node("mac-1") is True
@@ -336,7 +352,8 @@ class TestRemoteMeshClientHttp:
         [
             (401, "bearer token"),
             (404, "enrolled"),
-            (409, "busy"),
+            (409, "conflict"),
+            (429, "busy"),
             (503, "offline"),
         ],
     )
@@ -490,10 +507,12 @@ class TestRemoteMeshDriverAndManifestCollection:
                         ],
                     }
                 )
+            payload = json.loads((rec.body or b"{}").decode("utf-8"))
             return _json_response(
                 {
                     "ok": True,
                     "op": "probe",
+                    "op_id": payload["op_id"],
                     "detail": "probed",
                     "data": {"manifest": _sample_manifest_dict()},
                 }
@@ -562,12 +581,19 @@ class TestRemoteMeshDriverAndManifestCollection:
                     {
                         "ok": True,
                         "op": op,
+                        "op_id": payload["op_id"],
                         "detail": "ok",
                         "data": {"devices": [{"name": "iphone-17", "state": "Booted"}]},
                     }
                 )
             return _json_response(
-                {"ok": True, "op": op, "detail": f"{op} ok", "data": {"echo_op": op}}
+                {
+                    "ok": True,
+                    "op": op,
+                    "op_id": payload["op_id"],
+                    "detail": f"{op} ok",
+                    "data": {"echo_op": op},
+                }
             )
 
         _install_fake_http(monkeypatch, _handler)
@@ -616,8 +642,13 @@ class TestRemoteMeshDriverAndManifestCollection:
 
         _install_fake_http(
             monkeypatch,
-            lambda _rec: _json_response(
-                {"ok": False, "op": "list_devices", "error": "worker busy"}
+            lambda rec: _json_response(
+                {
+                    "ok": False,
+                    "op": "list_devices",
+                    "op_id": json.loads((rec.body or b"{}").decode("utf-8"))["op_id"],
+                    "error": "worker busy",
+                }
             ),
         )
         with pytest.raises(FabricError, match="worker busy"):
@@ -625,8 +656,13 @@ class TestRemoteMeshDriverAndManifestCollection:
 
         _install_fake_http(
             monkeypatch,
-            lambda _rec: _json_response(
-                {"ok": True, "op": "list_devices", "data": {"devices": ["bad"]}}
+            lambda rec: _json_response(
+                {
+                    "ok": True,
+                    "op": "list_devices",
+                    "op_id": json.loads((rec.body or b"{}").decode("utf-8"))["op_id"],
+                    "data": {"devices": ["bad"]},
+                }
             ),
         )
         with pytest.raises(FabricError, match="invalid 'devices'"):
@@ -641,8 +677,15 @@ class TestRemoteMeshDriverAndManifestCollection:
         png_b64 = base64.b64encode(png).decode("ascii")
         calls = _install_fake_http(
             monkeypatch,
-            lambda _rec: _json_response(
-                {"ok": True, "op": "screenshot", "detail": "", "data": {}, "png_b64": png_b64}
+            lambda rec: _json_response(
+                {
+                    "ok": True,
+                    "op": "screenshot",
+                    "op_id": json.loads((rec.body or b"{}").decode("utf-8"))["op_id"],
+                    "detail": "",
+                    "data": {},
+                    "png_b64": png_b64,
+                }
             ),
         )
         client = RemoteMeshClient("http://127.0.0.1:8080", "tok-1")
@@ -666,10 +709,11 @@ class TestRemoteMeshDriverAndManifestCollection:
         corrupt_out = tmp_path / "shots" / "corrupt.png"
         _install_fake_http(
             monkeypatch,
-            lambda _rec: _json_response(
+            lambda rec: _json_response(
                 {
                     "ok": True,
                     "op": "screenshot",
+                    "op_id": json.loads((rec.body or b"{}").decode("utf-8"))["op_id"],
                     "detail": "ok",
                     "data": {},
                     "png_b64": base64.b64encode(b"not-a-png").decode("ascii"),
@@ -683,8 +727,15 @@ class TestRemoteMeshDriverAndManifestCollection:
         # OSError during atomic write translates to FabricError
         _install_fake_http(
             monkeypatch,
-            lambda _rec: _json_response(
-                {"ok": True, "op": "screenshot", "detail": "ok", "data": {}, "png_b64": png_b64}
+            lambda rec: _json_response(
+                {
+                    "ok": True,
+                    "op": "screenshot",
+                    "op_id": json.loads((rec.body or b"{}").decode("utf-8"))["op_id"],
+                    "detail": "ok",
+                    "data": {},
+                    "png_b64": png_b64,
+                }
             ),
         )
         monkeypatch.setattr(

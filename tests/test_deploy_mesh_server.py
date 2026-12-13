@@ -727,7 +727,7 @@ def test_mesh_operator_error_status_mapping_and_validation(tmp_path: Path) -> No
         st_rev, data_rev = _http_json(port, "POST", "/api/mesh/revoke", body={}, headers=hdrs)
         assert st_rev == 400 and data_rev["type"] == "FabricError"
 
-        # Unknown node (even if node_id contains "busy") -> 404.
+        # Unknown node (even if node_id contains "busy") -> 404 with machine-readable code.
         st_404, data_404 = _http_json(
             port,
             "POST",
@@ -735,18 +735,27 @@ def test_mesh_operator_error_status_mapping_and_validation(tmp_path: Path) -> No
             body={"node_id": "busy-mac", "op": "list_devices"},
             headers=hdrs,
         )
-        assert st_404 == 404 and data_404["type"] == "FabricError"
+        assert st_404 == 404 and data_404["code"] == "node_not_enrolled"
 
-        # Enroll node, then duplicate join-code request -> 409 ("already enrolled").
+        # Enroll node and establish a worker session.
         client = RemoteMeshClient(origin, auth_token)
         code = client.issue_join_code(node_id="mac-status")["code"]
-        pair_mesh_worker(
+        paired_rec = pair_mesh_worker(
             worker_paths,
             origin=origin,
             code=code,
             driver=fake_driver,
             manifest=fake_driver.probe_capabilities(node_id="mac-status"),
             node_id="mac-status",
+        )
+        assert server.mesh is not None
+        server.mesh.poll(
+            paired_rec["key"],
+            {
+                "protocol_version": 2,
+                "action": "establish",
+                "session_id": "sess-status-1",
+            },
         )
         st_409, data_409 = _http_json(
             port,
@@ -755,21 +764,42 @@ def test_mesh_operator_error_status_mapping_and_validation(tmp_path: Path) -> No
             body={"node_id": "mac-status"},
             headers=hdrs,
         )
-        assert st_409 == 409 and data_409["type"] == "FabricError"
+        assert st_409 == 409 and data_409["code"] == "node_already_enrolled"
 
-        # Timed-out job on an online node with no poller -> 504.
+        # Timed-out job on an online node with no poller -> 504 with wait_timeout + op_id.
         st_504, data_504 = _http_json(
             port,
             "POST",
             "/api/mesh/jobs",
-            body={"node_id": "mac-status", "op": "list_devices", "timeout_seconds": 1.0},
+            body={
+                "node_id": "mac-status",
+                "op": "list_devices",
+                "op_id": "op-status50401",
+                "timeout_seconds": 1.0,
+            },
             headers=hdrs,
             timeout=5.0,
         )
-        assert st_504 == 504 and data_504["type"] == "FabricError"
+        assert st_504 == 504
+        assert data_504["code"] == "wait_timeout"
+        assert data_504["op_id"] == "op-status50401"
 
-        # Busy node (at MAX_PENDING_JOBS_PER_NODE) -> 409.
-        assert server.mesh is not None
+        # Reusing same op_id with changed op -> permanent 409 op_id_conflict.
+        st_conflict, data_conflict = _http_json(
+            port,
+            "POST",
+            "/api/mesh/jobs",
+            body={
+                "node_id": "mac-status",
+                "op": "probe",
+                "op_id": "op-status50401",
+            },
+            headers=hdrs,
+        )
+        assert st_conflict == 409
+        assert data_conflict["code"] == "op_id_conflict"
+
+        # Busy node (at MAX_PENDING_JOBS_PER_NODE) -> 429 node_busy.
         with patch.object(server.mesh, "_active_jobs_for", return_value=MAX_PENDING_JOBS_PER_NODE):
             st_busy, data_busy = _http_json(
                 port,
@@ -778,9 +808,9 @@ def test_mesh_operator_error_status_mapping_and_validation(tmp_path: Path) -> No
                 body={"node_id": "mac-status", "op": "list_devices"},
                 headers=hdrs,
             )
-            assert st_busy == 409 and data_busy["type"] == "FabricError"
+            assert st_busy == 429 and data_busy["code"] == "node_busy"
 
-        # Offline node -> 503.
+        # Offline node -> 503 node_offline.
         with patch.object(server.mesh, "_is_online", return_value=False):
             st_503, data_503 = _http_json(
                 port,
@@ -789,7 +819,7 @@ def test_mesh_operator_error_status_mapping_and_validation(tmp_path: Path) -> No
                 body={"node_id": "mac-status", "op": "list_devices"},
                 headers=hdrs,
             )
-            assert st_503 == 503 and data_503["type"] == "FabricError"
+            assert st_503 == 503 and data_503["code"] == "node_offline"
 
 
 def test_mesh_shutdown_closes_broker_and_legacy_worker_routes_stay_intact(tmp_path: Path) -> None:

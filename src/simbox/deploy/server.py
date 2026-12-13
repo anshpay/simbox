@@ -48,7 +48,12 @@ from simbox.deploy.onboarding import (
 from simbox.deploy.relay import MAX_FRAME, Relay
 from simbox.deploy.ui import CONSOLE_HTML
 from simbox.errors import DiskSpaceError, FabricError, HostCheckError, SimboxError
-from simbox.fabric.mesh_protocol import DEFAULT_JOIN_CODE_TTL_SECONDS, MAX_MESH_BODY_BYTES
+from simbox.fabric.mesh_protocol import (
+    DEFAULT_JOIN_CODE_TTL_SECONDS,
+    MAX_MESH_BODY_BYTES,
+    MAX_MESH_REQUEST_BYTES,
+    MeshOperationError,
+)
 from simbox.paths import SimboxPaths
 
 logger = logging.getLogger("simbox.deploy")
@@ -59,7 +64,7 @@ _MAX_SESSIONS = 256
 _MAX_LOGIN_FAILURES = 10
 _LOGIN_WINDOW_SECONDS = 60.0
 _MAX_RATE_LIMIT_CLIENTS = 1024
-_MAX_CONCURRENT_REQUESTS = 64
+_MAX_CONCURRENT_REQUESTS = 128
 _MAX_CONCURRENT_WEBSOCKETS = 24
 _HANDLER_SOCKET_TIMEOUT = 30.0
 _MAX_JSON_BODY_BYTES = 64 * 1024  # 64 KiB
@@ -1134,7 +1139,19 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
                 mesh = self.server.mesh
                 if mesh is None:
                     raise HostCheckError("Enable console authentication to use the multi-node mesh")
-                data = self._read_json_body()
+                if path == "/api/mesh/jobs":
+                    declared_len = getattr(self, "_declared_body_len", 0)
+                    if declared_len > MAX_MESH_REQUEST_BYTES:
+                        raise MeshOperationError(
+                            f"Mesh job request ({declared_len} bytes) exceeds "
+                            f"{MAX_MESH_REQUEST_BYTES} byte limit",
+                            code="payload_too_large",
+                            http_status=413,
+                            hint="Reduce launch argument or parameter sizes before dispatching.",
+                        )
+                    data = self._read_json_body(MAX_MESH_REQUEST_BYTES)
+                else:
+                    data = self._read_json_body(_MAX_JSON_BODY_BYTES)
                 if path == "/api/mesh/join-code":
                     raw_node_id = data.get("node_id")
                     if raw_node_id is not None and not isinstance(raw_node_id, str):
@@ -1243,30 +1260,7 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
             with contextlib.suppress(OSError):
                 self._send_json(507, {"ok": False, "error": exc.message, "hint": exc.hint})
         except FabricError as exc:
-            if self.server._shutdown_signaled or self.server.manager.stop_event.is_set():
-                self.close_connection = True
-                with contextlib.suppress(OSError):
-                    self._send_json(
-                        503,
-                        {
-                            "ok": False,
-                            "error": exc.message or "Server is restarting",
-                            "hint": exc.hint,
-                            "type": type(exc).__name__,
-                        },
-                    )
-                return
-            status = _classify_fabric_error_status(exc.message)
-            with contextlib.suppress(OSError):
-                self._send_json(
-                    status,
-                    {
-                        "ok": False,
-                        "error": exc.message,
-                        "hint": exc.hint,
-                        "type": type(exc).__name__,
-                    },
-                )
+            self._send_fabric_error_response(exc)
         except SimboxError as exc:
             if self.server._shutdown_signaled or self.server.manager.stop_event.is_set():
                 self.close_connection = True
@@ -1281,6 +1275,49 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
             status = 507 if exc.errno == errno.ENOSPC else 500
             with contextlib.suppress(OSError):
                 self._send_json(status, {"ok": False, "error": f"Filesystem or I/O error: {exc}"})
+
+    def _send_fabric_error_response(self, exc: FabricError) -> None:
+        if self.server._shutdown_signaled or self.server.manager.stop_event.is_set():
+            self.close_connection = True
+            err_payload: dict[str, Any] = {
+                "ok": False,
+                "error": exc.message or "Server is restarting",
+                "hint": exc.hint,
+                "type": type(exc).__name__,
+            }
+            if isinstance(exc, MeshOperationError):
+                err_payload["code"] = exc.code
+                if exc.op_id is not None:
+                    err_payload["op_id"] = exc.op_id
+                if exc.outcome is not None:
+                    err_payload["outcome"] = exc.outcome
+            with contextlib.suppress(OSError):
+                self._send_json(503, err_payload)
+            return
+
+        if isinstance(exc, MeshOperationError):
+            status = exc.http_status
+            payload_out: dict[str, Any] = {
+                "ok": False,
+                "error": exc.message,
+                "code": exc.code,
+                "hint": exc.hint,
+                "type": type(exc).__name__,
+            }
+            if exc.op_id is not None:
+                payload_out["op_id"] = exc.op_id
+            if exc.outcome is not None:
+                payload_out["outcome"] = exc.outcome
+        else:
+            status = _classify_fabric_error_status(exc.message)
+            payload_out = {
+                "ok": False,
+                "error": exc.message,
+                "hint": exc.hint,
+                "type": type(exc).__name__,
+            }
+        with contextlib.suppress(OSError):
+            self._send_json(status, payload_out)
 
     def _worker_exchange(self, path: str) -> None:
         relay = self.server.relay
@@ -1408,6 +1445,18 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
                     )
                 return
             self._send_json(200, response)
+        except MeshOperationError as exc:
+            worker_err: dict[str, Any] = {
+                "ok": False,
+                "error": exc.message,
+                "code": exc.code,
+                "hint": exc.hint,
+                "type": type(exc).__name__,
+            }
+            if exc.op_id is not None:
+                worker_err["op_id"] = exc.op_id
+            with contextlib.suppress(OSError):
+                self._send_json(exc.http_status, worker_err)
         except (SimboxError, ValueError, RecursionError) as exc:
             msg = exc.message if isinstance(exc, SimboxError) else (str(exc) or type(exc).__name__)
             with contextlib.suppress(OSError):

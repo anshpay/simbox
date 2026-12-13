@@ -25,6 +25,9 @@ from simbox.errors import FabricError
 from simbox.fabric.mesh_protocol import (
     MAX_PENDING_JOBS_PER_NODE,
     MESH_OFFLINE_SECONDS,
+    MESH_PROTOCOL_VERSION,
+    MeshJobRequest,
+    MeshOperationError,
 )
 from simbox.fabric.models import (
     BackendKind,
@@ -89,24 +92,76 @@ def _pair_node(
     code_labels: list[str] | None = None,
     manifest_labels: list[str] | None = None,
     pin_node_id: bool = True,
+    establish: bool = True,
 ) -> dict[str, Any]:
     issued = broker.issue_join_code(
         node_id=node_id if pin_node_id else None,
         labels=code_labels or (),
     )
     payload: dict[str, Any] = {
+        "protocol_version": MESH_PROTOCOL_VERSION,
         "manifest": _make_manifest(
             node_id,
             backend=backend,
             provenance=provenance,
             labels=manifest_labels,
-        )
+        ),
     }
     if not pin_node_id:
         payload["node_id"] = node_id
     paired = broker.pair(issued["code"], payload)
     assert paired is not None
+    if establish:
+        session_id = f"sess-{node_id}-1"
+        est = broker.poll(
+            paired["key"],
+            {
+                "protocol_version": MESH_PROTOCOL_VERSION,
+                "action": "establish",
+                "session_id": session_id,
+            },
+        )
+        assert est is not None
+        paired = {**paired, "session_id": session_id, "lease_generation": est["lease_generation"]}
     return paired
+
+
+def _lease_payload(
+    node: dict[str, Any], *, manifest: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "protocol_version": MESH_PROTOCOL_VERSION,
+        "action": "lease",
+        "session_id": node["session_id"],
+        "lease_generation": node["lease_generation"],
+    }
+    if manifest is not None:
+        body["manifest"] = manifest
+    return body
+
+
+def _complete_payload(
+    node: dict[str, Any],
+    leased: dict[str, Any],
+    result: dict[str, Any],
+    *,
+    exec_ms: float = 1.5,
+) -> dict[str, Any]:
+    op = leased["job"]["op"]
+    req = MeshJobRequest.from_dict(leased["job"])
+    res_body = {"op": op, "outcome": "completed" if result.get("ok") else "failed", **result}
+    return {
+        "protocol_version": MESH_PROTOCOL_VERSION,
+        "action": "complete",
+        "session_id": node["session_id"],
+        "lease_generation": node["lease_generation"],
+        "op_id": leased["op_id"],
+        "job_id": leased["job_id"],
+        "op": op,
+        "request_digest": req.request_digest,
+        "exec_ms": exec_ms,
+        "result": res_body,
+    }
 
 
 class TestJoinCodesAndEnrollment:
@@ -139,16 +194,37 @@ class TestJoinCodesAndEnrollment:
 
         expiring = broker.issue_join_code(node_id="mac-1", ttl_seconds=30)
         clock[0] = 1031.0
-        assert broker.pair(expiring["code"], {"manifest": _make_manifest("mac-1")}) is None
+        assert (
+            broker.pair(
+                expiring["code"],
+                {"protocol_version": MESH_PROTOCOL_VERSION, "manifest": _make_manifest("mac-1")},
+            )
+            is None
+        )
 
         fresh = broker.issue_join_code(node_id="mac-1", ttl_seconds=60)
-        paired = broker.pair(fresh["code"], {"manifest": _make_manifest("mac-1")})
+        paired = broker.pair(
+            fresh["code"],
+            {"protocol_version": MESH_PROTOCOL_VERSION, "manifest": _make_manifest("mac-1")},
+        )
         assert paired is not None
         assert paired["node_id"] == "mac-1"
         # Reusing the same code fails closed with None.
-        assert broker.pair(fresh["code"], {"manifest": _make_manifest("mac-1")}) is None
+        assert (
+            broker.pair(
+                fresh["code"],
+                {"protocol_version": MESH_PROTOCOL_VERSION, "manifest": _make_manifest("mac-1")},
+            )
+            is None
+        )
         # Malformed codes return None without raising.
-        assert broker.pair("bad!", {"manifest": _make_manifest("mac-2")}) is None
+        assert (
+            broker.pair(
+                "bad!",
+                {"protocol_version": MESH_PROTOCOL_VERSION, "manifest": _make_manifest("mac-2")},
+            )
+            is None
+        )
 
     def test_pinned_vs_unpinned_node_id_and_duplicate_rejection(self, tmp_path: Path) -> None:
         broker = MeshBroker(tmp_path)
@@ -158,10 +234,20 @@ class TestJoinCodesAndEnrollment:
         with pytest.raises(FabricError, match="pinned"):
             broker.pair(
                 pinned["code"],
-                {"node_id": "other-node", "manifest": _make_manifest("other-node")},
+                {
+                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "node_id": "other-node",
+                    "manifest": _make_manifest("other-node"),
+                },
             )
         # Same code still succeeds when node_id matches (or is omitted in payload).
-        paired = broker.pair(pinned["code"], {"manifest": _make_manifest("ignored-in-manifest")})
+        paired = broker.pair(
+            pinned["code"],
+            {
+                "protocol_version": MESH_PROTOCOL_VERSION,
+                "manifest": _make_manifest("ignored-in-manifest"),
+            },
+        )
         assert paired is not None
         assert paired["node_id"] == "mac-pinned"
 
@@ -174,20 +260,31 @@ class TestJoinCodesAndEnrollment:
         with pytest.raises(FabricError):
             broker.pair(
                 unpinned["code"],
-                {"node_id": "", "manifest": _make_manifest("linux-1")},
+                {
+                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "node_id": "",
+                    "manifest": _make_manifest("linux-1"),
+                },
             )
         # Unpinned code rejects duplicate enrollment via manifest node_id.
         with pytest.raises(FabricError, match="already enrolled"):
-            broker.pair(unpinned["code"], {"manifest": _make_manifest("mac-pinned")})
+            broker.pair(
+                unpinned["code"],
+                {
+                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "manifest": _make_manifest("mac-pinned"),
+                },
+            )
         # Unpinned code falls back to manifest.node_id when payload.node_id is omitted.
         paired2 = broker.pair(
             unpinned["code"],
             {
+                "protocol_version": MESH_PROTOCOL_VERSION,
                 "manifest": _make_manifest(
                     "linux-gpu-1",
                     backend=BackendKind.LINUX_X86SIM,
                     provenance=HardwareProvenance.LINUX_EMULATED,
-                )
+                ),
             },
         )
         assert paired2 is not None
@@ -220,9 +317,18 @@ class TestJoinCodesAndEnrollment:
         monkeypatch.setattr(mesh_mod, "MAX_MESH_NODES", 3)
         c1 = broker.issue_join_code(node_id="node-c")["code"]
         c2 = broker.issue_join_code(node_id="node-d")["code"]
-        assert broker.pair(c1, {"manifest": _make_manifest("node-c")}) is not None
+        assert (
+            broker.pair(
+                c1,
+                {"protocol_version": MESH_PROTOCOL_VERSION, "manifest": _make_manifest("node-c")},
+            )
+            is not None
+        )
         with pytest.raises(FabricError, match="Maximum enrolled mesh nodes"):
-            broker.pair(c2, {"manifest": _make_manifest("node-d")})
+            broker.pair(
+                c2,
+                {"protocol_version": MESH_PROTOCOL_VERSION, "manifest": _make_manifest("node-d")},
+            )
 
 
 class TestPersistenceAndRestartSafety:
@@ -258,7 +364,12 @@ class TestPersistenceAndRestartSafety:
         assert "team-ios" in node_entry["labels"]
         assert isinstance(node_entry["enrolled_at"], str) and node_entry["enrolled_at"]
 
+        # Concurrent second broker on the same home fails closed with broker_locked.
+        with pytest.raises(MeshOperationError, match="already holds"):
+            MeshBroker(tmp_path)
+
         # Restart broker from same home directory: node starts offline until worker polls.
+        broker.close()
         restarted = MeshBroker(tmp_path)
         assert restarted.authenticate_worker(token) == "mac-mini-1"
         assert restarted.authenticate_worker("x" * 43) is None
@@ -274,18 +385,19 @@ class TestPersistenceAndRestartSafety:
         with pytest.raises(FabricError, match="offline"):
             restarted.submit_job({"node_id": "mac-mini-1", "op": "probe"})
 
-        # Worker poll brings node online and restores live manifest.
+        # Worker poll with same established session brings node online and restores live manifest.
         poll_resp = restarted.poll(
             token,
-            {"manifest": _make_manifest("mac-mini-1", labels=["m4-pro"])},
+            _lease_payload(paired, manifest=_make_manifest("mac-mini-1", labels=["m4-pro"])),
         )
-        assert poll_resp == {}
+        assert poll_resp == {"ok": True, "action": "lease"}
         nodes_online = restarted.list_nodes()
         assert nodes_online[0]["online"] is True
         assert nodes_online[0]["last_seen_age_seconds"] is not None
         assert nodes_online[0]["manifest"] is not None
         assert "remote" in nodes_online[0]["labels"]
         assert "team-ios" in nodes_online[0]["labels"]
+        restarted.close()
 
     def test_corrupt_or_symlinked_registry_fails_without_wiping(self, tmp_path: Path) -> None:
         mesh_dir = tmp_path / "mesh"
@@ -337,14 +449,26 @@ class TestPersistenceAndRestartSafety:
 
         monkeypatch.setattr(mesh_mod, "atomic_write_json", _boom)
         with pytest.raises(FabricError, match="Failed to persist") as exc_info:
-            broker.pair(issued["code"], {"manifest": _make_manifest("mac-mini-1")})
+            broker.pair(
+                issued["code"],
+                {
+                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "manifest": _make_manifest("mac-mini-1"),
+                },
+            )
         assert isinstance(exc_info.value.__cause__, OSError)
         # In-memory state is unchanged and join code was NOT consumed.
         assert broker.list_nodes() == []
 
         # Restoring persistence lets the exact same join code succeed!
         monkeypatch.undo()
-        paired = broker.pair(issued["code"], {"manifest": _make_manifest("mac-mini-1")})
+        paired = broker.pair(
+            issued["code"],
+            {
+                "protocol_version": MESH_PROTOCOL_VERSION,
+                "manifest": _make_manifest("mac-mini-1"),
+            },
+        )
         assert paired is not None
         assert len(broker.list_nodes()) == 1
 
@@ -400,32 +524,34 @@ class TestConcurrencyIsolationAndLifecycle:
         caller = threading.Thread(target=_call_mac)
         caller.start()
 
-        leased = broker.poll(mac["key"], {})
+        leased = broker.poll(mac["key"], _lease_payload(mac))
         assert leased is not None and "job_id" in leased
-        mac_jid = leased["job_id"]
         assert leased["job"]["op"] == "screenshot"
 
         # Rogue/other node linux-gpu-1 tries to complete mac-mini-1's job!
-        hijack_resp = broker.poll(
-            linux["key"],
-            {
-                "job_id": mac_jid,
-                "result": {"ok": True, "detail": "hijacked", "png_b64": valid_png},
-            },
-        )
-        assert hijack_resp == {}
+        with pytest.raises(MeshOperationError) as hijack_err:
+            broker.poll(
+                linux["key"],
+                _complete_payload(
+                    linux,
+                    leased,
+                    {"ok": True, "detail": "hijacked", "png_b64": valid_png},
+                ),
+            )
+        assert hijack_err.value.code == "invalid_completion"
         assert caller.is_alive()
         assert mac_result_box == []
 
-        # Legitimate node mac-mini-1 delivers the real result.
+        # Legitimate node mac-mini-1 delivers the real result via separate completion ack.
         ack = broker.poll(
             mac["key"],
-            {
-                "job_id": mac_jid,
-                "result": {"ok": True, "detail": "captured", "png_b64": valid_png},
-            },
+            _complete_payload(
+                mac,
+                leased,
+                {"ok": True, "detail": "captured", "png_b64": valid_png},
+            ),
         )
-        assert ack == {}
+        assert ack is not None and ack["ack"]["accepted"] is True
         caller.join(timeout=3.0)
         assert not caller.is_alive()
         assert mac_err_box == []
@@ -437,33 +563,25 @@ class TestConcurrencyIsolationAndLifecycle:
         # 2. Simultaneous multi-node concurrent jobs (3 per node = 6 concurrent jobs).
         stop_workers = threading.Event()
 
-        def _worker_loop(token: str, tag: str) -> None:
-            pending_reply: dict[str, Any] = {}
+        def _worker_loop(node_info: dict[str, Any], tag: str) -> None:
             while not stop_workers.is_set():
-                resp = broker.poll(token, pending_reply)
-                pending_reply = {}
+                resp = broker.poll(node_info["key"], _lease_payload(node_info))
                 if resp is None:
                     return
                 if "job_id" in resp:
-                    jid = resp["job_id"]
                     op = resp["job"]["op"]
                     if op == "screenshot":
-                        pending_reply = {
-                            "job_id": jid,
-                            "result": {
-                                "ok": True,
-                                "detail": f"{tag}:{op}",
-                                "png_b64": valid_png,
-                            },
+                        res = {
+                            "ok": True,
+                            "detail": f"{tag}:{op}",
+                            "png_b64": valid_png,
                         }
                     else:
-                        pending_reply = {
-                            "job_id": jid,
-                            "result": {"ok": True, "detail": f"{tag}:{op}", "data": {"tag": tag}},
-                        }
+                        res = {"ok": True, "detail": f"{tag}:{op}", "data": {"tag": tag}}
+                    broker.poll(node_info["key"], _complete_payload(node_info, resp, res))
 
-        w_mac = threading.Thread(target=_worker_loop, args=(mac["key"], "mac"), daemon=True)
-        w_lin = threading.Thread(target=_worker_loop, args=(linux["key"], "lin"), daemon=True)
+        w_mac = threading.Thread(target=_worker_loop, args=(mac, "mac"), daemon=True)
+        w_lin = threading.Thread(target=_worker_loop, args=(linux, "lin"), daemon=True)
         w_mac.start()
         w_lin.start()
 
@@ -544,12 +662,27 @@ class TestConcurrencyIsolationAndLifecycle:
         )
         t.start()
 
-        leased = broker.poll(mac["key"], {})
+        leased = broker.poll(mac["key"], _lease_payload(mac))
         assert leased is not None and "job_id" in leased
         bogus_b64 = base64.b64encode(b"not-a-valid-png").decode("ascii")
+        # Malformed PNG completion is rejected (400 invalid_completion) without corrupting the op!
+        with pytest.raises(MeshOperationError) as bad_err:
+            broker.poll(
+                mac["key"],
+                _complete_payload(mac, leased, {"ok": True, "png_b64": bogus_b64}),
+            )
+        assert bad_err.value.http_status == 400
+        assert bad_err.value.code == "invalid_completion"
+        assert t.is_alive()
+
+        # Worker then sends a valid failed completion and unblocks caller cleanly.
         broker.poll(
             mac["key"],
-            {"job_id": leased["job_id"], "result": {"ok": True, "png_b64": bogus_b64}},
+            _complete_payload(
+                mac,
+                leased,
+                {"ok": False, "error": "Driver produced invalid PNG screenshot"},
+            ),
         )
         t.join(timeout=3.0)
         assert not t.is_alive()
@@ -625,7 +758,6 @@ class TestConcurrencyIsolationAndLifecycle:
         assert broker.revoke_node("nonexistent-node") is False
 
         submit_res: list[dict[str, Any]] = []
-        poll_res: list[dict[str, Any] | None] = []
 
         t_submit = threading.Thread(
             target=lambda: submit_res.append(
@@ -634,24 +766,19 @@ class TestConcurrencyIsolationAndLifecycle:
         )
         t_submit.start()
 
-        # Lease the job so the submitter is waiting, then start a second idle long-poll.
-        leased = broker.poll(mac["key"], {})
+        # Lease the job so the submitter is waiting, then revoke while in-flight.
+        leased = broker.poll(mac["key"], _lease_payload(mac))
         assert leased is not None and "job_id" in leased
-
-        t_poll = threading.Thread(target=lambda: poll_res.append(broker.poll(mac["key"], {})))
-        t_poll.start()
-        time.sleep(0.05)
 
         assert broker.revoke_node("mac-mini-1") is True
         t_submit.join(timeout=2.0)
-        t_poll.join(timeout=2.0)
         assert not t_submit.is_alive()
-        assert not t_poll.is_alive()
 
         assert len(submit_res) == 1
         assert submit_res[0]["ok"] is False
-        assert submit_res[0]["error"] == "Node revoked"
-        assert poll_res == [None]
+        assert submit_res[0]["outcome"] == "uncertain"
+        assert "revoked" in submit_res[0]["error"].lower()
+        assert broker.poll(mac["key"], _lease_payload(mac)) is None
         assert broker.authenticate_worker(mac["key"]) is None
         assert broker.list_nodes() == []
 
@@ -674,10 +801,14 @@ class TestConcurrencyIsolationAndLifecycle:
         t_submit = threading.Thread(target=_submit)
         t_submit.start()
 
-        leased = broker.poll(mac["key"], {})
+        leased = broker.poll(mac["key"], _lease_payload(mac))
         assert leased is not None and "job_id" in leased
 
-        t_poll = threading.Thread(target=lambda: poll_out.append(broker.poll(mac["key"], {})))
+        # Start an idle poller on a second enrolled node to confirm close unblocks long-polls.
+        mac2 = _pair_node(broker, "mac-mini-2")
+        t_poll = threading.Thread(
+            target=lambda: poll_out.append(broker.poll(mac2["key"], _lease_payload(mac2)))
+        )
         t_poll.start()
         time.sleep(0.05)
 
@@ -693,7 +824,7 @@ class TestConcurrencyIsolationAndLifecycle:
         assert poll_out == [None]
 
         # Post-close operations fail cleanly.
-        assert broker.poll(mac["key"], {}) is None
+        assert broker.poll(mac["key"], _lease_payload(mac)) is None
         with pytest.raises(FabricError, match="closed"):
             broker.issue_join_code()
         with pytest.raises(FabricError, match="closed"):
@@ -726,7 +857,10 @@ class TestRogueWorkerDefenses:
             provenance=HardwareProvenance.LINUX_EMULATED,
             labels=["local", "Local", "new-tag"],
         )
-        assert broker.poll(linux["key"], {"manifest": spoofed_manifest}) == {}
+        assert broker.poll(linux["key"], _lease_payload(linux, manifest=spoofed_manifest)) == {
+            "ok": True,
+            "action": "lease",
+        }
         nodes = broker.list_nodes()
         assert len(nodes) == 1
         assert nodes[0]["node_id"] == "linux-gpu-1"
@@ -743,7 +877,7 @@ class TestRogueWorkerDefenses:
             provenance=HardwareProvenance.APPLE_HARDWARE,
         )
         with pytest.raises(FabricError, match="cannot switch backend"):
-            broker.poll(linux["key"], {"manifest": bad_backend_manifest})
+            broker.poll(linux["key"], _lease_payload(linux, manifest=bad_backend_manifest))
 
         # Heartbeat trying to escalate provenance to apple-hardware is also rejected!
         bad_prov_manifest = _make_manifest(
@@ -752,7 +886,7 @@ class TestRogueWorkerDefenses:
             provenance=HardwareProvenance.APPLE_HARDWARE,
         )
         with pytest.raises(FabricError, match="cannot switch provenance"):
-            broker.poll(linux["key"], {"manifest": bad_prov_manifest})
+            broker.poll(linux["key"], _lease_payload(linux, manifest=bad_prov_manifest))
 
         # Existing node metadata remains untouched after rejected heartbeats.
         after = broker.list_nodes()[0]

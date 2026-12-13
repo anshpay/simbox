@@ -300,7 +300,21 @@ class TestMeshJobRequest:
         with pytest.raises(FabricError):
             validate_mesh_job_request({"node_id": "mac-1", "op": "probe", "extra_field": 1})
         with pytest.raises(FabricError):
-            validate_mesh_job_request({"protocol_version": 2, "node_id": "mac-1", "op": "probe"})
+            validate_mesh_job_request({"protocol_version": 99, "node_id": "mac-1", "op": "probe"})
+        with pytest.raises(FabricError):
+            validate_mesh_job_request({"protocol_version": 1, "node_id": "mac-1", "op": "probe"})
+        with pytest.raises(FabricError):
+            validate_mesh_job_request(
+                {
+                    "node_id": "mac-1",
+                    "op": "launch_app",
+                    "params": {
+                        "device_name": "dev1",
+                        "bundle_id": "com.example.app",
+                        "args": ["a\x01b"],
+                    },
+                }
+            )
         with pytest.raises(FabricError):
             validate_mesh_job_request({"protocol_version": True, "node_id": "mac-1", "op": "probe"})
         with pytest.raises(FabricError):

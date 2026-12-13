@@ -18,18 +18,23 @@ from simbox.fabric.mesh_protocol import (
     DEFAULT_MESH_JOB_TIMEOUT_SECONDS,
     MAX_MESH_BODY_BYTES,
     MAX_MESH_NODES,
+    MAX_MESH_REQUEST_BYTES,
     MAX_MESH_TIMEOUT_SECONDS,
     MeshJobRequest,
     MeshJobResult,
     MeshNodeRecord,
+    MeshOperationError,
     decode_and_validate_mesh_png,
+    generate_op_id,
     normalize_console_origin,
     normalize_remote_manifest,
     validate_console_origin,
+    validate_enrollment_id,
     validate_join_ttl,
     validate_mesh_job_result,
     validate_mesh_labels,
     validate_mesh_timeout,
+    validate_op_id,
 )
 from simbox.fabric.models import (
     BackendKind,
@@ -57,14 +62,39 @@ from simbox.fabric.protocol import (
 if TYPE_CHECKING:
     import http.client
 
+_CODE_HINTS: dict[str, str] = {
+    "op_id_conflict": (
+        "Do not retry with changed target, operation, or parameters; generate a fresh op_id."
+    ),
+    "enrollment_mismatch": "Refresh mesh node inventory with 'simbox mesh nodes' before retrying.",
+    "node_busy": "The target mesh node is busy; back off and retry with the same op_id.",
+    "node_not_enrolled": "Verify the target mesh node_id is enrolled with 'simbox mesh nodes'.",
+    "node_offline": (
+        "The target mesh worker is offline; retry with the same op_id once it reconnects."
+    ),
+    "broker_restarting": (
+        "The Simbox console is restarting; retry with the same op_id once it returns."
+    ),
+    "wait_timeout": (
+        "Retry with the same op_id to recover the in-flight or completed outcome without "
+        "duplicating execution."
+    ),
+    "journal_unavailable": (
+        "Check console disk space and mesh journal permissions before retrying."
+    ),
+    "stale_lease": "Worker lease was superseded by a newer session.",
+}
+
 _STATUS_HINTS: dict[int, str] = {
     401: "Check the console bearer token (SIMBOX_AUTH_TOKEN) and ensure it matches.",
     403: "Check the console bearer token (SIMBOX_AUTH_TOKEN) and ensure it matches.",
     404: "Verify the target mesh node_id is enrolled and /api/mesh/* endpoints are enabled.",
-    408: "The remote mesh job timed out; increase timeout_seconds or check worker health.",
-    409: "The target mesh node is busy or has a conflicting job; retry shortly.",
+    408: "The remote mesh job timed out; retry with the same op_id or increase timeout_seconds.",
+    409: "The target mesh operation conflicted with existing state; inspect the error code.",
+    429: "The target mesh node is busy; back off and retry shortly.",
     503: "The console or target mesh worker is restarting or offline; check node status.",
-    504: "The remote mesh job timed out; increase timeout_seconds or check worker health.",
+    504: "The remote mesh job timed out; retry with the same op_id to recover the outcome.",
+    507: "Console mesh journal storage is unavailable or full; inspect disk space.",
 }
 
 
@@ -72,7 +102,7 @@ def _validate_auth_token(token: object) -> str:
     if not isinstance(token, str) or not token:
         raise FabricError(
             "Mesh auth_token must be a non-empty ASCII string",
-            hint="Provide the console bearer token via SIMBOX_AUTH_TOKEN or --token.",
+            hint="Provide the console bearer token via SIMBOX_AUTH_TOKEN or --token-env.",
         )
     if has_control_chars(token) or has_surrogates(token):
         raise FabricError(
@@ -87,19 +117,31 @@ def _validate_auth_token(token: object) -> str:
     return token
 
 
-def _extract_error_fields(raw_bytes: bytes) -> tuple[str | None, str | None]:
+def _extract_error_fields(
+    raw_bytes: bytes,
+) -> tuple[str | None, str | None, str | None, str | None, str | None]:
     if not raw_bytes:
-        return None, None
+        return None, None, None, None, None
     try:
         parsed = strict_json_loads(raw_bytes.decode("utf-8"))
     except (UnicodeDecodeError, ValueError, RecursionError):
-        return None, None
+        return None, None, None, None, None
     if not isinstance(parsed, Mapping):
-        return None, None
-    raw_err, raw_hint = parsed.get("error"), parsed.get("hint")
+        return None, None, None, None, None
+    raw_err = parsed.get("error")
+    raw_hint = parsed.get("hint")
+    raw_code = parsed.get("code")
+    raw_op_id = parsed.get("op_id")
+    raw_outcome = parsed.get("outcome")
     err = sanitize_single_line(raw_err, max_len=512) if isinstance(raw_err, str) else ""
     hint = sanitize_single_line(raw_hint, max_len=512) if isinstance(raw_hint, str) else ""
-    return (err or None), (hint or None)
+    code = sanitize_single_line(raw_code, max_len=64) if isinstance(raw_code, str) else ""
+    op_id: str | None = None
+    if isinstance(raw_op_id, str):
+        with contextlib.suppress(FabricError):
+            op_id = validate_op_id(raw_op_id)
+    outcome = sanitize_single_line(raw_outcome, max_len=32) if isinstance(raw_outcome, str) else ""
+    return (err or None), (hint or None), (code or None), op_id, (outcome or None)
 
 
 def _strip_local_labels(labels: Sequence[object]) -> tuple[str, ...]:
@@ -175,6 +217,7 @@ class RemoteMeshClient:
         *,
         payload: Mapping[str, Any] | None = None,
         timeout: float | None = None,
+        op_id: str | None = None,
     ) -> dict[str, Any]:
         import http.client
 
@@ -196,12 +239,23 @@ class RemoteMeshClient:
             headers["X-Simbox-Request"] = "1"
             headers["Origin"] = self._origin
             try:
-                body_bytes = json.dumps(dict(payload or {}), allow_nan=False).encode("utf-8")
+                body_bytes = json.dumps(
+                    dict(payload or {}), separators=(",", ":"), allow_nan=False
+                ).encode("utf-8")
             except (TypeError, ValueError) as exc:
-                raise FabricError(f"Failed to serialize mesh request body: {exc}") from exc
-            if len(body_bytes) > MAX_MESH_BODY_BYTES:
-                raise FabricError(
-                    f"Mesh request body exceeds {MAX_MESH_BODY_BYTES} byte limit",
+                raise MeshOperationError(
+                    f"Failed to serialize mesh request body: {exc}",
+                    code="invalid_request",
+                    http_status=400,
+                    op_id=op_id,
+                ) from exc
+            if len(body_bytes) > MAX_MESH_REQUEST_BYTES:
+                raise MeshOperationError(
+                    f"Mesh request body ({len(body_bytes)} bytes) exceeds "
+                    f"{MAX_MESH_REQUEST_BYTES} byte limit",
+                    code="payload_too_large",
+                    http_status=413,
+                    op_id=op_id,
                     hint="Reduce payload size before dispatching to the remote mesh console.",
                 )
 
@@ -216,7 +270,17 @@ class RemoteMeshClient:
                 resp, max_bytes=MAX_MESH_BODY_BYTES, deadline=deadline, url=url
             )
             status = resp.status
-        except FabricError:
+        except MeshOperationError:
+            raise
+        except FabricError as exc:
+            if op_id is not None:
+                raise MeshOperationError(
+                    exc.message,
+                    code="transport_error",
+                    http_status=503,
+                    op_id=op_id,
+                    hint=exc.hint,
+                ) from exc
             raise
         except (
             EngineInstallError,
@@ -227,9 +291,19 @@ class RemoteMeshClient:
             ValueError,
             RecursionError,
         ) as exc:
-            raise FabricError(
+            raise MeshOperationError(
                 f"Mesh console request {method} {url} failed: {exc}",
-                hint=f"Verify connectivity, TLS, and console availability at {self._origin}.",
+                code="transport_error",
+                http_status=503,
+                op_id=op_id,
+                hint=(
+                    f"Verify connectivity, TLS, and console availability at {self._origin}"
+                    + (
+                        f"; retry with op_id={op_id!r} to recover safely."
+                        if op_id is not None
+                        else "."
+                    )
+                ),
             ) from exc
         finally:
             if conn is not None:
@@ -237,26 +311,42 @@ class RemoteMeshClient:
                     conn.close()
 
         if not (200 <= status < 300):
-            err_msg, err_hint = _extract_error_fields(raw_bytes)
+            err_msg, err_hint, err_code, err_op_id, err_outcome = _extract_error_fields(raw_bytes)
             detail = f": {err_msg}" if err_msg else ""
-            default_hint = _STATUS_HINTS.get(
-                status, f"Verify the Simbox console at {self._origin} is healthy and reachable."
+            resolved_code = err_code or f"http_{status}"
+            default_hint = _CODE_HINTS.get(
+                resolved_code,
+                _STATUS_HINTS.get(
+                    status,
+                    f"Verify the Simbox console at {self._origin} is healthy and reachable.",
+                ),
             )
-            raise FabricError(
+            op_id_mismatched = op_id is not None and err_op_id is not None and err_op_id != op_id
+            raise MeshOperationError(
                 f"Mesh console {method} {path} returned HTTP {status}{detail}",
+                code=resolved_code,
+                http_status=status,
+                op_id=op_id if op_id is not None else err_op_id,
+                outcome=None if op_id_mismatched else err_outcome,
                 hint=err_hint or default_hint,
             )
 
         try:
             parsed = strict_json_loads(raw_bytes.decode("utf-8"))
         except (UnicodeDecodeError, ValueError, RecursionError) as exc:
-            raise FabricError(
+            raise MeshOperationError(
                 f"Mesh console {method} {path} returned invalid JSON: {exc}",
+                code="invalid_response",
+                http_status=502,
+                op_id=op_id,
                 hint=f"Verify {self._origin} is running a compatible Simbox console.",
             ) from exc
         if not isinstance(parsed, dict):
-            raise FabricError(
+            raise MeshOperationError(
                 f"Mesh console {method} {path} returned unexpected JSON payload type",
+                code="invalid_response",
+                http_status=502,
+                op_id=op_id,
                 hint="Expected a JSON object from the Simbox mesh console.",
             )
         return parsed
@@ -321,13 +411,39 @@ class RemoteMeshClient:
         return True
 
     def submit_job(self, request: MeshJobRequest) -> MeshJobResult:
-        """Dispatch a validated :class:`MeshJobRequest` to ``POST /api/mesh/jobs``."""
+        """Dispatch a validated :class:`MeshJobRequest` to ``POST /api/mesh/jobs``.
+
+        Always ensures an ``op_id`` is bound before transmission so every transport error,
+        HTTP error, or timeout preserves ``exc.op_id`` for safe caller recovery.
+        """
         if not isinstance(request, MeshJobRequest):
             raise FabricError(f"request must be a MeshJobRequest, got {type(request).__name__}")
-        http_timeout = min(MAX_MESH_TIMEOUT_SECONDS + 10.0, request.timeout_seconds + 10.0)
-        body = self._request_json(
-            "POST", "/api/mesh/jobs", payload=request.to_dict(), timeout=http_timeout
+        effective_op_id = request.op_id if request.op_id is not None else generate_op_id()
+        bound_request = (
+            request if request.op_id == effective_op_id else request.with_op_id(effective_op_id)
         )
+        http_timeout = min(MAX_MESH_TIMEOUT_SECONDS + 10.0, bound_request.timeout_seconds + 10.0)
+        try:
+            body = self._request_json(
+                "POST",
+                "/api/mesh/jobs",
+                payload=bound_request.to_dict(),
+                timeout=http_timeout,
+                op_id=effective_op_id,
+            )
+        except MeshOperationError as exc:
+            if exc.op_id is None:
+                exc.op_id = effective_op_id
+            raise
+        except FabricError as exc:
+            raise MeshOperationError(
+                exc.message,
+                code="mesh_error",
+                http_status=503,
+                op_id=effective_op_id,
+                hint=exc.hint,
+            ) from exc
+
         raw_result: Mapping[str, Any] = (
             body["result"]
             if body.get("ok") is True
@@ -335,7 +451,56 @@ class RemoteMeshClient:
             and not any(k in body for k in ("detail", "data", "png_b64", "error"))
             else body
         )
-        return validate_mesh_job_result(request.op, raw_result)
+        if not isinstance(raw_result, Mapping):
+            raise MeshOperationError(
+                "Mesh console returned malformed non-object job result",
+                code="invalid_response",
+                http_status=502,
+                op_id=effective_op_id,
+            )
+        raw_result_op_id = raw_result.get("op_id")
+        if raw_result_op_id != effective_op_id:
+            raise MeshOperationError(
+                f"Mesh result op_id mismatch: expected {effective_op_id!r}, "
+                f"got {raw_result_op_id!r}",
+                code="invalid_response",
+                http_status=502,
+                op_id=effective_op_id,
+                hint=(
+                    f"Retry with op_id={effective_op_id!r} to verify the intended operation's "
+                    "outcome."
+                ),
+            )
+        if not isinstance(raw_result.get("ok"), bool):
+            raise MeshOperationError(
+                "Mesh console returned malformed non-boolean 'ok' field in job result",
+                code="invalid_response",
+                http_status=502,
+                op_id=effective_op_id,
+            )
+        try:
+            parsed_res = validate_mesh_job_result(bound_request.op, raw_result)
+        except FabricError as exc:
+            raise MeshOperationError(
+                exc.message,
+                code="invalid_response",
+                http_status=502,
+                op_id=effective_op_id,
+                hint=exc.hint,
+            ) from exc
+        if parsed_res.op_id != effective_op_id:
+            raise MeshOperationError(
+                f"Mesh result op_id mismatch: expected {effective_op_id!r}, "
+                f"got {parsed_res.op_id!r}",
+                code="invalid_response",
+                http_status=502,
+                op_id=effective_op_id,
+                hint=(
+                    f"Retry with op_id={effective_op_id!r} to verify the intended operation's "
+                    "outcome."
+                ),
+            )
+        return parsed_res
 
 
 class RemoteMeshDriver:
@@ -349,6 +514,7 @@ class RemoteMeshDriver:
         backend: BackendKind,
         provenance: HardwareProvenance,
         labels: tuple[str, ...] = (),
+        enrollment_id: str | None = None,
     ) -> None:
         if not isinstance(client, RemoteMeshClient):
             raise FabricError(f"client must be a RemoteMeshClient, got {type(client).__name__}")
@@ -363,6 +529,9 @@ class RemoteMeshDriver:
         self._backend = backend
         self._provenance = provenance
         self._labels = merge_labels(("remote",), _strip_local_labels(labels))
+        self._enrollment_id = (
+            validate_enrollment_id(enrollment_id) if enrollment_id is not None else None
+        )
 
     @property
     def node_id(self) -> str:
@@ -376,6 +545,13 @@ class RemoteMeshDriver:
     def provenance(self) -> HardwareProvenance:
         return self._provenance
 
+    @property
+    def enrollment_id(self) -> str | None:
+        return self._enrollment_id
+
+    def _resolve_op_id(self, op_id: str | None) -> str:
+        return validate_op_id(op_id) if op_id is not None else generate_op_id()
+
     def _to_action_result(
         self,
         res: MeshJobResult,
@@ -383,6 +559,7 @@ class RemoteMeshDriver:
         action: str,
         device: str | None,
         started: float,
+        op_id: str,
         artifacts: tuple[str, ...] = (),
         default_detail: str = "",
         extra_data: Mapping[str, Any] | None = None,
@@ -390,6 +567,12 @@ class RemoteMeshDriver:
         merged_data: dict[str, Any] = dict(res.data)
         if extra_data:
             merged_data.update(extra_data)
+        merged_data["outcome"] = res.outcome
+        merged_data["op_id"] = res.op_id or op_id
+        if res.lease_generation is not None:
+            merged_data["lease_generation"] = res.lease_generation
+        if res.timings_ms is not None:
+            merged_data["timings_ms"] = dict(res.timings_ms)
         if not res.ok and res.error_type:
             merged_data.setdefault("error_type", res.error_type)
         detail = (
@@ -433,6 +616,21 @@ class RemoteMeshDriver:
                         f"{self._client.origin}"
                     ),
                 )
+            if (
+                self._enrollment_id is not None
+                and record.enrollment_id is not None
+                and record.enrollment_id != self._enrollment_id
+            ):
+                return _offline_remote_manifest(
+                    node_id=self._node_id,
+                    backend=self._backend,
+                    provenance=self._provenance,
+                    labels=forced,
+                    warning=(
+                        f"Remote mesh node {self._node_id!r} was re-enrolled under a different "
+                        "enrollment_id"
+                    ),
+                )
             combined = merge_labels(forced, _strip_local_labels(record.labels))
             if not record.online:
                 age = (
@@ -454,7 +652,9 @@ class RemoteMeshDriver:
             probe_res = self._client.submit_job(
                 MeshJobRequest(
                     node_id=self._node_id,
+                    enrollment_id=self._enrollment_id,
                     op="probe",
+                    op_id=generate_op_id(),
                     timeout_seconds=min(DEFAULT_MESH_JOB_TIMEOUT_SECONDS, self._client.timeout),
                 )
             )
@@ -490,11 +690,23 @@ class RemoteMeshDriver:
                 warning=f"Remote mesh probe failed for {self._node_id!r}: {exc}",
             )
 
-    def list_devices(self) -> list[dict[str, Any]]:
-        res = self._client.submit_job(MeshJobRequest(node_id=self._node_id, op="list_devices"))
+    def list_devices(self, *, op_id: str | None = None) -> list[dict[str, Any]]:
+        effective_op_id = self._resolve_op_id(op_id)
+        res = self._client.submit_job(
+            MeshJobRequest(
+                node_id=self._node_id,
+                enrollment_id=self._enrollment_id,
+                op="list_devices",
+                op_id=effective_op_id,
+            )
+        )
         if not res.ok:
-            raise FabricError(
+            raise MeshOperationError(
                 res.error or f"Remote list_devices failed on {self._node_id!r}",
+                code="remote_op_failed",
+                http_status=500,
+                op_id=res.op_id or effective_op_id,
+                outcome=res.outcome,
                 hint="Verify the remote mesh worker is online and healthy.",
             )
         devices = res.data.get("devices")
@@ -505,53 +717,90 @@ class RemoteMeshDriver:
             )
         return [dict(item) for item in devices]
 
-    def ensure_device(self, spec: DeviceSpec, *, dry_run: bool = False) -> DriverActionResult:
+    def ensure_device(
+        self, spec: DeviceSpec, *, dry_run: bool = False, op_id: str | None = None
+    ) -> DriverActionResult:
         if not isinstance(spec, DeviceSpec):
             raise FabricError(f"spec must be a DeviceSpec, got {type(spec).__name__}")
         if not isinstance(dry_run, bool):
             raise FabricError(f"dry_run must be a bool, got {type(dry_run).__name__}")
+        effective_op_id = self._resolve_op_id(op_id)
         started = time.monotonic()
         res = self._client.submit_job(
             MeshJobRequest(
                 node_id=self._node_id,
+                enrollment_id=self._enrollment_id,
                 op="ensure_device",
+                op_id=effective_op_id,
                 params={"spec": spec.to_dict(), "dry_run": dry_run},
             )
         )
         return self._to_action_result(
-            res, action="ensure-device", device=spec.name, started=started
+            res,
+            action="ensure-device",
+            device=spec.name,
+            started=started,
+            op_id=effective_op_id,
         )
 
     def boot_device(
-        self, device_name: str, *, preset: str | None = None, dry_run: bool = False
+        self,
+        device_name: str,
+        *,
+        preset: str | None = None,
+        dry_run: bool = False,
+        op_id: str | None = None,
+        timeout: float = DEFAULT_MESH_JOB_TIMEOUT_SECONDS,
     ) -> DriverActionResult:
         clean_name = validate_driver_device_name(device_name)
         clean_preset = validate_driver_preset(preset) if preset is not None else None
         if not isinstance(dry_run, bool):
             raise FabricError(f"dry_run must be a bool, got {type(dry_run).__name__}")
+        clean_timeout = validate_mesh_timeout(timeout, field_name="timeout")
+        effective_op_id = self._resolve_op_id(op_id)
         started = time.monotonic()
         res = self._client.submit_job(
             MeshJobRequest(
                 node_id=self._node_id,
+                enrollment_id=self._enrollment_id,
                 op="boot_device",
+                op_id=effective_op_id,
                 params={"device_name": clean_name, "preset": clean_preset, "dry_run": dry_run},
+                timeout_seconds=clean_timeout,
             )
         )
-        return self._to_action_result(res, action="boot-device", device=clean_name, started=started)
+        return self._to_action_result(
+            res,
+            action="boot-device",
+            device=clean_name,
+            started=started,
+            op_id=effective_op_id,
+        )
 
-    def stop_device(self, device_name: str, *, dry_run: bool = False) -> DriverActionResult:
+    def stop_device(
+        self, device_name: str, *, dry_run: bool = False, op_id: str | None = None
+    ) -> DriverActionResult:
         clean_name = validate_driver_device_name(device_name)
         if not isinstance(dry_run, bool):
             raise FabricError(f"dry_run must be a bool, got {type(dry_run).__name__}")
+        effective_op_id = self._resolve_op_id(op_id)
         started = time.monotonic()
         res = self._client.submit_job(
             MeshJobRequest(
                 node_id=self._node_id,
+                enrollment_id=self._enrollment_id,
                 op="stop_device",
+                op_id=effective_op_id,
                 params={"device_name": clean_name, "dry_run": dry_run},
             )
         )
-        return self._to_action_result(res, action="stop-device", device=clean_name, started=started)
+        return self._to_action_result(
+            res,
+            action="stop-device",
+            device=clean_name,
+            started=started,
+            op_id=effective_op_id,
+        )
 
     def launch_app(
         self,
@@ -560,33 +809,51 @@ class RemoteMeshDriver:
         *,
         args: tuple[str, ...] = (),
         timeout: float = 60.0,
+        op_id: str | None = None,
     ) -> DriverActionResult:
         clean_name = validate_driver_device_name(device_name)
         clean_bundle = validate_driver_bundle_id(bundle_id)
         clean_args = validate_driver_launch_args(args)
         clean_timeout = validate_mesh_timeout(timeout, field_name="timeout")
+        effective_op_id = self._resolve_op_id(op_id)
         started = time.monotonic()
         res = self._client.submit_job(
             MeshJobRequest(
                 node_id=self._node_id,
+                enrollment_id=self._enrollment_id,
                 op="launch_app",
+                op_id=effective_op_id,
                 params={"device_name": clean_name, "bundle_id": clean_bundle, "args": clean_args},
                 timeout_seconds=clean_timeout,
             )
         )
-        return self._to_action_result(res, action="launch-app", device=clean_name, started=started)
+        return self._to_action_result(
+            res,
+            action="launch-app",
+            device=clean_name,
+            started=started,
+            op_id=effective_op_id,
+        )
 
     def screenshot(
-        self, device_name: str, output_path: Path, *, timeout: float = 30.0
+        self,
+        device_name: str,
+        output_path: Path,
+        *,
+        timeout: float = 30.0,
+        op_id: str | None = None,
     ) -> DriverActionResult:
         clean_name = validate_driver_device_name(device_name)
         clean_out = validate_driver_path(output_path, "output_path")
         clean_timeout = validate_mesh_timeout(timeout, field_name="timeout")
+        effective_op_id = self._resolve_op_id(op_id)
         started = time.monotonic()
         res = self._client.submit_job(
             MeshJobRequest(
                 node_id=self._node_id,
+                enrollment_id=self._enrollment_id,
                 op="screenshot",
+                op_id=effective_op_id,
                 params={"device_name": clean_name},
                 timeout_seconds=clean_timeout,
             )
@@ -597,21 +864,30 @@ class RemoteMeshDriver:
                 action="screenshot",
                 device=clean_name,
                 started=started,
+                op_id=effective_op_id,
                 extra_data={"output_path": str(clean_out)},
             )
         png_bytes = decode_and_validate_mesh_png(res.png_b64)
         try:
             atomic_write_bytes(clean_out, png_bytes)
         except OSError as exc:
-            raise FabricError(
+            raise MeshOperationError(
                 f"Failed to write remote screenshot to {clean_out}: {exc}",
-                hint="Check destination directory permissions and available disk space.",
+                code="local_write_failed",
+                http_status=500,
+                op_id=effective_op_id,
+                outcome="completed",
+                hint=(
+                    f"Fix destination directory permissions/disk space and retry with "
+                    f"op_id={effective_op_id!r} to recover the retained screenshot."
+                ),
             ) from exc
         return self._to_action_result(
             res,
             action="screenshot",
             device=clean_name,
             started=started,
+            op_id=effective_op_id,
             artifacts=(str(clean_out),),
             default_detail=f"Captured remote screenshot to {clean_out}",
             extra_data={"output_path": str(clean_out), "bytes": len(png_bytes)},
