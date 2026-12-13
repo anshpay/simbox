@@ -80,6 +80,7 @@ _MAX_PENDING_OP_PID = (1 << 31) - 1  # signed 32-bit C pid_t max for os.kill()
 _COOL_GUARD_OWNER_PREFIX = "simbox-cool-"
 _COOL_GUARD_TTL_SECONDS = DEFAULT_LEASE_TTL_SECONDS
 _COOL_GUARD_RENEW_INTERVAL_SECONDS = 60.0
+_MAX_COOL_PROBE_RETRIES = 3
 _BACKEND_VALUES: frozenset[str] = frozenset(b.value for b in BackendKind)
 _SAFE_TRANSITION_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}\Z", re.ASCII)
 _UUID_RE = re.compile(
@@ -1478,11 +1479,18 @@ def _probe_live_device(
     ambiguous_names = frozenset(k for k, ids in name_to_ids.items() if len(ids) > 1)
     search_keys = {_normalize_alias_key(t) for t in search_terms}
 
-    # CodeRabbit R3 #1: When a canonical UUID is already known (non-Android), NEVER fall back
-    # to display-name matching against a different UUID row! Keep display-name lookup only for
-    # slots without a resolved UUID.
+    # CodeRabbit R3 #1 & R10 #1:
+    # - When the caller explicitly requests a UUID (direct_uuid is not None, non-Android), match
+    #   and derive live state / inventory confirmation ONLY from that exact requested UUID! Never
+    #   substitute another stored candidate UUID B when caller asked for UUID A.
+    # - When a display-name slot already has stored UUID(s), search only those stored UUIDs so
+    #   display-name reuse never hijacks a different UUID.
     matched: list[tuple[Mapping[str, Any], str | None, str | None, tuple[str, ...]]] = []
-    if search_uuids and backend is not BackendKind.ANDROID:
+    if direct_uuid is not None and backend is not BackendKind.ANDROID:
+        for item in parsed_entries:
+            if item[2] is not None and item[2] == direct_uuid:
+                matched.append(item)
+    elif search_uuids and backend is not BackendKind.ANDROID:
         for item in parsed_entries:
             if item[2] is not None and item[2] in search_uuids:
                 matched.append(item)
@@ -1537,6 +1545,7 @@ def _probe_live_device(
                     reused_name_ids.extend(names)
         fallback_guard = _merge_aliases(
             (device_name,),
+            search_terms,
             preserved_uuids,
             reused_name_ids,
             backend=backend,
@@ -2923,15 +2932,13 @@ def _evaluate_warm_or_acquire_locked(
         > _MAX_ALIASES_PER_SLOT
     )
     slot_has_unresolved_identity = any(s.identity_unresolved for s in matched_slots)
-    # CodeRabbit R9 #5: Never prune candidate UUIDs on an ACTIVE ambiguous lease (with >1 stored
-    # UUID or identity_unresolved=True) during reentrant renewal!
+    # CodeRabbit R9 #5 & R10 #2: Never prune candidate UUIDs on an ACTIVE ambiguous lease (with >1
+    # stored UUID or identity_unresolved=True) across acquire OR warm reservations!
+    active_leased_slots = [slot for slot in matched_slots if slot.is_actively_leased(now=check_now)]
     has_active_ambiguous_lease = clean_backend is not BackendKind.ANDROID and any(
-        slot.is_actively_leased(now=check_now)
-        and (
-            slot.identity_unresolved
-            or len({_extract_uuid(a) for a in slot.all_aliases() if _is_uuid(a)}) > 1
-        )
-        for slot in matched_slots
+        slot.identity_unresolved
+        or len({_extract_uuid(a) for a in slot.all_aliases() if _is_uuid(a)}) > 1
+        for slot in active_leased_slots
     )
     merged_persistent = _merge_aliases(
         persistent_aliases,
@@ -2943,7 +2950,7 @@ def _evaluate_warm_or_acquire_locked(
         backend=clean_backend,
         preserve_primary=primary_key_name,
         exclude_keys=ambiguous_names,
-        preferred_uuid=None if has_active_ambiguous_lease else target_uuid,
+        preferred_uuid=None if has_active_ambiguous_lease else inventory_confirmed_uuid,
         strict_priority_limit=not (defer_priority_error or has_active_ambiguous_lease),
         prune_other_uuids=(
             slot_has_unresolved_identity
@@ -2951,6 +2958,18 @@ def _evaluate_warm_or_acquire_locked(
             and not has_active_ambiguous_lease
         ),
     )
+    # CodeRabbit R10 #2: If an active lease exists and merging could not retain EVERY stored
+    # candidate UUID (e.g. 32 stored UUIDs + device_name = 33), reuse the leased row's stored
+    # aliases verbatim for persistence while merged_guard retains ALL identifiers!
+    leased_identity_would_drop = False
+    if clean_backend is not BackendKind.ANDROID and active_leased_slots:
+        leased_target = active_leased_slots[0]
+        leased_stored_uuids = {_extract_uuid(a) for a in leased_target.all_aliases() if _is_uuid(a)}
+        merged_persistent_uuids = {_extract_uuid(a) for a in merged_persistent if _is_uuid(a)}
+        if not leased_stored_uuids.issubset(merged_persistent_uuids):
+            merged_persistent = leased_target.aliases
+            if not (target_uuid is None and len(matched_slots) > 1):
+                leased_identity_would_drop = True
 
     # 1. Reject if ANY alias-matched slot currently has a live in-flight operation.
     for slot in matched_slots:
@@ -3204,14 +3223,10 @@ def _evaluate_warm_or_acquire_locked(
                     merged_guard,
                 )
 
-        # CodeRabbit R5 #4 & R6 #1: Apply the live-state check to BOTH reentrant renewals AND
-        # new warm-slot grants so a Shutdown/stopped device is never renewed or leased as warm!
-        live_confirms_not_warm = probed_live_state in {"cold", "frozen", "standby"}
-
-        # 4. Same-owner reentrant renewal (only AFTER all matching slots & simlocks passed!).
-        if action == "acquire" and clean_reentrant and renewable_slots and clean_ttl is not None:
-            # CodeRabbit R9 #5: Refuse renewal of an active lease with unresolved identity (or if
-            # renewal would drop any candidate UUID) and leave the existing lease intact!
+        # CodeRabbit R9 #5 & R10 #2: Before EITHER cached renewal (acquire) OR Phase 1/2 warm
+        # dispatch (warm --lease-owner), refuse if an active lease has unresolved identity OR if
+        # continuing would drop any stored candidate UUID (leaving the active lease untouched!).
+        if clean_reentrant and renewable_slots:
             for rslot in renewable_slots:
                 rslot_uuids = (
                     {_extract_uuid(a) for a in rslot.all_aliases() if _is_uuid(a)}
@@ -3223,12 +3238,14 @@ def _evaluate_warm_or_acquire_locked(
                     if clean_backend is not BackendKind.ANDROID
                     else set()
                 )
-                if rslot.identity_unresolved or (
-                    len(rslot_uuids) > 1 and not rslot_uuids.issubset(merged_uuids)
+                if (
+                    rslot.identity_unresolved
+                    or leased_identity_would_drop
+                    or (len(rslot_uuids) > 1 and not rslot_uuids.issubset(merged_uuids))
                 ):
                     warn = sanitize_warning(
-                        f"Refusing to renew ambiguous active lease {rslot.lease_id!r} on "
-                        f"{rslot.slot_id!r} without narrowing its candidate UUIDs."
+                        f"Refusing to {action} ambiguous active lease {rslot.lease_id!r} on "
+                        f"{rslot.slot_id!r} without altering its candidate UUIDs."
                     )
                     return (
                         WarmPoolActionResult(
@@ -3241,9 +3258,9 @@ def _evaluate_warm_or_acquire_locked(
                             previous_state=rslot.state,
                             transition="identity_unresolved",
                             detail=sanitize_detail(
-                                f"Refusing to renew active lease {rslot.lease_id!r} on "
-                                f"{rslot.slot_id!r}: identity is unresolved and renewal must not "
-                                "drop candidate UUIDs; existing lease left intact."
+                                f"Refusing to {action} active lease {rslot.lease_id!r} on "
+                                f"{rslot.slot_id!r}: operation cannot proceed without altering "
+                                "stored candidate UUIDs; existing lease left intact."
                             ),
                             slot=rslot,
                             duration_ms=_duration_ms(started),
@@ -3259,6 +3276,12 @@ def _evaluate_warm_or_acquire_locked(
                         merged_guard,
                     )
 
+        # CodeRabbit R5 #4 & R6 #1: Apply the live-state check to BOTH reentrant renewals AND
+        # new warm-slot grants so a Shutdown/stopped device is never renewed or leased as warm!
+        live_confirms_not_warm = probed_live_state in {"cold", "frozen", "standby"}
+
+        # 4. Same-owner reentrant renewal (only AFTER all matching slots & simlocks passed!).
+        if action == "acquire" and clean_reentrant and renewable_slots and clean_ttl is not None:
             renew_slot = (
                 None
                 if live_confirms_not_warm
@@ -4467,6 +4490,7 @@ def _evaluate_cool_guards_locked(
     ambiguous_names: frozenset[str] = frozenset(),
     extra_live_aliases: tuple[str, ...] = (),
     strict_priority_limit: bool = True,
+    inventory_confirmed_uuid: str | None = None,
 ) -> tuple[WarmPoolActionResult | None, WarmPoolSlot | None, tuple[str, ...], tuple[str, ...]]:
     """Verify warm-pool leases, live pending ops, and simlock leases before cooling."""
     now = datetime.now(UTC)
@@ -4487,7 +4511,7 @@ def _evaluate_cool_guards_locked(
         backend=clean_backend,
         preserve_primary=primary_slot.device_name if primary_slot is not None else clean_name,
         exclude_keys=ambiguous_names,
-        preferred_uuid=target_uuid,
+        preferred_uuid=inventory_confirmed_uuid,
         strict_priority_limit=strict_priority_limit,
     )
     merged_guard = _merge_aliases(
@@ -4629,6 +4653,90 @@ def _evaluate_cool_guards_locked(
     return None, primary_slot, merged_persistent, merged_guard
 
 
+def _compute_cool_abort_fallback_state(
+    probe_live_state: str,
+    previous_state: str,
+    *,
+    slot_changed_since_probe: bool,
+) -> str:
+    """Select the safest slot state when a cooling attempt aborts before dispatch."""
+    # CodeRabbit R8 #9, R9 #8 & R10 #4:
+    # - Confirmed non-running observations ('cold', 'frozen', 'standby') always win over stale
+    #   cached 'warm' state.
+    # - If the row changed after a 'running' probe, preserve the newer committed state instead of
+    #   restoring 'warm' from pre-stop inventory.
+    if probe_live_state in {"cold", "frozen", "standby"}:
+        return probe_live_state
+    if slot_changed_since_probe:
+        return "cold" if previous_state in {"cooling", "warming"} else previous_state
+    if probe_live_state == "running":
+        return "warm"
+    if previous_state in {"cooling", "warming"}:
+        return "cold"
+    return previous_state
+
+
+def _verify_cool_pre_dispatch_state(
+    paths: SimboxPaths,
+    *,
+    backend: BackendKind,
+    device_name: str,
+    driver: Any,
+    final_guard: tuple[str, ...],
+    guarded_android_serials: frozenset[str],
+    heartbeat: _CoolGuardHeartbeat,
+    acquired_guard_leases: Sequence[SimlockLease],
+    initial_guard_deadlines: Mapping[str, datetime],
+) -> tuple[bool, tuple[str, ...]]:
+    """Run final pre-dispatch Android serial & guard-deadline checks immediately before stop."""
+    dispatch_lost = False
+    dispatch_failures: list[str] = []
+
+    if backend is BackendKind.ANDROID and driver is not None:
+        recheck_probe = _probe_live_device(
+            paths,
+            backend,
+            device_name,
+            driver,
+            match_aliases=final_guard,
+        )
+        live_serials_now = {s.lower() for s in recheck_probe.live_ephemeral_aliases}
+        if recheck_probe.probe_error is not None and guarded_android_serials:
+            dispatch_lost = True
+            dispatch_failures.append(
+                sanitize_detail(
+                    "Android serial verification failed before dispatch "
+                    f"({recheck_probe.probe_error})"
+                )
+            )
+        elif not live_serials_now.issubset(guarded_android_serials):
+            unguarded = ", ".join(sorted(live_serials_now - guarded_android_serials))
+            dispatch_lost = True
+            dispatch_failures.append(
+                sanitize_detail(
+                    "Android instance serial changed before dispatch "
+                    f"(unguarded serial: {unguarded})"
+                )
+            )
+
+    hb_lost, hb_failures, hb_deadlines = heartbeat.snapshot_status()
+    effective_deadlines = {**initial_guard_deadlines, **hb_deadlines}
+    dispatch_now = datetime.now(UTC)
+    dispatch_lost = dispatch_lost or hb_lost
+    dispatch_failures.extend(hb_failures)
+    for initial_lease in acquired_guard_leases:
+        res_slug = initial_lease.resource
+        res_deadline = effective_deadlines.get(res_slug)
+        if res_deadline is not None and dispatch_now >= res_deadline:
+            dispatch_lost = True
+            dispatch_failures.append(
+                sanitize_detail(
+                    f"{res_slug}: cooling guard deadline passed immediately before dispatch"
+                )
+            )
+    return dispatch_lost, tuple(dispatch_failures)
+
+
 def cool_pool_device(
     paths: SimboxPaths,
     *,
@@ -4760,409 +4868,473 @@ def cool_pool_device(
                     },
                 )
 
-    # Probe live inventory OUTSIDE lock before reserving/cooling so UDID/name aliases cannot
-    # bypass warm-pool or simlock lease protection, and untracked mac-native devices are never
-    # fabricated as "warm" without live verification (CodeRabbit 1240).
-    probe = _probe_live_device(
-        clean_paths,
-        clean_backend,
-        clean_name,
-        resolved_driver,
-        match_aliases=known_guard,
-    )
-    combined_persistent = _merge_aliases(
-        probe.persistent_aliases,
-        backend=clean_backend,
-        preserve_primary=clean_name,
-    )
-    combined_guard = _merge_aliases(
-        probe.guard_aliases,
-        known_guard,
-        backend=clean_backend,
-        preserve_primary=clean_name,
-        max_items=None,
-    )
-
-    # Phase 1: Re-verify all guards with live aliases, acquire built-in simlock cool guard
-    # lease(s) with background renewal so concurrent simlock grants cannot race with stopping
-    # (CodeRabbit 3089 & R3 #4/#5), and persist pending_op="cooling".
+    # Phase 1: Bounded probe + reservation retry loop.
+    # Probe live inventory OUTSIDE lock before reserving/cooling so UDID/name aliases and live
+    # Android emulator serials cannot bypass warm-pool or simlock lease protection (CodeRabbit
+    # 1240, 3089, R3 #4/#5, R10 #3/#4). If the matching slot's revision changed during the
+    # unlocked probe (e.g. a replacement Android emulator started on a new serial, or a lease
+    # round trip / stop occurred), retry probing and lease admission BEFORE guarding or saving!
     my_op_id = f"wpop-{secrets.token_hex(8)}"
     my_pid = os.getpid()
     my_host = socket.gethostname()
     guard_owner = f"{_COOL_GUARD_OWNER_PREFIX}{my_op_id}"
     acquired_guard_resources: list[str] = []
+    acquired_guard_leases: list[SimlockLease] = []
+    initial_guard_deadlines: dict[str, datetime] = {}
+    guard_ttl = _COOL_GUARD_TTL_SECONDS
     heartbeat: _CoolGuardHeartbeat | None = None
     reserved = False
-    target_device_name: str
-    target_slot_id: str
-    previous_state: str
+    target_device_name: str = clean_name
+    target_slot_id: str = canonical_slot_id(clean_backend, clean_name)
+    previous_state: str = "cold"
+    dispatch_device_name: str = clean_name
+    final_guard: tuple[str, ...] = known_guard
+    slot_changed_since_probe = False
+    probe: _LiveDeviceProbe | None = None
 
     try:
-        with warm_pool_lock(clean_paths):
-            snapshot = _load_snapshot_locked(clean_paths)
-            matched_pre = _find_matching_slots(
-                snapshot,
+        for probe_attempt in range(_MAX_COOL_PROBE_RETRIES + 1):
+            probe = _probe_live_device(
+                clean_paths,
                 clean_backend,
-                combined_guard,
-                target_uuid=probe.canonical_uuid,
+                clean_name,
+                resolved_driver,
+                match_aliases=known_guard,
             )
-            # Astra P1 #6: Fail closed if list_devices() failed while active leases exist!
-            probe_refusal = _fail_closed_on_probe_error(
-                clean_paths,
-                snapshot,
-                action="cool",
-                clean_name=clean_name,
-                clean_backend=clean_backend,
-                owner=None,
-                existing=matched_pre[0] if matched_pre else None,
-                probe_error=probe.probe_error,
-                now=datetime.now(UTC),
-                started=started,
+            combined_persistent = _merge_aliases(
+                probe.persistent_aliases,
+                backend=clean_backend,
+                preserve_primary=clean_name,
+                preferred_uuid=probe.inventory_confirmed_uuid,
+                strict_priority_limit=False,
             )
-            if probe_refusal is not None:
-                return probe_refusal
+            combined_guard = _merge_aliases(
+                probe.guard_aliases,
+                known_guard,
+                backend=clean_backend,
+                preserve_primary=clean_name,
+                max_items=None,
+            )
 
-            refusal, existing_slot, final_persistent, final_guard = _evaluate_cool_guards_locked(
-                clean_paths,
-                snapshot,
-                clean_name=clean_name,
-                clean_backend=clean_backend,
-                persistent_aliases=combined_persistent,
-                guard_aliases=combined_guard,
-                target_uuid=probe.canonical_uuid,
-                started=started,
-                ambiguous_names=probe.ambiguous_names,
-                extra_live_aliases=probe.live_ephemeral_aliases,
-            )
-            if refusal is not None:
-                return refusal
+            with warm_pool_lock(clean_paths):
+                snapshot = _load_snapshot_locked(clean_paths)
+                matched_pre = _find_matching_slots(
+                    snapshot,
+                    clean_backend,
+                    combined_guard,
+                    target_uuid=probe.canonical_uuid,
+                )
+                # Astra P1 #6: Fail closed if list_devices() failed while active leases exist!
+                probe_refusal = _fail_closed_on_probe_error(
+                    clean_paths,
+                    snapshot,
+                    action="cool",
+                    clean_name=clean_name,
+                    clean_backend=clean_backend,
+                    owner=None,
+                    existing=matched_pre[0] if matched_pre else None,
+                    probe_error=probe.probe_error,
+                    now=datetime.now(UTC),
+                    started=started,
+                )
+                if probe_refusal is not None:
+                    return probe_refusal
 
-            target_device_name = (
-                existing_slot.device_name if existing_slot is not None else clean_name
-            )
-            target_slot_id = (
-                existing_slot.slot_id
-                if existing_slot is not None
-                else canonical_slot_id(clean_backend, target_device_name)
-            )
-            previous_state = existing_slot.state if existing_slot is not None else "cold"
-
-            # Untracked mac-native device with allow_stop=False (CodeRabbit 1240).
-            if selected_op == "keep_warm":
-                if existing_slot is not None:
-                    kept_state = (
-                        existing_slot.state if existing_slot.state in {"warm", "cold"} else "cold"
+                refusal, existing_slot, final_persistent, final_guard = (
+                    _evaluate_cool_guards_locked(
+                        clean_paths,
+                        snapshot,
+                        clean_name=clean_name,
+                        clean_backend=clean_backend,
+                        persistent_aliases=combined_persistent,
+                        guard_aliases=combined_guard,
+                        target_uuid=probe.canonical_uuid,
+                        started=started,
+                        ambiguous_names=probe.ambiguous_names,
+                        extra_live_aliases=probe.live_ephemeral_aliases,
+                        inventory_confirmed_uuid=probe.inventory_confirmed_uuid,
                     )
+                )
+                if refusal is not None:
+                    return refusal
+
+                target_device_name = (
+                    existing_slot.device_name if existing_slot is not None else clean_name
+                )
+                target_slot_id = (
+                    existing_slot.slot_id
+                    if existing_slot is not None
+                    else canonical_slot_id(clean_backend, target_device_name)
+                )
+                previous_state = existing_slot.state if existing_slot is not None else "cold"
+
+                # CodeRabbit R10 #3: Do NOT guard a stale serial or reserve cooling when the slot
+                # changed during our unlocked probe! Retry inventory & admission on the newer
+                # revision; fail closed if the slot keeps mutating past the retry bound.
+                slot_changed_since_probe = existing_slot is not None and (
+                    baseline_revisions.get(existing_slot.slot_id) != existing_slot.revision
+                )
+                if slot_changed_since_probe:
+                    if probe_attempt < _MAX_COOL_PROBE_RETRIES:
+                        baseline_revisions = {
+                            s.slot_id: s.revision
+                            for s in snapshot.slots
+                            if s.backend is clean_backend
+                        }
+                        known_guard = final_guard
+                        continue
+                    warn = sanitize_warning(
+                        f"Refusing to cool {target_device_name!r}: slot {target_slot_id!r} "
+                        "changed concurrently during live inventory probing."
+                    )
+                    return WarmPoolActionResult(
+                        ok=False,
+                        action="cool",
+                        slot_id=target_slot_id,
+                        device_name=target_device_name,
+                        backend=clean_backend,
+                        state=previous_state,
+                        previous_state=previous_state,
+                        transition="slot_changed",
+                        detail=sanitize_detail(
+                            f"Refusing to cool {target_device_name!r}: slot {target_slot_id!r} "
+                            "changed concurrently across inventory probes; retry after concurrent "
+                            "operations settle."
+                        ),
+                        slot=existing_slot,
+                        duration_ms=_duration_ms(started),
+                        warnings=(warn,),
+                        data={
+                            "slot_changed": True,
+                            "dispatched": False,
+                            "dry_run": clean_dry_run,
+                        },
+                    )
+
+                # Untracked mac-native device with allow_stop=False (CodeRabbit 1240).
+                if selected_op == "keep_warm":
+                    if existing_slot is not None:
+                        kept_state = (
+                            existing_slot.state
+                            if existing_slot.state in {"warm", "cold"}
+                            else "cold"
+                        )
+                        return WarmPoolActionResult(
+                            ok=True,
+                            action="cool",
+                            slot_id=target_slot_id,
+                            device_name=target_device_name,
+                            backend=clean_backend,
+                            state=kept_state,
+                            previous_state=existing_slot.state,
+                            transition="dry_run" if clean_dry_run else "noop",
+                            detail=(
+                                f"Keeping mac-native simulator {target_device_name!r} pre-booted "
+                                "warm (pass allow_stop=True to shut down)."
+                                if kept_state == "warm"
+                                else (
+                                    f"mac-native simulator {target_device_name!r} is already "
+                                    f"{kept_state}; no stop requested."
+                                )
+                            ),
+                            slot=existing_slot,
+                            duration_ms=_duration_ms(started),
+                            data={
+                                "kept_warm": kept_state == "warm",
+                                "allow_stop": False,
+                                "dry_run": clean_dry_run,
+                            },
+                        )
+                    if probe.live_state == "running":
+                        verified_slot = WarmPoolSlot(
+                            slot_id=target_slot_id,
+                            device_name=target_device_name,
+                            backend=clean_backend,
+                            state="warm",
+                            revision=1,
+                            aliases=final_persistent,
+                            updated_at=utc_now_iso(),
+                        )
+                        if not clean_dry_run:
+                            _save_snapshot_locked(
+                                clean_paths, _upsert_slot(snapshot, verified_slot)
+                            )
+                        return WarmPoolActionResult(
+                            ok=True,
+                            action="cool",
+                            slot_id=target_slot_id,
+                            device_name=target_device_name,
+                            backend=clean_backend,
+                            state="warm",
+                            previous_state="warm",
+                            transition="dry_run" if clean_dry_run else "noop",
+                            detail=(
+                                f"Verified mac-native simulator {target_device_name!r} is "
+                                "running and kept it warm (pass allow_stop=True to shut down)."
+                            ),
+                            slot=verified_slot,
+                            duration_ms=_duration_ms(started),
+                            data={
+                                "kept_warm": True,
+                                "allow_stop": False,
+                                "dry_run": clean_dry_run,
+                            },
+                        )
                     return WarmPoolActionResult(
                         ok=True,
                         action="cool",
                         slot_id=target_slot_id,
                         device_name=target_device_name,
                         backend=clean_backend,
-                        state=kept_state,
-                        previous_state=existing_slot.state,
+                        state="cold",
+                        previous_state="cold",
                         transition="dry_run" if clean_dry_run else "noop",
                         detail=(
-                            f"Keeping mac-native simulator {target_device_name!r} pre-booted warm "
-                            "(pass allow_stop=True to shut down)."
-                            if kept_state == "warm"
-                            else (
-                                f"mac-native simulator {target_device_name!r} is already "
-                                f"{kept_state}; no stop requested."
-                            )
+                            f"Untracked mac-native simulator {target_device_name!r} is not "
+                            "verified running; no-op without recording a warm slot."
+                        ),
+                        slot=None,
+                        duration_ms=_duration_ms(started),
+                        data={
+                            "kept_warm": False,
+                            "allow_stop": False,
+                            "live_state": probe.live_state,
+                            "dry_run": clean_dry_run,
+                        },
+                    )
+
+                # CodeRabbit R3 #7: Reject missing drivers BEFORE returning a dry-run prediction!
+                if selected_op == "missing_driver" or resolved_driver is None:
+                    warn = sanitize_warning(
+                        f"No driver registered for backend {clean_backend.value!r}."
+                    )
+                    return WarmPoolActionResult(
+                        ok=False,
+                        action="cool",
+                        slot_id=target_slot_id,
+                        device_name=target_device_name,
+                        backend=clean_backend,
+                        state=previous_state,
+                        previous_state=previous_state,
+                        transition="unsupported",
+                        detail=(
+                            f"Cannot cool {target_device_name!r}: no driver available for backend "
+                            f"{clean_backend.value!r}."
+                        ),
+                        slot=existing_slot,
+                        duration_ms=_duration_ms(started),
+                        warnings=(warn,),
+                        data={"missing_driver": clean_backend.value, "dry_run": clean_dry_run},
+                    )
+
+                # CodeRabbit R4 #2 & R5 #1: Bind cooling dispatch to the exact verified device
+                # (canonical UUID for mac-native, including stored UUID on probe failure; refuse on
+                # missing unique UUID during probe failure or name reassignment on non-UUID).
+                dispatch_device_name, dispatch_refusal = _resolve_dispatch_device_target(
+                    clean_backend,
+                    clean_name,
+                    probe,
+                    existing_slot=existing_slot,
+                )
+                if dispatch_refusal is not None:
+                    warn = sanitize_warning(dispatch_refusal)
+                    return WarmPoolActionResult(
+                        ok=False,
+                        action="cool",
+                        slot_id=target_slot_id,
+                        device_name=target_device_name,
+                        backend=clean_backend,
+                        state=previous_state,
+                        previous_state=previous_state,
+                        transition="name_mismatch",
+                        detail=sanitize_detail(dispatch_refusal),
+                        slot=existing_slot,
+                        duration_ms=_duration_ms(started),
+                        warnings=(warn,),
+                        data={
+                            "canonical_uuid": probe.raw_canonical_uuid,
+                            "dry_run": clean_dry_run,
+                        },
+                    )
+
+                # CodeRabbit R5 #5: Verify storage key does not overwrite a different UUID's row!
+                (
+                    target_device_name,
+                    target_slot_id,
+                    storage_redirected,
+                    storage_conflict,
+                ) = _resolve_storage_slot_key(
+                    snapshot,
+                    backend=clean_backend,
+                    clean_name=clean_name,
+                    existing_slot=existing_slot,
+                    target_uuid=probe.canonical_uuid,
+                    raw_target_uuid=probe.raw_canonical_uuid,
+                )
+                if storage_conflict is not None:
+                    warn = sanitize_warning(storage_conflict)
+                    return WarmPoolActionResult(
+                        ok=False,
+                        action="cool",
+                        slot_id=target_slot_id,
+                        device_name=target_device_name,
+                        backend=clean_backend,
+                        state=previous_state,
+                        previous_state=previous_state,
+                        transition="slot_conflict",
+                        detail=sanitize_detail(storage_conflict),
+                        slot=existing_slot,
+                        duration_ms=_duration_ms(started),
+                        warnings=(warn,),
+                        data={
+                            "canonical_uuid": probe.raw_canonical_uuid,
+                            "dry_run": clean_dry_run,
+                        },
+                    )
+                if storage_redirected:
+                    final_persistent = _merge_aliases(
+                        (target_device_name,),
+                        (
+                            a
+                            for a in final_persistent
+                            if _normalize_alias_key(a) != _normalize_alias_key(clean_name)
+                        ),
+                        backend=clean_backend,
+                        preserve_primary=target_device_name,
+                    )
+
+                if clean_dry_run:
+                    return WarmPoolActionResult(
+                        ok=True,
+                        action="cool",
+                        slot_id=target_slot_id,
+                        device_name=target_device_name,
+                        backend=clean_backend,
+                        state=predicted_state,
+                        previous_state=previous_state,
+                        transition="dry_run",
+                        detail=(
+                            f"Dry-run: would cool {clean_backend.value} device "
+                            f"{target_device_name!r}"
                         ),
                         slot=existing_slot,
                         duration_ms=_duration_ms(started),
                         data={
-                            "kept_warm": kept_state == "warm",
-                            "allow_stop": False,
-                            "dry_run": clean_dry_run,
+                            "dry_run": True,
+                            "allow_stop": clean_allow_stop,
+                            "selected_op": selected_op,
+                            "dispatch_device": dispatch_device_name,
                         },
                     )
-                if probe.live_state == "running":
-                    verified_slot = WarmPoolSlot(
-                        slot_id=target_slot_id,
-                        device_name=target_device_name,
-                        backend=clean_backend,
-                        state="warm",
-                        revision=1,
-                        aliases=final_persistent,
-                        updated_at=utc_now_iso(),
+
+                # CodeRabbit 3089 + R3 #4 & #5 + R4 #3: Acquire process-scoped built-in simlock
+                # guard lease(s) across ALL live identifiers (including shared display names and
+                # live Android serials) BEFORE releasing warm_pool_lock!
+                exclude_reassigned_name = storage_redirected or (
+                    probe.name_reassigned_to_other_uuid
+                    and probe.raw_canonical_uuid is not None
+                    and dispatch_device_name == probe.raw_canonical_uuid
+                )
+                guard_source = (
+                    tuple(
+                        a
+                        for a in final_guard
+                        if _normalize_alias_key(a) != _normalize_alias_key(clean_name)
                     )
-                    if not clean_dry_run:
-                        _save_snapshot_locked(clean_paths, _upsert_slot(snapshot, verified_slot))
+                    if exclude_reassigned_name
+                    else final_guard
+                )
+                guard_resources = _cool_guard_slug_resources(
+                    guard_source,
+                    backend=clean_backend,
+                    extra_live_aliases=probe.live_ephemeral_aliases,
+                )
+                acquired_guard_leases = []
+                initial_guard_deadlines = {}
+                try:
+                    for res_slug in guard_resources:
+                        lease = acquire_simlock_lease(
+                            clean_paths,
+                            res_slug,
+                            owner=guard_owner,
+                            ttl_seconds=guard_ttl,
+                            reentrant=True,
+                            process_scoped=True,
+                            prefer_builtin=True,
+                        )
+                        acquired_guard_resources.append(res_slug)
+                        acquired_guard_leases.append(lease)
+                        parsed_exp = _parse_iso_utc(lease.expires_at)
+                        if parsed_exp is not None:
+                            initial_guard_deadlines[res_slug] = parsed_exp
+                except (SimboxError, OSError) as exc:
+                    _release_cool_simlock_guards(clean_paths, acquired_guard_resources, guard_owner)
+                    acquired_guard_resources.clear()
+                    warn = sanitize_warning(
+                        f"Refusing to cool {target_device_name!r}: simlock guard rejected ({exc})."
+                    )
                     return WarmPoolActionResult(
-                        ok=True,
+                        ok=False,
                         action="cool",
                         slot_id=target_slot_id,
                         device_name=target_device_name,
                         backend=clean_backend,
-                        state="warm",
-                        previous_state="warm",
-                        transition="dry_run" if clean_dry_run else "noop",
-                        detail=(
-                            f"Verified mac-native simulator {target_device_name!r} is running and "
-                            "kept it warm (pass allow_stop=True to shut down)."
+                        state="leased",
+                        previous_state=previous_state,
+                        transition="refused_simlock",
+                        detail=sanitize_detail(
+                            f"Refusing to cool {target_device_name!r}: device is leased in "
+                            f"simlock ({exc})."
                         ),
-                        slot=verified_slot,
+                        slot=existing_slot,
                         duration_ms=_duration_ms(started),
-                        data={
-                            "kept_warm": True,
-                            "allow_stop": False,
-                            "dry_run": clean_dry_run,
-                        },
+                        warnings=(warn,),
+                        data={"error_type": type(exc).__name__},
                     )
-                return WarmPoolActionResult(
-                    ok=True,
-                    action="cool",
+
+                pending_slot = WarmPoolSlot(
                     slot_id=target_slot_id,
                     device_name=target_device_name,
                     backend=clean_backend,
-                    state="cold",
-                    previous_state="cold",
-                    transition="dry_run" if clean_dry_run else "noop",
-                    detail=(
-                        f"Untracked mac-native simulator {target_device_name!r} is not verified "
-                        "running; no-op without recording a warm slot."
+                    preset=existing_slot.preset if existing_slot is not None else None,
+                    state="cooling",
+                    lease_owner=None,
+                    lease_id=None,
+                    lease_expires_at=None,
+                    pending_op="cooling",
+                    pending_op_id=my_op_id,
+                    pending_op_pid=my_pid,
+                    pending_op_host=my_host,
+                    revision=(existing_slot.revision + 1) if existing_slot is not None else 1,
+                    lease_generation=(
+                        existing_slot.lease_generation if existing_slot is not None else 0
                     ),
-                    slot=None,
-                    duration_ms=_duration_ms(started),
-                    data={
-                        "kept_warm": False,
-                        "allow_stop": False,
-                        "live_state": probe.live_state,
-                        "dry_run": clean_dry_run,
-                    },
-                )
-
-            # CodeRabbit R3 #7: Reject missing drivers BEFORE returning a dry-run prediction!
-            if selected_op == "missing_driver" or resolved_driver is None:
-                warn = sanitize_warning(
-                    f"No driver registered for backend {clean_backend.value!r}."
-                )
-                return WarmPoolActionResult(
-                    ok=False,
-                    action="cool",
-                    slot_id=target_slot_id,
-                    device_name=target_device_name,
-                    backend=clean_backend,
-                    state=previous_state,
-                    previous_state=previous_state,
-                    transition="unsupported",
-                    detail=(
-                        f"Cannot cool {target_device_name!r}: no driver available for backend "
-                        f"{clean_backend.value!r}."
+                    aliases=final_persistent,
+                    identity_unresolved=(
+                        existing_slot.identity_unresolved
+                        if existing_slot is not None and probe.inventory_confirmed_uuid is None
+                        else False
                     ),
-                    slot=existing_slot,
-                    duration_ms=_duration_ms(started),
-                    warnings=(warn,),
-                    data={"missing_driver": clean_backend.value, "dry_run": clean_dry_run},
+                    updated_at=utc_now_iso(),
+                    last_error=None,
                 )
+                _register_local_op(my_op_id)
+                reserved = True
+                _save_snapshot_locked(clean_paths, _upsert_slot(snapshot, pending_slot))
+                break
 
-            # CodeRabbit R4 #2 & R5 #1: Bind cooling dispatch to the exact verified device
-            # (canonical UUID for mac-native, including stored UUID on probe failure; refuse on
-            # missing unique UUID during probe failure or name reassignment on non-UUID backends).
-            dispatch_device_name, dispatch_refusal = _resolve_dispatch_device_target(
-                clean_backend,
-                clean_name,
-                probe,
-                existing_slot=existing_slot,
-            )
-            if dispatch_refusal is not None:
-                warn = sanitize_warning(dispatch_refusal)
-                return WarmPoolActionResult(
-                    ok=False,
-                    action="cool",
-                    slot_id=target_slot_id,
-                    device_name=target_device_name,
-                    backend=clean_backend,
-                    state=previous_state,
-                    previous_state=previous_state,
-                    transition="name_mismatch",
-                    detail=sanitize_detail(dispatch_refusal),
-                    slot=existing_slot,
-                    duration_ms=_duration_ms(started),
-                    warnings=(warn,),
-                    data={"canonical_uuid": probe.raw_canonical_uuid, "dry_run": clean_dry_run},
-                )
-
-            # CodeRabbit R5 #5: Verify storage key does not overwrite a different UUID's row!
-            (
-                target_device_name,
-                target_slot_id,
-                storage_redirected,
-                storage_conflict,
-            ) = _resolve_storage_slot_key(
-                snapshot,
-                backend=clean_backend,
-                clean_name=clean_name,
-                existing_slot=existing_slot,
-                target_uuid=probe.canonical_uuid,
-                raw_target_uuid=probe.raw_canonical_uuid,
-            )
-            if storage_conflict is not None:
-                warn = sanitize_warning(storage_conflict)
-                return WarmPoolActionResult(
-                    ok=False,
-                    action="cool",
-                    slot_id=target_slot_id,
-                    device_name=target_device_name,
-                    backend=clean_backend,
-                    state=previous_state,
-                    previous_state=previous_state,
-                    transition="slot_conflict",
-                    detail=sanitize_detail(storage_conflict),
-                    slot=existing_slot,
-                    duration_ms=_duration_ms(started),
-                    warnings=(warn,),
-                    data={"canonical_uuid": probe.raw_canonical_uuid, "dry_run": clean_dry_run},
-                )
-            if storage_redirected:
-                final_persistent = _merge_aliases(
-                    (target_device_name,),
-                    (
-                        a
-                        for a in final_persistent
-                        if _normalize_alias_key(a) != _normalize_alias_key(clean_name)
-                    ),
-                    backend=clean_backend,
-                    preserve_primary=target_device_name,
-                )
-
-            if clean_dry_run:
-                return WarmPoolActionResult(
-                    ok=True,
-                    action="cool",
-                    slot_id=target_slot_id,
-                    device_name=target_device_name,
-                    backend=clean_backend,
-                    state=predicted_state,
-                    previous_state=previous_state,
-                    transition="dry_run",
-                    detail=(
-                        f"Dry-run: would cool {clean_backend.value} device {target_device_name!r}"
-                    ),
-                    slot=existing_slot,
-                    duration_ms=_duration_ms(started),
-                    data={
-                        "dry_run": True,
-                        "allow_stop": clean_allow_stop,
-                        "selected_op": selected_op,
-                        "dispatch_device": dispatch_device_name,
-                    },
-                )
-
-            # CodeRabbit 3089 + R3 #4 & #5 + R4 #3: Acquire process-scoped built-in simlock guard
-            # lease(s) across ALL live identifiers (including shared display names and live Android
-            # serials) BEFORE releasing warm_pool_lock, keep them renewed via _CoolGuardHeartbeat,
-            # and verify unbroken guard ownership before dispatch and in Phase 3!
-            exclude_reassigned_name = storage_redirected or (
-                probe.name_reassigned_to_other_uuid
-                and probe.raw_canonical_uuid is not None
-                and dispatch_device_name == probe.raw_canonical_uuid
-            )
-            guard_source = (
-                tuple(
-                    a
-                    for a in final_guard
-                    if _normalize_alias_key(a) != _normalize_alias_key(clean_name)
-                )
-                if exclude_reassigned_name
-                else final_guard
-            )
-            guard_resources = _cool_guard_slug_resources(
-                guard_source,
-                backend=clean_backend,
-                extra_live_aliases=probe.live_ephemeral_aliases,
-            )
-            guard_ttl = _COOL_GUARD_TTL_SECONDS
-            acquired_guard_leases: list[SimlockLease] = []
-            initial_guard_deadlines: dict[str, datetime] = {}
-            try:
-                for res_slug in guard_resources:
-                    lease = acquire_simlock_lease(
-                        clean_paths,
-                        res_slug,
-                        owner=guard_owner,
-                        ttl_seconds=guard_ttl,
-                        reentrant=True,
-                        process_scoped=True,
-                        prefer_builtin=True,
-                    )
-                    acquired_guard_resources.append(res_slug)
-                    acquired_guard_leases.append(lease)
-                    parsed_exp = _parse_iso_utc(lease.expires_at)
-                    if parsed_exp is not None:
-                        initial_guard_deadlines[res_slug] = parsed_exp
-            except (SimboxError, OSError) as exc:
-                _release_cool_simlock_guards(clean_paths, acquired_guard_resources, guard_owner)
-                acquired_guard_resources.clear()
-                warn = sanitize_warning(
-                    f"Refusing to cool {target_device_name!r}: simlock guard rejected ({exc})."
-                )
-                return WarmPoolActionResult(
-                    ok=False,
-                    action="cool",
-                    slot_id=target_slot_id,
-                    device_name=target_device_name,
-                    backend=clean_backend,
-                    state="leased",
-                    previous_state=previous_state,
-                    transition="refused_simlock",
-                    detail=sanitize_detail(
-                        f"Refusing to cool {target_device_name!r}: device is leased in simlock "
-                        f"({exc})."
-                    ),
-                    slot=existing_slot,
-                    duration_ms=_duration_ms(started),
-                    warnings=(warn,),
-                    data={"error_type": type(exc).__name__},
-                )
-
-            slot_changed_since_probe = existing_slot is not None and (
-                baseline_revisions.get(existing_slot.slot_id) != existing_slot.revision
-            )
-            pending_slot = WarmPoolSlot(
-                slot_id=target_slot_id,
-                device_name=target_device_name,
-                backend=clean_backend,
-                preset=existing_slot.preset if existing_slot is not None else None,
-                state="cooling",
-                lease_owner=None,
-                lease_id=None,
-                lease_expires_at=None,
-                pending_op="cooling",
-                pending_op_id=my_op_id,
-                pending_op_pid=my_pid,
-                pending_op_host=my_host,
-                revision=(existing_slot.revision + 1) if existing_slot is not None else 1,
-                lease_generation=existing_slot.lease_generation if existing_slot is not None else 0,
-                aliases=final_persistent,
-                identity_unresolved=(
-                    existing_slot.identity_unresolved
-                    if existing_slot is not None and probe.inventory_confirmed_uuid is None
-                    else False
-                ),
-                updated_at=utc_now_iso(),
-                last_error=None,
-            )
-            _register_local_op(my_op_id)
-            reserved = True
-            _save_snapshot_locked(clean_paths, _upsert_slot(snapshot, pending_slot))
-
-        # CodeRabbit R8 #9 & R9 #8: Bind probe.live_state to the row's pre-probe revision! If
-        # another operation committed a newer state (e.g. Cool B stopped it -> 'cold') after our
-        # probe read 'running', preserve the newer committed state instead of restoring 'warm'!
-        if slot_changed_since_probe:
-            fallback_prev = "cold" if previous_state in {"cooling", "warming"} else previous_state
-        elif probe.live_state == "running":
-            fallback_prev = "warm"
-        elif probe.live_state in {"cold", "frozen", "standby"}:
-            fallback_prev = probe.live_state
-        elif previous_state in {"cooling", "warming"}:
-            fallback_prev = "cold"
-        else:
-            fallback_prev = previous_state
+        if probe is None:
+            raise FabricError(f"Internal error: cooling probe did not complete for {clean_name!r}")
+        guarded_android_serials = (
+            frozenset(s.lower() for s in probe.live_ephemeral_aliases)
+            if clean_backend is BackendKind.ANDROID
+            else frozenset()
+        )
+        fallback_prev = _compute_cool_abort_fallback_state(
+            probe.live_state,
+            previous_state,
+            slot_changed_since_probe=slot_changed_since_probe,
+        )
 
         # CodeRabbit R5 #6 & R7 #4: Re-verify & renew cooling simlock guard(s) under
         # warm_pool_lock, and check EVERY refreshed deadline against current time after the
@@ -5283,23 +5455,19 @@ def cool_pool_device(
             )
             heartbeat.start()
 
-            # CodeRabbit R7 #4: Final immediate-before-dispatch deadline check across EVERY
-            # refreshed guard deadline so any stall between renewal and dispatch aborts cleanly!
-            hb_lost, hb_failures, hb_deadlines = heartbeat.snapshot_status()
-            effective_deadlines = {**initial_guard_deadlines, **hb_deadlines}
-            dispatch_now = datetime.now(UTC)
-            dispatch_lost = hb_lost
-            dispatch_failures: list[str] = list(hb_failures)
-            for initial_lease in acquired_guard_leases:
-                res_slug = initial_lease.resource
-                res_deadline = effective_deadlines.get(res_slug)
-                if res_deadline is not None and dispatch_now >= res_deadline:
-                    dispatch_lost = True
-                    dispatch_failures.append(
-                        sanitize_detail(
-                            f"{res_slug}: cooling guard deadline passed immediately before dispatch"
-                        )
-                    )
+            # CodeRabbit R7 #4 & R10 #3: Re-verify live Android emulator serials AND every
+            # refreshed guard deadline immediately before dispatching _execute_backend_cool!
+            dispatch_lost, dispatch_failures = _verify_cool_pre_dispatch_state(
+                clean_paths,
+                backend=clean_backend,
+                device_name=clean_name,
+                driver=resolved_driver,
+                final_guard=final_guard,
+                guarded_android_serials=guarded_android_serials,
+                heartbeat=heartbeat,
+                acquired_guard_leases=acquired_guard_leases,
+                initial_guard_deadlines=initial_guard_deadlines,
+            )
             if dispatch_lost:
                 heartbeat.stop()
                 heartbeat = None
@@ -5309,7 +5477,7 @@ def cool_pool_device(
                     return _abort_pre_dispatch_locked(
                         abort_snap,
                         abort_slot,
-                        tuple(dispatch_failures),
+                        dispatch_failures,
                     )
 
         # Phase 2: Execute backend cooling outside warm_pool_lock (holding simlock guard leases!).

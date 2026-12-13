@@ -2628,10 +2628,11 @@ class TestListAndEnsureDevice:
         assert not holding_slot.exists()
         assert not journal_path.exists()
 
+    @pytest.mark.parametrize("fail_dir_kind", ["dest_staging_dir", "staging_root"])
     def test_journal_dir_fsync_failure_blocks_quarantine_move_and_recovers(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_dir_kind: str
     ) -> None:
-        """CR R9 #9: failed dir fsync on commit-slot journal blocks moving the stage."""
+        """CR R9 #9 + R10 nit: failed dir fsync on destination or parent journal dir blocks move."""
         paths = SimboxPaths(home=tmp_path / "home")
         tart_home = tmp_path / "tart-home"
         monkeypatch.setattr(
@@ -2661,26 +2662,50 @@ class TestListAndEnsureDevice:
 
         monkeypatch.setattr(mac_tart_vm, "try_rename_noreplace", _spy_rename)
 
-        # Trigger real `os.fsync` EIO specifically when `_save_vm_staging_record` syncs the
-        # commit-slot update right before Phase 1 quarantine!
+        driver = MacTartVmDriver(paths=paths)
+        target_dir = (
+            driver._vm_staging_dir_for("ci-fsync-fail")
+            if fail_dir_kind == "dest_staging_dir"
+            else driver._vm_staging_dir
+        )
+
+        # Track real directory fds opened by `_fsync_dir_strict` and inject `EIO` ONLY when
+        # `os.fsync` is called on the exact target directory during commit-slot persistence!
         real_atomic_write_bytes = mac_tart_vm.atomic_write_bytes
+        real_os_open = os.open
+        real_os_close = os.close
         real_os_fsync = os.fsync
-        arm_next_dir_fsync_failure = False
+        armed = False
+        fd_to_path: dict[int, Path] = {}
+        failed_sync_dirs: list[Path] = []
 
         def _arming_write(path: Path, content: bytes, *, mode: int | None = None) -> None:
-            nonlocal arm_next_dir_fsync_failure
+            nonlocal armed
             real_atomic_write_bytes(path, content, mode=mode)
             if "staging" in path.parts and b'"commit_slot": "tx-' in content:
-                arm_next_dir_fsync_failure = True
+                armed = True
+
+        def _tracking_open(path: os.PathLike[str] | str, flags: int, *args: Any, **kw: Any) -> int:
+            fd = real_os_open(path, flags, *args, **kw)
+            fd_to_path[fd] = Path(path)
+            return fd
+
+        def _tracking_close(fd: int) -> None:
+            fd_to_path.pop(fd, None)
+            real_os_close(fd)
 
         def _failing_os_fsync(fd: int) -> None:
-            nonlocal arm_next_dir_fsync_failure
-            if arm_next_dir_fsync_failure:
-                arm_next_dir_fsync_failure = False
-                raise OSError(errno.EIO, "simulated staging dir fsync failure")
+            nonlocal armed
+            opened = fd_to_path.get(fd)
+            if armed and opened is not None and opened == target_dir:
+                armed = False
+                failed_sync_dirs.append(opened)
+                raise OSError(errno.EIO, f"simulated dir fsync failure on {opened}")
             real_os_fsync(fd)
 
         monkeypatch.setattr(mac_tart_vm, "atomic_write_bytes", _arming_write)
+        monkeypatch.setattr(mac_tart_vm.os, "open", _tracking_open)
+        monkeypatch.setattr(mac_tart_vm.os, "close", _tracking_close)
         monkeypatch.setattr(mac_tart_vm.os, "fsync", _failing_os_fsync)
 
         spec = DeviceSpec(
@@ -2690,11 +2715,11 @@ class TestListAndEnsureDevice:
             runtime="macos-26",
             backend=BackendKind.MAC_TART_VM,
         )
-        driver = MacTartVmDriver(paths=paths)
         fail_res = driver.ensure_device(spec)
         assert fail_res.ok is False
         assert fail_res.data["action"] == "publish_failed"
         assert fail_res.data["stage_retained"] is True
+        assert failed_sync_dirs == [target_dir]
         # Critical invariant: quarantine rename MUST NOT have run when dir fsync failed!
         assert rename_calls == []
         stage_name = str(fail_res.data["staging_name"])
@@ -2712,6 +2737,276 @@ class TestListAndEnsureDevice:
         assert len([c for c in seen_cmds if c[1] == "clone"]) == 1
         assert (tart_home / "vms" / "ci-fsync-fail").is_dir()
         assert all(cmd[1] not in ("delete", "rename") for cmd in seen_cmds)
+
+    @pytest.mark.parametrize("sync_target", ["vms_dir", "commit_root"])
+    def test_post_publish_dir_fsync_failure_preserves_records_and_recovers_on_retry(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sync_target: str
+    ) -> None:
+        """CR R10 #1: failed post-rename dir fsync keeps provenance & journal until retry syncs."""
+        paths = SimboxPaths(home=tmp_path / "home")
+        tart_home = tmp_path / "tart-home"
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+
+        seen_cmds: list[list[str]] = []
+
+        def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            seen_cmds.append(list(argv))
+            if argv[1] == "list":
+                return _completed(argv, stdout=_tart_list_payload(_list_fake_tart_vms(tart_home)))
+            if argv[1] == "clone":
+                _write_fake_tart_vm_config(tart_home, argv[3], ecid="post-sync-ecid")
+                return _completed(argv, returncode=0)
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
+
+        published_rename_seen = False
+
+        def _spy_rename(src: Path, dst: Path) -> bool | None:
+            nonlocal published_rename_seen
+            res = _deterministic_try_rename_noreplace(src, dst)
+            if res is True and dst.name == "ci-post-sync":
+                published_rename_seen = True
+            return res
+
+        monkeypatch.setattr(mac_tart_vm, "try_rename_noreplace", _spy_rename)
+
+        expected_dir = (
+            (tart_home / "vms").resolve()
+            if sync_target == "vms_dir"
+            else (tart_home / ".simbox-commit").resolve()
+        )
+        real_fsync_strict = mac_tart_vm._fsync_dir_strict
+        fail_post_publish_sync = True
+        synced_post_dirs: list[Path] = []
+
+        def _flaky_strict_sync(directory: Path) -> None:
+            resolved = directory.resolve()
+            if published_rename_seen:
+                synced_post_dirs.append(resolved)
+                if fail_post_publish_sync and resolved == expected_dir:
+                    raise OSError(errno.EIO, f"simulated post-publish sync failure on {resolved}")
+            real_fsync_strict(directory)
+
+        monkeypatch.setattr(mac_tart_vm, "_fsync_dir_strict", _flaky_strict_sync)
+
+        spec = DeviceSpec(
+            name="ci-post-sync",
+            platform="macos",
+            preset="macos-26-base",
+            runtime="macos-26",
+            backend=BackendKind.MAC_TART_VM,
+        )
+        driver = MacTartVmDriver(paths=paths)
+        fail_res = driver.ensure_device(spec)
+        assert fail_res.ok is False
+        assert fail_res.data["action"] == "publish_sync_failed"
+        assert fail_res.data["stage_retained"] is True
+        stage_name = str(fail_res.data["staging_name"])
+        journal_path = driver._vm_staging_record_path("ci-post-sync", stage_name)
+        meta_path = driver._vm_meta_record_path("ci-post-sync")
+        assert journal_path.is_file()
+        assert meta_path.is_file()
+        assert expected_dir in synced_post_dirs
+
+        # Pre-existing unrelated VM triggers store-wide `_prune_absent_vm_meta()` while EIO is
+        # still active — MUST keep BOTH `ci-post-sync` records intact!
+        _write_fake_tart_vm_config(tart_home, "ci-unrelated-existing")
+        other_res = MacTartVmDriver(paths=paths).ensure_device(
+            DeviceSpec(
+                name="ci-unrelated-existing",
+                platform="macos",
+                preset="macos-26-base",
+                backend=BackendKind.MAC_TART_VM,
+            )
+        )
+        assert other_res.ok is True
+        assert journal_path.is_file()
+        assert meta_path.is_file()
+
+        # While sync EIO persists, retrying `ci-post-sync` fails closed without retiring journal!
+        with pytest.raises(FabricError, match="Failed to sync Tart VM storage directory"):
+            MacTartVmDriver(paths=paths).ensure_device(spec)
+        assert journal_path.is_file()
+        assert meta_path.is_file()
+
+        # Once sync recovers, fresh driver syncs dirs, retires journal, and reuses VM (0 re-clone)!
+        fail_post_publish_sync = False
+        clones_before = len([c for c in seen_cmds if c[1] == "clone"])
+        recovered = MacTartVmDriver(paths=paths).ensure_device(spec)
+        assert recovered.ok is True
+        assert recovered.data["action"] == "exists"
+        assert recovered.data["recorded_source"] == "macos-26-base"
+        assert len([c for c in seen_cmds if c[1] == "clone"]) == clones_before
+        assert not journal_path.exists()
+        assert meta_path.is_file()
+
+    def test_post_publish_inspection_error_preserves_records_vs_missing_clears(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """CR R10 #2: transient EIO keeps provenance & journal; confirmed missing file clears."""
+        paths = SimboxPaths(home=tmp_path / "home")
+        tart_home = tmp_path / "tart-home"
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+
+        seen_cmds: list[list[str]] = []
+
+        def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            seen_cmds.append(list(argv))
+            if argv[1] == "list":
+                return _completed(argv, stdout=_tart_list_payload(_list_fake_tart_vms(tart_home)))
+            if argv[1] == "clone":
+                _write_fake_tart_vm_config(tart_home, argv[3], ecid="post-verify-ecid")
+                return _completed(argv, returncode=0)
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
+
+        # Part 1: Transient EIO on `ci-eio/nvram.bin` during Phase 4 post-publish check!
+        eio_nvram = tart_home / "vms" / "ci-eio" / "nvram.bin"
+        real_lstat = os.lstat
+        inject_eio = True
+
+        def _eio_lstat(
+            path: os.PathLike[str] | str, *, dir_fd: int | None = None
+        ) -> os.stat_result:
+            if inject_eio and dir_fd is None and Path(path) == eio_nvram:
+                raise OSError(errno.EIO, "transient I/O error inspecting nvram.bin", str(path))
+            return real_lstat(path, dir_fd=dir_fd)
+
+        monkeypatch.setattr(mac_tart_vm.os, "lstat", _eio_lstat)
+
+        spec_eio = DeviceSpec(
+            name="ci-eio",
+            platform="macos",
+            preset="macos-26-base",
+            runtime="macos-26",
+            backend=BackendKind.MAC_TART_VM,
+        )
+        driver = MacTartVmDriver(paths=paths)
+        eio_res = driver.ensure_device(spec_eio)
+        assert eio_res.ok is False
+        assert eio_res.data["action"] == "publish_verification_failed"
+        assert eio_res.data["stage_retained"] is True
+        eio_stage = str(eio_res.data["staging_name"])
+        eio_journal = driver._vm_staging_record_path("ci-eio", eio_stage)
+        eio_meta = driver._vm_meta_record_path("ci-eio")
+        assert eio_journal.is_file()
+        assert eio_meta.is_file()
+
+        # While EIO persists, retry fails closed WITHOUT deleting provenance or journal!
+        with pytest.raises(FabricError, match="Unable to inspect published Tart VM"):
+            MacTartVmDriver(paths=paths).ensure_device(spec_eio)
+        assert eio_journal.is_file()
+        assert eio_meta.is_file()
+
+        # Once EIO clears, retry revalidates `ci-eio`, retires journal, and reuses it (0 re-clone)!
+        inject_eio = False
+        clones_before_retry = len([c for c in seen_cmds if c[1] == "clone"])
+        reused = MacTartVmDriver(paths=paths).ensure_device(spec_eio)
+        assert reused.ok is True
+        assert reused.data["action"] == "exists"
+        assert reused.data["recorded_source"] == "macos-26-base"
+        assert len([c for c in seen_cmds if c[1] == "clone"]) == clones_before_retry
+        assert not eio_journal.exists()
+        assert eio_meta.is_file()
+
+        # Part 2 (Inverse): CONFIRMED missing `nvram.bin` post-publish MUST clear provenance!
+        def _delete_nvram_on_publish(src: Path, dst: Path) -> bool | None:
+            res = _deterministic_try_rename_noreplace(src, dst)
+            if res is True and dst.name == "ci-missing-post":
+                (dst / "nvram.bin").unlink()
+            return res
+
+        monkeypatch.setattr(mac_tart_vm, "try_rename_noreplace", _delete_nvram_on_publish)
+        spec_missing = DeviceSpec(
+            name="ci-missing-post",
+            platform="macos",
+            preset="macos-26-base",
+            runtime="macos-26",
+            backend=BackendKind.MAC_TART_VM,
+        )
+        miss_res = driver.ensure_device(spec_missing)
+        assert miss_res.ok is False
+        assert miss_res.data["action"] == "publish_identity_mismatch"
+        assert not driver._vm_meta_record_path("ci-missing-post").exists()
+        assert not driver._vm_staging_record_path(
+            "ci-missing-post", str(miss_res.data["staging_name"])
+        ).exists()
+
+    def test_on_disk_public_stage_missing_nvram_absent_from_tart_list_reports_missing_file(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """CR R10 #3: Tart 2.24.0 omits VMs missing nvram.bin from list; report missing file."""
+        paths = SimboxPaths(home=tmp_path / "home")
+        tart_home = tmp_path / "tart-home"
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+
+        seen_cmds: list[list[str]] = []
+
+        def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            seen_cmds.append(list(argv))
+            if argv[1] == "list":
+                # Simulate real Tart 2.24.0 `VMStorageLocal`: only VMs with config, disk, AND
+                # nvram.bin appear in `tart list --source local --format json`.
+                vms = [
+                    entry
+                    for entry in _list_fake_tart_vms(tart_home)
+                    if all(
+                        (tart_home / "vms" / entry["Name"] / f).is_file()
+                        for f in ("config.json", "disk.img", "nvram.bin")
+                    )
+                ]
+                return _completed(argv, stdout=_tart_list_payload(vms))
+            if argv[1] == "clone":
+                _write_fake_tart_vm_config(tart_home, argv[3], ecid="pub-nvram-ecid")
+                return _completed(argv, returncode=0)
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
+        real_atomic_write_bytes = mac_tart_vm.atomic_write_bytes
+        fail_final_meta = True
+
+        def _flaky_meta(path: Path, content: bytes, *, mode: int | None = None) -> None:
+            if fail_final_meta and "tart-vm-meta" in path.parts and "staging" not in path.parts:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            real_atomic_write_bytes(path, content, mode=mode)
+
+        monkeypatch.setattr(mac_tart_vm, "atomic_write_bytes", _flaky_meta)
+
+        spec = DeviceSpec(
+            name="ci-pub-nvram",
+            platform="macos",
+            preset="macos-26-base",
+            runtime="macos-26",
+            backend=BackendKind.MAC_TART_VM,
+        )
+        driver = MacTartVmDriver(paths=paths)
+        with pytest.raises(FabricError, match="Preserved staged clone"):
+            driver.ensure_device(spec)
+
+        stage_name = next(c for c in seen_cmds if c[1] == "clone")[3]
+        # Remove `nvram.bin` from the public staged VM: now Tart 2.24.0 omits it from `tart list`,
+        # while the directory still exists on disk!
+        (tart_home / "vms" / stage_name / "nvram.bin").unlink()
+
+        fail_final_meta = False
+        with pytest.raises(FabricError, match=r"incomplete.*nvram\.bin"):
+            MacTartVmDriver(paths=paths).ensure_device(spec)
+        assert not (tart_home / "vms" / "ci-pub-nvram").exists()
+        assert len([c for c in seen_cmds if c[1] == "clone"]) == 1
 
     def test_corrupt_staging_journal_for_one_vm_never_blocks_unrelated_vm(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -4698,6 +4993,15 @@ class TestTartLifecycleAndRollback:
             created_by_ensure=False,
         )
         assert (started_by_us, already_booted, uncertain, unknown) == (False, True, False, False)
+
+        # The operation that actually started vm-a must still own it even after vm-b updated
+        # the shared driver.last_boot_transition ledger!
+        assert reconcile_boot_ownership(
+            driver,
+            boot_res=res_a,
+            boot_exc=None,
+            created_by_ensure=False,
+        ) == (True, False, False, False)
 
     def test_boot_device_shares_single_startup_deadline_with_separate_rollback_budget(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

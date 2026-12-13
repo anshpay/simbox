@@ -145,15 +145,15 @@ _SYSTEM_IMAGE_REQUIRED_FILES: tuple[str, ...] = (
     "ramdisk.img",
 )
 _SYSTEM_IMAGE_KERNEL_FILES: tuple[str, ...] = (
-    "kernel-ranchu",
     "kernel-ranchu-64",
+    "kernel-ranchu",
     "kernel-qemu",
 )
 _EMULATOR_BOOT_FILE_GROUPS: tuple[tuple[str, ...], ...] = (
-    ("system.img", "system-qemu.img"),
+    ("system-qemu.img", "system.img"),
     ("ramdisk.img",),
     _SYSTEM_IMAGE_KERNEL_FILES,
-    ("vendor.img", "vendor-qemu.img"),
+    ("vendor-qemu.img", "vendor.img"),
 )
 _CORE_BOOT_FILE_GROUP_INDICES: frozenset[int] = frozenset({0, 1, 2})
 _AVD_DUPLICATE_MARKERS: tuple[str, ...] = (
@@ -1364,10 +1364,6 @@ def _resolve_configured_sysdir_dir_for_root(
     return None
 
 
-def _dir_has_any_regular_file(directory: Path, filenames: Sequence[str]) -> bool:
-    return any(_is_regular_non_symlink_file(directory / name) for name in filenames)
-
-
 def _evaluate_sysdir_candidates_for_root(
     candidates: Sequence[_SysdirCandidate],
     sdk_root: Path | None,
@@ -1382,14 +1378,24 @@ def _evaluate_sysdir_candidates_for_root(
         for cand in candidates
     ]
 
-    # Resolve each emulator boot file group across existing search paths under this
-    # single SDK root in strict numeric order (matching avd/info.c searchPaths).
+    # Resolve each emulator boot file group in filename-precedence order across all search
+    # paths under this single SDK root (matching Android Emulator avd/info.c: e.g.
+    # kernel-ranchu-64 across every image.sysdir.<N> before falling back to kernel-ranchu
+    # or kernel-qemu, and system-qemu.img / vendor-qemu.img before system.img / vendor.img).
     boot_winners: list[tuple[int, _SysdirCandidate]] = []
     for group_idx, file_group in enumerate(_EMULATOR_BOOT_FILE_GROUPS):
-        for cand, resolved_dir in resolved_entries:
-            if resolved_dir is not None and _dir_has_any_regular_file(resolved_dir, file_group):
-                boot_winners.append((group_idx, cand))
+        matched_cand: _SysdirCandidate | None = None
+        for filename in file_group:
+            for cand, resolved_dir in resolved_entries:
+                if resolved_dir is not None and _is_regular_non_symlink_file(
+                    resolved_dir / filename
+                ):
+                    matched_cand = cand
+                    break
+            if matched_cand is not None:
                 break
+        if matched_cand is not None:
+            boot_winners.append((group_idx, matched_cand))
 
     if boot_winners:
         matched_groups = {idx for idx, _ in boot_winners}
@@ -1715,12 +1721,15 @@ def _read_avd_metadata_from_disk(
             runtime_unverified = True
             has_verified_boot_files = False
         elif ptr_eval.runtime is not None:
+            # Pointer INI search paths can identify runtime metadata as a fallback, but
+            # Android Emulator reads image.sysdir.* only from config.ini — never treat
+            # pointer INI search paths as proof of bootability or launch SDK root selection.
             runtime = ptr_eval.runtime
             package_id = ptr_eval.package_id
-            sysdir_rel = ptr_eval.sysdir_rel
-            selected_sdk_root = ptr_eval.sdk_root
+            sysdir_rel = None
+            selected_sdk_root = None
             runtime_unverified = False
-            has_verified_boot_files = ptr_eval.has_complete_boot_files
+            has_verified_boot_files = False
         else:
             runtime = target_rt
             package_id = None

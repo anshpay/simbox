@@ -20,13 +20,18 @@ from simbox.fabric.drivers import linux_kvm_vm as kvm
 from simbox.fabric.drivers import linux_x86sim as native
 from simbox.fabric.models import (
     BackendKind,
+    DriverActionResult,
     HardwareProvenance,
     NodeCapabilityManifest,
     NodeStatus,
     RouteRequirements,
     StepKind,
 )
-from simbox.fabric.protocol import DriverRegistry
+from simbox.fabric.protocol import (
+    DriverRegistry,
+    reconcile_boot_ownership,
+    resolve_boot_transition_record,
+)
 from simbox.fabric.router import PolicyRouter
 from simbox.fabric.spec import parse_project_spec_toml
 from simbox.fabric.topology import apply_topology
@@ -569,3 +574,304 @@ def test_route_arch_remains_host_cpu_filter() -> None:
     )
     assert x64_res["matched"] is True
     assert arm_res["matched"] is False
+
+
+class _ConcurrentTransitionFakeDriver:
+    node_id = "local-mac-tart-vm"
+    backend = BackendKind.MAC_TART_VM
+    provenance = HardwareProvenance.APPLE_HARDWARE
+
+    def __init__(
+        self,
+        *,
+        records: dict[str, dict[str, object]] | None = None,
+        last_boot_transition: dict[str, object] | None = None,
+    ) -> None:
+        self._records = dict(records or {})
+        self.last_boot_transition = last_boot_transition
+
+    def get_boot_transition(self, op_id: str | None = None) -> dict[str, object] | None:
+        if op_id is None:
+            return (
+                dict(self.last_boot_transition) if self.last_boot_transition is not None else None
+            )
+        rec = self._records.get(op_id)
+        return dict(rec) if rec is not None else None
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("embedded_a_over_shared_b", (True, False, False, False)),
+        ("embedded_b_over_shared_a", (False, True, False, False)),
+        ("op_id_lookup_a_over_shared_b", (True, False, False, False)),
+        ("evicted_op_id_uses_result_not_shared_b", (True, False, False, False)),
+        ("inline_did_transition_beats_stale_shared", (True, False, False, False)),
+        ("scoped_exc_embedded_beats_shared_b", (True, False, False, False)),
+        ("scoped_exc_op_id_lookup_beats_shared_b", (True, False, False, False)),
+        ("scoped_exc_evicted_op_id_never_borrows_shared_b", (False, False, True, False)),
+        ("legacy_shared_cleanup_wins_over_partial_res", (False, False, False, False)),
+        ("legacy_shared_wins_for_untagged_exc", (True, False, False, False)),
+    ],
+)
+def test_reconcile_boot_ownership_prefers_operation_scoped_evidence(
+    case: str,
+    expected: tuple[bool, bool, bool, bool],
+) -> None:
+    """PR #66 R2 outside-the-diff fix: concurrent boots never borrow another op's ledger."""
+    rec_a: dict[str, object] = {
+        "op_id": "op-a",
+        "device": "vm-a",
+        "prior_state": "stopped",
+        "did_transition": True,
+        "attempted": True,
+        "cleanup_succeeded": False,
+    }
+    rec_b: dict[str, object] = {
+        "op_id": "op-b",
+        "device": "vm-b",
+        "prior_state": "running",
+        "did_transition": False,
+        "attempted": False,
+        "cleanup_succeeded": None,
+    }
+    drv = _ConcurrentTransitionFakeDriver(
+        records={"op-a": rec_a, "op-b": rec_b},
+        last_boot_transition=dict(rec_b),
+    )
+
+    boot_res: DriverActionResult | None = None
+    boot_exc: BaseException | None = None
+
+    if case == "embedded_a_over_shared_b":
+        boot_res = DriverActionResult(
+            ok=True,
+            backend=drv.backend,
+            node_id=drv.node_id,
+            action="boot-device",
+            device="vm-a",
+            data={"boot_op_id": "op-a", "boot_transition": dict(rec_a), "did_transition": True},
+        )
+    elif case == "embedded_b_over_shared_a":
+        drv.last_boot_transition = dict(rec_a)
+        boot_res = DriverActionResult(
+            ok=True,
+            backend=drv.backend,
+            node_id=drv.node_id,
+            action="boot-device",
+            device="vm-b",
+            data={
+                "boot_op_id": "op-b",
+                "boot_transition": dict(rec_b),
+                "did_transition": False,
+                "prior_state": "running",
+            },
+        )
+    elif case == "op_id_lookup_a_over_shared_b":
+        boot_res = DriverActionResult(
+            ok=True,
+            backend=drv.backend,
+            node_id=drv.node_id,
+            action="boot-device",
+            device="vm-a",
+            data={"boot_op_id": "op-a"},
+        )
+    elif case == "evicted_op_id_uses_result_not_shared_b":
+        drv._records.pop("op-a", None)
+        boot_res = DriverActionResult(
+            ok=True,
+            backend=drv.backend,
+            node_id=drv.node_id,
+            action="boot-device",
+            device="vm-a",
+            data={"boot_op_id": "op-a", "lifecycle_transition": "started"},
+        )
+    elif case == "inline_did_transition_beats_stale_shared":
+        boot_res = DriverActionResult(
+            ok=True,
+            backend=BackendKind.ANDROID,
+            node_id="local-android",
+            action="boot-device",
+            device="avd-a",
+            data={"did_transition": True, "prior_state": "stopped", "cleanup_succeeded": None},
+        )
+    elif case == "scoped_exc_embedded_beats_shared_b":
+        boot_exc = FabricError("vm-a ip timeout")
+        object.__setattr__(boot_exc, "boot_op_id", "op-a")
+        object.__setattr__(boot_exc, "boot_transition", dict(rec_a))
+    elif case == "scoped_exc_op_id_lookup_beats_shared_b":
+        boot_exc = FabricError("vm-a ip timeout")
+        object.__setattr__(boot_exc, "boot_op_id", "op-a")
+    elif case == "scoped_exc_evicted_op_id_never_borrows_shared_b":
+        drv._records.pop("op-a", None)
+        boot_exc = FabricError("vm-a ip timeout")
+        object.__setattr__(boot_exc, "boot_op_id", "op-a")
+    elif case == "legacy_shared_cleanup_wins_over_partial_res":
+        drv.last_boot_transition = {
+            "device": "legacy-sim",
+            "prior_state": "stopped",
+            "did_transition": True,
+            "attempted": True,
+            "cleanup_succeeded": True,
+        }
+        boot_res = DriverActionResult(
+            ok=False,
+            backend=BackendKind.MAC_NATIVE,
+            node_id="local-mac-native",
+            action="boot-device",
+            device="legacy-sim",
+            data={"lifecycle_transition": "partial_boot", "partial_boot": True},
+        )
+    elif case == "legacy_shared_wins_for_untagged_exc":
+        drv.last_boot_transition = {
+            "device": "legacy-sim",
+            "prior_state": "stopped",
+            "did_transition": True,
+            "attempted": True,
+            "cleanup_succeeded": False,
+        }
+        boot_exc = KeyboardInterrupt()
+
+    got = reconcile_boot_ownership(
+        drv,  # type: ignore[arg-type]
+        boot_res=boot_res,
+        boot_exc=boot_exc,
+        created_by_ensure=False,
+    )
+    assert got == expected
+
+    # Verify resolve_boot_transition_record never returns op-b's ledger for an op-a request.
+    if "op_a" in case or "_a_" in case or "evicted_op_id" in case:
+        resolved = resolve_boot_transition_record(
+            drv,  # type: ignore[arg-type]
+            boot_res=boot_res,
+            boot_exc=boot_exc,
+        )
+        assert resolved is None or resolved.get("op_id") != "op-b"
+
+
+def test_topology_apply_reconcile_boot_exception_uses_scoped_exception_context(
+    tmp_path: Path,
+) -> None:
+    """Topology rollback retains vm-a on scoped exception despite shared ledger overwrite."""
+    spec = parse_project_spec_toml(
+        """
+schema_version = 1
+
+[project]
+name = "tart-exc-demo"
+
+[devices.mac_a]
+platform = "macos"
+runtime = "macos-26"
+preset = "macos-26-base"
+"""
+    )
+    paths = SimboxPaths(home=tmp_path / "home")
+    stopped: list[str] = []
+
+    class _ScopedExcDriver:
+        node_id = "local-mac-tart-vm"
+        backend = BackendKind.MAC_TART_VM
+        provenance = HardwareProvenance.APPLE_HARDWARE
+
+        def __init__(self) -> None:
+            self.last_boot_transition: dict[str, object] | None = None
+
+        def probe_capabilities(self, *, labels: tuple[str, ...] = ()) -> NodeCapabilityManifest:
+            return NodeCapabilityManifest(
+                node_id=self.node_id,
+                backend=self.backend,
+                provenance=self.provenance,
+                status=NodeStatus.READY,
+                host_os="darwin",
+                host_arch="arm64",
+                cpu_cores=8,
+                memory_gb=16.0,
+                supported_platforms=("macos",),
+                supported_runtimes=("macos", "macos-26"),
+                supported_steps=(StepKind.BOOT,),
+                labels=("local",),
+                probed_at="2026-12-13T00:00:00Z",
+            )
+
+        def list_devices(self) -> list[dict[str, object]]:
+            return []
+
+        def ensure_device(
+            self,
+            device: object,
+            *,
+            dry_run: bool = False,
+        ) -> DriverActionResult:
+            dev_name = str(getattr(device, "name", device))
+            return DriverActionResult(
+                ok=True,
+                backend=self.backend,
+                node_id=self.node_id,
+                action="ensure-device",
+                device=dev_name,
+                data={"device_id": dev_name, "created": False, "state": "stopped"},
+            )
+
+        def boot_device(
+            self,
+            device_name: str,
+            *,
+            preset: str | None = None,
+            dry_run: bool = False,
+        ) -> DriverActionResult:
+            # Simulate concurrent vm-b overwriting shared last_boot_transition with a no-op
+            # before vm-a raises with its own operation-scoped boot_transition attached!
+            self.last_boot_transition = {
+                "op_id": "op-b",
+                "device": "vm-b",
+                "prior_state": "running",
+                "did_transition": False,
+                "attempted": False,
+                "cleanup_succeeded": None,
+            }
+            exc = FabricError(f"tart ip timeout for {device_name}")
+            object.__setattr__(exc, "boot_op_id", "op-a")
+            object.__setattr__(
+                exc,
+                "boot_transition",
+                {
+                    "op_id": "op-a",
+                    "device": device_name,
+                    "prior_state": "stopped",
+                    "did_transition": True,
+                    "attempted": True,
+                    "cleanup_succeeded": False,
+                },
+            )
+            raise exc
+
+        def stop_device(self, device_name: str, *, dry_run: bool = False) -> DriverActionResult:
+            stopped.append(device_name)
+            return DriverActionResult(
+                ok=True,
+                backend=self.backend,
+                node_id=self.node_id,
+                action="stop-device",
+                device=device_name,
+            )
+
+        def install_app(self, device_name: str, app_path: Path) -> DriverActionResult:
+            raise AssertionError("unused")
+
+        def launch_app(
+            self, device_name: str, bundle_id: str, args: list[str] | None = None
+        ) -> DriverActionResult:
+            raise AssertionError("unused")
+
+        def screenshot(self, device_name: str, output_path: Path) -> DriverActionResult:
+            raise AssertionError("unused")
+
+    registry = DriverRegistry()
+    registry.register(_ScopedExcDriver())  # type: ignore[arg-type]
+    apply_res = apply_topology(spec, paths=paths, registry=registry, dry_run=False)
+    assert apply_res.ok is False
+    # Rollback MUST stop mac_a using vm-a's scoped exception ledger instead of skipping it
+    # due to vm-b's did_transition=False shared last_boot_transition!
+    assert stopped == ["mac_a"]

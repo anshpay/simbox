@@ -153,6 +153,16 @@ _VM_META_SCHEMA_VERSION = 3
 _TART_STAGING_PREFIX = "simbox-stage-"
 _TART_COMMIT_HOLDING_DIR = ".simbox-commit"
 _TART_REQUIRED_VM_FILES: tuple[str, ...] = ("config.json", "disk.img", "nvram.bin")
+_CONFIRMED_INVALID_FILE_ERRNOS = frozenset(
+    {
+        errno.ENOENT,
+        errno.ENOTDIR,
+        errno.ELOOP,
+        errno.EINVAL,
+        errno.EISDIR,
+        errno.EFBIG,
+    }
+)
 _MAX_RETAINED_UNVERIFIED_STAGES = 8
 _TRUNCATED_OUTPUT_PREFIX = "[output truncated]\n"
 _COMMIT_SLOT_RE = re.compile(r"^tx-[0-9a-f]{24}\Z", re.ASCII)
@@ -635,32 +645,44 @@ def _fsync_dir_strict(directory: Path) -> None:
         os.close(dir_fd)
 
 
-def _validate_tart_vm_required_files(vm_dir: Path) -> str | None:
-    """Verify Tart's required VM files (``config.json``, ``disk.img``, ``nvram.bin``) exist.
+def _check_tart_vm_required_files(vm_dir: Path) -> tuple[str, str]:
+    """Check Tart's required VM files (``config.json``, ``disk.img``, ``nvram.bin``).
 
     Checks presence and regular non-symlink file type only (kept separate from instance
     fingerprint equality so normal guest NVRAM writes never invalidate provenance).
-    Returns ``None`` when all required files are present, or an error detail otherwise.
+
+    Returns ``(status, detail)`` where ``status`` is:
+    - ``"ok"``: all required files exist as regular non-symlink files;
+    - ``"missing"``: ``vm_dir`` or a required file is confirmed absent (``ENOENT``/``ENOTDIR``),
+      symlinked, or of the wrong file type; or
+    - ``"inspection_error"``: a transient I/O or permission error (e.g. ``EIO``/``EACCES``)
+      prevented confirming file state.
     """
     try:
         dir_st = os.lstat(vm_dir)
     except OSError as exc:
-        return f"VM directory {vm_dir} is inaccessible: {exc}"
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+            return "missing", f"VM directory {vm_dir} is missing: {exc}"
+        return "inspection_error", f"VM directory {vm_dir} is inaccessible: {exc}"
     if stat.S_ISLNK(dir_st.st_mode) or not stat.S_ISDIR(dir_st.st_mode):
-        return f"VM directory {vm_dir} is symlinked or not a directory"
+        return "missing", f"VM directory {vm_dir} is symlinked or not a directory"
     for filename in _TART_REQUIRED_VM_FILES:
         file_path = vm_dir / filename
         try:
             file_st = os.lstat(file_path)
-        except FileNotFoundError:
-            return f"required Tart VM file {filename!r} is missing from {vm_dir}"
         except OSError as exc:
-            return f"required Tart VM file {filename!r} in {vm_dir} is inaccessible: {exc}"
+            if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+                return "missing", f"required Tart VM file {filename!r} is missing from {vm_dir}"
+            return (
+                "inspection_error",
+                f"required Tart VM file {filename!r} in {vm_dir} is inaccessible: {exc}",
+            )
         if stat.S_ISLNK(file_st.st_mode) or not stat.S_ISREG(file_st.st_mode):
             return (
-                f"required Tart VM file {filename!r} in {vm_dir} is symlinked or not a regular file"
+                "missing",
+                f"required Tart VM file {filename!r} in {vm_dir} is symlinked or not regular",
             )
-    return None
+    return "ok", ""
 
 
 def _ensure_private_directory(path: Path) -> None:
@@ -1248,38 +1270,62 @@ class MacTartVmDriver:
         except OSError as exc:
             raise FabricError(f"Failed to persist Tart SLA ledger {ledger_path}: {exc}") from exc
 
-    def _read_vm_instance_identity_at_dir(self, vm_dir: Path) -> dict[str, Any] | None:
-        """Read a stable Tart VM instance fingerprint from an explicit VM directory path."""
+    def _inspect_vm_instance_identity_at_dir(
+        self, vm_dir: Path
+    ) -> tuple[str, dict[str, Any] | None, str]:
+        """Inspect a Tart VM directory fingerprint, separating invalid data from I/O errors.
+
+        Returns ``(status, identity, detail)`` where ``status`` is ``"ok"``, ``"invalid"``
+        (confirmed missing, symlinked, wrong type, corrupt JSON, or missing ``ecid``), or
+        ``"inspection_error"`` (transient ``EIO``/``EACCES``/etc. preventing verification).
+        """
         try:
             dir_st = os.lstat(vm_dir)
-        except OSError:
-            return None
+        except OSError as exc:
+            if exc.errno in _CONFIRMED_INVALID_FILE_ERRNOS:
+                return "invalid", None, f"VM directory {vm_dir} is missing or invalid: {exc}"
+            return "inspection_error", None, f"VM directory {vm_dir} is inaccessible: {exc}"
         if stat.S_ISLNK(dir_st.st_mode) or not stat.S_ISDIR(dir_st.st_mode):
-            return None
+            return "invalid", None, f"VM directory {vm_dir} is symlinked or not a directory"
 
         disk_path = vm_dir / "disk.img"
         try:
             disk_st = os.lstat(disk_path)
-        except OSError:
-            return None
+        except OSError as exc:
+            if exc.errno in _CONFIRMED_INVALID_FILE_ERRNOS:
+                return "invalid", None, f"guest disk {disk_path} is missing or invalid: {exc}"
+            return "inspection_error", None, f"guest disk {disk_path} is inaccessible: {exc}"
         if stat.S_ISLNK(disk_st.st_mode) or not stat.S_ISREG(disk_st.st_mode):
-            return None
+            return "invalid", None, f"guest disk {disk_path} is symlinked or not a regular file"
 
         config_path = vm_dir / "config.json"
         try:
+            cfg_st = os.lstat(config_path)
+        except OSError as exc:
+            if exc.errno in _CONFIRMED_INVALID_FILE_ERRNOS:
+                return "invalid", None, f"VM config {config_path} is missing or invalid: {exc}"
+            return "inspection_error", None, f"VM config {config_path} is inaccessible: {exc}"
+        if stat.S_ISLNK(cfg_st.st_mode) or not stat.S_ISREG(cfg_st.st_mode):
+            return "invalid", None, f"VM config {config_path} is symlinked or not a regular file"
+
+        try:
             raw_bytes = read_bounded_regular_bytes(config_path, _MAX_TART_CONFIG_BYTES)
+        except OSError as exc:
+            if exc.errno in _CONFIRMED_INVALID_FILE_ERRNOS:
+                return "invalid", None, f"VM config {config_path} is invalid: {exc}"
+            return "inspection_error", None, f"VM config {config_path} could not be read: {exc}"
+        try:
             doc = strict_json_loads(raw_bytes.decode("utf-8"))
         except (
-            OSError,
             UnicodeDecodeError,
             json.JSONDecodeError,
             ValueError,
             TypeError,
             RecursionError,
-        ):
-            return None
+        ) as exc:
+            return "invalid", None, f"VM config {config_path} is corrupt: {exc}"
         if not isinstance(doc, Mapping):
-            return None
+            return "invalid", None, f"VM config {config_path} must be a JSON object"
 
         raw_ecid = doc.get("ecid")
         ecid_sha256: str | None = None
@@ -1291,7 +1337,7 @@ class MacTartVmDriver:
         ):
             ecid_sha256 = hashlib.sha256(raw_ecid.encode("utf-8")).hexdigest()
         if ecid_sha256 is None:
-            return None
+            return "invalid", None, f"VM config {config_path} lacks a valid 'ecid'"
 
         raw_hw = doc.get("hardwareModel")
         hardware_model_sha256: str | None = None
@@ -1319,16 +1365,25 @@ class MacTartVmDriver:
             and raw_disk_birth >= 0
             else None
         )
-        return {
-            "dir_dev": int(dir_st.st_dev),
-            "dir_ino": int(dir_st.st_ino),
-            "dir_birthtime_ns": dir_birthtime_ns,
-            "disk_dev": int(disk_st.st_dev),
-            "disk_ino": int(disk_st.st_ino),
-            "disk_birthtime_ns": disk_birthtime_ns,
-            "ecid_sha256": ecid_sha256,
-            "hardware_model_sha256": hardware_model_sha256,
-        }
+        return (
+            "ok",
+            {
+                "dir_dev": int(dir_st.st_dev),
+                "dir_ino": int(dir_st.st_ino),
+                "dir_birthtime_ns": dir_birthtime_ns,
+                "disk_dev": int(disk_st.st_dev),
+                "disk_ino": int(disk_st.st_ino),
+                "disk_birthtime_ns": disk_birthtime_ns,
+                "ecid_sha256": ecid_sha256,
+                "hardware_model_sha256": hardware_model_sha256,
+            },
+            "",
+        )
+
+    def _read_vm_instance_identity_at_dir(self, vm_dir: Path) -> dict[str, Any] | None:
+        """Read a stable Tart VM instance fingerprint from an explicit VM directory path."""
+        status, identity, _detail = self._inspect_vm_instance_identity_at_dir(vm_dir)
+        return identity if status == "ok" else None
 
     def _read_tart_vm_instance_identity(self, vm_name: str) -> dict[str, Any] | None:
         """Read a stable Tart VM instance fingerprint from ``$TART_HOME/vms/<vm_name>``.
@@ -1780,7 +1835,7 @@ class MacTartVmDriver:
                         f"Refusing symlinked or non-directory commit holding dir: {candidate}"
                     )
                 os.chmod(candidate, 0o700)
-                fsync_dir(candidate.parent)
+                _fsync_dir_strict(candidate.parent)
                 return candidate, scope
             except OSError as exc:
                 last_exc = exc
@@ -1902,14 +1957,28 @@ class MacTartVmDriver:
                     f"preserved staged VM {staging_name!r}",
                 )
 
-            missing_err = _validate_tart_vm_required_files(src_dir)
-            if missing_err is not None:
+            req_status, req_detail = _check_tart_vm_required_files(src_dir)
+            if req_status == "inspection_error":
+                return (
+                    "publish_failed",
+                    f"Unable to inspect staged Tart VM {staging_name!r} before publication "
+                    f"({req_detail}); preserved staged VM",
+                )
+            if req_status == "missing":
                 return (
                     "stage_incomplete",
                     f"Staged Tart VM {staging_name!r} for {clean_name!r} is incomplete "
-                    f"({missing_err}); refusing to publish",
+                    f"({req_detail}); refusing to publish",
                 )
-            pre_identity = self._read_vm_instance_identity_at_dir(src_dir)
+            pre_id_status, pre_identity, pre_id_detail = self._inspect_vm_instance_identity_at_dir(
+                src_dir
+            )
+            if pre_id_status == "inspection_error":
+                return (
+                    "publish_failed",
+                    f"Unable to inspect identity of staged Tart VM {staging_name!r} before "
+                    f"publication ({pre_id_detail}); preserved staged VM",
+                )
             if pre_identity is None or not _vm_identities_match(pre_identity, expected_identity):
                 return (
                     "stage_identity_mismatch",
@@ -1969,8 +2038,15 @@ class MacTartVmDriver:
                     "publish_failed",
                     f"Commit slot collision while quarantining staged Tart VM {staging_name!r}",
                 )
-            fsync_dir(vms_dir)
-            fsync_dir(commit_root)
+            try:
+                _fsync_dir_strict(vms_dir)
+                _fsync_dir_strict(commit_root)
+            except OSError as exc:
+                return (
+                    "publish_failed",
+                    f"Quarantined staged Tart VM {staging_name!r} at {commit_dir}, but "
+                    f"directory sync failed: {exc} (retained journaled holding slot for retry)",
+                )
 
         def _restore_quarantined_stage() -> str:
             try:
@@ -1978,8 +2054,14 @@ class MacTartVmDriver:
             except OSError as exc:
                 return f"retained quarantined stage at {commit_dir} (restore failed: {exc})"
             if restored is True:
-                fsync_dir(vms_dir)
-                fsync_dir(commit_root)
+                try:
+                    _fsync_dir_strict(vms_dir)
+                    _fsync_dir_strict(commit_root)
+                except OSError as exc:
+                    return (
+                        f"restored staged VM {staging_name!r}, but directory sync failed ({exc}); "
+                        "retained commit slot in journal"
+                    )
                 with contextlib.suppress(OSError):
                     commit_root.rmdir()
                 with contextlib.suppress(FabricError, OSError):
@@ -1988,15 +2070,31 @@ class MacTartVmDriver:
             return f"retained quarantined stage at {commit_dir} ({staging_name!r} occupied)"
 
         # Phase 2: Re-verify required VM files & identity after isolating outside `vms/`.
-        held_missing_err = _validate_tart_vm_required_files(commit_dir)
-        if held_missing_err is not None:
+        held_req_status, held_req_detail = _check_tart_vm_required_files(commit_dir)
+        if held_req_status == "inspection_error":
+            restore_note = _restore_quarantined_stage()
+            return (
+                "publish_failed",
+                f"Unable to inspect quarantined Tart VM {staging_name!r} before publication "
+                f"({held_req_detail}; {restore_note}); refusing to publish under {clean_name!r}",
+            )
+        if held_req_status == "missing":
             restore_note = _restore_quarantined_stage()
             return (
                 "stage_incomplete",
                 f"Staged Tart VM {staging_name!r} is incomplete before publication "
-                f"({held_missing_err}; {restore_note}); refusing to publish under {clean_name!r}",
+                f"({held_req_detail}; {restore_note}); refusing to publish under {clean_name!r}",
             )
-        held_identity = self._read_vm_instance_identity_at_dir(commit_dir)
+        held_id_status, held_identity, held_id_detail = self._inspect_vm_instance_identity_at_dir(
+            commit_dir
+        )
+        if held_id_status == "inspection_error":
+            restore_note = _restore_quarantined_stage()
+            return (
+                "publish_failed",
+                f"Unable to inspect identity of quarantined Tart VM {staging_name!r} "
+                f"({held_id_detail}; {restore_note}); refusing to publish under {clean_name!r}",
+            )
         if held_identity is None or not _vm_identities_match(held_identity, expected_identity):
             restore_note = _restore_quarantined_stage()
             return (
@@ -2030,18 +2128,50 @@ class MacTartVmDriver:
                 f"of {clean_name!r} ({restore_note})",
             )
 
-        fsync_dir(vms_dir)
-        fsync_dir(commit_root)
+        # Fail closed on post-rename directory sync errors BEFORE retiring the staging journal
+        # so the rename durability is guaranteed even when `vms_dir` and journal are on
+        # different volumes.
+        try:
+            _fsync_dir_strict(vms_dir)
+            _fsync_dir_strict(commit_root)
+        except OSError as exc:
+            return (
+                "publish_sync_failed",
+                f"Published Tart VM {clean_name!r} at {dst_dir}, but directory sync failed: "
+                f"{exc}; preserved provenance and staging journal for retry",
+            )
         with contextlib.suppress(OSError):
             commit_root.rmdir()
 
-        # Phase 4: Post-publish required files & identity check so provenance never lies.
-        pub_missing_err = _validate_tart_vm_required_files(dst_dir)
-        published_identity = self._read_vm_instance_identity_at_dir(dst_dir)
-        if (
-            pub_missing_err is not None
-            or published_identity is None
-            or not _vm_identities_match(published_identity, expected_identity)
+        # Phase 4: Post-publish required files & identity check, separating transient
+        # inspection errors (preserve provenance & journal for retry) from confirmed
+        # missing files or identity mismatches (clear destination provenance).
+        pub_req_status, pub_req_detail = _check_tart_vm_required_files(dst_dir)
+        if pub_req_status == "inspection_error":
+            return (
+                "publish_verification_failed",
+                f"Published Tart VM {clean_name!r} at {dst_dir}, but post-publish file "
+                f"inspection failed ({pub_req_detail}); preserved provenance and staging "
+                "journal for retry",
+            )
+        if pub_req_status == "missing":
+            return (
+                "publish_identity_mismatch",
+                f"Published Tart VM {clean_name!r} is incomplete ({pub_req_detail}); "
+                "removed destination provenance record",
+            )
+        pub_id_status, published_identity, pub_id_detail = (
+            self._inspect_vm_instance_identity_at_dir(dst_dir)
+        )
+        if pub_id_status == "inspection_error":
+            return (
+                "publish_verification_failed",
+                f"Published Tart VM {clean_name!r} at {dst_dir}, but post-publish identity "
+                f"inspection failed ({pub_id_detail}); preserved provenance and staging "
+                "journal for retry",
+            )
+        if published_identity is None or not _vm_identities_match(
+            published_identity, expected_identity
         ):
             return (
                 "publish_identity_mismatch",
@@ -2058,6 +2188,8 @@ class MacTartVmDriver:
         meta_dir = self._vm_meta_dir
         if not os.path.lexists(meta_dir) or meta_dir.is_symlink() or not meta_dir.is_dir():
             return
+        tart_home = self._resolved_tart_home()
+        vms_dir = tart_home / "vms"
         removed_any = False
         try:
             entries = list(meta_dir.iterdir())
@@ -2066,7 +2198,7 @@ class MacTartVmDriver:
         for entry in entries:
             if entry.suffix != ".json" or entry.is_symlink():
                 continue
-            if entry.stem not in live_names:
+            if entry.stem not in live_names and _lstat_presence(vms_dir / entry.stem) is False:
                 try:
                     if entry.is_file():
                         entry.unlink(missing_ok=True)
@@ -2080,8 +2212,6 @@ class MacTartVmDriver:
         staging_dir = self._vm_staging_dir
         if not os.path.lexists(staging_dir) or staging_dir.is_symlink() or not staging_dir.is_dir():
             return
-        tart_home = self._resolved_tart_home()
-        vms_dir = tart_home / "vms"
         removed_staging_parent = False
         try:
             vm_dirs = list(staging_dir.iterdir())
@@ -2137,11 +2267,32 @@ class MacTartVmDriver:
                         # Preserve the recovery journal if the holding slot exists OR cannot
                         # be inspected (e.g. transient EACCES on `.simbox-commit`).
                         continue
+                # Preserve an unretired publication journal while its destination exists (or
+                # cannot be inspected) so retry can finish strict sync + post-publish checks
+                # before retiring the journal.
+                pub_dest_pending = False
+                raw_vm_name = doc.get("vm_name")
+                if (
+                    doc.get("clone_completed") is True
+                    and raw_commit_slot is not None
+                    and isinstance(raw_vm_name, str)
+                    and raw_vm_name
+                ):
+                    try:
+                        clean_dest = validate_driver_device_name(raw_vm_name)
+                    except FabricError:
+                        pub_dest_pending = True
+                    else:
+                        if clean_dest == raw_vm_name:
+                            pub_dest_pending = _lstat_presence(vms_dir / clean_dest) is not False
+                        else:
+                            pub_dest_pending = True
                 stage_present = _lstat_presence(vms_dir / staging_name)
                 if (
                     staging_name not in live_names
                     and stage_present is False
                     and holding_present is False
+                    and not pub_dest_pending
                 ):
                     try:
                         entry.unlink(missing_ok=True)
@@ -2757,6 +2908,154 @@ class MacTartVmDriver:
         )
         return self._list_local_vms(tart_bin, timeout=self._tart_timeout)
 
+    def _reconcile_existing_vm_for_ensure(
+        self,
+        *,
+        clean_name: str,
+        existing: Mapping[str, Any],
+        spec: DeviceSpec,
+        tart_home_resolved: Path,
+        vms_dir: Path,
+        started: float,
+    ) -> DriverActionResult:
+        """Revalidate an existing Tart VM, retiring any pending publication journal safely."""
+        dest_dir = vms_dir / clean_name
+        recorded = self._load_vm_meta_record(clean_name)
+        live_identity: dict[str, Any] | None = None
+        if recorded is not None:
+            id_status, live_identity, id_detail = self._inspect_vm_instance_identity_at_dir(
+                dest_dir
+            )
+            if id_status == "inspection_error":
+                raise FabricError(
+                    f"Unable to inspect existing Tart VM {clean_name!r} ({id_detail}); "
+                    "preserved provenance and recovery records for retry.",
+                    hint=f"Check filesystem health/permissions on {dest_dir} and retry.",
+                )
+            if live_identity is None:
+                # Cannot verify VM instance identity; fall back to unverified-VM path.
+                recorded = None
+            elif not _vm_identities_match(live_identity, recorded["instance_identity"]):
+                # VM or guest disk was replaced outside simbox; discard stale record.
+                self._remove_vm_meta_record(clean_name)
+                recorded = None
+
+        # Reconcile any unretired publication journal for `clean_name` left behind by an
+        # earlier post-publish sync or transient inspection failure: verify required files,
+        # strictly sync `vms_dir` (+ holding root), and retire the journal ONLY once
+        # durability and completeness are confirmed.
+        pending_pub_journals = [
+            rec
+            for rec in self._find_vm_staging_records(clean_name)
+            if rec["clone_completed"]
+            and rec["staged_identity"] is not None
+            and rec["commit_slot"] is not None
+        ]
+        for pending_rec in pending_pub_journals:
+            if (
+                recorded is not None
+                and live_identity is not None
+                and _vm_identities_match(live_identity, pending_rec["staged_identity"])
+            ):
+                req_status, req_detail = _check_tart_vm_required_files(dest_dir)
+                if req_status == "inspection_error":
+                    raise FabricError(
+                        f"Unable to inspect published Tart VM {clean_name!r} "
+                        f"({req_detail}); preserved provenance and staging journal for retry.",
+                        hint=f"Check filesystem health/permissions on {dest_dir} and retry.",
+                    )
+                if req_status == "missing":
+                    self._remove_vm_meta_record(clean_name)
+                    self._remove_vm_staging_record(clean_name, str(pending_rec["staging_name"]))
+                    raise FabricError(
+                        f"Published Tart VM {clean_name!r} is incomplete "
+                        f"({req_detail}); removed destination provenance record.",
+                        hint=f"Inspect or remove {dest_dir} and retry ensure_device().",
+                    )
+                try:
+                    _fsync_dir_strict(vms_dir)
+                    holding_path, holding_unsafe = self._resolve_commit_slot_path(
+                        tart_home_resolved,
+                        vms_dir,
+                        pending_rec["commit_scope"],
+                        pending_rec["commit_slot"],
+                    )
+                    if not holding_unsafe and holding_path is not None:
+                        holding_root = holding_path.parent
+                        if _lstat_presence(holding_root) is True:
+                            _fsync_dir_strict(holding_root)
+                            with contextlib.suppress(OSError):
+                                holding_root.rmdir()
+                except OSError as exc:
+                    raise FabricError(
+                        f"Failed to sync Tart VM storage directory for {clean_name!r}: "
+                        f"{exc}; preserved provenance and staging journal for retry."
+                    ) from exc
+                self._remove_vm_staging_record(clean_name, str(pending_rec["staging_name"]))
+
+        recorded_runtimes: tuple[str, ...] | None = (
+            tuple(recorded["verified_runtimes"]) if recorded is not None else None
+        )
+        if spec.runtime is not None:
+            _validate_tart_runtime_matches(
+                spec.runtime,
+                str(existing["name"]),
+                target_label="existing Tart VM",
+                verified_runtimes=recorded_runtimes,
+            )
+        return DriverActionResult(
+            ok=True,
+            backend=self.backend,
+            node_id=self._node_id,
+            action="ensure-device",
+            device=clean_name,
+            detail=f"Tart VM {clean_name!r} already exists (state={existing['state']})",
+            duration_ms=self._duration_ms(started),
+            data={
+                "action": "exists",
+                "created": False,
+                "device_id": clean_name,
+                "lifecycle_transition": "already_exists",
+                "prior_state": existing["state"],
+                "state": existing["state"],
+                "running": existing["running"],
+                "recorded_source": recorded["source"] if recorded is not None else None,
+                "vm": sanitize_json_data(existing),
+            },
+        )
+
+    @staticmethod
+    def _ensure_absent_dest_on_disk(vms_dir: Path, clean_name: str) -> None:
+        """Fail closed if ``vms_dir / clean_name`` exists on disk or cannot be inspected."""
+        dest_dir = vms_dir / clean_name
+        dest_present = _lstat_presence(dest_dir)
+        if dest_present is None:
+            raise FabricError(
+                f"Unable to inspect Tart VM directory {dest_dir} for "
+                f"{clean_name!r}; refusing to assume absence.",
+                hint=f"Check filesystem permissions on {vms_dir} and retry.",
+            )
+        if dest_present is not True:
+            return
+        dest_req_status, dest_req_detail = _check_tart_vm_required_files(dest_dir)
+        if dest_req_status == "inspection_error":
+            raise FabricError(
+                f"Unable to inspect existing Tart VM {clean_name!r} "
+                f"({dest_req_detail}); preserved provenance and staging journal for retry.",
+                hint=f"Check filesystem health/permissions on {dest_dir} and retry.",
+            )
+        if dest_req_status == "missing":
+            raise FabricError(
+                f"Tart VM {clean_name!r} exists on disk at {dest_dir} "
+                f"but is incomplete ({dest_req_detail}); refusing to overwrite.",
+                hint=f"Inspect or remove {dest_dir} before retrying.",
+            )
+        raise FabricError(
+            f"Tart VM directory {dest_dir} already exists on disk but "
+            "was not returned by 'tart list'; refusing to overwrite.",
+            hint=f"Inspect {dest_dir} with 'tart list' and retry.",
+        )
+
     def ensure_device(self, spec: DeviceSpec, *, dry_run: bool = False) -> DriverActionResult:
         """Ensure a local Tart VM exists, cloning from ``spec.preset`` only if absent.
 
@@ -2816,53 +3115,25 @@ class MacTartVmDriver:
             hint="Install Tart on bare-metal Apple Silicon ('brew install cirruslabs/cli/tart').",
         )
         with self._ensure_lock(timeout=self._clone_timeout):
-            resolved_store = str(self._resolved_tart_home())
+            tart_home_resolved = self._resolved_tart_home()
+            resolved_store = str(tart_home_resolved)
+            vms_dir = tart_home_resolved / "vms"
             local_vms = self._list_local_vms(tart_bin, timeout=self._tart_timeout)
             live_names = {str(vm["name"]) for vm in local_vms}
             self._prune_absent_vm_meta(live_names)
 
             existing = next((vm for vm in local_vms if vm["name"] == clean_name), None)
             if existing is not None:
-                recorded = self._load_vm_meta_record(clean_name)
-                if recorded is not None:
-                    live_identity = self._read_tart_vm_instance_identity(clean_name)
-                    if live_identity is None:
-                        # Cannot verify VM instance identity; fall back to unverified-VM path.
-                        recorded = None
-                    elif not _vm_identities_match(live_identity, recorded["instance_identity"]):
-                        # VM or guest disk was replaced outside simbox; discard stale record.
-                        self._remove_vm_meta_record(clean_name)
-                        recorded = None
-                recorded_runtimes: tuple[str, ...] | None = (
-                    tuple(recorded["verified_runtimes"]) if recorded is not None else None
+                return self._reconcile_existing_vm_for_ensure(
+                    clean_name=clean_name,
+                    existing=existing,
+                    spec=spec,
+                    tart_home_resolved=tart_home_resolved,
+                    vms_dir=vms_dir,
+                    started=started,
                 )
-                if spec.runtime is not None:
-                    _validate_tart_runtime_matches(
-                        spec.runtime,
-                        str(existing["name"]),
-                        target_label="existing Tart VM",
-                        verified_runtimes=recorded_runtimes,
-                    )
-                return DriverActionResult(
-                    ok=True,
-                    backend=self.backend,
-                    node_id=self._node_id,
-                    action="ensure-device",
-                    device=clean_name,
-                    detail=f"Tart VM {clean_name!r} already exists (state={existing['state']})",
-                    duration_ms=self._duration_ms(started),
-                    data={
-                        "action": "exists",
-                        "created": False,
-                        "device_id": clean_name,
-                        "lifecycle_transition": "already_exists",
-                        "prior_state": existing["state"],
-                        "state": existing["state"],
-                        "running": existing["running"],
-                        "recorded_source": recorded["source"] if recorded is not None else None,
-                        "vm": sanitize_json_data(existing),
-                    },
-                )
+
+            self._ensure_absent_dest_on_disk(vms_dir, clean_name)
 
             # Pre-validate metadata & staging directory/target symlink safety and bounded
             # record size BEFORE starting `tart clone` so metadata errors never waste a clone.
@@ -2954,8 +3225,6 @@ class MacTartVmDriver:
             resumed_commit_scope: str | None = None
             resumed_commit_slot: str | None = None
             retained_unverified_stages: list[str] = []
-            tart_home_resolved = self._resolved_tart_home()
-            vms_dir = tart_home_resolved / "vms"
             existing_stages = self._find_vm_staging_records(clean_name)
             for rec in existing_stages:
                 cand_staging = str(rec["staging_name"])
@@ -3000,24 +3269,49 @@ class MacTartVmDriver:
                 )
                 if rec["source"] != source or not runtime_ok:
                     continue
+                # Inspect confirmed on-disk stages directly (even when omitted from `tart list`,
+                # e.g. Tart 2.24.0 omits VMs missing `nvram.bin`) so missing required files
+                # report the exact file rather than a generic identity mismatch.
                 active_stage_dir: Path | None
                 if holding_on_disk and holding_path is not None:
                     active_stage_dir = holding_path
-                    live_stage_identity = self._read_vm_instance_identity_at_dir(holding_path)
-                elif cand_staging in live_names:
+                elif stage_on_disk:
                     active_stage_dir = vms_dir / cand_staging
-                    live_stage_identity = self._read_tart_vm_instance_identity(cand_staging)
                 else:
                     active_stage_dir = None
-                    live_stage_identity = None
+
+                live_stage_identity: dict[str, Any] | None = None
                 if active_stage_dir is not None:
-                    missing_err = _validate_tart_vm_required_files(active_stage_dir)
-                    if missing_err is not None:
+                    stage_req_status, stage_req_detail = _check_tart_vm_required_files(
+                        active_stage_dir
+                    )
+                    if stage_req_status == "inspection_error":
+                        raise FabricError(
+                            f"Unable to inspect staged Tart VM {cand_staging!r} for "
+                            f"{clean_name!r} ({stage_req_detail}); refusing to publish.",
+                            hint=(
+                                f"Check filesystem health/permissions on {active_stage_dir} "
+                                "and retry."
+                            ),
+                        )
+                    if stage_req_status == "missing":
                         raise FabricError(
                             f"Staged Tart VM {cand_staging!r} for {clean_name!r} is incomplete "
-                            f"({missing_err}); refusing to publish.",
+                            f"({stage_req_detail}); refusing to publish.",
                             hint=(
                                 f"Inspect or remove {active_stage_dir} and retry ensure_device()."
+                            ),
+                        )
+                    stage_id_status, live_stage_identity, stage_id_detail = (
+                        self._inspect_vm_instance_identity_at_dir(active_stage_dir)
+                    )
+                    if stage_id_status == "inspection_error":
+                        raise FabricError(
+                            f"Unable to inspect identity of staged Tart VM {cand_staging!r} "
+                            f"for {clean_name!r} ({stage_id_detail}); refusing to publish.",
+                            hint=(
+                                f"Check filesystem health/permissions on {active_stage_dir} "
+                                "and retry."
                             ),
                         )
                 if live_stage_identity is None or not _vm_identities_match(
@@ -3155,11 +3449,13 @@ class MacTartVmDriver:
                         },
                     )
 
-                missing_err = _validate_tart_vm_required_files(vms_dir / staging_name)
-                if missing_err is not None:
+                clone_req_status, clone_req_detail = _check_tart_vm_required_files(
+                    vms_dir / staging_name
+                )
+                if clone_req_status != "ok":
                     raise FabricError(
                         f"Staged Tart VM {staging_name!r} for {clean_name!r} is incomplete "
-                        f"({missing_err}); refusing to publish an incomplete clone.",
+                        f"({clone_req_detail}); refusing to publish an incomplete clone.",
                         hint=(
                             "Verify TART_HOME matches Tart's local VM storage and inspect or "
                             f"remove {staging_name!r} via 'tart delete {staging_name}'."
@@ -3249,7 +3545,11 @@ class MacTartVmDriver:
                 resumed_commit_slot=resumed_commit_slot,
             )
             if pub_status != "ok":
-                if provenance_recorded:
+                preserve_published_records = pub_status in (
+                    "publish_sync_failed",
+                    "publish_verification_failed",
+                )
+                if provenance_recorded and not preserve_published_records:
                     self._remove_vm_meta_record(clean_name)
                 stage_retained = pub_status != "publish_identity_mismatch"
                 if not stage_retained:

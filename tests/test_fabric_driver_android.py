@@ -5144,3 +5144,373 @@ def test_root_dependent_earlier_relative_sysdir_retains_verified_sdk_root_for_bo
     )
     assert meta_abs_only.runtime == "android-34"
     assert meta_abs_only.selected_sdk_root is None
+
+
+# ---------------------------------------------------------------------------
+# PR #66 Round 10 Review Regression Tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("case_id", "entry1_files", "entry2_api", "entry2_files", "expect_verified"),
+    [
+        # Conflict cases: higher-priority filename in entry 2 (API 35) overrides entry 1 (API 34)
+        (
+            "kernel_ranchu_64_in_entry2",
+            ("system.img", "ramdisk.img", "kernel-ranchu"),
+            "android-35",
+            ("kernel-ranchu-64",),
+            False,
+        ),
+        (
+            "system_qemu_in_entry2",
+            ("system.img", "ramdisk.img", "kernel-ranchu"),
+            "android-35",
+            ("system-qemu.img",),
+            False,
+        ),
+        (
+            "vendor_qemu_in_entry2",
+            ("system.img", "ramdisk.img", "kernel-ranchu", "vendor.img"),
+            "android-35",
+            ("vendor-qemu.img",),
+            False,
+        ),
+        # Inverse controls: entry 1 wins every group OR entry 2 matches the exact same API 34 pkg
+        (
+            "entry1_has_kernel_ranchu_64",
+            ("system.img", "ramdisk.img", "kernel-ranchu-64"),
+            "android-35",
+            ("kernel-ranchu-64", "kernel-ranchu"),
+            True,
+        ),
+        (
+            "entry2_only_lower_priority_kernel_qemu",
+            ("system.img", "ramdisk.img", "kernel-ranchu"),
+            "android-35",
+            ("kernel-qemu",),
+            True,
+        ),
+        (
+            "same_package_kernel_ranchu_64_in_entry2",
+            ("system.img", "ramdisk.img", "kernel-ranchu"),
+            "android-34",
+            ("kernel-ranchu-64",),
+            True,
+        ),
+    ],
+)
+def test_boot_file_filename_precedence_across_search_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case_id: str,
+    entry1_files: tuple[str, ...],
+    entry2_api: str,
+    entry2_files: tuple[str, ...],
+    expect_verified: bool,
+) -> None:
+    """Match Android Emulator filename-first lookup (e.g. kernel-ranchu-64 before kernel-ranchu)."""
+    paths = SimboxPaths(home=tmp_path / f"simbox-{case_id}")
+    kvm_dev = tmp_path / "kvm"
+    kvm_dev.touch()
+    avd_home = tmp_path / f"avd-home-{case_id}"
+    avd_home.mkdir()
+    monkeypatch.setenv("ANDROID_AVD_HOME", str(avd_home))
+
+    launch_env_file = tmp_path / f"launch_env_{case_id}.json"
+    sdk_a = tmp_path / f"sdk-a-{case_id}"
+
+    _make_sdk_layout(
+        sdk_a,
+        with_avdmanager=False,
+        emulator_script=f"""
+            import json, os, pathlib, sys, time
+            if "-accel-check" in sys.argv:
+                print("accel:\\n0\\nKVM (version 12) is installed and usable.\\naccel")
+                sys.exit(0)
+            if "-list-avds" in sys.argv:
+                print("pixel-kernel-order")
+                sys.exit(0)
+            tmp_env = pathlib.Path({str(launch_env_file)!r} + f".{{os.getpid()}}.tmp")
+            tmp_env.write_text(
+                json.dumps({{
+                    "android_home": os.environ.get("ANDROID_HOME"),
+                    "android_sdk_root": os.environ.get("ANDROID_SDK_ROOT"),
+                }}),
+                encoding="utf-8",
+            )
+            os.replace(tmp_env, {str(launch_env_file)!r})
+            time.sleep(30.0)
+        """,
+        adb_script=f"""
+            import pathlib, sys
+            args = sys.argv[1:]
+            booted = pathlib.Path({str(launch_env_file)!r}).exists()
+            if args == ["devices", "-l"]:
+                print("List of devices attached")
+                if booted:
+                    print("emulator-5554          device transport_id:1")
+                sys.exit(0)
+            if args == ["-s", "emulator-5554", "emu", "avd", "name"]:
+                print("pixel-kernel-order")
+                print("OK")
+                sys.exit(0)
+            if args == ["-s", "emulator-5554", "shell", "getprop", "sys.boot_completed"]:
+                print("1")
+                sys.exit(0)
+            sys.exit(1)
+        """,
+        system_images=(),
+    )
+
+    # Entry 1: absolute API 34 directory; Entry 2: relative under sdk_a so both entries are
+    # always active in the single evaluated launch root.
+    entry1_dir = (
+        tmp_path / f"ext-{case_id}" / "system-images" / "android-34" / "google_apis" / "x86_64"
+    )
+    entry1_dir.mkdir(parents=True)
+    for fname in entry1_files:
+        (entry1_dir / fname).write_bytes(f"api34-{fname}".encode())
+
+    entry2_dir = sdk_a / "system-images" / entry2_api / "google_apis" / "x86_64"
+    entry2_dir.mkdir(parents=True)
+    for fname in entry2_files:
+        (entry2_dir / fname).write_bytes(f"{entry2_api}-{fname}".encode())
+
+    (avd_home / "pixel-kernel-order.ini").write_text("target=android-34\n", encoding="utf-8")
+    avd_dir = avd_home / "pixel-kernel-order.avd"
+    avd_dir.mkdir()
+    (avd_dir / "config.ini").write_text(
+        "hw.device.name=pixel_8\n"
+        f"image.sysdir.1={entry1_dir}/\n"
+        f"image.sysdir.2=system-images/{entry2_api}/google_apis/x86_64/\n",
+        encoding="utf-8",
+    )
+
+    driver = AndroidDriver(
+        paths=paths,
+        sdk_root=sdk_a,
+        kvm_device=kvm_dev,
+        boot_timeout=10.0,
+        poll_interval=0.05,
+    )
+
+    manifest = driver.probe_capabilities()
+    ensure_34 = driver.ensure_device(
+        DeviceSpec(
+            name="pixel-kernel-order",
+            platform="android",
+            preset="pixel_8",
+            runtime="android-34",
+        )
+    )
+    ensure_35 = driver.ensure_device(
+        DeviceSpec(
+            name="pixel-kernel-order",
+            platform="android",
+            preset="pixel_8",
+            runtime="android-35",
+        )
+    )
+
+    if not expect_verified:
+        assert manifest.status is NodeStatus.DEGRADED
+        assert manifest.supported_steps == ()
+        assert StepKind.BOOT not in manifest.supported_steps
+        assert manifest.supported_runtimes == ()
+        assert ensure_34.ok is False
+        assert ensure_34.data["conflict"] is True
+        assert ensure_34.data["actual_runtime"] is None
+        assert ensure_35.ok is False
+        assert ensure_35.data["conflict"] is True
+        assert ensure_35.data["actual_runtime"] is None
+    else:
+        assert manifest.status is NodeStatus.READY
+        assert StepKind.BOOT in manifest.supported_steps
+        assert manifest.supported_runtimes == (
+            "android-34",
+            "system-images;android-34;google_apis;x86_64",
+        )
+        assert ensure_34.ok is True, ensure_34.detail
+        assert ensure_35.ok is False
+        assert ensure_35.data["actual_runtime"] == "android-34"
+        boot_res = driver.boot_device("pixel-kernel-order")
+        pid = boot_res.data.get("pid")
+        try:
+            assert boot_res.ok is True, boot_res.detail
+            expected_root = str(sdk_a)
+            assert boot_res.data["sdk_root"] == expected_root
+            env_data = json.loads(launch_env_file.read_text(encoding="utf-8"))
+            assert env_data["android_home"] == expected_root
+        finally:
+            if isinstance(pid, int):
+                with contextlib.suppress(OSError):
+                    os.killpg(pid, signal.SIGKILL)
+
+
+@pytest.mark.parametrize("has_config_ini_file", [True, False])
+def test_pointer_ini_sysdir_does_not_establish_bootability_only_config_ini_qualifies(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    has_config_ini_file: bool,
+) -> None:
+    """Pointer INI image.sysdir keeps runtime metadata fallback but NEVER proves BOOT support."""
+    paths = SimboxPaths(home=tmp_path / f"simbox-{has_config_ini_file}")
+    kvm_dev = tmp_path / "kvm"
+    kvm_dev.touch()
+    avd_home = tmp_path / f"avd-home-{has_config_ini_file}"
+    avd_home.mkdir()
+    monkeypatch.setenv("ANDROID_AVD_HOME", str(avd_home))
+
+    launch_env_file = tmp_path / f"launch_env_{has_config_ini_file}.json"
+    sdk = tmp_path / f"sdk-{has_config_ini_file}"
+    _make_sdk_layout(
+        sdk,
+        with_avdmanager=False,
+        emulator_script=f"""
+            import json, os, pathlib, sys, time
+            if "-accel-check" in sys.argv:
+                print("accel:\\n0\\nKVM (version 12) is installed and usable.\\naccel")
+                sys.exit(0)
+            if "-list-avds" in sys.argv:
+                print("pixel-ptr-sysdir")
+                sys.exit(0)
+            tmp_env = pathlib.Path({str(launch_env_file)!r} + f".{{os.getpid()}}.tmp")
+            tmp_env.write_text(
+                json.dumps({{
+                    "android_home": os.environ.get("ANDROID_HOME"),
+                    "android_sdk_root": os.environ.get("ANDROID_SDK_ROOT"),
+                }}),
+                encoding="utf-8",
+            )
+            os.replace(tmp_env, {str(launch_env_file)!r})
+            time.sleep(30.0)
+        """,
+        adb_script=f"""
+            import pathlib, sys
+            args = sys.argv[1:]
+            booted = pathlib.Path({str(launch_env_file)!r}).exists()
+            if args == ["devices", "-l"]:
+                print("List of devices attached")
+                if booted:
+                    print("emulator-5554          device transport_id:1")
+                sys.exit(0)
+            if args == ["-s", "emulator-5554", "emu", "avd", "name"]:
+                print("pixel-ptr-sysdir")
+                print("OK")
+                sys.exit(0)
+            if args == ["-s", "emulator-5554", "shell", "getprop", "sys.boot_completed"]:
+                print("1")
+                sys.exit(0)
+            sys.exit(1)
+        """,
+        system_images=(("android-35", "google_apis", "x86_64"),),
+    )
+
+    # Complete API 35 image is installed on disk, but image.sysdir.1 appears ONLY in pointer INI!
+    (avd_home / "pixel-ptr-sysdir.ini").write_text(
+        "target=android-35\nimage.sysdir.1=system-images/android-35/google_apis/x86_64/\n",
+        encoding="utf-8",
+    )
+    avd_dir = avd_home / "pixel-ptr-sysdir.avd"
+    if has_config_ini_file:
+        avd_dir.mkdir()
+        (avd_dir / "config.ini").write_text("hw.device.name=pixel_8\n", encoding="utf-8")
+
+    # 1. Pointer INI metadata still identifies API 35, but MUST NOT mark bootable or select root.
+    ptr_only_meta = android_mod._read_avd_metadata_from_disk(
+        "pixel-ptr-sysdir",
+        env={"ANDROID_AVD_HOME": str(avd_home)},
+        sdk_roots=(sdk,),
+    )
+    assert ptr_only_meta.runtime == "android-35"
+    assert ptr_only_meta.package_id == "system-images;android-35;google_apis;x86_64"
+    assert ptr_only_meta.has_verified_boot_files is False
+    assert ptr_only_meta.selected_sdk_root is None
+
+    driver = AndroidDriver(
+        paths=paths,
+        sdk_root=sdk,
+        kvm_device=kvm_dev,
+        boot_timeout=10.0,
+        poll_interval=0.05,
+    )
+
+    manifest_ptr = driver.probe_capabilities()
+    assert manifest_ptr.status is NodeStatus.DEGRADED
+    assert manifest_ptr.supported_steps == ()
+    assert StepKind.BOOT not in manifest_ptr.supported_steps
+    assert manifest_ptr.supported_runtimes == ()
+    assert any("pixel-ptr-sysdir" in w for w in manifest_ptr.warnings)
+
+    preset = "pixel_8" if has_config_ini_file else "default"
+    ensure_match = driver.ensure_device(
+        DeviceSpec(
+            name="pixel-ptr-sysdir",
+            platform="android",
+            preset=preset,
+            runtime="android-35",
+        )
+    )
+    assert ensure_match.ok is True, ensure_match.detail
+    assert "metadata_repaired" not in ensure_match.data
+
+    ensure_mismatch = driver.ensure_device(
+        DeviceSpec(
+            name="pixel-ptr-sysdir",
+            platform="android",
+            preset=preset,
+            runtime="android-34",
+        )
+    )
+    assert ensure_mismatch.ok is False
+    assert ensure_mismatch.data["conflict"] is True
+    assert ensure_mismatch.data["actual_runtime"] == "android-35"
+
+    # 2. Inverse control: once config.ini itself declares the complete image.sysdir.1,
+    #    probe advertises READY + BOOT + API 35, ensure repairs sidecar, and boot launches sdk.
+    avd_dir.mkdir(exist_ok=True)
+    (avd_dir / "config.ini").write_text(
+        "hw.device.name=pixel_8\nimage.sysdir.1=system-images/android-35/google_apis/x86_64/\n",
+        encoding="utf-8",
+    )
+
+    cfg_meta = android_mod._read_avd_metadata_from_disk(
+        "pixel-ptr-sysdir",
+        env={"ANDROID_AVD_HOME": str(avd_home)},
+        sdk_roots=(sdk,),
+    )
+    assert cfg_meta.has_verified_boot_files is True
+    assert cfg_meta.selected_sdk_root == sdk
+
+    manifest_cfg = driver.probe_capabilities()
+    assert manifest_cfg.status is NodeStatus.READY
+    assert StepKind.BOOT in manifest_cfg.supported_steps
+    assert manifest_cfg.supported_runtimes == (
+        "android-35",
+        "system-images;android-35;google_apis;x86_64",
+    )
+
+    ensure_cfg = driver.ensure_device(
+        DeviceSpec(
+            name="pixel-ptr-sysdir",
+            platform="android",
+            preset="pixel_8",
+            runtime="android-35",
+        )
+    )
+    assert ensure_cfg.ok is True, ensure_cfg.detail
+    assert ensure_cfg.data["metadata_repaired"] is True
+    assert ensure_cfg.data["sdk_root"] == str(sdk)
+
+    boot_res = driver.boot_device("pixel-ptr-sysdir")
+    pid = boot_res.data.get("pid")
+    try:
+        assert boot_res.ok is True, boot_res.detail
+        assert boot_res.data["sdk_root"] == str(sdk)
+        env_data = json.loads(launch_env_file.read_text(encoding="utf-8"))
+        assert env_data["android_home"] == str(sdk)
+    finally:
+        if isinstance(pid, int):
+            with contextlib.suppress(OSError):
+                os.killpg(pid, signal.SIGKILL)

@@ -42,6 +42,7 @@ from simbox.fabric.protocol import (
     DriverRegistry,
     SimboxDriver,
     merge_labels,
+    resolve_boot_transition_record,
     sanitize_detail,
     sanitize_single_line,
     sanitize_warning,
@@ -2242,9 +2243,14 @@ class _BootProvisionalTracker:
         prior_owned_devices: dict[_DeviceRecordKey, dict[str, Any]],
         clear_if_unknown: bool,
         created_by_ensure: bool = False,
+        boot_exc: BaseException | None = None,
     ) -> None:
-        transition = getattr(driver, "last_boot_transition", None)
-        if isinstance(transition, dict):
+        transition = resolve_boot_transition_record(
+            driver,
+            boot_res=None,
+            boot_exc=boot_exc,
+        )
+        if isinstance(transition, Mapping):
             did_transition = transition.get("did_transition")
             attempted = transition.get("attempted") is True
             if did_transition is False:
@@ -2479,6 +2485,7 @@ def _execute_apply_boot_step(
                 prior_owned_devices=prior_owned_devices,
                 clear_if_unknown=True,
                 created_by_ensure=created_by_ensure,
+                boot_exc=exc,
             )
             err_msg = _sanitize_error_message(
                 f"boot-device failed for {dev.name!r} on {act.node_id}: {exc}"
@@ -2496,7 +2503,7 @@ def _execute_apply_boot_step(
             )
             errors.append(err_msg)
             return False
-        except BaseException:
+        except BaseException as exc:
             provisional.reconcile_boot_exception(
                 driver=driver,
                 resolved_id=resolved_id,
@@ -2505,6 +2512,7 @@ def _execute_apply_boot_step(
                 prior_owned_devices=prior_owned_devices,
                 clear_if_unknown=False,
                 created_by_ensure=created_by_ensure,
+                boot_exc=exc,
             )
             raise
 

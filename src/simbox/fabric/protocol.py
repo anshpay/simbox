@@ -1435,6 +1435,81 @@ def restore_contained_regular_files(
     return sorted(copied_rel), total_bytes
 
 
+def _has_boot_transition_evidence(rec: Mapping[str, Any]) -> bool:
+    return (
+        "did_transition" in rec
+        or rec.get("already_booted") is True
+        or rec.get("started_by_us") is True
+    )
+
+
+def resolve_boot_transition_record(
+    driver: SimboxDriver,
+    *,
+    boot_res: DriverActionResult | None = None,
+    boot_exc: BaseException | None = None,
+) -> Mapping[str, Any] | None:
+    """Resolve the authoritative boot transition record for a specific boot operation.
+
+    Prefers operation-scoped transition evidence carried on ``boot_exc`` or ``boot_res``
+    (embedded ``boot_transition`` dict, ``driver.get_boot_transition(boot_op_id)``, or
+    inline ``did_transition`` in ``boot_res.data``) over the driver's shared
+    ``last_boot_transition`` attribute so concurrent boots never misattribute ownership
+    across operations. Never borrows another operation's ``last_boot_transition`` when an
+    explicit ``boot_op_id`` is present; preserves legacy fallback to
+    ``driver.last_boot_transition`` when no operation-scoped metadata is carried.
+    """
+    if boot_exc is not None:
+        exc_rec = getattr(boot_exc, "boot_transition", None)
+        if isinstance(exc_rec, Mapping) and _has_boot_transition_evidence(exc_rec):
+            return exc_rec
+        exc_op_id = getattr(boot_exc, "boot_op_id", None)
+        if isinstance(exc_op_id, str) and exc_op_id:
+            get_fn = getattr(driver, "get_boot_transition", None)
+            if callable(get_fn):
+                looked_up = get_fn(exc_op_id)
+                if isinstance(looked_up, Mapping) and _has_boot_transition_evidence(looked_up):
+                    return looked_up
+            shared = getattr(driver, "last_boot_transition", None)
+            if (
+                isinstance(shared, Mapping)
+                and shared.get("op_id") == exc_op_id
+                and _has_boot_transition_evidence(shared)
+            ):
+                return shared
+            return None
+
+    if boot_res is not None:
+        res_data = boot_res.data
+        res_rec = res_data.get("boot_transition")
+        if isinstance(res_rec, Mapping) and _has_boot_transition_evidence(res_rec):
+            return res_rec
+        res_op_id = res_data.get("boot_op_id")
+        if isinstance(res_op_id, str) and res_op_id:
+            get_fn = getattr(driver, "get_boot_transition", None)
+            if callable(get_fn):
+                looked_up = get_fn(res_op_id)
+                if isinstance(looked_up, Mapping) and _has_boot_transition_evidence(looked_up):
+                    return looked_up
+            if "did_transition" in res_data:
+                return res_data
+            shared = getattr(driver, "last_boot_transition", None)
+            if (
+                isinstance(shared, Mapping)
+                and shared.get("op_id") == res_op_id
+                and _has_boot_transition_evidence(shared)
+            ):
+                return shared
+            return None
+        if "did_transition" in res_data:
+            return res_data
+
+    shared = getattr(driver, "last_boot_transition", None)
+    if isinstance(shared, Mapping) and _has_boot_transition_evidence(shared):
+        return shared
+    return None
+
+
 def reconcile_boot_ownership(
     driver: SimboxDriver,
     *,
@@ -1446,7 +1521,11 @@ def reconcile_boot_ownership(
 
     Returns ``(started_by_us, already_booted, boot_uncertain, ownership_unknown)``.
     """
-    transition_rec = getattr(driver, "last_boot_transition", None)
+    transition_rec = resolve_boot_transition_record(
+        driver,
+        boot_res=boot_res,
+        boot_exc=boot_exc,
+    )
     if isinstance(transition_rec, Mapping):
         if "did_transition" in transition_rec:
             did_trans = transition_rec.get("did_transition")
@@ -2371,6 +2450,7 @@ __all__ = [
     "normalize_host_os",
     "probe_driver_defensively",
     "reconcile_boot_ownership",
+    "resolve_boot_transition_record",
     "restore_contained_regular_files",
     "sanitize_detail",
     "sanitize_json_data",
