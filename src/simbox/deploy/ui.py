@@ -381,6 +381,7 @@ CONSOLE_HTML = """<!DOCTYPE html>
   }
 
   let workerTimer, expiry, refreshId = 0, generation = 0, viewing = false;
+  let lastFrameEtag = null, frameObjectUrl = null;
   let pairingId = 0, controlId = 0;
   const device = $("remote-device"), screen = $("remote-screen");
   for (const option of $("dev-preset").options) $("remote-preset").add(option.cloneNode(true));
@@ -397,6 +398,11 @@ CONSOLE_HTML = """<!DOCTYPE html>
   function stopView() {
     generation++;
     viewing = false;
+    lastFrameEtag = null;
+    if (frameObjectUrl) {
+      URL.revokeObjectURL(frameObjectUrl);
+      frameObjectUrl = null;
+    }
     screen.removeAttribute("src");
     screen.classList.add("hidden");
     $("remote-view").textContent = "Live view";
@@ -542,24 +548,58 @@ CONSOLE_HTML = """<!DOCTYPE html>
   };
   $("remote-view").onclick = async () => {
     if (viewing) return stopView();
+    const name = device.value;
+    if (!name) return;
+    lastFrameEtag = null;
+    if (frameObjectUrl) {
+      URL.revokeObjectURL(frameObjectUrl);
+      frameObjectUrl = null;
+    }
     viewing = true;
     const current = ++generation;
     $("remote-view").textContent = "Stop view";
     $("view-status").textContent = "Waiting for first frame…";
     while (current === generation) {
       try {
-        const data = await workerPost("action",{op:"frame",name:device.value});
+        const headers = { "X-Simbox-Request": "1" };
+        if (lastFrameEtag) headers["If-None-Match"] = lastFrameEtag;
+        const response = await fetch(
+          "/api/worker/frame?name=" + encodeURIComponent(name),
+          { method: "GET", headers, credentials: "same-origin" }
+        );
         if (current !== generation) return;
-        screen.src = "data:image/png;base64," + data.png;
-        screen.classList.remove("hidden");
-        $("view-status").textContent = "Live snapshots · Click the screen to tap";
+        if (response.status === 304) {
+          const nextEtag = response.headers.get("ETag");
+          if (nextEtag) lastFrameEtag = nextEtag;
+          if (!screen.classList.contains("hidden")) {
+            $("view-status").textContent = "Live snapshots · Click the screen to tap";
+          }
+        } else if (response.status === 401) {
+          const errData = await response.json().catch(() => ({}));
+          showAuth(errData.error || "Authentication required");
+          return;
+        } else if (!response.ok) {
+          const errData = await response.json().catch(() => ({}));
+          throw new Error(errData.error || ("Request failed (HTTP " + response.status + ")"));
+        } else {
+          const blob = await response.blob();
+          if (current !== generation) return;
+          const nextUrl = URL.createObjectURL(blob);
+          const prevUrl = frameObjectUrl;
+          frameObjectUrl = nextUrl;
+          lastFrameEtag = response.headers.get("ETag");
+          screen.src = nextUrl;
+          screen.classList.remove("hidden");
+          if (prevUrl) URL.revokeObjectURL(prevUrl);
+          $("view-status").textContent = "Live snapshots · Click the screen to tap";
+        }
       } catch (err) {
         if (current !== generation) return;
         stopView();
         $("view-status").textContent = err.message;
         return;
       }
-      await new Promise(resolve => setTimeout(resolve,350));
+      await new Promise(resolve => setTimeout(resolve, 350));
     }
   };
 

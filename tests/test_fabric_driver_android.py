@@ -1,0 +1,1545 @@
+"""Host-isolated unit and contract tests for AndroidDriver."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import signal
+import stat
+import struct
+import sys
+import textwrap
+import time
+import zlib
+from pathlib import Path
+
+import pytest
+
+from simbox._png import parse_and_validate_png_bytes
+from simbox.core.host import HostVulkanGpuProbe
+from simbox.errors import FabricError
+from simbox.fabric.drivers import android as android_mod
+from simbox.fabric.drivers.android import (
+    ANDROID_SUPPORTED_PLATFORMS,
+    ANDROID_SUPPORTED_STEPS,
+    AndroidDriver,
+    validate_android_launch_target,
+)
+from simbox.fabric.models import (
+    BackendKind,
+    DeviceSpec,
+    HardwareProvenance,
+    NodeStatus,
+    PolicyConfig,
+    RouteRequirements,
+    StepKind,
+)
+from simbox.fabric.protocol import (
+    DriverRegistry,
+    SimboxDriver,
+    probe_driver_defensively,
+    reconcile_boot_ownership,
+)
+from simbox.fabric.router import PolicyRouter
+from simbox.paths import SimboxPaths
+
+
+def _make_png_chunk(chunk_type: bytes, data: bytes) -> bytes:
+    crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
+
+
+def _make_valid_png_with_crlf_in_idat(width: int = 4, height: int = 4) -> bytes:
+    """Build a valid RFC 2083 PNG whose IDAT payload literally embeds 0x0d 0x0a bytes."""
+    ihdr_data = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    # Filter byte 0 + RGB pixels containing literal 0x0d 0x0a bytes; zlib level=0 stores
+    # raw payload verbatim so 0x0d 0x0a appears directly inside the IDAT stream.
+    row = b"\x00" + (b"\x0d\x0a\x7f" * width)
+    raw = row * height
+    idat_payload = zlib.compress(raw, level=0)
+    assert b"\r\n" in idat_payload
+    png = (
+        b"\x89PNG\r\n\x1a\n"
+        + _make_png_chunk(b"IHDR", ihdr_data)
+        + _make_png_chunk(b"IDAT", idat_payload)
+        + _make_png_chunk(b"IEND", b"")
+    )
+    parsed, err = parse_and_validate_png_bytes(png)
+    assert parsed is not None, f"Test fixture PNG invalid: {err}"
+    return png
+
+
+def _write_exec_script(path: Path, body: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    script = f"#!{sys.executable}\n{textwrap.dedent(body).lstrip()}"
+    path.write_text(script, encoding="utf-8")
+    os.chmod(path, 0o700)
+    return path
+
+
+def _make_sdk_layout(
+    sdk_root: Path,
+    *,
+    with_adb: bool = True,
+    with_emulator: bool = True,
+    with_avdmanager: bool = True,
+    avdmanager_rel: str = "cmdline-tools/latest/bin/avdmanager",
+    adb_script: str | None = None,
+    emulator_script: str | None = None,
+    avdmanager_script: str | None = None,
+    system_images: tuple[tuple[str, str, str], ...] = (),
+) -> dict[str, Path]:
+    created: dict[str, Path] = {"sdk_root": sdk_root}
+    sdk_root.mkdir(parents=True, exist_ok=True)
+    if with_adb:
+        body = adb_script or "import sys\nsys.exit(0)\n"
+        created["adb"] = _write_exec_script(sdk_root / "platform-tools" / "adb", body)
+    if with_emulator:
+        body = emulator_script or "import sys\nsys.exit(0)\n"
+        created["emulator"] = _write_exec_script(sdk_root / "emulator" / "emulator", body)
+    if with_avdmanager:
+        body = avdmanager_script or "import sys\nsys.exit(0)\n"
+        created["avdmanager"] = _write_exec_script(sdk_root / avdmanager_rel, body)
+    for api, tag, abi in system_images:
+        img_dir = sdk_root / "system-images" / api / tag / abi
+        img_dir.mkdir(parents=True, exist_ok=True)
+        (img_dir / "source.properties").write_text(f"Pkg.Desc=Android {api}\n", encoding="utf-8")
+    return created
+
+
+@pytest.fixture(autouse=True)
+def _isolate_android_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ensure AndroidDriver tests never depend on real host SDK, PATH, /dev/kvm, or Vulkan."""
+    for env_var in (
+        "ANDROID_HOME",
+        "ANDROID_SDK_ROOT",
+        "ANDROID_AVD_HOME",
+        "ANDROID_USER_HOME",
+    ):
+        monkeypatch.delenv(env_var, raising=False)
+    monkeypatch.setattr(android_mod, "_DEV_KVM", tmp_path / "_isolated_no_kvm")
+    monkeypatch.setattr(android_mod.shutil, "which", lambda _name, path=None: None)
+    monkeypatch.setattr(
+        android_mod,
+        "probe_host_vulkan_gpu",
+        lambda *, timeout=5.0: HostVulkanGpuProbe(
+            gpu_available=False,
+            gpu_name="llvmpipe (LLVM 18.1.0, 256 bits)",
+            state="software",
+            warning="Only software Vulkan renderer detected (llvmpipe).",
+        ),
+    )
+    monkeypatch.setattr("sys.platform", "linux")
+    monkeypatch.setattr("platform.machine", lambda: "x86_64")
+
+
+# ---------------------------------------------------------------------------
+# Protocol, Identity & Validation Tests
+# ---------------------------------------------------------------------------
+
+
+def test_protocol_conformance_and_identity(tmp_path: Path) -> None:
+    paths = SimboxPaths(home=tmp_path / "simbox")
+    driver = AndroidDriver(paths=paths)
+    assert isinstance(driver, SimboxDriver)
+    assert driver.backend is BackendKind.ANDROID
+    assert driver.provenance is HardwareProvenance.ANDROID_HOST
+    assert driver.node_id == "local-android"
+
+    custom = AndroidDriver(paths=paths, node_id="android-ci-1")
+    assert custom.node_id == "android-ci-1"
+
+    registry = DriverRegistry()
+    registry.register(driver)
+    assert registry.get(BackendKind.ANDROID) is driver
+
+
+def test_constructor_validation_rejects_bad_arguments(tmp_path: Path) -> None:
+    paths = SimboxPaths(home=tmp_path / "simbox")
+    with pytest.raises(FabricError):
+        AndroidDriver(paths="not-a-paths")  # type: ignore[arg-type]
+    with pytest.raises(FabricError):
+        AndroidDriver(paths=paths, node_id="-bad")
+    with pytest.raises(FabricError):
+        AndroidDriver(paths=paths, boot_timeout=True)
+    with pytest.raises(FabricError):
+        AndroidDriver(paths=paths, stop_timeout=0.0)
+    with pytest.raises(FabricError):
+        AndroidDriver(paths=paths, poll_interval=float("nan"))
+    with pytest.raises(FabricError):
+        AndroidDriver(paths=paths, env_overrides={"BAD\x00KEY": "1"})
+
+
+# ---------------------------------------------------------------------------
+# Capability Probing & SDK Discovery Tests
+# ---------------------------------------------------------------------------
+
+
+def test_probe_unsupported_when_adb_or_emulator_missing(tmp_path: Path) -> None:
+    paths = SimboxPaths(home=tmp_path / "simbox")
+
+    # Neither tool present
+    manifest_none = AndroidDriver(paths=paths).probe_capabilities()
+    assert manifest_none.status is NodeStatus.UNSUPPORTED
+    assert manifest_none.supported_platforms == ()
+    assert manifest_none.supported_runtimes == ()
+    assert manifest_none.supported_steps == ()
+    assert any("adb and emulator" in w for w in manifest_none.warnings)
+
+    # Only adb present (emulator missing)
+    sdk_adb_only = tmp_path / "sdk-adb"
+    _make_sdk_layout(sdk_adb_only, with_adb=True, with_emulator=False, with_avdmanager=False)
+    manifest_no_emu = AndroidDriver(paths=paths, sdk_root=sdk_adb_only).probe_capabilities()
+    assert manifest_no_emu.status is NodeStatus.UNSUPPORTED
+    assert manifest_no_emu.supported_steps == ()
+    assert any("emulator" in w for w in manifest_no_emu.warnings)
+
+    # Only emulator present (adb missing)
+    sdk_emu_only = tmp_path / "sdk-emu"
+    _make_sdk_layout(sdk_emu_only, with_adb=False, with_emulator=True, with_avdmanager=False)
+    manifest_no_adb = AndroidDriver(paths=paths, sdk_root=sdk_emu_only).probe_capabilities()
+    assert manifest_no_adb.status is NodeStatus.UNSUPPORTED
+    assert manifest_no_adb.supported_steps == ()
+    assert any("adb" in w for w in manifest_no_adb.warnings)
+
+
+def test_probe_sdk_discovery_precedence_and_which_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = SimboxPaths(home=tmp_path / "simbox")
+    sdk_home = tmp_path / "sdk-home"
+    sdk_root_env = tmp_path / "sdk-root-env"
+    which_bin_dir = tmp_path / "which-bin"
+
+    _make_sdk_layout(
+        sdk_home,
+        with_adb=True,
+        with_emulator=False,
+        with_avdmanager=False,
+    )
+    _make_sdk_layout(
+        sdk_root_env,
+        with_adb=True,
+        with_emulator=True,
+        with_avdmanager=True,
+        avdmanager_rel="tools/bin/avdmanager",
+    )
+    which_avdmanager = _write_exec_script(which_bin_dir / "avdmanager", "import sys; sys.exit(0)\n")
+
+    monkeypatch.setenv("ANDROID_HOME", str(sdk_home))
+    monkeypatch.setenv("ANDROID_SDK_ROOT", str(sdk_root_env))
+    monkeypatch.setattr(
+        android_mod.shutil,
+        "which",
+        lambda name, path=None: str(which_avdmanager) if name == "avdmanager" else None,
+    )
+
+    driver = AndroidDriver(paths=paths)
+    tools = driver._discover_tools()
+    # adb comes from ANDROID_HOME ahead of ANDROID_SDK_ROOT
+    assert tools.adb == sdk_home / "platform-tools" / "adb"
+    # emulator falls back to ANDROID_SDK_ROOT
+    assert tools.emulator == sdk_root_env / "emulator" / "emulator"
+    # legacy tools/bin/avdmanager in ANDROID_SDK_ROOT wins over PATH
+    assert tools.avdmanager == sdk_root_env / "tools" / "bin" / "avdmanager"
+
+    # When env vars are unset, falls back cleanly to shutil.which
+    monkeypatch.delenv("ANDROID_HOME")
+    monkeypatch.delenv("ANDROID_SDK_ROOT")
+    which_adb = _write_exec_script(which_bin_dir / "adb", "import sys; sys.exit(0)\n")
+    which_emu = _write_exec_script(which_bin_dir / "emulator", "import sys; sys.exit(0)\n")
+    mapping = {
+        "adb": str(which_adb),
+        "emulator": str(which_emu),
+        "avdmanager": str(which_avdmanager),
+    }
+    monkeypatch.setattr(android_mod.shutil, "which", lambda name, path=None: mapping.get(name))
+    tools_which = AndroidDriver(paths=paths)._discover_tools()
+    assert tools_which.adb == which_adb
+    assert tools_which.emulator == which_emu
+    assert tools_which.avdmanager == which_avdmanager
+
+
+def test_probe_ready_with_kvm_and_swiftshader_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = SimboxPaths(home=tmp_path / "simbox")
+    kvm_dev = tmp_path / "kvm"
+    kvm_dev.touch()
+    sdk = tmp_path / "sdk"
+    _make_sdk_layout(
+        sdk,
+        emulator_script="""
+            import sys
+            if "-accel-check" in sys.argv:
+                print("accel:")
+                print("0")
+                print("KVM (version 12) is installed and usable.")
+                print("accel")
+                sys.exit(0)
+            if "-list-avds" in sys.argv:
+                print("INFO    | Storing crashdata in: /tmp/emu-crash.db")
+                print("Pixel_8_API_35")
+                sys.exit(0)
+            sys.exit(1)
+        """,
+        system_images=(
+            ("android-35", "google_apis", "x86_64"),
+            ("android-34", "default", "x86_64"),
+            ("ios-27", "default", "x86_64"),  # Must NEVER be advertised!
+        ),
+    )
+    # Also add an AVD .ini targeting android-33 and a symlink inside system-images (must ignore)
+    avd_home = tmp_path / "avds"
+    avd_home.mkdir()
+    (avd_home / "Pixel_8_API_35.ini").write_text("target=android-33\n", encoding="utf-8")
+    monkeypatch.setenv("ANDROID_AVD_HOME", str(avd_home))
+    (sdk / "system-images" / "android-99").symlink_to(tmp_path)
+
+    driver = AndroidDriver(paths=paths, sdk_root=sdk, kvm_device=kvm_dev)
+    manifest = driver.probe_capabilities(labels=("team=mobile",))
+
+    assert manifest.status is NodeStatus.READY
+    assert manifest.backend is BackendKind.ANDROID
+    assert manifest.provenance is HardwareProvenance.ANDROID_HOST
+    assert manifest.kvm_available is True
+    assert manifest.gpu_available is False
+    assert manifest.supported_platforms == ANDROID_SUPPORTED_PLATFORMS == ("android",)
+    assert manifest.supported_runtimes == ("android-35", "android-34", "android-33")
+    assert all(rt.startswith("android-") for rt in manifest.supported_runtimes)
+    assert manifest.supported_steps == ANDROID_SUPPORTED_STEPS
+    assert "local" in manifest.labels
+    assert "kvm" in manifest.labels
+    assert "swiftshader" in manifest.labels
+    assert "team=mobile" in manifest.labels
+    assert any("swiftshader_indirect" in w for w in manifest.warnings)
+
+    # Verify router routes Android jobs to this node and rejects iOS/macOS jobs
+    router = PolicyRouter(PolicyConfig())
+    decision = router.select_node(
+        [manifest],
+        RouteRequirements(step=StepKind.BOOT, platform="android", runtime="android-35"),
+    )
+    assert decision.selected_node.node_id == "local-android"
+    with pytest.raises(FabricError):
+        router.select_node(
+            [manifest],
+            RouteRequirements(step=StepKind.BOOT, platform="ios", runtime="iOS 27.2"),
+        )
+
+
+def test_probe_separates_cpu_accel_from_hardware_gpu(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = SimboxPaths(home=tmp_path / "simbox")
+    # Hardware Vulkan GPU IS present, but CPU virtualization (/dev/kvm + accel-check) is NOT.
+    monkeypatch.setattr(
+        android_mod,
+        "probe_host_vulkan_gpu",
+        lambda *, timeout=5.0: HostVulkanGpuProbe(
+            gpu_available=True,
+            gpu_name="NVIDIA GeForce RTX 4090",
+            state="hardware",
+        ),
+    )
+    sdk = tmp_path / "sdk"
+    _make_sdk_layout(
+        sdk,
+        emulator_script="""
+            import sys
+            if "-accel-check" in sys.argv:
+                print("accel:")
+                print("1")
+                print("KVM is required to run this AVD. /dev/kvm is not found.")
+                print("accel")
+                sys.exit(1)
+            if "-list-avds" in sys.argv:
+                print("Pixel_8")
+                sys.exit(0)
+            sys.exit(1)
+        """,
+    )
+
+    driver = AndroidDriver(paths=paths, sdk_root=sdk, kvm_device=tmp_path / "missing-kvm")
+    manifest = driver.probe_capabilities()
+
+    assert manifest.status is NodeStatus.DEGRADED
+    assert manifest.gpu_available is True
+    assert manifest.gpu_name == "NVIDIA GeForce RTX 4090"
+    assert manifest.kvm_available is False
+    assert manifest.supported_steps == ANDROID_SUPPORTED_STEPS
+    assert "gpu" in manifest.labels
+    assert "no-accel" in manifest.labels
+    assert any("kvm" in w.lower() or "accel" in w.lower() for w in manifest.warnings)
+
+
+def test_probe_degraded_without_avds_or_system_images(tmp_path: Path) -> None:
+    paths = SimboxPaths(home=tmp_path / "simbox")
+    kvm_dev = tmp_path / "kvm"
+    kvm_dev.touch()
+    sdk = tmp_path / "sdk"
+    _make_sdk_layout(
+        sdk,
+        with_avdmanager=True,
+        emulator_script="""
+            import sys
+            if "-accel-check" in sys.argv:
+                print("accel:\\n0\\nKVM (version 12) is installed and usable.\\naccel")
+                sys.exit(0)
+            if "-list-avds" in sys.argv:
+                sys.exit(0)
+            sys.exit(1)
+        """,
+        system_images=(),
+    )
+
+    manifest = AndroidDriver(paths=paths, sdk_root=sdk, kvm_device=kvm_dev).probe_capabilities()
+    assert manifest.status is NodeStatus.DEGRADED
+    assert manifest.supported_platforms == ("android",)
+    assert manifest.supported_runtimes == ()
+    assert manifest.supported_steps == ANDROID_SUPPORTED_STEPS
+    assert any("system images" in w.lower() for w in manifest.warnings)
+
+    # With installed system images + avdmanager (and still zero AVDs) -> READY!
+    (sdk / "system-images" / "android-35" / "google_apis" / "x86_64").mkdir(parents=True)
+    manifest_ready = AndroidDriver(
+        paths=paths, sdk_root=sdk, kvm_device=kvm_dev
+    ).probe_capabilities()
+    assert manifest_ready.status is NodeStatus.READY
+    assert manifest_ready.supported_runtimes == ("android-35",)
+
+    # Without avdmanager and without existing AVDs (even with system images) -> DEGRADED!
+    (sdk / "cmdline-tools" / "latest" / "bin" / "avdmanager").unlink()
+    manifest_no_mgr = AndroidDriver(
+        paths=paths, sdk_root=sdk, kvm_device=kvm_dev
+    ).probe_capabilities()
+    assert manifest_no_mgr.status is NodeStatus.DEGRADED
+    assert any("avdmanager" in w.lower() for w in manifest_no_mgr.warnings)
+
+
+def test_probe_darwin_hvf_and_metal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("sys.platform", "darwin")
+    monkeypatch.setattr("platform.machine", lambda: "arm64")
+    paths = SimboxPaths(home=tmp_path / "simbox")
+    sysctl_ok = _write_exec_script(tmp_path / "bin" / "sysctl", "print('1')\n")
+    monkeypatch.setattr(
+        android_mod.shutil,
+        "which",
+        lambda name, path=None: str(sysctl_ok) if name == "sysctl" else None,
+    )
+    sdk = tmp_path / "sdk"
+    _make_sdk_layout(
+        sdk,
+        emulator_script="""
+            import sys
+            if "-accel-check" in sys.argv:
+                print("accel:\\n0\\nHVF 14.0.0 is installed and usable.\\naccel")
+                sys.exit(0)
+            if "-list-avds" in sys.argv:
+                print("Pixel_Arm64")
+                sys.exit(0)
+            sys.exit(1)
+        """,
+        system_images=(("android-35", "google_apis", "arm64-v8a"),),
+    )
+
+    manifest = AndroidDriver(paths=paths, sdk_root=sdk).probe_capabilities()
+    assert manifest.status is NodeStatus.READY
+    assert manifest.gpu_available is True
+    assert manifest.gpu_name == "Apple Silicon Metal"
+    assert manifest.kvm_available is False
+    assert "hvf" in manifest.labels
+
+    # When kern.hv_support == 0 -> DEGRADED
+    sysctl_off = _write_exec_script(tmp_path / "bin" / "sysctl_off", "print('0')\n")
+    monkeypatch.setattr(
+        android_mod.shutil,
+        "which",
+        lambda name, path=None: str(sysctl_off) if name == "sysctl" else None,
+    )
+    manifest_no_hvf = AndroidDriver(paths=paths, sdk_root=sdk).probe_capabilities()
+    assert manifest_no_hvf.status is NodeStatus.DEGRADED
+    assert any("hypervisor" in w.lower() or "hvf" in w.lower() for w in manifest_no_hvf.warnings)
+
+
+def test_probe_deadline_expired_and_mid_probe_timeout(tmp_path: Path) -> None:
+    paths = SimboxPaths(home=tmp_path / "simbox")
+    sdk = tmp_path / "sdk"
+    _make_sdk_layout(
+        sdk,
+        emulator_script="""
+            import sys, time
+            time.sleep(5.0)
+            sys.exit(0)
+        """,
+    )
+    driver = AndroidDriver(paths=paths, sdk_root=sdk)
+
+    # Already expired deadline returns clean OFFLINE immediately
+    past = driver.probe_capabilities(deadline=time.monotonic() - 1.0)
+    assert past.status is NodeStatus.OFFLINE
+    assert past.supported_steps == ()
+    assert past.supported_platforms == ()
+    assert any("timed out" in w.lower() for w in past.warnings)
+
+    # Short deadline propagates into slow emulator subprocess and returns OFFLINE cleanly
+    started = time.monotonic()
+    timed_out = driver.probe_capabilities(deadline=time.monotonic() + 0.15)
+    elapsed = time.monotonic() - started
+    assert timed_out.status is NodeStatus.OFFLINE
+    assert timed_out.supported_steps == ()
+    assert elapsed < 3.0
+
+    # probe_driver_defensively forwards deadline cleanly
+    via_defensive = probe_driver_defensively(driver, deadline=time.monotonic() + 0.15)
+    assert via_defensive.status is NodeStatus.OFFLINE
+
+    # Invalid deadlines rejected cleanly
+    for bad in (True, float("nan"), float("inf"), 10**5000, "soon"):
+        with pytest.raises(FabricError):
+            driver.probe_capabilities(deadline=bad)  # type: ignore[arg-type]
+
+
+# ---------------------------------------------------------------------------
+# Serial -> AVD Resolution & list_devices Tests
+# ---------------------------------------------------------------------------
+
+
+def test_list_devices_merges_avds_and_live_serial_states(tmp_path: Path) -> None:
+    paths = SimboxPaths(home=tmp_path / "simbox")
+    sdk = tmp_path / "sdk"
+    _make_sdk_layout(
+        sdk,
+        emulator_script="""
+            import sys
+            if "-list-avds" in sys.argv:
+                print("avd_running")
+                print("avd_booting")
+                print("avd_stopped")
+                print("avd_offline")
+                print("avd_unauth")
+                sys.exit(0)
+            sys.exit(1)
+        """,
+        adb_script="""
+            import sys
+            args = sys.argv[1:]
+            if args == ["devices", "-l"]:
+                print("* daemon not running; starting now at tcp:5037")
+                print("* daemon started successfully")
+                print("List of devices attached")
+                print("R5CR999999             device usb:1-1 model:Pixel_9 transport_id:1")
+                print("emulator-5554          device model:sdk_gphone64_x86_64 transport_id:2")
+                print("emulator-5556          device model:sdk_gphone64_x86_64 transport_id:3")
+                print("emulator-5558          offline transport_id:4")
+                print("emulator-5560          unauthorized transport_id:5")
+                sys.exit(0)
+            if args[:1] == ["-s"] and args[2:] == ["emu", "avd", "name"]:
+                names = {
+                    "emulator-5554": "avd_running\\r\\nOK\\r\\n",
+                    "emulator-5556": "avd_booting\\nOK\\n",
+                    "emulator-5558": "avd_offline\\nOK\\n",
+                    "emulator-5560": "avd_unauth\\nOK\\n",
+                }
+                sys.stdout.write(names[args[1]])
+                sys.exit(0)
+            if args[:1] == ["-s"] and args[2:] == ["shell", "getprop", "sys.boot_completed"]:
+                print("1" if args[1] == "emulator-5554" else "")
+                sys.exit(0)
+            sys.exit(1)
+        """,
+    )
+
+    devices = AndroidDriver(paths=paths, sdk_root=sdk).list_devices()
+    by_name = {d["name"]: d for d in devices}
+    assert set(by_name) == {
+        "avd_running",
+        "avd_booting",
+        "avd_stopped",
+        "avd_offline",
+        "avd_unauth",
+    }
+
+    assert by_name["avd_running"]["device_id"] == "avd_running"
+    assert by_name["avd_running"]["serial"] == "emulator-5554"
+    assert by_name["avd_running"]["state"] == "running"
+    assert by_name["avd_running"]["platform"] == "android"
+
+    assert by_name["avd_booting"]["serial"] == "emulator-5556"
+    assert by_name["avd_booting"]["state"] == "booting"
+
+    assert by_name["avd_stopped"]["serial"] is None
+    assert by_name["avd_stopped"]["state"] == "stopped"
+
+    assert by_name["avd_offline"]["serial"] == "emulator-5558"
+    assert by_name["avd_offline"]["state"] == "offline"
+
+    assert by_name["avd_unauth"]["serial"] == "emulator-5560"
+    assert by_name["avd_unauth"]["state"] == "unauthorized"
+
+
+def test_serial_resolution_rejects_ambiguous_offline_unauthorized_and_never_falls_back(
+    tmp_path: Path,
+) -> None:
+    paths = SimboxPaths(home=tmp_path / "simbox")
+    apk = tmp_path / "app.apk"
+    apk.write_bytes(b"PK\x03\x04fake-apk")
+
+    sdk = tmp_path / "sdk"
+    _make_sdk_layout(
+        sdk,
+        emulator_script=(
+            "import sys; print('dup_avd'); print('off_avd'); "
+            "print('unauth_avd'); print('missing_avd')"
+        ),
+        adb_script="""
+            import sys
+            args = sys.argv[1:]
+            if args == ["devices", "-l"]:
+                print("List of devices attached")
+                print("R5CR_USB_ONLY          device transport_id:1")
+                print("emulator-5554          device transport_id:2")
+                print("emulator-5556          device transport_id:3")
+                print("emulator-5558          offline transport_id:4")
+                print("emulator-5560          unauthorized transport_id:5")
+                print("emulator-5562          device transport_id:6")
+                sys.exit(0)
+            if args[:1] == ["-s"] and args[2:] == ["emu", "avd", "name"]:
+                names = {
+                    "emulator-5554": "dup_avd\\nOK\\n",
+                    "emulator-5556": "dup_avd\\nOK\\n",
+                    "emulator-5558": "off_avd\\nOK\\n",
+                    "emulator-5560": "unauth_avd\\nOK\\n",
+                    "emulator-5562": "other_avd\\nOK\\n",
+                }
+                sys.stdout.write(names[args[1]])
+                sys.exit(0)
+            sys.exit(1)
+        """,
+    )
+    driver = AndroidDriver(paths=paths, sdk_root=sdk)
+
+    # Ambiguous duplicate serials rejected everywhere
+    dup_install = driver.install_app("dup_avd", apk)
+    assert dup_install.ok is False
+    assert "ambiguous" in dup_install.detail.lower()
+    dup_boot = driver.boot_device("dup_avd")
+    assert dup_boot.ok is False
+    assert "ambiguous" in dup_boot.detail.lower()
+    dup_stop = driver.stop_device("dup_avd")
+    assert dup_stop.ok is False
+    assert "ambiguous" in dup_stop.detail.lower()
+
+    # Offline device rejected
+    off_launch = driver.launch_app("off_avd", "com.example.app")
+    assert off_launch.ok is False
+    assert "offline" in off_launch.detail.lower()
+    assert driver.boot_device("off_avd").ok is False
+    assert driver.stop_device("off_avd").ok is False
+
+    # Unauthorized device rejected
+    unauth_shot = driver.screenshot("unauth_avd", tmp_path / "out.png")
+    assert unauth_shot.ok is False
+    assert "unauthorized" in unauth_shot.detail.lower()
+    assert driver.boot_device("unauth_avd").ok is False
+    assert driver.stop_device("unauth_avd").ok is False
+
+    # NEVER falls back to first attached ADB device (USB or other_avd)
+    missing_launch = driver.launch_app("missing_avd", "com.example.app")
+    assert missing_launch.ok is False
+    assert "not running" in missing_launch.detail.lower()
+
+
+# ---------------------------------------------------------------------------
+# ensure_device Tests
+# ---------------------------------------------------------------------------
+
+
+def test_ensure_device_creates_avd_with_non_interactive_stdin_and_runtime_match(
+    tmp_path: Path,
+) -> None:
+    paths = SimboxPaths(home=tmp_path / "simbox")
+    record_file = tmp_path / "avdmanager_call.json"
+    sdk = tmp_path / "sdk"
+    _make_sdk_layout(
+        sdk,
+        emulator_script="import sys; sys.exit(0)\n",
+        avdmanager_script=f"""
+            import json, pathlib, sys
+            stdin_data = sys.stdin.read()
+            pathlib.Path({str(record_file)!r}).write_text(
+                json.dumps({{"argv": sys.argv[1:], "stdin": stdin_data}}),
+                encoding="utf-8",
+            )
+            print("Auto-selecting single ABI x86_64")
+            sys.exit(0)
+        """,
+        system_images=(
+            ("android-35", "google_apis", "x86_64"),
+            ("android-35", "google_apis", "arm64-v8a"),
+            ("android-34", "default", "x86_64"),
+        ),
+    )
+    driver = AndroidDriver(paths=paths, sdk_root=sdk)
+
+    # Non-android platform rejected upfront with FabricError
+    ios_spec = DeviceSpec(name="iphone-dev", platform="ios", preset="iphone-16")
+    with pytest.raises(FabricError):
+        driver.ensure_device(ios_spec)
+
+    # Dry-run executes nothing
+    spec = DeviceSpec(name="pixel-34", platform="android", preset="pixel_8", runtime="android-34")
+    dry = driver.ensure_device(spec, dry_run=True)
+    assert dry.ok is True
+    assert dry.data["dry_run"] is True
+    assert not record_file.exists()
+
+    # Live creation selects matching android-34 x86_64 package and feeds "no\n"
+    res = driver.ensure_device(spec)
+    assert res.ok is True
+    assert res.data["created"] is True
+    assert res.data["device_id"] == "pixel-34"
+    assert res.data["package"] == "system-images;android-34;default;x86_64"
+
+    recorded = json.loads(record_file.read_text(encoding="utf-8"))
+    assert recorded["argv"] == [
+        "create",
+        "avd",
+        "--force",
+        "-n",
+        "pixel-34",
+        "-k",
+        "system-images;android-34;default;x86_64",
+    ]
+    assert recorded["stdin"] == "no\n"
+
+    # Uninstalled runtime fails cleanly
+    missing_rt = DeviceSpec(
+        name="pixel-99", platform="android", preset="pixel_8", runtime="android-99"
+    )
+    miss_res = driver.ensure_device(missing_rt)
+    assert miss_res.ok is False
+    assert "android-99" in miss_res.detail
+
+
+def test_ensure_device_existing_avd_noop_and_runtime_conflict(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = SimboxPaths(home=tmp_path / "simbox")
+    avd_home = tmp_path / "avd-home"
+    avd_home.mkdir()
+    (avd_home / "pixel-35.ini").write_text("target=android-35\n", encoding="utf-8")
+    monkeypatch.setenv("ANDROID_AVD_HOME", str(avd_home))
+
+    sdk = tmp_path / "sdk"
+    _make_sdk_layout(
+        sdk,
+        emulator_script="import sys; print('pixel-35'); sys.exit(0)\n",
+        adb_script="import sys; print('List of devices attached'); sys.exit(0)\n",
+        avdmanager_script="import sys; sys.exit(99)\n",  # Must not be called
+    )
+    driver = AndroidDriver(paths=paths, sdk_root=sdk)
+
+    ok_res = driver.ensure_device(
+        DeviceSpec(name="pixel-35", platform="android", preset="pixel_8", runtime="android-35")
+    )
+    assert ok_res.ok is True
+    assert ok_res.data["created"] is False
+    assert ok_res.data["device_id"] == "pixel-35"
+    assert ok_res.data["prior_state"] == "stopped"
+
+    conflict_res = driver.ensure_device(
+        DeviceSpec(name="pixel-35", platform="android", preset="pixel_8", runtime="android-34")
+    )
+    assert conflict_res.ok is False
+    assert conflict_res.data["conflict"] is True
+    assert conflict_res.data["conflict_field"] == "runtime"
+
+
+# ---------------------------------------------------------------------------
+# boot_device & Single Per-Attempt Transition Ledger Tests
+# ---------------------------------------------------------------------------
+
+
+def test_boot_device_already_running_preserves_ownership(tmp_path: Path) -> None:
+    paths = SimboxPaths(home=tmp_path / "simbox")
+    emulator_invoked = tmp_path / "emu_spawned"
+    sdk = tmp_path / "sdk"
+    _make_sdk_layout(
+        sdk,
+        emulator_script=f"""
+            import pathlib, sys
+            pathlib.Path({str(emulator_invoked)!r}).write_text("spawned")
+            sys.exit(1)
+        """,
+        adb_script="""
+            import sys
+            args = sys.argv[1:]
+            if args == ["devices", "-l"]:
+                print("List of devices attached")
+                print("emulator-5554          device transport_id:1")
+                sys.exit(0)
+            if args == ["-s", "emulator-5554", "emu", "avd", "name"]:
+                print("pixel-live")
+                print("OK")
+                sys.exit(0)
+            if args == ["-s", "emulator-5554", "shell", "getprop", "sys.boot_completed"]:
+                print("1")
+                sys.exit(0)
+            sys.exit(1)
+        """,
+    )
+
+    driver = AndroidDriver(paths=paths, sdk_root=sdk)
+    # Seed stale ledger state to confirm boot_device resets it at entry.
+    driver.last_boot_transition = {"device": "stale", "did_transition": True, "partial_boot": True}
+
+    res = driver.boot_device("pixel-live")
+    assert res.ok is True
+    assert res.data["device_id"] == "pixel-live"
+    assert res.data["serial"] == "emulator-5554"
+    assert res.data["prior_state"] == "running"
+    assert res.data["lifecycle_transition"] == "already_running"
+    assert res.data["partial_boot"] is False
+    assert res.data["did_transition"] is False
+    assert not emulator_invoked.exists()
+
+    ledger = driver.last_boot_transition
+    assert ledger is not None
+    assert ledger["device"] == "pixel-live"
+    assert ledger["did_transition"] is False
+    assert ledger["prior_state"] == "running"
+    assert ledger["partial_boot"] is False
+    started_by_us, already_booted, uncertain, unknown = reconcile_boot_ownership(
+        driver, boot_res=res, boot_exc=None, created_by_ensure=False
+    )
+    assert (started_by_us, already_booted, uncertain, unknown) == (False, True, False, False)
+
+
+def test_boot_device_detached_launch_logs_quick_boot_and_poll(tmp_path: Path) -> None:
+    paths = SimboxPaths(home=tmp_path / "simbox")
+    launch_meta = tmp_path / "launch_meta.json"
+    poll_counter = tmp_path / "polls.txt"
+    sdk = tmp_path / "sdk"
+
+    _make_sdk_layout(
+        sdk,
+        emulator_script=f"""
+            import json, os, pathlib, sys, time
+            if "-list-avds" in sys.argv:
+                print("pixel-boot")
+                sys.exit(0)
+            meta = {{
+                "argv": sys.argv[1:],
+                "pid": os.getpid(),
+                "pgrp": os.getpgrp(),
+            }}
+            pathlib.Path({str(launch_meta)!r}).write_text(json.dumps(meta), encoding="utf-8")
+            print("fake emulator started", flush=True)
+            print("fake emulator stderr line", file=sys.stderr, flush=True)
+            time.sleep(30.0)
+        """,
+        adb_script=f"""
+            import pathlib, sys
+            args = sys.argv[1:]
+            launched = pathlib.Path({str(launch_meta)!r}).exists()
+            counter_path = pathlib.Path({str(poll_counter)!r})
+            if args == ["devices", "-l"]:
+                print("List of devices attached")
+                if launched:
+                    print("emulator-5554          device transport_id:1")
+                sys.exit(0)
+            if args == ["-s", "emulator-5554", "emu", "avd", "name"]:
+                print("pixel-boot")
+                print("OK")
+                sys.exit(0)
+            if args == ["-s", "emulator-5554", "shell", "getprop", "sys.boot_completed"]:
+                n = int(counter_path.read_text()) if counter_path.exists() else 0
+                n += 1
+                counter_path.write_text(str(n))
+                # Return empty on first poll, "1" on second poll
+                print("1" if n >= 2 else "")
+                sys.exit(0)
+            sys.exit(1)
+        """,
+    )
+
+    driver = AndroidDriver(paths=paths, sdk_root=sdk, boot_timeout=10.0, poll_interval=0.05)
+    res = driver.boot_device("pixel-boot", quick_boot=False)
+    pid: int | None = None
+    try:
+        assert res.ok is True, res.detail
+        pid = res.data["pid"]
+        assert isinstance(pid, int) and pid > 0
+        assert res.data["device_id"] == "pixel-boot"
+        assert res.data["serial"] == "emulator-5554"
+        assert res.data["prior_state"] == "stopped"
+        assert res.data["lifecycle_transition"] == "started"
+        assert res.data["partial_boot"] is False
+        assert res.data["did_transition"] is True
+        assert res.data["gpu_mode"] == "swiftshader_indirect"
+        assert res.data["quick_boot"] is False
+
+        meta = json.loads(launch_meta.read_text(encoding="utf-8"))
+        assert meta["argv"] == [
+            "-avd",
+            "pixel-boot",
+            "-no-window",
+            "-no-audio",
+            "-no-boot-anim",
+            "-gpu",
+            "swiftshader_indirect",
+            "-no-snapshot-load",
+        ]
+        # Detached in its own session / process group
+        assert meta["pgrp"] == meta["pid"]
+        assert meta["pgrp"] != os.getpgrp()
+
+        # Private directory (0o700) and log file (0o600) permissions + redirected output
+        android_dir = paths.home / "android"
+        logs_dir = android_dir / "logs"
+        log_file = logs_dir / "pixel-boot.log"
+        assert stat.S_IMODE(os.stat(android_dir).st_mode) == 0o700
+        assert stat.S_IMODE(os.stat(logs_dir).st_mode) == 0o700
+        assert stat.S_IMODE(os.stat(log_file).st_mode) == 0o600
+        log_text = log_file.read_text(encoding="utf-8")
+        assert "fake emulator started" in log_text
+        assert "fake emulator stderr line" in log_text
+
+        ledger = driver.last_boot_transition
+        assert ledger is not None
+        assert ledger["did_transition"] is True
+        assert ledger["partial_boot"] is False
+        assert ledger["serial"] == "emulator-5554"
+    finally:
+        if pid is not None:
+            with contextlib.suppress(OSError):
+                os.killpg(pid, signal.SIGKILL)
+
+
+def test_boot_device_quick_boot_default_omits_no_snapshot_load_and_uses_host_gpu(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        android_mod,
+        "probe_host_vulkan_gpu",
+        lambda *, timeout=5.0: HostVulkanGpuProbe(
+            gpu_available=True,
+            gpu_name="AMD Radeon RX 7900 XTX",
+            state="hardware",
+        ),
+    )
+    paths = SimboxPaths(home=tmp_path / "simbox")
+    launch_meta = tmp_path / "launch_meta.json"
+    sdk = tmp_path / "sdk"
+    _make_sdk_layout(
+        sdk,
+        emulator_script=f"""
+            import json, pathlib, sys, time
+            if "-list-avds" in sys.argv:
+                print("pixel-fast")
+                sys.exit(0)
+            pathlib.Path({str(launch_meta)!r}).write_text(
+                json.dumps({{"argv": sys.argv[1:]}}), encoding="utf-8"
+            )
+            time.sleep(30.0)
+        """,
+        adb_script=f"""
+            import pathlib, sys
+            args = sys.argv[1:]
+            launched = pathlib.Path({str(launch_meta)!r}).exists()
+            if args == ["devices", "-l"]:
+                print("List of devices attached")
+                if launched:
+                    print("emulator-5554 device")
+                sys.exit(0)
+            if args == ["-s", "emulator-5554", "emu", "avd", "name"]:
+                print("pixel-fast\\nOK")
+                sys.exit(0)
+            if args == ["-s", "emulator-5554", "shell", "getprop", "sys.boot_completed"]:
+                print("1")
+                sys.exit(0)
+            sys.exit(1)
+        """,
+    )
+    driver = AndroidDriver(paths=paths, sdk_root=sdk, boot_timeout=10.0, poll_interval=0.05)
+    res = driver.boot_device("pixel-fast")
+    pid = res.data.get("pid")
+    try:
+        assert res.ok is True
+        meta = json.loads(launch_meta.read_text(encoding="utf-8"))
+        assert "-no-snapshot-load" not in meta["argv"]
+        assert "-gpu" in meta["argv"]
+        assert meta["argv"][meta["argv"].index("-gpu") + 1] == "host"
+    finally:
+        if isinstance(pid, int):
+            with contextlib.suppress(OSError):
+                os.killpg(pid, signal.SIGKILL)
+
+
+def test_boot_device_partial_boot_rollback_on_timeout_kills_process_group(tmp_path: Path) -> None:
+    paths = SimboxPaths(home=tmp_path / "simbox")
+    pid_file = tmp_path / "spawned_pids.json"
+    sdk = tmp_path / "sdk"
+    _make_sdk_layout(
+        sdk,
+        emulator_script=f"""
+            import json, os, pathlib, signal, subprocess, sys, time
+            if "-list-avds" in sys.argv:
+                print("pixel-hang")
+                sys.exit(0)
+            # Ignore SIGTERM to verify SIGKILL process-group escalation also kills children.
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+            tmp_pid = pathlib.Path({str(pid_file) + ".tmp"!r})
+            tmp_pid.write_text(
+                json.dumps({{"parent": os.getpid(), "child": child.pid}}),
+                encoding="utf-8",
+            )
+            os.replace(tmp_pid, {str(pid_file)!r})
+            time.sleep(60.0)
+        """,
+        adb_script="""
+            import sys
+            args = sys.argv[1:]
+            if args == ["devices", "-l"]:
+                print("List of devices attached")
+                sys.exit(0)
+            sys.exit(1)
+        """,
+    )
+    driver = AndroidDriver(paths=paths, sdk_root=sdk, boot_timeout=0.4, poll_interval=0.05)
+    res = driver.boot_device("pixel-hang")
+
+    assert res.ok is False
+    assert res.data["partial_boot"] is True
+    assert res.data["did_transition"] is True
+    assert res.data["lifecycle_transition"] == "partial_boot"
+    assert res.data["cleanup_attempted"] is True
+    assert res.data["cleanup_succeeded"] is True
+    assert res.data["timed_out"] is True
+
+    ledger = driver.last_boot_transition
+    assert ledger is not None
+    assert ledger["partial_boot"] is True
+    assert ledger["did_transition"] is True
+    assert ledger["cleanup_attempted"] is True
+    assert ledger["cleanup_succeeded"] is True
+
+    pids = json.loads(pid_file.read_text(encoding="utf-8"))
+    for pid in (pids["parent"], pids["child"]):
+        with pytest.raises(ProcessLookupError):
+            os.kill(pid, 0)
+
+
+def test_boot_device_partial_boot_rollback_on_keyboard_interrupt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = SimboxPaths(home=tmp_path / "simbox")
+    pid_file = tmp_path / "emu_pid.txt"
+    sdk = tmp_path / "sdk"
+    _make_sdk_layout(
+        sdk,
+        emulator_script=f"""
+            import os, pathlib, sys, time
+            if "-list-avds" in sys.argv:
+                print("pixel-int")
+                sys.exit(0)
+            tmp_pid = pathlib.Path({str(pid_file) + ".tmp"!r})
+            tmp_pid.write_text(str(os.getpid()), encoding="utf-8")
+            os.replace(tmp_pid, {str(pid_file)!r})
+            time.sleep(60.0)
+        """,
+        adb_script="""
+            import sys
+            if sys.argv[1:] == ["devices", "-l"]:
+                print("List of devices attached")
+                sys.exit(0)
+            sys.exit(1)
+        """,
+    )
+    driver = AndroidDriver(paths=paths, sdk_root=sdk, boot_timeout=10.0, poll_interval=0.05)
+
+    real_resolve = driver._resolve_avd_serial_map
+
+    def _interrupt_after_spawn(*args: object, **kwargs: object) -> object:
+        ledger_now = driver.last_boot_transition
+        if ledger_now is not None and ledger_now.get("did_transition") is True:
+            # Synchronize on atomic readiness PID file before injecting KeyboardInterrupt.
+            deadline = time.monotonic() + 5.0
+            while not pid_file.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert pid_file.exists(), "fake emulator did not write readiness PID file"
+            raise KeyboardInterrupt("user cancelled boot")
+        return real_resolve(*args, **kwargs)
+
+    monkeypatch.setattr(driver, "_resolve_avd_serial_map", _interrupt_after_spawn)
+
+    with pytest.raises(KeyboardInterrupt):
+        driver.boot_device("pixel-int")
+
+    ledger = driver.last_boot_transition
+    assert ledger is not None
+    assert ledger["partial_boot"] is True
+    assert ledger["did_transition"] is True
+    assert ledger["cleanup_attempted"] is True
+    assert ledger["cleanup_succeeded"] is True
+
+    spawned_pid = int(pid_file.read_text(encoding="utf-8"))
+    with pytest.raises(ProcessLookupError):
+        os.kill(spawned_pid, 0)
+
+
+def test_boot_device_rejects_invalid_gpu_mode_and_non_bool_flags(tmp_path: Path) -> None:
+    driver = AndroidDriver(paths=SimboxPaths(home=tmp_path / "simbox"))
+    with pytest.raises(FabricError):
+        driver.boot_device("pixel", gpu_mode="--inject")
+    with pytest.raises(FabricError):
+        driver.boot_device("pixel", quick_boot="yes")  # type: ignore[arg-type]
+    with pytest.raises(FabricError):
+        driver.boot_device("pixel", dry_run=1)  # type: ignore[arg-type]
+
+
+# ---------------------------------------------------------------------------
+# stop_device Tests
+# ---------------------------------------------------------------------------
+
+
+def test_stop_device_kills_verified_serial_and_confirms_disappearance(tmp_path: Path) -> None:
+    paths = SimboxPaths(home=tmp_path / "simbox")
+    killed_marker = tmp_path / "killed_polls.txt"
+    sdk = tmp_path / "sdk"
+    _make_sdk_layout(
+        sdk,
+        adb_script=f"""
+            import pathlib, sys
+            args = sys.argv[1:]
+            marker = pathlib.Path({str(killed_marker)!r})
+            if args == ["devices", "-l"]:
+                print("List of devices attached")
+                if not marker.exists():
+                    print("emulator-5554          device transport_id:1")
+                else:
+                    n = int(marker.read_text())
+                    marker.write_text(str(n + 1))
+                    # Disappear on second post-kill poll
+                    if n < 1:
+                        print("emulator-5554          device transport_id:1")
+                sys.exit(0)
+            if args == ["-s", "emulator-5554", "emu", "avd", "name"]:
+                print("pixel-stop\\nOK")
+                sys.exit(0)
+            if args == ["-s", "emulator-5554", "emu", "kill"]:
+                marker.write_text("0")
+                print("OK: killing emulator, bye bye")
+                sys.exit(0)
+            sys.exit(1)
+        """,
+    )
+    driver = AndroidDriver(paths=paths, sdk_root=sdk, stop_timeout=5.0, poll_interval=0.02)
+
+    res = driver.stop_device("pixel-stop")
+    assert res.ok is True
+    assert res.data["device_id"] == "pixel-stop"
+    assert res.data["serial"] == "emulator-5554"
+    assert res.data["lifecycle_transition"] == "stopped"
+    assert res.data["already_stopped"] is False
+
+    # Calling stop_device again is idempotent (already stopped -> ok=True)
+    res2 = driver.stop_device("pixel-stop")
+    assert res2.ok is True
+    assert res2.data["already_stopped"] is True
+    assert res2.data["lifecycle_transition"] == "already_stopped"
+
+
+def test_stop_device_timeout_when_serial_remains_attached(tmp_path: Path) -> None:
+    paths = SimboxPaths(home=tmp_path / "simbox")
+    sdk = tmp_path / "sdk"
+    _make_sdk_layout(
+        sdk,
+        adb_script="""
+            import sys
+            args = sys.argv[1:]
+            if args == ["devices", "-l"]:
+                print("List of devices attached")
+                print("emulator-5554 device")
+                sys.exit(0)
+            if args == ["-s", "emulator-5554", "emu", "avd", "name"]:
+                print("pixel-stuck\\nOK")
+                sys.exit(0)
+            if args == ["-s", "emulator-5554", "emu", "kill"]:
+                print("OK")
+                sys.exit(0)
+            sys.exit(1)
+        """,
+    )
+    driver = AndroidDriver(paths=paths, sdk_root=sdk, stop_timeout=0.15, poll_interval=0.03)
+    res = driver.stop_device("pixel-stuck")
+    assert res.ok is False
+    assert res.data["timed_out"] is True
+
+
+# ---------------------------------------------------------------------------
+# install_app Tests
+# ---------------------------------------------------------------------------
+
+
+def test_install_app_validates_apk_and_checks_exit_and_output(tmp_path: Path) -> None:
+    paths = SimboxPaths(home=tmp_path / "simbox")
+    apk = tmp_path / "demo.apk"
+    apk.write_bytes(b"PK\x03\x04apk-bytes")
+    mode_file = tmp_path / "install_mode.txt"
+    argv_file = tmp_path / "install_argv.json"
+    sdk = tmp_path / "sdk"
+    _make_sdk_layout(
+        sdk,
+        adb_script=f"""
+            import json, pathlib, sys
+            args = sys.argv[1:]
+            if args == ["devices", "-l"]:
+                print("List of devices attached")
+                print("emulator-5554 device")
+                sys.exit(0)
+            if args == ["-s", "emulator-5554", "emu", "avd", "name"]:
+                print("pixel-app\\nOK")
+                sys.exit(0)
+            if args[:3] == ["-s", "emulator-5554", "install"]:
+                pathlib.Path({str(argv_file)!r}).write_text(json.dumps(args), encoding="utf-8")
+                mode = pathlib.Path({str(mode_file)!r}).read_text().strip()
+                if mode == "ok":
+                    print("Performing Streamed Install")
+                    print("Success")
+                    sys.exit(0)
+                if mode == "rc0_failure":
+                    print("Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE: signatures do not match]")
+                    sys.exit(0)
+                if mode == "rc0_no_success":
+                    print("Performing Streamed Install")
+                    sys.exit(0)
+                if mode == "rc1_with_success":
+                    print("Success")
+                    sys.exit(1)
+            sys.exit(1)
+        """,
+    )
+    driver = AndroidDriver(paths=paths, sdk_root=sdk)
+
+    # Reject non-.apk, NUL/control chars, missing file, directory named .apk
+    bad_ext = tmp_path / "demo.ipa"
+    bad_ext.write_bytes(b"x")
+    with pytest.raises(FabricError):
+        driver.install_app("pixel-app", bad_ext)
+    with pytest.raises(FabricError):
+        driver.install_app("pixel-app", Path("/tmp/bad\x00.apk"))
+    with pytest.raises(FabricError):
+        driver.install_app("pixel-app", tmp_path / "missing.apk")
+    dir_apk = tmp_path / "dir.apk"
+    dir_apk.mkdir()
+    with pytest.raises(FabricError):
+        driver.install_app("pixel-app", dir_apk)
+
+    # Valid install checks returncode == 0 AND "Success" AND no "Failure ["
+    mode_file.write_text("ok")
+    ok_res = driver.install_app("pixel-app", apk)
+    assert ok_res.ok is True
+    assert ok_res.data["serial"] == "emulator-5554"
+    assert json.loads(argv_file.read_text(encoding="utf-8")) == [
+        "-s",
+        "emulator-5554",
+        "install",
+        "-r",
+        "--",
+        str(apk.resolve()),
+    ]
+
+    # Exit 0 with Failure [...] -> MUST FAIL
+    mode_file.write_text("rc0_failure")
+    assert driver.install_app("pixel-app", apk).ok is False
+
+    # Exit 0 without "Success" -> MUST FAIL
+    mode_file.write_text("rc0_no_success")
+    assert driver.install_app("pixel-app", apk).ok is False
+
+    # Non-zero exit even with "Success" -> MUST FAIL
+    mode_file.write_text("rc1_with_success")
+    assert driver.install_app("pixel-app", apk).ok is False
+
+
+# ---------------------------------------------------------------------------
+# launch_app Tests
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "bad_target",
+    [
+        "",
+        "-n",
+        "-p",
+        "singleword",
+        "com.example..app",
+        "com.example.app;id",
+        "com.example.app && id",
+        "com.example.app | cat /etc/passwd",
+        "com.example.app`id`",
+        "com.example.app/.Main$(id)",
+        "com.example.app/$PATH",
+        "com.example.app/.Main;rm -rf /",
+        "com.example.app\nid",
+        "com.example.app with space",
+        "com.example.app/.Main.",
+        "com.example.app/..Main",
+        "123.invalid.pkg",
+    ],
+)
+def test_launch_app_rejects_shell_injection_and_malformed_targets(
+    tmp_path: Path,
+    bad_target: str,
+) -> None:
+    with pytest.raises(FabricError):
+        validate_android_launch_target(bad_target)
+    driver = AndroidDriver(paths=SimboxPaths(home=tmp_path / "simbox"))
+    with pytest.raises(FabricError):
+        driver.launch_app("pixel", bad_target)
+
+
+def test_launch_app_package_component_inner_class_and_failure_text(tmp_path: Path) -> None:
+    paths = SimboxPaths(home=tmp_path / "simbox")
+    argv_file = tmp_path / "launch_argv.json"
+    mode_file = tmp_path / "launch_mode.txt"
+    sdk = tmp_path / "sdk"
+    _make_sdk_layout(
+        sdk,
+        adb_script=f"""
+            import json, pathlib, sys
+            args = sys.argv[1:]
+            if args == ["devices", "-l"]:
+                print("List of devices attached")
+                print("emulator-5554 device")
+                sys.exit(0)
+            if args == ["-s", "emulator-5554", "emu", "avd", "name"]:
+                print("pixel-launch\\nOK")
+                sys.exit(0)
+            if args[:3] == ["-s", "emulator-5554", "shell"]:
+                pathlib.Path({str(argv_file)!r}).write_text(json.dumps(args), encoding="utf-8")
+                mode = pathlib.Path({str(mode_file)!r}).read_text().strip()
+                if mode == "ok_monkey":
+                    print("bash arg: -p")
+                    print("bash arg: com.example.app")
+                    print("Events injected: 1")
+                    sys.exit(0)
+                if mode == "ok_am":
+                    print("Starting: Intent {{ cmp=com.example.app/.MainActivity }}")
+                    print("Status: ok")
+                    print("Complete")
+                    sys.exit(0)
+                if mode == "am_error":
+                    print("Error: Activity class {{com.example.app/.Missing}} does not exist.")
+                    sys.exit(0)
+                if mode == "am_exception":
+                    print("java.lang.SecurityException: Permission Denial")
+                    sys.exit(0)
+                if mode == "am_unresolved":
+                    print("Warning: unable to resolve intent")
+                    sys.exit(0)
+                if mode == "monkey_no_act":
+                    print("** No activities found to run, monkey aborted.")
+                    sys.exit(0)
+                if mode == "monkey_aborted":
+                    print("monkey aborted")
+                    sys.exit(0)
+            sys.exit(1)
+        """,
+    )
+    driver = AndroidDriver(paths=paths, sdk_root=sdk)
+
+    # Plain package uses monkey
+    mode_file.write_text("ok_monkey")
+    res_pkg = driver.launch_app("pixel-launch", "com.example.app")
+    assert res_pkg.ok is True
+    assert json.loads(argv_file.read_text(encoding="utf-8")) == [
+        "-s",
+        "emulator-5554",
+        "shell",
+        "monkey",
+        "-p",
+        "com.example.app",
+        "-c",
+        "android.intent.category.LAUNCHER",
+        "1",
+    ]
+
+    # Component with "/" uses am start -W -n
+    mode_file.write_text("ok_am")
+    res_cmp = driver.launch_app("pixel-launch", "com.example.app/.MainActivity")
+    assert res_cmp.ok is True
+    assert json.loads(argv_file.read_text(encoding="utf-8")) == [
+        "-s",
+        "emulator-5554",
+        "shell",
+        "am",
+        "start",
+        "-W",
+        "-n",
+        "com.example.app/.MainActivity",
+    ]
+
+    # Inner-class activity with "$" is shell-quoted to prevent remote $ expansion
+    res_inner = driver.launch_app("pixel-launch", "com.example.app/.MainActivity$Inner")
+    assert res_inner.ok is True
+    assert json.loads(argv_file.read_text(encoding="utf-8"))[-1] == (
+        "'com.example.app/.MainActivity$Inner'"
+    )
+
+    # All command-specific failure markers fail even when exit code is 0
+    for fail_mode in (
+        "am_error",
+        "am_exception",
+        "am_unresolved",
+        "monkey_no_act",
+        "monkey_aborted",
+    ):
+        mode_file.write_text(fail_mode)
+        target = (
+            "com.example.app/.MainActivity" if fail_mode.startswith("am_") else "com.example.app"
+        )
+        fail_res = driver.launch_app("pixel-launch", target)
+        assert fail_res.ok is False, f"{fail_mode} should have failed"
+
+    # Non-empty args rejected cleanly
+    with pytest.raises(FabricError):
+        driver.launch_app("pixel-launch", "com.example.app", args=("--debug",))
+
+
+# ---------------------------------------------------------------------------
+# Binary Screenshot Tests
+# ---------------------------------------------------------------------------
+
+
+def test_screenshot_preserves_embedded_crlf_binary_png_and_validates(tmp_path: Path) -> None:
+    paths = SimboxPaths(home=tmp_path / "simbox")
+    expected_png = _make_valid_png_with_crlf_in_idat(width=4, height=4)
+    source_png = tmp_path / "source.png"
+    source_png.write_bytes(expected_png)
+    mode_file = tmp_path / "shot_mode.txt"
+
+    sdk = tmp_path / "sdk"
+    _make_sdk_layout(
+        sdk,
+        adb_script=f"""
+            import pathlib, sys
+            args = sys.argv[1:]
+            if args == ["devices", "-l"]:
+                print("List of devices attached")
+                print("emulator-5554 device")
+                sys.exit(0)
+            if args == ["-s", "emulator-5554", "emu", "avd", "name"]:
+                print("pixel-shot\\nOK")
+                sys.exit(0)
+            if args == ["-s", "emulator-5554", "exec-out", "screencap", "-p"]:
+                mode = pathlib.Path({str(mode_file)!r}).read_text().strip()
+                raw = pathlib.Path({str(source_png)!r}).read_bytes()
+                if mode == "valid":
+                    sys.stdout.buffer.write(raw)
+                    sys.stdout.buffer.flush()
+                    sys.exit(0)
+                if mode == "mangled_crlf":
+                    # Simulate broken text-mode CRLF replacement -> MUST be rejected!
+                    sys.stdout.buffer.write(raw.replace(b"\\r\\n", b"\\n"))
+                    sys.stdout.buffer.flush()
+                    sys.exit(0)
+                if mode == "oversized":
+                    sys.stdout.buffer.write(b"\\x89PNG\\r\\n\\x1a\\n" + b"A" * 4096)
+                    sys.stdout.buffer.flush()
+                    sys.exit(0)
+                sys.stderr.write("screencap failed\\n")
+                sys.exit(1)
+            sys.exit(1)
+        """,
+    )
+    driver = AndroidDriver(paths=paths, sdk_root=sdk)
+
+    # 1. Valid binary PNG with embedded 0x0d 0x0a preserved byte-for-byte
+    mode_file.write_text("valid")
+    out_file = tmp_path / "shots" / "screen.png"
+    res = driver.screenshot("pixel-shot", out_file)
+    assert res.ok is True, res.detail
+    assert res.data["width"] == 4
+    assert res.data["height"] == 4
+    assert res.data["device_id"] == "pixel-shot"
+    assert res.data["serial"] == "emulator-5554"
+    written = out_file.read_bytes()
+    assert written == expected_png
+    assert b"\r\n" in written[8:]  # Embedded 0x0d 0x0a inside IDAT survived untouched!
+
+    # 2. Corrupted / CRLF-mangled PNG is rejected and never written
+    mode_file.write_text("mangled_crlf")
+    bad_out = tmp_path / "shots" / "bad.png"
+    bad_res = driver.screenshot("pixel-shot", bad_out)
+    assert bad_res.ok is False
+    assert not bad_out.exists()
+
+    # 3. Symlink or directory output_path rejected upfront
+    sym_out = tmp_path / "shots" / "link.png"
+    sym_out.symlink_to(out_file)
+    with pytest.raises(FabricError):
+        driver.screenshot("pixel-shot", sym_out)
+    with pytest.raises(FabricError):
+        driver.screenshot("pixel-shot", tmp_path / "shots")
+
+
+def test_screenshot_enforces_max_png_file_bytes_cap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = SimboxPaths(home=tmp_path / "simbox")
+    sdk = tmp_path / "sdk"
+    _make_sdk_layout(
+        sdk,
+        adb_script="""
+            import sys
+            args = sys.argv[1:]
+            if args == ["devices", "-l"]:
+                print("List of devices attached")
+                print("emulator-5554 device")
+                sys.exit(0)
+            if args == ["-s", "emulator-5554", "emu", "avd", "name"]:
+                print("pixel-cap\\nOK")
+                sys.exit(0)
+            if args == ["-s", "emulator-5554", "exec-out", "screencap", "-p"]:
+                sys.stdout.buffer.write(b"\\x89PNG\\r\\n\\x1a\\n" + b"X" * 2048)
+                sys.stdout.buffer.flush()
+                sys.exit(0)
+            sys.exit(1)
+        """,
+    )
+    monkeypatch.setattr(android_mod, "MAX_PNG_FILE_BYTES", 256)
+    driver = AndroidDriver(paths=paths, sdk_root=sdk)
+    out_file = tmp_path / "capped.png"
+    res = driver.screenshot("pixel-cap", out_file)
+    assert res.ok is False
+    assert res.data.get("size_exceeded") is True
+    assert not out_file.exists()
+
+
+def test_last_boot_transition_lock_and_copy_isolation(tmp_path: Path) -> None:
+    driver = AndroidDriver(paths=SimboxPaths(home=tmp_path / "simbox"))
+    assert driver.last_boot_transition is None
+    driver.last_boot_transition = {"device": "avd1", "did_transition": False}
+    snap = driver.last_boot_transition
+    assert snap is not None
+    snap["did_transition"] = True
+    # Mutating returned snapshot must not corrupt internal lock-guarded ledger
+    assert driver.last_boot_transition == {"device": "avd1", "did_transition": False}
+    with pytest.raises(FabricError):
+        driver.last_boot_transition = "invalid"  # type: ignore[assignment]

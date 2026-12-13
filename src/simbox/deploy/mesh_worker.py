@@ -118,6 +118,9 @@ _BACKEND_PREFERENCE: tuple[BackendKind, ...] = (
     BackendKind.MAC_NATIVE,
     BackendKind.LINUX_X86SIM,
     BackendKind.LINUX_KVM_VM,
+    BackendKind.ANDROID,
+    BackendKind.MAC_TART_VM,
+    BackendKind.PHYSICAL_IOS,
 )
 _BACKEND_RANK: dict[BackendKind, int] = {b: i for i, b in enumerate(_BACKEND_PREFERENCE)}
 _JOURNAL_STATES: frozenset[str] = frozenset({"running", "completed", "failed", "uncertain"})

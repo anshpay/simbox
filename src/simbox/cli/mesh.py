@@ -18,7 +18,14 @@ if TYPE_CHECKING:
     from simbox.fabric.drivers.remote_mesh import RemoteMeshClient
     from simbox.fabric.mesh_protocol import MeshNodeRecord
 
-_BACKEND_CHOICES: tuple[str, ...] = ("linux-x86sim", "linux-kvm-vm", "mac-native")
+_BACKEND_CHOICES: tuple[str, ...] = (
+    "linux-x86sim",
+    "linux-kvm-vm",
+    "mac-native",
+    "android",
+    "physical-ios",
+    "mac-tart-vm",
+)
 _CODE_ENV_VAR = "SIMBOX_JOIN_CODE"
 _AUTH_ENV_VAR = "SIMBOX_AUTH_TOKEN"
 _CONSOLE_ENV_VAR = "SIMBOX_CONSOLE_URL"

@@ -1523,6 +1523,7 @@ class RouteRequirements:
     required_arch: str | None = None
     require_gpu: bool = False
     preferred_backends: tuple[BackendKind, ...] = ()
+    required_backends: tuple[BackendKind, ...] = ()
     required_labels: tuple[str, ...] = ()
     exclude_nodes: tuple[str, ...] = ()
 
@@ -1539,6 +1540,10 @@ class RouteRequirements:
             _require_tuple(self.preferred_backends, "RouteRequirements.preferred_backends")
         ):
             _require_enum(BackendKind, backend, f"RouteRequirements.preferred_backends[{idx}]")
+        for idx, backend in enumerate(
+            _require_tuple(self.required_backends, "RouteRequirements.required_backends")
+        ):
+            _require_enum(BackendKind, backend, f"RouteRequirements.required_backends[{idx}]")
         for idx, label in enumerate(
             _require_tuple(self.required_labels, "RouteRequirements.required_labels")
         ):
@@ -1556,6 +1561,7 @@ class RouteRequirements:
             "required_arch": self.required_arch,
             "require_gpu": self.require_gpu,
             "preferred_backends": [b.value for b in self.preferred_backends],
+            "required_backends": [b.value for b in self.required_backends],
             "required_labels": list(self.required_labels),
             "exclude_nodes": list(self.exclude_nodes),
         }
@@ -1592,6 +1598,11 @@ class RouteRequirements:
             preferred_backends=_parse_validated_tuple(
                 mapping.get("preferred_backends", ()),
                 "RouteRequirements.preferred_backends",
+                lambda v, name: _parse_enum(BackendKind, v, name),
+            ),
+            required_backends=_parse_validated_tuple(
+                mapping.get("required_backends", ()),
+                "RouteRequirements.required_backends",
                 lambda v, name: _parse_enum(BackendKind, v, name),
             ),
             required_labels=_parse_validated_tuple(

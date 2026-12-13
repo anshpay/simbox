@@ -11,7 +11,6 @@ import os
 import re
 import stat
 from collections.abc import Collection, Iterator, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -59,7 +58,6 @@ PROVENANCE_LOG_FILENAME = "provenance.jsonl"
 TOPOLOGY_LOCK_FILENAME = ".topology.lock"
 MAX_TOPOLOGY_STATE_BYTES = 2 * 1024 * 1024
 
-_MAX_PROBE_WORKERS = 8
 _VALID_PLAN_ACTIONS: frozenset[str] = frozenset({"up", "down"})
 _OPERATIONAL_NODE_STATUSES: frozenset[NodeStatus] = frozenset(
     {NodeStatus.READY, NodeStatus.DEGRADED}
@@ -246,24 +244,8 @@ def _topology_state_lock(fabric_dir: Path) -> Iterator[None]:
 
 
 def _probe_registry_parallel(registry: DriverRegistry) -> list[NodeCapabilityManifest]:
-    """Probe registered drivers concurrently while preserving deterministic registration order."""
-    if type(registry).probe_all is not DriverRegistry.probe_all or "probe_all" in registry.__dict__:
-        return list(registry.probe_all())
-
-    backends = registry.backends()
-    if not backends:
-        return []
-    if len(backends) == 1:
-        return list(registry.probe_all())
-
-    pairs = [(backend, registry.get(backend)) for backend in backends]
-    max_workers = min(len(pairs), _MAX_PROBE_WORKERS)
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futures = [
-            executor.submit(registry.probe_driver, driver, backend=backend)
-            for backend, driver in pairs
-        ]
-        return [future.result() for future in futures]
+    """Probe registered drivers concurrently via :meth:`DriverRegistry.probe_all`."""
+    return list(registry.probe_all())
 
 
 def _build_bound_local_drivers(
@@ -645,12 +627,25 @@ def collect_node_manifests(
     return _merge_node_manifests(clean_spec, local_manifests, extra_nodes=clean_extras)
 
 
+_STRICT_DEVICE_BACKENDS: frozenset[BackendKind] = frozenset(
+    {
+        BackendKind.PHYSICAL_IOS,
+        BackendKind.MAC_TART_VM,
+        BackendKind.ANDROID,
+    }
+)
+
+
 def _route_requirements_for_device(dev: DeviceSpec) -> RouteRequirements:
+    required_backends = (
+        (dev.backend,) if dev.backend is not None and dev.backend in _STRICT_DEVICE_BACKENDS else ()
+    )
     return RouteRequirements(
         step=StepKind.BOOT,
         platform=dev.platform,
         runtime=dev.runtime,
         preferred_backends=(dev.backend,) if dev.backend is not None else (),
+        required_backends=required_backends,
     )
 
 

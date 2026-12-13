@@ -18,9 +18,12 @@ import pytest
 from simbox.errors import FabricError, PolicyViolationError
 from simbox.fabric import topology as topology_mod
 from simbox.fabric.drivers import (
+    AndroidDriver,
     LinuxKvmVmDriver,
     LinuxX86SimDriver,
     MacNativeDriver,
+    MacTartVmDriver,
+    PhysicalIosDriver,
     build_default_registry,
 )
 from simbox.fabric.models import (
@@ -386,19 +389,109 @@ class TestBuildDefaultRegistry:
             BackendKind.LINUX_X86SIM,
             BackendKind.LINUX_KVM_VM,
             BackendKind.MAC_NATIVE,
+            BackendKind.ANDROID,
+            BackendKind.PHYSICAL_IOS,
+            BackendKind.MAC_TART_VM,
         )
         assert isinstance(registry.get(BackendKind.LINUX_X86SIM), LinuxX86SimDriver)
         assert isinstance(registry.get(BackendKind.LINUX_KVM_VM), LinuxKvmVmDriver)
         assert isinstance(registry.get(BackendKind.MAC_NATIVE), MacNativeDriver)
+        assert isinstance(registry.get(BackendKind.ANDROID), AndroidDriver)
+        assert isinstance(registry.get(BackendKind.PHYSICAL_IOS), PhysicalIosDriver)
+        assert isinstance(registry.get(BackendKind.MAC_TART_VM), MacTartVmDriver)
         for driver in registry.all_drivers():
             assert isinstance(driver, SimboxDriver)
 
     def test_default_paths_and_invalid_paths_rejected(self) -> None:
         registry = build_default_registry()
-        assert len(registry.backends()) == 3
+        assert len(registry.backends()) == 6
 
         with pytest.raises(FabricError, match="SimboxPaths"):
             build_default_registry("/not/a/simbox-paths")  # type: ignore[arg-type]
+
+    def test_probe_all_parallel_preserves_order_and_isolates_timeout(self) -> None:
+        import time as _time
+
+        gate = threading.Event()
+        seen_deadlines: list[float | None] = []
+
+        class _FastDeadlineDriver(_FakeDriver):
+            def probe_capabilities(
+                self,
+                *,
+                node_id: str | None = None,
+                labels: tuple[str, ...] = (),
+                deadline: float | None = None,
+            ) -> NodeCapabilityManifest:
+                seen_deadlines.append(deadline)
+                return super().probe_capabilities(node_id=node_id, labels=labels)
+
+        class _SlowDriver(_FakeDriver):
+            @property
+            def node_id(self) -> str:
+                return self._node_id
+
+            def probe_capabilities(
+                self,
+                *,
+                node_id: str | None = None,
+                labels: tuple[str, ...] = (),
+                deadline: float | None = None,
+            ) -> NodeCapabilityManifest:
+                gate.wait(timeout=2.0)
+                return super().probe_capabilities(node_id=node_id, labels=labels)
+
+        reg = DriverRegistry()
+        reg.register(
+            _FastDeadlineDriver(
+                BackendKind.LINUX_X86SIM,
+                HardwareProvenance.LINUX_EMULATED,
+                node_id="fast-node",
+            )
+        )
+        reg.register(
+            _SlowDriver(
+                BackendKind.ANDROID,
+                HardwareProvenance.ANDROID_HOST,
+                node_id="slow-android",
+            )
+        )
+        try:
+            started = _time.monotonic()
+            manifests = reg.probe_all(timeout=0.15)
+            elapsed = _time.monotonic() - started
+        finally:
+            gate.set()
+
+        assert elapsed < 1.5
+        assert [m.node_id for m in manifests] == ["fast-node", "slow-android"]
+        assert manifests[0].status is NodeStatus.READY
+        assert manifests[1].status is NodeStatus.OFFLINE
+        assert any("timed out" in w.lower() for w in manifests[1].warnings)
+        assert seen_deadlines and seen_deadlines[0] is not None
+
+    def test_physical_ios_device_spec_never_silently_falls_back_to_simulator(self) -> None:
+        spec = SimboxProjectSpec(
+            project_name="physical-pin",
+            devices=(
+                DeviceSpec(
+                    name="lab-iphone",
+                    platform="ios",
+                    preset="iPhone-16-Pro",
+                    backend=BackendKind.PHYSICAL_IOS,
+                ),
+            ),
+        )
+        sim_only = _make_manifest(
+            "local-mac-native",
+            BackendKind.MAC_NATIVE,
+            HardwareProvenance.APPLE_HARDWARE,
+            host_os="darwin",
+            host_arch="arm64",
+            platforms=("ios",),
+        )
+        with pytest.raises(FabricError, match="physical-ios"):
+            plan_topology(spec, nodes=[sim_only], action="up")
 
 
 class TestCollectNodeManifests:

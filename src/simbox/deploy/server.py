@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import contextlib
 import errno
 import hashlib
@@ -28,6 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from simbox import get_version
+from simbox._png import parse_and_validate_png_bytes
 from simbox.core.fs import fsync_dir
 from simbox.core.validate import has_control_chars, strict_json_loads
 from simbox.deploy.mesh import MeshBroker
@@ -45,7 +47,7 @@ from simbox.deploy.onboarding import (
     ensure_runtime_dirs,
     release_stage_lock,
 )
-from simbox.deploy.relay import MAX_FRAME, Relay
+from simbox.deploy.relay import MAX_FRAME, Relay, targetable
 from simbox.deploy.ui import CONSOLE_HTML
 from simbox.errors import DiskSpaceError, FabricError, HostCheckError, SimboxError
 from simbox.fabric.artifacts import ArtifactStore
@@ -535,6 +537,72 @@ def _classify_fabric_error_status(message: str) -> int:
     return 400
 
 
+_MAX_IF_NONE_MATCH_BYTES = 16 * 1024
+
+
+def _extract_opaque_etag(etag: str) -> str | None:
+    """Validate and extract the quoted opaque-tag portion of an RFC 9110 entity-tag."""
+    if not isinstance(etag, str):
+        return None
+    cleaned = etag.strip(" \t")
+    if cleaned.startswith("W/"):
+        cleaned = cleaned[2:]
+    if len(cleaned) < 2 or cleaned[0] != '"' or cleaned[-1] != '"':
+        return None
+    inner = cleaned[1:-1]
+    if '"' in inner or has_control_chars(inner):
+        return None
+    return cleaned
+
+
+def if_none_match_matches(header_value: str | None, etag: str) -> bool:
+    """Evaluate RFC 9110 §13.1.2 ``If-None-Match`` using weak entity-tag comparison.
+
+    Supports ``*``, strong tags (``"<hex>"``), weak tags (``W/"<hex>"``), and
+    comma-separated lists including quoted tags containing commas. Fails closed
+    (returns ``False``) on invalid entity-tags or malformed header syntax.
+    """
+    target_opaque = _extract_opaque_etag(etag)
+    if target_opaque is None or header_value is None or not isinstance(header_value, str):
+        return False
+    if len(header_value) > _MAX_IF_NONE_MATCH_BYTES:
+        return False
+    stripped = header_value.strip(" \t")
+    if not stripped:
+        return False
+    if stripped == "*":
+        return True
+
+    matched = False
+    idx = 0
+    length = len(stripped)
+    while idx < length:
+        while idx < length and stripped[idx] in " \t,":
+            idx += 1
+        if idx >= length:
+            break
+        if stripped.startswith("W/", idx):
+            idx += 2
+        if idx >= length or stripped[idx] != '"':
+            return False
+        end = stripped.find('"', idx + 1)
+        if end == -1:
+            return False
+        opaque = stripped[idx : end + 1]
+        if has_control_chars(opaque):
+            return False
+        if opaque == target_opaque:
+            matched = True
+        idx = end + 1
+        while idx < length and stripped[idx] in " \t":
+            idx += 1
+        if idx < length:
+            if stripped[idx] != ",":
+                return False
+            idx += 1
+    return matched
+
+
 def _get_all_headers(headers: Any, name: str) -> list[str]:
     """Safely return all values for header ``name`` from HTTPMessage or plain dict headers."""
     if headers is None:
@@ -1014,6 +1082,10 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(200, {"enabled": bool(relay), **(relay.status() if relay else {})})
             return
 
+        if path == "/api/worker/frame":
+            self._handle_worker_frame(parsed.query)
+            return
+
         if path == "/api/mesh/nodes":
             if not self._check_auth():
                 return
@@ -1375,6 +1447,113 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
             }
         with contextlib.suppress(OSError):
             self._send_json(status, payload_out)
+
+    def _handle_worker_frame(self, query: str) -> None:
+        """Serve authenticated conditional GET/HEAD PNG worker frames with strong ETag."""
+        if not self._check_auth():
+            return
+        relay = self.server.relay
+        if relay is None:
+            self._send_json(
+                400,
+                {"ok": False, "error": "Enable console authentication to use workers"},
+            )
+            return
+        if not query or has_control_chars(query):
+            self._send_json(
+                400, {"ok": False, "error": "Missing or invalid 'name' query parameter"}
+            )
+            return
+        params = urllib.parse.parse_qs(query, keep_blank_values=True, strict_parsing=False)
+        names = params.get("name")
+        if not names or len(names) != 1:
+            self._send_json(400, {"ok": False, "error": "Expected a single 'name' query parameter"})
+            return
+        raw_name = names[0]
+        if not raw_name or has_control_chars(raw_name) or not targetable(raw_name):
+            self._send_json(400, {"ok": False, "error": "Invalid worker device name"})
+            return
+
+        try:
+            result = relay.submit({"op": "frame", "name": raw_name})
+        except SimboxError as exc:
+            if self.server._shutdown_signaled or self.server.manager.stop_event.is_set():
+                self.close_connection = True
+                with contextlib.suppress(OSError):
+                    self._send_json(503, {"ok": False, "error": "Restarting"})
+                return
+            lower = exc.message.lower()
+            if "offline" in lower or "disconnected" in lower:
+                status = 503
+            elif "timed out" in lower:
+                status = 504
+            elif "busy" in lower:
+                status = 409
+            else:
+                status = 400
+            self._send_json(status, {"ok": False, "error": exc.message, "hint": exc.hint})
+            return
+        except OSError as exc:
+            if self.server._shutdown_signaled or self.server.manager.stop_event.is_set():
+                self.close_connection = True
+                return
+            self._send_json(500, {"ok": False, "error": f"Worker frame transport error: {exc}"})
+            return
+
+        if not isinstance(result, dict) or result.get("ok") is not True:
+            err_msg = (
+                result.get("error")
+                if isinstance(result, dict) and isinstance(result.get("error"), str)
+                else "Worker frame capture failed"
+            )
+            self._send_json(502, {"ok": False, "error": err_msg})
+            return
+
+        raw_png_b64 = result.get("png")
+        max_b64_len = MAX_FRAME * 4 // 3 + 4
+        if not isinstance(raw_png_b64, str) or not raw_png_b64 or len(raw_png_b64) > max_b64_len:
+            self._send_json(502, {"ok": False, "error": "Worker returned invalid PNG frame"})
+            return
+        try:
+            png_bytes = base64.b64decode(raw_png_b64, validate=True)
+        except (ValueError, binascii.Error):
+            self._send_json(502, {"ok": False, "error": "Worker returned malformed base64 frame"})
+            return
+        if len(png_bytes) > MAX_FRAME or parse_and_validate_png_bytes(png_bytes)[0] is None:
+            self._send_json(502, {"ok": False, "error": "Worker returned invalid PNG frame"})
+            return
+
+        etag = f'"{hashlib.sha256(png_bytes).hexdigest()}"'
+        inm_headers = _get_all_headers(self.headers, "If-None-Match")
+        not_modified = any(if_none_match_matches(raw_inm, etag) for raw_inm in inm_headers)
+
+        must_close = self._must_close_connection()
+        if must_close:
+            self.close_connection = True
+
+        if not_modified:
+            self.send_response(304)
+            self._send_security_headers()
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "private, no-cache")
+            self.send_header("Vary", "Authorization, Cookie")
+            if must_close:
+                self.send_header("Connection", "close")
+            self.end_headers()
+            return
+
+        self.send_response(200)
+        self._send_security_headers()
+        self.send_header("Content-Type", "image/png")
+        self.send_header("ETag", etag)
+        self.send_header("Cache-Control", "private, no-cache")
+        self.send_header("Vary", "Authorization, Cookie")
+        self.send_header("Content-Length", str(len(png_bytes)))
+        if must_close:
+            self.send_header("Connection", "close")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(png_bytes)
 
     def _worker_exchange(self, path: str) -> None:
         relay = self.server.relay

@@ -6,6 +6,7 @@ import base64
 import binascii
 import contextlib
 import errno
+import inspect
 import math
 import os
 import platform
@@ -16,8 +17,11 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import xml.parsers.expat
 from collections.abc import Iterable, Mapping
+from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1687,6 +1691,48 @@ class StateCapableDriver(Protocol):
     ) -> DriverActionResult: ...
 
 
+DEFAULT_PROBE_MAX_WORKERS = 6
+
+
+def _probe_supports_deadline(driver: SimboxDriver) -> bool:
+    try:
+        sig = inspect.signature(driver.probe_capabilities)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == "deadline" and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
+def _offline_probe_manifest(
+    driver: SimboxDriver,
+    backend: BackendKind,
+    labels: tuple[str, ...],
+    warning: str,
+    *,
+    status: NodeStatus = NodeStatus.OFFLINE,
+) -> NodeCapabilityManifest:
+    return NodeCapabilityManifest(
+        node_id=DriverRegistry._fallback_node_id(driver, backend),
+        backend=backend,
+        provenance=driver.provenance,
+        status=status,
+        host_os=normalize_host_os(),
+        host_arch=normalize_host_arch(),
+        cpu_cores=host_cpu_cores(),
+        memory_gb=host_memory_gb(),
+        labels=merge_labels(("local",), labels),
+        warnings=(sanitize_warning(warning),),
+        probed_at=utc_now_iso(),
+    )
+
+
 class DriverRegistry:
     """In-memory registry of pluggable :class:`SimboxDriver` instances keyed by BackendKind."""
 
@@ -1770,20 +1816,130 @@ class DriverRegistry:
         *,
         labels: tuple[str, ...] = (),
         backend: BackendKind | None = None,
+        deadline: float | None = None,
     ) -> NodeCapabilityManifest:
         """Probe a single driver defensively with the same error isolation as :meth:`probe_all`."""
-        return probe_driver_defensively(driver, labels=labels, backend=backend)
+        return probe_driver_defensively(driver, labels=labels, backend=backend, deadline=deadline)
 
-    def probe_all(self, *, labels: tuple[str, ...] = ()) -> list[NodeCapabilityManifest]:
-        """Probe every registered driver defensively, isolating per-driver probe failures."""
+    def _invoke_probe_driver(
+        self,
+        driver: SimboxDriver,
+        *,
+        labels: tuple[str, ...],
+        backend: BackendKind,
+        deadline: float | None,
+    ) -> NodeCapabilityManifest:
+        if deadline is None:
+            return self.probe_driver(driver, labels=labels, backend=backend)
+        try:
+            sig = inspect.signature(self.probe_driver)
+            accepts_deadline = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD
+                or (
+                    p.name == "deadline"
+                    and p.kind
+                    in (
+                        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                        inspect.Parameter.KEYWORD_ONLY,
+                    )
+                )
+                for p in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            accepts_deadline = False
+        if accepts_deadline:
+            return self.probe_driver(driver, labels=labels, backend=backend, deadline=deadline)
+        return self.probe_driver(driver, labels=labels, backend=backend)
+
+    def probe_all(
+        self,
+        *,
+        labels: tuple[str, ...] = (),
+        max_workers: int | None = None,
+        timeout: float | None = None,
+    ) -> list[NodeCapabilityManifest]:
+        """Probe every registered driver concurrently while preserving registration order.
+
+        Isolates per-driver probe failures and enforces optional monotonic ``timeout`` budgets
+        without blocking indefinitely on hung drivers.
+        """
         if not isinstance(labels, tuple):
             raise FabricError(f"labels must be a tuple of strings, got {type(labels).__name__}")
-        clean_labels = merge_labels(labels)
+        if max_workers is not None and (
+            isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers < 1
+        ):
+            raise FabricError(
+                f"max_workers must be a positive integer or None, got {max_workers!r}"
+            )
+        if timeout is not None:
+            if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+                raise FabricError(f"timeout must be a positive number or None, got {timeout!r}")
+            try:
+                timeout_f = float(timeout)
+            except OverflowError as exc:
+                raise FabricError("timeout must be a finite positive number") from exc
+            if not math.isfinite(timeout_f) or timeout_f <= 0.0:
+                raise FabricError("timeout must be a finite positive number")
+            deadline: float | None = time.monotonic() + timeout_f
+        else:
+            deadline = None
 
-        return [
-            self.probe_driver(driver, labels=clean_labels, backend=backend)
-            for backend, driver in self._drivers.items()
-        ]
+        clean_labels = merge_labels(labels)
+        pairs = list(self._drivers.items())
+        if not pairs:
+            return []
+
+        worker_cap = max_workers if max_workers is not None else DEFAULT_PROBE_MAX_WORKERS
+        if (len(pairs) == 1 or worker_cap == 1) and deadline is None:
+            return [
+                self._invoke_probe_driver(
+                    driver, labels=clean_labels, backend=backend, deadline=None
+                )
+                for backend, driver in pairs
+            ]
+
+        pool_size = min(len(pairs), worker_cap)
+        executor = ThreadPoolExecutor(max_workers=pool_size, thread_name_prefix="simbox-probe")
+        timed_out_any = False
+        try:
+            futures: list[tuple[BackendKind, SimboxDriver, Future[NodeCapabilityManifest]]] = [
+                (
+                    backend,
+                    driver,
+                    executor.submit(
+                        self._invoke_probe_driver,
+                        driver,
+                        labels=clean_labels,
+                        backend=backend,
+                        deadline=deadline,
+                    ),
+                )
+                for backend, driver in pairs
+            ]
+            results: list[NodeCapabilityManifest] = []
+            for backend, driver, future in futures:
+                wait_s: float | None = None
+                if deadline is not None:
+                    wait_s = max(0.0, deadline - time.monotonic())
+                try:
+                    results.append(future.result(timeout=wait_s))
+                except FuturesTimeoutError:
+                    timed_out_any = True
+                    future.cancel()
+                    results.append(
+                        _offline_probe_manifest(
+                            driver,
+                            backend,
+                            clean_labels,
+                            f"Capability probe timed out for {backend.value}",
+                        )
+                    )
+            return results
+        finally:
+            if timed_out_any:
+                executor.shutdown(wait=False, cancel_futures=True)
+            else:
+                executor.shutdown(wait=True)
 
 
 def probe_driver_defensively(
@@ -1791,6 +1947,7 @@ def probe_driver_defensively(
     *,
     labels: tuple[str, ...] = (),
     backend: BackendKind | None = None,
+    deadline: float | None = None,
 ) -> NodeCapabilityManifest:
     """Probe a single driver defensively, isolating expected probe failures into a manifest.
 
@@ -1803,7 +1960,19 @@ def probe_driver_defensively(
     clean_labels = merge_labels(labels)
     resolved_backend = backend if backend is not None else driver.backend
 
+    if deadline is not None and time.monotonic() >= deadline:
+        return _offline_probe_manifest(
+            driver,
+            resolved_backend,
+            clean_labels,
+            f"Capability probe timed out before starting for {resolved_backend.value}",
+        )
+
     try:
+        if deadline is not None and _probe_supports_deadline(driver):
+            probe_fn: Any = driver.probe_capabilities
+            manifest: NodeCapabilityManifest = probe_fn(labels=clean_labels, deadline=deadline)
+            return manifest
         return driver.probe_capabilities(labels=clean_labels)
     except (
         SimboxError,
@@ -1821,24 +1990,17 @@ def probe_driver_defensively(
             if isinstance(exc, OSError) and exc.errno in unsupported_errnos
             else NodeStatus.OFFLINE
         )
-        return NodeCapabilityManifest(
-            node_id=DriverRegistry._fallback_node_id(driver, resolved_backend),
-            backend=resolved_backend,
-            provenance=driver.provenance,
+        return _offline_probe_manifest(
+            driver,
+            resolved_backend,
+            clean_labels,
+            f"Capability probe failed for {resolved_backend.value}: {exc}",
             status=status,
-            host_os=normalize_host_os(),
-            host_arch=normalize_host_arch(),
-            cpu_cores=host_cpu_cores(),
-            memory_gb=host_memory_gb(),
-            labels=merge_labels(("local",), clean_labels),
-            warnings=(
-                sanitize_warning(f"Capability probe failed for {resolved_backend.value}: {exc}"),
-            ),
-            probed_at=utc_now_iso(),
         )
 
 
 __all__ = [
+    "DEFAULT_PROBE_MAX_WORKERS",
     "DYNAMIC_TYPE_TO_SIMCTL",
     "MAX_SIMSTATE_DATA_BYTES",
     "MAX_SIMSTATE_FILES",

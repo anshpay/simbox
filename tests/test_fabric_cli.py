@@ -798,7 +798,17 @@ class TestFabricCompletions:
     ) -> None:
         assert main(["completion", "bash"]) == 0
         script = capsys.readouterr().out
-        for token in ("fabric", "up", "down", "artifact", "validate", "nodes", "route", "status"):
+        for token in (
+            "fabric",
+            "up",
+            "down",
+            "artifact",
+            "validate",
+            "nodes",
+            "route",
+            "status",
+            "pool",
+        ):
             assert token in script
 
         # Also verify zsh and fish generate cleanly.
@@ -827,3 +837,136 @@ class TestFabricCompletions:
             check=False,
         )
         assert proc.returncode == 0, proc.stderr
+
+
+class TestFabricPoolAndRequireBackendCli:
+    def test_fabric_pool_status_warm_acquire_release_cool_reconcile(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        monkeypatch.setenv("SIMBOX_HOME", str(tmp_path / "simbox-home"))
+
+        # Empty pool status
+        assert main(["fabric", "pool", "status", "--json"]) == 0
+        empty = json.loads(capsys.readouterr().out)
+        assert empty["ok"] is True
+        assert empty["slots"] == []
+
+        # Dry-run warm, real warm + acquire (via patched registry), cool refusal, release, reconcile
+        assert (
+            main(
+                [
+                    "fabric",
+                    "pool",
+                    "warm",
+                    "iphone18",
+                    "--backend",
+                    "linux-x86sim",
+                    "--preset",
+                    "iphone-18-pro",
+                    "--dry-run",
+                    "--json",
+                ]
+            )
+            == 0
+        )
+        warm_res = json.loads(capsys.readouterr().out)
+        assert warm_res["ok"] is True
+        assert warm_res["dry_run"] is True
+        assert warm_res["action"] == "warm"
+
+        reg, _ = _make_linux_registry()
+        with patch("simbox.fabric.warm_pool.build_default_registry", return_value=reg):
+            assert (
+                main(
+                    [
+                        "fabric",
+                        "pool",
+                        "acquire",
+                        "iphone18",
+                        "--backend",
+                        "linux-x86sim",
+                        "--owner",
+                        "ci-job-1",
+                        "--json",
+                    ]
+                )
+                == 0
+            )
+            acq = json.loads(capsys.readouterr().out)
+            assert acq["ok"] is True
+            lease_id = acq["slot"]["lease_id"]
+            assert lease_id
+
+            # Cool refuses active lease with rc=1 and structured JSON error
+            assert (
+                main(
+                    [
+                        "fabric",
+                        "pool",
+                        "cool",
+                        "iphone18",
+                        "--backend",
+                        "linux-x86sim",
+                        "--json",
+                    ]
+                )
+                == 1
+            )
+            cool_refused = json.loads(capsys.readouterr().out)
+            assert cool_refused["ok"] is False
+            assert cool_refused["type"] == "FabricError"
+            assert "lease" in cool_refused["error"].lower()
+
+            # Release succeeds
+            assert (
+                main(
+                    [
+                        "fabric",
+                        "pool",
+                        "release",
+                        "iphone18",
+                        "--backend",
+                        "linux-x86sim",
+                        "--lease-id",
+                        lease_id,
+                        "--json",
+                    ]
+                )
+                == 0
+            )
+            rel = json.loads(capsys.readouterr().out)
+            assert rel["ok"] is True
+
+            # Status human output and reconcile
+            assert main(["fabric", "pool", "status"]) == 0
+            assert "linux-x86sim:iphone18" in capsys.readouterr().out
+
+            assert main(["fabric", "pool", "reconcile", "--json"]) == 0
+            rec = json.loads(capsys.readouterr().out)
+            assert rec["ok"] is True
+
+    def test_fabric_route_require_backend_filters_strictly(
+        self,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        reg, _ = _make_linux_registry()
+        with patch("simbox.cli.build_default_registry", return_value=reg):
+            rc = main(
+                [
+                    "fabric",
+                    "route",
+                    "boot",
+                    "--platform",
+                    "ios",
+                    "--require-backend",
+                    "physical-ios",
+                    "--json",
+                ]
+            )
+        assert rc == 1
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["ok"] is False
+        assert payload["matched"] is False

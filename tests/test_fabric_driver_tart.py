@@ -1,0 +1,1705 @@
+"""Isolated unit tests for the Bare-Metal Apple Silicon Tart VM Fabric Driver."""
+
+from __future__ import annotations
+
+import errno
+import json
+import os
+import stat
+import subprocess
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from simbox.errors import FabricError
+from simbox.fabric.drivers import mac_tart_vm
+from simbox.fabric.drivers.mac_tart_vm import (
+    MAC_TART_VM_SUPPORTED_PLATFORMS,
+    MAC_TART_VM_SUPPORTED_STEPS,
+    MAX_CONCURRENT_TART_VMS,
+    MacTartVmDriver,
+    derive_tart_runtimes,
+    parse_tart_list_json,
+    parse_tart_version,
+)
+from simbox.fabric.models import (
+    BackendKind,
+    DeviceSpec,
+    HardwareProvenance,
+    NodeStatus,
+    RouteRequirements,
+    StepKind,
+)
+from simbox.fabric.protocol import (
+    DriverRegistry,
+    SimboxDriver,
+    reconcile_boot_ownership,
+)
+from simbox.fabric.router import PolicyRouter
+from simbox.paths import SimboxPaths
+
+
+def _completed(
+    argv: list[str],
+    *,
+    returncode: int = 0,
+    stdout: str = "",
+    stderr: str = "",
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.CompletedProcess(argv, returncode, stdout, stderr)
+
+
+def _sysctl_response(
+    argv: list[str],
+    *,
+    hv_vmm_present: str = "0",
+    hw_model: str = "Mac15,6",
+    cpu_brand: str = "Apple M3 Max",
+    mem_bytes: int | None = 64 * 1024**3,
+) -> subprocess.CompletedProcess[str] | None:
+    if len(argv) == 3 and argv[0] == "/usr/sbin/sysctl" and argv[1] == "-n":
+        key = argv[2]
+        if key == "kern.hv_vmm_present":
+            return _completed(argv, stdout=f"{hv_vmm_present}\n")
+        if key == "hw.model":
+            return _completed(argv, stdout=f"{hw_model}\n")
+        if key == "machdep.cpu.brand_string":
+            return _completed(argv, stdout=f"{cpu_brand}\n")
+        if key == "hw.memsize" and mem_bytes is not None:
+            return _completed(argv, stdout=f"{mem_bytes}\n")
+    return None
+
+
+def _tart_list_payload(entries: list[dict[str, Any]]) -> str:
+    return json.dumps(entries)
+
+
+class _FakePopen:
+    """Host-isolated fake Popen process for testing detached ``tart run`` lifecycles."""
+
+    def __init__(
+        self,
+        argv: list[str],
+        *,
+        pid: int = 424242,
+        poll_sequence: list[int | None] | None = None,
+        exit_on_terminate: bool = True,
+    ) -> None:
+        self.argv = list(argv)
+        self.pid = pid
+        self._poll_sequence = list(poll_sequence) if poll_sequence is not None else []
+        self._exit_on_terminate = exit_on_terminate
+        self._returncode: int | None = None
+        self.terminated = False
+        self.killed = False
+        self.wait_calls: list[float | None] = []
+
+    def poll(self) -> int | None:
+        if self._returncode is not None:
+            return self._returncode
+        if self._poll_sequence:
+            val = self._poll_sequence.pop(0)
+            if val is not None:
+                self._returncode = val
+            return val
+        return None
+
+    def terminate(self) -> None:
+        self.terminated = True
+        if self._exit_on_terminate:
+            self._returncode = -15
+
+    def kill(self) -> None:
+        self.killed = True
+        self._returncode = -9
+
+    def wait(self, timeout: float | None = None) -> int:
+        self.wait_calls.append(timeout)
+        if self._returncode is None:
+            raise subprocess.TimeoutExpired(self.argv, timeout or 0.0)
+        return self._returncode
+
+
+def _write_sla_ledger(paths: SimboxPaths, reservations: dict[str, dict[str, Any]]) -> Path:
+    ledger_path = paths.home / "fabric" / "tart-sla.json"
+    ledger_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    ledger_path.write_text(
+        json.dumps({"schema_version": 1, "reservations": reservations}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    os.chmod(ledger_path, 0o600)
+    return ledger_path
+
+
+def _read_sla_ledger(paths: SimboxPaths) -> dict[str, Any]:
+    ledger_path = paths.home / "fabric" / "tart-sla.json"
+    if not ledger_path.exists():
+        return {"schema_version": 1, "reservations": {}}
+    return json.loads(ledger_path.read_text(encoding="utf-8"))
+
+
+# ---------------------------------------------------------------------------
+# Protocol, defaults & properties
+# ---------------------------------------------------------------------------
+
+
+class TestMacTartVmDriverProtocolAndProperties:
+    def test_protocol_conformance_and_registry(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(mac_tart_vm.sys, "platform", "linux")
+        driver = MacTartVmDriver(paths=SimboxPaths(home=tmp_path / "home"))
+        assert isinstance(driver, SimboxDriver)
+        assert driver.backend is BackendKind.MAC_TART_VM
+        assert driver.node_id == "local-mac-tart-vm"
+        assert driver.provenance is HardwareProvenance.EXTERNAL_PROVIDER
+        assert MAX_CONCURRENT_TART_VMS == 2
+
+        registry = DriverRegistry()
+        registry.register(driver)
+        assert registry.get(BackendKind.MAC_TART_VM) is driver
+
+    def test_constructor_validation(self, tmp_path: Path) -> None:
+        with pytest.raises(FabricError, match="paths must be a SimboxPaths"):
+            MacTartVmDriver(paths="not-a-paths")  # type: ignore[arg-type]
+        with pytest.raises(FabricError):
+            MacTartVmDriver(node_id="-bad-node")
+        with pytest.raises(FabricError):
+            MacTartVmDriver(paths=SimboxPaths(home=tmp_path / "h"), tart_timeout=True)  # type: ignore[arg-type]
+        with pytest.raises(FabricError):
+            MacTartVmDriver(paths=SimboxPaths(home=tmp_path / "h"), poll_interval=0.0)
+
+    def test_provenance_property_bare_metal_vs_nested_vs_intel(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(mac_tart_vm.sys, "platform", "darwin")
+        monkeypatch.setattr(
+            "simbox.fabric.darwin_host.shutil.which",
+            lambda name: "/usr/sbin/sysctl" if name == "sysctl" else None,
+        )
+
+        # Bare-metal Apple Silicon -> APPLE_HARDWARE
+        monkeypatch.setattr("simbox.fabric.protocol.platform.machine", lambda: "arm64")
+        monkeypatch.setattr(
+            mac_tart_vm,
+            "run_bounded",
+            lambda argv, **_kw: _sysctl_response(argv) or _completed(argv, returncode=1),
+        )
+        bm_driver = MacTartVmDriver(paths=SimboxPaths(home=tmp_path / "h1"))
+        assert bm_driver.provenance is HardwareProvenance.APPLE_HARDWARE
+
+        # Nested VirtualMac2,1 -> EXTERNAL_PROVIDER (fail closed!)
+        monkeypatch.setattr(
+            mac_tart_vm,
+            "run_bounded",
+            lambda argv, **_kw: (
+                _sysctl_response(
+                    argv,
+                    hv_vmm_present="1",
+                    hw_model="VirtualMac2,1",
+                    cpu_brand="Apple Virtualization Generic CPU",
+                )
+                or _completed(argv, returncode=1)
+            ),
+        )
+        nested_driver = MacTartVmDriver(paths=SimboxPaths(home=tmp_path / "h2"))
+        assert nested_driver.provenance is HardwareProvenance.EXTERNAL_PROVIDER
+
+        # Bare-metal Intel Mac -> EXTERNAL_PROVIDER (fail closed!)
+        monkeypatch.setattr("simbox.fabric.protocol.platform.machine", lambda: "x86_64")
+        monkeypatch.setattr(
+            mac_tart_vm,
+            "run_bounded",
+            lambda argv, **_kw: (
+                _sysctl_response(
+                    argv,
+                    hv_vmm_present="0",
+                    hw_model="MacBookPro16,1",
+                    cpu_brand="Intel(R) Core(TM) i9-9980HK CPU @ 2.40GHz",
+                )
+                or _completed(argv, returncode=1)
+            ),
+        )
+        intel_driver = MacTartVmDriver(paths=SimboxPaths(home=tmp_path / "h3"))
+        assert intel_driver.provenance is HardwareProvenance.EXTERNAL_PROVIDER
+
+
+# ---------------------------------------------------------------------------
+# Upstream Tart JSON & version parsers
+# ---------------------------------------------------------------------------
+
+
+class TestTartParsersAndRuntimes:
+    def test_parse_tart_version_strict_ascii(self) -> None:
+        assert parse_tart_version("2.24.0-43b9ab2\n") == "2.24.0-43b9ab2"
+        assert parse_tart_version("2.24.0\n") == "2.24.0"
+        assert parse_tart_version("tart 2.25.1\r\n") == "2.25.1"
+        assert parse_tart_version("2.24.0abc\n") is None
+        assert parse_tart_version("\u0662.\u0662\u0664.\u0660\n") is None
+        assert parse_tart_version("") is None
+        assert parse_tart_version("error: tart failed\n") is None
+
+    def test_parse_tart_list_json_capitalized_and_precedence(self) -> None:
+        raw = _tart_list_payload(
+            [
+                {
+                    "Source": "local",
+                    "Name": "macos-27-golden",
+                    "Disk": 80,
+                    "Size": 42,
+                    "State": "running",
+                    "Running": True,
+                },
+                {
+                    "Source": "local",
+                    "Name": "macos-26-tahoe",
+                    "Disk": 50,
+                    "Size": 25.5,
+                    "State": "suspended",
+                    "Running": False,
+                    # Lowercase conflicting keys MUST lose to capitalized upstream keys!
+                    "running": True,
+                    "state": "running",
+                    "name": "wrong-name",
+                },
+                {
+                    # Lowercase-only fallback
+                    "source": "local",
+                    "name": "macos-15-sequoia",
+                    "disk": 40,
+                    "size": 19,
+                    "state": "stopped",
+                    "running": False,
+                },
+            ]
+        )
+        parsed = parse_tart_list_json(raw)
+        assert [vm["name"] for vm in parsed] == [
+            "macos-15-sequoia",
+            "macos-26-tahoe",
+            "macos-27-golden",
+        ]
+        by_name = {vm["name"]: vm for vm in parsed}
+
+        assert by_name["macos-27-golden"] == {
+            "name": "macos-27-golden",
+            "device_id": "macos-27-golden",
+            "source": "local",
+            "state": "running",
+            "running": True,
+            "disk": 80,
+            "size": 42,
+            "platform": "macos",
+        }
+        assert by_name["macos-26-tahoe"] == {
+            "name": "macos-26-tahoe",
+            "device_id": "macos-26-tahoe",
+            "source": "local",
+            "state": "suspended",
+            "running": False,
+            "disk": 50,
+            "size": 25.5,
+            "platform": "macos",
+        }
+        assert by_name["macos-15-sequoia"]["state"] == "stopped"
+        assert by_name["macos-15-sequoia"]["running"] is False
+
+    def test_parse_tart_list_json_rejects_malformed_and_truncated(self) -> None:
+        with pytest.raises(FabricError, match="Empty JSON"):
+            parse_tart_list_json("   ")
+        with pytest.raises(FabricError, match="Truncated JSON"):
+            parse_tart_list_json("[output truncated]\n[]")
+        with pytest.raises(FabricError, match="Malformed JSON"):
+            parse_tart_list_json('[{"Name": "a", "Disk": NaN}]')
+        with pytest.raises(FabricError, match="expected a JSON array"):
+            parse_tart_list_json('{"vms": []}')
+
+    def test_derive_tart_runtimes_and_router_matching(self) -> None:
+        vms = [
+            {"name": "macos-26-tahoe"},
+            {"name": "macos-27.2-dev"},
+            {"name": "ghcr.io/cirruslabs/macos-sequoia-xcode:latest"},
+            {"name": "custom-ci-box"},
+        ]
+        runtimes = derive_tart_runtimes(vms)
+        assert "macos" in runtimes
+        assert "macos-26-tahoe" in runtimes
+        assert "macos-26" in runtimes
+        assert "macos-27.2-dev" in runtimes
+        assert "macos-27.2" in runtimes
+        assert "macos-27" in runtimes
+        assert "macos-15" in runtimes
+        assert "custom-ci-box" in runtimes
+        # Unsafe OCI ref with '/' must not leak into NodeCapabilityManifest.supported_runtimes
+        assert all("/" not in token for token in runtimes)
+
+
+# ---------------------------------------------------------------------------
+# Capability probing & bare-metal Apple Silicon gate
+# ---------------------------------------------------------------------------
+
+
+class TestProbeCapabilities:
+    def test_non_darwin_short_circuits_with_zero_subprocesses(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(mac_tart_vm.sys, "platform", "linux")
+        calls: list[list[str]] = []
+
+        def _forbid_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            calls.append(list(argv))
+            raise AssertionError(f"Unexpected subprocess on non-Darwin: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _forbid_run)
+        monkeypatch.setattr("simbox.fabric.darwin_host.run_bounded", _forbid_run)
+
+        driver = MacTartVmDriver(paths=SimboxPaths(home=tmp_path / "home"))
+        manifest = driver.probe_capabilities(
+            node_id="tart-linux-check",
+            labels=("ci",),
+            deadline=time.monotonic() + 10.0,
+        )
+        assert calls == []
+        assert manifest.status is NodeStatus.UNSUPPORTED
+        assert manifest.backend is BackendKind.MAC_TART_VM
+        assert manifest.provenance is HardwareProvenance.EXTERNAL_PROVIDER
+        assert driver.provenance is HardwareProvenance.EXTERNAL_PROVIDER
+        assert manifest.supported_steps == ()
+        assert manifest.supported_platforms == ()
+        assert manifest.supported_runtimes == ()
+        assert manifest.labels == ("local", "ci")
+        assert any("darwin" in w.lower() for w in manifest.warnings)
+
+    def test_darwin_intel_mac_rejected_without_invoking_tart(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(mac_tart_vm.sys, "platform", "darwin")
+        monkeypatch.setattr("simbox.fabric.protocol.platform.machine", lambda: "x86_64")
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: {
+                "sysctl": "/usr/sbin/sysctl",
+                "tart": "/opt/homebrew/bin/tart",
+            }.get(name),
+        )
+        seen_cmds: list[list[str]] = []
+
+        def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            seen_cmds.append(list(argv))
+            resp = _sysctl_response(
+                argv,
+                hv_vmm_present="0",
+                hw_model="MacBookPro16,1",
+                cpu_brand="Intel(R) Core(TM) i9-9980HK CPU @ 2.40GHz",
+            )
+            if resp is not None:
+                return resp
+            raise AssertionError(f"Should not invoke non-sysctl tool on Intel Mac: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
+        driver = MacTartVmDriver(paths=SimboxPaths(home=tmp_path / "home"))
+        manifest = driver.probe_capabilities()
+
+        assert manifest.status is NodeStatus.UNSUPPORTED
+        assert manifest.provenance is HardwareProvenance.EXTERNAL_PROVIDER
+        assert driver.provenance is HardwareProvenance.EXTERNAL_PROVIDER
+        assert manifest.supported_steps == ()
+        assert manifest.supported_platforms == ()
+        assert manifest.supported_runtimes == ()
+        assert "apple-hardware" not in manifest.labels
+        assert "tart" not in manifest.labels
+        assert any("intel" in w.lower() for w in manifest.warnings)
+        assert all("tart" not in cmd[0] for cmd in seen_cmds)
+
+    def test_darwin_nested_virtual_mac_rejected_without_invoking_tart(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(mac_tart_vm.sys, "platform", "darwin")
+        monkeypatch.setattr("simbox.fabric.protocol.platform.machine", lambda: "arm64")
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: {
+                "sysctl": "/usr/sbin/sysctl",
+                "tart": "/opt/homebrew/bin/tart",
+            }.get(name),
+        )
+        seen_cmds: list[list[str]] = []
+
+        def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            seen_cmds.append(list(argv))
+            resp = _sysctl_response(
+                argv,
+                hv_vmm_present="1",
+                hw_model="VirtualMac2,1",
+                cpu_brand="Apple Virtualization Generic CPU",
+            )
+            if resp is not None:
+                return resp
+            raise AssertionError(f"Should not invoke non-sysctl tool inside VirtualMac: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
+        driver = MacTartVmDriver(paths=SimboxPaths(home=tmp_path / "home"))
+        manifest = driver.probe_capabilities()
+
+        assert manifest.status is NodeStatus.UNSUPPORTED
+        assert manifest.provenance is HardwareProvenance.EXTERNAL_PROVIDER
+        assert driver.provenance is HardwareProvenance.EXTERNAL_PROVIDER
+        assert manifest.supported_steps == ()
+        assert manifest.supported_platforms == ()
+        assert any("nested" in w.lower() or "virtualmac" in w.lower() for w in manifest.warnings)
+        assert all("tart" not in cmd[0] for cmd in seen_cmds)
+
+    def test_darwin_bare_metal_apple_silicon_ready_and_step_boundaries(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(mac_tart_vm.sys, "platform", "darwin")
+        monkeypatch.setattr("simbox.fabric.protocol.platform.machine", lambda: "arm64")
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: {
+                "sysctl": "/usr/sbin/sysctl",
+                "tart": "/opt/homebrew/bin/tart",
+            }.get(name),
+        )
+
+        vms_json = _tart_list_payload(
+            [
+                {
+                    "Source": "local",
+                    "Name": "macos-26-tahoe",
+                    "Disk": 50,
+                    "Size": 22,
+                    "State": "stopped",
+                    "Running": False,
+                },
+                {
+                    "Source": "local",
+                    "Name": "macos-27-ci",
+                    "Disk": 60,
+                    "Size": 30,
+                    "State": "running",
+                    "Running": True,
+                },
+            ]
+        )
+
+        def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            resp = _sysctl_response(argv, mem_bytes=64 * 1024**3)
+            if resp is not None:
+                return resp
+            if argv == ["/opt/homebrew/bin/tart", "--version"]:
+                return _completed(argv, stdout="2.24.0-43b9ab2\n")
+            if argv == ["/opt/homebrew/bin/tart", "list", "--source", "local", "--format", "json"]:
+                return _completed(argv, stdout=vms_json)
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
+
+        driver = MacTartVmDriver(paths=SimboxPaths(home=tmp_path / "home"))
+        manifest = driver.probe_capabilities(labels=("studio-m3",))
+
+        assert manifest.status is NodeStatus.READY
+        assert manifest.backend is BackendKind.MAC_TART_VM
+        assert manifest.provenance is HardwareProvenance.APPLE_HARDWARE
+        assert driver.provenance is HardwareProvenance.APPLE_HARDWARE
+        assert manifest.host_os == "darwin"
+        assert manifest.host_arch == "arm64"
+        assert manifest.memory_gb == 64.0
+        assert manifest.gpu_available is True
+        assert manifest.gpu_name == "Apple Silicon Metal"
+        assert manifest.kvm_available is False
+        assert manifest.xcode_version is None
+        assert manifest.engine_version == "tart-2.24.0-43b9ab2"
+        assert manifest.supported_platforms == MAC_TART_VM_SUPPORTED_PLATFORMS == ("macos",)
+        assert (
+            manifest.supported_steps
+            == MAC_TART_VM_SUPPORTED_STEPS
+            == (
+                StepKind.BOOT,
+                StepKind.DEV_RUN,
+                StepKind.VERIFY,
+            )
+        )
+        assert manifest.labels == (
+            "local",
+            "macos",
+            "apple-hardware",
+            "apple-silicon",
+            "tart",
+            "studio-m3",
+        )
+        assert "macos" in manifest.supported_runtimes
+        assert "macos-26" in manifest.supported_runtimes
+        assert "macos-27" in manifest.supported_runtimes
+        assert "macos-26-tahoe" in manifest.supported_runtimes
+        assert any("SIMBOX_HOME" in w and "out-of-band" in w for w in manifest.warnings)
+
+        # NEVER advertise host-executed build/sign/test/sweep steps!
+        forbidden_steps = (
+            StepKind.BUILD,
+            StepKind.SIGN,
+            StepKind.ARCHIVE,
+            StepKind.RELEASE,
+            StepKind.KMP_LINK,
+            StepKind.XCODE_ASSET,
+            StepKind.XCTEST,
+            StepKind.TEST,
+            StepKind.SWEEP,
+        )
+        for step in forbidden_steps:
+            assert step not in manifest.supported_steps
+
+        # PolicyRouter integration: matches allowed macOS steps, rejects forbidden steps & iOS.
+        router = PolicyRouter()
+        assert router.explain_route(
+            [manifest], RouteRequirements(step=StepKind.BOOT, platform="macos", runtime="macos-26")
+        )["matched"]
+        assert router.explain_route(
+            [manifest],
+            RouteRequirements(step=StepKind.VERIFY, platform="macos", runtime="macos-27"),
+        )["matched"]
+        assert not router.explain_route(
+            [manifest], RouteRequirements(step=StepKind.SIGN, platform="macos")
+        )["matched"]
+        assert not router.explain_route(
+            [manifest], RouteRequirements(step=StepKind.BUILD, platform="macos")
+        )["matched"]
+        assert not router.explain_route(
+            [manifest], RouteRequirements(step=StepKind.BOOT, platform="ios")
+        )["matched"]
+
+        # DriverRegistry.probe_all passes deadline cleanly.
+        reg = DriverRegistry()
+        reg.register(driver)
+        manifests = reg.probe_all(timeout=5.0)
+        assert len(manifests) == 1
+        assert manifests[0].status is NodeStatus.READY
+
+    def test_darwin_bare_metal_missing_tart_is_offline(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(mac_tart_vm.sys, "platform", "darwin")
+        monkeypatch.setattr("simbox.fabric.protocol.platform.machine", lambda: "arm64")
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/usr/sbin/sysctl" if name == "sysctl" else None,
+        )
+        monkeypatch.setattr(
+            mac_tart_vm,
+            "run_bounded",
+            lambda argv, **_kw: _sysctl_response(argv) or _completed(argv, returncode=1),
+        )
+
+        driver = MacTartVmDriver(paths=SimboxPaths(home=tmp_path / "home"))
+        manifest = driver.probe_capabilities()
+        assert manifest.status is NodeStatus.OFFLINE
+        assert manifest.provenance is HardwareProvenance.APPLE_HARDWARE
+        assert manifest.supported_steps == ()
+        assert manifest.supported_platforms == ()
+        assert any("tart cli not found" in w.lower() for w in manifest.warnings)
+
+    def test_darwin_kvm_spoof_rejected_with_linux_kvm_provenance(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(mac_tart_vm.sys, "platform", "darwin")
+        monkeypatch.setattr("simbox.fabric.protocol.platform.machine", lambda: "arm64")
+        monkeypatch.setattr(
+            "simbox.fabric.darwin_host.shutil.which",
+            lambda name: "/usr/sbin/sysctl" if name == "sysctl" else None,
+        )
+        monkeypatch.setattr(
+            mac_tart_vm,
+            "run_bounded",
+            lambda argv, **_kw: (
+                _sysctl_response(
+                    argv,
+                    hv_vmm_present="1",
+                    hw_model="VirtualMac2,1",
+                    cpu_brand="QEMU Virtual CPU",
+                )
+                or _completed(argv, returncode=1)
+            ),
+        )
+        driver = MacTartVmDriver(paths=SimboxPaths(home=tmp_path / "home"))
+        manifest = driver.probe_capabilities()
+        assert manifest.status is NodeStatus.UNSUPPORTED
+        assert manifest.provenance is HardwareProvenance.LINUX_KVM
+        assert driver.provenance is HardwareProvenance.LINUX_KVM
+        assert manifest.supported_steps == ()
+
+    def test_darwin_bare_metal_tart_list_failure_is_degraded_with_no_steps(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(mac_tart_vm.sys, "platform", "darwin")
+        monkeypatch.setattr("simbox.fabric.protocol.platform.machine", lambda: "arm64")
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: {
+                "sysctl": "/usr/sbin/sysctl",
+                "tart": "/opt/homebrew/bin/tart",
+            }.get(name),
+        )
+
+        def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            resp = _sysctl_response(argv)
+            if resp is not None:
+                return resp
+            if argv == ["/opt/homebrew/bin/tart", "--version"]:
+                return _completed(argv, stdout="2.24.0\n")
+            if argv == ["/opt/homebrew/bin/tart", "list", "--source", "local", "--format", "json"]:
+                return _completed(argv, returncode=1, stderr="Virtualization framework error")
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
+        driver = MacTartVmDriver(paths=SimboxPaths(home=tmp_path / "home"))
+        manifest = driver.probe_capabilities()
+        assert manifest.status is NodeStatus.DEGRADED
+        assert manifest.supported_steps == ()
+        assert manifest.supported_platforms == ()
+        assert manifest.engine_version == "tart-2.24.0"
+
+
+# ---------------------------------------------------------------------------
+# list_devices & ensure_device
+# ---------------------------------------------------------------------------
+
+
+class TestListAndEnsureDevice:
+    def test_list_devices_returns_structured_dicts(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+        raw = _tart_list_payload(
+            [
+                {
+                    "Source": "local",
+                    "Name": "ci-mac-1",
+                    "Disk": 50,
+                    "Size": 28,
+                    "State": "running",
+                    "Running": True,
+                }
+            ]
+        )
+        monkeypatch.setattr(
+            mac_tart_vm,
+            "run_bounded",
+            lambda argv, **_kw: _completed(argv, stdout=raw),
+        )
+        driver = MacTartVmDriver(paths=SimboxPaths(home=tmp_path / "home"))
+        devices = driver.list_devices()
+        assert devices == [
+            {
+                "name": "ci-mac-1",
+                "device_id": "ci-mac-1",
+                "source": "local",
+                "state": "running",
+                "running": True,
+                "disk": 50,
+                "size": 28,
+                "platform": "macos",
+            }
+        ]
+
+    def test_ensure_device_existing_vm_not_modified(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+        seen_cmds: list[list[str]] = []
+
+        def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            seen_cmds.append(list(argv))
+            return _completed(
+                argv,
+                stdout=_tart_list_payload(
+                    [
+                        {
+                            "Source": "local",
+                            "Name": "dev-mac",
+                            "Disk": 50,
+                            "Size": 20,
+                            "State": "stopped",
+                            "Running": False,
+                        }
+                    ]
+                ),
+            )
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
+        driver = MacTartVmDriver(paths=SimboxPaths(home=tmp_path / "home"))
+        spec = DeviceSpec(name="dev-mac", platform="macos", preset="macos-26-base")
+        res = driver.ensure_device(spec)
+
+        assert res.ok is True
+        assert res.action == "ensure-device"
+        assert res.data["action"] == "exists"
+        assert res.data["created"] is False
+        assert res.data["device_id"] == "dev-mac"
+        assert len(seen_cmds) == 1
+        assert seen_cmds[0] == [
+            "/opt/homebrew/bin/tart",
+            "list",
+            "--source",
+            "local",
+            "--format",
+            "json",
+        ]
+
+    def test_ensure_device_clones_when_absent_and_never_deletes(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+        seen_cmds: list[list[str]] = []
+
+        def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            seen_cmds.append(list(argv))
+            if argv[1] == "list":
+                return _completed(argv, stdout="[]")
+            if argv[1] == "clone":
+                return _completed(argv, returncode=0)
+            raise AssertionError(f"Unexpected tart command: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
+        driver = MacTartVmDriver(paths=SimboxPaths(home=tmp_path / "home"))
+        spec = DeviceSpec(name="ci-runner-1", platform="macos", preset="macos-26-template")
+        res = driver.ensure_device(spec)
+
+        assert res.ok is True
+        assert res.data["action"] == "cloned"
+        assert res.data["created"] is True
+        assert seen_cmds == [
+            ["/opt/homebrew/bin/tart", "list", "--source", "local", "--format", "json"],
+            ["/opt/homebrew/bin/tart", "clone", "macos-26-template", "ci-runner-1"],
+        ]
+        assert all("delete" not in cmd for cmd in seen_cmds)
+
+    def test_ensure_device_rejects_non_macos_and_invalid_inputs(self, tmp_path: Path) -> None:
+        driver = MacTartVmDriver(paths=SimboxPaths(home=tmp_path / "home"))
+        ios_spec = DeviceSpec(name="iphone-1", platform="ios", preset="iPhone 18 Pro")
+        with pytest.raises(FabricError, match="only supports platform 'macos'"):
+            driver.ensure_device(ios_spec)
+
+        dry = driver.ensure_device(
+            DeviceSpec(name="mac-dry", platform="macos", preset="macos-26-base"),
+            dry_run=True,
+        )
+        assert dry.ok is True
+        assert dry.data["dry_run"] is True
+
+
+# ---------------------------------------------------------------------------
+# Apple 2-VM-per-host SLA admission control
+# ---------------------------------------------------------------------------
+
+
+class TestTartSlaAdmissionControl:
+    def test_rejects_third_vm_when_two_live_vms_running(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        paths = SimboxPaths(home=tmp_path / "home")
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+        vms_json = _tart_list_payload(
+            [
+                {"Source": "local", "Name": "vm-alpha", "State": "running", "Running": True},
+                {"Source": "local", "Name": "vm-beta", "State": "running", "Running": True},
+                {"Source": "local", "Name": "vm-gamma", "State": "stopped", "Running": False},
+            ]
+        )
+        monkeypatch.setattr(
+            mac_tart_vm,
+            "run_bounded",
+            lambda argv, **_kw: _completed(argv, stdout=vms_json),
+        )
+        spawn_called = False
+
+        def _forbid_spawn(*_args: Any, **_kwargs: Any) -> Any:
+            nonlocal spawn_called
+            spawn_called = True
+            raise AssertionError("tart run must not be spawned when SLA cap is reached")
+
+        driver = MacTartVmDriver(paths=paths, poll_interval=0.01)
+        monkeypatch.setattr(driver, "_spawn_tart_run", _forbid_spawn)
+
+        with pytest.raises(FabricError) as exc_info:
+            driver.boot_device("vm-gamma")
+        err_msg = str(exc_info.value)
+        assert "2" in err_msg and "SLA" in err_msg
+        assert "vm-alpha" in err_msg and "vm-beta" in err_msg
+        assert spawn_called is False
+        assert driver.last_boot_transition is not None
+        assert driver.last_boot_transition["did_transition"] is False
+        assert driver.last_boot_transition["partial_boot"] is False
+
+    def test_rejects_third_vm_combining_live_running_and_live_reservation(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        paths = SimboxPaths(home=tmp_path / "home")
+        _write_sla_ledger(
+            paths,
+            {
+                "vm-reserved": {
+                    "vm_name": "vm-reserved",
+                    "pid": os.getpid(),
+                    "token": "live-token",
+                    "acquired_at": time.time(),
+                    "expires_at": time.time() + 120.0,
+                }
+            },
+        )
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+        vms_json = _tart_list_payload(
+            [
+                {"Source": "local", "Name": "vm-running", "State": "running", "Running": True},
+                {"Source": "local", "Name": "vm-reserved", "State": "stopped", "Running": False},
+                {"Source": "local", "Name": "vm-third", "State": "stopped", "Running": False},
+            ]
+        )
+        monkeypatch.setattr(
+            mac_tart_vm,
+            "run_bounded",
+            lambda argv, **_kw: _completed(argv, stdout=vms_json),
+        )
+        driver = MacTartVmDriver(paths=paths, poll_interval=0.01)
+        with pytest.raises(FabricError) as exc_info:
+            driver.boot_device("vm-third")
+        msg = str(exc_info.value)
+        assert "vm-running" in msg and "vm-reserved" in msg
+
+    def test_eperm_pid_liveness_treated_as_alive(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        paths = SimboxPaths(home=tmp_path / "home")
+        other_pid = 987654
+        _write_sla_ledger(
+            paths,
+            {
+                "vm-other-user": {
+                    "vm_name": "vm-other-user",
+                    "pid": other_pid,
+                    "token": "other-tok",
+                    "acquired_at": time.time(),
+                    "expires_at": time.time() + 120.0,
+                }
+            },
+        )
+
+        def _fake_kill(pid: int, sig: int) -> None:
+            if pid == other_pid and sig == 0:
+                raise PermissionError(errno.EPERM, "Operation not permitted")
+            raise ProcessLookupError(errno.ESRCH, "No such process")
+
+        monkeypatch.setattr(mac_tart_vm.os, "kill", _fake_kill)
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+        vms_json = _tart_list_payload(
+            [
+                {"Source": "local", "Name": "vm-running", "State": "running", "Running": True},
+                {"Source": "local", "Name": "vm-third", "State": "stopped", "Running": False},
+            ]
+        )
+        monkeypatch.setattr(
+            mac_tart_vm,
+            "run_bounded",
+            lambda argv, **_kw: _completed(argv, stdout=vms_json),
+        )
+
+        driver = MacTartVmDriver(paths=paths, poll_interval=0.01)
+        with pytest.raises(FabricError, match="vm-other-user"):
+            driver.boot_device("vm-third")
+
+    def test_reconciles_dead_pid_and_expired_reservations_and_persists_before_spawn(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        paths = SimboxPaths(home=tmp_path / "home")
+        dead_pid = 876543
+        _write_sla_ledger(
+            paths,
+            {
+                "vm-dead": {
+                    "vm_name": "vm-dead",
+                    "pid": dead_pid,
+                    "token": "dead-tok",
+                    "acquired_at": time.time() - 10.0,
+                    "expires_at": time.time() + 120.0,
+                },
+                "vm-expired": {
+                    "vm_name": "vm-expired",
+                    "pid": os.getpid(),
+                    "token": "exp-tok",
+                    "acquired_at": time.time() - 300.0,
+                    "expires_at": time.time() - 1.0,
+                },
+            },
+        )
+
+        real_kill = os.kill
+
+        def _fake_kill(pid: int, sig: int) -> None:
+            if pid == dead_pid and sig == 0:
+                raise ProcessLookupError(errno.ESRCH, "No such process")
+            real_kill(pid, sig)
+
+        monkeypatch.setattr(mac_tart_vm.os, "kill", _fake_kill)
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+
+        list_calls = 0
+
+        def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            nonlocal list_calls
+            if argv[1] == "list":
+                list_calls += 1
+                # Call 1 (admission): vm-new stopped; Call 2 (poll): vm-new running.
+                is_running = list_calls >= 2
+                return _completed(
+                    argv,
+                    stdout=_tart_list_payload(
+                        [
+                            {
+                                "Source": "local",
+                                "Name": "vm-one",
+                                "State": "running",
+                                "Running": True,
+                            },
+                            {
+                                "Source": "local",
+                                "Name": "vm-new",
+                                "State": "running" if is_running else "stopped",
+                                "Running": is_running,
+                            },
+                        ]
+                    ),
+                )
+            if argv[1] == "ip":
+                return _completed(argv, stdout="192.168.64.9\n")
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
+
+        ledger_at_spawn: dict[str, Any] = {}
+        lock_mode_at_spawn: int | None = None
+        ledger_mode_at_spawn: int | None = None
+
+        driver = MacTartVmDriver(paths=paths, poll_interval=0.01)
+
+        def _fake_spawn(argv: list[str], *, log_fd: int) -> _FakePopen:
+            nonlocal ledger_at_spawn, lock_mode_at_spawn, ledger_mode_at_spawn
+            assert log_fd >= 0
+            ledger_at_spawn = _read_sla_ledger(paths)
+            lock_mode_at_spawn = stat.S_IMODE(
+                os.stat(paths.home / "fabric" / "tart-sla.lock").st_mode
+            )
+            ledger_mode_at_spawn = stat.S_IMODE(
+                os.stat(paths.home / "fabric" / "tart-sla.json").st_mode
+            )
+            return _FakePopen(argv)
+
+        monkeypatch.setattr(driver, "_spawn_tart_run", _fake_spawn)
+
+        res = driver.boot_device("vm-new", boot_timeout=10.0)
+        assert res.ok is True
+        # Stale reservations pruned AND vm-new persisted BEFORE tart run spawned!
+        assert set(ledger_at_spawn["reservations"].keys()) == {"vm-new"}
+        assert lock_mode_at_spawn == 0o600
+        assert ledger_mode_at_spawn == 0o600
+        # Reservation released once tart list confirmed Running: true!
+        assert _read_sla_ledger(paths)["reservations"] == {}
+
+    def test_symlinked_sla_lock_fails_closed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        paths = SimboxPaths(home=tmp_path / "home")
+        fabric_dir = paths.home / "fabric"
+        fabric_dir.mkdir(mode=0o700, parents=True)
+        outside = tmp_path / "outside.txt"
+        outside.write_text("nope", encoding="utf-8")
+        os.symlink(outside, fabric_dir / "tart-sla.lock")
+
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+        driver = MacTartVmDriver(paths=paths, poll_interval=0.01)
+        with pytest.raises(FabricError, match="Tart SLA lock"):
+            driver.boot_device("vm-1")
+
+    def test_two_live_reservations_block_third_and_duplicate_vm_blocked(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        paths = SimboxPaths(home=tmp_path / "home")
+        _write_sla_ledger(
+            paths,
+            {
+                "vm-a": {
+                    "vm_name": "vm-a",
+                    "pid": os.getpid(),
+                    "token": "tok-a",
+                    "acquired_at": time.time(),
+                    "expires_at": time.time() + 120.0,
+                },
+                "vm-b": {
+                    "vm_name": "vm-b",
+                    "pid": os.getpid(),
+                    "token": "tok-b",
+                    "acquired_at": time.time(),
+                    "expires_at": time.time() + 120.0,
+                },
+            },
+        )
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+        vms_json = _tart_list_payload(
+            [
+                {"Source": "local", "Name": "vm-a", "State": "stopped", "Running": False},
+                {"Source": "local", "Name": "vm-b", "State": "stopped", "Running": False},
+                {"Source": "local", "Name": "vm-c", "State": "stopped", "Running": False},
+            ]
+        )
+        monkeypatch.setattr(
+            mac_tart_vm,
+            "run_bounded",
+            lambda argv, **_kw: _completed(argv, stdout=vms_json),
+        )
+        driver = MacTartVmDriver(paths=paths, poll_interval=0.01)
+        with pytest.raises(FabricError, match="vm-a, vm-b"):
+            driver.boot_device("vm-c")
+        with pytest.raises(FabricError, match="already has an active startup reservation"):
+            driver.boot_device("vm-a")
+
+    def test_corrupt_sla_ledger_fails_closed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        paths = SimboxPaths(home=tmp_path / "home")
+        ledger_path = paths.home / "fabric" / "tart-sla.json"
+        ledger_path.parent.mkdir(mode=0o700, parents=True)
+        ledger_path.write_text("{corrupt-json", encoding="utf-8")
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+        vms_json = _tart_list_payload(
+            [{"Source": "local", "Name": "vm-1", "State": "stopped", "Running": False}]
+        )
+        monkeypatch.setattr(
+            mac_tart_vm,
+            "run_bounded",
+            lambda argv, **_kw: _completed(argv, stdout=vms_json),
+        )
+        driver = MacTartVmDriver(paths=paths, poll_interval=0.01)
+        with pytest.raises(FabricError, match="Corrupt Tart SLA ledger"):
+            driver.boot_device("vm-1")
+
+
+# ---------------------------------------------------------------------------
+# Tart lifecycle: boot, rollback, suspend, stop
+# ---------------------------------------------------------------------------
+
+
+class TestTartLifecycleAndRollback:
+    def test_boot_device_already_running_is_noop(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        paths = SimboxPaths(home=tmp_path / "home")
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+        vms_json = _tart_list_payload(
+            [{"Source": "local", "Name": "vm-live", "State": "running", "Running": True}]
+        )
+        monkeypatch.setattr(
+            mac_tart_vm,
+            "run_bounded",
+            lambda argv, **_kw: _completed(argv, stdout=vms_json),
+        )
+        driver = MacTartVmDriver(paths=paths, poll_interval=0.01)
+        monkeypatch.setattr(
+            driver,
+            "_spawn_tart_run",
+            lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("must not spawn")),
+        )
+
+        res = driver.boot_device("vm-live")
+        assert res.ok is True
+        assert res.data["prior_state"] == "running"
+        assert res.data["lifecycle_transition"] == "already_running"
+        assert res.data["did_transition"] is False
+        assert res.data["partial_boot"] is False
+        assert res.data["guest_exec_ready"] is False
+
+        started_by_us, already_booted, uncertain, unknown = reconcile_boot_ownership(
+            driver,
+            boot_res=res,
+            boot_exc=None,
+            created_by_ensure=False,
+        )
+        assert (started_by_us, already_booted, uncertain, unknown) == (False, True, False, False)
+
+    def test_boot_device_happy_path_sets_guest_exec_ready_false_and_private_log(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        paths = SimboxPaths(home=tmp_path / "home")
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+        seen_cmds: list[list[str]] = []
+        list_count = 0
+
+        def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            nonlocal list_count
+            seen_cmds.append(list(argv))
+            if argv[1] == "list":
+                list_count += 1
+                running = list_count >= 3
+                return _completed(
+                    argv,
+                    stdout=_tart_list_payload(
+                        [
+                            {
+                                "Source": "local",
+                                "Name": "mac-26",
+                                "State": "running" if running else "suspended",
+                                "Running": running,
+                            }
+                        ]
+                    ),
+                )
+            if argv[1] == "ip":
+                return _completed(argv, stdout="192.168.64.12\n")
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
+        spawned_argvs: list[list[str]] = []
+
+        def _fake_popen(argv: list[str], **kwargs: Any) -> _FakePopen:
+            spawned_argvs.append(list(argv))
+            assert kwargs["stdin"] == subprocess.DEVNULL
+            assert kwargs["start_new_session"] is True
+            assert kwargs["stderr"] == subprocess.STDOUT
+            assert isinstance(kwargs["stdout"], int) and kwargs["stdout"] >= 0
+            return _FakePopen(argv, pid=5150)
+
+        monkeypatch.setattr(mac_tart_vm.subprocess, "Popen", _fake_popen)
+        driver = MacTartVmDriver(paths=paths, poll_interval=0.005)
+        res = driver.boot_device("mac-26", suspendable=True, boot_timeout=15.0)
+
+        assert res.ok is True
+        assert res.data["ip"] == "192.168.64.12"
+        assert res.data["guest_exec_ready"] is False
+        assert "guest_exec_warning" in res.data
+        assert res.data["prior_state"] == "suspended"
+        assert res.data["lifecycle_transition"] == "woken"
+        assert res.data["did_transition"] is True
+        assert res.data["partial_boot"] is False
+        assert spawned_argvs == [
+            ["/opt/homebrew/bin/tart", "run", "--no-graphics", "--suspendable", "mac-26"]
+        ]
+        log_path = paths.home / "tart" / "logs" / "mac-26.log"
+        assert log_path.is_file()
+        assert stat.S_IMODE(log_path.stat().st_mode) == 0o600
+        assert any(cmd[:3] == ["/opt/homebrew/bin/tart", "ip", "--wait"] for cmd in seen_cmds)
+        assert driver.last_boot_transition is not None
+        assert driver.last_boot_transition["did_transition"] is True
+        assert driver.last_boot_transition["partial_boot"] is False
+
+    def test_boot_device_early_exit_rolls_back_and_releases_reservation(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        paths = SimboxPaths(home=tmp_path / "home")
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+        seen_cmds: list[list[str]] = []
+
+        def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            seen_cmds.append(list(argv))
+            if argv[1] == "list":
+                return _completed(
+                    argv,
+                    stdout=_tart_list_payload(
+                        [
+                            {
+                                "Source": "local",
+                                "Name": "vm-crash",
+                                "State": "stopped",
+                                "Running": False,
+                            }
+                        ]
+                    ),
+                )
+            if argv[1] == "stop":
+                return _completed(argv, returncode=0)
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
+        fake_proc = _FakePopen(["tart", "run", "vm-crash"], poll_sequence=[1])
+        driver = MacTartVmDriver(paths=paths, poll_interval=0.005)
+        monkeypatch.setattr(driver, "_spawn_tart_run", lambda _argv, **_kw: fake_proc)
+
+        res = driver.boot_device("vm-crash", boot_timeout=10.0)
+        assert res.ok is False
+        assert "exited prematurely with status 1" in res.detail
+        assert res.data["partial_boot"] is True
+        assert res.data["did_transition"] is True
+        assert res.data["cleanup_attempted"] is True
+        assert ["/opt/homebrew/bin/tart", "stop", "vm-crash"] in seen_cmds
+        assert _read_sla_ledger(paths)["reservations"] == {}
+        assert driver.last_boot_transition is not None
+        assert driver.last_boot_transition["partial_boot"] is True
+        assert driver.last_boot_transition["did_transition"] is True
+
+    def test_boot_device_timeout_rolls_back_terminates_kills_and_resets_ledger(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        paths = SimboxPaths(home=tmp_path / "home")
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+        seen_cmds: list[list[str]] = []
+
+        def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            seen_cmds.append(list(argv))
+            if argv[1] == "list":
+                return _completed(
+                    argv,
+                    stdout=_tart_list_payload(
+                        [
+                            {
+                                "Source": "local",
+                                "Name": "vm-slow",
+                                "State": "stopped",
+                                "Running": False,
+                            }
+                        ]
+                    ),
+                )
+            if argv[1] == "stop":
+                return _completed(argv, returncode=0)
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
+        fake_proc = _FakePopen(["tart", "run", "vm-slow"], exit_on_terminate=False)
+        driver = MacTartVmDriver(paths=paths, poll_interval=0.005)
+        monkeypatch.setattr(driver, "_spawn_tart_run", lambda _argv, **_kw: fake_proc)
+
+        res = driver.boot_device("vm-slow", boot_timeout=0.03)
+        assert res.ok is False
+        assert "Timed out" in res.detail
+        assert res.data["partial_boot"] is True
+        assert res.data["did_transition"] is True
+        assert fake_proc.terminated is True
+        assert fake_proc.killed is True
+        assert ["/opt/homebrew/bin/tart", "stop", "vm-slow"] in seen_cmds
+        assert _read_sla_ledger(paths)["reservations"] == {}
+        assert driver.last_boot_transition is not None
+        assert driver.last_boot_transition["partial_boot"] is True
+
+        # Subsequent boot_device call resets last_boot_transition cleanly!
+        dry = driver.boot_device("vm-slow", dry_run=True, suspendable=False)
+        assert dry.ok is True
+        assert dry.data["argv"] == ["tart", "run", "--no-graphics", "vm-slow"]
+        assert driver.last_boot_transition is not None
+        assert driver.last_boot_transition["partial_boot"] is False
+        assert driver.last_boot_transition["did_transition"] is False
+
+    def test_boot_device_invalid_ip_rolls_back_vm(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        paths = SimboxPaths(home=tmp_path / "home")
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+        seen_cmds: list[list[str]] = []
+        list_count = 0
+
+        def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            nonlocal list_count
+            seen_cmds.append(list(argv))
+            if argv[1] == "list":
+                list_count += 1
+                running = list_count == 2
+                return _completed(
+                    argv,
+                    stdout=_tart_list_payload(
+                        [
+                            {
+                                "Source": "local",
+                                "Name": "vm-badip",
+                                "State": "running" if running else "stopped",
+                                "Running": running,
+                            }
+                        ]
+                    ),
+                )
+            if argv[1] == "ip":
+                return _completed(argv, stdout="not-a-valid-ip\n")
+            if argv[1] == "stop":
+                return _completed(argv, returncode=0)
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
+        fake_proc = _FakePopen(["tart", "run", "vm-badip"])
+        driver = MacTartVmDriver(paths=paths, poll_interval=0.005)
+        monkeypatch.setattr(driver, "_spawn_tart_run", lambda _argv, **_kw: fake_proc)
+
+        res = driver.boot_device("vm-badip", boot_timeout=10.0)
+        assert res.ok is False
+        assert "invalid IP address" in res.detail
+        assert res.data["partial_boot"] is True
+        assert res.data["did_transition"] is True
+        assert fake_proc.terminated is True
+        assert ["/opt/homebrew/bin/tart", "stop", "vm-badip"] in seen_cmds
+        assert _read_sla_ledger(paths)["reservations"] == {}
+
+    def test_boot_device_keyboard_interrupt_rolls_back_and_reraises(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        paths = SimboxPaths(home=tmp_path / "home")
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+        seen_cmds: list[list[str]] = []
+        list_count = 0
+
+        def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            nonlocal list_count
+            seen_cmds.append(list(argv))
+            if argv[1] == "list":
+                list_count += 1
+                if list_count == 2:
+                    raise KeyboardInterrupt("user cancelled")
+                return _completed(
+                    argv,
+                    stdout=_tart_list_payload(
+                        [
+                            {
+                                "Source": "local",
+                                "Name": "vm-sigint",
+                                "State": "stopped",
+                                "Running": False,
+                            }
+                        ]
+                    ),
+                )
+            if argv[1] == "stop":
+                return _completed(argv, returncode=0)
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
+        fake_proc = _FakePopen(["tart", "run", "vm-sigint"])
+        driver = MacTartVmDriver(paths=paths, poll_interval=0.005)
+        monkeypatch.setattr(driver, "_spawn_tart_run", lambda _argv, **_kw: fake_proc)
+
+        with pytest.raises(KeyboardInterrupt):
+            driver.boot_device("vm-sigint", boot_timeout=10.0)
+
+        assert fake_proc.terminated is True
+        assert ["/opt/homebrew/bin/tart", "stop", "vm-sigint"] in seen_cmds
+        assert _read_sla_ledger(paths)["reservations"] == {}
+        assert driver.last_boot_transition is not None
+        assert driver.last_boot_transition["partial_boot"] is True
+        assert driver.last_boot_transition["did_transition"] is True
+        assert driver.last_boot_transition["cleanup_attempted"] is True
+
+    def test_suspend_device_confirms_async_suspended_state(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        paths = SimboxPaths(home=tmp_path / "home")
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+        seen_cmds: list[list[str]] = []
+        poll_states = [
+            {"Source": "local", "Name": "vm-susp", "State": "running", "Running": True},
+            {"Source": "local", "Name": "vm-susp", "State": "running", "Running": True},
+            {"Source": "local", "Name": "vm-susp", "State": "suspended", "Running": False},
+        ]
+
+        def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            seen_cmds.append(list(argv))
+            if argv[1] == "list":
+                current = poll_states.pop(0) if len(poll_states) > 1 else poll_states[0]
+                return _completed(argv, stdout=_tart_list_payload([current]))
+            if argv[1] == "suspend":
+                return _completed(argv, returncode=0)
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
+        driver = MacTartVmDriver(paths=paths, poll_interval=0.005)
+        res = driver.suspend_device("vm-susp", timeout=5.0)
+
+        assert res.ok is True
+        assert res.action == "suspend-device"
+        assert res.data["prior_state"] == "running"
+        assert res.data["state"] == "suspended"
+        assert res.data["running"] is False
+        assert res.data["lifecycle_transition"] == "suspended"
+        assert ["/opt/homebrew/bin/tart", "suspend", "vm-susp"] in seen_cmds
+        assert all("delete" not in cmd for cmd in seen_cmds)
+
+    def test_suspend_device_timeout_returns_structured_failure(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        paths = SimboxPaths(home=tmp_path / "home")
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+
+        def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            if argv[1] == "list":
+                return _completed(
+                    argv,
+                    stdout=_tart_list_payload(
+                        [
+                            {
+                                "Source": "local",
+                                "Name": "vm-stuck",
+                                "State": "running",
+                                "Running": True,
+                            }
+                        ]
+                    ),
+                )
+            if argv[1] == "suspend":
+                return _completed(argv, returncode=0)
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
+        driver = MacTartVmDriver(paths=paths, poll_interval=0.005)
+        res = driver.suspend_device("vm-stuck", timeout=0.03)
+        assert res.ok is False
+        assert res.data["timed_out"] is True
+        assert res.data["running"] is True
+
+    def test_stop_device_clears_suspended_state_and_sla_reservation_never_deletes(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        paths = SimboxPaths(home=tmp_path / "home")
+        _write_sla_ledger(
+            paths,
+            {
+                "vm-susp-stop": {
+                    "vm_name": "vm-susp-stop",
+                    "pid": os.getpid(),
+                    "token": "lingering-tok",
+                    "acquired_at": time.time(),
+                    "expires_at": time.time() + 120.0,
+                }
+            },
+        )
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+        seen_cmds: list[list[str]] = []
+        stopped_called = False
+
+        def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            nonlocal stopped_called
+            seen_cmds.append(list(argv))
+            if argv[1] == "list":
+                state = "stopped" if stopped_called else "suspended"
+                return _completed(
+                    argv,
+                    stdout=_tart_list_payload(
+                        [
+                            {
+                                "Source": "local",
+                                "Name": "vm-susp-stop",
+                                "State": state,
+                                "Running": False,
+                            }
+                        ]
+                    ),
+                )
+            if argv[1] == "stop":
+                stopped_called = True
+                return _completed(argv, returncode=0)
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
+        driver = MacTartVmDriver(paths=paths, poll_interval=0.005)
+        res = driver.stop_device("vm-susp-stop")
+
+        assert res.ok is True
+        assert res.action == "stop-device"
+        assert res.data["prior_state"] == "suspended"
+        assert res.data["state"] == "stopped"
+        assert res.data["running"] is False
+        assert res.data["cleared_suspended_state"] is True
+        assert ["/opt/homebrew/bin/tart", "stop", "vm-susp-stop"] in seen_cmds
+        assert all("delete" not in cmd for cmd in seen_cmds)
+        assert _read_sla_ledger(paths)["reservations"] == {}
+
+    def test_stop_device_running_and_already_stopped_and_dry_run(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        paths = SimboxPaths(home=tmp_path / "home")
+        driver = MacTartVmDriver(paths=paths, poll_interval=0.005)
+        dry = driver.stop_device("vm-run", dry_run=True)
+        assert dry.ok is True
+        assert dry.data["dry_run"] is True
+        assert dry.data["argv"] == ["tart", "stop", "vm-run"]
+
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+        seen_cmds: list[list[str]] = []
+        is_stopped = False
+
+        def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            nonlocal is_stopped
+            seen_cmds.append(list(argv))
+            if argv[1] == "list":
+                return _completed(
+                    argv,
+                    stdout=_tart_list_payload(
+                        [
+                            {
+                                "Source": "local",
+                                "Name": "vm-run",
+                                "State": "stopped" if is_stopped else "running",
+                                "Running": not is_stopped,
+                            }
+                        ]
+                    ),
+                )
+            if argv[1] == "stop":
+                is_stopped = True
+                return _completed(argv, returncode=0)
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
+        res = driver.stop_device("vm-run")
+        assert res.ok is True
+        assert res.data["prior_state"] == "running"
+        assert res.data["running"] is False
+        assert res.data["lifecycle_transition"] == "stopped"
+        assert res.data["cleared_suspended_state"] is False
+        assert ["/opt/homebrew/bin/tart", "stop", "vm-run"] in seen_cmds
+        assert all("delete" not in cmd for cmd in seen_cmds)
+
+        # Calling stop_device again when already stopped does not invoke tart stop or delete.
+        seen_cmds.clear()
+        res2 = driver.stop_device("vm-run")
+        assert res2.ok is True
+        assert res2.data["already_stopped"] is True
+        assert res2.data["lifecycle_transition"] == "already_stopped"
+        assert len(seen_cmds) == 1 and seen_cmds[0][1] == "list"
+
+
+# ---------------------------------------------------------------------------
+# Fail-closed host isolation for guest operations
+# ---------------------------------------------------------------------------
+
+
+class TestGuestOpsFailClosed:
+    def test_install_launch_screenshot_fail_closed_without_touching_host_or_output(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        calls: list[list[str]] = []
+
+        def _forbid(*args: Any, **kwargs: Any) -> Any:
+            calls.append([str(args), str(kwargs)])
+            raise AssertionError("Guest ops must never execute host subprocesses")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _forbid)
+        monkeypatch.setattr(mac_tart_vm.subprocess, "Popen", _forbid)
+
+        driver = MacTartVmDriver(paths=SimboxPaths(home=tmp_path / "home"))
+        app_path = tmp_path / "Demo.app"
+        shot_dir = tmp_path / "untouched-shots"
+        shot_path = shot_dir / "screen.png"
+
+        inst = driver.install_app("mac-26", app_path)
+        assert inst.ok is False
+        assert inst.action == "install-app"
+        assert inst.data["supported"] is False
+        assert "guest SSH session" in inst.detail
+        assert "host-side execution is disabled for mac-tart-vm" in inst.detail
+
+        lnch = driver.launch_app("mac-26", "com.example.demo", args=("--test",))
+        assert lnch.ok is False
+        assert lnch.action == "launch-app"
+        assert lnch.data["supported"] is False
+        assert "guest SSH session" in lnch.detail
+        assert "host-side execution is disabled for mac-tart-vm" in lnch.detail
+
+        shot = driver.screenshot("mac-26", shot_path)
+        assert shot.ok is False
+        assert shot.action == "screenshot"
+        assert shot.data["supported"] is False
+        assert "guest SSH session" in shot.detail
+        assert "host-side execution is disabled for mac-tart-vm" in shot.detail
+
+        assert calls == []
+        assert not shot_path.exists()
+        assert not shot_dir.exists()
+        assert not app_path.exists()
+
+    def test_guest_ops_still_validate_inputs(self, tmp_path: Path) -> None:
+        driver = MacTartVmDriver(paths=SimboxPaths(home=tmp_path / "home"))
+        with pytest.raises(FabricError):
+            driver.install_app("-bad", tmp_path / "Demo.app")
+        with pytest.raises(FabricError):
+            driver.install_app("mac-26", "bad\x00path")  # type: ignore[arg-type]
+        with pytest.raises(FabricError):
+            driver.launch_app("mac-26", "-bad-bundle")
+        with pytest.raises(FabricError):
+            driver.screenshot("mac-26", tmp_path / "out.png", timeout=True)  # type: ignore[arg-type]

@@ -1469,3 +1469,65 @@ class TestAppendProvenanceAudit:
         lines = raw.splitlines()
         assert len(lines) == 1
         assert ProvenanceRecord.from_dict(json.loads(lines[0])) == rec
+
+
+class TestSlice4ARoutingInvariants:
+    def test_android_runtime_tokens_match_android_and_stay_isolated_from_ios(self) -> None:
+        assert (
+            runtime_matches("android-35", ("android-35", "android-34"), platform="android") is True
+        )
+        assert runtime_matches("android-api-35", ("android-35",), platform="android") is True
+        assert runtime_matches("api-35", ("android-35",), platform="android") is True
+        assert runtime_matches("android-35", ("iOS-35",), platform="android") is False
+        assert runtime_matches("android-35", ("android-35",), platform="ios") is False
+        assert runtime_matches("ios-27.2", ("android-27.2",), platform="ios") is False
+
+    def test_required_backends_enforces_hard_eligibility(self) -> None:
+        router = PolicyRouter(PolicyConfig())
+        sim = _make_node(
+            "local-mac-native",
+            backend=BackendKind.MAC_NATIVE,
+            provenance=HardwareProvenance.APPLE_HARDWARE,
+            supported_platforms=("ios",),
+            supported_steps=(StepKind.BOOT,),
+        )
+        req = RouteRequirements(
+            step=StepKind.BOOT,
+            platform="ios",
+            required_backends=(BackendKind.PHYSICAL_IOS,),
+        )
+        with pytest.raises(FabricError, match="physical-ios"):
+            router.select_node([sim], req)
+
+    def test_physical_ios_requires_explicit_placement_for_device_steps(self) -> None:
+        router = PolicyRouter(PolicyConfig())
+        physical = _make_node(
+            "local-physical-ios",
+            backend=BackendKind.PHYSICAL_IOS,
+            provenance=HardwareProvenance.PHYSICAL_DEVICE,
+            supported_platforms=("ios",),
+            supported_steps=(StepKind.BOOT, StepKind.DEV_RUN, StepKind.VERIFY),
+            labels=("local", "physical-ios", "physical-device"),
+        )
+        # Generic iOS BOOT request must NOT accidentally grab a tethered physical iPhone.
+        generic_req = RouteRequirements(step=StepKind.BOOT, platform="ios")
+        with pytest.raises(FabricError, match="explicit physical-device placement"):
+            router.select_node([physical], generic_req)
+
+        # Explicit backend opt-in succeeds.
+        explicit_req = RouteRequirements(
+            step=StepKind.BOOT,
+            platform="ios",
+            required_backends=(BackendKind.PHYSICAL_IOS,),
+        )
+        decision = router.select_node([physical], explicit_req)
+        assert decision.selected_node.node_id == "local-physical-ios"
+
+        # Explicit label opt-in also succeeds.
+        label_req = RouteRequirements(
+            step=StepKind.VERIFY,
+            platform="ios",
+            required_labels=("physical-ios",),
+        )
+        label_decision = router.select_node([physical], label_req)
+        assert label_decision.selected_node.node_id == "local-physical-ios"

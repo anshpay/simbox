@@ -38,6 +38,7 @@ from simbox.core.validate import (
     validate_positive_timeout,
 )
 from simbox.errors import FabricError, SimboxError
+from simbox.fabric.darwin_host import probe_darwin_hardware_provenance
 from simbox.fabric.models import (
     BackendKind,
     DeviceSpec,
@@ -121,47 +122,6 @@ _ASCII_DIGITS_RE = re.compile(r"^[0-9]+\Z")
 _LAUNCH_PID_RE = re.compile(r":[ \t]*([0-9]+)[ \t]*\Z")
 
 _APPLE_SILICON_ARCHES: frozenset[str] = frozenset({"arm64", "aarch64"})
-_INTEL_MAC_ARCHES: frozenset[str] = frozenset({"x86_64", "amd64"})
-_APPLE_BARE_METAL_MODEL_RE = re.compile(
-    r"^(?:Mac(?:Book(?:Air|Pro)?|mini|Pro|Studio)?|iMac(?:Pro)?|Xserve)(?:[0-9]+,[0-9]+)?\Z",
-    re.ASCII,
-)
-_APPLE_VIRTUAL_MAC_MODEL_RE = re.compile(
-    r"^VirtualMac(?:[0-9]+,[0-9]+)?\Z",
-    re.ASCII,
-)
-_LINUX_KVM_HYPERVISOR_MARKERS: tuple[str, ...] = (
-    "common kvm",
-    "qemu",
-    "kvm",
-    "bochs",
-    "reims",
-)
-_OTHER_NON_APPLE_HYPERVISOR_MARKERS: tuple[str, ...] = (
-    "vmware",
-    "virtualbox",
-    "vbox",
-    "parallels",
-    "xen",
-    "hyper-v",
-    "hyperv",
-    "bhyve",
-)
-_NON_APPLE_CPU_VENDOR_MARKERS: tuple[str, ...] = (
-    "amd",
-    "ryzen",
-    "epyc",
-    "athlon",
-    "threadripper",
-    "cyrix",
-    "via",
-    "centaur",
-    "hygon",
-    "zhaoxin",
-    "virtual cpu",
-)
-_XEN_MARKER_RE = re.compile(r"(?<![a-z])xen", re.ASCII)
-_VIA_MARKER_RE = re.compile(r"(?<![a-z])via(?![a-z])", re.ASCII)
 _PLATFORM_ALIASES: dict[str, tuple[str, ...]] = {
     "ios": ("ios", "ipados"),
     "ipados": ("ipados",),
@@ -778,167 +738,19 @@ class MacNativeDriver:
         self,
         *,
         host_arch: str | None = None,
+        deadline: float | None = None,
     ) -> tuple[HardwareProvenance, str | None]:
-        """Verify genuine Apple hardware on Darwin hosts, failing closed on non-Apple hosts/VMs.
-
-        Returns ``(HardwareProvenance.APPLE_HARDWARE, None)`` only when:
-        - bare-metal macOS (``kern.hv_vmm_present == "0"``) with a genuine
-          non-virtual Apple Mac ``hw.model`` family, architecture-consistent
-          Apple Silicon (``arm64``/``aarch64`` + Apple CPU brand) or Intel
-          (``x86_64``/``amd64`` + Intel CPU brand) CPU brand, and zero
-          non-Apple hypervisor or CPU vendor markers; or
-        - an Apple Virtualization.framework / Tart Apple Silicon VM
-          (``kern.hv_vmm_present == "1"``, ``hw.model`` starting with
-          ``VirtualMac``, ``arm64``/``aarch64`` arch, Apple CPU brand, and
-          zero non-Apple hypervisor or CPU vendor markers).
-
-        Otherwise fails closed with ``HardwareProvenance.LINUX_KVM`` (when
-        QEMU/KVM/reims/Bochs markers are detected) or
-        ``HardwareProvenance.EXTERNAL_PROVIDER`` along with an explanatory
-        warning.
-        """
-        normalized_arch = (
-            (host_arch if host_arch is not None else (platform.machine() or "unknown"))
-            .strip()
-            .lower()
-        )
-        sysctl_bin = shutil.which("sysctl")
-        if not sysctl_bin:
-            return (
-                HardwareProvenance.EXTERNAL_PROVIDER,
-                "Genuine Apple hardware could not be verified: 'sysctl' not found on PATH; "
-                "failing closed",
-            )
-
-        hv_vmm_present, hv_err = self._read_sysctl(sysctl_bin, "kern.hv_vmm_present")
-        hw_model, model_err = self._read_sysctl(sysctl_bin, "hw.model")
-        cpu_brand, cpu_err = self._read_sysctl(sysctl_bin, "machdep.cpu.brand_string")
-
-        combined_lower = f"{hw_model or ''} {cpu_brand or ''}".lower()
-        for marker in _LINUX_KVM_HYPERVISOR_MARKERS:
-            if marker in combined_lower:
-                return (
-                    HardwareProvenance.LINUX_KVM,
-                    _sanitize_single_line(
-                        "Genuine Apple hardware could not be verified: detected Linux/KVM/QEMU "
-                        f"hypervisor marker {marker!r} (hv_vmm_present={hv_vmm_present!r}, "
-                        f"hw.model={hw_model!r}, cpu={cpu_brand!r}); failing closed"
-                    ),
-                )
-        for marker in _OTHER_NON_APPLE_HYPERVISOR_MARKERS:
-            matched = (
-                _XEN_MARKER_RE.search(combined_lower) is not None
-                if marker == "xen"
-                else marker in combined_lower
-            )
-            if matched:
-                return (
-                    HardwareProvenance.EXTERNAL_PROVIDER,
-                    _sanitize_single_line(
-                        "Genuine Apple hardware could not be verified: detected non-Apple "
-                        f"hypervisor marker {marker!r} (hv_vmm_present={hv_vmm_present!r}, "
-                        f"hw.model={hw_model!r}, cpu={cpu_brand!r}); failing closed"
-                    ),
-                )
-        for marker in _NON_APPLE_CPU_VENDOR_MARKERS:
-            matched = (
-                _VIA_MARKER_RE.search(combined_lower) is not None
-                if marker == "via"
-                else marker in combined_lower
-            )
-            if matched:
-                return (
-                    HardwareProvenance.EXTERNAL_PROVIDER,
-                    _sanitize_single_line(
-                        "Genuine Apple hardware could not be verified: detected non-Apple "
-                        f"CPU vendor marker {marker!r} (hv_vmm_present={hv_vmm_present!r}, "
-                        f"hw.model={hw_model!r}, cpu={cpu_brand!r}); failing closed"
-                    ),
-                )
-
-        probe_errors = [err for err in (hv_err, model_err, cpu_err) if err is not None]
-        if probe_errors or hv_vmm_present is None or hw_model is None or cpu_brand is None:
-            detail = "; ".join(probe_errors) if probe_errors else "incomplete sysctl output"
-            return (
-                HardwareProvenance.EXTERNAL_PROVIDER,
-                _sanitize_single_line(
-                    "Genuine Apple hardware could not be verified "
-                    f"(sysctl probe failed: {detail}); failing closed"
-                ),
-            )
-
-        cpu_brand_lower = cpu_brand.lower()
-        is_arm64 = normalized_arch in _APPLE_SILICON_ARCHES
-        is_x86_64 = normalized_arch in _INTEL_MAC_ARCHES
-        cpu_mentions_apple = "apple" in cpu_brand_lower
-        cpu_mentions_intel = "intel" in cpu_brand_lower
-
-        if hv_vmm_present == "0":
-            if not _APPLE_BARE_METAL_MODEL_RE.match(hw_model):
-                return (
-                    HardwareProvenance.EXTERNAL_PROVIDER,
-                    _sanitize_single_line(
-                        "Genuine Apple hardware could not be verified: unrecognized bare-metal "
-                        f"hw.model={hw_model!r} (arch={normalized_arch!r}, cpu={cpu_brand!r}); "
-                        "failing closed"
-                    ),
-                )
-            if is_arm64:
-                if cpu_mentions_apple and not cpu_mentions_intel:
-                    return HardwareProvenance.APPLE_HARDWARE, None
-                return (
-                    HardwareProvenance.EXTERNAL_PROVIDER,
-                    _sanitize_single_line(
-                        "Genuine Apple hardware could not be verified: bare-metal Apple Silicon "
-                        f"host requires an Apple CPU brand (hw.model={hw_model!r}, "
-                        f"arch={normalized_arch!r}, cpu={cpu_brand!r}); failing closed"
-                    ),
-                )
-            if is_x86_64:
-                if cpu_mentions_intel and not cpu_mentions_apple:
-                    return HardwareProvenance.APPLE_HARDWARE, None
-                return (
-                    HardwareProvenance.EXTERNAL_PROVIDER,
-                    _sanitize_single_line(
-                        "Genuine Apple hardware could not be verified: bare-metal x86_64 Mac "
-                        f"requires an Intel CPU brand (hw.model={hw_model!r}, "
-                        f"arch={normalized_arch!r}, cpu={cpu_brand!r}); failing closed"
-                    ),
-                )
-            return (
-                HardwareProvenance.EXTERNAL_PROVIDER,
-                _sanitize_single_line(
-                    "Genuine Apple hardware could not be verified: unsupported bare-metal "
-                    f"architecture arch={normalized_arch!r} (hw.model={hw_model!r}, "
-                    f"cpu={cpu_brand!r}); failing closed"
-                ),
-            )
-
-        if hv_vmm_present == "1":
-            if (
-                _APPLE_VIRTUAL_MAC_MODEL_RE.match(hw_model)
-                and is_arm64
-                and cpu_mentions_apple
-                and not cpu_mentions_intel
-            ):
-                return HardwareProvenance.APPLE_HARDWARE, None
-            return (
-                HardwareProvenance.EXTERNAL_PROVIDER,
-                _sanitize_single_line(
-                    "Genuine Apple hardware could not be verified: virtualized macOS host is not "
-                    "a verified Apple Virtualization.framework / Tart Apple Silicon VM "
-                    f"(hw.model={hw_model!r}, arch={normalized_arch!r}, cpu={cpu_brand!r}); "
-                    "failing closed"
-                ),
-            )
-
-        return (
-            HardwareProvenance.EXTERNAL_PROVIDER,
-            _sanitize_single_line(
-                "Genuine Apple hardware could not be verified: unexpected "
-                f"kern.hv_vmm_present={hv_vmm_present!r} (hw.model={hw_model!r}); failing closed"
+        """Verify genuine Apple hardware on Darwin hosts via :mod:`simbox.fabric.darwin_host`."""
+        check = probe_darwin_hardware_provenance(
+            host_os="darwin",
+            host_arch=host_arch,
+            run_tool=lambda argv, timeout, max_bytes: self._run_tool(
+                list(argv), timeout=timeout, max_bytes=max_bytes
             ),
+            timeout=_SYSCTL_TIMEOUT_SECONDS,
+            deadline=deadline,
         )
+        return check.provenance, check.warning
 
     def _probe_memory_gb(self) -> float:
         sysctl_bin = shutil.which("sysctl")

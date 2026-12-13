@@ -17,9 +17,9 @@ Not every backend has the same technical capabilities—or the same legal and li
 | `linux-x86sim` | [`x86Sim`](https://github.com/x86sim/x86sim) + rootless Darling + [`xtool`](https://github.com/xtool-org/xtool) | **Available today** (Slice 1 local driver) | `linux-emulated` |
 | `linux-kvm-vm` | [`reims-vgpu`](https://github.com/steelbrain/reims-vgpu) + QEMU KVM/TCG + Ambrosia `vmapple` | **Available today** (Slice 1 VM lifecycle driver; guest iOS sims via `simbox iphone`) | `linux-kvm` |
 | `mac-native` | Real macOS host (`xcrun simctl`, `xcodebuild`, `xtool`) | **Slice 1** (local macOS driver) · **Slice 2** (outbound mesh via `simbox join`) | `apple-hardware` |
-| `mac-tart-vm` | Ephemeral Apple Silicon macOS VMs via Tart on team Macs | **Planned (Slice 4)** | `apple-hardware` |
-| `physical-ios` | USB / Wi-Fi tethered physical iOS devices on team Macs | **Planned (Slice 4)** | `physical-device` |
-| `android` | Android Emulator (KVM / HVF) + ADB | **Planned (Slice 4)** | `android-host` |
+| `mac-tart-vm` | Ephemeral Apple Silicon macOS VMs via Tart on bare-metal Apple Silicon Macs | **Available today** (Slice 4A driver with 2-VM SLA admission) | `apple-hardware` |
+| `physical-ios` | USB / Wi-Fi tethered physical iOS devices on team Macs via `xcrun devicectl` | **Available today** (Slice 4A non-destructive driver) | `physical-device` |
+| `android` | Android Emulator (KVM / HVF + SwiftShader fallback) + ADB | **Available today** (Slice 4A driver with Quick Boot) | `android-host` |
 | `external-interop` | External automation bridges (`simlock`, `agent-device`, `Maestro`, `xtool 2.0`) | **Available today** (Slice 3 interop adapters via `simbox interop`) | `external-provider` |
 
 *Provenance note:* `HardwareProvenance` defines six canonical values (`apple-hardware`, `linux-emulated`, `linux-kvm`, `physical-device`, `android-host`, `external-provider`). Both `apple-hardware` and `physical-device` satisfy Apple-hardware policy checks in `PolicyRouter`.
@@ -48,9 +48,9 @@ Not every backend has the same technical capabilities—or the same legal and li
 
 ---
 
-### Planned Backends (Slices 3–4)
+### Mobile Mesh & Interop Backends (Slices 3–4A)
 
-| Capability | `mac-tart-vm` (Planned · Slice 4) | `physical-ios` (Planned · Slice 4) | `android` (Planned · Slice 4) | `external-interop` (Planned · Slices 3–4) |
+| Capability | `mac-tart-vm` (Available · Slice 4A) | `physical-ios` (Available · Slice 4A) | `android` (Available · Slice 4A) | `external-interop` (Available · Slice 3) |
 | --- | --- | --- | --- | --- |
 | **Host OS / Arch** | Apple Silicon macOS (`arm64`) running Tart / Apple Virtualization.framework | macOS host (`arm64` / `x86_64`) with USB / Wi-Fi paired iOS device | Linux (`x86_64` / `aarch64` KVM) or macOS (`arm64` HVF) | Linux or macOS host where the peer tool is installed |
 | **Hardware Provenance** | **Genuine Apple hardware** (`apple-hardware`, subject to macOS SLA §2B(iii) limit of 2 VMs per Mac) | **Genuine Apple hardware** (`physical-device`, tethered physical iOS device) | Android host (`android-host`) | External provider (`external-provider`) |

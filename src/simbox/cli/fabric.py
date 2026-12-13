@@ -24,6 +24,7 @@ if TYPE_CHECKING:
         SimboxProjectSpec,
         TopologyApplyResult,
     )
+    from simbox.fabric.warm_pool import WarmPoolActionResult, WarmPoolSnapshot
 
 
 def _emit_json(payload: Any) -> None:
@@ -447,6 +448,13 @@ def register_fabric_parsers(
         help="Preferred backend identifier (repeatable in priority order).",
     )
     route_p.add_argument(
+        "--require-backend",
+        action="append",
+        default=[],
+        metavar="BACKEND",
+        help="Required backend identifier (hard eligibility filter; repeatable).",
+    )
+    route_p.add_argument(
         "--label",
         action="append",
         default=[],
@@ -510,6 +518,180 @@ def register_fabric_parsers(
         "status",
         parents=[json_parent],
         help="Show persisted active fabric topology state.",
+    )
+
+    # simbox fabric pool {status,warm,cool,acquire,release,reconcile}
+    pool_p = fabric_sub.add_parser(
+        "pool",
+        help="Inspect and control the cross-process device warm pool (freeze/standby/Quick Boot).",
+    )
+    pool_sub = pool_p.add_subparsers(dest="pool_cmd", required=True)
+
+    pool_status = pool_sub.add_parser(
+        "status",
+        parents=[json_parent],
+        help="List warm pool slots and active lease/pending states.",
+    )
+    pool_status.add_argument(
+        "--backend",
+        default=None,
+        metavar="BACKEND",
+        help="Optional backend filter (e.g. linux-x86sim, linux-kvm-vm, mac-native, android).",
+    )
+
+    pool_warm = pool_sub.add_parser(
+        "warm",
+        parents=[json_parent],
+        help="Warm (thaw/wake/boot) a device slot in the local warm pool.",
+    )
+    pool_warm.add_argument("device", help="Device or VM name.")
+    pool_warm.add_argument(
+        "--backend",
+        required=True,
+        metavar="BACKEND",
+        help="Target backend (linux-x86sim, linux-kvm-vm, mac-native, android, mac-tart-vm).",
+    )
+    pool_warm.add_argument(
+        "--preset",
+        default=None,
+        metavar="PRESET",
+        help="Optional device/VM preset if cold creation is required.",
+    )
+    pool_warm.add_argument(
+        "--lease-owner",
+        default=None,
+        metavar="OWNER",
+        help="Optional lease owner identifier to hold on the warmed slot.",
+    )
+    pool_warm.add_argument(
+        "--lease-ttl",
+        type=int,
+        default=None,
+        metavar="SECONDS",
+        help="Optional lease TTL in seconds (used with --lease-owner).",
+    )
+    pool_warm.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview the warm transition without executing backend mutations.",
+    )
+
+    pool_cool = pool_sub.add_parser(
+        "cool",
+        parents=[json_parent],
+        help="Cool (freeze/standby/suspend/Quick Boot stop) an unleased warm pool slot.",
+    )
+    pool_cool.add_argument("device", help="Device or VM name.")
+    pool_cool.add_argument(
+        "--backend",
+        required=True,
+        metavar="BACKEND",
+        help="Target backend (linux-x86sim, linux-kvm-vm, mac-native, android, mac-tart-vm).",
+    )
+    pool_cool.add_argument(
+        "--allow-stop",
+        action="store_true",
+        help="Allow shutting down mac-native or non-suspendable mac-tart-vm slots.",
+    )
+    pool_cool.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview the cool transition without executing backend mutations.",
+    )
+
+    pool_acquire = pool_sub.add_parser(
+        "acquire",
+        parents=[json_parent],
+        help="Acquire an exclusive lease on a warm pool slot (optionally warming it).",
+    )
+    pool_acquire.add_argument("device", help="Device or VM name.")
+    pool_acquire.add_argument(
+        "--backend",
+        required=True,
+        metavar="BACKEND",
+        help="Target backend.",
+    )
+    pool_acquire.add_argument(
+        "--owner",
+        required=True,
+        metavar="OWNER",
+        help="Lease owner identifier.",
+    )
+    pool_acquire.add_argument(
+        "--ttl",
+        type=int,
+        default=300,
+        metavar="SECONDS",
+        help="Lease TTL in seconds (default: 300).",
+    )
+    pool_acquire.add_argument(
+        "--preset",
+        default=None,
+        metavar="PRESET",
+        help="Optional device/VM preset.",
+    )
+    pool_acquire.add_argument(
+        "--no-auto-warm",
+        action="store_true",
+        help="Acquire lease metadata without warming the device.",
+    )
+    pool_acquire.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview lease acquisition without mutating pool state.",
+    )
+
+    pool_release = pool_sub.add_parser(
+        "release",
+        parents=[json_parent],
+        help="Release an active warm pool slot lease (optionally cooling afterward).",
+    )
+    pool_release.add_argument("device", help="Device or VM name.")
+    pool_release.add_argument(
+        "--backend",
+        required=True,
+        metavar="BACKEND",
+        help="Target backend.",
+    )
+    pool_release.add_argument(
+        "--lease-id",
+        default=None,
+        metavar="LEASE_ID",
+        help="Expected lease ID to release.",
+    )
+    pool_release.add_argument(
+        "--owner",
+        default=None,
+        metavar="OWNER",
+        help="Expected lease owner.",
+    )
+    pool_release.add_argument(
+        "--force",
+        action="store_true",
+        help="Force-release the slot lease regardless of owner or lease ID.",
+    )
+    pool_release.add_argument(
+        "--cool-after",
+        action="store_true",
+        help="Cool the slot immediately after releasing the lease.",
+    )
+    pool_release.add_argument(
+        "--allow-stop",
+        action="store_true",
+        help="Allow shutting down mac-native or mac-tart-vm when used with --cool-after.",
+    )
+
+    pool_reconcile = pool_sub.add_parser(
+        "reconcile",
+        parents=[json_parent],
+        help="Reconcile pending warm pool transitions and expired leases against live drivers.",
+    )
+    pool_reconcile.add_argument(
+        "--backend",
+        action="append",
+        default=[],
+        metavar="BACKEND",
+        help="Optional backend filter (repeatable).",
     )
 
 
@@ -644,6 +826,18 @@ def _handle_fabric_route(paths: SimboxPaths, args: argparse.Namespace) -> int:
                 hint=f"Choose one of: {allowed_backends}.",
             ) from exc
 
+    required_backends = []
+    for raw_backend in getattr(args, "require_backend", None) or ():
+        clean_backend = _require_non_empty_str(raw_backend, "--require-backend")
+        try:
+            required_backends.append(backend_kind_cls(clean_backend))
+        except ValueError as exc:
+            allowed_backends = ", ".join(member.value for member in backend_kind_cls)
+            raise FabricError(
+                f"Invalid --require-backend {clean_backend!r}; expected one of: {allowed_backends}",
+                hint=f"Choose one of: {allowed_backends}.",
+            ) from exc
+
     required_labels = tuple(
         _require_non_empty_str(raw_label, "--label") for raw_label in (args.label or ())
     )
@@ -658,6 +852,7 @@ def _handle_fabric_route(paths: SimboxPaths, args: argparse.Namespace) -> int:
         required_arch=required_arch,
         require_gpu=bool(args.gpu),
         preferred_backends=tuple(preferred_backends),
+        required_backends=tuple(required_backends),
         required_labels=required_labels,
         exclude_nodes=exclude_nodes,
     )
@@ -777,6 +972,168 @@ def _handle_fabric_status(paths: SimboxPaths, args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_cli_backend(raw: str, flag_name: str) -> Any:
+    clean = _require_non_empty_str(raw, flag_name)
+    backend_kind_cls = resolve_attr("BackendKind")
+    try:
+        return backend_kind_cls(clean)
+    except ValueError as exc:
+        allowed = ", ".join(member.value for member in backend_kind_cls)
+        raise FabricError(
+            f"Invalid {flag_name} {clean!r}; expected one of: {allowed}",
+            hint=f"Choose one of: {allowed}.",
+        ) from exc
+
+
+def _format_warm_pool_snapshot(snapshot: WarmPoolSnapshot) -> str:
+    if not snapshot.slots:
+        lines = ["Warm pool: 0 slots"]
+    else:
+        headers = ("SLOT", "BACKEND", "DEVICE", "STATE", "LEASE", "PENDING")
+        rows: list[tuple[str, ...]] = []
+        for slot in snapshot.slots:
+            lease = slot.lease_owner or "-"
+            pending = slot.pending_op or "-"
+            rows.append(
+                (
+                    slot.slot_id,
+                    slot.backend.value,
+                    slot.device_name,
+                    slot.state,
+                    lease,
+                    pending,
+                )
+            )
+        widths = [
+            max(len(headers[idx]), *(len(row[idx]) for row in rows)) for idx in range(len(headers))
+        ]
+        lines = [
+            "  ".join(headers[idx].ljust(widths[idx]) for idx in range(len(headers))).rstrip(),
+            "  ".join("-" * widths[idx] for idx in range(len(headers))).rstrip(),
+        ]
+        for row in rows:
+            lines.append(
+                "  ".join(row[idx].ljust(widths[idx]) for idx in range(len(headers))).rstrip()
+            )
+    if snapshot.warnings:
+        lines.append("Warnings:")
+        for warning in snapshot.warnings:
+            lines.append(f"  - {warning}")
+    return "\n".join(lines)
+
+
+def _format_warm_pool_action(result: WarmPoolActionResult, *, dry_run: bool = False) -> str:
+    status = "OK" if result.ok else "FAIL"
+    is_dry = dry_run or bool(result.data.get("dry_run"))
+    mode = " (dry-run)" if is_dry else ""
+    lines = [
+        f"Warm pool {result.action}{mode}: {result.slot_id} [{status}]",
+        f"State:      {result.previous_state or 'none'} -> {result.state}",
+    ]
+    if result.slot is not None and result.slot.lease_owner:
+        lines.append(f"Lease:      {result.slot.lease_owner} ({result.slot.lease_id or '-'})")
+    if result.detail:
+        lines.append(f"Detail:     {result.detail}")
+    return "\n".join(lines)
+
+
+def _handle_fabric_pool(paths: SimboxPaths, args: argparse.Namespace) -> int:
+    if args.pool_cmd == "status":
+        backend = (
+            _parse_cli_backend(args.backend, "--backend") if args.backend is not None else None
+        )
+        snapshot: WarmPoolSnapshot = resolve_attr("get_warm_pool_status")(paths, backend=backend)
+        if args.json:
+            _emit_json({"ok": True, **snapshot.to_dict()})
+        else:
+            print_output(_format_warm_pool_snapshot(snapshot))
+        return 0
+
+    if args.pool_cmd == "reconcile":
+        raw_backends = args.backend or ()
+        backends = (
+            tuple(_parse_cli_backend(raw, "--backend") for raw in raw_backends)
+            if raw_backends
+            else None
+        )
+        reconciled: WarmPoolSnapshot = resolve_attr("reconcile_warm_pool")(paths, backends=backends)
+        if args.json:
+            _emit_json({"ok": True, **reconciled.to_dict()})
+        else:
+            print_output(_format_warm_pool_snapshot(reconciled))
+        return 0
+
+    if args.pool_cmd == "warm":
+        device = _require_non_empty_str(args.device, "device")
+        backend = _parse_cli_backend(args.backend, "--backend")
+        preset = _optional_non_empty_str(args.preset, "--preset")
+        lease_owner = _optional_non_empty_str(args.lease_owner, "--lease-owner")
+        res: WarmPoolActionResult = resolve_attr("warm_pool_device")(
+            paths,
+            device_name=device,
+            backend=backend,
+            preset=preset,
+            lease_owner=lease_owner,
+            lease_ttl_seconds=args.lease_ttl,
+            dry_run=bool(args.dry_run),
+        )
+    elif args.pool_cmd == "cool":
+        device = _require_non_empty_str(args.device, "device")
+        backend = _parse_cli_backend(args.backend, "--backend")
+        res = resolve_attr("cool_pool_device")(
+            paths,
+            device_name=device,
+            backend=backend,
+            allow_stop=bool(args.allow_stop),
+            dry_run=bool(args.dry_run),
+        )
+    elif args.pool_cmd == "acquire":
+        device = _require_non_empty_str(args.device, "device")
+        backend = _parse_cli_backend(args.backend, "--backend")
+        owner = _require_non_empty_str(args.owner, "--owner")
+        preset = _optional_non_empty_str(args.preset, "--preset")
+        res = resolve_attr("acquire_warm_slot")(
+            paths,
+            device_name=device,
+            backend=backend,
+            owner=owner,
+            ttl_seconds=args.ttl,
+            preset=preset,
+            auto_warm=not bool(args.no_auto_warm),
+            dry_run=bool(args.dry_run),
+        )
+    elif args.pool_cmd == "release":
+        device = _require_non_empty_str(args.device, "device")
+        backend = _parse_cli_backend(args.backend, "--backend")
+        lease_id = _optional_non_empty_str(args.lease_id, "--lease-id")
+        release_owner = _optional_non_empty_str(args.owner, "--owner")
+        res = resolve_attr("release_warm_slot")(
+            paths,
+            device_name=device,
+            backend=backend,
+            lease_id=lease_id,
+            owner=release_owner,
+            force=bool(args.force),
+            cool_after=bool(args.cool_after),
+            allow_stop=bool(args.allow_stop),
+        )
+    else:
+        raise SimboxError(f"Unhandled fabric pool subcommand: {args.pool_cmd!r}")
+
+    is_dry_run = bool(getattr(args, "dry_run", False))
+    if args.json:
+        payload: dict[str, Any] = res.to_dict()
+        if is_dry_run and "dry_run" not in payload:
+            payload["dry_run"] = True
+        if not res.ok:
+            payload["error"] = res.detail or f"Warm pool {res.action} failed"
+            payload["type"] = "FabricError"
+        _emit_json(payload)
+    else:
+        print_output(_format_warm_pool_action(res, dry_run=is_dry_run))
+    return 0 if res.ok else 1
+
+
 def handle_fabric_command(
     paths: SimboxPaths,
     args: argparse.Namespace,
@@ -797,6 +1154,8 @@ def handle_fabric_command(
         return _handle_fabric_artifact(paths, args)
     if args.fabric_cmd == "status":
         return _handle_fabric_status(paths, args)
+    if args.fabric_cmd == "pool":
+        return _handle_fabric_pool(paths, args)
     raise SimboxError(f"Unhandled fabric subcommand: {args.fabric_cmd!r}")
 
 

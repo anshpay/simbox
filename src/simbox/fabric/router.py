@@ -70,7 +70,20 @@ _SIMRUNTIME_PREFIX = "com.apple.coresimulator.simruntime."
 _BUILD_ID_PATTERN = r"[0-9]{1,3}[A-Za-z][0-9]{1,6}[A-Za-z]{0,2}"
 _VERSION_PATTERN = r"[0-9]+(?:[.-][0-9]+){0,3}"
 _DOTTED_VERSION_PATTERN = r"[0-9]+(?:\.[0-9]+){1,3}"
-_PLATFORM_PATTERN = r"ios|ipados|watchos|tvos|xros|visionos|macos"
+_PLATFORM_PATTERN = r"ios|ipados|watchos|tvos|xros|visionos|macos|android"
+_ANDROID_API_RE = re.compile(
+    r"^(?:android[ -])?api[ -]?([0-9]{1,3})\Z",
+    re.ASCII | re.IGNORECASE,
+)
+_PHYSICAL_OPT_IN_STEPS: frozenset[StepKind] = frozenset(
+    {
+        StepKind.BOOT,
+        StepKind.DEV_RUN,
+        StepKind.VERIFY,
+        StepKind.SWEEP,
+    }
+)
+_PHYSICAL_OPT_IN_LABELS: frozenset[str] = frozenset({"physical", "physical-ios", "physical-device"})
 
 _SIMRUNTIME_SUFFIX_RE = re.compile(
     rf"^({_PLATFORM_PATTERN})-({_VERSION_PATTERN})\Z",
@@ -172,6 +185,15 @@ def parse_runtime_token(raw: str) -> ParsedRuntime | None:
                 version=sim_match.group(2).replace("-", "."),
                 build=None,
             )
+
+    android_api_match = _ANDROID_API_RE.match(cleaned)
+    if android_api_match is not None:
+        return ParsedRuntime(
+            normalized=lower,
+            platform="android",
+            version=android_api_match.group(1),
+            build=None,
+        )
 
     plat_ver_match = _PLATFORM_VERSION_RE.match(cleaned)
     if plat_ver_match is not None:
@@ -690,7 +712,40 @@ class PolicyRouter:
                 policy_rejection_kind="linux_kvm_disabled",
             )
 
-        # 5. Capability checks
+        # 5. Capability & explicit backend placement checks
+        if requirements.required_backends and node.backend not in requirements.required_backends:
+            allowed = ", ".join(b.value for b in requirements.required_backends)
+            return _NodeEvaluation(
+                eligible=False,
+                score=0,
+                reasons=(
+                    _truncate_reason(
+                        f"node '{node.node_id}' uses backend '{node.backend.value}', "
+                        f"requires one of: {allowed}"
+                    ),
+                ),
+            )
+
+        if node.backend is BackendKind.PHYSICAL_IOS and requirements.step in _PHYSICAL_OPT_IN_STEPS:
+            req_labels_lower = {lbl.strip().lower() for lbl in requirements.required_labels}
+            explicit_physical = (
+                BackendKind.PHYSICAL_IOS in requirements.required_backends
+                or BackendKind.PHYSICAL_IOS in requirements.preferred_backends
+                or bool(req_labels_lower & _PHYSICAL_OPT_IN_LABELS)
+            )
+            if not explicit_physical:
+                return _NodeEvaluation(
+                    eligible=False,
+                    score=0,
+                    reasons=(
+                        _truncate_reason(
+                            f"node '{node.node_id}' is a physical-ios device and requires "
+                            "explicit physical-device placement (set backend='physical-ios' "
+                            "or require label 'physical-ios')"
+                        ),
+                    ),
+                )
+
         if not node.supported_steps:
             return _NodeEvaluation(
                 eligible=False,

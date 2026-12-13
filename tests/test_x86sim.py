@@ -2542,3 +2542,51 @@ def test_review_r3_dual_rollback_unlink_and_lstat_errors(
             IphoneBridgeError, match=r"could not inspect newly created .*shot-folded\.png"
         ):
             client.screenshot_dual("duo", dir_f / "shot.png", settle_seconds=0.0)
+
+
+def test_start_device_settles_transient_starting_state_after_wait_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    exe = tmp_path / "x86sim"
+    exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    exe.chmod(0o755)
+    client = NativeSimulatorClient(binary_path=exe)
+
+    run_calls: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        run_calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
+
+    list_states = iter(["starting", "starting", "running"])
+
+    def fake_list_devices() -> list[X86SimDevice]:
+        state = next(list_states, "running")
+        return [
+            X86SimDevice(
+                id="dev-1",
+                name="iphone18",
+                model="iPhone 18 Pro",
+                os_version="27.2",
+                installed=True,
+                state=state,
+                home=True,
+                responsive=True,
+                hung=False,
+                memory_mb=512.0,
+                gpu_memory_mb=64.0,
+                cpu_pct=1.0,
+                processes=12,
+                uptime_ms=1000,
+                path=str(tmp_path / "iphone18"),
+            )
+        ]
+
+    monkeypatch.setattr(client, "_run", fake_run)
+    monkeypatch.setattr(client, "list_devices", fake_list_devices)
+    monkeypatch.setattr("simbox.native.client.time.sleep", lambda _s: None)
+
+    boot = client.start_device("iphone18", wait_home=True, home_timeout=5.0)
+    assert boot.reached_home is True
+    assert boot.state == "running"
+    assert len(run_calls) == 2

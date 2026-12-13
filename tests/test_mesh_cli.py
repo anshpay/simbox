@@ -527,3 +527,13 @@ class TestMeshCompletionAndLazyImports:
             "MeshBroker",
         ):
             assert getattr(cli_pkg, name) is not None
+
+    def test_join_parser_accepts_slice4a_backends(self) -> None:
+        from simbox.cli import build_parser
+
+        parser = build_parser()
+        for backend in ("android", "physical-ios", "mac-tart-vm"):
+            ns = parser.parse_args(
+                ["join", "https://console.example.com", "--backend", backend, "--once"]
+            )
+            assert ns.backend == backend

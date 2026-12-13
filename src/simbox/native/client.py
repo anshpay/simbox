@@ -650,10 +650,21 @@ class NativeSimulatorClient:
                 output=start_proc.stdout.strip(),
             )
         dev_info: X86SimDevice | None = None
-        try:
-            dev_info = next((d for d in self.list_devices() if d.name == clean_name), None)
-        except SimboxError:
-            dev_info = None
+        settle_deadline = time.monotonic() + min(2.5, max(0.5, clean_home_timeout))
+        while True:
+            try:
+                dev_info = next((d for d in self.list_devices() if d.name == clean_name), None)
+            except SimboxError:
+                dev_info = None
+                break
+            if dev_info is None:
+                break
+            state_norm = dev_info.state.strip().lower()
+            if state_norm not in {"starting", "booting", "booting..."}:
+                break
+            if time.monotonic() >= settle_deadline:
+                break
+            time.sleep(0.2)
         return NativeBootResult(
             device=clean_name,
             elapsed_seconds=elapsed,

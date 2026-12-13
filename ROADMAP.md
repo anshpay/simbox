@@ -94,18 +94,25 @@ Turn the fabric into a high-leverage verification and automation platform for mo
 
 ---
 
-## Slice 4 — Full Mobile Mesh, Speed Optimizations & Run-Everywhere Deployment *(Planned)*
+## Slice 4A — Full Mobile Mesh Drivers & Fabric Speed Optimizations *(Implemented)*
 
-Expand the fabric to cover the complete mobile device matrix and scale cleanly from a single developer laptop to Kubernetes and cloud clusters.
+Expand the fabric to cover the complete mobile device matrix and speed up discovery, streaming, and slot reuse.
 
 - **Full Mobile Mesh Drivers**
-  - `android` — KVM/HVF Android Emulator + ADB driver with Quick Boot snapshots and hardware/SwiftShader fallback.
-  - `physical-ios` — USB and Wi-Fi tethered real iOS devices hosted on team Macs for final on-device hardware, camera, push, and cellular validation.
-  - `mac-tart-vm` — Ephemeral Apple Silicon macOS VMs on team-owned Macs via Tart (respecting Apple's 2-VM-per-host SLA boundary).
+  - `android` — KVM/HVF Android Emulator + ADB driver (`simbox/fabric/drivers/android.py`) with stable AVD identity, Quick Boot snapshots, binary `exec-out screencap -p`, and host GPU / SwiftShader fallback.
+  - `physical-ios` — USB and Wi-Fi tethered real iOS devices hosted on team Macs via `xcrun devicectl` (`simbox/fabric/drivers/physical_ios.py`) with non-destructive lifecycle guards and explicit physical-device placement.
+  - `mac-tart-vm` — Ephemeral Apple Silicon macOS VMs on team-owned bare-metal Apple Silicon Macs via Tart (`simbox/fabric/drivers/mac_tart_vm.py`) with cross-process 2-VM-per-host SLA admission control.
 - **Fabric Speed Optimizations**
-  - Parallel capability and health probes across local and remote nodes (replacing serial startup checks).
-  - ETag-based conditional frame streaming for low-bandwidth browser consoles and live previews.
-  - Warm pool scheduling with cgroup freeze/thaw (`linux-x86sim`), QMP standby/wake (`linux-kvm-vm`), and pre-booted simulator pools (`mac-native`).
+  - Consolidated parallel, deadline-aware capability probing in `DriverRegistry.probe_all` (`simbox/fabric/protocol.py`).
+  - Authenticated RFC 9110 ETag conditional `GET`/`HEAD /api/worker/frame` streaming with `304 Not Modified` for low-bandwidth browser consoles (`simbox/deploy/server.py`, `simbox/deploy/ui.py`).
+  - Cross-process warm pool scheduling (`simbox/fabric/warm_pool.py`, `simbox fabric pool status`) coordinating cgroup freeze/thaw (`linux-x86sim`), QMP standby/wake (`linux-kvm-vm`), pre-booted simulator pools (`mac-native`), Quick Boot (`android`), and Tart suspend (`mac-tart-vm`) while protecting leased slots.
+
+---
+
+## Slice 4B — Run-Everywhere Deployment *(Planned)*
+
+Scale cleanly from a single developer laptop to Kubernetes and cloud clusters.
+
 - **Run-Everywhere Deployment**
   - Official **Helm chart & Kubernetes manifests** for self-hosted control planes and GPU/KVM node pools.
   - **Multi-arch OCI images** (`linux/amd64` and `linux/arm64`) with restricted CPU-only console compatibility preserved on every release.
