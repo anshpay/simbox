@@ -17,9 +17,9 @@ on:
       - "pyproject.toml"
       - "src/simbox/**"
       - ".github/workflows/docker.yml"
-  # Required on every PR, including changes outside the current Python tree.
+  # Required on every PR (including stacked PRs targeting non-main branches),
+  # including changes outside the current Python tree.
   pull_request:
-    branches: [main]
   merge_group:
 
 permissions:

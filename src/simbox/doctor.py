@@ -18,6 +18,7 @@ from simbox.core.host import (
     detect_btrfs_nocomp,
     is_software_vulkan_gpu,
     parse_mount_fstype,
+    parse_vulkaninfo_summary,
     read_host_cpuinfo_flags,
 )
 from simbox.core.validate import MAX_VM_CPUS, validate_vm_name
@@ -85,8 +86,6 @@ _MACHINE_ABI_QUALIFIER: dict[str, str] = {
 
 _KERNEL_RE = re.compile(r"^\s*(\d+)\.(\d+)(?:\.(\d+)(?=$|[.\-+_\s])|(?=$|[\-+_\s]))")
 _MEMINFO_LINE_RE = re.compile(r"^([A-Za-z0-9_()]+):\s+(\d+)\s*kB\s*$")
-_GPU_HEADER_RE = re.compile(r"^(GPU\d+)\s*:\s*$")
-_KV_RE = re.compile(r"^\s*([A-Za-z0-9_]+)\s*=\s*(.+?)\s*$")
 _LDCONFIG_LEFT_RE = re.compile(r"^\s*(\S+)\s+\(([^)]*)\)\s*$")
 _OCTAL_ESCAPE_RE = re.compile(r"\\([0-7]{3})")
 _KIB_PER_GIB = 1024.0 * 1024.0
@@ -211,70 +210,6 @@ def parse_meminfo(content: str) -> tuple[float, float]:
     ram_gib = values_kib["MemTotal"] / _KIB_PER_GIB
     swap_gib = values_kib.get("SwapTotal", 0) / _KIB_PER_GIB
     return (ram_gib, swap_gib)
-
-
-def _append_valid_gpu(gpus: list[dict[str, str]], candidate: dict[str, str] | None) -> None:
-    if candidate is not None and ("device_name" in candidate or "api_version" in candidate):
-        gpus.append(candidate)
-
-
-def parse_vulkaninfo_summary(output: str) -> list[dict[str, str]]:
-    """Extract GPU device summaries from `vulkaninfo --summary` output."""
-    gpus: list[dict[str, str]] = []
-    current: dict[str, str] | None = None
-    in_devices = False
-
-    key_map = {
-        "deviceName": "device_name",
-        "driverName": "driver_name",
-        "driverInfo": "driver_info",
-        "apiVersion": "api_version",
-        "driverVersion": "driver_version",
-        "deviceType": "device_type",
-        "vendorID": "vendor_id",
-        "deviceID": "device_id",
-    }
-
-    for raw_line in output.splitlines():
-        stripped = raw_line.strip()
-        is_indented = bool(raw_line) and raw_line[0].isspace()
-
-        if not in_devices:
-            if not is_indented and stripped == "Devices:":
-                in_devices = True
-            continue
-
-        if not stripped:
-            continue
-
-        if not is_indented:
-            # Skip underline separator lines like "========" or "--------".
-            if set(stripped) <= {"=", "-"}:
-                continue
-            header_match = _GPU_HEADER_RE.match(stripped)
-            if header_match:
-                _append_valid_gpu(gpus, current)
-                current = {"id": header_match.group(1)}
-                continue
-            # Any other non-indented section header ends the Devices: section.
-            if stripped.endswith(":"):
-                _append_valid_gpu(gpus, current)
-                current = None
-                break
-            continue
-
-        if current is None:
-            continue
-
-        kv_match = _KV_RE.match(raw_line)
-        if kv_match:
-            raw_key, value = kv_match.group(1), kv_match.group(2)
-            mapped = key_map.get(raw_key)
-            if mapped is not None:
-                current[mapped] = value
-
-    _append_valid_gpu(gpus, current)
-    return gpus
 
 
 def parse_ldconfig_libs(output: str, *, machine: str | None = None) -> set[str]:

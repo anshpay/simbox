@@ -455,6 +455,8 @@ def _kvm_profile_rejection_reason(
         return None
     profile = _resolve_requested_kvm_profile(dev)
     if profile is None:
+        if dev.platform.lower() == "macos":
+            return f"node {node.node_id!r} cannot use unknown KVM profile {dev.preset!r}"
         return None
     advertised = {rt.strip().lower() for rt in node.supported_runtimes}
     if profile.name.lower() not in advertised:
