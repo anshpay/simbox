@@ -815,7 +815,19 @@ class MacTartVmDriver:
     def _resolved_tart_home(self) -> Path:
         raw = self._tart_home
         try:
+            try:
+                st = os.stat(raw)
+            except FileNotFoundError:
+                pass
+            else:
+                if not stat.S_ISDIR(st.st_mode):
+                    raise FabricError(
+                        f"Invalid Tart store TART_HOME {raw}: path exists and is not a directory",
+                        hint="Set TART_HOME to a valid directory path and retry.",
+                    )
             return raw.resolve()
+        except FabricError:
+            raise
         except (OSError, RuntimeError) as exc:
             raise FabricError(
                 f"Invalid Tart store TART_HOME {raw}: {exc}",
