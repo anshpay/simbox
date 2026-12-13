@@ -84,7 +84,16 @@ def register_state_parsers(
         "--defaults-json",
         default=None,
         metavar="PATH",
-        help="Optional JSON file containing UserDefaults key/value pairs.",
+        help="Optional JSON file containing raw UserDefaults key/value pairs.",
+    )
+    pack_p.add_argument(
+        "--encoded-defaults",
+        action="store_true",
+        default=False,
+        help=(
+            "Interpret --defaults-json as already-encoded Simbox plist marker JSON "
+            "(for lossless data/date markers)."
+        ),
     )
     pack_p.add_argument(
         "--permission",
@@ -223,7 +232,7 @@ def handle_state_command(
             platform=args.platform,
             files_dir=files_dir,
             defaults=defaults,
-            defaults_encoded=True,
+            defaults_encoded=bool(getattr(args, "encoded_defaults", False)),
             permissions=perms,
             notes=args.notes,
             redact=not bool(args.no_redact),

@@ -145,7 +145,7 @@ class _SimboxArgumentParser(argparse.ArgumentParser):
             ns, extras = super().parse_known_args(head, namespace)
             # CPython 3.12.0-3.12.6 pops nargs='*' positionals when seeing an option
             # before them, stranding subsequent non-option positionals in ``extras``.
-            if extras and all(not tok.startswith("-") for tok in extras):
+            if extras and all(self._parse_optional(tok) is None for tok in extras):
                 tail = [*extras, *tail]
                 extras = []
             if tail:

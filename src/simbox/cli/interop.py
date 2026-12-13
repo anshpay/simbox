@@ -83,6 +83,16 @@ def register_interop_parsers(
         help="Explicit long-lived process PID to bind when --process-scoped is set.",
     )
     sl_acq.add_argument(
+        "--platform",
+        default=None,
+        help="Optional explicit Callstack simlock platform (ios or android).",
+    )
+    sl_acq.add_argument(
+        "--device-model",
+        default=None,
+        help="Optional explicit exact simulator/device model name for external Callstack simlock.",
+    )
+    sl_acq.add_argument(
         "--builtin", action="store_true", help="Force built-in flock lease manager."
     )
 
@@ -247,6 +257,8 @@ def _handle_simlock(paths: SimboxPaths, args: argparse.Namespace) -> int:
             process_scoped=process_scoped_arg,
             owner_pid=args.owner_pid,
             prefer_builtin=bool(args.builtin),
+            platform=args.platform,
+            device_model=args.device_model,
         )
         if want_json:
             emit_fabric_json({"ok": True, "lease": lease.to_dict()}, domain="interop")

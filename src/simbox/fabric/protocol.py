@@ -16,6 +16,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import xml.parsers.expat
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -463,6 +464,108 @@ def _raise_walk_error(err: OSError) -> None:
     raise FabricError(f"Failed to traverse app state directory {target}: {err}") from err
 
 
+def _resolve_contained_subdir(
+    root_resolved: Path,
+    rel_sub: str,
+    *,
+    label: str = "state subdir",
+) -> Path | None:
+    """Walk every component of ``rel_sub`` under ``root_resolved``, rejecting symlinks/non-dirs."""
+    cur = root_resolved
+    for seg in rel_sub.split("/"):
+        cur = cur / seg
+        if not os.path.lexists(cur):
+            return None
+        if cur.is_symlink() or not cur.is_dir():
+            raise FabricError(f"Refusing non-directory or symlinked {label}: {cur}")
+    if not cur.resolve(strict=True).is_relative_to(root_resolved):
+        raise FabricError(f"State subdir escapes root: {cur}")
+    return cur
+
+
+def capture_app_preferences_defaults(
+    container_root: Path,
+    bundle_id: str,
+    *,
+    max_bytes: int = MAX_SIMSTATE_JSON_BYTES,
+) -> tuple[dict[str, Any], frozenset[str]]:
+    """Inspect ``Library/Preferences`` case-insensitively and read encoded ``UserDefaults``.
+
+    Fails closed on symlinked directories or plists, non-regular plists, unparseable plists,
+    or multiple case-colliding entries matching ``<bundle_id>.plist``.
+
+    Returns ``(encoded_defaults, exclude_rel_paths)``. An observed empty ``{}`` dictionary
+    plist is intentionally NOT excluded from copied files so it remains distinct from an
+    absent preferences plist across capture -> pack -> restore.
+    """
+    clean_bundle = validate_driver_bundle_id(bundle_id)
+    resolved_container = container_root.resolve(strict=True)
+    lib_dir = resolved_container / "Library"
+    if not os.path.lexists(lib_dir):
+        return {}, frozenset()
+    if lib_dir.is_symlink():
+        raise FabricError(f"Refusing symlinked Library directory in app state: {lib_dir}")
+    if not lib_dir.is_dir():
+        raise FabricError(f"Expected directory at {lib_dir}, found non-directory")
+    prefs_dir = lib_dir / "Preferences"
+    if not os.path.lexists(prefs_dir):
+        return {}, frozenset()
+    if prefs_dir.is_symlink():
+        raise FabricError(f"Refusing symlinked Preferences directory in app state: {prefs_dir}")
+    if not prefs_dir.is_dir():
+        raise FabricError(f"Expected directory at {prefs_dir}, found non-directory")
+    if not prefs_dir.resolve(strict=True).is_relative_to(resolved_container):
+        raise FabricError(f"Preferences directory escapes app container: {prefs_dir}")
+
+    target_cf = f"{clean_bundle}.plist".casefold()
+    matches: list[tuple[Path, str]] = []
+    try:
+        with os.scandir(prefs_dir) as entries:
+            for entry in entries:
+                if entry.name.casefold() == target_cf:
+                    matches.append((Path(entry.path), entry.name))
+    except OSError as exc:
+        raise FabricError(f"Failed to scan preferences directory {prefs_dir}: {exc}") from exc
+
+    if not matches:
+        return {}, frozenset()
+    matches.sort(key=lambda item: item[1])
+    if len(matches) > 1:
+        names = ", ".join(name for _, name in matches)
+        raise FabricError(
+            f"Ambiguous preferences plist for {clean_bundle!r} in {prefs_dir}: {names}",
+            hint=(
+                "Remove duplicate case-conflicting preferences plist files before capturing state."
+            ),
+        )
+
+    prefs_plist, actual_name = matches[0]
+    actual_rel = f"Library/Preferences/{actual_name}"
+    if prefs_plist.is_symlink() or not prefs_plist.is_file():
+        raise FabricError(f"Refusing symlinked or non-regular preferences plist: {prefs_plist}")
+    try:
+        raw_plist = read_bounded_regular_bytes(prefs_plist, max_bytes)
+    except OSError as exc:
+        raise FabricError(f"Failed to read preferences plist {actual_name!r}: {exc}") from exc
+    try:
+        parsed_plist = plistlib.loads(raw_plist)
+    except (
+        plistlib.InvalidFileException,
+        ValueError,
+        TypeError,
+        AttributeError,
+        IndexError,
+        LookupError,
+        xml.parsers.expat.ExpatError,
+    ) as exc:
+        raise FabricError(f"Failed to parse app preferences plist {actual_name!r}: {exc}") from exc
+    if not isinstance(parsed_plist, Mapping):
+        return {}, frozenset()
+    defaults_map = encode_plist_defaults(dict(parsed_plist))
+    exclude_paths = frozenset({actual_rel}) if defaults_map else frozenset()
+    return defaults_map, exclude_paths
+
+
 def copy_contained_regular_files(
     src_root: Path,
     dst_root: Path,
@@ -486,13 +589,9 @@ def copy_contained_regular_files(
     copied: list[str] = []
     total_bytes = 0
     for rel_sub in subdirs:
-        sub_src = resolved_src / rel_sub
-        if not os.path.lexists(sub_src):
+        sub_src = _resolve_contained_subdir(resolved_src, rel_sub)
+        if sub_src is None:
             continue
-        if sub_src.is_symlink() or not sub_src.is_dir():
-            raise FabricError(f"Refusing non-directory or symlinked state subdir: {sub_src}")
-        if not sub_src.resolve(strict=True).is_relative_to(resolved_src):
-            raise FabricError(f"State subdir escapes source root: {sub_src}")
         for dirpath, dirnames, filenames in os.walk(
             sub_src, topdown=True, followlinks=False, onerror=_raise_walk_error
         ):
@@ -1053,13 +1152,9 @@ def restore_contained_regular_files(
             raise FabricError(f"State source root is not a real directory: {src_root}")
         resolved_src = src_root.resolve(strict=True)
         for rel_sub in subdirs:
-            sub_src = resolved_src / rel_sub
-            if not os.path.lexists(sub_src):
+            sub_src = _resolve_contained_subdir(resolved_src, rel_sub)
+            if sub_src is None:
                 continue
-            if sub_src.is_symlink() or not sub_src.is_dir():
-                raise FabricError(f"Refusing non-directory or symlinked state subdir: {sub_src}")
-            if not sub_src.resolve(strict=True).is_relative_to(resolved_src):
-                raise FabricError(f"State subdir escapes source root: {sub_src}")
             for dirpath, dirnames, filenames in os.walk(
                 sub_src, topdown=True, followlinks=False, onerror=_raise_walk_error
             ):
@@ -1097,12 +1192,20 @@ def restore_contained_regular_files(
                 raise FabricError(
                     f"extra_writes[{rel_path!r}] must be bytes, got {type(payload).__name__}"
                 )
-            if rel_in_sub not in staged_payloads[matched_sub]:
+            rel_in_sub_cf = "/".join(seg.casefold() for seg in rel_in_sub.split("/"))
+            existing_matches = [
+                existing_key
+                for existing_key in staged_payloads[matched_sub]
+                if "/".join(seg.casefold() for seg in existing_key.split("/")) == rel_in_sub_cf
+            ]
+            if not existing_matches:
                 if total_files >= max_files:
                     raise FabricError(f"App state exceeds maximum file limit ({max_files})")
                 total_files += 1
             else:
-                total_bytes -= len(staged_payloads[matched_sub][rel_in_sub])
+                for existing_key in existing_matches:
+                    total_bytes -= len(staged_payloads[matched_sub].pop(existing_key))
+                total_files -= len(existing_matches) - 1
             if total_bytes + len(payload) > max_bytes:
                 raise FabricError(f"App state exceeds maximum byte limit ({max_bytes} bytes)")
             total_bytes += len(payload)
@@ -1134,6 +1237,9 @@ def restore_contained_regular_files(
             os.chmod(stage_dir, 0o700)
             staged_dirs.append((sub, target_sub, stage_dir))
             if not replace_subdirs and target_sub.is_dir():
+                staged_folded = {
+                    "/".join(seg.casefold() for seg in k.split("/")) for k in staged_payloads[sub]
+                }
                 # Preserve existing files when merging.
                 for dirpath, dirnames, filenames in os.walk(
                     target_sub, topdown=True, followlinks=False, onerror=_raise_walk_error
@@ -1149,7 +1255,10 @@ def restore_contained_regular_files(
                         fpath = cur_dir / fname
                         if not fpath.is_symlink() and fpath.is_file():
                             rel_existing = fpath.relative_to(target_sub).as_posix()
-                            if rel_existing not in staged_payloads[sub]:
+                            rel_existing_cf = "/".join(
+                                seg.casefold() for seg in rel_existing.split("/")
+                            )
+                            if rel_existing_cf not in staged_folded:
                                 dst_file = stage_dir / rel_existing
                                 dst_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                                 atomic_write_bytes(
@@ -1654,6 +1763,7 @@ __all__ = [
     "SimboxDriver",
     "StateCapableDriver",
     "SweepCapableDriver",
+    "capture_app_preferences_defaults",
     "copy_contained_regular_files",
     "decode_plist_defaults",
     "encode_plist_defaults",

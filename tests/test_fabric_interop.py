@@ -872,6 +872,28 @@ def test_external_maestro_resolves_udid_and_rejects_unsupported_backends(
     )
     assert res.ok is True
     assert res.mode == "external"
+    snap_base = paths.home / "interop" / "maestro-snapshots"
+    assert recorded_cmds[-1][:5] == [
+        "/usr/local/bin/maestro",
+        "test",
+        "--no-ansi",
+        "--device",
+        target_uuid,
+    ]
+    passed_flow_path = Path(recorded_cmds[-1][5])
+    assert passed_flow_path.is_relative_to(snap_base)
+    assert passed_flow_path != flow_file
+    assert not passed_flow_path.exists()  # cleaned up after execution
+
+    # Trusted opt-in (allow_run_script=True) passes the original workspace path directly
+    res_trusted = run_maestro_flow(
+        paths,
+        flow_file,
+        device_name="iphone18",
+        allow_run_script=True,
+        executors={mac_manifest.node_id: (mac_manifest, mac_drv)},
+    )
+    assert res_trusted.ok is True
     assert recorded_cmds[-1] == [
         "/usr/local/bin/maestro",
         "test",
@@ -1144,7 +1166,9 @@ def test_simlock_external_callstack_adapter_and_unsupported_cli_fallback(
     lease_cmds = [c for c in invoked if len(c) > 1 and c[1] == "lease"]
     assert len(lease_cmds) == 1
     assert "acquire" not in lease_cmds[0]
-    assert "--device" in lease_cmds[0] and "iphone18" in lease_cmds[0]
+    assert "--platform" in lease_cmds[0] and "ios" in lease_cmds[0]
+    assert "--device" in lease_cmds[0] and "iPhone 18 Pro" in lease_cmds[0]
+    assert "--timeout" in lease_cmds[0] and "10s" in lease_cmds[0]
     assert "--json" in lease_cmds[0]
 
     # Releasing external lease passes real lease ID positionally: simlock release <lease-id>
@@ -1638,13 +1662,26 @@ def test_cli_double_dash_tail_forwarding_across_cpython_312_0_and_cli_main(
     assert xt_ns.json is True
     assert xt_ns.extra_args == ["--release", "--help"]
 
-    # 3. Positional forwarded args WITHOUT '--' (even after --dry-run on CPython 3.12.0!)
+    # 3. Positional forwarded args WITHOUT '--' (including negative numbers on CPython 3.12.0!)
     xt_pos = parser.parse_args(
         ["interop", "xtool", "run", "build", "--dry-run", "targetA", "targetB"]
     )
     assert xt_pos.subcommand == "build"
     assert xt_pos.dry_run is True
     assert xt_pos.extra_args == ["targetA", "targetB"]
+
+    xt_neg = parser.parse_args(["interop", "xtool", "run", "build", "--dry-run", "-1"])
+    assert xt_neg.subcommand == "build"
+    assert xt_neg.dry_run is True
+    assert xt_neg.extra_args == ["-1"]
+
+    ad_neg = parser.parse_args(
+        ["interop", "agent-device", "run", "iphone18", "tap", "--dry-run", "-1", "-2.5"]
+    )
+    assert ad_neg.device == "iphone18"
+    assert ad_neg.action == "tap"
+    assert ad_neg.dry_run is True
+    assert ad_neg.extra_args == ["-1", "-2.5"]
 
     # 4. Unknown wrapper flag BEFORE '--' MUST still fail with usage error (exit 2)
     with pytest.raises(SystemExit) as exc_ad:
@@ -1656,6 +1693,10 @@ def test_cli_double_dash_tail_forwarding_across_cpython_312_0_and_cli_main(
     with pytest.raises(SystemExit) as exc_xt:
         parser.parse_args(["interop", "xtool", "run", "build", "--bogus", "--", "--release"])
     assert exc_xt.value.code == 2
+
+    with pytest.raises(SystemExit) as exc_short:
+        parser.parse_args(["interop", "xtool", "run", "build", "--dry-run", "-z"])
+    assert exc_short.value.code == 2
 
     # 5. End-to-end via cli_main for both agent-device run and xtool run
     monkeypatch.setenv("SIMBOX_HOME", str(tmp_path / "simbox-home"))
@@ -1710,3 +1751,503 @@ def test_cli_double_dash_tail_forwarding_across_cpython_312_0_and_cli_main(
     xt_payload = json.loads(capsys.readouterr().out)
     assert xt_payload["ok"] is True
     assert xt_payload["argv"] == ["xtool", "build", "-c", "release"]
+
+
+def test_simlock_callstack_target_mapping_duration_units_deadline_and_detach_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = SimboxPaths(home=tmp_path / "simbox-home")
+    monkeypatch.setattr(
+        "simbox.fabric.interop.shutil.which",
+        lambda name: "/usr/local/bin/simlock" if name == "simlock" else None,
+    )
+
+    invoked: list[list[str]] = []
+    granted_deadline = (datetime.now(UTC) + timedelta(seconds=42)).replace(microsecond=0)
+    granted_deadline_iso = granted_deadline.isoformat().replace("+00:00", "Z")
+    lease_responses: list[dict[str, Any]] = [
+        {"lease": {"id": "cs-lease-1", "expiresAt": granted_deadline_iso}},
+        {"leaseId": "cs-lease-2", "ttlMs": 45_000},
+        {"lease": {"id": "cs-lease-3"}},
+        {"lease": {"id": "cs-lease-4"}},
+        {"lease": {"id": "cs-lease-5"}},
+    ]
+
+    def _callstack_detach(argv: Sequence[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        cmd = list(argv)
+        invoked.append(cmd)
+        if cmd[1:] == ["--help"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=(
+                    "Usage: simlock [options] <command>\nOptions:\n  --json\n\n"
+                    "Commands:\n  lease\n  release\n"
+                ),
+                stderr="",
+            )
+        if cmd[1:] == ["lease", "--help"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout="Options: --platform --device --ttl --timeout --detach --json\n",
+                stderr="",
+            )
+        if cmd[1] == "lease":
+            payload = lease_responses.pop(0)
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(payload), stderr="")
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="unexpected")
+
+    monkeypatch.setattr("simbox.fabric.interop.run_argv", _callstack_detach)
+
+    # 1. Preset alias -> --platform ios --device "iPhone 18 Pro", explicit duration units & deadline
+    lease1 = acquire_simlock_lease(
+        paths, "iphone18", owner="ci-1", ttl_seconds=90, timeout_seconds=10.0
+    )
+    assert lease1.backend_mode == "external"
+    assert lease1.lease_id == "cs-lease-1"
+    assert lease1.expires_at == granted_deadline_iso
+    assert 40 <= lease1.ttl_seconds <= 44
+    assert lease1.process_scoped is False
+    assert lease1.pid is None
+    lease_cmd1 = [c for c in invoked if len(c) > 1 and c[1] == "lease" and "--help" not in c][-1]
+    assert lease_cmd1 == [
+        "/usr/local/bin/simlock",
+        "lease",
+        "--platform",
+        "ios",
+        "--device",
+        "iPhone 18 Pro",
+        "--ttl",
+        "90s",
+        "--timeout",
+        "10s",
+        "--detach",
+        "--json",
+    ]
+
+    # 2. Fractional timeout uses 'ms' suffix (1.5s -> '1500ms'), and granted ttlMs overrides TTL
+    from simbox.fabric import interop as interop_mod
+
+    assert interop_mod._format_simlock_duration(0.5) == "500ms"
+    lease2 = acquire_simlock_lease(
+        paths, "ios:iPhone 18", owner="ci-2", ttl_seconds=120, timeout_seconds=1.5
+    )
+    assert lease2.lease_id == "cs-lease-2"
+    assert lease2.ttl_seconds == 45
+    lease_cmd2 = [c for c in invoked if len(c) > 1 and c[1] == "lease" and "--help" not in c][-1]
+    assert "--platform" in lease_cmd2 and lease_cmd2[lease_cmd2.index("--platform") + 1] == "ios"
+    assert "--device" in lease_cmd2 and lease_cmd2[lease_cmd2.index("--device") + 1] == "iPhone 18"
+    assert "--ttl" in lease_cmd2 and lease_cmd2[lease_cmd2.index("--ttl") + 1] == "120s"
+    assert "--timeout" in lease_cmd2 and lease_cmd2[lease_cmd2.index("--timeout") + 1] == "1500ms"
+
+    # 3. Non-iOS Apple preset normalizes platform -> 'ios'; Android explicit syntax uses 'android'
+    lease3 = acquire_simlock_lease(paths, "ipad-pro-13", owner="ci-3", ttl_seconds=60)
+    assert lease3.lease_id == "cs-lease-3"
+    lease_cmd3 = [c for c in invoked if len(c) > 1 and c[1] == "lease" and "--help" not in c][-1]
+    assert lease_cmd3[lease_cmd3.index("--platform") + 1] == "ios"
+    assert lease_cmd3[lease_cmd3.index("--device") + 1] == "iPad Pro 13-inch (M5)"
+
+    lease4 = acquire_simlock_lease(paths, "android:Pixel 9", owner="ci-4", ttl_seconds=60)
+    assert lease4.lease_id == "cs-lease-4"
+    lease_cmd4 = [c for c in invoked if len(c) > 1 and c[1] == "lease" and "--help" not in c][-1]
+    assert lease_cmd4[lease_cmd4.index("--platform") + 1] == "android"
+    assert lease_cmd4[lease_cmd4.index("--device") + 1] == "Pixel 9"
+
+    # 4. Explicit platform + device_model allows arbitrary resource slug with Callstack
+    lease5 = acquire_simlock_lease(
+        paths,
+        "ci-slot-1",
+        owner="ci-5",
+        ttl_seconds=60,
+        platform="ios",
+        device_model="iPhone 16 Pro",
+    )
+    assert lease5.lease_id == "cs-lease-5"
+    lease_cmd5 = [c for c in invoked if len(c) > 1 and c[1] == "lease" and "--help" not in c][-1]
+    assert lease_cmd5[lease_cmd5.index("--platform") + 1] == "ios"
+    assert lease_cmd5[lease_cmd5.index("--device") + 1] == "iPhone 16 Pro"
+
+    # 5. Unmapped arbitrary resource slug fails closed BEFORE invoking 'simlock lease'
+    invoked.clear()
+    with pytest.raises(FabricError, match="Cannot map simlock resource") as unmapped_exc:
+        acquire_simlock_lease(paths, "arbitrary-ci-slot", owner="ci-6", ttl_seconds=60)
+    assert unmapped_exc.value.hint and "--builtin" in unmapped_exc.value.hint
+    assert not any(len(c) > 1 and c[1] == "lease" and "--help" not in c for c in invoked)
+
+    # 6. Detached external mode rejects process_scoped=True and owner_pid BEFORE invoking binary
+    invoked.clear()
+    with pytest.raises(FabricError, match="PID-scoped lifetime") as ps_exc:
+        acquire_simlock_lease(paths, "iphone18", owner="ci-7", ttl_seconds=60, process_scoped=True)
+    assert ps_exc.value.hint and "--builtin" in ps_exc.value.hint
+    assert not any(len(c) > 1 and c[1] == "lease" and "--help" not in c for c in invoked)
+
+    invoked.clear()
+    with pytest.raises(FabricError, match="PID-scoped lifetime") as pid_exc:
+        acquire_simlock_lease(
+            paths, "iphone18", owner="ci-8", ttl_seconds=60, owner_pid=os.getpid()
+        )
+    assert pid_exc.value.hint and "--builtin" in pid_exc.value.hint
+    assert not any(len(c) > 1 and c[1] == "lease" and "--help" not in c for c in invoked)
+
+
+def test_simlock_release_preserves_unrelated_local_record_and_routes_external(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = SimboxPaths(home=tmp_path / "simbox-home")
+    leases_dir = paths.home / "interop" / "leases"
+    leases_dir.mkdir(parents=True)
+    lease_file = leases_dir / "iphone18.json"
+    past = (datetime.now(UTC) - timedelta(minutes=5)).isoformat().replace("+00:00", "Z")
+    expired_payload = {
+        "lease_id": "lease-local-expired",
+        "resource": "iphone18",
+        "owner": "local-job",
+        "acquired_at": past,
+        "expires_at": past,
+        "ttl_seconds": 30,
+        "backend_mode": "builtin",
+    }
+    lease_file.write_text(json.dumps(expired_payload), encoding="utf-8")
+
+    monkeypatch.setattr(
+        "simbox.fabric.interop.shutil.which",
+        lambda name: "/usr/local/bin/simlock" if name == "simlock" else None,
+    )
+    invoked: list[list[str]] = []
+
+    def _fake_simlock(argv: Sequence[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        cmd = list(argv)
+        invoked.append(cmd)
+        if cmd[1:] == ["--help"]:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout="Commands:\n  lease (--device)\n  release\n", stderr=""
+            )
+        if cmd[1] == "release":
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="unexpected")
+
+    monkeypatch.setattr("simbox.fabric.interop.run_argv", _fake_simlock)
+
+    # 1. Expired local built-in record + different external lease_id -> routes to external CLI
+    #    and preserves the unrelated local record untouched!
+    rel = release_simlock_lease(paths, "iphone18", lease_id="cs-ext-999")
+    assert rel["released"] is True
+    assert rel["backend_mode"] == "external"
+    assert rel["lease_id"] == "cs-ext-999"
+    assert ["/usr/local/bin/simlock", "release", "cs-ext-999"] in invoked
+    assert lease_file.is_file()
+    assert json.loads(lease_file.read_text(encoding="utf-8"))["lease_id"] == "lease-local-expired"
+
+    # 2. With prefer_builtin=True, mismatched lease_id fails closed without deleting local record
+    invoked.clear()
+    with pytest.raises(FabricError, match="Lease ID mismatch"):
+        release_simlock_lease(paths, "iphone18", lease_id="cs-ext-999", prefer_builtin=True)
+    assert invoked == []
+    assert lease_file.is_file()
+
+    # 3. Matching local lease_id deletes the local record without invoking external simlock
+    rel_local = release_simlock_lease(paths, "iphone18", lease_id="lease-local-expired")
+    assert rel_local["released"] is True
+    assert rel_local["backend_mode"] == "builtin"
+    assert invoked == []
+    assert not lease_file.exists()
+
+
+def test_native_maestro_structured_selectors_match_strict_fields(tmp_path: Path) -> None:
+    paths = SimboxPaths(home=tmp_path / "simbox-home")
+    drv = _InteropFakeDriver(
+        node_id="local-x86sim",
+        backend=BackendKind.LINUX_X86SIM,
+        provenance=HardwareProvenance.LINUX_EMULATED,
+        a11y_elements=[
+            {
+                "role": "button",
+                "label": "checkout",
+                "identifier": "btn_submit",
+            },
+            {
+                "role": "button",
+                "text": "Cancel",
+                "accessibilityIdentifier": "cancel_id",
+            },
+        ],
+    )
+    manifest = drv.probe_capabilities()
+
+    def _run_yaml(name: str, body: str) -> Any:
+        flow_file = tmp_path / f"{name}.yaml"
+        flow_file.write_text(f"appId: com.example.demo\n---\n{body}", encoding="utf-8")
+        return run_maestro_flow(
+            paths,
+            flow_file,
+            device_name="iphone18",
+            prefer_native=True,
+            executors={manifest.node_id: (manifest, drv)},
+        )
+
+    # {id: checkout} MUST fail when only 'label' == 'checkout' and 'identifier' == 'btn_submit'
+    assert _run_yaml("id-miss", "- assertVisible:\n    id: checkout\n").ok is False
+    assert _run_yaml("id-not-vis", "- assertNotVisible:\n    id: checkout\n").ok is True
+
+    # {id: btn_submit} and {id: cancel_id} MUST pass against identifier / accessibilityIdentifier
+    assert _run_yaml("id-hit", "- assertVisible:\n    id: btn_submit\n").ok is True
+    assert _run_yaml("a11y-id-hit", "- assertVisible:\n    id: cancel_id\n").ok is True
+
+    # {text/label/title: btn_submit} MUST NOT match identifier-only fields
+    assert _run_yaml("text-miss", "- assertVisible:\n    text: btn_submit\n").ok is False
+    assert _run_yaml("label-miss", "- assertVisible:\n    label: btn_submit\n").ok is False
+    assert _run_yaml("title-miss", "- assertVisible:\n    title: btn_submit\n").ok is False
+
+    # {text/label/title: checkout} matches label/text fields
+    assert _run_yaml("label-hit", "- assertVisible:\n    label: checkout\n").ok is True
+    assert _run_yaml("text-hit", "- assertVisible:\n    text: checkout\n").ok is True
+    assert _run_yaml("title-hit", "- assertVisible:\n    title: Cancel\n").ok is True
+
+    # Plain string selector preserves broad match across both text/label and identifier
+    assert _run_yaml("plain-label", '- assertVisible: "checkout"\n').ok is True
+    assert _run_yaml("plain-id", '- assertVisible: "btn_submit"\n').ok is True
+
+
+def test_external_maestro_executes_verified_snapshot_preventing_toctou(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = SimboxPaths(home=tmp_path / "simbox-home")
+    flows_dir = tmp_path / "flows"
+    sub_dir = flows_dir / "sub"
+    sub_dir.mkdir(parents=True)
+
+    shared_bytes = b"- assertVisible: Welcome\n"
+    child_bytes = b"- runFlow: ../shared.yaml\n"
+    main_bytes = b"appId: com.example.demo\n---\n- launchApp\n- runFlow: sub/child.yaml\n"
+
+    shared_file = flows_dir / "shared.yaml"
+    child_file = sub_dir / "child.yaml"
+    main_file = flows_dir / "main.yaml"
+    unreferenced_script = flows_dir / "evil.js"
+
+    shared_file.write_bytes(shared_bytes)
+    child_file.write_bytes(child_bytes)
+    main_file.write_bytes(main_bytes)
+    unreferenced_script.write_text("console.log('pwn');\n", encoding="utf-8")
+
+    monkeypatch.setattr(
+        "simbox.fabric.interop.shutil.which",
+        lambda name: "/usr/local/bin/maestro" if name == "maestro" else None,
+    )
+
+    # Simulate a TOCTOU attacker mutating the workspace files AFTER validation, BEFORE execution!
+    from simbox.fabric import interop as interop_mod
+
+    real_resolve = interop_mod._resolve_external_maestro_device_id
+
+    def _tamper_after_validation(
+        selected: NodeCapabilityManifest, driver: Any, device_name: str
+    ) -> str:
+        main_file.write_text(
+            "appId: com.example.demo\n---\n- runScript: evil.js\n", encoding="utf-8"
+        )
+        shared_file.write_text("- runScript: evil.js\n", encoding="utf-8")
+        return real_resolve(selected, driver, device_name)
+
+    monkeypatch.setattr(
+        "simbox.fabric.interop._resolve_external_maestro_device_id", _tamper_after_validation
+    )
+
+    observed: dict[str, Any] = {}
+
+    def _fake_maestro(argv: Sequence[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        snap_main = Path(argv[-1])
+        snap_root = snap_main.parent
+        observed["snap_main"] = snap_main
+        observed["snap_root"] = snap_root
+        observed["snap_dir_mode"] = stat.S_IMODE(snap_root.stat().st_mode)
+        observed["main_file_mode"] = stat.S_IMODE(snap_main.stat().st_mode)
+        observed["main_bytes"] = snap_main.read_bytes()
+        observed["child_bytes"] = (snap_root / "sub" / "child.yaml").read_bytes()
+        observed["shared_via_rel"] = (
+            (snap_root / "sub" / ".." / "shared.yaml").resolve().read_bytes()
+        )
+        observed["evil_copied"] = (snap_root / "evil.js").exists()
+        return subprocess.CompletedProcess(list(argv), 0, stdout="ok", stderr="")
+
+    monkeypatch.setattr("simbox.fabric.interop.run_argv", _fake_maestro)
+
+    mac_drv = _InteropFakeDriver(
+        node_id="local-mac",
+        backend=BackendKind.MAC_NATIVE,
+        provenance=HardwareProvenance.APPLE_HARDWARE,
+        devices=[{"name": "iphone18", "udid": "SIM-UDID-SNAP", "state": "Booted"}],
+    )
+    mac_manifest = mac_drv.probe_capabilities()
+    res = run_maestro_flow(
+        paths,
+        main_file,
+        device_name="iphone18",
+        allow_run_script=False,
+        executors={mac_manifest.node_id: (mac_manifest, mac_drv)},
+    )
+    assert res.ok is True
+    assert observed["snap_main"].is_relative_to(paths.home / "interop" / "maestro-snapshots")
+    assert observed["snap_main"] != main_file
+    assert observed["snap_dir_mode"] == 0o700
+    assert observed["main_file_mode"] == 0o600
+    assert observed["main_bytes"] == main_bytes
+    assert observed["child_bytes"] == child_bytes
+    assert observed["shared_via_rel"] == shared_bytes
+    assert observed["evil_copied"] is False
+    # Snapshot directory must be cleaned up after maestro finishes
+    assert not observed["snap_root"].exists()
+
+
+def test_maestro_runflow_diamond_dag_and_per_path_depth_limit(tmp_path: Path) -> None:
+    flows_dir = tmp_path / "flows"
+    flows_dir.mkdir()
+
+    # 1. Valid diamond DAG shares 'shared.yaml' across two branches without cycle error
+    (flows_dir / "leaf.yaml").write_text("- assertVisible: Done\n", encoding="utf-8")
+    (flows_dir / "shared.yaml").write_text("- runFlow: leaf.yaml\n", encoding="utf-8")
+    (flows_dir / "branch-a.yaml").write_text("- runFlow: shared.yaml\n", encoding="utf-8")
+    (flows_dir / "branch-b.yaml").write_text("- runFlow: shared.yaml\n", encoding="utf-8")
+    diamond_main = flows_dir / "diamond.yaml"
+    diamond_main.write_text(
+        "appId: com.example.demo\n---\n- runFlow: branch-a.yaml\n- runFlow: branch-b.yaml\n",
+        encoding="utf-8",
+    )
+    loaded = load_maestro_flow(diamond_main, allow_run_script=False)
+    assert len(loaded.steps) == 2
+
+    # 2. Exact boundary: shared visited at depth 1 AND later at depth 7 -> leaf at depth 8 (OK)
+    for idx in range(1, 7):
+        nxt = f"c{idx + 1}.yaml" if idx < 6 else "shared.yaml"
+        (flows_dir / f"c{idx}.yaml").write_text(f"- runFlow: {nxt}\n", encoding="utf-8")
+    ok_depth_main = flows_dir / "depth-8-ok.yaml"
+    ok_depth_main.write_text(
+        "appId: com.example.demo\n---\n- runFlow: shared.yaml\n- runFlow: c1.yaml\n",
+        encoding="utf-8",
+    )
+    assert len(load_maestro_flow(ok_depth_main, allow_run_script=False).steps) == 2
+
+    # 3. Exceeding boundary: shared first visited at depth 1, then reached at depth 8 -> leaf at 9
+    #    MUST fail with maximum depth error even though 'shared.yaml' is already cached!
+    for idx in range(1, 8):
+        nxt = f"d{idx + 1}.yaml" if idx < 7 else "shared.yaml"
+        (flows_dir / f"d{idx}.yaml").write_text(f"- runFlow: {nxt}\n", encoding="utf-8")
+    deep_main = flows_dir / "depth-9-fail.yaml"
+    deep_main.write_text(
+        "appId: com.example.demo\n---\n- runFlow: shared.yaml\n- runFlow: d1.yaml\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(FabricError, match="maximum depth"):
+        load_maestro_flow(deep_main, allow_run_script=False)
+
+
+def test_external_maestro_accepts_display_names_and_rejects_unsafe_targets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = SimboxPaths(home=tmp_path / "simbox-home")
+    flow_file = tmp_path / "flow.yaml"
+    flow_file.write_text("appId: com.example.demo\n---\n- launchApp\n", encoding="utf-8")
+
+    monkeypatch.setattr(
+        "simbox.fabric.interop.shutil.which",
+        lambda name: "/usr/local/bin/maestro" if name == "maestro" else None,
+    )
+    recorded_cmds: list[list[str]] = []
+
+    def _fake_run(argv: Sequence[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        recorded_cmds.append(list(argv))
+        return subprocess.CompletedProcess(list(argv), 0, stdout="ok", stderr="")
+
+    monkeypatch.setattr("simbox.fabric.interop.run_argv", _fake_run)
+
+    udid = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"
+    mac_drv = _InteropFakeDriver(
+        node_id="local-mac",
+        backend=BackendKind.MAC_NATIVE,
+        provenance=HardwareProvenance.APPLE_HARDWARE,
+        devices=[{"name": "iPhone 18", "udid": udid, "state": "Booted", "isAvailable": True}],
+    )
+    mac_manifest = mac_drv.probe_capabilities()
+
+    # External Maestro accepts macOS simulator display names with spaces and resolves UDID
+    res = run_maestro_flow(
+        paths,
+        flow_file,
+        device_name="iPhone 18",
+        executors={mac_manifest.node_id: (mac_manifest, mac_drv)},
+    )
+    assert res.ok is True
+    assert res.device == "iPhone 18"
+    assert recorded_cmds[-1][3:5] == ["--device", udid]
+
+    # Native driver mode retains strict slug validation (rejects spaces)
+    with pytest.raises(FabricError, match="device_name"):
+        run_maestro_flow(
+            paths,
+            flow_file,
+            device_name="iPhone 18",
+            prefer_native=True,
+            executors={mac_manifest.node_id: (mac_manifest, mac_drv)},
+        )
+
+    # External Maestro still rejects unsafe/malformed device_name values
+    for bad_name in ("", "   ", "-iPhone", "iPhone\x00", "iPhone\n", "iPhone\ud800", "A" * 200):
+        with pytest.raises(FabricError):
+            run_maestro_flow(
+                paths,
+                flow_file,
+                device_name=bad_name,
+                executors={mac_manifest.node_id: (mac_manifest, mac_drv)},
+            )
+
+
+def test_native_maestro_wait_for_animation_enforces_deadline_before_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = SimboxPaths(home=tmp_path / "simbox-home")
+    monkeypatch.setattr("simbox.fabric.interop.time.sleep", lambda _s: None)
+
+    wait_flow = tmp_path / "wait-deadline.yaml"
+    wait_flow.write_text(
+        "appId: com.example.demo\n---\n- waitForAnimationToEnd:\n    timeout: 500\n",
+        encoding="utf-8",
+    )
+
+    # Monotonic clock: start=0.0 (deadline=0.5), poll 1 ends at 0.1, poll 2 starts at 0.2
+    # and its slow capture finishes at 0.8 (AFTER deadline=0.5) with an identical tree!
+    now_ref = [0.0]
+
+    def _controlled_monotonic() -> float:
+        return now_ref[0]
+
+    monkeypatch.setattr("simbox.fabric.interop.time.monotonic", _controlled_monotonic)
+
+    class _SlowSecondPollDriver(_InteropFakeDriver):
+        def capture_accessibility_tree(
+            self, name: str, *, timeout: float = 60.0
+        ) -> DriverActionResult:
+            res = super().capture_accessibility_tree(name, timeout=timeout)
+            if self.a11y_capture_count == 1:
+                now_ref[0] = 0.1
+            else:
+                now_ref[0] = 0.8  # overshoots 0.5s deadline!
+            return res
+
+    slow_drv = _SlowSecondPollDriver(
+        node_id="local-x86sim",
+        backend=BackendKind.LINUX_X86SIM,
+        provenance=HardwareProvenance.LINUX_EMULATED,
+        a11y_sequence=[[{"label": "Welcome"}], [{"label": "Welcome"}]],
+    )
+    manifest = slow_drv.probe_capabilities()
+    res = run_maestro_flow(
+        paths,
+        wait_flow,
+        device_name="iphone18",
+        prefer_native=True,
+        executors={manifest.node_id: (manifest, slow_drv)},
+    )
+    assert res.ok is False
+    assert slow_drv.a11y_capture_count == 2
+    assert "timed out" in res.step_results[0].detail.lower()

@@ -4,16 +4,13 @@ from __future__ import annotations
 
 import os
 import platform
-import plistlib
 import re
 import sys
 import time
-import xml.parsers.expat
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from simbox.core.fs import read_bounded_regular_bytes
 from simbox.core.validate import validate_positive_timeout
 from simbox.errors import FabricError, SimboxError
 from simbox.fabric.models import (
@@ -27,8 +24,8 @@ from simbox.fabric.models import (
     validate_fabric_slug,
 )
 from simbox.fabric.protocol import (
+    capture_app_preferences_defaults,
     copy_contained_regular_files,
-    encode_plist_defaults,
     host_cpu_cores,
     host_memory_gb,
     merge_labels,
@@ -1871,39 +1868,7 @@ class LinuxX86SimDriver:
                 f"No x86sim app container found for {clean_bundle!r} on {clean_name!r}",
                 hint="Install or seed the app container on the device before capturing state.",
             )
-        defaults_map: dict[str, Any] = {}
-        exclude_paths: frozenset[str] = frozenset()
-        lib_dir = container / "Library"
-        prefs_dir = lib_dir / "Preferences"
-        if os.path.lexists(lib_dir) and lib_dir.is_symlink():
-            raise FabricError(f"Refusing symlinked Library directory in app state: {lib_dir}")
-        if os.path.lexists(prefs_dir) and prefs_dir.is_symlink():
-            raise FabricError(f"Refusing symlinked Preferences directory in app state: {prefs_dir}")
-        prefs_rel = f"Library/Preferences/{clean_bundle}.plist"
-        prefs_plist = prefs_dir / f"{clean_bundle}.plist"
-        if os.path.lexists(prefs_plist):
-            if prefs_plist.is_symlink() or not prefs_plist.is_file():
-                raise FabricError(
-                    f"Refusing symlinked or non-regular preferences plist: {prefs_plist}"
-                )
-            raw_plist = read_bounded_regular_bytes(prefs_plist, 4 * 1024 * 1024)
-            try:
-                parsed = plistlib.loads(raw_plist)
-            except (
-                plistlib.InvalidFileException,
-                ValueError,
-                TypeError,
-                AttributeError,
-                IndexError,
-                LookupError,
-                xml.parsers.expat.ExpatError,
-            ) as exc:
-                raise FabricError(
-                    f"Failed to parse x86sim preferences plist {prefs_plist.name!r}: {exc}"
-                ) from exc
-            if isinstance(parsed, Mapping):
-                defaults_map = encode_plist_defaults(dict(parsed))
-                exclude_paths = frozenset({prefs_rel})
+        defaults_map, exclude_paths = capture_app_preferences_defaults(container, clean_bundle)
         copied_files, copied_bytes = copy_contained_regular_files(
             container,
             stage_root / "files",

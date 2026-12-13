@@ -52,9 +52,24 @@ def register_sweep_parsers(
         default=None,
         help="Device name to include in matrix (repeatable; overrides spec sweep devices).",
     )
-    p.add_argument("--platform", default=None, help="Fallback platform (default: ios).")
-    p.add_argument("--preset", default=None, help="Fallback preset (default: iphone-18-pro).")
-    p.add_argument("--runtime", default=None, help="Optional target runtime selector.")
+    p.add_argument(
+        "--platform",
+        default=None,
+        help="Fallback platform for devices not declared in simbox.toml (default: ios).",
+    )
+    p.add_argument(
+        "--preset",
+        default=None,
+        help="Fallback preset for devices not declared in simbox.toml (default: iphone-18-pro).",
+    )
+    p.add_argument(
+        "--runtime",
+        default=None,
+        help=(
+            "Optional target runtime selector "
+            "(overrides spec-declared device runtimes when passed)."
+        ),
+    )
     p.add_argument(
         "--posture",
         action="append",
@@ -102,7 +117,10 @@ def register_sweep_parsers(
     p.add_argument(
         "--allow-degraded-baselines",
         action="store_true",
-        help="Permit publishing baselines even when the backend skipped unsupported UI axes.",
+        help=(
+            "Permit publishing or verifying baselines even when the backend skipped "
+            "unsupported UI axes."
+        ),
     )
     p.add_argument(
         "--max-diff",
@@ -262,7 +280,7 @@ def handle_sweep_command(
             devices=cli_devices,
             default_platform=args.platform,
             default_preset=args.preset,
-            default_runtime=args.runtime,
+            runtime_override=args.runtime,
             postures=cli_postures,
             appearances=cli_appearances,
             dynamic_types=cli_dts,
@@ -302,6 +320,7 @@ def handle_sweep_command(
             platform="ios" if args.platform is None else args.platform,
             preset="iphone-18-pro" if args.preset is None else args.preset,
             runtime=args.runtime,
+            runtime_override=args.runtime,
             postures=("default",) if cli_postures is None else cli_postures,
             appearances=("light",) if cli_appearances is None else cli_appearances,
             dynamic_types=("L",) if cli_dts is None else cli_dts,

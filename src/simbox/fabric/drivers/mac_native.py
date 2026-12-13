@@ -13,14 +13,12 @@ import contextlib
 import json
 import os
 import platform
-import plistlib
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
-import xml.parsers.expat
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
@@ -52,8 +50,8 @@ from simbox.fabric.models import (
 )
 from simbox.fabric.protocol import (
     DYNAMIC_TYPE_TO_SIMCTL,
+    capture_app_preferences_defaults,
     copy_contained_regular_files,
-    encode_plist_defaults,
     restore_contained_regular_files,
     sanitize_detail,
     serialize_plist_defaults,
@@ -2412,7 +2410,6 @@ class MacNativeDriver:
         if clean_loc is not None:
             lang_tag = clean_loc.replace("_", "-")
             prior_locale: str | None = None
-            prior_locale_known = False
             try:
                 read_proc = self._run_tool(
                     [
@@ -2428,16 +2425,36 @@ class MacNativeDriver:
                     timeout=validated_timeout,
                     max_bytes=_MAX_TOOL_OUTPUT_BYTES,
                 )
-            except (FabricError, SimboxError, OSError):
-                prior_locale_known = False
-                prior_locale = None
+            except (FabricError, SimboxError, OSError) as exc:
+                msg = (
+                    exc.message
+                    if isinstance(exc, SimboxError)
+                    else (str(exc) or type(exc).__name__)
+                )
+                raise FabricError(
+                    f"Failed to read prior AppleLocale before changing locale: "
+                    f"{_sanitize_single_line(msg)}",
+                    hint=(
+                        "Refused to overwrite AppleLocale because the existing value could not "
+                        "be determined safely."
+                    ),
+                ) from exc
+            if read_proc.returncode == 0:
+                prior_locale = read_proc.stdout.strip()
             else:
-                prior_locale_known = True
-                if read_proc.returncode == 0:
-                    existing_loc = read_proc.stdout.strip()
-                    prior_locale = existing_loc or None
-                else:
+                read_stderr_lower = (read_proc.stderr or "").lower()
+                if "does not exist" in read_stderr_lower:
                     prior_locale = None
+                else:
+                    detail = _sanitize_single_line(read_proc.stderr or read_proc.stdout)
+                    raise FabricError(
+                        f"Failed to read prior AppleLocale before changing locale "
+                        f"(exit {read_proc.returncode}): {detail}",
+                        hint=(
+                            "Refused to overwrite AppleLocale because the existing value could "
+                            "not be determined safely."
+                        ),
+                    )
 
             proc = self._run_tool(
                 [
@@ -2461,9 +2478,7 @@ class MacNativeDriver:
                     f"simctl spawn defaults AppleLocale failed (exit {proc.returncode}): {detail}"
                 )
 
-            def _rollback_locale() -> None:
-                if not prior_locale_known:
-                    return
+            def _rollback_locale() -> str | None:
                 rollback_cmd = (
                     [
                         xcrun_bin,
@@ -2489,12 +2504,27 @@ class MacNativeDriver:
                         "AppleLocale",
                     ]
                 )
-                with contextlib.suppress(FabricError, SimboxError, OSError):
-                    self._run_tool(
+                try:
+                    rb_proc = self._run_tool(
                         rollback_cmd,
                         timeout=validated_timeout,
                         max_bytes=_MAX_TOOL_OUTPUT_BYTES,
                     )
+                except (FabricError, SimboxError, OSError) as rb_exc:
+                    rb_msg = (
+                        rb_exc.message
+                        if isinstance(rb_exc, SimboxError)
+                        else (str(rb_exc) or type(rb_exc).__name__)
+                    )
+                    return _sanitize_single_line(rb_msg) or type(rb_exc).__name__
+                if rb_proc.returncode != 0:
+                    rb_detail = _sanitize_single_line(rb_proc.stderr or rb_proc.stdout)
+                    return (
+                        f"exit {rb_proc.returncode}: {rb_detail}"
+                        if rb_detail
+                        else f"exit {rb_proc.returncode}"
+                    )
+                return None
 
             try:
                 lang_proc = self._run_tool(
@@ -2513,16 +2543,29 @@ class MacNativeDriver:
                     timeout=validated_timeout,
                     max_bytes=_MAX_TOOL_OUTPUT_BYTES,
                 )
-            except BaseException:
-                _rollback_locale()
+            except BaseException as lang_exc:
+                rb_err = _rollback_locale()
+                if rb_err is not None and isinstance(lang_exc, Exception):
+                    orig_msg = (
+                        lang_exc.message
+                        if isinstance(lang_exc, SimboxError)
+                        else (str(lang_exc) or type(lang_exc).__name__)
+                    )
+                    raise FabricError(
+                        f"{_sanitize_single_line(orig_msg)}; "
+                        f"AppleLocale rollback also failed ({rb_err})"
+                    ) from lang_exc
                 raise
             if lang_proc.returncode != 0:
-                _rollback_locale()
+                rb_err = _rollback_locale()
                 detail = _sanitize_single_line(lang_proc.stderr or lang_proc.stdout)
-                raise FabricError(
+                msg = (
                     f"simctl spawn defaults AppleLanguages failed (exit {lang_proc.returncode}): "
                     f"{detail}"
                 )
+                if rb_err is not None:
+                    msg += f"; AppleLocale rollback also failed ({rb_err})"
+                raise FabricError(msg)
             applied["locale"] = clean_loc
 
         if clean_posture is not None:
@@ -2619,39 +2662,11 @@ class MacNativeDriver:
         container_path = _resolve_path_safe(
             _validate_raw_path(container_raw, "app container"), "app container"
         )
-        defaults_map: dict[str, Any] = {}
-        exclude_paths: frozenset[str] = frozenset()
-        lib_dir = container_path / "Library"
-        prefs_dir = lib_dir / "Preferences"
-        if os.path.lexists(lib_dir) and lib_dir.is_symlink():
-            raise FabricError(f"Refusing symlinked Library directory in app state: {lib_dir}")
-        if os.path.lexists(prefs_dir) and prefs_dir.is_symlink():
-            raise FabricError(f"Refusing symlinked Preferences directory in app state: {prefs_dir}")
-        prefs_rel = f"Library/Preferences/{validated_bundle}.plist"
-        prefs_plist = prefs_dir / f"{validated_bundle}.plist"
-        if os.path.lexists(prefs_plist):
-            if prefs_plist.is_symlink() or not prefs_plist.is_file():
-                raise FabricError(
-                    f"Refusing symlinked or non-regular preferences plist: {prefs_plist}"
-                )
-            raw_plist = read_bounded_regular_bytes(prefs_plist, _MAX_SIMCTL_JSON_BYTES)
-            try:
-                parsed_plist = plistlib.loads(raw_plist)
-            except (
-                plistlib.InvalidFileException,
-                ValueError,
-                TypeError,
-                AttributeError,
-                IndexError,
-                LookupError,
-                xml.parsers.expat.ExpatError,
-            ) as exc:
-                raise FabricError(
-                    f"Failed to parse app preferences plist {prefs_plist.name!r}: {exc}"
-                ) from exc
-            if isinstance(parsed_plist, Mapping):
-                defaults_map = encode_plist_defaults(dict(parsed_plist))
-                exclude_paths = frozenset({prefs_rel})
+        defaults_map, exclude_paths = capture_app_preferences_defaults(
+            container_path,
+            validated_bundle,
+            max_bytes=_MAX_SIMCTL_JSON_BYTES,
+        )
         copied_files, copied_bytes = copy_contained_regular_files(
             container_path,
             stage_root / "files",

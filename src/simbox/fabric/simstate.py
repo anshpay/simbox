@@ -218,37 +218,85 @@ def _normalize_tar_member_path(raw_name: str) -> str:
     return _validate_files_relpath(cleaned, "simstate member", allow_state_json=True)
 
 
+def _fold_member_path(norm_path: str) -> str:
+    """Return a component-wise casefolded key for case-insensitive volume safety (e.g. APFS)."""
+    return "/".join(part.casefold() for part in norm_path.split("/"))
+
+
 def _register_member_path_no_conflict(
     norm_path: str,
-    seen_paths: set[str],
-    seen_dirs: set[str],
+    seen_paths: dict[str, str],
+    seen_dirs: dict[str, str],
     *,
     label: str,
 ) -> None:
-    """Reject duplicate paths and regular-file vs ancestor-directory conflicts in either order."""
-    if norm_path in seen_paths:
-        raise FabricError(f"{label} contains duplicate normalized path: {norm_path!r}")
-    if norm_path in seen_dirs:
-        raise FabricError(f"{label} contains file/directory path conflict at {norm_path!r}")
+    """Reject duplicate/case-colliding paths and file-vs-directory conflicts in either order."""
     parts = norm_path.split("/")
+    folded_parts = [part.casefold() for part in parts]
+    folded_path = "/".join(folded_parts)
+    if folded_path in seen_paths:
+        existing = seen_paths[folded_path]
+        if existing == norm_path:
+            raise FabricError(f"{label} contains duplicate normalized path: {norm_path!r}")
+        raise FabricError(
+            f"{label} contains case-insensitive path collision between "
+            f"{existing!r} and {norm_path!r}"
+        )
+    if folded_path in seen_dirs:
+        existing_dir = seen_dirs[folded_path]
+        raise FabricError(
+            f"{label} contains file/directory path conflict between "
+            f"{existing_dir!r} and {norm_path!r}"
+        )
     for idx in range(1, len(parts)):
         parent = "/".join(parts[:idx])
-        if parent in seen_paths:
+        folded_parent = "/".join(folded_parts[:idx])
+        if folded_parent in seen_paths:
+            existing_file = seen_paths[folded_parent]
             raise FabricError(
                 f"{label} contains file/directory path conflict between "
-                f"{parent!r} and {norm_path!r}"
+                f"{existing_file!r} and {norm_path!r}"
+            )
+        existing_parent = seen_dirs.get(folded_parent)
+        if existing_parent is not None and existing_parent != parent:
+            raise FabricError(
+                f"{label} contains case-insensitive directory path collision between "
+                f"{existing_parent!r} and {parent!r} (via {norm_path!r})"
             )
     for idx in range(1, len(parts)):
-        seen_dirs.add("/".join(parts[:idx]))
-    seen_paths.add(norm_path)
+        folded_parent = "/".join(folded_parts[:idx])
+        seen_dirs.setdefault(folded_parent, "/".join(parts[:idx]))
+    seen_paths[folded_path] = norm_path
 
 
 def _validate_no_path_tree_conflicts(paths: Iterable[str], *, label: str) -> None:
-    """Validate that no member path is a directory ancestor of another member path."""
-    seen_paths: set[str] = set()
-    seen_dirs: set[str] = set()
+    """Validate that no member paths collide case-insensitively or conflict as file vs directory."""
+    seen_paths: dict[str, str] = {}
+    seen_dirs: dict[str, str] = {}
     for rel in paths:
         _register_member_path_no_conflict(rel, seen_paths, seen_dirs, label=label)
+
+
+def _validate_generated_prefs_plist_path(
+    bundle_id: str,
+    member_paths: Iterable[str],
+    *,
+    label: str,
+) -> None:
+    """Validate that generated ``Library/Preferences/<bundle_id>.plist`` does not collide with dirs.
+
+    An existing regular file at the exact or case-equivalent preferences plist path is allowed
+    because restore explicitly replaces it with the generated preferences plist.
+    """
+    prefs_member = f"files/Library/Preferences/{bundle_id}.plist"
+    prefs_folded = _fold_member_path(prefs_member)
+    seen_paths: dict[str, str] = {}
+    seen_dirs: dict[str, str] = {}
+    for rel in member_paths:
+        _register_member_path_no_conflict(rel, seen_paths, seen_dirs, label=label)
+    if prefs_folded in seen_paths:
+        return
+    _register_member_path_no_conflict(prefs_member, seen_paths, seen_dirs, label=label)
 
 
 def _check_serialized_defaults_size(encoded: dict[str, Any]) -> dict[str, Any]:
@@ -371,6 +419,12 @@ class SimstateFixture:
         _validate_no_path_tree_conflicts(
             cloned_hashes.keys(), label="SimstateFixture.member_hashes"
         )
+        if clean_defaults:
+            _validate_generated_prefs_plist_path(
+                clean_bundle,
+                cloned_hashes.keys(),
+                label="SimstateFixture",
+            )
         if (
             not isinstance(self.notes, str)
             or "\x00" in self.notes
@@ -548,13 +602,22 @@ def _collect_files_from_dir(files_dir: Path) -> dict[str, bytes]:
     )
 
     for subdir in SIMSTATE_ALLOWED_SUBDIRS:
-        sub_path = root_resolved / subdir
-        if not os.path.lexists(sub_path):
+        cur = root_resolved
+        missing = False
+        for seg in subdir.split("/"):
+            cur = cur / seg
+            if not os.path.lexists(cur):
+                missing = True
+                break
+            if cur.is_symlink():
+                raise FabricError(f"Refusing to pack symlink subdirectory: {cur}")
+            if not cur.is_dir():
+                raise FabricError(f"Expected directory at {cur}, found non-directory")
+        if missing:
             continue
-        if sub_path.is_symlink():
-            raise FabricError(f"Refusing to pack symlink subdirectory: {sub_path}")
-        if not sub_path.is_dir():
-            raise FabricError(f"Expected directory at {sub_path}, found non-directory")
+        sub_path = cur
+        if not sub_path.resolve(strict=True).is_relative_to(root_resolved):
+            raise FabricError(f"State subdirectory escapes files_dir: {sub_path}")
         for cur_root, dirs, files in os.walk(
             sub_path, followlinks=False, onerror=_raise_collect_walk_error
         ):
@@ -661,33 +724,48 @@ def create_simstate(
     _validate_no_path_tree_conflicts(embedded.keys(), label="Simstate files")
 
     prefs_member = f"files/Library/Preferences/{clean_bundle}.plist"
-    if redact and prefs_member in embedded:
-        raw_plist = embedded[prefs_member]
-        try:
-            parsed_plist = plistlib.loads(raw_plist)
-        except (
-            plistlib.InvalidFileException,
-            ValueError,
-            TypeError,
-            AttributeError,
-            IndexError,
-            LookupError,
-            xml.parsers.expat.ExpatError,
-        ) as exc:
+    prefs_member_cf = _fold_member_path(prefs_member)
+    if redact:
+        matching_prefs = sorted(
+            key for key in embedded if _fold_member_path(key) == prefs_member_cf
+        )
+        if len(matching_prefs) > 1:
             raise FabricError(
-                f"Cannot redact unparseable preferences plist {prefs_member!r}: {exc}",
-                hint=(
-                    "Fix the preferences plist or pass --no-redact only for non-sensitive fixtures."
-                ),
-            ) from exc
-        if not isinstance(parsed_plist, Mapping):
-            raise FabricError(
-                f"Cannot redact non-dictionary preferences plist {prefs_member!r}",
-                hint="Ensure the preferences plist root is a dictionary.",
+                f"Ambiguous preferences plist entries for {clean_bundle!r}: "
+                f"{', '.join(matching_prefs)}",
+                hint="Include at most one preferences plist matching the bundle_id.",
             )
-        encoded_plist = encode_plist_defaults(dict(parsed_plist), max_depth=_MAX_JSON_DEPTH)
-        redacted_plist = redact_sensitive_data(encoded_plist)
-        embedded[prefs_member] = serialize_plist_defaults(redacted_plist, max_depth=_MAX_JSON_DEPTH)
+        if len(matching_prefs) == 1:
+            actual_prefs_member = matching_prefs[0]
+            raw_plist = embedded[actual_prefs_member]
+            try:
+                parsed_plist = plistlib.loads(raw_plist)
+            except (
+                plistlib.InvalidFileException,
+                ValueError,
+                TypeError,
+                AttributeError,
+                IndexError,
+                LookupError,
+                xml.parsers.expat.ExpatError,
+            ) as exc:
+                raise FabricError(
+                    f"Cannot redact unparseable preferences plist {actual_prefs_member!r}: {exc}",
+                    hint=(
+                        "Fix the preferences plist or pass --no-redact only for "
+                        "non-sensitive fixtures."
+                    ),
+                ) from exc
+            if not isinstance(parsed_plist, Mapping):
+                raise FabricError(
+                    f"Cannot redact non-dictionary preferences plist {actual_prefs_member!r}",
+                    hint="Ensure the preferences plist root is a dictionary.",
+                )
+            encoded_plist = encode_plist_defaults(dict(parsed_plist), max_depth=_MAX_JSON_DEPTH)
+            redacted_plist = redact_sensitive_data(encoded_plist)
+            embedded[actual_prefs_member] = serialize_plist_defaults(
+                redacted_plist, max_depth=_MAX_JSON_DEPTH
+            )
 
     effective_defaults: dict[str, Any] = (
         _validate_encoded_defaults_mapping(defaults)
@@ -754,11 +832,20 @@ def create_simstate(
             f"MAX_SIMSTATE_UNCOMPRESSED_BYTES ({MAX_SIMSTATE_UNCOMPRESSED_BYTES})"
         )
     if fixture.defaults:
+        _validate_generated_prefs_plist_path(
+            clean_bundle,
+            embedded.keys(),
+            label="Simstate files",
+        )
         generated_plist_bytes = len(
             serialize_plist_defaults(fixture.defaults, max_depth=_MAX_JSON_DEPTH)
         )
         restore_bytes = (
-            sum(len(payload) for key, payload in embedded.items() if key != prefs_member)
+            sum(
+                len(payload)
+                for key, payload in embedded.items()
+                if _fold_member_path(key) != prefs_member_cf
+            )
             + generated_plist_bytes
         )
         if restore_bytes > MAX_SIMSTATE_DATA_BYTES:
@@ -881,8 +968,8 @@ def _stream_verify_simstate(
     state_json_bytes: bytes | None = None
     actual_hashes: dict[str, str] = {}
     actual_sizes: dict[str, int] = {}
-    seen_paths: set[str] = set()
-    seen_dirs: set[str] = set()
+    seen_paths: dict[str, str] = {}
+    seen_dirs: dict[str, str] = {}
     member_count = 0
     total_uncompressed = 0
 
@@ -1051,12 +1138,22 @@ def _stream_verify_simstate(
             )
 
     if fixture.defaults:
+        _validate_generated_prefs_plist_path(
+            fixture.bundle_id,
+            actual_hashes.keys(),
+            label="Simstate archive",
+        )
         prefs_member = f"files/Library/Preferences/{fixture.bundle_id}.plist"
+        prefs_member_cf = _fold_member_path(prefs_member)
         generated_plist_bytes = len(
             serialize_plist_defaults(fixture.defaults, max_depth=_MAX_JSON_DEPTH)
         )
         restore_bytes = (
-            sum(size for path, size in actual_sizes.items() if path != prefs_member)
+            sum(
+                size
+                for path, size in actual_sizes.items()
+                if _fold_member_path(path) != prefs_member_cf
+            )
             + generated_plist_bytes
         )
         if restore_bytes > MAX_SIMSTATE_DATA_BYTES:
@@ -1116,28 +1213,14 @@ def extract_simstate(
                     f"Destination directory already exists: {dest}",
                     hint="Pass --overwrite (or choose a new output directory).",
                 )
-            if os.path.lexists(dest):
-                raise FabricError(
-                    f"Destination directory already exists: {dest}",
-                    hint="Pass --overwrite (or choose a new output directory).",
-                )
-            try:
-                os.rename(stage_dir, dest)
-            except OSError as rename_exc:
-                if rename_exc.errno in (
-                    errno.EEXIST,
-                    errno.ENOTEMPTY,
-                    errno.ENOTDIR,
-                    errno.EISDIR,
-                ):
-                    raise FabricError(
-                        f"Destination directory already exists: {dest}",
-                        hint="Pass --overwrite (or choose a new output directory).",
-                    ) from rename_exc
-                raise
-            published = True
-            fsync_dir(dest.parent)
-            return fixture
+            raise FabricError(
+                f"Atomic no-replace rename is unsupported on destination filesystem for {dest}; "
+                "refusing non-atomic rename when overwrite=False",
+                hint=(
+                    "Pass --overwrite to explicitly replace the destination, or extract onto a "
+                    "filesystem supporting atomic no-replace rename."
+                ),
+            )
 
         if os.path.lexists(dest):
             if dest.is_symlink():
@@ -1545,6 +1628,64 @@ def restore_device_state(
             msg = exc.message if isinstance(exc, SimboxError) else (str(exc) or type(exc).__name__)
             raise FabricError(sanitize_detail(msg)) from exc
 
+        raw_applied = rest_res.data.get("permissions_applied")
+        raw_unsup = rest_res.data.get("permissions_unsupported")
+        if raw_unsup is None:
+            raw_unsup = rest_res.data.get("unsupported_permissions")
+        raw_failed = rest_res.data.get("permissions_failed")
+
+        applied_map = dict(raw_applied) if isinstance(raw_applied, Mapping) else {}
+        unsup_map = dict(raw_unsup) if isinstance(raw_unsup, Mapping) else {}
+        failed_map = dict(raw_failed) if isinstance(raw_failed, Mapping) else {}
+
+        restored_files_count: int | None = None
+        raw_file_count = rest_res.data.get("restored_file_count")
+        if (
+            isinstance(raw_file_count, int)
+            and not isinstance(raw_file_count, bool)
+            and raw_file_count >= 0
+        ):
+            restored_files_count = raw_file_count
+        else:
+            for files_key in ("files_restored", "restored_files", "files"):
+                raw_files = rest_res.data.get(files_key)
+                if (
+                    isinstance(raw_files, int)
+                    and not isinstance(raw_files, bool)
+                    and raw_files >= 0
+                ):
+                    restored_files_count = raw_files
+                    break
+                if isinstance(raw_files, Sequence) and not isinstance(raw_files, (str, bytes)):
+                    restored_files_count = len(raw_files)
+                    break
+
+        if failed_map:
+            applied_parts: list[str] = []
+            if restored_files_count is not None:
+                applied_parts.append(f"{restored_files_count} container file(s) restored")
+            elif fixture.member_hashes:
+                applied_parts.append("app container files restored")
+            if rest_res.data.get("defaults_written") is True:
+                applied_parts.append("defaults written")
+            if applied_map:
+                applied_summary = ", ".join(f"{k}={v}" for k, v in sorted(applied_map.items()))
+                applied_parts.append(f"permissions applied: {applied_summary}")
+            failed_summary = ", ".join(f"{k} ({v})" for k, v in sorted(failed_map.items()))
+            prefix = (
+                f"Partially restored {effective_bundle!r} on {clean_dev!r} "
+                f"({'; '.join(applied_parts)}), but failed to apply TCC permissions: "
+                if applied_parts
+                else f"Failed to apply TCC permissions for {effective_bundle!r} on {clean_dev!r}: "
+            )
+            raise FabricError(
+                sanitize_detail(prefix + failed_summary),
+                hint=(
+                    "App container files and earlier permissions may already be applied on the "
+                    "simulator; inspect or retry the failed TCC services with xcrun simctl privacy."
+                ),
+            )
+
         if not rest_res.ok:
             raise FabricError(
                 sanitize_detail(
@@ -1559,19 +1700,11 @@ def restore_device_state(
         if isinstance(raw_warnings, Sequence) and not isinstance(raw_warnings, (str, bytes)):
             warnings_list.extend(sanitize_warning(str(w)) for w in raw_warnings)
 
-        raw_applied = rest_res.data.get("permissions_applied")
-        raw_unsup = rest_res.data.get("permissions_unsupported")
-        if raw_unsup is None:
-            raw_unsup = rest_res.data.get("unsupported_permissions")
-        raw_failed = rest_res.data.get("permissions_failed")
-
         applied_count = (
-            len(raw_applied)
+            len(applied_map)
             if isinstance(raw_applied, Mapping)
-            else (0 if isinstance(raw_unsup, Mapping) and raw_unsup else len(fixture.permissions))
+            else (0 if unsup_map else len(fixture.permissions))
         )
-        unsup_map = dict(raw_unsup) if isinstance(raw_unsup, Mapping) else {}
-        failed_map = dict(raw_failed) if isinstance(raw_failed, Mapping) else {}
         if unsup_map:
             unsup_msg = sanitize_warning(
                 f"Backend {manifest.backend.value!r} could not apply TCC permissions: "
@@ -1584,13 +1717,6 @@ def restore_device_state(
                     unsup_msg,
                     hint="Target a mac-native node or omit --strict-permissions.",
                 )
-        if failed_map:
-            raise FabricError(
-                sanitize_detail(
-                    "Failed to apply TCC permissions: "
-                    + ", ".join(f"{k} ({v})" for k, v in sorted(failed_map.items()))
-                )
-            )
 
     return SimstateTransferResult(
         ok=True,

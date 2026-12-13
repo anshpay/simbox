@@ -20,7 +20,6 @@ from simbox._png import parse_and_validate_png_bytes
 from simbox.core.fs import (
     MAX_PNG_FILE_BYTES,
     atomic_write_bytes,
-    atomic_write_json,
     read_bounded_regular_bytes,
 )
 from simbox.core.validate import (
@@ -101,6 +100,7 @@ MAX_A11Y_BASELINE_BYTES = 4 * 1024 * 1024  # 4 MiB
 _MAX_A11Y_DEPTH = 64
 _MAX_A11Y_ELEMENTS = 10_000
 _MAX_A11Y_VISITS = _MAX_A11Y_ELEMENTS * 4
+_A11Y_CHILD_KEYS: tuple[str, ...] = ("children", "elements", "subviews")
 
 VALID_SWEEP_AXES: frozenset[str] = frozenset({"posture", "appearance", "dynamic_type", "locale"})
 
@@ -253,6 +253,7 @@ class SweepPlan:
     platform: str = "ios"
     preset: str = "iphone-18-pro"
     runtime: str | None = None
+    runtime_override: str | None = None
     postures: tuple[str, ...] = ("default",)
     appearances: tuple[str, ...] = ("light",)
     dynamic_types: tuple[str, ...] = ("L",)
@@ -308,6 +309,16 @@ class SweepPlan:
             ):
                 raise FabricError(f"Invalid SweepPlan.runtime {self.runtime!r}")
             clean_runtime = self.runtime.strip()
+        clean_runtime_override: str | None = None
+        if self.runtime_override is not None:
+            if (
+                not isinstance(self.runtime_override, str)
+                or not self.runtime_override.strip()
+                or has_control_chars(self.runtime_override)
+                or has_surrogates(self.runtime_override)
+            ):
+                raise FabricError(f"Invalid SweepPlan.runtime_override {self.runtime_override!r}")
+            clean_runtime_override = self.runtime_override.strip()
         if not self.postures:
             raise FabricError("SweepPlan.postures must not be empty")
         clean_postures = _dedupe_tuple(tuple(validate_ui_posture(p) for p in self.postures))
@@ -464,6 +475,7 @@ class SweepPlan:
         object.__setattr__(self, "platform", clean_plat)
         object.__setattr__(self, "preset", clean_preset)
         object.__setattr__(self, "runtime", clean_runtime)
+        object.__setattr__(self, "runtime_override", clean_runtime_override)
         object.__setattr__(self, "postures", clean_postures)
         object.__setattr__(self, "appearances", clean_appearances)
         object.__setattr__(self, "dynamic_types", clean_dts)
@@ -670,6 +682,7 @@ def sweep_plan_from_spec(
     default_platform: str | None = None,
     default_preset: str | None = None,
     default_runtime: str | None = None,
+    runtime_override: str | None = None,
     postures: tuple[str, ...] | None = None,
     appearances: tuple[str, ...] | None = None,
     dynamic_types: tuple[str, ...] | None = None,
@@ -699,7 +712,12 @@ def sweep_plan_from_spec(
     spec_toml_text: str | None = None,
     timeout_seconds: float = DEFAULT_SWEEP_TIMEOUT_SECONDS,
 ) -> SweepPlan:
-    """Build a :class:`SweepPlan` from a ``[sweeps.<name>]`` table with optional CLI overrides."""
+    """Build a :class:`SweepPlan` from a ``[sweeps.<name>]`` table with optional CLI overrides.
+
+    ``default_platform``, ``default_preset``, and ``default_runtime`` provide fallback values
+    for devices not declared under ``[devices.<name>]`` in ``spec``. When ``runtime_override``
+    is provided, it overrides the runtime for both spec-declared and undeclared devices.
+    """
     if not isinstance(spec, SimboxProjectSpec):
         raise FabricError(f"spec must be a SimboxProjectSpec, got {type(spec).__name__}")
     if not spec.sweeps:
@@ -745,9 +763,13 @@ def sweep_plan_from_spec(
         else (first_dev.preset if first_dev is not None else "iphone-18-pro")
     )
     effective_runtime = (
-        default_runtime
-        if default_runtime is not None
-        else (first_dev.runtime if first_dev is not None else None)
+        runtime_override
+        if runtime_override is not None
+        else (
+            default_runtime
+            if default_runtime is not None
+            else (first_dev.runtime if first_dev is not None else None)
+        )
     )
 
     declared_axes: set[str] = set(_toml_declared_sweep_axes(spec_toml_text, axis_spec.name))
@@ -774,6 +796,7 @@ def sweep_plan_from_spec(
         platform=effective_platform,
         preset=effective_preset,
         runtime=effective_runtime,
+        runtime_override=runtime_override,
         postures=axis_spec.postures if postures is None else postures,
         appearances=axis_spec.appearances if appearances is None else appearances,
         dynamic_types=axis_spec.dynamic_types if dynamic_types is None else dynamic_types,
@@ -869,7 +892,13 @@ def expand_sweep_matrix(
         dspec = device_specs.get(dev_name)
         platform = dspec.platform if dspec is not None else plan.platform
         preset = dspec.preset if dspec is not None else plan.preset
-        runtime = dspec.runtime if dspec is not None else plan.runtime
+        runtime: str | None
+        if plan.runtime_override is not None:
+            runtime = plan.runtime_override
+        elif dspec is not None:
+            runtime = dspec.runtime
+        else:
+            runtime = plan.runtime
         preferred_backend = dspec.backend if dspec is not None else None
         for posture in postures:
             for appearance in appearances:
@@ -924,42 +953,60 @@ def _normalize_role(raw_role: Any) -> str:
     return re.sub(r"[^a-z0-9]+", "", lower)
 
 
-def _as_float(value: Any, default: float = 0.0) -> float:
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return float(value)
-    return default
+def _as_finite_float(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        parsed = float(value)
+    except OverflowError:
+        return None
+    if not math.isfinite(parsed):
+        return None
+    return parsed
 
 
-def _extract_frame(raw: Mapping[str, Any]) -> dict[str, float] | None:
+def _extract_frame(
+    raw: Mapping[str, Any], *, scale: float | None = None
+) -> dict[str, float] | None:
+    coords: dict[str, float] | None = None
     frame_obj = raw.get("frame")
     if isinstance(frame_obj, Mapping):
-        coords: dict[str, float] = {}
+        parsed_coords: dict[str, float] = {}
         for k in ("x", "y", "width", "height"):
-            v = frame_obj.get(k)
-            if isinstance(v, (int, float)) and not isinstance(v, bool):
-                coords[k] = float(v)
-        if "width" in coords and "height" in coords:
-            coords.setdefault("x", 0.0)
-            coords.setdefault("y", 0.0)
-            return coords
-    if (
-        isinstance(raw.get("width"), (int, float))
-        and not isinstance(raw.get("width"), bool)
-        and isinstance(raw.get("height"), (int, float))
-        and not isinstance(raw.get("height"), bool)
-    ):
-        return {
-            "x": _as_float(raw.get("x", 0.0)),
-            "y": _as_float(raw.get("y", 0.0)),
-            "width": float(raw["width"]),
-            "height": float(raw["height"]),
-        }
-    return None
+            parsed = _as_finite_float(frame_obj.get(k))
+            if parsed is not None:
+                parsed_coords[k] = parsed
+        if "width" in parsed_coords and "height" in parsed_coords:
+            parsed_coords.setdefault("x", 0.0)
+            parsed_coords.setdefault("y", 0.0)
+            coords = parsed_coords
+    if coords is None:
+        w = _as_finite_float(raw.get("width"))
+        h = _as_finite_float(raw.get("height"))
+        if w is not None and h is not None:
+            x = _as_finite_float(raw.get("x", 0.0))
+            y = _as_finite_float(raw.get("y", 0.0))
+            coords = {
+                "x": 0.0 if x is None else x,
+                "y": 0.0 if y is None else y,
+                "width": w,
+                "height": h,
+            }
+    if coords is None:
+        return None
+    if scale is not None:
+        scaled = {k: v / scale for k, v in coords.items()}
+        if not all(math.isfinite(v) for v in scaled.values()):
+            return None
+        return scaled
+    return coords
 
 
 def _flatten_a11y_elements(raw_tree: Any) -> tuple[list[dict[str, Any]], bool]:
     """Flatten either a list of elements or a nested UI tree with strict depth/count caps.
 
+    Strips nested child container links (``children``, ``elements``, ``subviews``) from every
+    emitted element dict so re-loading and flattening a saved baseline visits each element once.
     Returns ``(elements, truncated)`` where ``truncated`` is ``True`` only when the tree
     contains strictly more than ``_MAX_A11Y_ELEMENTS`` elements (or exceeds the node visit cap).
     """
@@ -987,8 +1034,8 @@ def _flatten_a11y_elements(raw_tree: Any) -> tuple[list[dict[str, Any]], bool]:
                 if len(out) >= _MAX_A11Y_ELEMENTS:
                     truncated = True
                     return
-                out.append(dict(node))
-            for child_key in ("children", "elements", "subviews"):
+                out.append({k: v for k, v in node.items() if k not in _A11Y_CHILD_KEYS})
+            for child_key in _A11Y_CHILD_KEYS:
                 children = node.get(child_key)
                 if isinstance(children, Sequence) and not isinstance(children, (str, bytes)):
                     for child in children:
@@ -1035,8 +1082,17 @@ def audit_accessibility_tree(
     baseline_elements: Any = None,
     min_touch_target_pt: float = DEFAULT_TOUCH_TARGET_MIN_PT,
     viewport: tuple[float, float] | None = None,
+    frame_units: str = "points",
+    pixel_scale: float | None = None,
 ) -> A11yAuditReport:
-    """Audit a captured accessibility tree for labels, touch targets, clipping, and regressions."""
+    """Audit a captured accessibility tree for labels, touch targets, clipping, and regressions.
+
+    When ``frame_units == "pixels"`` and ``pixel_scale`` is given, element frames are normalized
+    into points (divided by ``pixel_scale``) before comparing against a point-space ``viewport``
+    and ``min_touch_target_pt``. When ``frame_units == "pixels"`` and ``pixel_scale`` is ``None``,
+    frames and ``viewport`` are compared in raw pixels and the point-based touch-target size check
+    is skipped with a warning. When ``frame_units == "points"`` (default), frames remain unscaled.
+    """
     min_pt = validate_finite_float(
         min_touch_target_pt,
         label="min_touch_target_pt",
@@ -1044,6 +1100,27 @@ def audit_accessibility_tree(
         maximum=512.0,
         error_cls=FabricError,
     )
+    if not isinstance(frame_units, str) or frame_units.strip().lower() not in ("points", "pixels"):
+        raise FabricError(f"Invalid frame_units {frame_units!r}; expected 'points' or 'pixels'")
+    clean_units = frame_units.strip().lower()
+    clean_scale: float | None = None
+    if pixel_scale is not None:
+        clean_scale = validate_finite_float(
+            pixel_scale,
+            label="pixel_scale",
+            minimum=1e-6,
+            error_cls=FabricError,
+        )
+    frame_scale = clean_scale if clean_units == "pixels" else None
+    check_touch_targets = not (clean_units == "pixels" and clean_scale is None)
+    audit_warnings: list[str] = []
+    if not check_touch_targets:
+        audit_warnings.append(
+            sanitize_warning(
+                f"Skipped minimum touch-target size check ({min_pt:.1f} pt): "
+                "accessibility frames are reported in pixels without a pixel scale."
+            )
+        )
     vp: tuple[float, float] | None = None
     if viewport is not None:
         vw = validate_finite_float(
@@ -1082,7 +1159,7 @@ def audit_accessibility_tree(
         norm_role = _normalize_role(role_str)
         label = _element_label(elem)
         elem_id = _element_identifier(elem)
-        frame = _extract_frame(elem)
+        frame = _extract_frame(elem, scale=frame_scale)
 
         if hidden:
             continue
@@ -1154,7 +1231,7 @@ def audit_accessibility_tree(
                                 ),
                             )
                         )
-                if w < min_pt or h < min_pt:
+                if check_touch_targets and (w < min_pt or h < min_pt):
                     violations.append(
                         A11yViolation(
                             kind="small_touch_target",
@@ -1245,6 +1322,7 @@ def audit_accessibility_tree(
         interactive_count=interactive_count,
         violations=tuple(violations),
         missing_baseline_labels=tuple(missing_baseline),
+        warnings=tuple(audit_warnings),
         detail=detail,
     )
 
@@ -1312,7 +1390,7 @@ def _extract_viewport_points(data: Mapping[str, Any]) -> tuple[float, float] | N
 def _extract_pixel_scale(data: Mapping[str, Any]) -> float | None:
     for key in ("scale", "pixel_scale"):
         scale = _parse_positive_finite_float(data.get(key))
-        if scale is not None:
+        if scale is not None and scale >= 1e-6:
             return scale
     return None
 
@@ -1337,25 +1415,51 @@ def _resolve_a11y_viewport(
     shot_dims: tuple[int, int],
     shot_data: Mapping[str, Any],
     a11y_data: Mapping[str, Any],
-) -> tuple[float, float] | None:
-    """Resolve point-space viewport dimensions for accessibility clipping checks."""
-    for source in (a11y_data, shot_data):
-        vp = _extract_viewport_points(source)
-        if vp is not None:
-            return vp
+) -> tuple[tuple[float, float] | None, str, float | None]:
+    """Resolve ``(viewport, frame_units, pixel_scale)`` in one consistent coordinate space.
 
+    - ``frame_units == "pixels"`` with explicit ``scale``/``pixel_scale``: normalize both frames
+      and PNG viewport into points via ``scale``.
+    - ``frame_units == "pixels"`` without ``scale``: compare frames against raw PNG pixel
+      dimensions and leave ``pixel_scale=None`` so point-based touch-target checks are skipped.
+    - Default (``"points"``): keep frames unscaled in points and resolve the point-space viewport
+      from ``viewport_points``, ``scale``/``pixel_scale``, or an exact preset resolution match.
+    """
     shot_w, shot_h = shot_dims
-    for source in (a11y_data, shot_data):
-        scale = _extract_pixel_scale(source)
-        if scale is not None:
-            vw = shot_w / scale
-            vh = shot_h / scale
-            if math.isfinite(vw) and math.isfinite(vh) and vw >= 1.0 and vh >= 1.0:
-                return (vw, vh)
-
     raw_units = a11y_data.get("frame_units")
-    if isinstance(raw_units, str) and raw_units.strip().lower() == "pixels":
-        return (float(shot_w), float(shot_h))
+    is_pixel_frames = isinstance(raw_units, str) and raw_units.strip().lower() == "pixels"
+
+    explicit_scale: float | None = None
+    for source in (a11y_data, shot_data):
+        explicit_scale = _extract_pixel_scale(source)
+        if explicit_scale is not None:
+            break
+
+    explicit_vp_points: tuple[float, float] | None = None
+    for source in (a11y_data, shot_data):
+        explicit_vp_points = _extract_viewport_points(source)
+        if explicit_vp_points is not None:
+            break
+
+    if is_pixel_frames:
+        if explicit_scale is not None:
+            if explicit_vp_points is not None:
+                return (explicit_vp_points, "pixels", explicit_scale)
+            vw = shot_w / explicit_scale
+            vh = shot_h / explicit_scale
+            if math.isfinite(vw) and math.isfinite(vh) and vw >= 1.0 and vh >= 1.0:
+                return ((vw, vh), "pixels", explicit_scale)
+            return (None, "pixels", explicit_scale)
+        return ((float(shot_w), float(shot_h)), "pixels", None)
+
+    if explicit_vp_points is not None:
+        return (explicit_vp_points, "points", None)
+
+    if explicit_scale is not None:
+        vw = shot_w / explicit_scale
+        vh = shot_h / explicit_scale
+        if math.isfinite(vw) and math.isfinite(vh) and vw >= 1.0 and vh >= 1.0:
+            return ((vw, vh), "points", None)
 
     preset = resolve_native_device_preset(cell.preset)
     if preset is not None and preset.scale >= 1:
@@ -1363,9 +1467,9 @@ def _resolve_a11y_viewport(
         if preset_dims is not None and (
             shot_dims == preset_dims or shot_dims == (preset_dims[1], preset_dims[0])
         ):
-            return (shot_w / float(preset.scale), shot_h / float(preset.scale))
+            return ((shot_w / float(preset.scale), shot_h / float(preset.scale)), "points", None)
 
-    return None
+    return (None, "points", None)
 
 
 def _extract_optional_memory_mb(data: Mapping[str, Any]) -> float | None:
@@ -1581,7 +1685,7 @@ def _evaluate_cell_accessibility(
                 else parsed_base
             )
 
-    viewport = _resolve_a11y_viewport(
+    viewport, frame_units, pixel_scale = _resolve_a11y_viewport(
         cell=cell,
         shot_dims=shot_dims,
         shot_data=shot_data,
@@ -1592,7 +1696,12 @@ def _evaluate_cell_accessibility(
         baseline_elements=a11y_base_elements,
         min_touch_target_pt=plan.min_touch_target_pt,
         viewport=viewport,
+        frame_units=frame_units,
+        pixel_scale=pixel_scale,
     )
+    for warn in report.warnings:
+        if warn not in cell_warnings:
+            cell_warnings.append(warn)
     if not report.passed:
         return (report, report.detail, None)
 
@@ -1602,6 +1711,73 @@ def _evaluate_cell_accessibility(
         if not truncated:
             pending_baseline = (a11y_base_file, flat_elements)
     return (report, None, pending_baseline)
+
+
+def _publish_staged_baselines(
+    *,
+    plan: SweepPlan,
+    cell: SweepCell,
+    pending_visual_baseline: tuple[Path, bytes] | None,
+    pending_a11y_baseline: tuple[Path, list[dict[str, Any]]] | None,
+    log_lines: list[str],
+) -> tuple[bool, bool, str | None]:
+    """Validate and atomically publish staged baselines.
+
+    Returns ``(visual_written, a11y_written, error_message)`` so partial write failures preserve
+    accurate baseline write accounting without escaping per-cell execution.
+    """
+    encoded_a11y: bytes | None = None
+    try:
+        if pending_visual_baseline is not None:
+            _validate_target_file_not_symlink(pending_visual_baseline[0], "baseline screenshot")
+        if pending_a11y_baseline is not None:
+            _validate_target_file_not_symlink(pending_a11y_baseline[0], "accessibility baseline")
+            # Serialize and enforce the exact read byte cap BEFORE mutating any baseline.
+            try:
+                serialized_a11y = (
+                    json.dumps(
+                        {"elements": pending_a11y_baseline[1]},
+                        indent=2,
+                        sort_keys=True,
+                        allow_nan=False,
+                    )
+                    + "\n"
+                )
+                encoded_a11y = serialized_a11y.encode("utf-8")
+            except (TypeError, ValueError, UnicodeEncodeError) as exc:
+                raise FabricError(
+                    f"Accessibility baseline for {cell.cell_id!r} is not JSON-serializable: {exc}"
+                ) from exc
+            if len(encoded_a11y) > MAX_A11Y_BASELINE_BYTES:
+                raise FabricError(
+                    f"Accessibility baseline for {cell.cell_id!r} exceeds maximum size "
+                    f"of {MAX_A11Y_BASELINE_BYTES} bytes ({len(encoded_a11y)} bytes)."
+                )
+    except (SimboxError, OSError, ValueError) as exc:
+        return (False, False, _err_text(exc))
+
+    visual_written = False
+    a11y_written = False
+    try:
+        if pending_visual_baseline is not None and plan.baselines_dir is not None:
+            vis_file, vis_bytes = pending_visual_baseline
+            plan.baselines_dir.mkdir(parents=True, exist_ok=True)
+            atomic_write_bytes(vis_file, vis_bytes)
+            visual_written = True
+            log_lines.append(f"updated visual baseline {vis_file}")
+        if (
+            pending_a11y_baseline is not None
+            and plan.a11y_baselines_dir is not None
+            and encoded_a11y is not None
+        ):
+            a11y_file, _ = pending_a11y_baseline
+            plan.a11y_baselines_dir.mkdir(parents=True, exist_ok=True)
+            atomic_write_bytes(a11y_file, encoded_a11y)
+            a11y_written = True
+            log_lines.append(f"updated accessibility baseline {a11y_file}")
+    except (SimboxError, OSError, ValueError) as exc:
+        return (visual_written, a11y_written, _err_text(exc))
+    return (visual_written, a11y_written, None)
 
 
 def _execute_sweep_cell(
@@ -1676,13 +1852,20 @@ def _execute_sweep_cell(
             cell_warnings.append(warn_msg)
             log_lines.append(warn_msg)
 
-    if axis_failed or (
-        unsupported_axes
-        and (plan.strict_axes or (plan.update_baselines and not plan.allow_degraded_baselines))
-    ):
+    has_baseline_workflow = plan.baselines_dir is not None or plan.a11y_baselines_dir is not None
+    degraded_baseline_blocked = (
+        bool(unsupported_axes)
+        and (plan.update_baselines or has_baseline_workflow)
+        and not plan.allow_degraded_baselines
+    )
+    if axis_failed or (unsupported_axes and plan.strict_axes) or degraded_baseline_blocked:
         if axis_failed:
             detail_msg = sanitize_detail(axis_err)
-        elif plan.update_baselines and not plan.allow_degraded_baselines:
+        elif plan.strict_axes:
+            detail_msg = sanitize_detail(
+                f"Strict mode rejected unsupported UI axes: {', '.join(unsupported_axes)}"
+            )
+        elif plan.update_baselines:
             detail_msg = sanitize_detail(
                 "Refusing to publish baseline with unapplied UI axes: "
                 + ", ".join(unsupported_axes)
@@ -1690,7 +1873,9 @@ def _execute_sweep_cell(
             )
         else:
             detail_msg = sanitize_detail(
-                f"Strict mode rejected unsupported UI axes: {', '.join(unsupported_axes)}"
+                "Refusing to verify baseline with unapplied UI axes: "
+                + ", ".join(unsupported_axes)
+                + " (pass --allow-degraded-baselines to override)"
             )
         log_lines.append(detail_msg)
         logs_by_cell_id[cell.cell_id] = "\n".join(log_lines)
@@ -1909,35 +2094,18 @@ def _execute_sweep_cell(
     visual_baseline_written = False
     a11y_baseline_written = False
     if cell_ok and plan.update_baselines:
-        if pending_visual_baseline is not None:
-            _validate_target_file_not_symlink(pending_visual_baseline[0], "baseline screenshot")
-        if pending_a11y_baseline is not None:
-            _validate_target_file_not_symlink(pending_a11y_baseline[0], "accessibility baseline")
-            # Validate JSON serializability before mutating any baseline on disk.
-            try:
-                json.dumps(
-                    {"elements": pending_a11y_baseline[1]},
-                    indent=2,
-                    sort_keys=True,
-                    allow_nan=False,
-                )
-            except (TypeError, ValueError) as exc:
-                raise FabricError(
-                    f"Accessibility baseline for {cell.cell_id!r} is not JSON-serializable: {exc}"
-                ) from exc
-        if pending_visual_baseline is not None and plan.baselines_dir is not None:
-            vis_file, vis_bytes = pending_visual_baseline
-            plan.baselines_dir.mkdir(parents=True, exist_ok=True)
-            atomic_write_bytes(vis_file, vis_bytes)
-            visual_baseline_written = True
-            log_lines.append(f"updated visual baseline {vis_file}")
-        if pending_a11y_baseline is not None and plan.a11y_baselines_dir is not None:
-            a11y_file, a11y_flat = pending_a11y_baseline
-            plan.a11y_baselines_dir.mkdir(parents=True, exist_ok=True)
-            atomic_write_json(a11y_file, {"elements": a11y_flat})
-            a11y_baseline_written = True
-            log_lines.append(f"updated accessibility baseline {a11y_file}")
-        if visual_baseline_written or a11y_baseline_written:
+        visual_baseline_written, a11y_baseline_written, publish_err = _publish_staged_baselines(
+            plan=plan,
+            cell=cell,
+            pending_visual_baseline=pending_visual_baseline,
+            pending_a11y_baseline=pending_a11y_baseline,
+            log_lines=log_lines,
+        )
+        if publish_err is not None:
+            cell_ok = False
+            cell_status = "failed"
+            reasons.append(publish_err)
+        elif visual_baseline_written or a11y_baseline_written:
             cell_status = "baseline_updated"
 
     if cell_ok and unsupported_axes and cell_status == "passed":

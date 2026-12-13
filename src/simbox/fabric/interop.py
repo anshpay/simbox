@@ -12,6 +12,7 @@ import re
 import secrets
 import shutil
 import socket
+import tempfile
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -19,7 +20,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from simbox.core.fs import atomic_write_json, read_bounded_regular_bytes
+from simbox.core.fs import atomic_write_json, read_bounded_regular_bytes, remove_path_force
 from simbox.core.subproc import run_argv
 from simbox.core.validate import (
     has_control_chars,
@@ -61,7 +62,11 @@ from simbox.fabric.runner import (
     enforce_mandatory_policy,
     validate_executor_binding,
 )
-from simbox.native import resolve_swift_binary
+from simbox.native import (
+    NATIVE_DEVICE_PRESETS,
+    resolve_native_device_preset,
+    resolve_swift_binary,
+)
 from simbox.paths import SimboxPaths
 from simbox.turbo.dev import probe_xctest_platform
 
@@ -69,6 +74,7 @@ MAX_MAESTRO_FLOW_BYTES = 512 * 1024  # 512 KiB
 MAX_MAESTRO_STEPS = 256
 MAX_MAESTRO_RUNFLOW_DEPTH = 8
 MAX_MAESTRO_RUNFLOW_FILES = 32
+MAX_MAESTRO_RUNFLOW_VISITS = 512
 DEFAULT_WAIT_ANIMATION_MS = 5000
 MAX_WAIT_ANIMATION_SECONDS = 60.0
 MAX_XTOOL_CONFIG_BYTES = 256 * 1024  # 256 KiB
@@ -124,7 +130,26 @@ _MAESTRO_SCRIPT_COMMANDS: frozenset[str] = frozenset({"runScript", "evalScript"}
 _EXTERNAL_MAESTRO_UNSUPPORTED_BACKENDS: frozenset[BackendKind] = frozenset(
     {BackendKind.LINUX_X86SIM, BackendKind.LINUX_KVM_VM}
 )
-_SUPPORTED_A11Y_SELECTOR_KEYS: frozenset[str] = frozenset({"text", "id", "label"})
+_SUPPORTED_A11Y_SELECTOR_KEYS: frozenset[str] = frozenset({"text", "id", "label", "title"})
+_A11Y_ID_FIELDS: tuple[str, ...] = (
+    "id",
+    "identifier",
+    "accessibilityIdentifier",
+    "axIdentifier",
+    "resource-id",
+)
+_A11Y_TEXT_FIELDS: tuple[str, ...] = (
+    "text",
+    "label",
+    "accessibilityLabel",
+    "title",
+    "value",
+    "name",
+)
+_A11Y_ALL_FIELDS: tuple[str, ...] = (*_A11Y_TEXT_FIELDS, *_A11Y_ID_FIELDS)
+_CALLSTACK_APPLE_PLATFORMS: frozenset[str] = frozenset(
+    {"ios", "ipados", "watchos", "tvos", "visionos", "xros"}
+)
 
 VALID_XTOOL_SUBCOMMANDS: frozenset[str] = frozenset(
     {"dev", "build", "test", "setup", "sdk", "version", "release", "sign", "deploy"}
@@ -154,6 +179,17 @@ _SIMLOCK_SUBCMD_RELEASE_RE = re.compile(r"(?m)^[ \t]*(?:simlock[ \t]+)?release(?
 _SIMLOCK_TEXT_LEASE_ID_RE = re.compile(
     r"(?i)\blease[ _-]?id[ \t]*[:=][ \t]*([A-Za-z0-9][A-Za-z0-9._-]{3,63})\b"
 )
+_SIMLOCK_TEXT_EXPIRES_RE = re.compile(
+    r"(?i)\b(?:expires[ _-]?at|deadline|expiration)[ \t]*[:=][ \t]*([^\s,;]+)"
+)
+_SIMLOCK_TEXT_TTL_MS_RE = re.compile(
+    r"(?i)\b(?:ttl|duration)[ _-]?ms[ \t]*[:=][ \t]*([0-9]+(?:\.[0-9]+)?)\b"
+)
+_SIMLOCK_TEXT_TTL_RE = re.compile(
+    r"(?i)\b(?:ttl(?:[ _-]?seconds)?|duration(?:[ _-]?seconds)?)[ \t]*[:=][ \t]*"
+    r"([0-9]+(?:\.[0-9]+)?(?:ms|[smh])?)\b"
+)
+_DURATION_TOKEN_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)[ \t]*(ms|s|m|h)?\Z", re.IGNORECASE)
 
 
 def _probe_tool_version(binary_path: str, *, args: Sequence[str] = ("--version",)) -> str | None:
@@ -517,9 +553,195 @@ class _ExternalSimlockProbe:
     supports_json: bool = False
     supports_timeout: bool = False
     supports_ttl: bool = False
+    supports_duration: bool = False
     supports_detach: bool = False
     supports_device: bool = False
+    supports_platform: bool = False
     warning: str | None = None
+
+
+@dataclass(frozen=True)
+class _ExternalSimlockLeaseInfo:
+    """Parsed lease ID and optional granted deadline/TTL from external ``simlock lease``."""
+
+    lease_id: str
+    expires_at: datetime | None = None
+    ttl_seconds: float | None = None
+
+
+def _normalize_callstack_platform(raw_platform: object, label: str = "platform") -> str:
+    if not isinstance(raw_platform, str) or not raw_platform.strip():
+        raise FabricError(
+            f"Invalid Callstack simlock {label} {raw_platform!r}",
+            hint="Use 'ios' or 'android' (or pass --builtin for arbitrary resource slugs).",
+        )
+    norm = raw_platform.strip().lower()
+    if norm in _CALLSTACK_APPLE_PLATFORMS:
+        return "ios"
+    if norm == "android":
+        return "android"
+    raise FabricError(
+        f"Unsupported Callstack simlock {label} {raw_platform!r}; expected 'ios' or 'android'",
+        hint="Pass --platform ios/android or use --builtin for arbitrary resource slugs.",
+    )
+
+
+def _validate_callstack_device_model(raw_model: object, label: str = "device_model") -> str:
+    if not isinstance(raw_model, str):
+        raise FabricError(f"{label} must be a string, got {type(raw_model).__name__}")
+    cleaned = _validate_safe_arg(raw_model, label, max_len=128)
+    if not cleaned.strip() or cleaned != cleaned.strip():
+        raise FabricError(f"{label} must not be empty or have leading/trailing whitespace")
+    if cleaned.startswith("-") or "/" in cleaned or "\\" in cleaned or ".." in cleaned:
+        raise FabricError(f"Invalid Callstack simlock {label} {raw_model!r}")
+    return cleaned
+
+
+def _parse_explicit_callstack_resource(resource: str) -> tuple[str, str] | None:
+    if ":" not in resource:
+        return None
+    prefix, raw_model = resource.split(":", 1)
+    plat_key = prefix.strip().lower()
+    if plat_key not in _CALLSTACK_APPLE_PLATFORMS and plat_key != "android":
+        return None
+    plat = _normalize_callstack_platform(plat_key, label="resource platform")
+    model = _validate_callstack_device_model(raw_model, label="resource device model")
+    return plat, model
+
+
+def _validate_simlock_resource(resource: object) -> tuple[str, bool]:
+    """Validate a simlock resource string, returning ``(clean_resource, is_slug)``."""
+    if not isinstance(resource, str) or not resource:
+        raise FabricError("resource must be a non-empty string")
+    if "\x00" in resource or has_control_chars(resource) or has_surrogates(resource):
+        raise FabricError("resource contains disallowed control or surrogate characters")
+    if resource != resource.strip() or resource.startswith("-"):
+        raise FabricError(f"Invalid resource {resource!r}")
+    try:
+        return validate_fabric_slug(resource, "resource"), True
+    except FabricError:
+        if _parse_explicit_callstack_resource(resource) is not None:
+            return resource, False
+        raise
+
+
+def _resolve_callstack_simlock_target(
+    resource: str,
+    *,
+    platform: str | None = None,
+    device_model: str | None = None,
+) -> tuple[str, str]:
+    """Map a Simbox resource/preset or explicit target into Callstack ``(platform, device)``."""
+    explicit_plat = _normalize_callstack_platform(platform) if platform is not None else None
+    explicit_model = (
+        _validate_callstack_device_model(device_model) if device_model is not None else None
+    )
+
+    parsed_explicit = _parse_explicit_callstack_resource(resource)
+    if parsed_explicit is not None:
+        res_plat, res_model = parsed_explicit
+        if explicit_plat is not None and explicit_plat != res_plat:
+            raise FabricError(
+                f"Conflicting Callstack simlock platforms: resource specifies {res_plat!r}, "
+                f"but platform={explicit_plat!r}"
+            )
+        if explicit_model is not None and explicit_model != res_model:
+            raise FabricError(
+                f"Conflicting Callstack simlock device models: resource specifies {res_model!r}, "
+                f"but device_model={explicit_model!r}"
+            )
+        return res_plat, res_model
+
+    if explicit_plat is not None and explicit_model is not None:
+        return explicit_plat, explicit_model
+
+    preset = resolve_native_device_preset(resource)
+    if preset is None:
+        norm_lower = resource.strip().lower()
+        for cand in NATIVE_DEVICE_PRESETS:
+            if cand.model.lower() == norm_lower:
+                preset = cand
+                break
+    if preset is not None:
+        preset_plat = _normalize_callstack_platform(preset.platform)
+        if explicit_plat is not None and explicit_plat != preset_plat:
+            raise FabricError(
+                f"Preset {resource!r} targets {preset_plat!r}, conflicting with "
+                f"platform={explicit_plat!r}"
+            )
+        return preset_plat, (explicit_model if explicit_model is not None else preset.model)
+
+    raise FabricError(
+        f"Cannot map simlock resource {resource!r} to a Callstack simlock platform and exact "
+        "device model name",
+        hint=(
+            "Pass --builtin for arbitrary resource slugs, use a known device preset "
+            "(e.g. 'iphone-18-pro'), use '<ios|android>:<Model Name>', or pass explicit "
+            "--platform and --device-model."
+        ),
+    )
+
+
+def _format_simlock_duration(seconds: int | float) -> str:
+    """Format a positive duration with explicit Callstack unit suffix (``s`` or ``ms``)."""
+    ms = max(1, round(float(seconds) * 1000.0))
+    if ms >= 1000 and ms % 1000 == 0:
+        return f"{ms // 1000}s"
+    return f"{ms}ms"
+
+
+def _parse_simlock_duration_value(raw: Any, *, default_unit: str = "s") -> float | None:
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        try:
+            num = float(raw)
+        except OverflowError:
+            return None
+        if not math.isfinite(num) or num <= 0.0:
+            return None
+        return num / 1000.0 if default_unit == "ms" else num
+    if isinstance(raw, str):
+        match = _DURATION_TOKEN_RE.match(raw.strip())
+        if match is None:
+            return None
+        try:
+            num = float(match.group(1))
+        except (OverflowError, ValueError):
+            return None
+        if not math.isfinite(num) or num <= 0.0:
+            return None
+        unit = (match.group(2) or default_unit).lower()
+        if unit == "ms":
+            return num / 1000.0
+        if unit == "s":
+            return num
+        if unit == "m":
+            return num * 60.0
+        if unit == "h":
+            return num * 3600.0
+    return None
+
+
+def _parse_simlock_deadline_value(raw: Any) -> datetime | None:
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, str):
+        return _parse_iso_utc(raw.strip())
+    if isinstance(raw, (int, float)):
+        try:
+            num = float(raw)
+        except OverflowError:
+            return None
+        if not math.isfinite(num) or num <= 0.0:
+            return None
+        if num >= 1e11:
+            num /= 1000.0
+        try:
+            return datetime.fromtimestamp(num, tz=UTC)
+        except (OverflowError, OSError, ValueError):
+            return None
+    return None
 
 
 def _probe_external_simlock_cli(
@@ -572,7 +794,15 @@ def _probe_external_simlock_cli(
         )
     flag_text = help_text
     if not any(
-        tok in flag_text for tok in ("--json", "--timeout", "--ttl", "--detach", "--device")
+        tok in flag_text
+        for tok in (
+            "--timeout",
+            "--ttl",
+            "--duration",
+            "--detach",
+            "--device",
+            "--platform",
+        )
     ):
         with contextlib.suppress(SimboxError, OSError):
             lease_help = run_argv(
@@ -592,13 +822,52 @@ def _probe_external_simlock_cli(
         supports_json="--json" in flag_text,
         supports_timeout="--timeout" in flag_text,
         supports_ttl="--ttl" in flag_text,
+        supports_duration="--duration" in flag_text,
         supports_detach="--detach" in flag_text,
         supports_device="--device" in flag_text,
+        supports_platform="--platform" in flag_text,
     )
 
 
-def _extract_external_simlock_lease_id(stdout: str) -> str | None:
-    """Extract a validated lease ID from external ``simlock lease`` JSON or text output."""
+def _extract_lease_metadata_from_mapping(
+    sources: Sequence[Mapping[str, Any]],
+) -> tuple[datetime | None, float | None]:
+    expires_at: datetime | None = None
+    ttl_seconds: float | None = None
+    for src in sources:
+        if expires_at is None:
+            for exp_key in ("expiresAt", "expires_at", "deadline", "expiration", "expires"):
+                if exp_key in src:
+                    parsed_exp = _parse_simlock_deadline_value(src[exp_key])
+                    if parsed_exp is not None:
+                        expires_at = parsed_exp
+                        break
+        if ttl_seconds is None:
+            for ms_key in ("ttlMs", "ttl_ms", "durationMs", "duration_ms"):
+                if ms_key in src:
+                    parsed_ttl = _parse_simlock_duration_value(src[ms_key], default_unit="ms")
+                    if parsed_ttl is not None:
+                        ttl_seconds = parsed_ttl
+                        break
+        if ttl_seconds is None:
+            for sec_key in (
+                "ttlSeconds",
+                "ttl_seconds",
+                "durationSeconds",
+                "duration_seconds",
+                "ttl",
+                "duration",
+            ):
+                if sec_key in src:
+                    parsed_ttl = _parse_simlock_duration_value(src[sec_key], default_unit="s")
+                    if parsed_ttl is not None:
+                        ttl_seconds = parsed_ttl
+                        break
+    return expires_at, ttl_seconds
+
+
+def _parse_external_simlock_lease_output(stdout: str) -> _ExternalSimlockLeaseInfo | None:
+    """Extract lease ID and optional granted deadline/TTL from external ``simlock lease`` output."""
     text = stdout.strip()
     if not text:
         return None
@@ -612,26 +881,60 @@ def _extract_external_simlock_lease_id(stdout: str) -> str | None:
         with contextlib.suppress(ValueError):
             parsed = strict_json_loads(blob)
             if isinstance(parsed, Mapping):
-                raw_id: Any = parsed.get("lease_id") or parsed.get("leaseId") or parsed.get("id")
-                if raw_id is None and isinstance(parsed.get("lease"), Mapping):
-                    nested_lease = parsed["lease"]
-                    raw_id = (
-                        nested_lease.get("id")
-                        or nested_lease.get("lease_id")
-                        or nested_lease.get("leaseId")
-                    )
+                nested_lease = parsed.get("lease")
+                sources: list[Mapping[str, Any]] = []
+                if isinstance(nested_lease, Mapping):
+                    sources.append(nested_lease)
+                sources.append(parsed)
+                raw_id: Any = None
+                for src in sources:
+                    raw_id = src.get("lease_id") or src.get("leaseId") or src.get("id")
+                    if isinstance(raw_id, str) and raw_id.strip():
+                        break
+                    raw_id = None
                 if isinstance(raw_id, str):
                     candidate = raw_id.strip()
                     if _LEASE_ID_RE.match(candidate):
-                        return candidate
+                        expires_at, ttl_seconds = _extract_lease_metadata_from_mapping(sources)
+                        return _ExternalSimlockLeaseInfo(
+                            lease_id=candidate,
+                            expires_at=expires_at,
+                            ttl_seconds=ttl_seconds,
+                        )
+    lease_id: str | None = None
     match = _SIMLOCK_TEXT_LEASE_ID_RE.search(text)
     if match is not None:
         candidate = match.group(1).strip()
         if _LEASE_ID_RE.match(candidate):
-            return candidate
-    if len(lines) == 1 and _LEASE_ID_RE.match(lines[0]):
-        return lines[0]
-    return None
+            lease_id = candidate
+    elif len(lines) == 1 and _LEASE_ID_RE.match(lines[0]):
+        lease_id = lines[0]
+    if lease_id is None:
+        return None
+
+    expires_at = None
+    exp_match = _SIMLOCK_TEXT_EXPIRES_RE.search(text)
+    if exp_match is not None:
+        expires_at = _parse_simlock_deadline_value(exp_match.group(1))
+    ttl_seconds = None
+    ttl_ms_match = _SIMLOCK_TEXT_TTL_MS_RE.search(text)
+    if ttl_ms_match is not None:
+        ttl_seconds = _parse_simlock_duration_value(ttl_ms_match.group(1), default_unit="ms")
+    else:
+        ttl_match = _SIMLOCK_TEXT_TTL_RE.search(text)
+        if ttl_match is not None:
+            ttl_seconds = _parse_simlock_duration_value(ttl_match.group(1), default_unit="s")
+    return _ExternalSimlockLeaseInfo(
+        lease_id=lease_id,
+        expires_at=expires_at,
+        ttl_seconds=ttl_seconds,
+    )
+
+
+def _extract_external_simlock_lease_id(stdout: str) -> str | None:
+    """Extract a validated lease ID from external ``simlock lease`` JSON or text output."""
+    parsed = _parse_external_simlock_lease_output(stdout)
+    return parsed.lease_id if parsed is not None else None
 
 
 def acquire_simlock_lease(
@@ -645,9 +948,11 @@ def acquire_simlock_lease(
     process_scoped: bool | None = None,
     owner_pid: int | None = None,
     prefer_builtin: bool = False,
+    platform: str | None = None,
+    device_model: str | None = None,
 ) -> SimlockLease:
     """Acquire an exclusive lease for ``resource`` via external ``simlock`` or built-in flock."""
-    clean_resource = validate_fabric_slug(resource, "resource")
+    clean_resource, is_slug = _validate_simlock_resource(resource)
     clean_owner = validate_fabric_slug(owner or f"pid-{os.getpid()}", "owner")
     clean_ttl = validate_int_range(
         ttl_seconds,
@@ -677,13 +982,30 @@ def acquire_simlock_lease(
     if simlock_bin is not None:
         ext_probe = _probe_external_simlock_cli(simlock_bin, timeout=clean_timeout)
         if ext_probe.supported:
-            cmd = [simlock_bin, "lease"]
-            if ext_probe.supports_device:
-                cmd.extend(["--device", clean_resource])
+            if process_scoped is True or clean_owner_pid is not None:
+                mode_label = (
+                    "Detached external Callstack simlock"
+                    if ext_probe.supports_detach
+                    else "External Callstack simlock"
+                )
+                raise FabricError(
+                    f"{mode_label} leases cannot enforce PID-scoped lifetime "
+                    "(--process-scoped / --owner-pid)",
+                    hint=(
+                        "Pass --builtin to use the built-in PID-scoped flock lease manager, "
+                        "or omit --process-scoped and --owner-pid for a TTL-only external lease."
+                    ),
+                )
+            cs_platform, cs_device = _resolve_callstack_simlock_target(
+                clean_resource, platform=platform, device_model=device_model
+            )
+            cmd = [simlock_bin, "lease", "--platform", cs_platform, "--device", cs_device]
             if ext_probe.supports_ttl:
-                cmd.extend(["--ttl", str(clean_ttl)])
+                cmd.extend(["--ttl", _format_simlock_duration(clean_ttl)])
+            elif ext_probe.supports_duration:
+                cmd.extend(["--duration", _format_simlock_duration(clean_ttl)])
             if ext_probe.supports_timeout:
-                cmd.extend(["--timeout", str(int(max(1, round(clean_timeout))))])
+                cmd.extend(["--timeout", _format_simlock_duration(clean_timeout)])
             if ext_probe.supports_detach:
                 cmd.append("--detach")
             if ext_probe.supports_json:
@@ -700,35 +1022,62 @@ def acquire_simlock_lease(
                     f"{sanitize_detail(proc.stderr or proc.stdout)}",
                     hint="Inspect active leases or release the conflicting lease before retrying.",
                 )
-            lease_id = _extract_external_simlock_lease_id(proc.stdout)
-            if lease_id is None:
+            lease_info = _parse_external_simlock_lease_output(proc.stdout)
+            if lease_info is None:
                 raise FabricError(
                     "External simlock lease succeeded without returning a valid lease ID",
                     hint="Verify the installed simlock CLI version or pass --builtin.",
                 )
             now = datetime.now(UTC)
             acquired_iso = now.isoformat().replace("+00:00", "Z")
-            expires_iso = (now + timedelta(seconds=clean_ttl)).isoformat().replace("+00:00", "Z")
+            if lease_info.expires_at is not None:
+                expires_dt = lease_info.expires_at
+                expires_iso = expires_dt.astimezone(UTC).isoformat().replace("+00:00", "Z")
+                if lease_info.ttl_seconds is not None:
+                    effective_ttl = max(1, round(lease_info.ttl_seconds))
+                else:
+                    effective_ttl = max(1, round((expires_dt - now).total_seconds()))
+            elif lease_info.ttl_seconds is not None:
+                effective_ttl = max(1, round(lease_info.ttl_seconds))
+                expires_iso = (
+                    (now + timedelta(seconds=lease_info.ttl_seconds))
+                    .isoformat()
+                    .replace("+00:00", "Z")
+                )
+            else:
+                effective_ttl = clean_ttl
+                expires_iso = (
+                    (now + timedelta(seconds=clean_ttl)).isoformat().replace("+00:00", "Z")
+                )
             return SimlockLease(
-                lease_id=lease_id,
+                lease_id=lease_info.lease_id,
                 resource=clean_resource,
                 owner=clean_owner,
                 acquired_at=acquired_iso,
                 expires_at=expires_iso,
-                ttl_seconds=clean_ttl,
+                ttl_seconds=effective_ttl,
                 backend_mode="external",
-                pid=clean_owner_pid if clean_owner_pid is not None else os.getpid(),
+                pid=None,
                 hostname=socket.gethostname(),
-                process_scoped=bool(process_scoped) if process_scoped is not None else False,
+                process_scoped=False,
                 active=True,
                 expired=False,
-                detail=f"Acquired external simlock lease {lease_id} for {clean_resource}.",
+                detail=(
+                    f"Acquired external simlock lease {lease_info.lease_id} for "
+                    f"{clean_resource} ({cs_platform}:{cs_device})."
+                ),
             )
         fallback_note = ext_probe.warning or (
             f"External simlock CLI at {simlock_bin} is unsupported; "
             "using built-in flock lease manager."
         )
         logger.warning("%s", fallback_note)
+
+    if not is_slug:
+        raise FabricError(
+            f"Built-in simlock lease resource must be a valid fabric slug, got {clean_resource!r}",
+            hint="Use a slug like 'iphone-18-pro' for local built-in leases.",
+        )
 
     leases_dir = _simlock_leases_dir(paths)
     lease_file = leases_dir / f"{clean_resource}.json"
@@ -804,51 +1153,64 @@ def release_simlock_lease(
     prefer_builtin: bool = False,
 ) -> dict[str, Any]:
     """Release an active simulator/device lease."""
-    clean_resource = validate_fabric_slug(resource, "resource")
+    clean_resource, is_slug = _validate_simlock_resource(resource)
     clean_timeout = validate_mesh_timeout(timeout_seconds, field_name="timeout_seconds")
-    if lease_id is not None and (not isinstance(lease_id, str) or not _LEASE_ID_RE.match(lease_id)):
-        raise FabricError(f"Invalid lease_id {lease_id!r}")
+    clean_lease_id: str | None = None
+    if lease_id is not None:
+        if not isinstance(lease_id, str) or not _LEASE_ID_RE.match(lease_id):
+            raise FabricError(f"Invalid lease_id {lease_id!r}")
+        clean_lease_id = lease_id
     clean_owner = validate_fabric_slug(owner, "owner") if owner is not None else None
+    if prefer_builtin and not is_slug:
+        raise FabricError(
+            f"Built-in simlock lease resource must be a valid fabric slug, got {clean_resource!r}",
+            hint="Use a slug like 'iphone-18-pro' for local built-in leases.",
+        )
 
-    leases_dir = _simlock_leases_dir(paths)
-    lease_file = leases_dir / f"{clean_resource}.json"
-    with _simlock_dir_lock(leases_dir, timeout_seconds=clean_timeout):
-        now = datetime.now(UTC)
-        existing = _read_lease_file(lease_file, now)
-        if existing is not None:
-            if not force and existing.active:
-                if lease_id is not None and existing.lease_id != lease_id:
-                    raise FabricError(
-                        f"Lease ID mismatch for {clean_resource!r}: held by {existing.lease_id!r}, "
-                        f"not {lease_id!r}",
-                        hint="Pass the matching --lease-id or use --force.",
-                    )
-                if clean_owner is not None and existing.owner != clean_owner:
-                    raise FabricError(
-                        f"Lease owner mismatch for {clean_resource!r}: held by {existing.owner!r}, "
-                        f"not {clean_owner!r}",
-                        hint="Pass the matching --owner or use --force.",
-                    )
-            lease_file.unlink(missing_ok=True)
-            return {
-                "ok": True,
-                "released": True,
-                "resource": clean_resource,
-                "lease_id": existing.lease_id,
-                "owner": existing.owner,
-                "backend_mode": "builtin",
-                "detail": (
-                    f"Released built-in simlock lease {existing.lease_id} for {clean_resource}."
-                ),
-            }
-        lease_file.unlink(missing_ok=True)
+    local_mismatch: SimlockLease | None = None
+    if is_slug:
+        leases_dir = _simlock_leases_dir(paths)
+        lease_file = leases_dir / f"{clean_resource}.json"
+        with _simlock_dir_lock(leases_dir, timeout_seconds=clean_timeout):
+            now = datetime.now(UTC)
+            existing = _read_lease_file(lease_file, now)
+            if existing is not None:
+                if clean_lease_id is not None and existing.lease_id != clean_lease_id:
+                    local_mismatch = existing
+                else:
+                    if (
+                        not force
+                        and existing.active
+                        and clean_owner is not None
+                        and existing.owner != clean_owner
+                    ):
+                        raise FabricError(
+                            f"Lease owner mismatch for {clean_resource!r}: held by "
+                            f"{existing.owner!r}, not {clean_owner!r}",
+                            hint="Pass the matching --owner or use --force.",
+                        )
+                    lease_file.unlink(missing_ok=True)
+                    return {
+                        "ok": True,
+                        "released": True,
+                        "resource": clean_resource,
+                        "lease_id": existing.lease_id,
+                        "owner": existing.owner,
+                        "backend_mode": "builtin",
+                        "detail": (
+                            f"Released built-in simlock lease {existing.lease_id} "
+                            f"for {clean_resource}."
+                        ),
+                    }
+            elif clean_lease_id is None:
+                lease_file.unlink(missing_ok=True)
 
     fallback_note: str | None = None
     simlock_bin = None if prefer_builtin else shutil.which("simlock")
     if simlock_bin is not None:
         ext_probe = _probe_external_simlock_cli(simlock_bin, timeout=clean_timeout)
         if ext_probe.supported:
-            if lease_id is None:
+            if clean_lease_id is None:
                 raise FabricError(
                     f"External simlock release requires --lease-id for {clean_resource!r}",
                     hint=(
@@ -856,7 +1218,7 @@ def release_simlock_lease(
                         "(or use --builtin for local flock leases)."
                     ),
                 )
-            cmd = [simlock_bin, "release", lease_id]
+            cmd = [simlock_bin, "release", clean_lease_id]
             proc = run_argv(cmd, timeout=clean_timeout, c_locale=True, error_cls=FabricError)
             if proc.returncode != 0:
                 raise FabricError(
@@ -867,13 +1229,23 @@ def release_simlock_lease(
                 "ok": True,
                 "released": True,
                 "resource": clean_resource,
-                "lease_id": lease_id,
+                "lease_id": clean_lease_id,
                 "backend_mode": "external",
-                "detail": f"Released external simlock lease {lease_id} for {clean_resource}.",
+                "detail": f"Released external simlock lease {clean_lease_id} for {clean_resource}.",
             }
         fallback_note = ext_probe.warning
         if fallback_note:
             logger.warning("%s", fallback_note)
+
+    if local_mismatch is not None:
+        raise FabricError(
+            f"Lease ID mismatch for {clean_resource!r}: local built-in lease is "
+            f"{local_mismatch.lease_id!r}, not {clean_lease_id!r}",
+            hint=(
+                "Pass the matching --lease-id to release the local lease, or omit --lease-id "
+                "with --force to remove it locally."
+            ),
+        )
 
     detail = f"No active lease held for {clean_resource}."
     if fallback_note:
@@ -1486,28 +1858,44 @@ def _verify_subflow_file(
     *,
     root_dir: Path,
     depth: int,
-    visited_files: set[Path],
+    parsed_cache: dict[Path, tuple[MaestroFlow, bytes]],
+    active_stack: frozenset[Path],
+    visit_counter: list[int],
 ) -> None:
-    if subflow_path in visited_files:
-        return
-    if len(visited_files) >= MAX_MAESTRO_RUNFLOW_FILES:
+    if depth > MAX_MAESTRO_RUNFLOW_DEPTH:
         raise FabricError(
-            f"Maestro flow exceeds maximum of {MAX_MAESTRO_RUNFLOW_FILES} nested runFlow files",
-            hint="Reduce nested runFlow references or pass --allow-run-script for trusted flows.",
+            f"Maestro runFlow nesting exceeds maximum depth of {MAX_MAESTRO_RUNFLOW_DEPTH} "
+            f"at {subflow_path.name}",
+            hint="Simplify nested runFlow chains or pass --allow-run-script for trusted flows.",
         )
-    visited_files.add(subflow_path)
-    raw = read_bounded_regular_bytes(subflow_path, MAX_MAESTRO_FLOW_BYTES)
-    try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise FabricError(f"Maestro sub-flow {subflow_path} is not valid UTF-8: {exc}") from exc
-    sub_flow = _parse_maestro_flow_raw(text, path=str(subflow_path), allow_run_script=False)
+    if subflow_path in active_stack:
+        return
+    cached = parsed_cache.get(subflow_path)
+    if cached is not None:
+        sub_flow, _raw = cached
+    else:
+        if len(parsed_cache) >= MAX_MAESTRO_RUNFLOW_FILES:
+            raise FabricError(
+                f"Maestro flow exceeds maximum of {MAX_MAESTRO_RUNFLOW_FILES} nested runFlow files",
+                hint=(
+                    "Reduce nested runFlow references or pass --allow-run-script for trusted flows."
+                ),
+            )
+        raw = read_bounded_regular_bytes(subflow_path, MAX_MAESTRO_FLOW_BYTES)
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise FabricError(f"Maestro sub-flow {subflow_path} is not valid UTF-8: {exc}") from exc
+        sub_flow = _parse_maestro_flow_raw(text, path=str(subflow_path), allow_run_script=False)
+        parsed_cache[subflow_path] = (sub_flow, raw)
     _verify_flow_runflows(
         sub_flow,
         current_dir=subflow_path.parent,
         root_dir=root_dir,
         depth=depth,
-        visited_files=visited_files,
+        parsed_cache=parsed_cache,
+        active_stack=active_stack | {subflow_path},
+        visit_counter=visit_counter,
     )
 
 
@@ -1518,9 +1906,19 @@ def _verify_runflow_step(
     current_dir: Path | None,
     root_dir: Path | None,
     depth: int,
-    visited_files: set[Path],
+    parsed_cache: dict[Path, tuple[MaestroFlow, bytes]],
+    active_stack: frozenset[Path],
+    visit_counter: list[int],
 ) -> None:
-    if depth > MAX_MAESTRO_RUNFLOW_DEPTH:
+    visit_counter[0] += 1
+    if visit_counter[0] > MAX_MAESTRO_RUNFLOW_VISITS:
+        raise FabricError(
+            f"Maestro runFlow graph exceeds maximum of {MAX_MAESTRO_RUNFLOW_VISITS} "
+            f"traversals at line {line}",
+            hint="Simplify nested runFlow references or pass --allow-run-script for trusted flows.",
+        )
+    next_depth = depth + 1
+    if next_depth > MAX_MAESTRO_RUNFLOW_DEPTH:
         raise FabricError(
             f"Maestro runFlow nesting exceeds maximum depth of {MAX_MAESTRO_RUNFLOW_DEPTH} "
             f"at line {line}",
@@ -1537,7 +1935,12 @@ def _verify_runflow_step(
             args, line=line, current_dir=current_dir, root_dir=root_dir
         )
         _verify_subflow_file(
-            resolved, root_dir=resolved_root, depth=depth + 1, visited_files=visited_files
+            resolved,
+            root_dir=resolved_root,
+            depth=next_depth,
+            parsed_cache=parsed_cache,
+            active_stack=active_stack,
+            visit_counter=visit_counter,
         )
         return
     if not isinstance(args, Mapping):
@@ -1601,7 +2004,12 @@ def _verify_runflow_step(
             raw_file, line=line, current_dir=current_dir, root_dir=root_dir
         )
         _verify_subflow_file(
-            resolved, root_dir=resolved_root, depth=depth + 1, visited_files=visited_files
+            resolved,
+            root_dir=resolved_root,
+            depth=next_depth,
+            parsed_cache=parsed_cache,
+            active_stack=active_stack,
+            visit_counter=visit_counter,
         )
         return
     raw_cmds = args["commands"]
@@ -1638,8 +2046,10 @@ def _verify_runflow_step(
                 line=line,
                 current_dir=current_dir,
                 root_dir=root_dir,
-                depth=depth + 1,
-                visited_files=visited_files,
+                depth=next_depth,
+                parsed_cache=parsed_cache,
+                active_stack=active_stack,
+                visit_counter=visit_counter,
             )
 
 
@@ -1649,7 +2059,9 @@ def _verify_flow_runflows(
     current_dir: Path | None,
     root_dir: Path | None,
     depth: int = 0,
-    visited_files: set[Path],
+    parsed_cache: dict[Path, tuple[MaestroFlow, bytes]],
+    active_stack: frozenset[Path],
+    visit_counter: list[int],
 ) -> None:
     for step in flow.steps:
         if step.command == "runFlow":
@@ -1659,7 +2071,9 @@ def _verify_flow_runflows(
                 current_dir=current_dir,
                 root_dir=root_dir,
                 depth=depth,
-                visited_files=visited_files,
+                parsed_cache=parsed_cache,
+                active_stack=active_stack,
+                visit_counter=visit_counter,
             )
 
 
@@ -1910,6 +2324,16 @@ def _parse_maestro_flow_raw(
     )
 
 
+@dataclass(frozen=True)
+class _VerifiedMaestroBundle:
+    """Validated Maestro flow together with exact verified bytes for root and local sub-flows."""
+
+    flow: MaestroFlow
+    root_dir: Path
+    root_flow_path: Path
+    verified_files: dict[Path, bytes]
+
+
 def parse_maestro_flow(
     source: str,
     *,
@@ -1919,8 +2343,54 @@ def parse_maestro_flow(
     """Parse and security-validate a Maestro YAML flow using pure stdlib."""
     flow = _parse_maestro_flow_raw(source, path=path, allow_run_script=allow_run_script)
     if not allow_run_script:
-        _verify_flow_runflows(flow, current_dir=None, root_dir=None, visited_files=set())
+        _verify_flow_runflows(
+            flow,
+            current_dir=None,
+            root_dir=None,
+            parsed_cache={},
+            active_stack=frozenset(),
+            visit_counter=[0],
+        )
     return flow
+
+
+def _load_maestro_flow_bundle(
+    flow_path: Path | str,
+    *,
+    allow_run_script: bool = False,
+) -> _VerifiedMaestroBundle:
+    """Read, validate, and capture exact verified bytes for a flow and its local ``runFlow`` DAG."""
+    clean_path = validate_driver_path(flow_path, "flow_path")
+    raw = read_bounded_regular_bytes(clean_path, MAX_MAESTRO_FLOW_BYTES)
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise FabricError(f"Maestro flow {clean_path} is not valid UTF-8: {exc}") from exc
+    flow = _parse_maestro_flow_raw(text, path=str(clean_path), allow_run_script=allow_run_script)
+    try:
+        resolved_file = clean_path.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise FabricError(f"Failed to resolve Maestro flow path {clean_path}: {exc}") from exc
+    root_dir = resolved_file.parent
+    verified_files: dict[Path, bytes] = {}
+    if not allow_run_script:
+        parsed_cache: dict[Path, tuple[MaestroFlow, bytes]] = {resolved_file: (flow, raw)}
+        _verify_flow_runflows(
+            flow,
+            current_dir=root_dir,
+            root_dir=root_dir,
+            depth=0,
+            parsed_cache=parsed_cache,
+            active_stack=frozenset({resolved_file}),
+            visit_counter=[0],
+        )
+        verified_files = {p: file_bytes for p, (_, file_bytes) in parsed_cache.items()}
+    return _VerifiedMaestroBundle(
+        flow=flow,
+        root_dir=root_dir,
+        root_flow_path=resolved_file,
+        verified_files=verified_files,
+    )
 
 
 def load_maestro_flow(
@@ -1929,29 +2399,82 @@ def load_maestro_flow(
     allow_run_script: bool = False,
 ) -> MaestroFlow:
     """Read and validate a Maestro YAML flow file from disk (refusing symlinks)."""
-    clean_path = validate_driver_path(flow_path, "flow_path")
-    raw = read_bounded_regular_bytes(clean_path, MAX_MAESTRO_FLOW_BYTES)
+    return _load_maestro_flow_bundle(flow_path, allow_run_script=allow_run_script).flow
+
+
+@contextlib.contextmanager
+def _materialize_maestro_snapshot(
+    paths: SimboxPaths,
+    bundle: _VerifiedMaestroBundle,
+) -> Iterator[Path]:
+    """Write exact verified flow + sub-flow bytes into a private ``0o700`` snapshot directory."""
+    snapshots_base = paths.home / "interop" / "maestro-snapshots"
+    snap_dir: Path | None = None
     try:
-        text = raw.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise FabricError(f"Maestro flow {clean_path} is not valid UTF-8: {exc}") from exc
-    flow = _parse_maestro_flow_raw(text, path=str(clean_path), allow_run_script=allow_run_script)
-    if not allow_run_script:
-        resolved_file = clean_path.resolve(strict=True)
-        root_dir = resolved_file.parent
-        _verify_flow_runflows(
-            flow,
-            current_dir=root_dir,
-            root_dir=root_dir,
-            visited_files={resolved_file},
+        snapshots_base.mkdir(parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):
+            os.chmod(snapshots_base, 0o700)
+        snap_dir = Path(tempfile.mkdtemp(prefix="snap-", dir=snapshots_base))
+        os.chmod(snap_dir, 0o700)
+
+        all_parents = [str(bundle.root_dir), *(str(p.parent) for p in bundle.verified_files)]
+        base_root = Path(os.path.commonpath(all_parents))
+        open_flags = (
+            os.O_WRONLY
+            | os.O_CREAT
+            | os.O_EXCL
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_CLOEXEC", 0)
         )
-    return flow
+        for orig_path, raw_bytes in bundle.verified_files.items():
+            rel_path = orig_path.relative_to(base_root)
+            if rel_path.is_absolute() or ".." in rel_path.parts:
+                raise FabricError(
+                    f"Refusing to materialize unsafe Maestro snapshot relative path: {rel_path}"
+                )
+            dst_path = snap_dir / rel_path
+            if dst_path.parent != snap_dir:
+                dst_path.parent.mkdir(parents=True, exist_ok=True)
+                cur = dst_path.parent
+                while cur != snap_dir:
+                    with contextlib.suppress(OSError):
+                        os.chmod(cur, 0o700)
+                    cur = cur.parent
+            fd = os.open(dst_path, open_flags, 0o600)
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    fd = -1
+                    handle.write(raw_bytes)
+            finally:
+                if fd >= 0:
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
+
+        root_rel = bundle.root_flow_path.relative_to(base_root)
+        snapshot_root_flow = snap_dir / root_rel
+    except BaseException as exc:
+        if snap_dir is not None:
+            remove_path_force(snap_dir)
+        if isinstance(exc, OSError):
+            raise FabricError(f"Failed to prepare Maestro flow snapshot: {exc}") from exc
+        raise
+
+    try:
+        yield snapshot_root_flow
+    finally:
+        remove_path_force(snap_dir)
 
 
-def _tree_contains_text(elements: Any, expected: str) -> bool:
+def _tree_matches_selector(elements: Any, field: str, expected: str) -> bool:
     needle = expected.strip().lower()
     if not needle:
         return False
+    if field == "id":
+        target_keys = _A11Y_ID_FIELDS
+    elif field in ("text", "label", "title"):
+        target_keys = _A11Y_TEXT_FIELDS
+    else:
+        target_keys = _A11Y_ALL_FIELDS
     stack: list[Any] = [elements]
     visited = 0
     while stack and visited < 10_000:
@@ -1960,7 +2483,7 @@ def _tree_contains_text(elements: Any, expected: str) -> bool:
         if isinstance(cur, Mapping):
             if cur.get("hidden") is True or cur.get("visible") is False:
                 continue
-            for key in ("label", "accessibilityLabel", "title", "text", "name", "identifier"):
+            for key in target_keys:
                 val = cur.get(key)
                 if isinstance(val, str) and needle in val.lower():
                     return True
@@ -1973,30 +2496,16 @@ def _tree_contains_text(elements: Any, expected: str) -> bool:
     return False
 
 
-def _extract_step_target_text(args: Any) -> str:
-    if isinstance(args, str):
-        return args.strip()
-    if isinstance(args, Mapping):
-        if not args or any(k not in _SUPPORTED_A11Y_SELECTOR_KEYS for k in args):
-            return ""
-        matches = [
-            val.strip()
-            for key in ("text", "id", "label")
-            if key in args and isinstance((val := args[key]), str) and val.strip()
-        ]
-        if len(matches) == 1 and len(matches) == len(args):
-            return matches[0]
-    return ""
-
-
-def _validate_native_assertion_selector(command: str, args: Any) -> tuple[str | None, str | None]:
+def _validate_native_assertion_selector(
+    command: str, args: Any
+) -> tuple[tuple[str, str] | None, str | None]:
     if args is None:
-        return None, f"{command} requires a non-empty text, id, or label selector."
+        return None, f"{command} requires a non-empty text, id, label, or title selector."
     if isinstance(args, str):
         cleaned = args.strip()
         if not cleaned:
             return None, f"{command} selector must not be empty."
-        return cleaned, None
+        return ("any", cleaned), None
     if isinstance(args, Mapping):
         if not args:
             return None, f"{command} selector mapping must not be empty."
@@ -2005,25 +2514,40 @@ def _validate_native_assertion_selector(command: str, args: Any) -> tuple[str | 
             return (
                 None,
                 f"Native runner does not support {command} selector keys: "
-                f"{', '.join(unsupported)}; use text/id/label or install Maestro CLI.",
+                f"{', '.join(unsupported)}; use text/id/label/title or install Maestro CLI.",
             )
-        matched: list[str] = []
-        for key in ("text", "id", "label"):
+        matched: list[tuple[str, str]] = []
+        for key in ("text", "id", "label", "title"):
             if key in args:
                 val = args[key]
                 if not isinstance(val, str) or not val.strip():
                     return None, f"{command} selector {key!r} must be a non-empty string."
-                matched.append(val.strip())
+                matched.append((key, val.strip()))
         if len(matched) != 1:
             return (
                 None,
-                f"Native runner supports exactly one of text/id/label in {command} selector.",
+                f"Native runner supports exactly one of text/id/label/title in {command} selector.",
             )
         return matched[0], None
     return (
         None,
         f"Unsupported {command} selector type {type(args).__name__!r}; expected string or mapping.",
     )
+
+
+def _validate_external_maestro_device_target(device_name: object) -> str:
+    """Validate a simulator display name, slug, or UDID for external Maestro mode."""
+    if not isinstance(device_name, str):
+        raise FabricError(f"device_name must be a string, got {type(device_name).__name__}")
+    cleaned = _validate_safe_arg(device_name, "device_name", max_len=128)
+    if not cleaned.strip() or cleaned != cleaned.strip():
+        raise FabricError(
+            f"Invalid device_name {device_name!r}: must not be empty or have "
+            "leading/trailing whitespace"
+        )
+    if cleaned.startswith("-") or "/" in cleaned or "\\" in cleaned or ".." in cleaned:
+        raise FabricError(f"Invalid device_name {device_name!r}")
+    return cleaned
 
 
 def _extract_maestro_device_id(dev: Mapping[str, Any]) -> str | None:
@@ -2119,8 +2643,8 @@ def _run_native_assertion_step(
     clean_dev: str,
     clean_timeout: float,
 ) -> MaestroRunStepResult:
-    needle, selector_err = _validate_native_assertion_selector(step.command, step.args)
-    if selector_err is not None or needle is None:
+    selector, selector_err = _validate_native_assertion_selector(step.command, step.args)
+    if selector_err is not None or selector is None:
         return MaestroRunStepResult(
             index=step.index,
             command=step.command,
@@ -2128,6 +2652,7 @@ def _run_native_assertion_step(
             skipped=False,
             detail=selector_err or f"Invalid selector for {step.command!r}.",
         )
+    field, needle = selector
     if not isinstance(driver, SweepCapableDriver):
         return MaestroRunStepResult(
             index=step.index,
@@ -2156,17 +2681,18 @@ def _run_native_assertion_step(
     raw_tree = tree_res.data.get("elements")
     if raw_tree is None:
         raw_tree = tree_res.data.get("tree", [])
-    found = _tree_contains_text(raw_tree, needle)
+    found = _tree_matches_selector(raw_tree, field, needle)
     passed = found if step.command == "assertVisible" else (not found)
+    sel_desc = f"{needle!r}" if field == "any" else f"{field}={needle!r}"
     return MaestroRunStepResult(
         index=step.index,
         command=step.command,
         ok=passed,
         skipped=False,
         detail=(
-            f"{step.command}({needle!r}) passed."
+            f"{step.command}({sel_desc}) passed."
             if passed
-            else f"{step.command}({needle!r}) failed (found={found})."
+            else f"{step.command}({sel_desc}) failed (found={found})."
         ),
     )
 
@@ -2266,7 +2792,8 @@ def _run_native_wait_for_animation(
             )
         cur_tree = _normalize_a11y_tree_payload(tree_res)
         polls += 1
-        if has_prev and cur_tree == prev_tree:
+        now_mono = time.monotonic()
+        if has_prev and cur_tree == prev_tree and now_mono <= deadline:
             return MaestroRunStepResult(
                 index=step.index,
                 command=step.command,
@@ -2277,7 +2804,7 @@ def _run_native_wait_for_animation(
             )
         prev_tree = cur_tree
         has_prev = True
-        remaining = deadline - time.monotonic()
+        remaining = deadline - now_mono
         if remaining <= 0:
             break
         time.sleep(min(poll_interval, remaining))
@@ -2315,9 +2842,16 @@ def run_maestro_flow(
     timeout_seconds: float = 120.0,
 ) -> MaestroRunResult:
     """Validate and execute a Maestro flow via external ``maestro`` or built-in native runner."""
-    clean_dev = validate_driver_device_name(device_name)
+    maestro_bin = None if prefer_native else shutil.which("maestro")
+    mode = "external" if maestro_bin is not None else "native"
+    clean_dev = (
+        _validate_external_maestro_device_target(device_name)
+        if mode == "external"
+        else validate_driver_device_name(device_name)
+    )
     clean_timeout = validate_mesh_timeout(timeout_seconds, field_name="timeout_seconds")
-    flow = load_maestro_flow(flow_path, allow_run_script=allow_run_script)
+    bundle = _load_maestro_flow_bundle(flow_path, allow_run_script=allow_run_script)
+    flow = bundle.flow
     effective_bundle = (
         validate_driver_bundle_id(bundle_id) if bundle_id is not None else flow.app_id
     )
@@ -2355,9 +2889,6 @@ def run_maestro_flow(
         raise FabricError("No eligible fabric node found for Maestro flow execution")
     driver = validate_executor_binding(selected, executor_map.get(selected.node_id))
 
-    maestro_bin = None if prefer_native else shutil.which("maestro")
-    mode = "external" if maestro_bin is not None else "native"
-
     if maestro_bin is not None and bundle_id is not None and effective_bundle != flow.app_id:
         raise FabricError(
             "`--bundle-id` override is not supported when delegating to external `maestro`",
@@ -2389,11 +2920,19 @@ def run_maestro_flow(
                 hint=("Target a local node or pass --native to run portable steps via the driver."),
             )
         resolved_device_id = _resolve_external_maestro_device_id(selected, driver, clean_dev)
-        flow_arg = flow.path or str(flow_path)
-        if flow_arg.startswith("-"):
-            flow_arg = os.path.abspath(flow_arg)
-        cmd = [maestro_bin, "test", "--no-ansi", "--device", resolved_device_id, flow_arg]
-        proc = run_argv(cmd, timeout=clean_timeout, c_locale=True, error_cls=FabricError)
+        if not allow_run_script:
+            with _materialize_maestro_snapshot(paths, bundle) as snapshot_flow_path:
+                flow_arg = str(snapshot_flow_path)
+                if flow_arg.startswith("-"):
+                    flow_arg = os.path.abspath(flow_arg)
+                cmd = [maestro_bin, "test", "--no-ansi", "--device", resolved_device_id, flow_arg]
+                proc = run_argv(cmd, timeout=clean_timeout, c_locale=True, error_cls=FabricError)
+        else:
+            flow_arg = flow.path or str(flow_path)
+            if flow_arg.startswith("-"):
+                flow_arg = os.path.abspath(flow_arg)
+            cmd = [maestro_bin, "test", "--no-ansi", "--device", resolved_device_id, flow_arg]
+            proc = run_argv(cmd, timeout=clean_timeout, c_locale=True, error_cls=FabricError)
         ok = proc.returncode == 0
         return MaestroRunResult(
             ok=ok,

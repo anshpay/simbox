@@ -654,9 +654,6 @@ def test_simstate_transactional_restore_rollback_and_type_aware_diff(
     (src / "Library" / "Preferences").mkdir(parents=True)
     (src / "Library" / "Preferences" / "new.plist").write_text("new-pref", encoding="utf-8")
 
-    real_exchange = __import__(
-        "simbox.fabric.protocol", fromlist=["try_atomic_dir_exchange"]
-    ).try_atomic_dir_exchange
     call_count = 0
 
     def _fail_on_second(a: Path, b: Path) -> bool:
@@ -664,7 +661,11 @@ def test_simstate_transactional_restore_rollback_and_type_aware_diff(
         call_count += 1
         if call_count == 2:
             raise KeyboardInterrupt("simulated interrupt mid-publish")
-        return bool(real_exchange(a, b))
+        swap_tmp = a.parent / f".sim-swap-second-{call_count}"
+        os.rename(a, swap_tmp)
+        os.rename(b, a)
+        os.rename(swap_tmp, b)
+        return True
 
     monkeypatch.setattr("simbox.fabric.protocol.try_atomic_dir_exchange", _fail_on_second)
     with pytest.raises(KeyboardInterrupt):
@@ -996,19 +997,18 @@ def test_restore_fallback_preserves_backup_and_exchange_interrupt_recovers(
     (src_b / "Documents").mkdir(parents=True)
     (src_b / "Documents" / "new.txt").write_text("aborted", encoding="utf-8")
 
-    real_exchange = __import__(
-        "simbox.core.fs", fromlist=["try_atomic_dir_exchange"]
-    ).try_atomic_dir_exchange
     ex_calls = 0
 
     def _interrupt_right_after_exchange(a: Path, b: Path) -> bool:
         nonlocal ex_calls
         ex_calls += 1
-        swapped = bool(real_exchange(a, b))
+        swap_tmp = a.parent / f".sim-swap-interrupt-{ex_calls}"
+        os.rename(a, swap_tmp)
+        os.rename(b, a)
+        os.rename(swap_tmp, b)
         if ex_calls == 1:
-            assert swapped is True
-            raise KeyboardInterrupt("interrupted right after kernel renameat2 exchange")
-        return swapped
+            raise KeyboardInterrupt("interrupted right after simulated directory exchange")
+        return True
 
     monkeypatch.setattr(
         "simbox.fabric.protocol.try_atomic_dir_exchange",
@@ -1017,6 +1017,7 @@ def test_restore_fallback_preserves_backup_and_exchange_interrupt_recovers(
     with pytest.raises(KeyboardInterrupt):
         restore_contained_regular_files(src_b, dst_b, replace_subdirs=True)
 
+    assert ex_calls == 2
     assert (dst_b / "Documents" / "orig.txt").read_text(encoding="utf-8") == "must-survive"
     assert not (dst_b / "Documents" / "new.txt").exists()
 
@@ -1194,11 +1195,7 @@ def test_mac_native_a11y_slug_locale_rollback_and_partial_permission_errors(
     monkeypatch.setattr(mac, "_run_tool", _fail_languages_no_prior)
     with pytest.raises(FabricError, match="timed out"):
         mac.configure_ui("iPhone 18", locale="ja_JP")
-    assert any(
-        cmd[-2:] == ["delete", ".GlobalPreferences"]
-        or cmd[-3:] == ["delete", ".GlobalPreferences", "AppleLocale"]
-        for cmd in seen_cmds
-    )
+    assert any(cmd[-3:] == ["delete", ".GlobalPreferences", "AppleLocale"] for cmd in seen_cmds)
 
     # 3. restore_app_state rejects malformed staging_dir/files before calling xcrun.
     bad_stage = tmp_path / "mac-bad-stage"
@@ -1236,20 +1233,26 @@ def test_mac_native_a11y_slug_locale_rollback_and_partial_permission_errors(
     assert "timed out" in res.data["permissions_failed"]["photos"]
 
 
-def test_extract_simstate_overwrite_false_atomic_noreplace_and_fallback(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # Direct try_rename_noreplace smoke check
+def test_try_rename_noreplace_syscall_smoke(tmp_path: Path) -> None:
+    """Host filesystem smoke test for ``try_rename_noreplace`` (skipped only if unsupported)."""
     d1 = tmp_path / "d1"
     d2 = tmp_path / "d2"
     d1.mkdir()
-    assert try_rename_noreplace(d1, d2) is True
+    res = try_rename_noreplace(d1, d2)
+    if res is None:
+        pytest.skip("Host filesystem does not support atomic no-replace rename")
+    assert res is True
     assert d2.is_dir() and not d1.exists()
     d3 = tmp_path / "d3"
     d3.mkdir()
     assert try_rename_noreplace(d3, d2) is False
     assert d3.is_dir() and d2.is_dir()
 
+
+def test_extract_simstate_overwrite_false_atomic_noreplace_outcomes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Deterministic unit coverage for try_rename_noreplace returning True, False, and None."""
     bundle = tmp_path / "fixture.simstate"
     create_simstate(
         bundle,
@@ -1258,7 +1261,21 @@ def test_extract_simstate_overwrite_false_atomic_noreplace_and_fallback(
         files_map={"Documents/x.txt": b"from-archive"},
     )
 
-    # Simulate concurrent creation of dest right after verification completes (overwrite=False).
+    real_rename = os.rename
+
+    # 1. try_rename_noreplace -> True publishes atomically.
+    dest_ok = tmp_path / "dest-ok"
+
+    def _fake_noreplace_ok(src: Path, dst: Path) -> bool:
+        real_rename(src, dst)
+        return True
+
+    monkeypatch.setattr("simbox.fabric.simstate.try_rename_noreplace", _fake_noreplace_ok)
+    extracted = extract_simstate(bundle, dest_ok, overwrite=False)
+    assert extracted.name == "noreplace"
+    assert (dest_ok / "files" / "Documents" / "x.txt").read_bytes() == b"from-archive"
+
+    # 2. try_rename_noreplace -> False refuses without clobbering concurrently created dest.
     dest_race = tmp_path / "dest-race"
     real_verify = __import__(
         "simbox.fabric.simstate", fromlist=["_stream_verify_simstate"]
@@ -1271,25 +1288,28 @@ def test_extract_simstate_overwrite_false_atomic_noreplace_and_fallback(
         return fix
 
     monkeypatch.setattr("simbox.fabric.simstate._stream_verify_simstate", _verify_then_race)
+    monkeypatch.setattr("simbox.fabric.simstate.try_rename_noreplace", lambda s, d: False)
     with pytest.raises(FabricError, match="already exists"):
         extract_simstate(bundle, dest_race, overwrite=False)
     assert (dest_race / "concurrent.txt").read_text(encoding="utf-8") == "keep-me"
     assert not (dest_race / "files").exists()
 
-    # Fallback when try_rename_noreplace returns None also refuses existing dest without clobbering.
-    dest_fallback = tmp_path / "dest-fallback"
+    # 3. try_rename_noreplace -> None fails closed and NEVER calls os.rename.
+    monkeypatch.setattr("simbox.fabric.simstate._stream_verify_simstate", real_verify)
     monkeypatch.setattr("simbox.fabric.simstate.try_rename_noreplace", lambda s, d: None)
 
-    def _verify_then_race_fb(path: Path, *, stage_dir: Path | None = None) -> SimstateFixture:
-        fix = real_verify(path, stage_dir=stage_dir)
-        dest_fallback.mkdir(exist_ok=True)
-        (dest_fallback / "concurrent.txt").write_text("keep-fb", encoding="utf-8")
-        return fix
+    def _forbid_os_rename(src: Any, dst: Any) -> None:
+        raise AssertionError(
+            f"os.rename must not be called when noreplace is None ({src} -> {dst})"
+        )
 
-    monkeypatch.setattr("simbox.fabric.simstate._stream_verify_simstate", _verify_then_race_fb)
-    with pytest.raises(FabricError, match="already exists"):
-        extract_simstate(bundle, dest_fallback, overwrite=False)
-    assert (dest_fallback / "concurrent.txt").read_text(encoding="utf-8") == "keep-fb"
+    monkeypatch.setattr("simbox.fabric.simstate.os.rename", _forbid_os_rename)
+    dest_none = tmp_path / "dest-none"
+    with pytest.raises(FabricError, match="Atomic no-replace rename is unsupported") as exc_info:
+        extract_simstate(bundle, dest_none, overwrite=False)
+    assert "--overwrite" in (exc_info.value.hint or "")
+    assert not dest_none.exists()
+    assert list(tmp_path.glob(".simstate-extract-*")) == []
 
 
 def test_simstate_file_vs_directory_conflicts_and_shared_size_caps(
@@ -1439,3 +1459,676 @@ def test_cli_state_diff_text_metadata_and_deep_defaults_json_recursion_error(
     err_payload = json.loads(captured.out or captured.err)
     assert err_payload["ok"] is False
     assert "nesting depth" in err_payload["error"]
+
+
+def _build_raw_simstate_tar(
+    dest: Path,
+    *,
+    bundle_id: str = "com.example.demo",
+    defaults: Mapping[str, Any] | None = None,
+    files: Mapping[str, bytes],
+) -> None:
+    manifest = {
+        "schema_version": 1,
+        "state_id": "state-crafted-01",
+        "name": "crafted",
+        "bundle_id": bundle_id,
+        "platform": "ios",
+        "created_at": "2026-01-01T00:00:00Z",
+        "simbox_version": "0.1.0",
+        "redacted": True,
+        "defaults": dict(defaults or {}),
+        "permissions": {},
+        "keychain_stubs": {},
+        "member_hashes": {k: hashlib.sha256(v).hexdigest() for k, v in files.items()},
+        "notes": "",
+    }
+    manifest_bytes = json.dumps(manifest).encode("utf-8")
+    with (
+        gzip.GzipFile(dest, "wb", mtime=0) as gz,
+        tarfile.open(fileobj=gz, mode="w|", format=tarfile.PAX_FORMAT) as tf,
+    ):
+        for member_name, payload in [("state.json", manifest_bytes), *files.items()]:
+            info = tarfile.TarInfo(name=member_name)
+            info.size = len(payload)
+            tf.addfile(info, io.BytesIO(payload))
+
+
+def test_simstate_case_insensitive_path_collisions_pack_and_verify(tmp_path: Path) -> None:
+    # 1. File case-only collision rejected on pack and verify.
+    with pytest.raises(FabricError, match="case-insensitive path collision"):
+        create_simstate(
+            tmp_path / "case-file.simstate",
+            name="case-file",
+            bundle_id="com.example.demo",
+            files_map={
+                "Documents/Settings.json": b"{}",
+                "Documents/settings.json": b"{}",
+            },
+        )
+    tar_file = tmp_path / "tar-case-file.simstate"
+    _build_raw_simstate_tar(
+        tar_file,
+        files={
+            "files/Documents/Settings.json": b"{}",
+            "files/Documents/settings.json": b"{}",
+        },
+    )
+    with pytest.raises(FabricError, match="case-insensitive path collision"):
+        load_simstate(tar_file)
+
+    # 2. Ancestor directory case-only collision rejected on pack and verify.
+    with pytest.raises(FabricError, match="case-insensitive directory path collision"):
+        create_simstate(
+            tmp_path / "case-dir.simstate",
+            name="case-dir",
+            bundle_id="com.example.demo",
+            files_map={
+                "Documents/Sub/a.txt": b"1",
+                "Documents/sub/b.txt": b"2",
+            },
+        )
+    tar_dir = tmp_path / "tar-case-dir.simstate"
+    _build_raw_simstate_tar(
+        tar_dir,
+        files={
+            "files/Documents/Sub/a.txt": b"1",
+            "files/Documents/sub/b.txt": b"2",
+        },
+    )
+    with pytest.raises(FabricError, match="case-insensitive directory path collision"):
+        load_simstate(tar_dir)
+
+    # 3. File-vs-directory case-only conflicts rejected in BOTH orders on pack and verify.
+    for idx, pairs in enumerate(
+        [
+            [("Documents/Save", b"f"), ("Documents/save/slot.json", b"n")],
+            [("Documents/save/slot.json", b"n"), ("Documents/Save", b"f")],
+        ]
+    ):
+        with pytest.raises(FabricError, match="file/directory path conflict"):
+            create_simstate(
+                tmp_path / f"case-fd-{idx}.simstate",
+                name=f"case-fd-{idx}",
+                bundle_id="com.example.demo",
+                files_map=dict(pairs),
+            )
+        tar_fd = tmp_path / f"tar-case-fd-{idx}.simstate"
+        _build_raw_simstate_tar(
+            tar_fd,
+            files={f"files/{k}": v for k, v in pairs},
+        )
+        with pytest.raises(FabricError, match="file/directory path conflict"):
+            load_simstate(tar_fd)
+
+    # 4. Exact-same ancestor spellings with non-colliding siblings remain valid & preserve case.
+    ok_bundle = tmp_path / "preserve-case.simstate"
+    fixture = create_simstate(
+        ok_bundle,
+        name="preserve-case",
+        bundle_id="com.example.demo",
+        files_map={
+            "Documents/Sub/Alpha.txt": b"a",
+            "Documents/Sub/Beta.txt": b"b",
+        },
+    )
+    assert sorted(fixture.member_hashes.keys()) == [
+        "files/Documents/Sub/Alpha.txt",
+        "files/Documents/Sub/Beta.txt",
+    ]
+    assert load_simstate(ok_bundle) == fixture
+
+
+def test_simstate_rejects_symlinked_intermediate_subdirs(tmp_path: Path) -> None:
+    # 1. Symlinked Library pointing outside files_dir is rejected.
+    outside = tmp_path / "outside-lib"
+    (outside / "Preferences").mkdir(parents=True)
+    (outside / "Preferences" / "secret.txt").write_text("leaked", encoding="utf-8")
+
+    files_dir = tmp_path / "seed-sym"
+    files_dir.mkdir()
+    (files_dir / "Library").symlink_to(outside)
+
+    with pytest.raises(FabricError, match="symlink"):
+        create_simstate(
+            tmp_path / "sym-lib.simstate",
+            name="sym-lib",
+            bundle_id="com.example.demo",
+            files_dir=files_dir,
+        )
+    with pytest.raises(FabricError, match="symlink"):
+        copy_contained_regular_files(files_dir, tmp_path / "copy-out")
+
+    # 2. Symlinked Library pointing inside files_dir is ALSO rejected.
+    internal_seed = tmp_path / "seed-internal-sym"
+    (internal_seed / "Documents" / "Preferences").mkdir(parents=True)
+    (internal_seed / "Documents" / "Preferences" / "x.txt").write_text("x", encoding="utf-8")
+    (internal_seed / "Library").symlink_to(internal_seed / "Documents")
+    with pytest.raises(FabricError, match="symlink"):
+        create_simstate(
+            tmp_path / "sym-internal.simstate",
+            name="sym-internal",
+            bundle_id="com.example.demo",
+            files_dir=internal_seed,
+        )
+
+    # 3. Regular file at intermediate Library component is rejected.
+    file_lib_seed = tmp_path / "seed-file-lib"
+    file_lib_seed.mkdir()
+    (file_lib_seed / "Library").write_text("not-a-dir", encoding="utf-8")
+    with pytest.raises(FabricError, match="non-directory"):
+        create_simstate(
+            tmp_path / "file-lib.simstate",
+            name="file-lib",
+            bundle_id="com.example.demo",
+            files_dir=file_lib_seed,
+        )
+
+    # 4. Ordinary real Library/Preferences directory continues to pack cleanly.
+    ok_seed = tmp_path / "seed-ok"
+    (ok_seed / "Library" / "Preferences").mkdir(parents=True)
+    (ok_seed / "Library" / "Preferences" / "note.txt").write_text("ok", encoding="utf-8")
+    ok_fix = create_simstate(
+        tmp_path / "ok-lib.simstate",
+        name="ok-lib",
+        bundle_id="com.example.demo",
+        files_dir=ok_seed,
+    )
+    assert "files/Library/Preferences/note.txt" in ok_fix.member_hashes
+
+
+def test_case_insensitive_prefs_plist_capture_redaction_ambiguity_and_empty_dict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = SimboxPaths(home=tmp_path / "simbox-home")
+    x86_data = tmp_path / "x86-data"
+    (x86_data / "devices" / "sim1").mkdir(parents=True)
+    x86 = LinuxX86SimDriver(paths=paths, env_overrides={"X86SIM_DATA": str(x86_data)})
+    x86_manifest = NodeCapabilityManifest(
+        node_id=x86.node_id,
+        backend=BackendKind.LINUX_X86SIM,
+        provenance=HardwareProvenance.LINUX_EMULATED,
+        status=NodeStatus.READY,
+        host_os="linux",
+        host_arch="x86_64",
+        cpu_cores=4,
+        memory_gb=8.0,
+        supported_platforms=("ios",),
+        supported_steps=(StepKind.DEV_RUN,),
+        labels=("local",),
+    )
+
+    # 1. Mixed-case plist in x86sim container is captured, excluded from files/, and redacted.
+    x86_container = x86_data / "devices" / "sim1" / "app-state" / "com.example.demo"
+    (x86_container / "Documents").mkdir(parents=True)
+    (x86_container / "Documents" / "d.txt").write_text("ok", encoding="utf-8")
+    (x86_container / "Library" / "Preferences").mkdir(parents=True)
+    (x86_container / "Library" / "Preferences" / "Com.Example.Demo.plist").write_bytes(
+        plistlib.dumps(
+            {"theme": "dark", "api_key": "sk-mixed-case-secret"}, fmt=plistlib.FMT_BINARY
+        )
+    )
+    cap_state = tmp_path / "mixed-case-cap.simstate"
+    cap_res = capture_device_state(
+        paths,
+        device_name="sim1",
+        bundle_id="com.example.demo",
+        dest_path=cap_state,
+        redact=True,
+        executors={x86_manifest.node_id: (x86_manifest, x86)},
+    )
+    assert cap_res.fixture.defaults == {"theme": "dark", "api_key": "[REDACTED]"}
+    assert "files/Library/Preferences/Com.Example.Demo.plist" not in cap_res.fixture.member_hashes
+    assert b"sk-mixed-case-secret" not in gzip.decompress(cap_state.read_bytes())
+
+    # 2. Ambiguous case-colliding plists fail closed in BOTH x86sim and MacNativeDriver.
+    (x86_container / "Library" / "Preferences" / "com.example.demo.plist").write_bytes(
+        plistlib.dumps({"other": 1}, fmt=plistlib.FMT_BINARY)
+    )
+    amb_stage = tmp_path / "amb-stage"
+    amb_stage.mkdir()
+    with pytest.raises(FabricError, match="Ambiguous preferences plist"):
+        x86.capture_app_state("sim1", "com.example.demo", amb_stage)
+
+    mac = MacNativeDriver()
+    monkeypatch.setattr(mac, "_require_binary", lambda name, hint="": "/usr/bin/xcrun")
+    monkeypatch.setattr(mac, "_resolve_device_udid", lambda name: "UDID-CASE")
+    monkeypatch.setattr(
+        mac,
+        "_run_tool",
+        lambda cmd, *, timeout=30.0, max_bytes=1024: subprocess.CompletedProcess(
+            list(cmd), 0, stdout=f"{x86_container}\n", stderr=""
+        ),
+    )
+    with pytest.raises(FabricError, match="Ambiguous preferences plist"):
+        mac.capture_app_state("iPhone 18", "com.example.demo", amb_stage)
+
+    # Remove one duplicate so MacNativeDriver captures mixed-case plist cleanly.
+    (x86_container / "Library" / "Preferences" / "com.example.demo.plist").unlink()
+    mac_stage = tmp_path / "mac-mixed-stage"
+    mac_stage.mkdir()
+    mac_cap = mac.capture_app_state("iPhone 18", "com.example.demo", mac_stage)
+    assert mac_cap.data["defaults"] == {"theme": "dark", "api_key": "sk-mixed-case-secret"}
+    assert "Library/Preferences/Com.Example.Demo.plist" not in mac_cap.data["files"]
+
+    # 3. Direct create_simstate(..., redact=True) redacts mixed-case preferences plist in files_dir.
+    direct_out = tmp_path / "direct-mixed.simstate"
+    create_simstate(
+        direct_out,
+        name="direct-mixed",
+        bundle_id="com.example.demo",
+        files_dir=x86_container,
+        redact=True,
+    )
+    assert b"sk-mixed-case-secret" not in gzip.decompress(direct_out.read_bytes())
+    direct_ext = tmp_path / "direct-mixed-ext"
+    extract_simstate(direct_out, direct_ext)
+    redacted_plist = plistlib.loads(
+        (direct_ext / "files" / "Library" / "Preferences" / "Com.Example.Demo.plist").read_bytes()
+    )
+    assert redacted_plist == {"theme": "dark", "api_key": "[REDACTED]"}
+
+    # Unparseable mixed-case plist under redact=True fails closed.
+    bad_dir = tmp_path / "bad-mixed"
+    (bad_dir / "Library" / "Preferences").mkdir(parents=True)
+    (bad_dir / "Library" / "Preferences" / "Com.Example.Demo.plist").write_bytes(b"corrupt")
+    with pytest.raises(FabricError, match="Cannot redact unparseable preferences plist"):
+        create_simstate(
+            tmp_path / "bad-mixed.simstate",
+            name="bad-mixed",
+            bundle_id="com.example.demo",
+            files_dir=bad_dir,
+            redact=True,
+        )
+
+    # Non-dict mixed-case plist under redact=True fails closed.
+    list_dir = tmp_path / "list-mixed"
+    (list_dir / "Library" / "Preferences").mkdir(parents=True)
+    (list_dir / "Library" / "Preferences" / "Com.Example.Demo.plist").write_bytes(
+        plistlib.dumps(["not", "a", "dict"])
+    )
+    with pytest.raises(FabricError, match="Cannot redact non-dictionary preferences plist"):
+        create_simstate(
+            tmp_path / "list-mixed.simstate",
+            name="list-mixed",
+            bundle_id="com.example.demo",
+            files_dir=list_dir,
+            redact=True,
+        )
+
+    # 4. Observed empty {} preferences plist is preserved (distinct from absent plist).
+    (x86_container / "Library" / "Preferences" / "Com.Example.Demo.plist").unlink()
+    empty_plist = x86_container / "Library" / "Preferences" / "com.example.demo.plist"
+    empty_plist.write_bytes(plistlib.dumps({}, fmt=plistlib.FMT_BINARY))
+
+    empty_stage_mac = tmp_path / "mac-empty-stage"
+    empty_stage_mac.mkdir()
+    mac_empty = mac.capture_app_state("iPhone 18", "com.example.demo", empty_stage_mac)
+    assert mac_empty.data["defaults"] == {}
+    assert "Library/Preferences/com.example.demo.plist" in mac_empty.data["files"]
+
+    empty_state_path = tmp_path / "empty-plist.simstate"
+    empty_cap = capture_device_state(
+        paths,
+        device_name="sim1",
+        bundle_id="com.example.demo",
+        dest_path=empty_state_path,
+        redact=True,
+        executors={x86_manifest.node_id: (x86_manifest, x86)},
+    )
+    assert empty_cap.fixture.defaults == {}
+    assert "files/Library/Preferences/com.example.demo.plist" in empty_cap.fixture.member_hashes
+
+    # Absent plist produces NO preferences plist member.
+    empty_plist.unlink()
+    absent_state_path = tmp_path / "absent-plist.simstate"
+    absent_cap = capture_device_state(
+        paths,
+        device_name="sim1",
+        bundle_id="com.example.demo",
+        dest_path=absent_state_path,
+        redact=True,
+        executors={x86_manifest.node_id: (x86_manifest, x86)},
+    )
+    assert absent_cap.fixture.defaults == {}
+    assert (
+        "files/Library/Preferences/com.example.demo.plist" not in absent_cap.fixture.member_hashes
+    )
+
+    # Restoring empty-plist fixture recreates empty {}; restoring absent fixture leaves no plist.
+    restore_device_state(
+        paths,
+        state_path=empty_state_path,
+        device_name="sim1",
+        executors={x86_manifest.node_id: (x86_manifest, x86)},
+    )
+    assert empty_plist.is_file()
+    assert plistlib.loads(empty_plist.read_bytes()) == {}
+
+    restore_device_state(
+        paths,
+        state_path=absent_state_path,
+        device_name="sim1",
+        executors={x86_manifest.node_id: (x86_manifest, x86)},
+    )
+    assert not empty_plist.exists()
+
+
+def test_generated_prefs_plist_path_validated_against_file_tree(tmp_path: Path) -> None:
+    # 1. Conflicting directory entries for generated prefs plist fail at pack & verify.
+    for idx, conflicting_path in enumerate(
+        [
+            "Library/Preferences/com.example.demo.plist/child.txt",
+            "Library/Preferences/Com.Example.Demo.plist/child.txt",
+        ]
+    ):
+        with pytest.raises(FabricError, match="file/directory path conflict"):
+            create_simstate(
+                tmp_path / f"gen-conflict-{idx}.simstate",
+                name=f"gen-conflict-{idx}",
+                bundle_id="com.example.demo",
+                files_map={conflicting_path: b"nested"},
+                defaults={"theme": "dark"},
+            )
+        bad_tar = tmp_path / f"tar-gen-conflict-{idx}.simstate"
+        _build_raw_simstate_tar(
+            bad_tar,
+            bundle_id="com.example.demo",
+            defaults={"theme": "dark"},
+            files={f"files/{conflicting_path}": b"nested"},
+        )
+        with pytest.raises(FabricError, match="file/directory path conflict"):
+            load_simstate(bad_tar)
+
+    # 2. Existing regular file at exact or case-equivalent prefs plist path remains allowed.
+    for idx, regular_path in enumerate(
+        [
+            "Library/Preferences/com.example.demo.plist",
+            "Library/Preferences/Com.Example.Demo.plist",
+        ]
+    ):
+        ok_path = tmp_path / f"gen-regular-{idx}.simstate"
+        fix = create_simstate(
+            ok_path,
+            name=f"gen-regular-{idx}",
+            bundle_id="com.example.demo",
+            files_map={regular_path: plistlib.dumps({"old": 1})},
+            defaults={"theme": "dark"},
+        )
+        assert load_simstate(ok_path) == fix
+
+
+def test_restore_device_state_preserves_partial_permission_failure_details(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = SimboxPaths(home=tmp_path / "simbox-home")
+    state_file = tmp_path / "partial.simstate"
+    create_simstate(
+        state_file,
+        name="partial",
+        bundle_id="com.example.demo",
+        files_map={"Documents/a.txt": b"hello"},
+        defaults={"flag": True},
+        permissions={"camera": "grant", "photos": "grant"},
+    )
+
+    mac = MacNativeDriver()
+    mac_container = tmp_path / "mac-cont-partial"
+    (mac_container / "Documents").mkdir(parents=True)
+
+    def _partial_run(
+        cmd: Sequence[str], *, timeout: float = 30.0, max_bytes: int = 1024
+    ) -> subprocess.CompletedProcess[str]:
+        if "get_app_container" in cmd:
+            return subprocess.CompletedProcess(list(cmd), 0, stdout=f"{mac_container}\n", stderr="")
+        if "photos" in cmd:
+            raise FabricError("simctl privacy photos timed out")
+        return subprocess.CompletedProcess(list(cmd), 0, stdout="", stderr="")
+
+    monkeypatch.setattr(mac, "_require_binary", lambda name, hint="": "/usr/bin/xcrun")
+    monkeypatch.setattr(mac, "_resolve_device_udid", lambda name: "UDID-PARTIAL")
+    monkeypatch.setattr(mac, "_run_tool", _partial_run)
+
+    mac_manifest = NodeCapabilityManifest(
+        node_id=mac.node_id,
+        backend=BackendKind.MAC_NATIVE,
+        provenance=mac.provenance,
+        status=NodeStatus.READY,
+        host_os="darwin",
+        host_arch="arm64",
+        cpu_cores=8,
+        memory_gb=16.0,
+        supported_platforms=("ios",),
+        supported_steps=(StepKind.DEV_RUN,),
+        labels=("local",),
+    )
+
+    with pytest.raises(FabricError) as exc_info:
+        restore_device_state(
+            paths,
+            state_path=state_file,
+            device_name="iPhone-18",
+            executors={mac_manifest.node_id: (mac_manifest, mac)},
+        )
+    err_msg = exc_info.value.message
+    err_hint = exc_info.value.hint or ""
+    assert "2 container file(s) restored" in err_msg
+    assert "defaults written" in err_msg
+    assert "camera=grant" in err_msg
+    assert "photos" in err_msg
+    assert "timed out" in err_msg
+    assert "privacy" in err_hint.lower()
+    assert "app is installed" not in err_hint.lower()
+
+    # Alternate structured result keys (restored_file_count / files_restored) also surface clearly.
+    class _PartialCustomDriver(_FakeStateDriver):
+        def restore_app_state(
+            self,
+            name: str,
+            bundle_id: str,
+            files_root: Path,
+            *,
+            defaults: Mapping[str, Any] | None = None,
+            permissions: Mapping[str, str] | None = None,
+            strict_permissions: bool = False,
+            timeout: float = 60.0,
+        ) -> DriverActionResult:
+            return DriverActionResult(
+                ok=False,
+                action="restore_app_state",
+                node_id=self.node_id,
+                backend=self.backend,
+                device=name,
+                detail="partial failure",
+                data={
+                    "restored_file_count": 3,
+                    "permissions_applied": {"camera": "grant"},
+                    "permissions_failed": {"photos": "exit 1: denied"},
+                },
+            )
+
+    partial_drv = _PartialCustomDriver()
+    partial_manifest = partial_drv.probe_capabilities()
+    with pytest.raises(FabricError) as custom_exc:
+        restore_device_state(
+            paths,
+            state_path=state_file,
+            device_name="sim1",
+            executors={partial_manifest.node_id: (partial_manifest, partial_drv)},
+        )
+    assert "3 container file(s) restored" in custom_exc.value.message
+    assert "camera=grant" in custom_exc.value.message
+    assert "photos (exit 1: denied)" in custom_exc.value.message
+    assert "app is installed" not in (custom_exc.value.hint or "").lower()
+
+    # Non-partial failure (no permissions_failed) retains the generic install hint.
+    class _FailingStateDriver(_FakeStateDriver):
+        def restore_app_state(
+            self,
+            name: str,
+            bundle_id: str,
+            files_root: Path,
+            *,
+            defaults: Mapping[str, Any] | None = None,
+            permissions: Mapping[str, str] | None = None,
+            strict_permissions: bool = False,
+            timeout: float = 60.0,
+        ) -> DriverActionResult:
+            return DriverActionResult(
+                ok=False,
+                action="restore_app_state",
+                node_id=self.node_id,
+                backend=self.backend,
+                device=name,
+                detail="container missing",
+            )
+
+    fail_drv = _FailingStateDriver()
+    fail_manifest = fail_drv.probe_capabilities()
+    with pytest.raises(FabricError) as generic_exc:
+        restore_device_state(
+            paths,
+            state_path=state_file,
+            device_name="sim1",
+            executors={fail_manifest.node_id: (fail_manifest, fail_drv)},
+        )
+    assert "app is installed" in (generic_exc.value.hint or "")
+
+
+def test_mac_native_locale_unknown_read_fail_closed_and_failed_rollback_reporting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mac = MacNativeDriver()
+    monkeypatch.setattr(mac, "_require_binary", lambda name, hint="": "/usr/bin/xcrun")
+    monkeypatch.setattr(mac, "_resolve_device_udid", lambda name: "UDID-LOC")
+
+    # 1. Nonzero defaults read WITHOUT "does not exist" fails closed BEFORE writing AppleLocale.
+    seen_cmds: list[list[str]] = []
+
+    def _unknown_read_exit(
+        cmd: Sequence[str], *, timeout: float = 30.0, max_bytes: int = 1024
+    ) -> subprocess.CompletedProcess[str]:
+        seen_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(list(cmd), 1, stdout="", stderr="device is shutdown")
+
+    monkeypatch.setattr(mac, "_run_tool", _unknown_read_exit)
+    with pytest.raises(FabricError, match="Failed to read prior AppleLocale"):
+        mac.configure_ui("iPhone 18", locale="ja_JP")
+    assert len(seen_cmds) == 1
+    assert not any("write" in cmd for cmd in seen_cmds)
+
+    # 2. Tool exception during defaults read also fails closed BEFORE writing AppleLocale.
+    seen_cmds.clear()
+
+    def _unknown_read_exc(
+        cmd: Sequence[str], *, timeout: float = 30.0, max_bytes: int = 1024
+    ) -> subprocess.CompletedProcess[str]:
+        seen_cmds.append(list(cmd))
+        raise FabricError("defaults read timed out")
+
+    monkeypatch.setattr(mac, "_run_tool", _unknown_read_exc)
+    with pytest.raises(FabricError, match="Failed to read prior AppleLocale"):
+        mac.configure_ui("iPhone 18", locale="ja_JP")
+    assert len(seen_cmds) == 1
+
+    # 3. AppleLanguages nonzero exit + AppleLocale rollback nonzero exit reports BOTH errors.
+    def _lang_and_rollback_nonzero(
+        cmd: Sequence[str], *, timeout: float = 30.0, max_bytes: int = 1024
+    ) -> subprocess.CompletedProcess[str]:
+        if "read" in cmd and "AppleLocale" in cmd:
+            return subprocess.CompletedProcess(list(cmd), 0, stdout="en_US\n", stderr="")
+        if "write" in cmd and "AppleLocale" in cmd and "en_US" in cmd:
+            return subprocess.CompletedProcess(list(cmd), 2, stdout="", stderr="rollback disk full")
+        if "AppleLanguages" in cmd:
+            return subprocess.CompletedProcess(list(cmd), 1, stdout="", stderr="lang write failed")
+        return subprocess.CompletedProcess(list(cmd), 0, stdout="", stderr="")
+
+    monkeypatch.setattr(mac, "_run_tool", _lang_and_rollback_nonzero)
+    with pytest.raises(FabricError) as rb_exc1:
+        mac.configure_ui("iPhone 18", locale="ja_JP")
+    assert "AppleLanguages failed" in rb_exc1.value.message
+    assert "lang write failed" in rb_exc1.value.message
+    assert "rollback also failed" in rb_exc1.value.message
+    assert "exit 2" in rb_exc1.value.message
+    assert "rollback disk full" in rb_exc1.value.message
+
+    # 4. AppleLanguages exception + AppleLocale delete rollback exception reports BOTH errors.
+    def _lang_and_rollback_exc(
+        cmd: Sequence[str], *, timeout: float = 30.0, max_bytes: int = 1024
+    ) -> subprocess.CompletedProcess[str]:
+        if "read" in cmd and "AppleLocale" in cmd:
+            return subprocess.CompletedProcess(list(cmd), 1, stdout="", stderr="does not exist")
+        if "delete" in cmd and "AppleLocale" in cmd:
+            raise FabricError("delete rollback timed out")
+        if "AppleLanguages" in cmd:
+            raise FabricError("AppleLanguages RPC aborted")
+        return subprocess.CompletedProcess(list(cmd), 0, stdout="", stderr="")
+
+    monkeypatch.setattr(mac, "_run_tool", _lang_and_rollback_exc)
+    with pytest.raises(FabricError) as rb_exc2:
+        mac.configure_ui("iPhone 18", locale="ja_JP")
+    assert "AppleLanguages RPC aborted" in rb_exc2.value.message
+    assert "rollback also failed" in rb_exc2.value.message
+    assert "delete rollback timed out" in rb_exc2.value.message
+
+
+def test_cli_state_pack_defaults_json_raw_default_and_encoded_opt_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("SIMBOX_HOME", str(tmp_path / "simbox-home"))
+    marker_payload = {"__simbox_plist_type__": "data", "base64": "YWJj"}
+    defs_file = tmp_path / "defs.json"
+    defs_file.write_text(json.dumps({"entry": marker_payload}), encoding="utf-8")
+
+    # 1. Default (--defaults-json without --encoded-defaults) treats payload as raw UserDefaults.
+    raw_out = tmp_path / "raw.simstate"
+    assert (
+        cli_main(
+            [
+                "state",
+                "pack",
+                str(raw_out),
+                "--name",
+                "raw-defs",
+                "--bundle-id",
+                "com.example.demo",
+                "--defaults-json",
+                str(defs_file),
+                "--json",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    raw_fix = load_simstate(raw_out)
+    assert raw_fix.defaults["entry"]["__simbox_plist_type__"] == "dict"
+    raw_decoded = decode_plist_defaults(raw_fix.defaults)
+    assert isinstance(raw_decoded["entry"], dict)
+    assert raw_decoded["entry"] == marker_payload
+
+    # 2. Opt-in --encoded-defaults interprets marker JSON as encoded plist data.
+    enc_out = tmp_path / "enc.simstate"
+    assert (
+        cli_main(
+            [
+                "state",
+                "pack",
+                str(enc_out),
+                "--name",
+                "enc-defs",
+                "--bundle-id",
+                "com.example.demo",
+                "--defaults-json",
+                str(defs_file),
+                "--encoded-defaults",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    enc_fix = load_simstate(enc_out)
+    assert enc_fix.defaults["entry"] == marker_payload
+    enc_decoded = decode_plist_defaults(enc_fix.defaults)
+    assert isinstance(enc_decoded["entry"], bytes)
+    assert enc_decoded["entry"] == b"abc"
