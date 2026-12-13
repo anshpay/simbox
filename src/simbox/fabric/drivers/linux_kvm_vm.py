@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
 import sys
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
+from simbox.core.host import probe_host_vulkan_gpu
 from simbox.core.validate import validate_positive_timeout
 from simbox.engine import get_engine_status
 from simbox.errors import FabricError, ProfileError, SimboxError, VmError
@@ -47,6 +49,17 @@ from simbox.profiles import VmProfile, get_profile, list_profiles
 from simbox.vm import VmManager, VmRecord, get_vm_record
 
 _DEV_KVM = Path("/dev/kvm")
+_SAFE_UNQUOTED_CLI_TOKEN_RE = re.compile(r"^[A-Za-z0-9_./:@+=,-]+$", re.ASCII)
+
+
+def _quote_cli_arg(value: str | Path) -> str:
+    """Format a CLI argument safely for shell examples without inner single quotes."""
+    raw = str(value)
+    if raw and _SAFE_UNQUOTED_CLI_TOKEN_RE.match(raw):
+        return raw
+    escaped = raw.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("`", "\\`")
+    return f'"{escaped}"'
+
 
 _REIMS_TO_SIMBOX_PROFILE: dict[str, str] = {
     "vmapple-arm64": "macos27-arm64",
@@ -413,7 +426,7 @@ class LinuxKvmVmDriver:
                 gpu_name=None,
                 kvm_available=kvm_available,
                 engine_version=None,
-                supported_platforms=LINUX_KVM_VM_SUPPORTED_PLATFORMS,
+                supported_platforms=(),
                 supported_runtimes=(),
                 supported_steps=(),
                 labels=merge_labels(("local", "linux", accel_label), caller_labels),
@@ -434,6 +447,10 @@ class LinuxKvmVmDriver:
         )
 
         warnings: list[str] = [sanitize_warning(w) for w in engine_status.warnings if w]
+        gpu_available = False
+        gpu_name: str | None = None
+        gpu_label: str | None = None
+
         if not engine_status.installed:
             warnings.insert(
                 0,
@@ -451,12 +468,34 @@ class LinuxKvmVmDriver:
             if not supported_runtimes:
                 degraded = True
                 warnings.append("No QEMU system binaries discovered alongside reims-ctl.")
+
+            try:
+                gpu_probe = probe_host_vulkan_gpu()
+                gpu_available = gpu_probe.gpu_available
+                gpu_name = (
+                    sanitize_single_line(gpu_probe.gpu_name, max_len=256) or None
+                    if isinstance(gpu_probe.gpu_name, str) and gpu_probe.gpu_name.strip()
+                    else None
+                )
+                gpu_label = "gpu" if gpu_available else "cpu-only"
+                if not gpu_available and gpu_probe.warning:
+                    warnings.append(sanitize_warning(gpu_probe.warning))
+            except (SimboxError, OSError) as exc:
+                degraded = True
+                gpu_label = "cpu-only"
+                warnings.append(sanitize_warning(f"Host Vulkan GPU probe failed: {exc}"))
+
             status = NodeStatus.DEGRADED if degraded else NodeStatus.READY
 
-        supported_steps: tuple[StepKind, ...] = (
-            ()
-            if status in (NodeStatus.OFFLINE, NodeStatus.UNSUPPORTED)
-            else LINUX_KVM_VM_SUPPORTED_STEPS
+        can_boot = status not in (NodeStatus.OFFLINE, NodeStatus.UNSUPPORTED) and bool(
+            supported_runtimes
+        )
+        supported_platforms: tuple[str, ...] = LINUX_KVM_VM_SUPPORTED_PLATFORMS if can_boot else ()
+        supported_steps: tuple[StepKind, ...] = LINUX_KVM_VM_SUPPORTED_STEPS if can_boot else ()
+        base_labels = (
+            ("local", "linux", accel_label, gpu_label)
+            if gpu_label is not None
+            else ("local", "linux", accel_label)
         )
         return NodeCapabilityManifest(
             node_id=effective_node_id,
@@ -467,14 +506,14 @@ class LinuxKvmVmDriver:
             host_arch=host_arch,
             cpu_cores=cpu_cores,
             memory_gb=memory_gb,
-            gpu_available=False,
-            gpu_name=None,
+            gpu_available=gpu_available,
+            gpu_name=gpu_name,
             kvm_available=kvm_available,
             engine_version=engine_version,
-            supported_platforms=LINUX_KVM_VM_SUPPORTED_PLATFORMS,
+            supported_platforms=supported_platforms,
             supported_runtimes=supported_runtimes,
             supported_steps=supported_steps,
-            labels=merge_labels(("local", "linux", accel_label), caller_labels),
+            labels=merge_labels(base_labels, caller_labels),
             warnings=tuple(warnings),
             probed_at=probed_at,
         )
@@ -1276,6 +1315,7 @@ class LinuxKvmVmDriver:
         )
 
         started = time.monotonic()
+        quoted_path = _quote_cli_arg(clean_path)
         if clean_sim is None:
             return DriverActionResult(
                 ok=False,
@@ -1286,8 +1326,8 @@ class LinuxKvmVmDriver:
                 detail=(
                     f"KVM VM {clean_name!r} manages a macOS VM lifecycle, not an individual "
                     "guest simulator. Specify an explicit guest simulator target via "
-                    f"'simbox iphone install --vm {clean_name} --device <udid-or-name> "
-                    f"{clean_path}' or pass guest_simulator=<udid-or-name>."
+                    f"'simbox iphone install {clean_name} <udid-or-name> "
+                    f"{quoted_path}' or pass guest_simulator=<udid-or-name>."
                 ),
                 duration_ms=self._duration_ms(started),
                 data={
@@ -1296,6 +1336,7 @@ class LinuxKvmVmDriver:
                 },
             )
 
+        quoted_sim = _quote_cli_arg(clean_sim)
         bridge = self._resolve_iphone_bridge(clean_name)
         if bridge is None:
             return DriverActionResult(
@@ -1307,8 +1348,8 @@ class LinuxKvmVmDriver:
                 detail=(
                     f"VM {clean_name!r} has no registered guest SSH bridge record. "
                     f"Register the VM with 'simbox vm register {clean_name}' or install over "
-                    f"guest SSH using 'simbox iphone install --vm {clean_name} "
-                    f"--device {clean_sim} {clean_path}'."
+                    f"guest SSH using 'simbox iphone install {clean_name} "
+                    f"{quoted_sim} {quoted_path}'."
                 ),
                 duration_ms=self._duration_ms(started),
                 data={
@@ -1376,6 +1417,7 @@ class LinuxKvmVmDriver:
         )
 
         started = time.monotonic()
+        quoted_bundle = _quote_cli_arg(clean_bundle)
         if clean_sim is None:
             return DriverActionResult(
                 ok=False,
@@ -1386,8 +1428,8 @@ class LinuxKvmVmDriver:
                 detail=(
                     f"KVM VM {clean_name!r} manages a macOS VM lifecycle, not an individual "
                     "guest simulator. Specify an explicit guest simulator target via "
-                    f"'simbox iphone launch --vm {clean_name} --device <udid-or-name> "
-                    f"{clean_bundle}' or pass guest_simulator=<udid-or-name>."
+                    f"'simbox iphone launch {clean_name} <udid-or-name> "
+                    f"{quoted_bundle}' or pass guest_simulator=<udid-or-name>."
                 ),
                 duration_ms=self._duration_ms(started),
                 data={
@@ -1396,6 +1438,7 @@ class LinuxKvmVmDriver:
                 },
             )
 
+        quoted_sim = _quote_cli_arg(clean_sim)
         bridge = self._resolve_iphone_bridge(clean_name)
         if bridge is None:
             return DriverActionResult(
@@ -1407,8 +1450,8 @@ class LinuxKvmVmDriver:
                 detail=(
                     f"VM {clean_name!r} has no registered guest SSH bridge record. "
                     f"Register the VM with 'simbox vm register {clean_name}' or launch over "
-                    f"guest SSH using 'simbox iphone launch --vm {clean_name} "
-                    f"--device {clean_sim} {clean_bundle}'."
+                    f"guest SSH using 'simbox iphone launch {clean_name} "
+                    f"{quoted_sim} {quoted_bundle}'."
                 ),
                 duration_ms=self._duration_ms(started),
                 data={
@@ -1473,6 +1516,7 @@ class LinuxKvmVmDriver:
         )
 
         started = time.monotonic()
+        quoted_out = _quote_cli_arg(clean_out)
         if clean_sim is None:
             return DriverActionResult(
                 ok=False,
@@ -1483,9 +1527,9 @@ class LinuxKvmVmDriver:
                 detail=(
                     f"KVM VM {clean_name!r} manages a macOS VM lifecycle, not an individual "
                     "guest simulator. Capture a guest simulator screenshot explicitly via "
-                    f"'simbox iphone screenshot --vm {clean_name} --device <udid-or-name> "
-                    f"{clean_out}', pass guest_simulator=<udid-or-name>, or use "
-                    f"'simbox vm screendump {clean_name} {clean_out}' for a QMP framebuffer."
+                    f"'simbox iphone screenshot {clean_name} <udid-or-name> "
+                    f"--out {quoted_out}', pass guest_simulator=<udid-or-name>, or use "
+                    f"'simbox vm screendump {clean_name} --out {quoted_out}' for a QMP framebuffer."
                 ),
                 duration_ms=self._duration_ms(started),
                 data={
@@ -1506,7 +1550,7 @@ class LinuxKvmVmDriver:
                     f"VM {clean_name!r} has no registered guest SSH bridge record. "
                     f"Register the VM with 'simbox vm register {clean_name}' to capture "
                     f"simulator screenshots via guest SSH, or use 'simbox vm screendump "
-                    f"{clean_name} {clean_out}' for a QMP framebuffer capture."
+                    f"{clean_name} --out {quoted_out}' for a QMP framebuffer capture."
                 ),
                 duration_ms=self._duration_ms(started),
                 data={

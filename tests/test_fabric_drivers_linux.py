@@ -19,6 +19,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from simbox.core.host import HostVulkanGpuProbe
 from simbox.engine.models import EngineStatus
 from simbox.errors import FabricError, IphoneBridgeError, QmpError, SubprocessError, VmError
 from simbox.fabric.drivers.linux_kvm_vm import (
@@ -27,7 +28,6 @@ from simbox.fabric.drivers.linux_kvm_vm import (
     LinuxKvmVmDriver,
 )
 from simbox.fabric.drivers.linux_x86sim import (
-    LINUX_X86SIM_SUPPORTED_PLATFORMS,
     LINUX_X86SIM_SUPPORTED_STEPS,
     LinuxX86SimDriver,
 )
@@ -544,7 +544,7 @@ class TestLinuxX86SimDriver:
         assert manifest.gpu_available is True
         assert manifest.gpu_name == "NVIDIA GeForce RTX 4090"
         assert manifest.engine_version == "0.5.0"
-        assert manifest.supported_platforms == LINUX_X86SIM_SUPPORTED_PLATFORMS
+        assert manifest.supported_platforms == ("ios", "ipados")
         assert manifest.supported_runtimes == ("iOS 27.2 (24B8117)",)
         assert "24B8117" not in manifest.supported_runtimes
         assert "iOS 27.2" not in manifest.supported_runtimes
@@ -594,7 +594,15 @@ class TestLinuxX86SimDriver:
         monkeypatch.setattr(
             NativeSimulatorClient,
             "list_runtimes",
-            lambda _self, *_a, **_kw: [],
+            lambda _self, *_a, **_kw: [
+                X86SimRuntime(
+                    build="24B8117",
+                    name="iOS 27.2",
+                    size_gb=8.1,
+                    platform="ios",
+                    downloaded=True,
+                )
+            ],
         )
         monkeypatch.setattr(
             "simbox.fabric.drivers.linux_x86sim.probe_x86sim_gpu_report",
@@ -608,10 +616,38 @@ class TestLinuxX86SimDriver:
         assert cpu_manifest.status is NodeStatus.READY
         assert cpu_manifest.gpu_available is False
         assert cpu_manifest.gpu_name == "llvmpipe"
+        assert cpu_manifest.supported_platforms == ("ios", "ipados")
+        assert cpu_manifest.supported_steps == LINUX_X86SIM_SUPPORTED_STEPS
         assert "cpu-only" in cpu_manifest.labels
         assert "gpu" not in cpu_manifest.labels
 
+        # Zero downloaded runtimes -> DEGRADED, empty platforms/steps, actionable warning.
+        monkeypatch.setattr(
+            NativeSimulatorClient,
+            "list_runtimes",
+            lambda _self, *_a, **_kw: [],
+        )
+        no_rt_manifest = driver.probe_capabilities()
+        assert no_rt_manifest.status is NodeStatus.DEGRADED
+        assert no_rt_manifest.supported_platforms == ()
+        assert no_rt_manifest.supported_runtimes == ()
+        assert no_rt_manifest.supported_steps == ()
+        assert any("simbox native runtime fetch" in w for w in no_rt_manifest.warnings)
+
         # Now simulate a failing GPU probe -> DEGRADED with warning, no raw traceback.
+        monkeypatch.setattr(
+            NativeSimulatorClient,
+            "list_runtimes",
+            lambda _self, *_a, **_kw: [
+                X86SimRuntime(
+                    build="24B8117",
+                    name="iOS 27.2",
+                    size_gb=8.1,
+                    platform="ios",
+                    downloaded=True,
+                )
+            ],
+        )
         monkeypatch.setattr(
             "simbox.fabric.drivers.linux_x86sim.probe_x86sim_gpu_report",
             MagicMock(side_effect=SubprocessError("vulkaninfo failed")),
@@ -1899,8 +1935,24 @@ class TestLinuxKvmVmDriver:
         monkeypatch.setattr("simbox.fabric.protocol._PROC_MEMINFO", fake_meminfo)
         monkeypatch.setattr("simbox.fabric.drivers.linux_kvm_vm._DEV_KVM", fake_kvm)
         monkeypatch.setattr(
+            "simbox.fabric.drivers.linux_kvm_vm.probe_host_vulkan_gpu",
+            lambda: HostVulkanGpuProbe(
+                gpu_available=True,
+                gpu_name="AMD Radeon Graphics (RADV RENOIR)",
+                state="hardware",
+            ),
+        )
+        monkeypatch.setattr(
             "simbox.fabric.drivers.linux_kvm_vm.get_engine_status",
             lambda _paths: _make_engine_status(installed=True, with_qemu=True, version="0.9.1"),
+        )
+        monkeypatch.setattr(
+            "simbox.fabric.drivers.linux_kvm_vm.probe_host_vulkan_gpu",
+            lambda: HostVulkanGpuProbe(
+                gpu_available=True,
+                gpu_name="AMD Radeon Graphics (RADV RENOIR)",
+                state="hardware",
+            ),
         )
 
         driver = LinuxKvmVmDriver(paths=_make_paths(tmp_path))
@@ -1908,6 +1960,8 @@ class TestLinuxKvmVmDriver:
 
         assert manifest.status is NodeStatus.READY
         assert manifest.kvm_available is True
+        assert manifest.gpu_available is True
+        assert manifest.gpu_name == "AMD Radeon Graphics (RADV RENOIR)"
         assert manifest.engine_version == "0.9.1"
         assert manifest.memory_gb == 32.0
         assert manifest.supported_platforms == ("macos",)
@@ -1925,6 +1979,8 @@ class TestLinuxKvmVmDriver:
         assert "local" in manifest.labels
         assert "linux" in manifest.labels
         assert "kvm" in manifest.labels
+        assert "gpu" in manifest.labels
+        assert "cpu-only" not in manifest.labels
         assert "datacenter" in manifest.labels
         assert manifest.warnings == ()
 
@@ -1940,14 +1996,31 @@ class TestLinuxKvmVmDriver:
             "simbox.fabric.drivers.linux_kvm_vm.get_engine_status",
             lambda _paths: _make_engine_status(installed=True, with_qemu=True),
         )
+        monkeypatch.setattr(
+            "simbox.fabric.drivers.linux_kvm_vm.probe_host_vulkan_gpu",
+            lambda: HostVulkanGpuProbe(
+                gpu_available=False,
+                gpu_name="llvmpipe (LLVM 19.1.7, 256 bits)",
+                state="software",
+                warning=(
+                    "Only software Vulkan renderer detected (llvmpipe); "
+                    "hardware Vulkan GPU unavailable."
+                ),
+            ),
+        )
 
         driver = LinuxKvmVmDriver(paths=_make_paths(tmp_path))
         manifest = driver.probe_capabilities()
         assert manifest.status is NodeStatus.DEGRADED
         assert manifest.kvm_available is False
+        assert manifest.gpu_available is False
+        assert manifest.gpu_name == "llvmpipe (LLVM 19.1.7, 256 bits)"
         assert "tcg" in manifest.labels
         assert "kvm" not in manifest.labels
+        assert "cpu-only" in manifest.labels
+        assert "gpu" not in manifest.labels
         assert any("TCG" in w for w in manifest.warnings)
+        assert any("software Vulkan" in w for w in manifest.warnings)
 
     def test_probe_missing_engine_offline(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -1984,6 +2057,14 @@ class TestLinuxKvmVmDriver:
         monkeypatch.setattr("platform.machine", lambda: "x86_64")
         monkeypatch.setattr("simbox.fabric.protocol._PROC_MEMINFO", fake_meminfo)
         monkeypatch.setattr("simbox.fabric.drivers.linux_kvm_vm._DEV_KVM", fake_kvm)
+        monkeypatch.setattr(
+            "simbox.fabric.drivers.linux_kvm_vm.probe_host_vulkan_gpu",
+            lambda: HostVulkanGpuProbe(
+                gpu_available=True,
+                gpu_name="AMD Radeon Graphics (RADV RENOIR)",
+                state="hardware",
+            ),
+        )
 
         # 1. Both x86_64 and aarch64 QEMU present: profile names first, deduplicated tokens.
         monkeypatch.setattr(

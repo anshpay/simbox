@@ -83,6 +83,14 @@ _PLATFORM_DISPLAY_NAME: dict[str, str] = {
     "visionos": "visionOS",
     "xros": "visionOS",
 }
+_RUNTIME_PLATFORM_TO_SUPPORTED_PLATFORMS: dict[str, tuple[str, ...]] = {
+    "ios": ("ios", "ipados"),
+    "ipados": ("ipados",),
+    "watchos": ("watchos",),
+    "tvos": ("tvos",),
+    "visionos": ("visionos",),
+    "xros": ("visionos",),
+}
 _RUNTIME_BUILD_RE = re.compile(
     r"(?<![A-Za-z0-9])([0-9]{1,3}[A-Za-z][0-9]{1,6}[A-Za-z]{0,2})(?![A-Za-z0-9])",
     re.ASCII,
@@ -130,6 +138,28 @@ def _extract_runtime_build(text: str) -> str | None:
     return match.group(1) if match is not None else None
 
 
+def _resolve_runtime_platform(rt: X86SimRuntime) -> str:
+    """Resolve canonical runtime platform from explicit metadata, name, or build ID."""
+    field_plat = _normalize_platform_key(rt.platform) if rt.platform.strip() else ""
+    name_plat = _extract_runtime_platform(rt.name) or ""
+    build_plat = ""
+    if rt.build.strip():
+        inferred = infer_runtime_platform(rt.build.strip())
+        if inferred is not None:
+            build_plat = _normalize_platform_key(inferred)
+
+    if not field_plat:
+        return name_plat or build_plat
+    # X86SimRuntime.platform defaults to "ios"; honor a non-iOS platform stated in
+    # the runtime name or build ID rather than misadvertising it as iOS/iPadOS.
+    if field_plat == "ios":
+        if name_plat and name_plat != "ios":
+            return name_plat
+        if build_plat and build_plat != "ios":
+            return build_plat
+    return field_plat
+
+
 def _canonical_runtime_tokens(rt: X86SimRuntime) -> tuple[str, ...]:
     """Build a complete, self-describing canonical runtime record for ``rt``.
 
@@ -141,15 +171,7 @@ def _canonical_runtime_tokens(rt: X86SimRuntime) -> tuple[str, ...]:
     build = rt.build.strip()
     clean_name = rt.name.strip()
     version = rt.version.strip() or (_extract_runtime_version(clean_name) or "")
-    plat_key = (
-        _normalize_platform_key(rt.platform)
-        if rt.platform.strip()
-        else (_extract_runtime_platform(clean_name) or "")
-    )
-    if not plat_key and build:
-        inferred = infer_runtime_platform(build)
-        if inferred is not None:
-            plat_key = _normalize_platform_key(inferred)
+    plat_key = _resolve_runtime_platform(rt)
     plat_display = _PLATFORM_DISPLAY_NAME.get(plat_key, "")
 
     candidate = ""
@@ -444,7 +466,7 @@ class LinuxX86SimDriver:
                 gpu_name=None,
                 kvm_available=False,
                 engine_version=None,
-                supported_platforms=LINUX_X86SIM_SUPPORTED_PLATFORMS,
+                supported_platforms=(),
                 supported_runtimes=(),
                 supported_steps=(),
                 labels=merge_labels(("local", "linux", "cpu-only"), caller_labels),
@@ -466,12 +488,12 @@ class LinuxX86SimDriver:
                 gpu_name=None,
                 kvm_available=False,
                 engine_version=None,
-                supported_platforms=LINUX_X86SIM_SUPPORTED_PLATFORMS,
+                supported_platforms=(),
                 supported_runtimes=(),
                 supported_steps=(),
                 labels=merge_labels(("local", "linux", "cpu-only"), caller_labels),
                 warnings=(
-                    "x86sim binary is not installed; run 'simbox native install' to enable it.",
+                    "x86sim binary is not installed; run 'simbox native setup' to enable it.",
                 ),
                 probed_at=probed_at,
             )
@@ -500,7 +522,9 @@ class LinuxX86SimDriver:
             degraded = True
             warnings.append(sanitize_warning(f"x86sim readiness probe failed: {exc}"))
 
-        if readiness is not None and not readiness.ready:
+        if readiness is not None and (
+            not readiness.ready or not readiness.can_boot_now or bool(readiness.boot_blockers)
+        ):
             degraded = True
             added_reason = False
             if readiness.missing_assets:
@@ -514,9 +538,16 @@ class LinuxX86SimDriver:
                 warnings.append(sanitize_warning(f"x86sim boot blocker: {blocker}"))
                 added_reason = True
             if not added_reason:
-                warnings.append("x86sim readiness check reported host is not ready.")
+                if not readiness.can_boot_now:
+                    warnings.append(
+                        "x86sim readiness check reported host cannot boot simulators now."
+                    )
+                else:
+                    warnings.append("x86sim readiness check reported host is not ready.")
 
         supported_runtimes: list[str] = []
+        seen_platforms: set[str] = set()
+        runtime_probe_ok = False
         try:
             runtime_client = (
                 self._client_override
@@ -528,9 +559,13 @@ class LinuxX86SimDriver:
                 )
             )
             runtimes = self._list_runtimes_json(runtime_client)
+            runtime_probe_ok = True
             downloaded_rts = [rt for rt in runtimes if rt.downloaded]
             seen_rts: set[str] = set()
             for rt in downloaded_rts:
+                rt_platform = _resolve_runtime_platform(rt)
+                for plat in _RUNTIME_PLATFORM_TO_SUPPORTED_PLATFORMS.get(rt_platform, ()):
+                    seen_platforms.add(plat)
                 for token in _canonical_runtime_tokens(rt):
                     if token not in seen_rts:
                         seen_rts.add(token)
@@ -538,6 +573,14 @@ class LinuxX86SimDriver:
         except (SimboxError, OSError) as exc:
             degraded = True
             warnings.append(sanitize_warning(f"x86sim runtime probe failed: {exc}"))
+
+        if runtime_probe_ok and not supported_runtimes:
+            degraded = True
+            if not any("no runtimes" in w.lower() for w in warnings):
+                warnings.append(
+                    "No x86sim runtimes are downloaded; run 'simbox native runtime fetch <build>' "
+                    "or 'simbox native setup'."
+                )
 
         gpu_available = False
         gpu_name: str | None = None
@@ -564,6 +607,20 @@ class LinuxX86SimDriver:
             degraded = True
             warnings.append(sanitize_warning(f"x86sim GPU probe failed: {exc}"))
 
+        can_boot = (
+            readiness is not None
+            and readiness.ready
+            and readiness.can_boot_now
+            and not readiness.boot_blockers
+            and bool(supported_runtimes)
+        )
+        if not can_boot:
+            degraded = True
+
+        supported_platforms: tuple[str, ...] = tuple(
+            plat for plat in LINUX_X86SIM_SUPPORTED_PLATFORMS if plat in seen_platforms
+        )
+        supported_steps: tuple[StepKind, ...] = LINUX_X86SIM_SUPPORTED_STEPS if can_boot else ()
         status = NodeStatus.DEGRADED if degraded else NodeStatus.READY
         gpu_label = "gpu" if gpu_available else "cpu-only"
         return NodeCapabilityManifest(
@@ -579,9 +636,9 @@ class LinuxX86SimDriver:
             gpu_name=gpu_name,
             kvm_available=False,
             engine_version=engine_version,
-            supported_platforms=LINUX_X86SIM_SUPPORTED_PLATFORMS,
+            supported_platforms=supported_platforms,
             supported_runtimes=tuple(supported_runtimes),
-            supported_steps=LINUX_X86SIM_SUPPORTED_STEPS,
+            supported_steps=supported_steps,
             labels=merge_labels(("local", "linux", gpu_label), caller_labels),
             warnings=tuple(warnings),
             probed_at=probed_at,
