@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import os
 import selectors
+import signal
 import subprocess
 import threading
 import time
@@ -253,3 +254,141 @@ def run_bounded(
         return prefix + value.replace("\r\n", "\n").replace("\r", "\n")
 
     return subprocess.CompletedProcess(argv, code, decode(0), decode(1))
+
+
+def _terminate_process_group(proc: subprocess.Popen[bytes], pgid: int) -> None:
+    """Terminate and unconditionally SIGKILL the entire process group, then reap ``proc``."""
+    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+        os.killpg(pgid, signal.SIGTERM)
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=2.0)
+    # Always escalate SIGKILL to the entire process group so surviving descendants holding
+    # pipes open are terminated even when the group leader already exited cleanly on SIGTERM.
+    with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+        os.killpg(pgid, signal.SIGKILL)
+    with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+        proc.wait(timeout=2.0)
+
+
+def run_process_group_bounded(
+    argv: Sequence[str],
+    *,
+    cwd: Path | str,
+    env: Mapping[str, str],
+    timeout_seconds: float,
+    max_stream_bytes: int,
+) -> tuple[int, str, str, bool, bool]:
+    """Run ``argv`` in a dedicated session/process group with bounded pipe capture.
+
+    Uses a single non-blocking selector loop (zero lingering reader threads), enters
+    process-group cleanup protection immediately after ``Popen``, kills the entire
+    process group (``SIGTERM`` then unconditional ``SIGKILL``) on timeout or any
+    ``BaseException``, and returns ``(rc, stdout, stderr, stdout_trunc, stderr_trunc)``.
+    """
+    cmd = list(argv)
+    if not cmd:
+        raise SubprocessError("Command argv must not be empty")
+    if max_stream_bytes <= 0:
+        raise ValueError("max_stream_bytes must be positive")
+    deadline = time.monotonic() + timeout_seconds
+    buffers = (bytearray(), bytearray())
+    truncated = [False, False]
+
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(cwd),
+            env=dict(env),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        raise SubprocessError(f"Failed to execute {cmd[0]!r}: {exc}", cmd=cmd) from exc
+
+    pgid = proc.pid
+    timed_out = False
+    terminated = False
+
+    def _ensure_terminated() -> None:
+        nonlocal terminated
+        if not terminated:
+            terminated = True
+            _terminate_process_group(proc, pgid)
+
+    try:
+        with selectors.DefaultSelector() as selector:
+            for index, pipe in enumerate((proc.stdout, proc.stderr)):
+                if pipe is None:
+                    raise SubprocessError("Missing subprocess pipe", cmd=cmd)
+                os.set_blocking(pipe.fileno(), False)
+                selector.register(pipe, selectors.EVENT_READ, index)
+
+            while selector.get_map():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    timed_out = True
+                    break
+                events = selector.select(timeout=min(remaining, 0.2))
+                if not events:
+                    continue
+                for key, _ in events:
+                    if time.monotonic() >= deadline:
+                        timed_out = True
+                        break
+                    try:
+                        chunk = os.read(key.fd, 65536)
+                    except BlockingIOError:
+                        continue
+                    if not chunk:
+                        selector.unregister(key.fd)
+                        continue
+                    idx = int(key.data)
+                    buf = buffers[idx]
+                    rem = max_stream_bytes - len(buf)
+                    if rem > 0:
+                        buf.extend(chunk[:rem])
+                        if len(chunk) > rem:
+                            truncated[idx] = True
+                    else:
+                        truncated[idx] = True
+                if timed_out:
+                    break
+
+            if timed_out:
+                _ensure_terminated()
+                raise SubprocessError(
+                    f"Command timed out after {timeout_seconds:g}s",
+                    cmd=cmd,
+                    stdout=buffers[0].decode("utf-8", errors="replace"),
+                    stderr=buffers[1].decode("utf-8", errors="replace"),
+                )
+
+            rem_wait = max(0.0, deadline - time.monotonic())
+            try:
+                rc = proc.wait(timeout=rem_wait)
+            except subprocess.TimeoutExpired as exc:
+                _ensure_terminated()
+                raise SubprocessError(
+                    f"Command timed out after {timeout_seconds:g}s",
+                    cmd=cmd,
+                    stdout=buffers[0].decode("utf-8", errors="replace"),
+                    stderr=buffers[1].decode("utf-8", errors="replace"),
+                ) from exc
+    except BaseException:
+        _ensure_terminated()
+        raise
+    finally:
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                with contextlib.suppress(OSError, ValueError):
+                    pipe.close()
+
+    return (
+        rc,
+        buffers[0].decode("utf-8", errors="replace"),
+        buffers[1].decode("utf-8", errors="replace"),
+        truncated[0],
+        truncated[1],
+    )

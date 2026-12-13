@@ -225,6 +225,24 @@ def _validate_optional_str(
     )
 
 
+_BUNDLE_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,254}\Z")
+
+
+def validate_bundle_identifier(value: object, field_name: str = "bundle_id") -> str:
+    """Validate an Apple/mobile bundle identifier (2..255 ASCII chars, matching driver checks)."""
+    if not isinstance(value, str):
+        raise FabricError(f"{field_name} must be a string, got {type(value).__name__}")
+    if (
+        not value
+        or ".." in value
+        or has_control_chars(value)
+        or has_surrogates(value)
+        or not _BUNDLE_IDENTIFIER_RE.match(value)
+    ):
+        raise FabricError(f"Invalid {field_name} {value!r}")
+    return value
+
+
 def _validate_safe_token(
     value: object,
     field_name: str,
@@ -1386,7 +1404,7 @@ class ArtifactManifest:
             )
         _validate_safe_token(self.name, "ArtifactManifest.name", max_len=MAX_ARTIFACT_NAME_LENGTH)
         if self.bundle_id is not None:
-            validate_fabric_slug(self.bundle_id, "ArtifactManifest.bundle_id")
+            validate_bundle_identifier(self.bundle_id, "ArtifactManifest.bundle_id")
         if self.arch is not None:
             validate_fabric_slug(self.arch, "ArtifactManifest.arch")
         _validate_int(self.total_bytes, "ArtifactManifest.total_bytes", minimum=0)
@@ -1461,7 +1479,9 @@ class ArtifactManifest:
             bundle_id=(
                 None
                 if mapping.get("bundle_id") is None
-                else validate_fabric_slug(mapping.get("bundle_id"), "ArtifactManifest.bundle_id")
+                else validate_bundle_identifier(
+                    mapping.get("bundle_id"), "ArtifactManifest.bundle_id"
+                )
             ),
             arch=(
                 None
@@ -2154,5 +2174,6 @@ __all__ = [
     "TopologyPlan",
     "WorkflowStepSpec",
     "is_apple_hardware_provenance",
+    "validate_bundle_identifier",
     "validate_fabric_slug",
 ]

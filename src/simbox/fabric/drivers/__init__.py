@@ -9,6 +9,7 @@ from simbox.fabric.drivers.mac_native import MacNativeDriver
 from simbox.fabric.drivers.remote_mesh import (
     RemoteMeshClient,
     RemoteMeshDriver,
+    build_remote_mesh_executors,
     collect_remote_mesh_manifests,
 )
 from simbox.fabric.protocol import DriverRegistry
@@ -34,5 +35,6 @@ __all__ = [
     "RemoteMeshClient",
     "RemoteMeshDriver",
     "build_default_registry",
+    "build_remote_mesh_executors",
     "collect_remote_mesh_manifests",
 ]

@@ -1,0 +1,1581 @@
+"""End-to-end live loopback tests for CAS wire sync, job-scoped auth, and remote run_step."""
+
+from __future__ import annotations
+
+import contextlib
+import http.client
+import json
+import os
+import socket
+import stat
+import subprocess
+import threading
+import time
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from simbox.deploy.mesh import MeshBroker
+from simbox.deploy.mesh_worker import (
+    MeshWorkerConfig,
+    WorkerOpJournal,
+    _compact_413_result,
+    _deliver_completion,
+    _execute_leased_with_journal,
+    _WorkerOpEntry,
+    download_worker_artifact,
+    execute_mesh_job,
+    pair_mesh_worker,
+    serve_mesh_worker,
+    upload_worker_artifact,
+)
+from simbox.deploy.models import DeployConfig
+from simbox.deploy.onboarding import OnboardingManager
+from simbox.deploy.server import SimboxDeployServer
+from simbox.errors import FabricError
+from simbox.fabric.artifacts import ArtifactStore
+from simbox.fabric.cas_transfer import pack_artifact_archive
+from simbox.fabric.drivers.remote_mesh import (
+    RemoteMeshClient,
+    RemoteMeshDriver,
+    build_remote_mesh_executors,
+)
+from simbox.fabric.mesh_protocol import (
+    DEFAULT_INSTALL_EXEC_TIMEOUT_SECONDS,
+    MAX_STEP_LOG_BYTES,
+    MESH_PROTOCOL_VERSION,
+    MeshJobRequest,
+    MeshJobResult,
+    MeshOperationError,
+    compute_request_digest,
+    generate_op_id,
+    verify_git_source_rev,
+)
+from simbox.fabric.models import (
+    BackendKind,
+    DeviceSpec,
+    DriverActionResult,
+    HardwareProvenance,
+    NodeCapabilityManifest,
+    NodeStatus,
+    StepKind,
+)
+from simbox.paths import SimboxPaths
+
+
+class _RecordingDriver:
+    def __init__(
+        self,
+        *,
+        node_id: str = "mac-cas-1",
+        backend: BackendKind = BackendKind.MAC_NATIVE,
+        provenance: HardwareProvenance = HardwareProvenance.APPLE_HARDWARE,
+    ) -> None:
+        self._node_id = node_id
+        self._backend = backend
+        self._provenance = provenance
+        self.installed: list[dict[str, Any]] = []
+
+    @property
+    def node_id(self) -> str:
+        return self._node_id
+
+    @property
+    def backend(self) -> BackendKind:
+        return self._backend
+
+    @property
+    def provenance(self) -> HardwareProvenance:
+        return self._provenance
+
+    def probe_capabilities(
+        self, *, node_id: str | None = None, labels: tuple[str, ...] = ()
+    ) -> NodeCapabilityManifest:
+        return NodeCapabilityManifest(
+            node_id=node_id or self._node_id,
+            backend=self._backend,
+            provenance=self._provenance,
+            status=NodeStatus.READY,
+            host_os="darwin",
+            host_arch="arm64",
+            cpu_cores=8,
+            memory_gb=16.0,
+            supported_steps=(
+                StepKind.BUILD,
+                StepKind.TEST,
+                StepKind.SIGN,
+                StepKind.VERIFY,
+            ),
+            labels=("apple-hardware", *labels),
+        )
+
+    def list_devices(self) -> list[dict[str, Any]]:
+        return [{"name": "iphone-17", "state": "Booted"}]
+
+    def ensure_device(self, spec: DeviceSpec, *, dry_run: bool = False) -> DriverActionResult:
+        return DriverActionResult(
+            ok=True,
+            backend=self._backend,
+            node_id=self._node_id,
+            action="ensure-device",
+            device=spec.name,
+            detail="ensured",
+        )
+
+    def boot_device(
+        self, device_name: str, *, preset: str | None = None, dry_run: bool = False
+    ) -> DriverActionResult:
+        return DriverActionResult(
+            ok=True,
+            backend=self._backend,
+            node_id=self._node_id,
+            action="boot-device",
+            device=device_name,
+            detail="booted",
+        )
+
+    def stop_device(self, device_name: str, *, dry_run: bool = False) -> DriverActionResult:
+        return DriverActionResult(
+            ok=True,
+            backend=self._backend,
+            node_id=self._node_id,
+            action="stop-device",
+            device=device_name,
+            detail="stopped",
+        )
+
+    def install_app(
+        self, device_name: str, app_path: Path, *, timeout: float = 120.0
+    ) -> DriverActionResult:
+        exe_mode = stat.S_IMODE(os.lstat(app_path / "Demo").st_mode) & 0o777
+        self.installed.append(
+            {
+                "device_name": device_name,
+                "name": app_path.name,
+                "exe_mode": exe_mode,
+                "plist": (app_path / "Info.plist").read_text(encoding="utf-8"),
+            }
+        )
+        return DriverActionResult(
+            ok=True,
+            backend=self._backend,
+            node_id=self._node_id,
+            action="install-app",
+            device=device_name,
+            detail=f"Installed {app_path.name}",
+            data={"installed_bundle": app_path.name},
+        )
+
+    def launch_app(
+        self,
+        device_name: str,
+        bundle_id: str,
+        *,
+        args: tuple[str, ...] = (),
+        timeout: float = 60.0,
+    ) -> DriverActionResult:
+        return DriverActionResult(
+            ok=True,
+            backend=self._backend,
+            node_id=self._node_id,
+            action="launch-app",
+            device=device_name,
+            detail="launched",
+        )
+
+    def screenshot(
+        self, device_name: str, output_path: Path, *, timeout: float = 30.0
+    ) -> DriverActionResult:
+        return DriverActionResult(
+            ok=False,
+            backend=self._backend,
+            node_id=self._node_id,
+            action="screenshot",
+            device=device_name,
+            detail="unused",
+        )
+
+
+@contextlib.contextmanager
+def _live_console(
+    tmp_path: Path,
+    *,
+    auth_token: str | None = "mesh-cas-secret-token",  # noqa: S107
+) -> Iterator[tuple[SimboxDeployServer, str, SimboxPaths]]:
+    paths = SimboxPaths(home=tmp_path / "console-home")
+    cfg = DeployConfig(
+        host="127.0.0.1",
+        port=0,
+        auth_token=auth_token,
+        allow_unauthenticated=(auth_token is None),
+        auto_token=False,
+    )
+    mgr = OnboardingManager(paths, cfg)
+    server = SimboxDeployServer(
+        ("127.0.0.1", 0),
+        paths=paths,
+        config=cfg,
+        manager=mgr,
+        auth_token=auth_token,
+    )
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+    )
+    thread.start()
+    origin = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        yield server, origin, paths
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5.0)
+
+
+def _make_demo_app(root: Path, name: str = "Demo.app") -> Path:
+    app = root / name
+    app.mkdir(parents=True, exist_ok=True)
+    (app / "Info.plist").write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        "<plist><dict><key>CFBundleIdentifier</key>"
+        "<string>com.example.demo</string></dict></plist>\n",
+        encoding="utf-8",
+    )
+    exe = app / "Demo"
+    exe.write_bytes(b"#!/bin/sh\necho ok\n")
+    os.chmod(exe, 0o755)  # noqa: S103
+    return app
+
+
+def _wait_online(client: RemoteMeshClient, node_id: str, timeout: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        nodes = {n.node_id: n for n in client.list_nodes()}
+        if node_id in nodes and nodes[node_id].online:
+            return
+        time.sleep(0.05)
+    raise AssertionError(f"Worker {node_id!r} did not come online within {timeout}s")
+
+
+class TestCasWireSyncAndInstallE2E:
+    def test_remote_install_app_syncs_cas_once_and_hits_cache_on_repeat(
+        self, tmp_path: Path
+    ) -> None:
+        with _live_console(tmp_path) as (_srv, origin, _console_paths):
+            op_paths = SimboxPaths(home=tmp_path / "operator-home")
+            worker_paths = SimboxPaths(home=tmp_path / "worker-home")
+            client = RemoteMeshClient(origin, "mesh-cas-secret-token")
+            issued = client.issue_join_code(node_id="mac-cas-1", labels=("team-mac",))
+
+            driver = _RecordingDriver(node_id="mac-cas-1")
+            manifest = driver.probe_capabilities()
+            cred = pair_mesh_worker(
+                worker_paths,
+                origin=origin,
+                code=issued["code"],
+                driver=driver,
+                manifest=manifest,
+                node_id="mac-cas-1",
+            )
+            stop = threading.Event()
+            worker_thread = threading.Thread(
+                target=serve_mesh_worker,
+                kwargs={
+                    "paths": worker_paths,
+                    "origin": origin,
+                    "key": cred["key"],
+                    "node_id": "mac-cas-1",
+                    "driver": driver,
+                    "initial_manifest": manifest,
+                    "enrollment_id": cred["enrollment_id"],
+                    "expected_generation": cred["lease_generation"],
+                    "stop_event": stop,
+                },
+                daemon=True,
+            )
+            worker_thread.start()
+            try:
+                _wait_online(client, "mac-cas-1")
+                executors, manifests = build_remote_mesh_executors(client, paths=op_paths)
+                assert "mac-cas-1" in executors
+                assert any(m.node_id == "mac-cas-1" for m in manifests)
+                remote = executors["mac-cas-1"]
+                assert remote.mesh_features == ("cas-install",)
+
+                app = _make_demo_app(tmp_path / "build-out")
+                res1 = remote.install_app("iphone-17", app)
+                assert res1.ok is True
+                assert res1.data["uploaded"] is True
+                assert res1.data["cache_hit"] is False
+                assert len(res1.artifacts) == 1
+                assert len(driver.installed) == 1
+                assert driver.installed[0]["name"] == "Demo.app"
+                assert driver.installed[0]["exe_mode"] == 0o755
+
+                # Second install: zero redundant console upload AND zero redundant worker download!
+                res2 = remote.install_app("iphone-17", app)
+                assert res2.ok is True
+                assert res2.data["uploaded"] is False
+                assert res2.data["cache_hit"] is True
+                assert res2.artifacts == res1.artifacts
+            finally:
+                stop.set()
+                worker_thread.join(timeout=5.0)
+
+    def test_unauthenticated_console_refuses_cas_endpoints(self, tmp_path: Path) -> None:
+        with _live_console(tmp_path, auth_token=None) as (_srv, origin, _paths):
+            aid = "a" * 64
+            port = int(origin.rsplit(":", 1)[1])
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+            try:
+                conn.request("GET", f"/api/mesh/artifacts/{aid}/exists")
+                resp = conn.getresponse()
+                assert resp.status == 400
+                resp.read()
+
+                conn.request(
+                    "PUT",
+                    f"/api/mesh/artifacts/{aid}",
+                    body=b"abc",
+                    headers={"Content-Length": "3", "X-Simbox-Request": "1"},
+                )
+                resp2 = conn.getresponse()
+                assert resp2.status == 400
+                resp2.read()
+            finally:
+                conn.close()
+
+    def test_job_scoped_worker_cas_auth_and_single_upload_cap(self, tmp_path: Path) -> None:
+        with _live_console(tmp_path) as (srv, origin, console_paths):
+            assert srv.mesh is not None
+            mesh: MeshBroker = srv.mesh
+            op_store = ArtifactStore(console_paths)
+            app1 = _make_demo_app(tmp_path / "app1", "One.app")
+            app2 = _make_demo_app(tmp_path / "app2", "Two.app")
+            (app2 / "Demo").write_bytes(b"#!/bin/sh\necho distinct-two\n")
+            m1 = op_store.put(app1)
+            m2 = op_store.put(app2)
+            assert m1.artifact_id != m2.artifact_id
+
+            issued = mesh.issue_join_code(node_id="w-auth")
+            drv = _RecordingDriver(node_id="w-auth")
+            paired = mesh.pair(
+                issued["code"],
+                {
+                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "node_id": "w-auth",
+                    "manifest": drv.probe_capabilities().to_dict(),
+                    "mesh_features": ["cas-install", "run-step"],
+                },
+            )
+            assert paired is not None
+            w_key = paired["key"]
+            sess = "s-auth-test-0001"
+            est = mesh.poll(
+                w_key,
+                {
+                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "action": "establish",
+                    "session_id": sess,
+                    "manifest": drv.probe_capabilities().to_dict(),
+                    "mesh_features": ["cas-install", "run-step"],
+                },
+            )
+            assert est is not None
+            gen = est["lease_generation"]
+
+            # No active op -> download forbidden (403)
+            with pytest.raises(MeshOperationError) as exc_dl:
+                mesh.authorize_worker_artifact_download(
+                    w_key,
+                    session_id=sess,
+                    lease_generation=gen,
+                    op_id=generate_op_id(),
+                    artifact_id=m1.artifact_id,
+                )
+            assert exc_dl.value.http_status == 403
+
+            # Submit a run_step WITH output_artifact, lease it on worker thread, test HTTP PUT!
+            op_id = generate_op_id()
+            submit_done = threading.Event()
+            submit_err: list[BaseException] = []
+
+            def _submit() -> None:
+                try:
+                    mesh.submit_job(
+                        MeshJobRequest(
+                            node_id="w-auth",
+                            op="run_step",
+                            op_id=op_id,
+                            timeout_seconds=10.0,
+                            params={
+                                "step_kind": "build",
+                                "command": ["simbox", "--version"],
+                                "output_artifact": "out/One.app",
+                            },
+                        ).to_dict()
+                    )
+                except BaseException as exc:
+                    submit_err.append(exc)
+                finally:
+                    submit_done.set()
+
+            t = threading.Thread(target=_submit, daemon=True)
+            t.start()
+            leased = mesh.poll(
+                w_key,
+                {
+                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "action": "lease",
+                    "session_id": sess,
+                    "lease_generation": gen,
+                },
+            )
+            assert leased is not None and leased.get("op_id") == op_id
+
+            # Worker may NOT download m1 during a run_step op (only matching install_app).
+            with pytest.raises(MeshOperationError) as exc_wrong_op:
+                mesh.authorize_worker_artifact_download(
+                    w_key,
+                    session_id=sess,
+                    lease_generation=gen,
+                    op_id=op_id,
+                    artifact_id=m1.artifact_id,
+                )
+            assert exc_wrong_op.value.http_status == 403
+
+            # Worker uploads m1 via HTTP PUT /mesh/artifacts/<m1> -> 200 OK
+            arc1 = tmp_path / "m1.tar.gz"
+            arc2 = tmp_path / "m2.tar.gz"
+            pack_artifact_archive(op_store, m1.artifact_id, arc1)
+            pack_artifact_archive(op_store, m2.artifact_id, arc2)
+            port = int(origin.rsplit(":", 1)[1])
+
+            def _put(aid: str, payload: bytes, *, lease_gen: int = gen) -> int:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+                try:
+                    conn.request(
+                        "PUT",
+                        f"/mesh/artifacts/{aid}",
+                        body=payload,
+                        headers={
+                            "Authorization": f"Mesh {w_key}",
+                            "X-Simbox-Session-Id": sess,
+                            "X-Simbox-Lease-Generation": str(lease_gen),
+                            "X-Simbox-Op-Id": op_id,
+                            "Content-Type": "application/gzip",
+                            "Content-Length": str(len(payload)),
+                        },
+                    )
+                    resp = conn.getresponse()
+                    resp.read()
+                    return resp.status
+                finally:
+                    conn.close()
+
+            assert _put(m1.artifact_id, arc1.read_bytes()) == 200
+            # Idempotent retry of same artifact_id succeeds (200)
+            assert _put(m1.artifact_id, arc1.read_bytes()) == 200
+            # Second DISTINCT artifact_id for same op_id fails closed with 409!
+            assert _put(m2.artifact_id, arc2.read_bytes()) == 409
+            # Stale lease_generation fails closed with 409!
+            assert _put(m1.artifact_id, arc1.read_bytes(), lease_gen=gen + 99) == 409
+
+            # Complete op so submit thread finishes cleanly
+            mesh.poll(
+                w_key,
+                {
+                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "action": "complete",
+                    "session_id": sess,
+                    "lease_generation": gen,
+                    "op_id": op_id,
+                    "job_id": leased["job_id"],
+                    "op": "run_step",
+                    "request_digest": leased["request_digest"],
+                    "exec_ms": 5.0,
+                    "result": {
+                        "ok": True,
+                        "op": "run_step",
+                        "outcome": "completed",
+                        "detail": "built",
+                        "data": {"artifact_id": m1.artifact_id, "exit_code": 0},
+                    },
+                },
+            )
+            t.join(timeout=5.0)
+            assert submit_done.is_set()
+            assert submit_err == []
+
+
+class TestFeatureGatingAndRemoteExec:
+    def test_legacy_worker_without_features_fails_closed_before_admission(
+        self, tmp_path: Path
+    ) -> None:
+        broker = MeshBroker(tmp_path / "broker-home")
+        try:
+            issued = broker.issue_join_code(node_id="legacy-mac")
+            drv = _RecordingDriver(node_id="legacy-mac")
+            paired = broker.pair(
+                issued["code"],
+                {
+                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "node_id": "legacy-mac",
+                    "manifest": drv.probe_capabilities().to_dict(),
+                },
+            )
+            assert paired is not None
+            with pytest.raises(MeshOperationError) as exc1:
+                broker.submit_job(
+                    MeshJobRequest(
+                        node_id="legacy-mac",
+                        op="install_app",
+                        params={"device_name": "iphone-17", "artifact_id": "a" * 64},
+                    ).to_dict()
+                )
+            assert exc1.value.code == "unsupported_operation"
+            assert exc1.value.http_status == 400
+
+            with pytest.raises(MeshOperationError) as exc2:
+                broker.submit_job(
+                    MeshJobRequest(
+                        node_id="legacy-mac",
+                        op="run_step",
+                        params={"step_kind": "build", "command": ["swift", "build"]},
+                    ).to_dict()
+                )
+            assert exc2.value.code == "unsupported_operation"
+            assert exc2.value.http_status == 400
+        finally:
+            broker.close()
+
+    def test_remote_run_step_e2e_source_rev_allowlist_env_scrub_and_artifact_return(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.email", "ci@example.com"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.name", "CI"], cwd=repo, check=True)
+
+        gradlew = repo / "gradlew"
+        gradlew.write_text(
+            "#!/bin/sh\n"
+            "set -eu\n"
+            'if [ -n "${SIMBOX_AUTH_TOKEN:-}" ]; then echo "LEAKED_TOKEN" >&2; exit 9; fi\n'
+            'if [ "${CUSTOM_BUILD_FLAG:-}" != "release-42" ]; then '
+            'echo "MISSING_FLAG" >&2; exit 8; fi\n'
+            "mkdir -p build/Out.app\n"
+            'printf "<plist><dict><key>CFBundleIdentifier</key>'
+            '<string>com.example.built</string></dict></plist>\\n" '
+            "> build/Out.app/Info.plist\n"
+            'printf "binary-data" > build/Out.app/Out\n'
+            "chmod 755 build/Out.app/Out\n"
+            'echo "BUILD_OK"\n',
+            encoding="utf-8",
+        )
+        os.chmod(gradlew, 0o700)
+        subprocess.run(["git", "add", "gradlew"], cwd=repo, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+        head_rev = (
+            subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True)
+            .strip()
+            .lower()
+        )
+        git_real = subprocess.check_output(["which", "git"], text=True).strip()
+        monkeypatch.setattr(
+            "simbox.fabric.mesh_protocol.shutil.which",
+            lambda name: git_real if name == "git" else None,
+        )
+        monkeypatch.setenv("SIMBOX_AUTH_TOKEN", "must-not-leak-to-step")
+
+        with _live_console(tmp_path) as (_srv, origin, _console_paths):
+            op_paths = SimboxPaths(home=tmp_path / "op-home")
+            worker_paths = SimboxPaths(home=tmp_path / "w-home")
+            client = RemoteMeshClient(origin, "mesh-cas-secret-token")
+            issued = client.issue_join_code(node_id="mac-builder")
+
+            drv = _RecordingDriver(node_id="mac-builder")
+            manifest = drv.probe_capabilities()
+            cred = pair_mesh_worker(
+                worker_paths,
+                origin=origin,
+                code=issued["code"],
+                driver=drv,
+                manifest=manifest,
+                node_id="mac-builder",
+                mesh_features=("cas-install", "run-step"),
+            )
+            stop = threading.Event()
+            worker_thread = threading.Thread(
+                target=serve_mesh_worker,
+                kwargs={
+                    "paths": worker_paths,
+                    "origin": origin,
+                    "key": cred["key"],
+                    "node_id": "mac-builder",
+                    "driver": drv,
+                    "initial_manifest": manifest,
+                    "enrollment_id": cred["enrollment_id"],
+                    "expected_generation": cred["lease_generation"],
+                    "stop_event": stop,
+                    "allow_remote_exec": True,
+                    "exec_root": repo,
+                },
+                daemon=True,
+            )
+            worker_thread.start()
+            try:
+                _wait_online(client, "mac-builder")
+                executors, _ = build_remote_mesh_executors(client, paths=op_paths)
+                remote: RemoteMeshDriver = executors["mac-builder"]
+                assert remote.mesh_features == ("cas-install", "run-step")
+
+                # 1. Disallowed shell command fails closed
+                bad_tool = remote.run_step(StepKind.BUILD, ["/bin/sh", "-c", "id"])
+                assert bad_tool.ok is False
+                assert "disallowed" in bad_tool.detail.lower()
+
+                # 2. Mismatched expected_source_rev fails closed
+                bad_rev = remote.run_step(
+                    StepKind.BUILD,
+                    ["./gradlew"],
+                    expected_source_rev="deadbeef1234",
+                )
+                assert bad_rev.ok is False
+                assert "does not match" in bad_rev.detail.lower()
+
+                # 3. Valid remote build verifies git HEAD, scrubs secrets, uploads CAS output,
+                #    and downloads verified artifact into operator's local ArtifactStore!
+                op_store = ArtifactStore(op_paths)
+                ok_res = remote.run_step(
+                    StepKind.BUILD,
+                    ["./gradlew", "assemble"],
+                    output_artifact="build/Out.app",
+                    expected_source_rev=head_rev,
+                    env={"CUSTOM_BUILD_FLAG": "release-42"},
+                    download_store=op_store,
+                )
+                assert ok_res.ok is True, ok_res.detail
+                assert ok_res.data["exit_code"] == 0
+                assert ok_res.data["source_rev"] == head_rev
+                assert "BUILD_OK" in ok_res.data["stdout"]
+                assert len(ok_res.artifacts) == 1
+                aid = ok_res.artifacts[0]
+                assert op_store.verify(aid) is True
+                assert op_store.get_manifest(aid).bundle_id == "com.example.built"
+
+                # 4. Dirty checkout refused unless allow_dirty=True
+                (repo / "untracked.txt").write_text("dirty\n", encoding="utf-8")
+                dirty_res = remote.run_step(
+                    StepKind.BUILD,
+                    ["./gradlew"],
+                    expected_source_rev=head_rev,
+                    allow_dirty=False,
+                )
+                assert dirty_res.ok is False
+                assert "dirty" in dirty_res.detail.lower()
+            finally:
+                stop.set()
+                worker_thread.join(timeout=5.0)
+
+    def test_config_rejects_allow_remote_exec_without_exec_root_and_413_preserves_receipt(
+        self, tmp_path: Path
+    ) -> None:
+        with pytest.raises(FabricError, match="exec_root"):
+            MeshWorkerConfig(allow_remote_exec=True, exec_root=None)
+
+        entry = _WorkerOpEntry(
+            op_id=generate_op_id(),
+            job_id="a" * 32,
+            op="run_step",
+            request_digest="b" * 64,
+            session_id="s-compact-1",
+            lease_generation=1,
+            state="completed",
+            acked=False,
+            seq=1,
+            result_ok=True,
+            outcome="completed",
+            detail="built",
+            data={
+                "artifact_id": "c" * 64,
+                "artifact_kind": "app-bundle",
+                "exit_code": 0,
+                "step_kind": "build",
+                "source_rev": "0123456789abcdef",
+                "stdout": "x" * 100_000,
+            },
+        )
+        compacted = _compact_413_result(entry)
+        assert compacted.ok is True
+        assert compacted.data["artifact_id"] == "c" * 64
+        assert compacted.data["artifact_kind"] == "app-bundle"
+        assert compacted.data["exit_code"] == 0
+        assert compacted.data["step_kind"] == "build"
+        assert compacted.data["source_rev"] == "0123456789abcdef"
+        assert compacted.data["stdout_truncated"] is True
+        assert "stdout" not in compacted.data
+
+    def test_tombstone_eviction_preserves_build_artifact_id_and_exit_code(
+        self, tmp_path: Path
+    ) -> None:
+        broker = MeshBroker(tmp_path / "tomb-home")
+        try:
+            issued = broker.issue_join_code(node_id="w-tomb")
+            drv = _RecordingDriver(node_id="w-tomb")
+            paired = broker.pair(
+                issued["code"],
+                {
+                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "node_id": "w-tomb",
+                    "manifest": drv.probe_capabilities().to_dict(),
+                    "mesh_features": ["cas-install", "run-step"],
+                },
+            )
+            assert paired is not None
+            w_key = paired["key"]
+            sess = "s-tomb-0001"
+            est = broker.poll(
+                w_key,
+                {
+                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "action": "establish",
+                    "session_id": sess,
+                    "manifest": drv.probe_capabilities().to_dict(),
+                    "mesh_features": ["cas-install", "run-step"],
+                },
+            )
+            assert est is not None
+            gen = est["lease_generation"]
+
+            op_id = generate_op_id()
+            req = MeshJobRequest(
+                node_id="w-tomb",
+                op="run_step",
+                op_id=op_id,
+                timeout_seconds=10.0,
+                params={
+                    "step_kind": "build",
+                    "command": ["swift", "build"],
+                    "output_artifact": "build/Out.app",
+                },
+            )
+            t = threading.Thread(target=broker.submit_job, args=(req.to_dict(),), daemon=True)
+            t.start()
+            leased = broker.poll(
+                w_key,
+                {
+                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "action": "lease",
+                    "session_id": sess,
+                    "lease_generation": gen,
+                },
+            )
+            assert leased is not None
+            aid = "f" * 64
+            broker.begin_worker_artifact_upload(
+                w_key,
+                session_id=sess,
+                lease_generation=gen,
+                op_id=op_id,
+                artifact_id=aid,
+            )
+            broker.finish_worker_artifact_upload(op_id=op_id, committed_artifact_id=aid)
+            broker.poll(
+                w_key,
+                {
+                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "action": "complete",
+                    "session_id": sess,
+                    "lease_generation": gen,
+                    "op_id": op_id,
+                    "job_id": leased["job_id"],
+                    "op": "run_step",
+                    "request_digest": leased["request_digest"],
+                    "exec_ms": 12.0,
+                    "result": {
+                        "ok": True,
+                        "op": "run_step",
+                        "outcome": "completed",
+                        "detail": "built",
+                        "data": {
+                            "artifact_id": aid,
+                            "artifact_kind": "app-bundle",
+                            "source_rev": "0123456789abcdef",
+                            "step_kind": "build",
+                            "exit_code": 0,
+                        },
+                    },
+                },
+            )
+            t.join(timeout=5.0)
+            # Simulate eviction from active _ops into _tombstones and reload from disk
+            with broker._cond:
+                rec = broker._ops.pop(op_id)
+                broker._tombstones[op_id] = broker._to_tombstone(rec)
+                broker._save_ops_unlocked()
+            broker.close()
+
+            reloaded = MeshBroker(tmp_path / "tomb-home")
+            try:
+                recovered = reloaded.submit_job(req.to_dict())
+                assert recovered["ok"] is True
+                assert recovered["data"]["artifact_id"] == aid
+                assert recovered["data"]["artifact_kind"] == "app-bundle"
+                assert recovered["data"]["source_rev"] == "0123456789abcdef"
+                assert recovered["data"]["step_kind"] == "build"
+                assert recovered["data"]["exit_code"] == 0
+                assert recovered["data"]["evicted_from_active_journal"] is True
+            finally:
+                reloaded.close()
+        finally:
+            broker.close()
+
+    def test_broker_and_worker_enforce_mandatory_apple_hardware_provenance(
+        self, tmp_path: Path
+    ) -> None:
+        # Finding #2: protected Apple steps MUST fail closed on non-Apple workers in BOTH
+        # broker admission AND direct worker execution!
+        broker = MeshBroker(tmp_path / "prov-broker")
+        try:
+            issued = broker.issue_join_code(node_id="linux-emu-1")
+            linux_drv = _RecordingDriver(
+                node_id="linux-emu-1",
+                backend=BackendKind.LINUX_X86SIM,
+                provenance=HardwareProvenance.LINUX_EMULATED,
+            )
+            paired = broker.pair(
+                issued["code"],
+                {
+                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "node_id": "linux-emu-1",
+                    "manifest": linux_drv.probe_capabilities().to_dict(),
+                    "mesh_features": ["cas-install", "run-step"],
+                },
+            )
+            assert paired is not None
+            with pytest.raises(FabricError, match="genuine Apple hardware"):
+                broker.submit_job(
+                    MeshJobRequest(
+                        node_id="linux-emu-1",
+                        op="run_step",
+                        params={"step_kind": "sign", "command": ["xcrun", "codesign"]},
+                    ).to_dict()
+                )
+        finally:
+            broker.close()
+
+        # Worker-side defense-in-depth rejects protected steps independently of broker
+        ws = tmp_path / "exec-root"
+        ws.mkdir()
+        res = execute_mesh_job(
+            linux_drv,
+            MeshJobRequest(
+                node_id="linux-emu-1",
+                op="run_step",
+                params={"step_kind": "sign", "command": ["xcrun", "codesign"]},
+            ),
+            work_dir=tmp_path / "work",
+            node_id="linux-emu-1",
+            allow_remote_exec=True,
+            exec_root=ws,
+        )
+        assert res.ok is False
+        assert "genuine apple hardware" in (res.error or res.detail).lower()
+
+    def test_completion_binds_committed_cas_upload_and_exit_code(self, tmp_path: Path) -> None:
+        # Finding #8: broker MUST reject mismatched/missing/unexpected artifact_id & nonzero exit!
+        broker = MeshBroker(tmp_path / "bind-broker")
+        try:
+            issued = broker.issue_join_code(node_id="w-bind")
+            drv = _RecordingDriver(node_id="w-bind")
+            paired = broker.pair(
+                issued["code"],
+                {
+                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "node_id": "w-bind",
+                    "manifest": drv.probe_capabilities().to_dict(),
+                    "mesh_features": ["cas-install", "run-step"],
+                },
+            )
+            assert paired is not None
+            w_key = paired["key"]
+            sess = "s-bind-0001"
+            est = broker.poll(
+                w_key,
+                {
+                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "action": "establish",
+                    "session_id": sess,
+                    "manifest": drv.probe_capabilities().to_dict(),
+                    "mesh_features": ["cas-install", "run-step"],
+                },
+            )
+            assert est is not None
+            gen = est["lease_generation"]
+
+            # Case 1: output_artifact requested, artifact C committed -> reject missing, D, & exit=1
+            op1 = generate_op_id()
+            t1 = threading.Thread(
+                target=broker.submit_job,
+                args=(
+                    MeshJobRequest(
+                        node_id="w-bind",
+                        op="run_step",
+                        op_id=op1,
+                        timeout_seconds=10.0,
+                        params={
+                            "step_kind": "build",
+                            "command": ["swift", "build"],
+                            "output_artifact": "out/App.app",
+                        },
+                    ).to_dict(),
+                ),
+                daemon=True,
+            )
+            t1.start()
+            leased1 = broker.poll(
+                w_key,
+                {
+                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "action": "lease",
+                    "session_id": sess,
+                    "lease_generation": gen,
+                },
+            )
+            assert leased1 is not None
+            aid_c = "c" * 64
+            aid_d = "d" * 64
+            broker.begin_worker_artifact_upload(
+                w_key, session_id=sess, lease_generation=gen, op_id=op1, artifact_id=aid_c
+            )
+            broker.finish_worker_artifact_upload(op_id=op1, committed_artifact_id=aid_c)
+
+            def _complete(leased: dict[str, Any], op_id: str, data: dict[str, Any]) -> Any:
+                return broker.poll(
+                    w_key,
+                    {
+                        "protocol_version": MESH_PROTOCOL_VERSION,
+                        "action": "complete",
+                        "session_id": sess,
+                        "lease_generation": gen,
+                        "op_id": op_id,
+                        "job_id": leased["job_id"],
+                        "op": "run_step",
+                        "request_digest": leased["request_digest"],
+                        "exec_ms": 5.0,
+                        "result": {
+                            "ok": True,
+                            "op": "run_step",
+                            "outcome": "completed",
+                            "detail": "done",
+                            "data": data,
+                        },
+                    },
+                )
+
+            with pytest.raises(MeshOperationError, match="exit_code"):
+                _complete(leased1, op1, {"artifact_id": aid_c, "exit_code": 1})
+            with pytest.raises(MeshOperationError, match="does not match committed CAS upload"):
+                _complete(leased1, op1, {"exit_code": 0})
+            with pytest.raises(MeshOperationError, match="does not match committed CAS upload"):
+                _complete(leased1, op1, {"artifact_id": aid_d, "exit_code": 0})
+
+            # Valid matching completion succeeds
+            ack = _complete(leased1, op1, {"artifact_id": aid_c, "exit_code": 0})
+            assert ack is not None and ack["ok"] is True
+            t1.join(timeout=5.0)
+
+            # Case 2: NO output_artifact requested -> reject unexpected artifact_id
+            op2 = generate_op_id()
+            t2 = threading.Thread(
+                target=broker.submit_job,
+                args=(
+                    MeshJobRequest(
+                        node_id="w-bind",
+                        op="run_step",
+                        op_id=op2,
+                        timeout_seconds=10.0,
+                        params={"step_kind": "test", "command": ["swift", "test"]},
+                    ).to_dict(),
+                ),
+                daemon=True,
+            )
+            t2.start()
+            leased2 = broker.poll(
+                w_key,
+                {
+                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "action": "lease",
+                    "session_id": sess,
+                    "lease_generation": gen,
+                },
+            )
+            assert leased2 is not None
+            with pytest.raises(MeshOperationError, match="Unexpected artifact_id"):
+                _complete(leased2, op2, {"artifact_id": aid_c, "exit_code": 0})
+            ack2 = _complete(leased2, op2, {"exit_code": 0})
+            assert ack2 is not None and ack2["ok"] is True
+            t2.join(timeout=5.0)
+        finally:
+            broker.close()
+
+    def test_large_manifest_cas_upload_succeeds_with_compact_ack(self, tmp_path: Path) -> None:
+        # Finding #9: 1,600 regular files produce a >300 KiB manifest (exceeding worker's
+        # 256 KiB JSON response cap), yet upload MUST succeed via compact upload ACK!
+        big_dir = tmp_path / "ManyFiles.app"
+        big_dir.mkdir()
+        for idx in range(1600):
+            (big_dir / f"file_{idx:04d}.txt").write_bytes(b"x")
+
+        with _live_console(tmp_path) as (srv, origin, _console_paths):
+            assert srv.mesh is not None
+            w_store = ArtifactStore(SimboxPaths(home=tmp_path / "w-cas-home"))
+            m = w_store.put(big_dir)
+            full_manifest_json = json.dumps(m.to_dict()).encode("utf-8")
+            assert len(full_manifest_json) > 256 * 1024
+
+            # Operator upload succeeds
+            op_client = RemoteMeshClient(origin, "mesh-cas-secret-token")
+            uploaded_op = op_client.upload_artifact(w_store, m.artifact_id)
+            assert uploaded_op.artifact_id == m.artifact_id
+
+            # Worker upload ALSO succeeds cleanly under 256 KiB _MAX_RESPONSE_BYTES
+            issued = srv.mesh.issue_join_code(node_id="w-big")
+            drv = _RecordingDriver(node_id="w-big")
+            paired = srv.mesh.pair(
+                issued["code"],
+                {
+                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "node_id": "w-big",
+                    "manifest": drv.probe_capabilities().to_dict(),
+                    "mesh_features": ["cas-install", "run-step"],
+                },
+            )
+            assert paired is not None
+            w_key = paired["key"]
+            sess = "s-big-0001"
+            est = srv.mesh.poll(
+                w_key,
+                {
+                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "action": "establish",
+                    "session_id": sess,
+                    "manifest": drv.probe_capabilities().to_dict(),
+                    "mesh_features": ["cas-install", "run-step"],
+                },
+            )
+            assert est is not None
+            gen = est["lease_generation"]
+            op_id = generate_op_id()
+            t = threading.Thread(
+                target=srv.mesh.submit_job,
+                args=(
+                    MeshJobRequest(
+                        node_id="w-big",
+                        op="run_step",
+                        op_id=op_id,
+                        timeout_seconds=30.0,
+                        params={
+                            "step_kind": "build",
+                            "command": ["swift", "build"],
+                            "output_artifact": "out/ManyFiles.app",
+                        },
+                    ).to_dict(),
+                ),
+                daemon=True,
+            )
+            t.start()
+            leased = srv.mesh.poll(
+                w_key,
+                {
+                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "action": "lease",
+                    "session_id": sess,
+                    "lease_generation": gen,
+                },
+            )
+            assert leased is not None
+            uploaded_w = upload_worker_artifact(
+                origin,
+                w_key,
+                session_id=sess,
+                lease_generation=gen,
+                op_id=op_id,
+                artifact_id=m.artifact_id,
+                store=w_store,
+            )
+            assert uploaded_w.artifact_id == m.artifact_id
+            srv.mesh.poll(
+                w_key,
+                {
+                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "action": "complete",
+                    "session_id": sess,
+                    "lease_generation": gen,
+                    "op_id": op_id,
+                    "job_id": leased["job_id"],
+                    "op": "run_step",
+                    "request_digest": leased["request_digest"],
+                    "exec_ms": 5.0,
+                    "result": {
+                        "ok": True,
+                        "op": "run_step",
+                        "outcome": "completed",
+                        "detail": "ok",
+                        "data": {"artifact_id": m.artifact_id, "exit_code": 0},
+                    },
+                },
+            )
+            t.join(timeout=5.0)
+
+    def test_install_exec_timeout_independent_of_waiter_and_legacy_reconnect_clears_features(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Finding #14: varying waiter timeout MUST NOT mutate install exec_timeout_seconds / digest!
+        store = ArtifactStore(SimboxPaths(home=tmp_path / "s14"))
+        app = _make_demo_app(tmp_path / "app14")
+        m = store.put(app)
+        client = RemoteMeshClient("http://127.0.0.1:9999", "tok-14")
+        captured: list[MeshJobRequest] = []
+        monkeypatch.setattr(client, "ensure_artifact_uploaded", lambda _s, _a: (m, False))
+
+        def _fake_submit(req: MeshJobRequest) -> MeshJobResult:
+            captured.append(req)
+            return MeshJobResult(ok=True, op="install_app", outcome="completed", detail="ok")
+
+        monkeypatch.setattr(client, "submit_job", _fake_submit)
+        drv = RemoteMeshDriver(
+            client,
+            node_id="mac-14",
+            backend=BackendKind.MAC_NATIVE,
+            provenance=HardwareProvenance.APPLE_HARDWARE,
+            mesh_features=("cas-install",),
+        )
+        op_id = generate_op_id()
+        drv.install_artifact("iphone-17", m.artifact_id, store=store, timeout=60.0, op_id=op_id)
+        drv.install_artifact("iphone-17", m.artifact_id, store=store, timeout=240.0, op_id=op_id)
+        assert len(captured) == 2
+        assert captured[0].params["exec_timeout_seconds"] == DEFAULT_INSTALL_EXEC_TIMEOUT_SECONDS
+        assert captured[1].params["exec_timeout_seconds"] == DEFAULT_INSTALL_EXEC_TIMEOUT_SECONDS
+        assert compute_request_digest(
+            node_id="mac-14", op="install_app", params=captured[0].params
+        ) == compute_request_digest(node_id="mac-14", op="install_app", params=captured[1].params)
+
+        # Finding #15: legacy reconnect without mesh_features clears stale features AND fails
+        # queued run_step before dispatch!
+        broker = MeshBroker(tmp_path / "legacy-reconn")
+        try:
+            issued = broker.issue_join_code(node_id="w-legacy")
+            rec_drv = _RecordingDriver(node_id="w-legacy")
+            paired = broker.pair(
+                issued["code"],
+                {
+                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "node_id": "w-legacy",
+                    "manifest": rec_drv.probe_capabilities().to_dict(),
+                    "mesh_features": ["cas-install", "run-step"],
+                },
+            )
+            assert paired is not None
+            w_key = paired["key"]
+            est1 = broker.poll(
+                w_key,
+                {
+                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "action": "establish",
+                    "session_id": "s-v2-0001",
+                    "manifest": rec_drv.probe_capabilities().to_dict(),
+                    "mesh_features": ["cas-install", "run-step"],
+                },
+            )
+            assert est1 is not None
+
+            # Queue a run_step while v2 worker has run-step feature
+            result_box: list[dict[str, Any]] = []
+            op_q = generate_op_id()
+            t_q = threading.Thread(
+                target=lambda: result_box.append(
+                    broker.submit_job(
+                        MeshJobRequest(
+                            node_id="w-legacy",
+                            op="run_step",
+                            op_id=op_q,
+                            timeout_seconds=10.0,
+                            params={"step_kind": "build", "command": ["swift", "build"]},
+                        ).to_dict()
+                    )
+                ),
+                daemon=True,
+            )
+            t_q.start()
+            # Wait briefly for job to enter queue
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                with broker._cond:
+                    if op_q in broker._ops:
+                        break
+                time.sleep(0.01)
+
+            # Reconnect as legacy worker omitting mesh_features
+            est2 = broker.poll(
+                w_key,
+                {
+                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "action": "establish",
+                    "session_id": "s-legacy-0002",
+                    "expected_generation": est1["lease_generation"],
+                    "manifest": rec_drv.probe_capabilities().to_dict(),
+                },
+            )
+            assert est2 is not None
+            nodes_after = {n["node_id"]: n for n in broker.list_nodes()}
+            assert nodes_after["w-legacy"].get("mesh_features", []) == []
+
+            # Lease poll revalidates queued run_step and fails it instead of dispatching!
+            leased = broker.poll(
+                w_key,
+                {
+                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "action": "lease",
+                    "session_id": "s-legacy-0002",
+                    "lease_generation": est2["lease_generation"],
+                    "wait_seconds": 0.05,
+                },
+            )
+            assert leased is not None and leased.get("job_id") is None
+            t_q.join(timeout=5.0)
+            assert len(result_box) == 1
+            assert result_box[0]["ok"] is False
+            assert "run-step" in result_box[0]["error"]
+        finally:
+            broker.close()
+
+    def test_git_env_isolation_empty_rev_error_domain_truncated_download_and_log_truncation(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Finding #19: poisoned parent GIT_DIR/GIT_WORK_TREE MUST NOT redirect git verification!
+        repo_a = tmp_path / "repo_a"
+        repo_b = tmp_path / "repo_b"
+        for repo in (repo_a, repo_b):
+            repo.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=repo, check=True)
+            (repo / "f.txt").write_text(f"repo={repo.name}\n", encoding="utf-8")
+            subprocess.run(["git", "add", "f.txt"], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", repo.name], cwd=repo, check=True)
+        rev_a = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo_a, text=True).strip()
+        rev_b = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo_b, text=True).strip()
+        assert rev_a != rev_b
+
+        git_real = subprocess.check_output(["which", "git"], text=True).strip()
+        monkeypatch.setattr(
+            "simbox.fabric.mesh_protocol.shutil.which",
+            lambda name: git_real if name == "git" else None,
+        )
+        monkeypatch.setenv("GIT_DIR", str(repo_b / ".git"))
+        monkeypatch.setenv("GIT_WORK_TREE", str(repo_b))
+        actual = verify_git_source_rev(repo_a, expected_rev=rev_a, allow_dirty=False)
+        assert actual == rev_a.lower()
+
+        # Finding #19: empty expected_source_rev="" raises FabricError instead of being dropped
+        client = RemoteMeshClient("http://127.0.0.1:9999", "tok-19")
+        rdrv = RemoteMeshDriver(
+            client,
+            node_id="mac-19",
+            backend=BackendKind.MAC_NATIVE,
+            provenance=HardwareProvenance.APPLE_HARDWARE,
+            mesh_features=("run-step",),
+        )
+        with pytest.raises(FabricError):
+            rdrv.run_step(StepKind.BUILD, ["swift", "build"], expected_source_rev="")
+
+        # Finding #18: worker install_app CAS failure attaches error_domain=artifact_transfer
+        rec_drv = _RecordingDriver(node_id="w-18")
+        res_dl_fail = execute_mesh_job(
+            rec_drv,
+            MeshJobRequest(
+                node_id="w-18",
+                op="install_app",
+                params={"device_name": "iphone-17", "artifact_id": "a" * 64},
+            ),
+            work_dir=tmp_path / "w18",
+            node_id="w-18",
+        )
+        assert res_dl_fail.ok is False
+        assert res_dl_fail.data.get("error_domain") == "artifact_transfer"
+
+        # Finding #26b: MeshJobResult sets stdout_truncated=True if sanitization shortens stdout
+        long_out = "x" * (MAX_STEP_LOG_BYTES + 4096)
+        jr = MeshJobResult(
+            ok=True,
+            op="run_step",
+            outcome="completed",
+            data={"stdout": long_out, "stdout_truncated": False, "exit_code": 0},
+        )
+        assert len(jr.data["stdout"]) <= MAX_STEP_LOG_BYTES
+        assert jr.data["stdout_truncated"] is True
+
+        # Finding #21: truncated Content-Length CAS download fails closed on client AND worker!
+        srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv_sock.bind(("127.0.0.1", 0))
+        srv_sock.listen(4)
+        port = srv_sock.getsockname()[1]
+
+        def _serve_truncated() -> None:
+            for _ in range(2):
+                conn_s, _ = srv_sock.accept()
+                with conn_s:
+                    conn_s.recv(4096)
+                    conn_s.sendall(
+                        b"HTTP/1.1 200 OK\r\n"
+                        b"Content-Type: application/gzip\r\n"
+                        b"Content-Length: 500\r\n"
+                        b"Connection: close\r\n\r\n"
+                        b"short-body"
+                    )
+
+        t_srv = threading.Thread(target=_serve_truncated, daemon=True)
+        t_srv.start()
+        try:
+            dl_store = ArtifactStore(SimboxPaths(home=tmp_path / "dl21"))
+            trunc_client = RemoteMeshClient(f"http://127.0.0.1:{port}", "tok-21")
+            with pytest.raises(MeshOperationError, match="truncated"):
+                trunc_client.download_artifact("a" * 64, dl_store, timeout=5.0)
+            with pytest.raises(FabricError, match="truncated"):
+                download_worker_artifact(
+                    f"http://127.0.0.1:{port}",
+                    "wkey-21",
+                    session_id="s-21-0001",
+                    lease_generation=1,
+                    op_id=generate_op_id(),
+                    artifact_id="a" * 64,
+                    store=dl_store,
+                    timeout=5.0,
+                )
+        finally:
+            t_srv.join(timeout=5.0)
+            srv_sock.close()
+
+    def test_worker_journal_replay_reuploads_after_broker_eviction_and_abandons_permanent_400(
+        self, tmp_path: Path
+    ) -> None:
+        # New P1 regression: when broker evicts op + tombstone + session receipt and creates a
+        # fresh op record with uploaded_artifact_id=None, worker journal replay re-uploads the
+        # cached CAS output before replaying complete; if artifact is gone and broker rejects
+        # with permanent 400 invalid_completion, worker marks delivery abandoned instead of looping!
+        with _live_console(tmp_path) as (srv, origin, _console_paths):
+            assert srv.mesh is not None
+            mesh: MeshBroker = srv.mesh
+            w_paths = SimboxPaths(home=tmp_path / "w-evict")
+            w_store = ArtifactStore(w_paths)
+            app = _make_demo_app(tmp_path / "evict-app")
+            art_m = w_store.put(app)
+
+            issued = mesh.issue_join_code(node_id="w-evict")
+            drv = _RecordingDriver(node_id="w-evict")
+            paired = mesh.pair(
+                issued["code"],
+                {
+                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "node_id": "w-evict",
+                    "manifest": drv.probe_capabilities().to_dict(),
+                    "mesh_features": ["cas-install", "run-step"],
+                },
+            )
+            assert paired is not None
+            w_key = paired["key"]
+            sess = "s-evict-0001"
+            est = mesh.poll(
+                w_key,
+                {
+                    "protocol_version": MESH_PROTOCOL_VERSION,
+                    "action": "establish",
+                    "session_id": sess,
+                    "manifest": drv.probe_capabilities().to_dict(),
+                    "mesh_features": ["cas-install", "run-step"],
+                },
+            )
+            assert est is not None
+            gen = est["lease_generation"]
+
+            op_id = generate_op_id()
+            req = MeshJobRequest(
+                node_id="w-evict",
+                op="run_step",
+                op_id=op_id,
+                timeout_seconds=10.0,
+                params={
+                    "step_kind": "build",
+                    "command": ["swift", "build"],
+                    "output_artifact": "build/Demo.app",
+                },
+            )
+            journal = WorkerOpJournal(
+                w_paths,
+                origin=origin,
+                node_id="w-evict",
+                enrollment_id=paired["enrollment_id"],
+            )
+            try:
+                # Seed worker journal with previously completed op (simulating prior broker run
+                # that was later evicted from broker ops/tombstones/receipts).
+                journal.record_running(
+                    op_id=op_id,
+                    job_id="1" * 32,
+                    op="run_step",
+                    request_digest=req.request_digest,
+                    session_id=sess,
+                    lease_generation=gen,
+                )
+                journal.record_finished(
+                    op_id,
+                    result=MeshJobResult(
+                        ok=True,
+                        op="run_step",
+                        outcome="completed",
+                        detail="built",
+                        data={
+                            "artifact_id": art_m.artifact_id,
+                            "artifact_kind": art_m.kind,
+                            "exit_code": 0,
+                        },
+                    ),
+                    exec_ms=10.0,
+                )
+
+                # Broker sees op_id as brand new (uploaded_artifact_id=None)
+                res_box: list[dict[str, Any]] = []
+                t = threading.Thread(
+                    target=lambda: res_box.append(mesh.submit_job(req.to_dict())),
+                    daemon=True,
+                )
+                t.start()
+                leased = mesh.poll(
+                    w_key,
+                    {
+                        "protocol_version": MESH_PROTOCOL_VERSION,
+                        "action": "lease",
+                        "session_id": sess,
+                        "lease_generation": gen,
+                    },
+                )
+                assert leased is not None
+                replayed_entry, _ = _execute_leased_with_journal(
+                    journal,
+                    drv,
+                    origin=origin,
+                    key=w_key,
+                    session_id=sess,
+                    lease_generation=gen,
+                    op_id=op_id,
+                    job_id=leased["job_id"],
+                    request_digest=leased["request_digest"],
+                    raw_job=leased["job"],
+                    work_dir=tmp_path / "w-work",
+                    node_id="w-evict",
+                    labels=(),
+                    stop_event=threading.Event(),
+                    heartbeat_interval=5.0,
+                    paths=w_paths,
+                    allow_remote_exec=True,
+                    exec_root=tmp_path,
+                )
+                assert replayed_entry is not None
+                acked = _deliver_completion(
+                    journal,
+                    replayed_entry,
+                    origin=origin,
+                    key=w_key,
+                    stop_event=threading.Event(),
+                    once=False,
+                )
+                assert acked is True
+                t.join(timeout=5.0)
+                assert len(res_box) == 1 and res_box[0]["ok"] is True
+                assert res_box[0]["data"]["artifact_id"] == art_m.artifact_id
+
+                # Now test permanent 400 invalid_completion when cached artifact is missing:
+                # worker MUST abandon delivery immediately instead of retrying forever!
+                op_bad = generate_op_id()
+                req_bad = MeshJobRequest(
+                    node_id="w-evict",
+                    op="run_step",
+                    op_id=op_bad,
+                    timeout_seconds=5.0,
+                    params={
+                        "step_kind": "build",
+                        "command": ["swift", "build"],
+                        "output_artifact": "build/Missing.app",
+                    },
+                )
+                journal.record_running(
+                    op_id=op_bad,
+                    job_id="2" * 32,
+                    op="run_step",
+                    request_digest=req_bad.request_digest,
+                    session_id=sess,
+                    lease_generation=gen,
+                )
+                bad_entry = journal.record_finished(
+                    op_bad,
+                    result=MeshJobResult(
+                        ok=True,
+                        op="run_step",
+                        outcome="completed",
+                        detail="built",
+                        data={"artifact_id": "9" * 64, "exit_code": 0},
+                    ),
+                    exec_ms=5.0,
+                )
+
+                def _submit_bad() -> None:
+                    with contextlib.suppress(MeshOperationError, FabricError):
+                        mesh.submit_job(req_bad.to_dict())
+
+                t_sub = threading.Thread(target=_submit_bad, daemon=True)
+                t_sub.start()
+                leased_bad = mesh.poll(
+                    w_key,
+                    {
+                        "protocol_version": MESH_PROTOCOL_VERSION,
+                        "action": "lease",
+                        "session_id": sess,
+                        "lease_generation": gen,
+                    },
+                )
+                assert leased_bad is not None
+                bad_entry.job_id = leased_bad["job_id"]
+                delivered = _deliver_completion(
+                    journal,
+                    bad_entry,
+                    origin=origin,
+                    key=w_key,
+                    stop_event=threading.Event(),
+                    once=False,
+                )
+                assert delivered is False
+                stored_bad = journal.get(op_bad)
+                assert stored_bad is not None and stored_bad.delivery_abandoned is True
+
+                # reattach_only=True MUST NOT queue a fresh operation for an unknown op_id!
+                unknown_op = generate_op_id()
+                with pytest.raises(MeshOperationError) as exc_reattach:
+                    mesh.submit_job(
+                        MeshJobRequest(
+                            node_id="w-evict",
+                            op="run_step",
+                            op_id=unknown_op,
+                            reattach_only=True,
+                            params={"step_kind": "build", "command": ["swift", "build"]},
+                        ).to_dict()
+                    )
+                assert exc_reattach.value.code == "op_not_found"
+                assert exc_reattach.value.http_status == 404
+                with mesh._cond:
+                    assert unknown_op not in mesh._ops
+            finally:
+                journal.close()

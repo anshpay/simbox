@@ -22,6 +22,7 @@ from typing import Any
 from simbox.core.fs import atomic_write_bytes, atomic_write_json, read_bounded_regular_bytes
 from simbox.core.validate import has_control_chars, has_surrogates, strict_json_loads
 from simbox.errors import FabricError
+from simbox.fabric.cas_transfer import validate_cas_artifact_id
 from simbox.fabric.mesh_protocol import (
     DEFAULT_JOIN_CODE_TTL_SECONDS,
     MAX_BROKER_OPS,
@@ -41,6 +42,7 @@ from simbox.fabric.mesh_protocol import (
     MeshJobResult,
     MeshNodeRecord,
     MeshOperationError,
+    check_mandatory_step_provenance,
     decode_and_validate_mesh_png,
     generate_op_id,
     normalize_remote_manifest,
@@ -49,6 +51,7 @@ from simbox.fabric.mesh_protocol import (
     validate_join_code,
     validate_join_ttl,
     validate_lease_generation,
+    validate_mesh_features,
     validate_mesh_job_request,
     validate_mesh_labels,
     validate_mesh_outcome,
@@ -57,13 +60,16 @@ from simbox.fabric.mesh_protocol import (
     validate_op_id,
     validate_request_digest,
     validate_session_id,
+    validate_source_rev,
     validate_worker_completion_payload,
     validate_worker_token,
 )
 from simbox.fabric.models import (
+    VALID_ARTIFACT_KINDS,
     BackendKind,
     HardwareProvenance,
     NodeCapabilityManifest,
+    StepKind,
     validate_fabric_slug,
 )
 from simbox.fabric.protocol import merge_labels, sanitize_detail, sanitize_json_data, utc_now_iso
@@ -117,6 +123,7 @@ class _EnrolledNode:
     forced_labels: tuple[str, ...]
     labels: tuple[str, ...]
     enrolled_at: str
+    mesh_features: tuple[str, ...] = ()
     prev_lease_generation: int | None = None
     retired_sessions: list[str] = field(default_factory=list)
     last_seen: float = float("-inf")
@@ -144,6 +151,7 @@ class _OpRecord:
     error_type: str | None = None
     frame_stored: bool = False
     frame_seq: int = 0
+    uploaded_artifact_id: str | None = None
     timings_ms: dict[str, float | None] = field(default_factory=dict)
     # Process-local monotonic timestamps (never serialized across broker restarts).
     accepted_mono: float | None = None
@@ -155,7 +163,7 @@ class _OpRecord:
         return self.state in _TERMINAL_OP_STATES
 
     def to_persisted_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "op_id": self.op_id,
             "node_id": self.node_id,
             "enrollment_id": self.enrollment_id,
@@ -177,6 +185,9 @@ class _OpRecord:
             "frame_seq": self.frame_seq,
             "timings_ms": dict(self.timings_ms),
         }
+        if self.uploaded_artifact_id is not None:
+            payload["uploaded_artifact_id"] = self.uploaded_artifact_id
+        return payload
 
 
 @dataclass(frozen=True)
@@ -195,9 +206,14 @@ class _OpTombstone:
     job_id: str | None
     timings_ms: dict[str, float | None]
     created_seq: int
+    artifact_id: str | None = None
+    artifact_kind: str | None = None
+    exit_code: int | None = None
+    source_rev: str | None = None
+    step_kind: str | None = None
 
     def to_persisted_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "op_id": self.op_id,
             "node_id": self.node_id,
             "enrollment_id": self.enrollment_id,
@@ -213,6 +229,17 @@ class _OpTombstone:
             "timings_ms": dict(self.timings_ms),
             "created_seq": self.created_seq,
         }
+        if self.artifact_id is not None:
+            payload["artifact_id"] = self.artifact_id
+        if self.artifact_kind is not None:
+            payload["artifact_kind"] = self.artifact_kind
+        if self.exit_code is not None:
+            payload["exit_code"] = self.exit_code
+        if self.source_rev is not None:
+            payload["source_rev"] = self.source_rev
+        if self.step_kind is not None:
+            payload["step_kind"] = self.step_kind
+        return payload
 
 
 @dataclass(frozen=True)
@@ -228,9 +255,14 @@ class _SessionReceipt:
     session_id: str
     lease_generation: int
     outcome: str
+    artifact_id: str | None = None
+    artifact_kind: str | None = None
+    exit_code: int | None = None
+    source_rev: str | None = None
+    step_kind: str | None = None
 
     def to_persisted_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "node_id": self.node_id,
             "op_id": self.op_id,
             "job_id": self.job_id,
@@ -241,6 +273,17 @@ class _SessionReceipt:
             "lease_generation": self.lease_generation,
             "outcome": self.outcome,
         }
+        if self.artifact_id is not None:
+            payload["artifact_id"] = self.artifact_id
+        if self.artifact_kind is not None:
+            payload["artifact_kind"] = self.artifact_kind
+        if self.exit_code is not None:
+            payload["exit_code"] = self.exit_code
+        if self.source_rev is not None:
+            payload["source_rev"] = self.source_rev
+        if self.step_kind is not None:
+            payload["step_kind"] = self.step_kind
+        return payload
 
 
 def _strip_local_labels(labels: Sequence[object]) -> tuple[str, ...]:
@@ -360,6 +403,7 @@ def _parse_persisted_node(
     if not isinstance(raw_retired, list) or len(raw_retired) > MAX_RETIRED_SESSIONS_PER_NODE:
         raise FabricError(f"Invalid retired_sessions for mesh node {clean_id!r}")
     retired_sessions = [validate_session_id(s) for s in raw_retired]
+    mesh_features = validate_mesh_features(raw_entry.get("mesh_features", ()))
     return _EnrolledNode(
         node_id=clean_id,
         digest=digest,
@@ -371,6 +415,7 @@ def _parse_persisted_node(
         forced_labels=non_local,
         labels=merged,
         enrolled_at=enrolled_at,
+        mesh_features=mesh_features,
         prev_lease_generation=prev_lease_gen,
         retired_sessions=retired_sessions,
     )
@@ -439,6 +484,10 @@ def _parse_persisted_op(raw_op_id: object, raw_entry: object) -> _OpRecord:
     frame_seq = raw_entry.get("frame_seq", 0)
     if isinstance(frame_seq, bool) or not isinstance(frame_seq, int) or frame_seq < 0:
         raise FabricError(f"Invalid frame_seq in op {op_id!r}")
+    raw_uploaded = raw_entry.get("uploaded_artifact_id")
+    uploaded_artifact_id = (
+        validate_cas_artifact_id(raw_uploaded) if raw_uploaded is not None else None
+    )
     timings = validate_mesh_timings(raw_entry.get("timings_ms", {}))
     return _OpRecord(
         op_id=op_id,
@@ -460,6 +509,7 @@ def _parse_persisted_op(raw_op_id: object, raw_entry: object) -> _OpRecord:
         error_type=raw_err_type,
         frame_stored=frame_stored,
         frame_seq=frame_seq,
+        uploaded_artifact_id=uploaded_artifact_id,
         timings_ms=timings,
     )
 
@@ -499,6 +549,27 @@ def _parse_persisted_tombstone(raw_op_id: object, raw_entry: object) -> _OpTombs
     created_seq = raw_entry.get("created_seq")
     if isinstance(created_seq, bool) or not isinstance(created_seq, int) or created_seq < 0:
         raise FabricError(f"Invalid created_seq in tombstone {op_id!r}")
+    raw_aid = raw_entry.get("artifact_id")
+    artifact_id = validate_cas_artifact_id(raw_aid) if raw_aid is not None else None
+    raw_kind = raw_entry.get("artifact_kind")
+    if raw_kind is not None and (
+        not isinstance(raw_kind, str) or raw_kind not in VALID_ARTIFACT_KINDS
+    ):
+        raise FabricError(f"Invalid artifact_kind in tombstone {op_id!r}")
+    raw_exit = raw_entry.get("exit_code")
+    if raw_exit is not None and (isinstance(raw_exit, bool) or not isinstance(raw_exit, int)):
+        raise FabricError(f"Invalid exit_code in tombstone {op_id!r}")
+    raw_rev = raw_entry.get("source_rev")
+    source_rev = validate_source_rev(raw_rev) if raw_rev is not None else None
+    raw_step = raw_entry.get("step_kind")
+    step_kind: str | None = None
+    if raw_step is not None:
+        if not isinstance(raw_step, str):
+            raise FabricError(f"Invalid step_kind in tombstone {op_id!r}")
+        try:
+            step_kind = StepKind(raw_step).value
+        except ValueError as exc:
+            raise FabricError(f"Invalid step_kind in tombstone {op_id!r}") from exc
     return _OpTombstone(
         op_id=op_id,
         node_id=node_id,
@@ -514,6 +585,11 @@ def _parse_persisted_tombstone(raw_op_id: object, raw_entry: object) -> _OpTombs
         job_id=job_id,
         timings_ms=timings,
         created_seq=created_seq,
+        artifact_id=artifact_id,
+        artifact_kind=raw_kind,
+        exit_code=raw_exit,
+        source_rev=source_rev,
+        step_kind=step_kind,
     )
 
 
@@ -526,6 +602,27 @@ def _parse_persisted_receipt(raw_node_id: object, raw_entry: object) -> _Session
     op = raw_entry.get("op")
     if not isinstance(op, str) or op not in VALID_MESH_OPS:
         raise FabricError(f"Invalid op {op!r} in mesh session receipt {node_id!r}")
+    raw_aid = raw_entry.get("artifact_id")
+    artifact_id = validate_cas_artifact_id(raw_aid) if raw_aid is not None else None
+    raw_kind = raw_entry.get("artifact_kind")
+    if raw_kind is not None and (
+        not isinstance(raw_kind, str) or raw_kind not in VALID_ARTIFACT_KINDS
+    ):
+        raise FabricError(f"Invalid artifact_kind in mesh session receipt {node_id!r}")
+    raw_exit = raw_entry.get("exit_code")
+    if raw_exit is not None and (isinstance(raw_exit, bool) or not isinstance(raw_exit, int)):
+        raise FabricError(f"Invalid exit_code in mesh session receipt {node_id!r}")
+    raw_rev = raw_entry.get("source_rev")
+    source_rev = validate_source_rev(raw_rev) if raw_rev is not None else None
+    raw_step = raw_entry.get("step_kind")
+    step_kind: str | None = None
+    if raw_step is not None:
+        if not isinstance(raw_step, str):
+            raise FabricError(f"Invalid step_kind in mesh session receipt {node_id!r}")
+        try:
+            step_kind = StepKind(raw_step).value
+        except ValueError as exc:
+            raise FabricError(f"Invalid step_kind in mesh session receipt {node_id!r}") from exc
     return _SessionReceipt(
         node_id=node_id,
         op_id=validate_op_id(raw_entry.get("op_id")),
@@ -536,6 +633,11 @@ def _parse_persisted_receipt(raw_node_id: object, raw_entry: object) -> _Session
         session_id=validate_session_id(raw_entry.get("session_id")),
         lease_generation=validate_lease_generation(raw_entry.get("lease_generation")),
         outcome=validate_mesh_outcome(raw_entry.get("outcome")),
+        artifact_id=artifact_id,
+        artifact_kind=raw_kind,
+        exit_code=raw_exit,
+        source_rev=source_rev,
+        step_kind=step_kind,
     )
 
 
@@ -554,6 +656,7 @@ class MeshBroker:
         self._codes: dict[str, _JoinCodeEntry] = {}
         self._pending_pair_recoveries: dict[str, _PendingPairRecovery] = {}
         self._pending_revocations: set[str] = set()
+        self._in_flight_artifact_uploads: set[str] = set()
         self._nodes_dir_fsync_needed = False
         self._ops: dict[str, _OpRecord] = {}
         self._tombstones: dict[str, _OpTombstone] = {}
@@ -796,6 +899,7 @@ class MeshBroker:
                     "backend": node.backend.value,
                     "provenance": node.provenance.value,
                     "labels": list(node.labels),
+                    "mesh_features": list(node.mesh_features),
                     "enrolled_at": node.enrolled_at,
                     "retired_sessions": list(
                         node.retired_sessions[-MAX_RETIRED_SESSIONS_PER_NODE:]
@@ -850,8 +954,38 @@ class MeshBroker:
             },
         }
 
+    @staticmethod
+    def _extract_receipt_fields(
+        data: Mapping[str, Any],
+    ) -> tuple[str | None, str | None, int | None, str | None, str | None]:
+        aid: str | None = None
+        raw_aid = data.get("artifact_id")
+        if isinstance(raw_aid, str):
+            with contextlib.suppress(FabricError):
+                aid = validate_cas_artifact_id(raw_aid)
+        raw_kind = data.get("artifact_kind")
+        art_kind = (
+            raw_kind if isinstance(raw_kind, str) and raw_kind in VALID_ARTIFACT_KINDS else None
+        )
+        raw_exit = data.get("exit_code")
+        exit_code = (
+            raw_exit if isinstance(raw_exit, int) and not isinstance(raw_exit, bool) else None
+        )
+        source_rev: str | None = None
+        raw_rev = data.get("source_rev")
+        if isinstance(raw_rev, str):
+            with contextlib.suppress(FabricError):
+                source_rev = validate_source_rev(raw_rev)
+        step_kind: str | None = None
+        raw_step = data.get("step_kind")
+        if isinstance(raw_step, str):
+            with contextlib.suppress(ValueError):
+                step_kind = StepKind(raw_step).value
+        return aid, art_kind, exit_code, source_rev, step_kind
+
     def _to_tombstone(self, rec: _OpRecord) -> _OpTombstone:
         outcome = rec.outcome or ("completed" if rec.result_ok else "failed")
+        aid, art_kind, exit_code, source_rev, step_kind = self._extract_receipt_fields(rec.data)
         return _OpTombstone(
             op_id=rec.op_id,
             node_id=rec.node_id,
@@ -867,6 +1001,11 @@ class MeshBroker:
             job_id=rec.job_id,
             timings_ms=dict(rec.timings_ms),
             created_seq=rec.created_seq,
+            artifact_id=aid,
+            artifact_kind=art_kind,
+            exit_code=exit_code,
+            source_rev=source_rev,
+            step_kind=step_kind,
         )
 
     def _frame_path(self, op_id: str) -> Path:
@@ -1177,12 +1316,23 @@ class MeshBroker:
                 lease_generation=tomb.lease_generation,
                 timings_ms=tomb.timings_ms or None,
             ).to_dict()
+        tomb_data: dict[str, Any] = {"evicted_from_active_journal": True}
+        if tomb.artifact_id is not None:
+            tomb_data["artifact_id"] = tomb.artifact_id
+        if tomb.artifact_kind is not None:
+            tomb_data["artifact_kind"] = tomb.artifact_kind
+        if tomb.exit_code is not None:
+            tomb_data["exit_code"] = tomb.exit_code
+        if tomb.source_rev is not None:
+            tomb_data["source_rev"] = tomb.source_rev
+        if tomb.step_kind is not None:
+            tomb_data["step_kind"] = tomb.step_kind
         return MeshJobResult(
             ok=tomb.result_ok,
             op=tomb.op,
             outcome=tomb.outcome,
             detail=tomb.detail,
-            data={"evicted_from_active_journal": True},
+            data=tomb_data,
             error=tomb.error,
             error_type=tomb.error_type,
             op_id=tomb.op_id,
@@ -1354,6 +1504,7 @@ class MeshBroker:
 
             raw_session = payload.get("session_id")
             initial_session = validate_session_id(raw_session) if raw_session is not None else None
+            mesh_features = validate_mesh_features(payload.get("mesh_features", ()))
 
             token = secrets.token_urlsafe(32)
             enrollment_id = secrets.token_hex(16)
@@ -1371,6 +1522,7 @@ class MeshBroker:
                 forced_labels=matched.labels,
                 labels=normalized.labels,
                 enrolled_at=utc_now_iso(),
+                mesh_features=mesh_features,
                 last_seen=time.monotonic(),
                 manifest=normalized,
             )
@@ -1501,6 +1653,7 @@ class MeshBroker:
                         manifest=live_manifest,
                         enrollment_id=entry.enrollment_id,
                         lease_generation=entry.lease_generation,
+                        mesh_features=entry.mesh_features,
                     ).to_dict()
                 )
             return records
@@ -1585,12 +1738,23 @@ class MeshBroker:
                         op_id=op_id,
                         lease_generation=matching_receipt.lease_generation,
                     ).to_dict()
+                receipt_data: dict[str, Any] = {"evicted_from_active_journal": True}
+                if matching_receipt.artifact_id is not None:
+                    receipt_data["artifact_id"] = matching_receipt.artifact_id
+                if matching_receipt.artifact_kind is not None:
+                    receipt_data["artifact_kind"] = matching_receipt.artifact_kind
+                if matching_receipt.exit_code is not None:
+                    receipt_data["exit_code"] = matching_receipt.exit_code
+                if matching_receipt.source_rev is not None:
+                    receipt_data["source_rev"] = matching_receipt.source_rev
+                if matching_receipt.step_kind is not None:
+                    receipt_data["step_kind"] = matching_receipt.step_kind
                 return MeshJobResult(
                     ok=matching_receipt.outcome == "completed",
                     op=matching_receipt.op,
                     outcome=matching_receipt.outcome,
                     detail=f"Recovered {matching_receipt.outcome} receipt for {op_id!r}",
-                    data={"evicted_from_active_journal": True},
+                    data=receipt_data,
                     error=(
                         None
                         if matching_receipt.outcome == "completed"
@@ -1601,6 +1765,18 @@ class MeshBroker:
                     lease_generation=matching_receipt.lease_generation,
                 ).to_dict()
             else:
+                if bound_request.reattach_only:
+                    raise MeshOperationError(
+                        f"Operation {op_id!r} was not found on node {bound_request.node_id!r} "
+                        "for reattachment",
+                        code="op_not_found",
+                        http_status=404,
+                        op_id=op_id,
+                        hint=(
+                            "Refusing to dispatch a new operation during reattachment; "
+                            "omit --op-id to start a fresh execution."
+                        ),
+                    )
                 # Step 2: Admit brand-new logical operation.
                 entry = self._nodes.get(bound_request.node_id)
                 if entry is None:
@@ -1631,6 +1807,40 @@ class MeshBroker:
                         op_id=op_id,
                         hint="Ensure the paired mesh worker is running and polling this console.",
                     )
+                if bound_request.op == "install_app" and "cas-install" not in entry.mesh_features:
+                    raise MeshOperationError(
+                        f"Mesh node {bound_request.node_id!r} does not advertise 'cas-install' "
+                        "capability",
+                        code="unsupported_operation",
+                        http_status=400,
+                        op_id=op_id,
+                        hint="Upgrade the remote mesh worker to a CAS-capable Simbox release.",
+                    )
+                if bound_request.op == "run_step":
+                    if "run-step" not in entry.mesh_features:
+                        raise MeshOperationError(
+                            f"Mesh node {bound_request.node_id!r} does not advertise 'run-step' "
+                            "capability",
+                            code="unsupported_operation",
+                            http_status=400,
+                            op_id=op_id,
+                            hint=(
+                                "Start the remote worker with explicit --allow-remote-exec "
+                                "--exec-root <dir> opt-in."
+                            ),
+                        )
+                    try:
+                        check_mandatory_step_provenance(
+                            bound_request.params["step_kind"], entry.provenance
+                        )
+                    except MeshOperationError as exc:
+                        raise MeshOperationError(
+                            exc.message,
+                            code=exc.code,
+                            http_status=exc.http_status,
+                            op_id=op_id,
+                            hint=exc.hint,
+                        ) from exc
                 if self._active_jobs_for(bound_request.node_id) >= MAX_PENDING_JOBS_PER_NODE:
                     raise MeshOperationError(
                         f"Mesh node {bound_request.node_id!r} is busy "
@@ -1806,9 +2016,14 @@ class MeshBroker:
             if raw_expected is not None
             else None
         )
-        # Validate manifest without mutating live entry until fencing checks pass!
+        # Validate manifest and mesh_features without mutating live entry until fencing passes!
         candidate_manifest = self._validate_manifest_for_node(
             entry, payload.get("manifest"), node_id
+        )
+        candidate_features = (
+            validate_mesh_features(payload["mesh_features"])
+            if "mesh_features" in payload and payload["mesh_features"] is not None
+            else ()
         )
 
         # Reject any delayed establish retry for an already-superseded session_id!
@@ -1833,7 +2048,17 @@ class MeshBroker:
             # If an earlier takeover replaced nodes.json before failing directory fsync,
             # ensure the registry directory is durable BEFORE marking the node online or
             # acknowledging the recovered lease.
-            if self._nodes_dir_fsync_needed:
+            if candidate_features != entry.mesh_features:
+                prev_features = entry.mesh_features
+                entry.mesh_features = candidate_features
+                try:
+                    self._save_nodes_unlocked(self._nodes, self._next_lease_generation)
+                except _PostReplaceFsyncError:
+                    raise
+                except BaseException:
+                    entry.mesh_features = prev_features
+                    raise
+            elif self._nodes_dir_fsync_needed:
                 self._sync_nodes_dir_unlocked()
             if candidate_manifest is not None:
                 entry.manifest = candidate_manifest
@@ -1899,6 +2124,7 @@ class MeshBroker:
         prev_prev_gen = entry.prev_lease_generation
         prev_next = self._next_lease_generation
         prev_retired = list(entry.retired_sessions)
+        prev_features = entry.mesh_features
         # First-ever establish after pairing with session_id=None binds session to initial gen
         # without skipping; any takeover retires prev_session and bumps generation.
         if prev_session is None:
@@ -1919,6 +2145,7 @@ class MeshBroker:
         entry.lease_generation = new_gen
         entry.prev_lease_generation = new_prev_gen
         entry.retired_sessions = new_retired
+        entry.mesh_features = candidate_features
         try:
             self._save_nodes_unlocked(self._nodes, new_next)
         except _PostReplaceFsyncError:
@@ -1933,6 +2160,7 @@ class MeshBroker:
             entry.lease_generation = prev_gen
             entry.prev_lease_generation = prev_prev_gen
             entry.retired_sessions = prev_retired
+            entry.mesh_features = prev_features
             raise
 
         self._next_lease_generation = new_next
@@ -2069,6 +2297,48 @@ class MeshBroker:
                 },
             }
 
+        # Validate run_step completion against committed CAS uploads and exit_code invariants.
+        if rec.op == "run_step":
+            raw_exit_val = comp.result.data.get("exit_code")
+            if comp.result.ok and (
+                raw_exit_val is not None and (isinstance(raw_exit_val, bool) or raw_exit_val != 0)
+            ):
+                raise MeshOperationError(
+                    f"Successful run_step completion for op_id {comp.op_id!r} cannot report "
+                    f"non-zero exit_code {raw_exit_val!r}",
+                    code="invalid_completion",
+                    http_status=400,
+                    op_id=comp.op_id,
+                )
+            requested_output = rec.request_dict.get("params", {}).get("output_artifact")
+            reported_aid = comp.result.data.get("artifact_id")
+            if comp.result.ok:
+                if requested_output is not None:
+                    if rec.uploaded_artifact_id is None:
+                        raise MeshOperationError(
+                            f"Successful run_step op_id {comp.op_id!r} requested output_artifact "
+                            f"{requested_output!r} but no CAS upload was committed",
+                            code="invalid_completion",
+                            http_status=400,
+                            op_id=comp.op_id,
+                        )
+                    if reported_aid != rec.uploaded_artifact_id:
+                        raise MeshOperationError(
+                            f"Completion artifact_id {reported_aid!r} for op_id {comp.op_id!r} "
+                            f"does not match committed CAS upload {rec.uploaded_artifact_id!r}",
+                            code="invalid_completion",
+                            http_status=400,
+                            op_id=comp.op_id,
+                        )
+                elif reported_aid is not None or rec.uploaded_artifact_id is not None:
+                    raise MeshOperationError(
+                        f"Unexpected artifact_id {reported_aid!r} on run_step op_id "
+                        f"{comp.op_id!r} without requested output_artifact",
+                        code="invalid_completion",
+                        http_status=400,
+                        op_id=comp.op_id,
+                    )
+
         now = time.monotonic()
         queue_ms = rec.timings_ms.get("queue_ms")
         exec_ms = comp.exec_ms
@@ -2124,6 +2394,9 @@ class MeshBroker:
         rec.frame_stored = frame_stored
         rec.frame_seq = assigned_frame_seq
         rec.timings_ms = validated_timings
+        receipt_aid, receipt_kind, receipt_exit, receipt_rev, receipt_step = (
+            self._extract_receipt_fields(rec.data)
+        )
         self._session_receipts[node_id] = _SessionReceipt(
             node_id=node_id,
             op_id=rec.op_id,
@@ -2134,6 +2407,11 @@ class MeshBroker:
             session_id=session_id,
             lease_generation=lease_gen,
             outcome=comp.result.outcome,
+            artifact_id=receipt_aid,
+            artifact_kind=receipt_kind,
+            exit_code=receipt_exit,
+            source_rev=receipt_rev,
+            step_kind=receipt_step,
         )
         pruned_frame_victims: list[_OpRecord] = []
         try:
@@ -2335,7 +2613,44 @@ class MeshBroker:
             if not queued_candidates:
                 return {"ok": True, "action": "lease"}
 
-            chosen = queued_candidates[0]
+            chosen: _OpRecord | None = None
+            failed_incompatible = False
+            for cand in queued_candidates:
+                incompat_reason: str | None = None
+                if cand.op == "install_app" and "cas-install" not in current.mesh_features:
+                    incompat_reason = (
+                        f"Mesh node {node_id!r} session no longer advertises 'cas-install'"
+                    )
+                elif cand.op == "run_step":
+                    if "run-step" not in current.mesh_features:
+                        incompat_reason = (
+                            f"Mesh node {node_id!r} session no longer advertises 'run-step'"
+                        )
+                    else:
+                        try:
+                            check_mandatory_step_provenance(
+                                cand.request_dict.get("params", {}).get("step_kind", ""),
+                                current.provenance,
+                            )
+                        except (MeshOperationError, ValueError) as exc:
+                            incompat_reason = str(exc)
+                if incompat_reason is not None:
+                    cand.state = "failed"
+                    cand.outcome = "failed"
+                    cand.result_ok = False
+                    cand.detail = incompat_reason
+                    cand.error = incompat_reason
+                    cand.error_type = "MeshOperationError"
+                    failed_incompatible = True
+                    continue
+                chosen = cand
+                break
+
+            if failed_incompatible:
+                self._save_ops_unlocked()
+                self._cond.notify_all()
+            if chosen is None:
+                return {"ok": True, "action": "lease"}
             job_id = secrets.token_hex(16)
             raw_queue_ms = (
                 round(max(0.0, (now_after - chosen.accepted_mono) * 1000.0), 3)
@@ -2382,12 +2697,178 @@ class MeshBroker:
                 "job": dict(chosen.request_dict),
             }
 
+    def authorize_worker_artifact_download(
+        self,
+        token: str,
+        *,
+        session_id: str,
+        lease_generation: int,
+        op_id: str,
+        artifact_id: str,
+    ) -> str:
+        """Authorize a worker to download ``artifact_id`` strictly for its active dispatched op."""
+        clean_session = validate_session_id(session_id)
+        clean_gen = validate_lease_generation(lease_generation)
+        clean_op_id = validate_op_id(op_id)
+        clean_aid = validate_cas_artifact_id(artifact_id)
+        with self._cond:
+            if self._closed:
+                raise MeshOperationError(
+                    "Mesh broker is closed",
+                    code="broker_restarting",
+                    http_status=503,
+                    op_id=clean_op_id,
+                )
+            node_id = self._authenticate_unlocked(token)
+            if node_id is None:
+                raise MeshOperationError(
+                    "Invalid or revoked mesh worker credential",
+                    code="worker_rejected",
+                    http_status=401,
+                    op_id=clean_op_id,
+                )
+            entry = self._nodes[node_id]
+            if entry.session_id != clean_session or entry.lease_generation != clean_gen:
+                raise MeshOperationError(
+                    f"Stale worker lease for {node_id!r}",
+                    code="stale_lease",
+                    http_status=409,
+                    op_id=clean_op_id,
+                )
+            rec = self._ops.get(clean_op_id)
+            if (
+                rec is None
+                or rec.state != "dispatched"
+                or rec.node_id != node_id
+                or rec.enrollment_id != entry.enrollment_id
+                or rec.session_id != clean_session
+                or rec.lease_generation != clean_gen
+                or rec.op != "install_app"
+                or rec.request_dict.get("params", {}).get("artifact_id") != clean_aid
+            ):
+                raise MeshOperationError(
+                    f"Worker {node_id!r} is not authorized to download artifact {clean_aid!r} "
+                    f"for op {clean_op_id!r}",
+                    code="artifact_forbidden",
+                    http_status=403,
+                    op_id=clean_op_id,
+                )
+            entry.last_seen = time.monotonic()
+            return node_id
+
+    def begin_worker_artifact_upload(
+        self,
+        token: str,
+        *,
+        session_id: str,
+        lease_generation: int,
+        op_id: str,
+        artifact_id: str,
+    ) -> str:
+        """Reserve a single-artifact CAS upload slot for an active dispatched ``run_step`` op."""
+        clean_session = validate_session_id(session_id)
+        clean_gen = validate_lease_generation(lease_generation)
+        clean_op_id = validate_op_id(op_id)
+        clean_aid = validate_cas_artifact_id(artifact_id)
+        with self._cond:
+            if self._closed:
+                raise MeshOperationError(
+                    "Mesh broker is closed",
+                    code="broker_restarting",
+                    http_status=503,
+                    op_id=clean_op_id,
+                )
+            node_id = self._authenticate_unlocked(token)
+            if node_id is None:
+                raise MeshOperationError(
+                    "Invalid or revoked mesh worker credential",
+                    code="worker_rejected",
+                    http_status=401,
+                    op_id=clean_op_id,
+                )
+            entry = self._nodes[node_id]
+            if entry.session_id != clean_session or entry.lease_generation != clean_gen:
+                raise MeshOperationError(
+                    f"Stale worker lease for {node_id!r}",
+                    code="stale_lease",
+                    http_status=409,
+                    op_id=clean_op_id,
+                )
+            rec = self._ops.get(clean_op_id)
+            if (
+                rec is None
+                or rec.state != "dispatched"
+                or rec.node_id != node_id
+                or rec.enrollment_id != entry.enrollment_id
+                or rec.session_id != clean_session
+                or rec.lease_generation != clean_gen
+                or rec.op != "run_step"
+                or rec.request_dict.get("params", {}).get("output_artifact") is None
+            ):
+                raise MeshOperationError(
+                    f"Worker {node_id!r} is not authorized to upload artifact {clean_aid!r} "
+                    f"for op {clean_op_id!r}",
+                    code="artifact_forbidden",
+                    http_status=403,
+                    op_id=clean_op_id,
+                )
+            if clean_op_id in self._in_flight_artifact_uploads:
+                raise MeshOperationError(
+                    f"Artifact upload already in progress for op {clean_op_id!r}",
+                    code="artifact_upload_in_progress",
+                    http_status=409,
+                    op_id=clean_op_id,
+                )
+            if rec.uploaded_artifact_id is not None and rec.uploaded_artifact_id != clean_aid:
+                raise MeshOperationError(
+                    f"Operation {clean_op_id!r} already uploaded artifact "
+                    f"{rec.uploaded_artifact_id!r}; at most one output artifact per op is allowed",
+                    code="artifact_upload_limit",
+                    http_status=409,
+                    op_id=clean_op_id,
+                )
+            self._in_flight_artifact_uploads.add(clean_op_id)
+            entry.last_seen = time.monotonic()
+            return node_id
+
+    def finish_worker_artifact_upload(
+        self,
+        *,
+        op_id: str,
+        committed_artifact_id: str | None,
+    ) -> None:
+        """Release the upload slot and record a committed ``uploaded_artifact_id``."""
+        clean_op_id = validate_op_id(op_id)
+        clean_aid = (
+            validate_cas_artifact_id(committed_artifact_id)
+            if committed_artifact_id is not None
+            else None
+        )
+        with self._cond:
+            self._in_flight_artifact_uploads.discard(clean_op_id)
+            if clean_aid is None or self._closed:
+                return
+            rec = self._ops.get(clean_op_id)
+            if rec is None or rec.is_terminal:
+                return
+            if rec.uploaded_artifact_id != clean_aid:
+                prev_aid = rec.uploaded_artifact_id
+                rec.uploaded_artifact_id = clean_aid
+                try:
+                    self._save_ops_unlocked()
+                except _PostReplaceFsyncError:
+                    raise
+                except BaseException:
+                    rec.uploaded_artifact_id = prev_aid
+                    raise
+
     def close(self) -> None:
         """Close the broker, unblocking all waiters and releasing its lock."""
         with self._cond:
             self._closed = True
             self._codes.clear()
             self._pending_pair_recoveries.clear()
+            self._in_flight_artifact_uploads.clear()
             self._cond.notify_all()
             self._release_broker_lock()
 

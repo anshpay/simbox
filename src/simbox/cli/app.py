@@ -37,6 +37,7 @@ from simbox.cli.vm import (
     register_snapshot_parsers,
     register_vm_parsers,
 )
+from simbox.cli.workflow import handle_workflow_command, register_workflow_parsers
 from simbox.config import load_config
 from simbox.errors import ExitCode, SimboxError, classify_error_exit_code
 from simbox.logging_setup import configure_logging
@@ -122,6 +123,7 @@ def build_parser() -> argparse.ArgumentParser:
     register_fabric_parsers(subparsers, json_parent)
     register_topology_parsers(subparsers, json_parent)
     register_mesh_parsers(subparsers, json_parent)
+    register_workflow_parsers(subparsers, json_parent)
 
     return parser
 
@@ -173,6 +175,9 @@ def _handle_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
 
     if args.command in {"join", "mesh"}:
         return handle_mesh_command(paths, args, config=config)
+
+    if args.command in {"build", "test", "verify", "replay"}:
+        return handle_workflow_command(paths, args, config=config)
 
     if args.command == "doctor":
         rc = handle_doctor_command(paths, args, config=config)

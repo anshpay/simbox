@@ -680,6 +680,10 @@ class MacNativeDriver:
         self.last_boot_transition: dict[str, Any] | None = None
 
     @property
+    def node_id(self) -> str:
+        return self._node_id
+
+    @property
     def backend(self) -> BackendKind:
         return BackendKind.MAC_NATIVE
 

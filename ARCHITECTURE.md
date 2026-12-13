@@ -107,11 +107,16 @@ flowchart TD
 - `models.py` — Typed capability descriptors, provenance classes (`apple-hardware` vs. `non-apple-linux`), declarative target specs, routing plans, and execution receipts.
 - `spec.py` — Declarative `simbox.toml` parser and schema validator using stdlib `tomllib` with strict type validation and zero silent coercion.
 - `artifacts.py` — SHA-256 content-addressed artifact graph and atomic local store anchored under `SIMBOX_HOME`.
+- `cas_transfer.py` — Streaming tar.gz CAS archive packaging, bounded `tar.next()` verification, symlink/mode-preserving import, and `.app` install materialization.
 - `protocol.py` — `SimboxDriver` structural protocol defining uniform backend lifecycle operations (`probe`, `prepare`, `boot`, `install`, `run`, `screenshot`, `teardown`).
 - `topology.py` — Local and declared host/backend topology discovery and capability aggregation.
 - `router.py` — Policy & capability router matching target requirements and Apple-hardware provenance rules against available drivers with fail-closed diagnostics.
-- `mesh_protocol.py` — Wire schemas, validators, and security boundaries for the outbound multi-node mesh (`MeshJobRequest`, `MeshJobResult`, `MeshNodeRecord`, console origin TLS enforcement, RFC 2083 PNG decoding).
-- `drivers/` — Pluggable driver adapters (`linux_x86sim.py`, `linux_kvm_vm.py`, `mac_native.py`, `remote_mesh.py`) bridging Layer 4 execution backends (`simbox.native`, `simbox.turbo`, `simbox.vm`, `simbox.iphone`), native macOS `xcrun simctl`/`xcodebuild`, and remote outbound mesh workers (`RemoteMeshClient`, `RemoteMeshDriver`, `collect_remote_mesh_manifests`) into `SimboxDriver`.
+- `runner.py` — Policy-enforced hybrid local/remote build/test/sign step router and executor (`FabricStepRequest`, `ExecutionReceipt`, `run_fabric_step`, unbypassable Apple-hardware provenance).
+- `visual_diff.py` — Pure-stdlib RFC 2083 16-bit RGBA PNG pixel decoder (all 15 color-type/bit-depth pairs, Adam7, `tRNS`), visual comparison engine, and magenta-over-baseline diff PNG encoder.
+- `simtrace.py` — Portable, deterministic, secret-redacted, tamper-evident `.simtrace` tar.gz bundle writer, streaming verifier, and atomic extractor (`create_simtrace`, `load_simtrace`, `extract_simtrace`).
+- `verify.py` — Cross-backend differential verification (`run_differential_verify`), authoritative per-node cleanup ledger, honest divergence classification, and safe declarative `replay_simtrace`.
+- `mesh_protocol.py` — Wire schemas, validators, and security boundaries for the outbound multi-node mesh (`MeshJobRequest`, `MeshJobResult`, `MeshNodeRecord`, feature flags, console origin TLS enforcement, RFC 2083 PNG decoding).
+- `drivers/` — Pluggable driver adapters (`linux_x86sim.py`, `linux_kvm_vm.py`, `mac_native.py`, `remote_mesh.py`) bridging Layer 4 execution backends (`simbox.native`, `simbox.turbo`, `simbox.vm`, `simbox.iphone`), native macOS `xcrun simctl`/`xcodebuild`, and remote outbound mesh workers (`RemoteMeshClient`, `RemoteMeshDriver`, `build_remote_mesh_executors`, `collect_remote_mesh_manifests`) into `SimboxDriver`.
 
 ### Layer 5 — Diagnostics, Verification & Workflows
 - `simbox/doctor.py` — Multi-backend host readiness checks (kernel, `/dev/kvm`, `/dev/udmabuf`, Vulkan, disk, libs, engine, MGLRU, KVM tuning, VM storage, ARM64 TCG, native iOS).
@@ -128,4 +133,4 @@ flowchart TD
 - `common.py` — Shared parent parsers (`--json`, `-v`/`--verbose`, `--debug`, `-q`/`--quiet`, SSH options, path/int validators).
 - `formatting.py` — Human-readable report formatters across all domains.
 - `completion.py` — Zero-dependency `bash`/`zsh`/`fish` completion script generator introspecting the `argparse` parser tree.
-- Per-namespace command modules: `fabric.py` (`simbox fabric`, `simbox up`), `mesh.py` (`simbox join`, `simbox mesh`), `vm.py`, `iphone.py`, `native.py`, `turbo.py`, `dev.py`, `engine.py`, `doctor.py`, `drivers.py`, `profiles.py`, `serve.py`.
+- Per-namespace command modules: `fabric.py` (`simbox fabric`, `simbox up`), `mesh.py` (`simbox join`, `simbox mesh`), `workflow.py` (`simbox build`, `simbox test`, `simbox verify`, `simbox replay`), `vm.py`, `iphone.py`, `native.py`, `turbo.py`, `dev.py`, `engine.py`, `doctor.py`, `drivers.py`, `profiles.py`, `serve.py`.

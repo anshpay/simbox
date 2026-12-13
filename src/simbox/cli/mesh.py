@@ -183,6 +183,23 @@ def register_mesh_parsers(
         help=f"Env var holding the one-time join code (default: {_CODE_ENV_VAR}).",
     )
     join_p.add_argument("--once", action="store_true", help="Run a single poll cycle and exit.")
+    join_p.add_argument(
+        "--allow-remote-exec",
+        action="store_true",
+        help=(
+            "Explicit opt-in enabling remote allowlisted build/test step execution on this host "
+            "(requires --exec-root; build plugins execute with this user's privileges)."
+        ),
+    )
+    join_p.add_argument(
+        "--exec-root",
+        default=None,
+        metavar="DIR",
+        help=(
+            "Workspace directory root for remote build/test steps "
+            "(required with --allow-remote-exec)."
+        ),
+    )
 
     mesh_p = subparsers.add_parser(
         "mesh",
@@ -301,6 +318,18 @@ def _handle_join(paths: SimboxPaths, args: argparse.Namespace) -> int:
     node_id = _optional_non_empty(args.node_id, "--node-id")
     labels = tuple(_require_non_empty(lbl, "--label") for lbl in (args.label or ()))
     backend = resolve_attr("BackendKind")(args.backend) if args.backend is not None else None
+    allow_remote_exec = bool(getattr(args, "allow_remote_exec", False))
+    raw_exec_root = _optional_non_empty(getattr(args, "exec_root", None), "--exec-root")
+    if allow_remote_exec and raw_exec_root is None:
+        raise FabricError(
+            "--allow-remote-exec requires --exec-root <dir>",
+            hint="Pass --exec-root pointing to the trusted build workspace directory.",
+        )
+    exec_root_path = None
+    if raw_exec_root is not None:
+        from pathlib import Path
+
+        exec_root_path = Path(raw_exec_root)
     worker_cfg = resolve_attr("MeshWorkerConfig")(
         origin=origin,
         node_id=node_id,
@@ -308,6 +337,8 @@ def _handle_join(paths: SimboxPaths, args: argparse.Namespace) -> int:
         labels=labels,
         resume=resume,
         once=bool(args.once),
+        allow_remote_exec=allow_remote_exec,
+        exec_root=exec_root_path,
     )
     raw = resolve_attr("run_mesh_worker")(paths, worker_cfg, join_code=join_code)
     safe: dict[str, Any] = {

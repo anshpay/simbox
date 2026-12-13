@@ -575,6 +575,51 @@ class TestExecuteMeshJob:
         assert res.data["height"] == 2
         assert list(work_dir.iterdir()) == []  # temp screenshot dir cleaned up
 
+        # 8. install_app (local CAS cache hit)
+        from simbox.fabric.artifacts import ArtifactStore
+
+        cas_paths = SimboxPaths(home=tmp_path / "worker-cas-home")
+        demo_app = tmp_path / "Demo.app"
+        demo_app.mkdir()
+        (demo_app / "Info.plist").write_text("<plist/>", encoding="utf-8")
+        stored_app = ArtifactStore(cas_paths).put(demo_app)
+        res = execute_mesh_job(
+            driver,
+            MeshJobRequest(
+                node_id="mac-studio",
+                op="install_app",
+                params={
+                    "device_name": "iphone-1",
+                    "artifact_id": stored_app.artifact_id,
+                    "artifact_name": "Demo.app",
+                    "kind": "app-bundle",
+                },
+            ),
+            work_dir=work_dir,
+            node_id="mac-studio",
+            paths=cas_paths,
+        )
+        executed_ops.add("install_app")
+        assert res.ok is True
+        assert res.data["artifact_id"] == stored_app.artifact_id
+        assert res.data["cache_hit"] is True
+
+        # 9. run_step (fail closed when allow_remote_exec is not enabled)
+        res = execute_mesh_job(
+            driver,
+            MeshJobRequest(
+                node_id="mac-studio",
+                op="run_step",
+                params={"step_kind": "build", "command": ["swift", "--version"]},
+            ),
+            work_dir=work_dir,
+            node_id="mac-studio",
+            paths=cas_paths,
+        )
+        executed_ops.add("run_step")
+        assert res.ok is False
+        assert "disabled" in (res.error or "").lower()
+
         assert executed_ops == VALID_MESH_OPS
 
     def test_screenshot_rejects_corrupt_oversized_and_symlink(self, tmp_path: Path) -> None:

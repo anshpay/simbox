@@ -7,21 +7,32 @@ import binascii
 import hashlib
 import json
 import math
+import os
 import re
 import secrets
+import shutil
+import subprocess
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 from simbox._png import parse_and_validate_png_bytes
 from simbox.core.validate import has_control_chars, has_surrogates
 from simbox.errors import FabricError
+from simbox.fabric.cas_transfer import (
+    validate_cas_artifact_id,
+    validate_safe_artifact_filename,
+)
 from simbox.fabric.models import (
+    DEFAULT_APPLE_HARDWARE_STEPS,
+    VALID_ARTIFACT_KINDS,
     BackendKind,
     DeviceSpec,
     HardwareProvenance,
     NodeCapabilityManifest,
+    StepKind,
     validate_fabric_slug,
 )
 from simbox.fabric.protocol import (
@@ -49,7 +60,15 @@ MAX_MESH_LABELS = 16
 MAX_MESH_FRAME_BYTES = 6 * 1024 * 1024  # 6 MiB raw PNG cap
 MAX_MESH_BODY_BYTES = 9 * 1024 * 1024  # Base64 PNG + JSON envelope cap
 MAX_MESH_TIMEOUT_SECONDS = 300.0
+MAX_EXEC_TIMEOUT_SECONDS = 1800.0
 DEFAULT_MESH_JOB_TIMEOUT_SECONDS = 60.0
+DEFAULT_EXEC_TIMEOUT_SECONDS = 600.0
+DEFAULT_INSTALL_EXEC_TIMEOUT_SECONDS = 120.0
+MAX_STEP_COMMAND_ARGS = 64
+MAX_STEP_ARG_LENGTH = 2048
+MAX_STEP_ENV_VARS = 32
+MAX_STEP_ENV_VALUE_LENGTH = 1024
+MAX_STEP_LOG_BYTES = 16 * 1024  # Matches MAX_DETAIL_LENGTH so truncation flags stay exact
 MESH_POLL_SECONDS = 4.0
 MESH_OFFLINE_SECONDS = 20.0
 MIN_JOIN_CODE_TTL_SECONDS = 30
@@ -68,8 +87,11 @@ VALID_MESH_OPS: frozenset[str] = frozenset(
         "stop_device",
         "launch_app",
         "screenshot",
+        "install_app",
+        "run_step",
     }
 )
+VALID_MESH_FEATURES: frozenset[str] = frozenset({"cas-install", "run-step"})
 VALID_MESH_OUTCOMES: frozenset[str] = frozenset({"completed", "failed", "uncertain"})
 VALID_MESH_POLL_ACTIONS: frozenset[str] = frozenset({"establish", "heartbeat", "complete", "lease"})
 VALID_TIMING_KEYS: frozenset[str] = frozenset({"queue_ms", "exec_ms", "ack_ms", "total_ms"})
@@ -81,8 +103,57 @@ _OP_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{7,63}\Z", re.ASCII)
 _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{7,63}\Z", re.ASCII)
 _ENROLLMENT_ID_RE = re.compile(r"^[0-9a-f]{16,64}\Z", re.ASCII)
 _DIGEST_RE = re.compile(r"^[0-9a-f]{64}\Z", re.ASCII)
+_GIT_REV_RE = re.compile(r"^[0-9a-f]{7,40}\Z", re.ASCII)
+_ENV_NAME_RE = re.compile(r"^[A-Z_][A-Z0-9_]{0,63}\Z", re.ASCII)
 _ORIGIN_RE = re.compile(r"^https?://[A-Za-z0-9.\[\]:-]+/?\Z", re.ASCII)
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "::1"})
+_BLOCKED_STEP_ENV_EXACT: frozenset[str] = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "TERM",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "IFS",
+        "ENV",
+        "BASH_ENV",
+        "CDPATH",
+        "MAIL",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "NODE_OPTIONS",
+        "JAVA_TOOL_OPTIONS",
+        "GRADLE_OPTS",
+        "RUSTFLAGS",
+        "CC",
+        "CXX",
+        "CFLAGS",
+        "LDFLAGS",
+        "SWIFTC",
+        "SWIFT_EXEC",
+        "DEVELOPER_DIR",
+        "XCODE_DEVELOPER_DIR_PATH",
+    }
+)
+_BLOCKED_STEP_ENV_PREFIXES: tuple[str, ...] = (
+    "LD_",
+    "DYLD_",
+    "PYTHON",
+    "GIT_",
+    "SSH_",
+    "SIMBOX_",
+    "SSL_",
+    "CURL_",
+    "REQUESTS_",
+    "ORG_GRADLE_PROJECT_",
+    "CARGO_",
+)
 
 
 class MeshOperationError(FabricError):
@@ -301,6 +372,221 @@ def validate_mesh_labels(labels: Sequence[object]) -> tuple[str, ...]:
     return merge_labels(validated)
 
 
+def check_mandatory_step_provenance(step: StepKind | str, provenance: HardwareProvenance) -> None:
+    """Enforce mandatory genuine Apple-hardware provenance for protected Apple steps.
+
+    Shared across planner, mesh broker, and mesh worker so signing/archiving/releasing/
+    KMP-linking/Xcode-asset steps can never run on non-Apple hardware regardless of
+    policy overrides or direct broker submission.
+    """
+    step_enum = step if isinstance(step, StepKind) else StepKind(step)
+    if (
+        step_enum in DEFAULT_APPLE_HARDWARE_STEPS
+        and provenance != HardwareProvenance.APPLE_HARDWARE
+    ):
+        raise MeshOperationError(
+            f"Policy violation: step {step_enum.value!r} requires genuine Apple hardware "
+            f"(apple-hardware-only), but target node provenance is {provenance.value!r}",
+            code="policy_violation",
+            http_status=403,
+            hint="Route this step to an enrolled genuine Mac node with apple-hardware provenance.",
+        )
+
+
+def verify_git_source_rev(
+    workspace_root: Path,
+    *,
+    expected_rev: str | None,
+    allow_dirty: bool,
+    git_bin: str | None = None,
+) -> str | None:
+    """Verify git HEAD commit SHA (and cleanliness) using a GIT_*-scrubbed environment."""
+    clean_expected = validate_source_rev(expected_rev) if expected_rev is not None else None
+    resolved_git = git_bin if git_bin is not None else shutil.which("git")
+    if resolved_git is None:
+        if clean_expected is not None:
+            raise FabricError(
+                "git is required to verify expected_source_rev",
+                hint="Install git on the execution host or omit expected_source_rev.",
+            )
+        return None
+    if not (workspace_root / ".git").exists():
+        if clean_expected is not None:
+            raise FabricError(
+                f"Workspace {workspace_root} is not a git repository; cannot verify "
+                f"expected_source_rev {clean_expected!r}",
+                hint="Point workspace / --exec-root at the synchronized git checkout.",
+            )
+        return None
+
+    # Scrub all GIT_* variables (GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE, etc.) so git -C
+    # strictly inspects workspace_root and never an inherited parent checkout.
+    git_env: dict[str, str] = {"LC_ALL": "C"}
+    for key in ("PATH", "HOME", "USER", "TMPDIR"):
+        val = os.environ.get(key)
+        if val is not None:
+            git_env[key] = val
+
+    try:
+        head_proc = subprocess.run(
+            [resolved_git, "-C", str(workspace_root), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+            env=git_env,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        if clean_expected is not None:
+            raise FabricError(f"Failed verifying git HEAD in {workspace_root}: {exc}") from exc
+        return None
+    if head_proc.returncode != 0:
+        if clean_expected is not None:
+            raise FabricError(
+                f"Failed resolving git HEAD in {workspace_root}: {head_proc.stderr.strip()}"
+            )
+        return None
+    actual_rev = head_proc.stdout.strip().lower()
+    if clean_expected is not None:
+        if not actual_rev.startswith(clean_expected):
+            raise FabricError(
+                f"Workspace git HEAD {actual_rev!r} does not match expected_source_rev "
+                f"{clean_expected!r}",
+                hint="Sync the workspace to the requested commit before running builds.",
+            )
+        if not allow_dirty:
+            try:
+                status_proc = subprocess.run(
+                    [
+                        resolved_git,
+                        "-C",
+                        str(workspace_root),
+                        "status",
+                        "--porcelain",
+                        "--untracked-files=all",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=10.0,
+                    check=False,
+                    env=git_env,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise FabricError(
+                    f"Failed checking git cleanliness in {workspace_root}: {exc}"
+                ) from exc
+            if status_proc.returncode != 0 or status_proc.stdout.strip():
+                raise FabricError(
+                    "Workspace has uncommitted git changes (refusing dirty build)",
+                    hint="Clean the workspace or pass allow_dirty=True / --allow-dirty explicitly.",
+                )
+    return actual_rev or None
+
+
+def validate_mesh_features(features: Sequence[object]) -> tuple[str, ...]:
+    """Validate and canonically sort advertised worker mesh capability flags."""
+    if isinstance(features, (str, bytes)) or not isinstance(features, Sequence):
+        raise FabricError("mesh_features must be a list/tuple of feature flag strings")
+    if len(features) > len(VALID_MESH_FEATURES) * 2:
+        raise FabricError(f"Too many mesh_features entries ({len(features)})")
+    validated: set[str] = set()
+    for item in features:
+        if not isinstance(item, str) or item not in VALID_MESH_FEATURES:
+            allowed = ", ".join(sorted(VALID_MESH_FEATURES))
+            raise FabricError(f"Invalid mesh feature {item!r}; allowed: {allowed}")
+        validated.add(item)
+    return tuple(sorted(validated))
+
+
+def validate_exec_timeout(timeout: object, *, field_name: str = "exec_timeout_seconds") -> float:
+    """Validate a finite execution timeout (1..1800s), decoupled from HTTP waiter timeout."""
+    return validate_mesh_timeout(
+        timeout,
+        field_name=field_name,
+        minimum=1.0,
+        maximum=MAX_EXEC_TIMEOUT_SECONDS,
+    )
+
+
+def validate_relative_exec_path(raw: object, *, field_name: str, allow_dot: bool = False) -> str:
+    """Validate a safe relative POSIX path under a worker ``exec_root``."""
+    if not isinstance(raw, str) or not raw:
+        raise FabricError(f"{field_name} must be a non-empty relative path string")
+    if len(raw) > 512 or "\x00" in raw or has_control_chars(raw) or has_surrogates(raw):
+        raise FabricError(f"Invalid {field_name} {raw!r}")
+    if raw != raw.strip() or "\\" in raw or raw.startswith("/"):
+        raise FabricError(f"{field_name} must be a clean relative POSIX path: {raw!r}")
+    if raw == ".":
+        if allow_dot:
+            return "."
+        raise FabricError(f"{field_name} must point to a concrete relative path, not '.'")
+    cleaned = raw.rstrip("/")
+    if not cleaned:
+        raise FabricError(f"Invalid {field_name} {raw!r}")
+    parts = cleaned.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise FabricError(f"Path traversal rejected in {field_name}: {raw!r}")
+    return cleaned
+
+
+def validate_source_rev(raw: object) -> str:
+    """Validate a lowercase hexadecimal git commit SHA (7-40 hex chars)."""
+    if not isinstance(raw, str) or not _GIT_REV_RE.match(raw):
+        raise FabricError(
+            f"Invalid expected_source_rev {raw!r}: expected 7-40 lowercase hex characters"
+        )
+    return raw
+
+
+def validate_step_command(command: object) -> tuple[str, ...]:
+    """Validate a remote/local step argv command list."""
+    if isinstance(command, (str, bytes)) or not isinstance(command, Sequence):
+        raise FabricError("command must be a non-empty list of argument strings")
+    if not command or len(command) > MAX_STEP_COMMAND_ARGS:
+        raise FabricError(f"command must contain between 1 and {MAX_STEP_COMMAND_ARGS} arguments")
+    cleaned: list[str] = []
+    for idx, item in enumerate(command):
+        if not isinstance(item, str) or not item:
+            raise FabricError(f"command[{idx}] must be a non-empty string")
+        if (
+            len(item) > MAX_STEP_ARG_LENGTH
+            or "\x00" in item
+            or has_control_chars(item)
+            or has_surrogates(item)
+        ):
+            raise FabricError(f"command[{idx}] contains disallowed characters or exceeds max len")
+        cleaned.append(item)
+    return tuple(cleaned)
+
+
+def validate_step_env(raw_env: object) -> dict[str, str]:
+    """Validate bounded, injection-safe build environment overrides for ``run_step``."""
+    if not isinstance(raw_env, Mapping):
+        raise FabricError("env must be a JSON object mapping env variable names to strings")
+    if len(raw_env) > MAX_STEP_ENV_VARS:
+        raise FabricError(f"Too many env overrides ({len(raw_env)} > {MAX_STEP_ENV_VARS})")
+    out: dict[str, str] = {}
+    for k, v in sorted(raw_env.items()):
+        if not isinstance(k, str) or not _ENV_NAME_RE.match(k):
+            raise FabricError(f"Invalid env variable name {k!r}")
+        if k in _BLOCKED_STEP_ENV_EXACT or any(k.startswith(p) for p in _BLOCKED_STEP_ENV_PREFIXES):
+            raise FabricError(
+                f"Env variable {k!r} is disallowed in remote/fabric step overrides",
+                hint="Remove loader, proxy, credential, or toolchain-hijacking variables.",
+            )
+        if not isinstance(v, str):
+            raise FabricError(f"env[{k!r}] must be a string")
+        if (
+            len(v) > MAX_STEP_ENV_VALUE_LENGTH
+            or "\x00" in v
+            or has_control_chars(v)
+            or has_surrogates(v)
+        ):
+            raise FabricError(f"env[{k!r}] contains invalid characters or exceeds max length")
+        out[k] = v
+    return out
+
+
 def validate_mesh_timeout(
     timeout: object,
     *,
@@ -425,6 +711,7 @@ class MeshJobRequest:
     timeout_seconds: float = DEFAULT_MESH_JOB_TIMEOUT_SECONDS
     op_id: str | None = None
     enrollment_id: str | None = None
+    reattach_only: bool = False
     request_digest: str = field(init=False)
     _canonical_params_json: str = field(init=False, repr=False, compare=False)
 
@@ -440,6 +727,12 @@ class MeshJobRequest:
         clean_enrollment = (
             validate_enrollment_id(self.enrollment_id) if self.enrollment_id is not None else None
         )
+        if not isinstance(self.reattach_only, bool):
+            raise FabricError(
+                f"reattach_only must be a bool, got {type(self.reattach_only).__name__}"
+            )
+        if self.reattach_only and clean_op_id is None:
+            raise FabricError("reattach_only=True requires an explicit op_id")
         clean_params = _validate_mesh_op_params(self.op, self.params)
         _assert_lossless_json_value(clean_params)
         canonical_params_json = json.dumps(
@@ -460,6 +753,8 @@ class MeshJobRequest:
         }
         if clean_enrollment is not None:
             budget_envelope["enrollment_id"] = clean_enrollment
+        if self.reattach_only:
+            budget_envelope["reattach_only"] = True
         serialized_envelope = json.dumps(
             budget_envelope, sort_keys=True, separators=(",", ":"), allow_nan=False
         ).encode("utf-8")
@@ -500,6 +795,7 @@ class MeshJobRequest:
             timeout_seconds=self.timeout_seconds,
             op_id=op_id,
             enrollment_id=self.enrollment_id,
+            reattach_only=self.reattach_only,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -514,6 +810,8 @@ class MeshJobRequest:
             payload["op_id"] = self.op_id
         if self.enrollment_id is not None:
             payload["enrollment_id"] = self.enrollment_id
+        if self.reattach_only:
+            payload["reattach_only"] = True
         return payload
 
     @classmethod
@@ -591,6 +889,98 @@ def _validate_mesh_op_params(op: str, raw_params: object) -> dict[str, Any]:
         dev = validate_driver_device_name(raw_params["device_name"])
         return {"device_name": dev}
 
+    if op == "install_app":
+        allowed = {"device_name", "artifact_id", "artifact_name", "kind", "exec_timeout_seconds"}
+        extra = keys - allowed
+        if extra or "device_name" not in raw_params or "artifact_id" not in raw_params:
+            raise FabricError(f"Invalid params for 'install_app': {sorted(keys)}")
+        dev = validate_driver_device_name(raw_params["device_name"])
+        aid = validate_cas_artifact_id(raw_params["artifact_id"])
+        raw_name = raw_params.get("artifact_name")
+        clean_name = (
+            validate_safe_artifact_filename(raw_name, field_name="artifact_name")
+            if raw_name is not None
+            else None
+        )
+        raw_kind = raw_params.get("kind")
+        if raw_kind is not None and (
+            not isinstance(raw_kind, str) or raw_kind not in VALID_ARTIFACT_KINDS
+        ):
+            raise FabricError(f"Invalid artifact kind {raw_kind!r}")
+        exec_timeout = validate_exec_timeout(
+            raw_params.get("exec_timeout_seconds", DEFAULT_INSTALL_EXEC_TIMEOUT_SECONDS)
+        )
+        out_install: dict[str, Any] = {
+            "device_name": dev,
+            "artifact_id": aid,
+            "exec_timeout_seconds": exec_timeout,
+        }
+        if clean_name is not None:
+            out_install["artifact_name"] = clean_name
+        if raw_kind is not None:
+            out_install["kind"] = raw_kind
+        return out_install
+
+    if op == "run_step":
+        allowed = {
+            "step_kind",
+            "command",
+            "cwd",
+            "output_artifact",
+            "output_kind",
+            "expected_source_rev",
+            "allow_dirty",
+            "exec_timeout_seconds",
+            "env",
+        }
+        extra = keys - allowed
+        if extra or "step_kind" not in raw_params or "command" not in raw_params:
+            raise FabricError(f"Invalid params for 'run_step': {sorted(keys)}")
+        raw_step_kind = raw_params["step_kind"]
+        if not isinstance(raw_step_kind, str):
+            raise FabricError("step_kind must be a string")
+        try:
+            step_kind = StepKind(raw_step_kind).value
+        except ValueError as exc:
+            raise FabricError(f"Invalid step_kind {raw_step_kind!r}") from exc
+        cmd = list(validate_step_command(raw_params["command"]))
+        cwd = validate_relative_exec_path(
+            raw_params.get("cwd", "."), field_name="cwd", allow_dot=True
+        )
+        raw_out_art = raw_params.get("output_artifact")
+        out_art = (
+            validate_relative_exec_path(raw_out_art, field_name="output_artifact", allow_dot=False)
+            if raw_out_art is not None
+            else None
+        )
+        raw_out_kind = raw_params.get("output_kind")
+        if raw_out_kind is not None and (
+            not isinstance(raw_out_kind, str) or raw_out_kind not in VALID_ARTIFACT_KINDS
+        ):
+            raise FabricError(f"Invalid output_kind {raw_out_kind!r}")
+        raw_rev = raw_params.get("expected_source_rev")
+        source_rev = validate_source_rev(raw_rev) if raw_rev is not None else None
+        allow_dirty = _validate_bool_param(raw_params.get("allow_dirty", False), "allow_dirty")
+        exec_timeout = validate_exec_timeout(
+            raw_params.get("exec_timeout_seconds", DEFAULT_EXEC_TIMEOUT_SECONDS)
+        )
+        step_env = validate_step_env(raw_params.get("env", {}))
+        out_step: dict[str, Any] = {
+            "step_kind": step_kind,
+            "command": cmd,
+            "cwd": cwd,
+            "allow_dirty": allow_dirty,
+            "exec_timeout_seconds": exec_timeout,
+            "env": step_env,
+        }
+        if out_art is not None:
+            out_step["output_artifact"] = out_art
+        if raw_out_kind is not None:
+            out_step["output_kind"] = raw_out_kind
+        if source_rev is not None:
+            out_step["expected_source_rev"] = source_rev
+        return out_step
+
     raise FabricError(f"Unsupported mesh operation {op!r}")
 
 
@@ -606,6 +996,7 @@ def validate_mesh_job_request(raw: Mapping[str, Any]) -> MeshJobRequest:
         "params",
         "timeout_seconds",
         "op_id",
+        "reattach_only",
     }
     extra = set(raw.keys()) - allowed_keys
     if extra:
@@ -621,6 +1012,9 @@ def validate_mesh_job_request(raw: Mapping[str, Any]) -> MeshJobRequest:
     timeout = raw.get("timeout_seconds", DEFAULT_MESH_JOB_TIMEOUT_SECONDS)
     raw_op_id = raw.get("op_id")
     raw_enrollment = raw.get("enrollment_id")
+    raw_reattach = raw.get("reattach_only", False)
+    if not isinstance(raw_reattach, bool):
+        raise FabricError("Mesh job request 'reattach_only' must be a boolean")
     return MeshJobRequest(
         node_id=node_id,
         op=op,
@@ -630,6 +1024,7 @@ def validate_mesh_job_request(raw: Mapping[str, Any]) -> MeshJobRequest:
         enrollment_id=(
             validate_enrollment_id(raw_enrollment) if raw_enrollment is not None else None
         ),
+        reattach_only=raw_reattach,
     )
 
 
@@ -693,7 +1088,29 @@ class MeshJobResult:
         clean_detail = sanitize_detail(self.detail) if isinstance(self.detail, str) else ""
         if not isinstance(self.data, Mapping):
             raise FabricError("MeshJobResult.data must be a JSON object")
-        clean_data = sanitize_json_data(dict(self.data))
+        raw_data_dict = dict(self.data)
+        clean_data = sanitize_json_data(raw_data_dict)
+        # Keep stdout_truncated/stderr_truncated accurate if sanitization shortened either field.
+        for stream_key, trunc_key in (
+            ("stdout", "stdout_truncated"),
+            ("stderr", "stderr_truncated"),
+        ):
+            orig_val = raw_data_dict.get(stream_key)
+            clean_val = clean_data.get(stream_key)
+            if (
+                isinstance(orig_val, str)
+                and isinstance(clean_val, str)
+                and len(clean_val) < len(orig_val)
+            ):
+                clean_data[trunc_key] = True
+        if self.op == "run_step" and self.ok:
+            raw_exit = clean_data.get("exit_code")
+            if raw_exit is not None and (
+                isinstance(raw_exit, bool) or not isinstance(raw_exit, int) or raw_exit != 0
+            ):
+                raise FabricError(
+                    f"Inconsistent run_step result: ok=True cannot carry exit_code={raw_exit!r}"
+                )
         clean_err = (
             sanitize_detail(self.error, max_len=512)
             if isinstance(self.error, str) and self.error.strip()
@@ -825,13 +1242,13 @@ def validate_mesh_job_result(op: str, raw: Mapping[str, Any]) -> MeshJobResult:
         detail = raw.get("detail")
         clean_detail = sanitize_detail(detail) if isinstance(detail, str) else err_msg
         data = raw.get("data")
-        clean_data = sanitize_json_data(dict(data)) if isinstance(data, Mapping) else {}
+        raw_data_dict = dict(data) if isinstance(data, Mapping) else {}
         return MeshJobResult(
             ok=False,
             op=op,
             outcome=clean_outcome,
             detail=clean_detail,
-            data=clean_data,
+            data=raw_data_dict,
             error=err_msg,
             error_type=clean_type,
             op_id=clean_op_id,
@@ -1021,6 +1438,7 @@ class MeshNodeRecord:
     manifest: NodeCapabilityManifest | None = None
     enrollment_id: str | None = None
     lease_generation: int | None = None
+    mesh_features: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         clean_id = validate_fabric_slug(self.node_id, "node_id")
@@ -1037,6 +1455,7 @@ class MeshNodeRecord:
         if self.active_jobs < 0:
             raise FabricError("active_jobs must be non-negative")
         clean_labels = validate_mesh_labels(self.labels)
+        clean_features = validate_mesh_features(self.mesh_features)
         age = self.last_seen_age_seconds
         if age is not None:
             if isinstance(age, bool) or not isinstance(age, (int, float)):
@@ -1060,6 +1479,7 @@ class MeshNodeRecord:
         )
         object.__setattr__(self, "node_id", clean_id)
         object.__setattr__(self, "labels", clean_labels)
+        object.__setattr__(self, "mesh_features", clean_features)
         object.__setattr__(self, "last_seen_age_seconds", age)
         object.__setattr__(self, "enrollment_id", clean_enrollment)
         object.__setattr__(self, "lease_generation", clean_gen)
@@ -1079,6 +1499,8 @@ class MeshNodeRecord:
             payload["enrollment_id"] = self.enrollment_id
         if self.lease_generation is not None:
             payload["lease_generation"] = self.lease_generation
+        if self.mesh_features:
+            payload["mesh_features"] = list(self.mesh_features)
         return payload
 
     @classmethod
@@ -1111,6 +1533,8 @@ class MeshNodeRecord:
             )
         raw_labels = raw.get("labels", ())
         labels = validate_mesh_labels(raw_labels)
+        raw_features = raw.get("mesh_features", ())
+        features = validate_mesh_features(raw_features)
         return cls(
             node_id=raw_node_id,
             backend=backend,
@@ -1122,14 +1546,18 @@ class MeshNodeRecord:
             manifest=manifest,
             enrollment_id=raw.get("enrollment_id"),
             lease_generation=raw.get("lease_generation"),
+            mesh_features=features,
         )
 
 
 __all__ = [
+    "DEFAULT_EXEC_TIMEOUT_SECONDS",
+    "DEFAULT_INSTALL_EXEC_TIMEOUT_SECONDS",
     "DEFAULT_JOIN_CODE_TTL_SECONDS",
     "DEFAULT_MESH_JOB_TIMEOUT_SECONDS",
     "MAX_BROKER_OPS",
     "MAX_CONCURRENT_MESH_WAITERS",
+    "MAX_EXEC_TIMEOUT_SECONDS",
     "MAX_JOIN_CODE_TTL_SECONDS",
     "MAX_MESH_BODY_BYTES",
     "MAX_MESH_FRAME_BYTES",
@@ -1141,12 +1569,18 @@ __all__ = [
     "MAX_OP_TOMBSTONES",
     "MAX_PENDING_JOBS_PER_NODE",
     "MAX_RETAINED_FRAMES",
+    "MAX_STEP_ARG_LENGTH",
+    "MAX_STEP_COMMAND_ARGS",
+    "MAX_STEP_ENV_VALUE_LENGTH",
+    "MAX_STEP_ENV_VARS",
+    "MAX_STEP_LOG_BYTES",
     "MAX_TIMING_MS",
     "MAX_WORKER_OPS",
     "MESH_OFFLINE_SECONDS",
     "MESH_POLL_SECONDS",
     "MESH_PROTOCOL_VERSION",
     "MIN_JOIN_CODE_TTL_SECONDS",
+    "VALID_MESH_FEATURES",
     "VALID_MESH_OPS",
     "VALID_MESH_OUTCOMES",
     "VALID_MESH_POLL_ACTIONS",
@@ -1156,6 +1590,7 @@ __all__ = [
     "MeshNodeRecord",
     "MeshOperationError",
     "WorkerCompletionPayload",
+    "check_mandatory_step_provenance",
     "compute_request_digest",
     "decode_and_validate_mesh_png",
     "generate_op_id",
@@ -1164,10 +1599,12 @@ __all__ = [
     "sanitize_optional_timing_ms",
     "validate_console_origin",
     "validate_enrollment_id",
+    "validate_exec_timeout",
     "validate_job_id",
     "validate_join_code",
     "validate_join_ttl",
     "validate_lease_generation",
+    "validate_mesh_features",
     "validate_mesh_job_request",
     "validate_mesh_job_result",
     "validate_mesh_labels",
@@ -1176,8 +1613,13 @@ __all__ = [
     "validate_mesh_timeout",
     "validate_mesh_timings",
     "validate_op_id",
+    "validate_relative_exec_path",
     "validate_request_digest",
     "validate_session_id",
+    "validate_source_rev",
+    "validate_step_command",
+    "validate_step_env",
     "validate_worker_completion_payload",
     "validate_worker_token",
+    "verify_git_source_rev",
 ]

@@ -281,6 +281,29 @@ class TestMeshJobRequest:
                 },
             ),
             ("screenshot", {"device_name": "iphone-17"}),
+            (
+                "install_app",
+                {
+                    "device_name": "iphone-17",
+                    "artifact_id": "a" * 64,
+                    "artifact_name": "Demo.app",
+                    "kind": "app-bundle",
+                    "exec_timeout_seconds": 180.0,
+                },
+            ),
+            (
+                "run_step",
+                {
+                    "step_kind": "build",
+                    "command": ["swift", "build"],
+                    "cwd": ".",
+                    "output_artifact": ".build/Demo.app",
+                    "expected_source_rev": "0123456789abcdef",
+                    "allow_dirty": False,
+                    "exec_timeout_seconds": 600.0,
+                    "env": {"CI": "1"},
+                },
+            ),
         ]
         assert {op for op, _ in cases} == VALID_MESH_OPS
         for op, params in cases:

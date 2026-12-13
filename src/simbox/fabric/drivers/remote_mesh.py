@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
+import secrets
+import tempfile
 import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -13,7 +16,17 @@ from simbox.core.fs import atomic_write_bytes
 from simbox.core.net import read_bounded_stream
 from simbox.core.validate import has_control_chars, has_surrogates, strict_json_loads
 from simbox.errors import EngineInstallError, FabricError, SimboxError
+from simbox.fabric.artifacts import ArtifactStore
+from simbox.fabric.cas_transfer import (
+    MAX_CAS_WIRE_BYTES,
+    pack_artifact_archive,
+    unpack_and_import_artifact_archive,
+    validate_cas_artifact_id,
+    validate_safe_artifact_filename,
+)
 from simbox.fabric.mesh_protocol import (
+    DEFAULT_EXEC_TIMEOUT_SECONDS,
+    DEFAULT_INSTALL_EXEC_TIMEOUT_SECONDS,
     DEFAULT_JOIN_CODE_TTL_SECONDS,
     DEFAULT_MESH_JOB_TIMEOUT_SECONDS,
     MAX_MESH_BODY_BYTES,
@@ -30,19 +43,27 @@ from simbox.fabric.mesh_protocol import (
     normalize_remote_manifest,
     validate_console_origin,
     validate_enrollment_id,
+    validate_exec_timeout,
     validate_join_ttl,
+    validate_mesh_features,
     validate_mesh_job_result,
     validate_mesh_labels,
     validate_mesh_timeout,
     validate_op_id,
+    validate_relative_exec_path,
+    validate_source_rev,
+    validate_step_command,
+    validate_step_env,
 )
 from simbox.fabric.models import (
+    ArtifactManifest,
     BackendKind,
     DeviceSpec,
     DriverActionResult,
     HardwareProvenance,
     NodeCapabilityManifest,
     NodeStatus,
+    StepKind,
     validate_fabric_slug,
 )
 from simbox.fabric.protocol import (
@@ -58,6 +79,7 @@ from simbox.fabric.protocol import (
     validate_driver_path,
     validate_driver_preset,
 )
+from simbox.paths import SimboxPaths
 
 if TYPE_CHECKING:
     import http.client
@@ -83,7 +105,12 @@ _CODE_HINTS: dict[str, str] = {
         "Check console disk space and mesh journal permissions before retrying."
     ),
     "stale_lease": "Worker lease was superseded by a newer session.",
+    "unsupported_operation": (
+        "The target remote mesh worker does not advertise support for this operation."
+    ),
+    "artifact_forbidden": "Artifact access denied for this operation or worker lease.",
 }
+_CAS_STREAM_CHUNK_BYTES = 64 * 1024
 
 _STATUS_HINTS: dict[int, str] = {
     401: "Check the console bearer token (SIMBOX_AUTH_TOKEN) and ensure it matches.",
@@ -502,6 +529,271 @@ class RemoteMeshClient:
             )
         return parsed_res
 
+    def artifact_exists(self, artifact_id: str) -> ArtifactManifest | None:
+        """Check whether ``artifact_id`` is already verified in console CAS."""
+        aid = validate_cas_artifact_id(artifact_id)
+        body = self._request_json("GET", f"/api/mesh/artifacts/{aid}/exists")
+        _check_ok_envelope(
+            body,
+            f"Mesh console failed to inspect CAS artifact {aid!r}",
+            "Check console authentication and mesh broker status.",
+        )
+        exists = body.get("exists")
+        if not isinstance(exists, bool):
+            raise FabricError("Mesh console /api/mesh/artifacts/.../exists returned non-bool")
+        if not exists:
+            return None
+        raw_manifest = body.get("manifest")
+        if not isinstance(raw_manifest, Mapping):
+            raise FabricError("Mesh console CAS exists response missing manifest")
+        return ArtifactManifest.from_dict(dict(raw_manifest))
+
+    def upload_artifact(
+        self,
+        store: ArtifactStore,
+        artifact_id: str,
+        *,
+        timeout: float = 300.0,
+    ) -> ArtifactManifest:
+        """Pack and stream-upload a verified local CAS entry via ``PUT /api/mesh/artifacts``."""
+        import http.client
+
+        aid = validate_cas_artifact_id(artifact_id)
+        req_timeout = validate_mesh_timeout(timeout, field_name="timeout")
+        store.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        tmp_path = store.root / f".client-cas-ul-{secrets.token_hex(8)}.tar.gz"
+        url = f"{self._origin}/api/mesh/artifacts/{aid}"
+        deadline = time.monotonic() + req_timeout
+        conn: http.client.HTTPConnection | None = None
+        try:
+            pack_artifact_archive(store, aid, tmp_path)
+            size = tmp_path.stat().st_size
+            conn = self._open_connection(req_timeout)
+            conn.putrequest("PUT", f"/api/mesh/artifacts/{aid}")
+            conn.putheader("Authorization", f"Bearer {self._auth_token}")
+            conn.putheader("X-Simbox-Request", "1")
+            conn.putheader("Origin", self._origin)
+            conn.putheader("Content-Type", "application/gzip")
+            conn.putheader("Content-Length", str(size))
+            conn.putheader("Accept", "application/json")
+            conn.putheader("Connection", "close")
+            conn.endheaders()
+            with tmp_path.open("rb") as fh:
+                while True:
+                    rem_time = deadline - time.monotonic()
+                    if rem_time <= 0.0:
+                        raise MeshOperationError(
+                            f"Timed out uploading CAS artifact {aid} to {self._origin}",
+                            code="upload_timeout",
+                            http_status=408,
+                        )
+                    chunk = fh.read(_CAS_STREAM_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    if conn.sock is not None:
+                        with contextlib.suppress(OSError):
+                            conn.sock.settimeout(max(0.05, rem_time))
+                    conn.send(chunk)
+            rem_resp = deadline - time.monotonic()
+            if rem_resp <= 0.0:
+                raise MeshOperationError(
+                    f"Timed out waiting for CAS upload acknowledgement for {aid} from "
+                    f"{self._origin}",
+                    code="upload_timeout",
+                    http_status=408,
+                )
+            if conn.sock is not None:
+                with contextlib.suppress(OSError):
+                    conn.sock.settimeout(max(0.05, rem_resp))
+            resp = conn.getresponse()
+            raw_bytes = read_bounded_stream(
+                resp, max_bytes=MAX_MESH_BODY_BYTES, deadline=deadline, url=url
+            )
+            status = resp.status
+        except MeshOperationError:
+            raise
+        except FabricError:
+            raise
+        except (
+            EngineInstallError,
+            OSError,
+            http.client.HTTPException,
+            TimeoutError,
+            ValueError,
+        ) as exc:
+            raise MeshOperationError(
+                f"Mesh CAS upload PUT {url} failed: {exc}",
+                code="transport_error",
+                http_status=503,
+            ) from exc
+        finally:
+            if conn is not None:
+                with contextlib.suppress(Exception):
+                    conn.close()
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+
+        if not (200 <= status < 300):
+            err_msg, err_hint, err_code, err_op_id, err_outcome = _extract_error_fields(raw_bytes)
+            detail = f": {err_msg}" if err_msg else ""
+            raise MeshOperationError(
+                f"Mesh CAS upload PUT /api/mesh/artifacts/{aid} returned HTTP {status}{detail}",
+                code=err_code or f"http_{status}",
+                http_status=status,
+                op_id=err_op_id,
+                outcome=err_outcome,
+                hint=err_hint or _STATUS_HINTS.get(status),
+            )
+        try:
+            parsed = strict_json_loads(raw_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+            raise FabricError(f"Mesh CAS upload returned invalid JSON: {exc}") from exc
+        if not isinstance(parsed, Mapping) or parsed.get("ok") is not True:
+            raise FabricError("Mesh CAS upload response missing 'ok': true")
+        ack_aid = parsed.get("artifact_id")
+        if ack_aid is not None and ack_aid != aid:
+            raise FabricError(
+                f"Mesh CAS upload response artifact_id mismatch ({ack_aid!r} != {aid!r})"
+            )
+        raw_manifest = parsed.get("manifest")
+        if isinstance(raw_manifest, Mapping):
+            confirmed = ArtifactManifest.from_dict(dict(raw_manifest))
+            if confirmed.artifact_id != aid:
+                raise FabricError(
+                    f"Mesh CAS upload manifest mismatch ({confirmed.artifact_id!r} != {aid!r})"
+                )
+            return confirmed
+        if ack_aid != aid:
+            raise FabricError("Mesh CAS upload response missing verified 'artifact_id'")
+        return store.get_manifest(aid)
+
+    def ensure_artifact_uploaded(
+        self,
+        store: ArtifactStore,
+        artifact_id: str,
+        *,
+        timeout: float = 300.0,
+    ) -> tuple[ArtifactManifest, bool]:
+        """Ensure ``artifact_id`` is present on the console CAS, skipping upload on cache hit."""
+        aid = validate_cas_artifact_id(artifact_id)
+        existing = self.artifact_exists(aid)
+        if existing is not None:
+            return existing, False
+        uploaded = self.upload_artifact(store, aid, timeout=timeout)
+        return uploaded, True
+
+    def download_artifact(
+        self,
+        artifact_id: str,
+        store: ArtifactStore,
+        *,
+        timeout: float = 300.0,
+    ) -> ArtifactManifest:
+        """Ensure ``artifact_id`` is present in local ``store``, downloading only on cache miss."""
+        import http.client
+
+        aid = validate_cas_artifact_id(artifact_id)
+        if store.verify(aid):
+            return store.get_manifest(aid)
+        req_timeout = validate_mesh_timeout(timeout, field_name="timeout")
+        store.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        tmp_path = store.root / f".client-cas-dl-{secrets.token_hex(8)}.tar.gz"
+        url = f"{self._origin}/api/mesh/artifacts/{aid}"
+        deadline = time.monotonic() + req_timeout
+        conn: http.client.HTTPConnection | None = None
+        try:
+            conn = self._open_connection(req_timeout)
+            conn.request(
+                "GET",
+                f"/api/mesh/artifacts/{aid}",
+                headers={
+                    "Authorization": f"Bearer {self._auth_token}",
+                    "Accept": "application/gzip",
+                    "Connection": "close",
+                },
+            )
+            resp = conn.getresponse()
+            if resp.status != 200:
+                err_raw = read_bounded_stream(
+                    resp, max_bytes=MAX_MESH_BODY_BYTES, deadline=deadline, url=url
+                )
+                err_msg, err_hint, err_code, err_op_id, err_outcome = _extract_error_fields(err_raw)
+                detail = f": {err_msg}" if err_msg else ""
+                raise MeshOperationError(
+                    f"Mesh CAS download GET /api/mesh/artifacts/{aid} returned HTTP "
+                    f"{resp.status}{detail}",
+                    code=err_code or f"http_{resp.status}",
+                    http_status=resp.status,
+                    op_id=err_op_id,
+                    outcome=err_outcome,
+                    hint=err_hint or _STATUS_HINTS.get(resp.status),
+                )
+            flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(tmp_path, flags, 0o600)
+            try:
+                with os.fdopen(fd, "wb") as fh:
+                    fd = -1
+                    rem_time = deadline - time.monotonic()
+                    if rem_time <= 0.0:
+                        raise MeshOperationError(
+                            f"Timed out downloading CAS artifact {aid} from {self._origin}",
+                            code="download_timeout",
+                            http_status=504,
+                        )
+                    if conn.sock is not None:
+                        with contextlib.suppress(OSError):
+                            conn.sock.settimeout(max(0.05, rem_time))
+                    read_bounded_stream(
+                        resp,
+                        max_bytes=MAX_CAS_WIRE_BYTES,
+                        deadline=deadline,
+                        url=url,
+                        sink=fh,
+                        sock=conn.sock,
+                    )
+                    fh.flush()
+                    os.fsync(fh.fileno())
+            finally:
+                if fd != -1:
+                    with contextlib.suppress(OSError):
+                        os.close(fd)
+            return unpack_and_import_artifact_archive(
+                tmp_path, expected_artifact_id=aid, store=store
+            )
+        except MeshOperationError:
+            raise
+        except FabricError:
+            raise
+        except EngineInstallError as exc:
+            if "wall-clock deadline" in exc.message.lower():
+                raise MeshOperationError(
+                    f"Timed out downloading CAS artifact {aid} from {self._origin}: {exc.message}",
+                    code="download_timeout",
+                    http_status=504,
+                ) from exc
+            raise MeshOperationError(
+                f"Mesh CAS download GET {url} failed: {exc.message}",
+                code="transport_error",
+                http_status=503,
+            ) from exc
+        except (
+            OSError,
+            http.client.HTTPException,
+            TimeoutError,
+            ValueError,
+        ) as exc:
+            raise MeshOperationError(
+                f"Mesh CAS download GET {url} failed: {exc}",
+                code="transport_error",
+                http_status=503,
+            ) from exc
+        finally:
+            if conn is not None:
+                with contextlib.suppress(Exception):
+                    conn.close()
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+
 
 class RemoteMeshDriver:
     """``SimboxDriver`` implementation proxying operations to a remote mesh worker node."""
@@ -515,6 +807,8 @@ class RemoteMeshDriver:
         provenance: HardwareProvenance,
         labels: tuple[str, ...] = (),
         enrollment_id: str | None = None,
+        paths: SimboxPaths | None = None,
+        mesh_features: tuple[str, ...] = (),
     ) -> None:
         if not isinstance(client, RemoteMeshClient):
             raise FabricError(f"client must be a RemoteMeshClient, got {type(client).__name__}")
@@ -532,6 +826,8 @@ class RemoteMeshDriver:
         self._enrollment_id = (
             validate_enrollment_id(enrollment_id) if enrollment_id is not None else None
         )
+        self._paths = paths
+        self._mesh_features = validate_mesh_features(mesh_features)
 
     @property
     def node_id(self) -> str:
@@ -548,6 +844,10 @@ class RemoteMeshDriver:
     @property
     def enrollment_id(self) -> str | None:
         return self._enrollment_id
+
+    @property
+    def mesh_features(self) -> tuple[str, ...]:
+        return self._mesh_features
 
     def _resolve_op_id(self, op_id: str | None) -> str:
         return validate_op_id(op_id) if op_id is not None else generate_op_id()
@@ -893,27 +1193,262 @@ class RemoteMeshDriver:
             extra_data={"output_path": str(clean_out), "bytes": len(png_bytes)},
         )
 
-    def install_app(
-        self, device_name: str, app_path: Path, *, timeout: float = 120.0
+    def install_artifact(
+        self,
+        device_name: str,
+        artifact_id: str,
+        *,
+        store: ArtifactStore,
+        artifact_name: str | None = None,
+        timeout: float = 120.0,
+        exec_timeout: float | None = None,
+        op_id: str | None = None,
     ) -> DriverActionResult:
-        validate_driver_device_name(device_name)
-        validate_driver_path(app_path, "app_path")
-        validate_mesh_timeout(timeout, field_name="timeout")
-        raise FabricError(
-            f"Remote app installation on mesh node {self._node_id!r} is not supported yet",
-            hint=(
-                "Remote app bundle upload over content-addressed storage (CAS) arrives in Slice 2B."
-            ),
+        """Ensure ``artifact_id`` is synced to console CAS and install it on the remote device."""
+        clean_name = validate_driver_device_name(device_name)
+        aid = validate_cas_artifact_id(artifact_id)
+        clean_timeout = validate_mesh_timeout(timeout, field_name="timeout")
+        eff_exec_timeout = validate_exec_timeout(
+            exec_timeout if exec_timeout is not None else DEFAULT_INSTALL_EXEC_TIMEOUT_SECONDS
+        )
+        effective_op_id = self._resolve_op_id(op_id)
+        started = time.monotonic()
+
+        manifest = store.get_manifest(aid)
+        _, uploaded = self._client.ensure_artifact_uploaded(store, aid)
+        clean_art_name = (
+            validate_safe_artifact_filename(artifact_name, field_name="artifact_name")
+            if artifact_name is not None
+            else manifest.name
+        )
+        params: dict[str, Any] = {
+            "device_name": clean_name,
+            "artifact_id": aid,
+            "artifact_name": clean_art_name,
+            "kind": manifest.kind,
+            "exec_timeout_seconds": eff_exec_timeout,
+        }
+        res = self._client.submit_job(
+            MeshJobRequest(
+                node_id=self._node_id,
+                enrollment_id=self._enrollment_id,
+                op="install_app",
+                op_id=effective_op_id,
+                params=params,
+                timeout_seconds=clean_timeout,
+            )
+        )
+        return self._to_action_result(
+            res,
+            action="install-app",
+            device=clean_name,
+            started=started,
+            op_id=effective_op_id,
+            artifacts=(aid,) if res.ok else (),
+            default_detail=f"Installed CAS artifact {aid[:12]} on {clean_name}",
+            extra_data={"artifact_id": aid, "uploaded": uploaded},
+        )
+
+    def install_app(
+        self,
+        device_name: str,
+        app_path: Path,
+        *,
+        timeout: float = 120.0,
+        exec_timeout: float | None = None,
+        op_id: str | None = None,
+    ) -> DriverActionResult:
+        """Fingerprint ``app_path`` into CAS, sync missing blobs, and install on the remote node."""
+        clean_name = validate_driver_device_name(device_name)
+        clean_path = validate_driver_path(app_path, "app_path")
+        clean_timeout = validate_mesh_timeout(timeout, field_name="timeout")
+        if not clean_path.exists():
+            raise FabricError(
+                f"App artifact path does not exist: {clean_path}",
+                hint="Build the app bundle before calling install_app.",
+            )
+        if self._paths is not None:
+            store = ArtifactStore(self._paths)
+            manifest = store.put(clean_path)
+            return self.install_artifact(
+                clean_name,
+                manifest.artifact_id,
+                store=store,
+                artifact_name=manifest.name,
+                timeout=clean_timeout,
+                exec_timeout=exec_timeout,
+                op_id=op_id,
+            )
+        with tempfile.TemporaryDirectory(prefix="simbox-remote-cas-") as tmp:
+            store = ArtifactStore(SimboxPaths(home=Path(tmp)))
+            manifest = store.put(clean_path)
+            return self.install_artifact(
+                clean_name,
+                manifest.artifact_id,
+                store=store,
+                artifact_name=manifest.name,
+                timeout=clean_timeout,
+                exec_timeout=exec_timeout,
+                op_id=op_id,
+            )
+
+    def run_step(
+        self,
+        step_kind: StepKind | str,
+        command: Sequence[str],
+        *,
+        cwd: str = ".",
+        output_artifact: str | None = None,
+        output_kind: str | None = None,
+        expected_source_rev: str | None = None,
+        allow_dirty: bool = False,
+        env: Mapping[str, str] | None = None,
+        timeout: float = DEFAULT_MESH_JOB_TIMEOUT_SECONDS,
+        exec_timeout: float = DEFAULT_EXEC_TIMEOUT_SECONDS,
+        download_store: ArtifactStore | None = None,
+        op_id: str | None = None,
+        reattach_only: bool = False,
+    ) -> DriverActionResult:
+        """Execute an allowlisted build/test/sign step on a remote opt-in mesh worker."""
+        kind_val = step_kind.value if isinstance(step_kind, StepKind) else StepKind(step_kind).value
+        clean_cmd = list(validate_step_command(command))
+        clean_cwd = validate_relative_exec_path(cwd, field_name="cwd", allow_dot=True)
+        clean_out = (
+            validate_relative_exec_path(output_artifact, field_name="output_artifact")
+            if output_artifact is not None
+            else None
+        )
+        clean_rev = (
+            validate_source_rev(expected_source_rev) if expected_source_rev is not None else None
+        )
+        if not isinstance(allow_dirty, bool):
+            raise FabricError(f"allow_dirty must be a bool, got {type(allow_dirty).__name__}")
+        clean_env = validate_step_env(env or {})
+        clean_timeout = validate_mesh_timeout(timeout, field_name="timeout")
+        clean_exec_timeout = validate_exec_timeout(exec_timeout)
+        effective_op_id = self._resolve_op_id(op_id)
+        started = time.monotonic()
+
+        params: dict[str, Any] = {
+            "step_kind": kind_val,
+            "command": clean_cmd,
+            "cwd": clean_cwd,
+            "allow_dirty": allow_dirty,
+            "exec_timeout_seconds": clean_exec_timeout,
+            "env": clean_env,
+        }
+        if clean_out is not None:
+            params["output_artifact"] = clean_out
+        if output_kind is not None:
+            params["output_kind"] = output_kind
+        if clean_rev is not None:
+            params["expected_source_rev"] = clean_rev
+
+        res = self._client.submit_job(
+            MeshJobRequest(
+                node_id=self._node_id,
+                enrollment_id=self._enrollment_id,
+                op="run_step",
+                op_id=effective_op_id,
+                params=params,
+                timeout_seconds=clean_timeout,
+                reattach_only=reattach_only,
+            )
+        )
+        artifacts: tuple[str, ...] = ()
+        extra_data: dict[str, Any] = {}
+        raw_aid = res.data.get("artifact_id")
+        if res.ok:
+            raw_exit = res.data.get("exit_code")
+            if raw_exit is not None and (
+                isinstance(raw_exit, bool) or not isinstance(raw_exit, int) or raw_exit != 0
+            ):
+                raise MeshOperationError(
+                    f"Remote {kind_val} step on {self._node_id!r} returned inconsistent "
+                    f"ok=True with exit_code={raw_exit!r}",
+                    code="invalid_completion",
+                    http_status=502,
+                    op_id=effective_op_id,
+                    outcome="failed",
+                )
+            if clean_out is not None and not isinstance(raw_aid, str):
+                raise MeshOperationError(
+                    f"Remote {kind_val} step on {self._node_id!r} completed without required "
+                    f"output artifact {clean_out!r}",
+                    code="missing_output_artifact",
+                    http_status=502,
+                    op_id=effective_op_id,
+                    outcome="failed",
+                )
+            if clean_out is None and raw_aid is not None:
+                raise MeshOperationError(
+                    f"Remote {kind_val} step on {self._node_id!r} returned unsolicited "
+                    f"artifact_id {raw_aid!r} without requested output_artifact",
+                    code="invalid_completion",
+                    http_status=502,
+                    op_id=effective_op_id,
+                    outcome="failed",
+                )
+        if res.ok and isinstance(raw_aid, str):
+            aid = validate_cas_artifact_id(raw_aid)
+            artifacts = (aid,)
+            if download_store is not None:
+                try:
+                    downloaded = self._client.download_artifact(aid, download_store)
+                except (MeshOperationError, FabricError, SimboxError, OSError) as dl_exc:
+                    enr_flag = (
+                        f" --enrollment-id {self._enrollment_id}"
+                        if self._enrollment_id is not None
+                        else ""
+                    )
+                    raise MeshOperationError(
+                        f"Remote {kind_val} step completed on {self._node_id!r} "
+                        f"(artifact_id={aid}) but output download failed: {dl_exc}",
+                        code="artifact_download_failed",
+                        http_status=503,
+                        op_id=effective_op_id,
+                        outcome="completed",
+                        hint=(
+                            f"Execution completed on {self._node_id!r} (artifact_id={aid}). "
+                            f"Retry with --node {self._node_id} --op-id {effective_op_id}"
+                            f"{enr_flag} to recover the output artifact without re-running."
+                        ),
+                    ) from dl_exc
+                extra_data["local_artifact_path"] = str(download_store.payload_path(aid))
+                extra_data["artifact_kind"] = downloaded.kind
+                extra_data["artifact_name"] = downloaded.name
+        return self._to_action_result(
+            res,
+            action=f"run-step-{kind_val}",
+            device=None,
+            started=started,
+            op_id=effective_op_id,
+            artifacts=artifacts,
+            default_detail=f"Completed remote {kind_val} step on {self._node_id}",
+            extra_data=extra_data or None,
         )
 
 
-def collect_remote_mesh_manifests(client: RemoteMeshClient) -> list[NodeCapabilityManifest]:
-    """Return normalized :class:`NodeCapabilityManifest` objects for all enrolled mesh nodes."""
+def build_remote_mesh_executors(
+    client: RemoteMeshClient, *, paths: SimboxPaths | None = None
+) -> tuple[dict[str, RemoteMeshDriver], list[NodeCapabilityManifest]]:
+    """Return node-keyed ``RemoteMeshDriver`` instances and manifests from a single query."""
     if not isinstance(client, RemoteMeshClient):
         raise FabricError(f"client must be a RemoteMeshClient, got {type(client).__name__}")
+    drivers: dict[str, RemoteMeshDriver] = {}
     manifests: list[NodeCapabilityManifest] = []
     for record in client.list_nodes():
         forced = _strip_local_labels(record.labels)
+        drivers[record.node_id] = RemoteMeshDriver(
+            client,
+            node_id=record.node_id,
+            backend=record.backend,
+            provenance=record.provenance,
+            labels=forced,
+            enrollment_id=record.enrollment_id,
+            paths=paths,
+            mesh_features=record.mesh_features,
+        )
         if record.online and record.manifest is not None:
             manifests.append(
                 normalize_remote_manifest(
@@ -942,11 +1477,18 @@ def collect_remote_mesh_manifests(client: RemoteMeshClient) -> list[NodeCapabili
                 warning=warning,
             )
         )
+    return drivers, manifests
+
+
+def collect_remote_mesh_manifests(client: RemoteMeshClient) -> list[NodeCapabilityManifest]:
+    """Return normalized :class:`NodeCapabilityManifest` objects for all enrolled mesh nodes."""
+    _, manifests = build_remote_mesh_executors(client)
     return manifests
 
 
 __all__ = [
     "RemoteMeshClient",
     "RemoteMeshDriver",
+    "build_remote_mesh_executors",
     "collect_remote_mesh_manifests",
 ]

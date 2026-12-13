@@ -745,17 +745,14 @@ class TestRemoteMeshDriverAndManifestCollection:
         with pytest.raises(FabricError, match="Failed to write remote screenshot"):
             driver.screenshot("iphone-17", tmp_path / "fail.png")
 
-    def test_install_app_fails_closed_for_slice_2b(
+    def test_install_app_rejects_missing_path_before_network(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ) -> None:
         calls = _install_fake_http(monkeypatch, lambda _rec: _json_response({"ok": True}))
         client = RemoteMeshClient("http://127.0.0.1:8080", "tok-1")
         driver = self._make_driver(client)
-        with pytest.raises(FabricError) as exc_info:
-            driver.install_app("iphone-17", tmp_path / "Demo.app")
-        assert exc_info.value.hint is not None
-        assert "Slice 2B" in exc_info.value.hint
-        assert "CAS" in exc_info.value.hint
+        with pytest.raises(FabricError, match="does not exist"):
+            driver.install_app("iphone-17", tmp_path / "Missing.app")
         assert calls == []
 
     def test_collect_remote_mesh_manifests(self, monkeypatch: pytest.MonkeyPatch) -> None:

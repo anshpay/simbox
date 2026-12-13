@@ -41,7 +41,7 @@ from simbox.fabric.models import (
     VALID_ARTIFACT_KINDS,
     ArtifactEntry,
     ArtifactManifest,
-    validate_fabric_slug,
+    validate_bundle_identifier,
 )
 from simbox.paths import SimboxPaths
 
@@ -464,7 +464,7 @@ def _inspect_app_bundle_metadata(resolved_root: Path) -> tuple[str | None, str |
     raw_bid = parsed.get("CFBundleIdentifier")
     if isinstance(raw_bid, str):
         try:
-            bundle_id = validate_fabric_slug(raw_bid, "CFBundleIdentifier")
+            bundle_id = validate_bundle_identifier(raw_bid, "CFBundleIdentifier")
         except FabricError:
             bundle_id = None
 
@@ -3155,6 +3155,18 @@ class ArtifactStore:
             return True
 
 
+def inspect_app_bundle_id(bundle_path: Path) -> str | None:
+    """Safely inspect ``Info.plist`` inside a directory bundle and return ``CFBundleIdentifier``."""
+    try:
+        resolved = bundle_path.resolve(strict=True)
+    except OSError:
+        return None
+    if not resolved.is_dir():
+        return None
+    bundle_id, _arch = _inspect_app_bundle_metadata(resolved)
+    return bundle_id
+
+
 __all__ = [
     "ARTIFACT_DIGEST_VERSION",
     "ARTIFACT_SCHEMA_VERSION",
@@ -3162,5 +3174,6 @@ __all__ = [
     "MAX_ARTIFACT_TOTAL_BYTES",
     "ArtifactStore",
     "fingerprint_artifact",
+    "inspect_app_bundle_id",
     "verify_artifact_path",
 ]
