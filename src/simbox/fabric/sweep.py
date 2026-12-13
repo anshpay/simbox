@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import json
+import math
 import os
 import re
 import tempfile
 import time
+import tomllib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -88,6 +91,7 @@ from simbox.fabric.visual_diff import (
     compare_png_bytes,
     decode_png_rgba16,
 )
+from simbox.native.presets import resolve_native_device_preset
 from simbox.paths import SimboxPaths
 
 MAX_SWEEP_CELLS = 64
@@ -96,6 +100,9 @@ DEFAULT_SWEEP_TIMEOUT_SECONDS = 120.0
 MAX_A11Y_BASELINE_BYTES = 4 * 1024 * 1024  # 4 MiB
 _MAX_A11Y_DEPTH = 64
 _MAX_A11Y_ELEMENTS = 10_000
+_MAX_A11Y_VISITS = _MAX_A11Y_ELEMENTS * 4
+
+VALID_SWEEP_AXES: frozenset[str] = frozenset({"posture", "appearance", "dynamic_type", "locale"})
 
 VALID_A11Y_VIOLATION_KINDS: frozenset[str] = frozenset(
     {
@@ -104,6 +111,7 @@ VALID_A11Y_VIOLATION_KINDS: frozenset[str] = frozenset(
         "small_touch_target",
         "zero_or_clipped_frame",
         "missing_baseline_element",
+        "a11y_tree_truncated",
     }
 )
 
@@ -131,10 +139,12 @@ _INTERACTIVE_ROLE_MARKERS: frozenset[str] = frozenset(
 )
 
 _SLUG_SAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_DOUBLE_DOT_RE = re.compile(r"\.\.+")
 
 
 def _slug_component(value: str) -> str:
-    cleaned = _SLUG_SAFE_RE.sub("-", value.strip()).strip("._-")
+    cleaned = _SLUG_SAFE_RE.sub("-", value.strip())
+    cleaned = _DOUBLE_DOT_RE.sub(".", cleaned).lstrip("._-")
     return cleaned or "item"
 
 
@@ -247,6 +257,7 @@ class SweepPlan:
     appearances: tuple[str, ...] = ("light",)
     dynamic_types: tuple[str, ...] = ("L",)
     locales: tuple[str, ...] = ("en_US",)
+    requested_axes: frozenset[str] | None = None
     launch_args: tuple[str, ...] = ()
     baselines_dir: Path | None = None
     diff_out_dir: Path | None = None
@@ -311,6 +322,36 @@ class SweepPlan:
         if not self.locales:
             raise FabricError("SweepPlan.locales must not be empty")
         clean_locales = _dedupe_tuple(tuple(validate_ui_locale(loc) for loc in self.locales))
+
+        inferred_axes: set[str] = set()
+        if clean_postures != ("default",):
+            inferred_axes.add("posture")
+        if clean_appearances != ("light",):
+            inferred_axes.add("appearance")
+        if clean_dts != ("L",):
+            inferred_axes.add("dynamic_type")
+        if clean_locales != ("en_US",):
+            inferred_axes.add("locale")
+
+        if self.requested_axes is None:
+            clean_requested_axes = frozenset(inferred_axes)
+        else:
+            if not isinstance(self.requested_axes, (frozenset, set, tuple, list)):
+                raise FabricError(
+                    "SweepPlan.requested_axes must be a frozenset of axis names or None, "
+                    f"got {type(self.requested_axes).__name__}"
+                )
+            parsed_axes: set[str] = set()
+            for axis_item in self.requested_axes:
+                if not isinstance(axis_item, str) or axis_item not in VALID_SWEEP_AXES:
+                    allowed_axes = ", ".join(sorted(VALID_SWEEP_AXES))
+                    raise FabricError(
+                        f"Invalid SweepPlan.requested_axes entry {axis_item!r}; "
+                        f"expected one of: {allowed_axes}"
+                    )
+                parsed_axes.add(axis_item)
+            clean_requested_axes = frozenset(parsed_axes | inferred_axes)
+
         clean_args = validate_driver_launch_args(self.launch_args)
         clean_baselines = (
             validate_driver_path(self.baselines_dir, "baselines_dir")
@@ -427,6 +468,7 @@ class SweepPlan:
         object.__setattr__(self, "appearances", clean_appearances)
         object.__setattr__(self, "dynamic_types", clean_dts)
         object.__setattr__(self, "locales", clean_locales)
+        object.__setattr__(self, "requested_axes", clean_requested_axes)
         object.__setattr__(self, "launch_args", clean_args)
         object.__setattr__(self, "baselines_dir", clean_baselines)
         object.__setattr__(self, "diff_out_dir", clean_diff_out)
@@ -522,6 +564,8 @@ class SweepCellResult:
     diff_png_path: str | None = None
     visual_diff: VisualDiffReport | None = None
     a11y_report: A11yAuditReport | None = None
+    visual_baseline_written: bool = False
+    a11y_baseline_written: bool = False
     warnings: tuple[str, ...] = ()
     detail: str = ""
     data: dict[str, Any] = field(default_factory=dict)
@@ -544,6 +588,8 @@ class SweepCellResult:
             "diff_png_path": self.diff_png_path,
             "visual_diff": self.visual_diff.to_dict() if self.visual_diff is not None else None,
             "a11y_report": self.a11y_report.to_dict() if self.a11y_report is not None else None,
+            "visual_baseline_written": self.visual_baseline_written,
+            "a11y_baseline_written": self.a11y_baseline_written,
             "warnings": list(self.warnings),
             "detail": self.detail,
             "data": sanitize_json_data(self.data),
@@ -588,6 +634,31 @@ class SweepReport:
         }
 
 
+def _toml_declared_sweep_axes(spec_toml_text: str | None, sweep_name: str) -> frozenset[str]:
+    if not isinstance(spec_toml_text, str) or not spec_toml_text.strip():
+        return frozenset()
+    try:
+        doc = tomllib.loads(spec_toml_text)
+    except (tomllib.TOMLDecodeError, ValueError, TypeError):
+        return frozenset()
+    sweeps_tbl = doc.get("sweeps")
+    if not isinstance(sweeps_tbl, Mapping):
+        return frozenset()
+    entry = sweeps_tbl.get(sweep_name)
+    if not isinstance(entry, Mapping):
+        return frozenset()
+    declared: set[str] = set()
+    if "postures" in entry:
+        declared.add("posture")
+    if "appearances" in entry:
+        declared.add("appearance")
+    if "dynamic_types" in entry:
+        declared.add("dynamic_type")
+    if "locales" in entry:
+        declared.add("locale")
+    return frozenset(declared)
+
+
 def sweep_plan_from_spec(
     spec: SimboxProjectSpec,
     sweep_name: str | None = None,
@@ -596,10 +667,14 @@ def sweep_plan_from_spec(
     app_path: Path | None = None,
     artifact_id: str | None = None,
     devices: tuple[str, ...] | None = None,
+    default_platform: str | None = None,
+    default_preset: str | None = None,
+    default_runtime: str | None = None,
     postures: tuple[str, ...] | None = None,
     appearances: tuple[str, ...] | None = None,
     dynamic_types: tuple[str, ...] | None = None,
     locales: tuple[str, ...] | None = None,
+    requested_axes: frozenset[str] | None = None,
     launch_args: tuple[str, ...] = (),
     baselines_dir: Path | None = None,
     diff_out_dir: Path | None = None,
@@ -659,19 +734,51 @@ def sweep_plan_from_spec(
         )
 
     first_dev = next((d for d in spec.devices if d.name == effective_devices[0]), None)
+    effective_platform = (
+        default_platform
+        if default_platform is not None
+        else (first_dev.platform if first_dev is not None else "ios")
+    )
+    effective_preset = (
+        default_preset
+        if default_preset is not None
+        else (first_dev.preset if first_dev is not None else "iphone-18-pro")
+    )
+    effective_runtime = (
+        default_runtime
+        if default_runtime is not None
+        else (first_dev.runtime if first_dev is not None else None)
+    )
+
+    declared_axes: set[str] = set(_toml_declared_sweep_axes(spec_toml_text, axis_spec.name))
+    if postures is not None:
+        declared_axes.add("posture")
+    if appearances is not None:
+        declared_axes.add("appearance")
+    if dynamic_types is not None:
+        declared_axes.add("dynamic_type")
+    if locales is not None:
+        declared_axes.add("locale")
+    effective_requested_axes = (
+        frozenset(declared_axes)
+        if requested_axes is None
+        else frozenset(requested_axes) | frozenset(declared_axes)
+    )
+
     return SweepPlan(
         name=axis_spec.name,
         bundle_id=bundle_id,
         app_path=app_path,
         artifact_id=artifact_id,
         devices=effective_devices,
-        platform=first_dev.platform if first_dev is not None else "ios",
-        preset=first_dev.preset if first_dev is not None else "iphone-18-pro",
-        runtime=first_dev.runtime if first_dev is not None else None,
-        postures=postures if postures else axis_spec.postures,
-        appearances=appearances if appearances else axis_spec.appearances,
-        dynamic_types=dynamic_types if dynamic_types else axis_spec.dynamic_types,
-        locales=locales if locales else axis_spec.locales,
+        platform=effective_platform,
+        preset=effective_preset,
+        runtime=effective_runtime,
+        postures=axis_spec.postures if postures is None else postures,
+        appearances=axis_spec.appearances if appearances is None else appearances,
+        dynamic_types=axis_spec.dynamic_types if dynamic_types is None else dynamic_types,
+        locales=axis_spec.locales if locales is None else locales,
+        requested_axes=effective_requested_axes,
         launch_args=launch_args,
         baselines_dir=baselines_dir,
         diff_out_dir=diff_out_dir,
@@ -757,6 +864,7 @@ def expand_sweep_matrix(
 
     cells: list[SweepCell] = []
     used_ids: set[str] = set()
+    used_ids_ci: set[str] = set()
     for dev_name in device_names:
         dspec = device_specs.get(dev_name)
         platform = dspec.platform if dspec is not None else plan.platform
@@ -776,11 +884,18 @@ def expand_sweep_matrix(
                             digest = hashlib.sha256(base_id.encode("utf-8")).hexdigest()[:12]
                             base_id = f"{base_id[:106]}-{digest}"
                         cell_id = base_id
-                        suffix = 2
-                        while cell_id in used_ids:
-                            cell_id = f"{base_id}-{suffix}"
-                            suffix += 1
+                        cell_id_ci = cell_id.casefold()
+                        if cell_id in used_ids or cell_id_ci in used_ids_ci:
+                            raise FabricError(
+                                f"Sweep matrix produced colliding cell_id {cell_id!r} "
+                                f"for device {dev_name!r}",
+                                hint=(
+                                    "Use distinct device names and axis values that do not "
+                                    "collide when formatted as baseline cell IDs."
+                                ),
+                            )
                         used_ids.add(cell_id)
+                        used_ids_ci.add(cell_id_ci)
                         cells.append(
                             SweepCell(
                                 cell_id=cell_id,
@@ -842,38 +957,52 @@ def _extract_frame(raw: Mapping[str, Any]) -> dict[str, float] | None:
     return None
 
 
-def _flatten_a11y_elements(raw_tree: Any) -> list[dict[str, Any]]:
-    """Flatten either a list of elements or a nested UI tree with strict depth/count caps."""
+def _flatten_a11y_elements(raw_tree: Any) -> tuple[list[dict[str, Any]], bool]:
+    """Flatten either a list of elements or a nested UI tree with strict depth/count caps.
+
+    Returns ``(elements, truncated)`` where ``truncated`` is ``True`` only when the tree
+    contains strictly more than ``_MAX_A11Y_ELEMENTS`` elements (or exceeds the node visit cap).
+    """
     out: list[dict[str, Any]] = []
+    truncated = False
+    visits = 0
 
     def _visit(node: Any, depth: int) -> None:
+        nonlocal truncated, visits
+        if truncated:
+            return
         if depth > _MAX_A11Y_DEPTH:
             raise FabricError(
                 f"Accessibility tree exceeds maximum nesting depth of {_MAX_A11Y_DEPTH}"
             )
-        if len(out) >= _MAX_A11Y_ELEMENTS:
+        visits += 1
+        if visits > _MAX_A11Y_VISITS:
+            truncated = True
             return
         if isinstance(node, Mapping):
             is_container_only = "elements" in node and not any(
                 k in node for k in ("role", "type", "label", "title", "identifier")
             )
             if not is_container_only:
+                if len(out) >= _MAX_A11Y_ELEMENTS:
+                    truncated = True
+                    return
                 out.append(dict(node))
             for child_key in ("children", "elements", "subviews"):
                 children = node.get(child_key)
                 if isinstance(children, Sequence) and not isinstance(children, (str, bytes)):
                     for child in children:
                         _visit(child, depth + 1)
-                        if len(out) >= _MAX_A11Y_ELEMENTS:
+                        if truncated:
                             return
         elif isinstance(node, Sequence) and not isinstance(node, (str, bytes)):
             for item in node:
                 _visit(item, depth + 1)
-                if len(out) >= _MAX_A11Y_ELEMENTS:
+                if truncated:
                     return
 
     _visit(raw_tree, 0)
-    return out
+    return out, truncated
 
 
 def _element_label(elem: Mapping[str, Any]) -> str:
@@ -925,11 +1054,25 @@ def audit_accessibility_tree(
         )
         vp = (vw, vh)
 
-    flat = _flatten_a11y_elements(elements)
+    flat, tree_truncated = _flatten_a11y_elements(elements)
     violations: list[A11yViolation] = []
+    if tree_truncated:
+        violations.append(
+            A11yViolation(
+                kind="a11y_tree_truncated",
+                severity="error",
+                element_id=None,
+                role=None,
+                label=None,
+                detail=(
+                    f"Accessibility tree exceeded maximum element limit of {_MAX_A11Y_ELEMENTS} "
+                    "and was truncated."
+                ),
+            )
+        )
     interactive_count = 0
     seen_interactive_labels: dict[tuple[str, str], list[str | None]] = {}
-    current_keys: set[str] = set()
+    current_interactive_keys: set[str] = set()
 
     for idx, elem in enumerate(flat):
         hidden = elem.get("hidden") is True or elem.get("visible") is False
@@ -946,17 +1089,13 @@ def audit_accessibility_tree(
 
         interactive = _is_interactive_element(elem, norm_role)
         if not interactive:
-            if label:
-                current_keys.add(f"{norm_role or 'element'}:{label}")
-            elif elem_id:
-                current_keys.add(f"{norm_role or 'element'}#{elem_id}")
             continue
 
         interactive_count += 1
         if label:
-            current_keys.add(f"{norm_role or 'interactive'}:{label}")
+            current_interactive_keys.add(f"{norm_role or 'interactive'}:{label}")
         elif elem_id:
-            current_keys.add(f"{norm_role or 'interactive'}#{elem_id}")
+            current_interactive_keys.add(f"{norm_role or 'interactive'}#{elem_id}")
 
         if enabled and not label:
             violations.append(
@@ -1048,8 +1187,23 @@ def audit_accessibility_tree(
             )
 
     missing_baseline: list[str] = []
+    base_truncated = False
     if baseline_elements is not None:
-        base_flat = _flatten_a11y_elements(baseline_elements)
+        base_flat, base_truncated = _flatten_a11y_elements(baseline_elements)
+        if base_truncated:
+            violations.append(
+                A11yViolation(
+                    kind="a11y_tree_truncated",
+                    severity="error",
+                    element_id=None,
+                    role=None,
+                    label=None,
+                    detail=(
+                        "Baseline accessibility tree exceeded maximum element limit of "
+                        f"{_MAX_A11Y_ELEMENTS} and was truncated."
+                    ),
+                )
+            )
         baseline_keys: set[str] = set()
         for elem in base_flat:
             if elem.get("hidden") is True or elem.get("visible") is False:
@@ -1064,7 +1218,7 @@ def audit_accessibility_tree(
                 baseline_keys.add(f"{norm_role or 'interactive'}:{label}")
             elif elem_id:
                 baseline_keys.add(f"{norm_role or 'interactive'}#{elem_id}")
-        for key in sorted(baseline_keys - current_keys):
+        for key in sorted(baseline_keys - current_interactive_keys):
             missing_baseline.append(key)
             violations.append(
                 A11yViolation(
@@ -1079,8 +1233,9 @@ def audit_accessibility_tree(
 
     error_count = sum(1 for v in violations if v.severity == "error")
     passed = error_count == 0
+    trunc_note = " (truncated)" if (tree_truncated or base_truncated) else ""
     detail = (
-        f"Audited {len(flat)} elements ({interactive_count} interactive): "
+        f"Audited {len(flat)} elements ({interactive_count} interactive){trunc_note}: "
         f"{error_count} error(s), {len(violations) - error_count} warning(s)."
     )
     return A11yAuditReport(
@@ -1110,26 +1265,107 @@ def _reconcile_sweep_boot_ownership(
     )
 
 
-def _is_default_cell_axes(cell: SweepCell) -> bool:
-    return (
-        cell.posture == "default"
-        and cell.appearance == "light"
-        and cell.dynamic_type == "L"
-        and cell.locale == "en_US"
-    )
+def _effective_requested_axes(plan: SweepPlan) -> frozenset[str]:
+    return plan.requested_axes if plan.requested_axes is not None else frozenset()
 
 
-def _non_default_axis_names(cell: SweepCell) -> tuple[str, ...]:
+def _requested_axis_names(cell: SweepCell, requested_axes: frozenset[str]) -> tuple[str, ...]:
     names: list[str] = []
-    if cell.posture != "default":
+    if "posture" in requested_axes:
         names.append(f"posture={cell.posture}")
-    if cell.appearance != "light":
+    if "appearance" in requested_axes:
         names.append(f"appearance={cell.appearance}")
-    if cell.dynamic_type != "L":
+    if "dynamic_type" in requested_axes:
         names.append(f"dynamic_type={cell.dynamic_type}")
-    if cell.locale != "en_US":
+    if "locale" in requested_axes:
         names.append(f"locale={cell.locale}")
     return tuple(names)
+
+
+def _parse_positive_finite_float(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        parsed = float(value)
+    except OverflowError:
+        return None
+    if not math.isfinite(parsed) or parsed <= 0.0:
+        return None
+    return parsed
+
+
+def _extract_viewport_points(data: Mapping[str, Any]) -> tuple[float, float] | None:
+    raw = data.get("viewport_points")
+    if isinstance(raw, Mapping):
+        w = _parse_positive_finite_float(raw.get("width"))
+        h = _parse_positive_finite_float(raw.get("height"))
+        if w is not None and h is not None and w >= 1.0 and h >= 1.0:
+            return (w, h)
+    elif isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)) and len(raw) == 2:
+        w = _parse_positive_finite_float(raw[0])
+        h = _parse_positive_finite_float(raw[1])
+        if w is not None and h is not None and w >= 1.0 and h >= 1.0:
+            return (w, h)
+    return None
+
+
+def _extract_pixel_scale(data: Mapping[str, Any]) -> float | None:
+    for key in ("scale", "pixel_scale"):
+        scale = _parse_positive_finite_float(data.get(key))
+        if scale is not None:
+            return scale
+    return None
+
+
+def _parse_resolution_dims(resolution: str) -> tuple[int, int] | None:
+    parts = resolution.lower().split("x", 1)
+    if len(parts) != 2:
+        return None
+    try:
+        w = int(parts[0].strip())
+        h = int(parts[1].strip())
+    except ValueError:
+        return None
+    if w > 0 and h > 0:
+        return (w, h)
+    return None
+
+
+def _resolve_a11y_viewport(
+    *,
+    cell: SweepCell,
+    shot_dims: tuple[int, int],
+    shot_data: Mapping[str, Any],
+    a11y_data: Mapping[str, Any],
+) -> tuple[float, float] | None:
+    """Resolve point-space viewport dimensions for accessibility clipping checks."""
+    for source in (a11y_data, shot_data):
+        vp = _extract_viewport_points(source)
+        if vp is not None:
+            return vp
+
+    shot_w, shot_h = shot_dims
+    for source in (a11y_data, shot_data):
+        scale = _extract_pixel_scale(source)
+        if scale is not None:
+            vw = shot_w / scale
+            vh = shot_h / scale
+            if math.isfinite(vw) and math.isfinite(vh) and vw >= 1.0 and vh >= 1.0:
+                return (vw, vh)
+
+    raw_units = a11y_data.get("frame_units")
+    if isinstance(raw_units, str) and raw_units.strip().lower() == "pixels":
+        return (float(shot_w), float(shot_h))
+
+    preset = resolve_native_device_preset(cell.preset)
+    if preset is not None and preset.scale >= 1:
+        preset_dims = _parse_resolution_dims(preset.resolution)
+        if preset_dims is not None and (
+            shot_dims == preset_dims or shot_dims == (preset_dims[1], preset_dims[0])
+        ):
+            return (shot_w / float(preset.scale), shot_h / float(preset.scale))
+
+    return None
 
 
 def _extract_optional_memory_mb(data: Mapping[str, Any]) -> float | None:
@@ -1249,12 +1485,13 @@ def _evaluate_cell_accessibility(
     cell: SweepCell,
     manifest: NodeCapabilityManifest,
     driver: SimboxDriver,
-    viewport: tuple[float, float],
+    shot_dims: tuple[int, int],
+    shot_data: Mapping[str, Any],
     cell_warnings: list[str],
-) -> tuple[A11yAuditReport, str | None, bool]:
-    """Capture and audit the accessibility tree for one cell.
+) -> tuple[A11yAuditReport, str | None, tuple[Path, list[dict[str, Any]]] | None]:
+    """Capture and audit the accessibility tree for one cell without mutating baselines on disk.
 
-    Returns ``(report, failure_msg, a11y_baseline_updated)``.
+    Returns ``(report, failure_msg, pending_a11y_baseline)``.
     """
     if isinstance(driver, SweepCapableDriver):
         try:
@@ -1286,15 +1523,16 @@ def _evaluate_cell_accessibility(
             a11y_res.detail or "Accessibility tree capture unsupported on backend"
         )
         cell_warnings.append(warn_msg)
+        must_fail = plan.strict_axes or (plan.a11y_baselines_dir is not None)
         report = A11yAuditReport(
             supported=False,
-            passed=not plan.strict_axes,
+            passed=not must_fail,
             element_count=0,
             interactive_count=0,
             warnings=(warn_msg,),
             detail=warn_msg,
         )
-        return (report, warn_msg if plan.strict_axes else None, False)
+        return (report, warn_msg if must_fail else None, None)
 
     if not a11y_res.ok or a11y_res.data.get("parse_failed") is True:
         err_msg = sanitize_detail(a11y_res.detail or "capture_accessibility_tree failed")
@@ -1305,34 +1543,31 @@ def _evaluate_cell_accessibility(
             interactive_count=0,
             detail=err_msg,
         )
-        return (report, err_msg, False)
+        return (report, err_msg, None)
 
     raw_elements = a11y_res.data.get("elements")
     if raw_elements is None:
         raw_elements = a11y_res.data.get("tree", [])
     a11y_base_elements: Any = None
-    a11y_updated = False
+    a11y_base_file: Path | None = None
     if plan.a11y_baselines_dir is not None:
         a11y_base_file = plan.a11y_baselines_dir / f"{cell.cell_id}.a11y.json"
         _validate_target_file_not_symlink(a11y_base_file, "accessibility baseline")
-        if plan.update_baselines:
-            plan.a11y_baselines_dir.mkdir(parents=True, exist_ok=True)
-            atomic_write_json(a11y_base_file, {"elements": _flatten_a11y_elements(raw_elements)})
-            a11y_updated = True
-        elif not a11y_base_file.is_file():
-            err_msg = (
-                f"Missing accessibility baseline {a11y_base_file} "
-                "(run with --update-baselines to record it)."
-            )
-            report = A11yAuditReport(
-                supported=True,
-                passed=False,
-                element_count=len(_flatten_a11y_elements(raw_elements)),
-                interactive_count=0,
-                detail=err_msg,
-            )
-            return (report, err_msg, False)
-        else:
+        if not plan.update_baselines:
+            if not a11y_base_file.is_file():
+                flat_preview, _ = _flatten_a11y_elements(raw_elements)
+                err_msg = (
+                    f"Missing accessibility baseline {a11y_base_file} "
+                    "(run with --update-baselines to record it)."
+                )
+                report = A11yAuditReport(
+                    supported=True,
+                    passed=False,
+                    element_count=len(flat_preview),
+                    interactive_count=0,
+                    detail=err_msg,
+                )
+                return (report, err_msg, None)
             raw_base_bytes = read_bounded_regular_bytes(a11y_base_file, MAX_A11Y_BASELINE_BYTES)
             try:
                 parsed_base = strict_json_loads(raw_base_bytes.decode("utf-8"))
@@ -1346,13 +1581,27 @@ def _evaluate_cell_accessibility(
                 else parsed_base
             )
 
+    viewport = _resolve_a11y_viewport(
+        cell=cell,
+        shot_dims=shot_dims,
+        shot_data=shot_data,
+        a11y_data=a11y_res.data,
+    )
     report = audit_accessibility_tree(
         raw_elements,
         baseline_elements=a11y_base_elements,
         min_touch_target_pt=plan.min_touch_target_pt,
         viewport=viewport,
     )
-    return (report, None if report.passed else report.detail, a11y_updated)
+    if not report.passed:
+        return (report, report.detail, None)
+
+    pending_baseline: tuple[Path, list[dict[str, Any]]] | None = None
+    if plan.update_baselines and a11y_base_file is not None:
+        flat_elements, truncated = _flatten_a11y_elements(raw_elements)
+        if not truncated:
+            pending_baseline = (a11y_base_file, flat_elements)
+    return (report, None, pending_baseline)
 
 
 def _execute_sweep_cell(
@@ -1377,49 +1626,55 @@ def _execute_sweep_cell(
         f"cell={cell.cell_id} node={manifest.node_id} backend={manifest.backend.value}"
     ]
 
-    # 1. Configure UI axes
+    # 1. Configure UI axes (strictly limited to axes explicitly requested by the plan)
     axis_failed = False
     axis_err = ""
-    if isinstance(driver, SweepCapableDriver):
-        try:
-            ui_res = driver.configure_ui(
-                cell.device,
-                posture=cell.posture,
-                appearance=cell.appearance,
-                dynamic_type=cell.dynamic_type,
-                locale=cell.locale,
-                timeout=plan.timeout_seconds,
-            )
-            raw_applied = ui_res.data.get("applied")
-            if isinstance(raw_applied, Mapping):
-                for k, v in raw_applied.items():
-                    applied_axes[str(k)] = str(v)
-            raw_unsup = ui_res.data.get("unsupported_axes")
-            if isinstance(raw_unsup, Mapping):
-                unsupported_axes.extend(f"{k}: {v}" for k, v in sorted(raw_unsup.items()))
-            elif isinstance(raw_unsup, Sequence) and not isinstance(raw_unsup, (str, bytes)):
-                unsupported_axes.extend(str(item) for item in raw_unsup)
-            if not ui_res.ok:
-                axis_failed = True
-                axis_err = ui_res.detail or "configure_ui failed"
-            elif unsupported_axes:
-                warn_msg = sanitize_warning(
-                    f"Backend {manifest.backend.value} does not support UI axes: "
-                    + ", ".join(unsupported_axes)
+    effective_requested_axes = _effective_requested_axes(plan)
+    if effective_requested_axes:
+        if isinstance(driver, SweepCapableDriver):
+            try:
+                ui_res = driver.configure_ui(
+                    cell.device,
+                    posture=cell.posture if "posture" in effective_requested_axes else None,
+                    appearance=(
+                        cell.appearance if "appearance" in effective_requested_axes else None
+                    ),
+                    dynamic_type=(
+                        cell.dynamic_type if "dynamic_type" in effective_requested_axes else None
+                    ),
+                    locale=cell.locale if "locale" in effective_requested_axes else None,
+                    timeout=plan.timeout_seconds,
                 )
-                cell_warnings.append(warn_msg)
-                log_lines.append(warn_msg)
-        except (SimboxError, OSError, ValueError) as exc:
-            axis_failed = True
-            axis_err = _err_text(exc)
-    elif not _is_default_cell_axes(cell):
-        unsupported_axes.extend(_non_default_axis_names(cell))
-        warn_msg = sanitize_warning(
-            f"Driver {manifest.backend.value} does not implement configure_ui; "
-            f"unsupported axes: {', '.join(unsupported_axes)}"
-        )
-        cell_warnings.append(warn_msg)
-        log_lines.append(warn_msg)
+                raw_applied = ui_res.data.get("applied")
+                if isinstance(raw_applied, Mapping):
+                    for k, v in raw_applied.items():
+                        applied_axes[str(k)] = str(v)
+                raw_unsup = ui_res.data.get("unsupported_axes")
+                if isinstance(raw_unsup, Mapping):
+                    unsupported_axes.extend(f"{k}: {v}" for k, v in sorted(raw_unsup.items()))
+                elif isinstance(raw_unsup, Sequence) and not isinstance(raw_unsup, (str, bytes)):
+                    unsupported_axes.extend(str(item) for item in raw_unsup)
+                if not ui_res.ok:
+                    axis_failed = True
+                    axis_err = ui_res.detail or "configure_ui failed"
+                elif unsupported_axes:
+                    warn_msg = sanitize_warning(
+                        f"Backend {manifest.backend.value} does not support UI axes: "
+                        + ", ".join(unsupported_axes)
+                    )
+                    cell_warnings.append(warn_msg)
+                    log_lines.append(warn_msg)
+            except (SimboxError, OSError, ValueError) as exc:
+                axis_failed = True
+                axis_err = _err_text(exc)
+        else:
+            unsupported_axes.extend(_requested_axis_names(cell, effective_requested_axes))
+            warn_msg = sanitize_warning(
+                f"Driver {manifest.backend.value} does not implement configure_ui; "
+                f"unsupported axes: {', '.join(unsupported_axes)}"
+            )
+            cell_warnings.append(warn_msg)
+            log_lines.append(warn_msg)
 
     if axis_failed or (
         unsupported_axes
@@ -1550,23 +1805,21 @@ def _execute_sweep_cell(
     shot_sha = hashlib.sha256(png_bytes).hexdigest()
     screenshots_by_cell_id[cell.cell_id] = png_bytes
 
-    # 4. Compare against visual baseline or atomically update baseline
+    # 4. Compare against visual baseline or stage candidate PNG (publish deferred until step 7)
     cell_ok = True
     cell_status = "passed"
     reasons: list[str] = []
     visual_diff: VisualDiffReport | None = None
     baseline_path_str: str | None = None
     diff_png_path_str: str | None = None
+    pending_visual_baseline: tuple[Path, bytes] | None = None
 
     if plan.baselines_dir is not None:
         baseline_file = plan.baselines_dir / f"{cell.cell_id}.png"
         baseline_path_str = str(baseline_file)
         _validate_target_file_not_symlink(baseline_file, "baseline screenshot")
         if plan.update_baselines:
-            plan.baselines_dir.mkdir(parents=True, exist_ok=True)
-            atomic_write_bytes(baseline_file, png_bytes)
-            cell_status = "baseline_updated"
-            log_lines.append(f"updated baseline {baseline_file}")
+            pending_visual_baseline = (baseline_file, png_bytes)
         elif not baseline_file.is_file():
             cell_ok = False
             cell_status = "failed"
@@ -1604,26 +1857,24 @@ def _execute_sweep_cell(
                     cell_status = "visual_regression"
                     reasons.append(visual_diff.reason)
 
-    # 5. Optional accessibility tree audit
+    # 5. Optional accessibility tree audit (publish deferred until step 7)
     a11y_report: A11yAuditReport | None = None
-    a11y_baseline_updated = False
+    pending_a11y_baseline: tuple[Path, list[dict[str, Any]]] | None = None
     if plan.audit_accessibility:
-        viewport = (float(parsed_png.width), float(parsed_png.height))
-        a11y_report, a11y_failure, a11y_baseline_updated = _evaluate_cell_accessibility(
+        a11y_report, a11y_failure, pending_a11y_baseline = _evaluate_cell_accessibility(
             plan=plan,
             cell=cell,
             manifest=manifest,
             driver=driver,
-            viewport=viewport,
+            shot_dims=(parsed_png.width, parsed_png.height),
+            shot_data=shot_res.data,
             cell_warnings=cell_warnings,
         )
         if a11y_failure is not None:
             cell_ok = False
-            if cell_status in ("passed", "baseline_updated"):
+            if cell_status == "passed":
                 cell_status = "a11y_regression"
             reasons.append(a11y_failure)
-        elif a11y_baseline_updated and cell_status == "passed":
-            cell_status = "baseline_updated"
 
     # 6. Launch & memory budgets
     if (
@@ -1632,7 +1883,7 @@ def _execute_sweep_cell(
         and launch_ms > float(plan.launch_budget_ms)
     ):
         cell_ok = False
-        if cell_status in ("passed", "baseline_updated"):
+        if cell_status == "passed":
             cell_status = "budget_exceeded"
         reasons.append(
             f"Launch time {launch_ms:.1f} ms exceeded budget {plan.launch_budget_ms} ms."
@@ -1640,7 +1891,7 @@ def _execute_sweep_cell(
     if plan.memory_budget_mb is not None:
         if memory_mb is None:
             cell_ok = False
-            if cell_status in ("passed", "baseline_updated"):
+            if cell_status == "passed":
                 cell_status = "budget_unavailable"
             reasons.append(
                 f"Memory budget ({plan.memory_budget_mb} MB) requested, but backend "
@@ -1648,11 +1899,46 @@ def _execute_sweep_cell(
             )
         elif memory_mb > float(plan.memory_budget_mb):
             cell_ok = False
-            if cell_status in ("passed", "baseline_updated"):
+            if cell_status == "passed":
                 cell_status = "budget_exceeded"
             reasons.append(
                 f"Memory footprint {memory_mb:.1f} MB exceeded budget {plan.memory_budget_mb} MB."
             )
+
+    # 7. Publish staged baselines ONLY after every cell check has passed
+    visual_baseline_written = False
+    a11y_baseline_written = False
+    if cell_ok and plan.update_baselines:
+        if pending_visual_baseline is not None:
+            _validate_target_file_not_symlink(pending_visual_baseline[0], "baseline screenshot")
+        if pending_a11y_baseline is not None:
+            _validate_target_file_not_symlink(pending_a11y_baseline[0], "accessibility baseline")
+            # Validate JSON serializability before mutating any baseline on disk.
+            try:
+                json.dumps(
+                    {"elements": pending_a11y_baseline[1]},
+                    indent=2,
+                    sort_keys=True,
+                    allow_nan=False,
+                )
+            except (TypeError, ValueError) as exc:
+                raise FabricError(
+                    f"Accessibility baseline for {cell.cell_id!r} is not JSON-serializable: {exc}"
+                ) from exc
+        if pending_visual_baseline is not None and plan.baselines_dir is not None:
+            vis_file, vis_bytes = pending_visual_baseline
+            plan.baselines_dir.mkdir(parents=True, exist_ok=True)
+            atomic_write_bytes(vis_file, vis_bytes)
+            visual_baseline_written = True
+            log_lines.append(f"updated visual baseline {vis_file}")
+        if pending_a11y_baseline is not None and plan.a11y_baselines_dir is not None:
+            a11y_file, a11y_flat = pending_a11y_baseline
+            plan.a11y_baselines_dir.mkdir(parents=True, exist_ok=True)
+            atomic_write_json(a11y_file, {"elements": a11y_flat})
+            a11y_baseline_written = True
+            log_lines.append(f"updated accessibility baseline {a11y_file}")
+        if visual_baseline_written or a11y_baseline_written:
+            cell_status = "baseline_updated"
 
     if cell_ok and unsupported_axes and cell_status == "passed":
         cell_status = "degraded"
@@ -1690,11 +1976,14 @@ def _execute_sweep_cell(
         diff_png_path=diff_png_path_str,
         visual_diff=visual_diff,
         a11y_report=a11y_report,
+        visual_baseline_written=visual_baseline_written,
+        a11y_baseline_written=a11y_baseline_written,
         warnings=tuple(cell_warnings),
         detail=detail_str,
         data={
             "launch_mode": launch_mode,
-            "a11y_baseline_updated": a11y_baseline_updated,
+            "visual_baseline_written": visual_baseline_written,
+            "a11y_baseline_updated": a11y_baseline_written,
         },
     )
 
@@ -2085,18 +2374,33 @@ def run_visual_sweep(
                     continue
 
                 for cell in group_cells:
-                    results_by_cell_id[cell.cell_id] = _execute_sweep_cell(
-                        plan=plan,
-                        cell=cell,
-                        manifest=manifest,
-                        driver=driver,
-                        bundle_id=resolved_bundle_id,
-                        tmp_root=tmp_root,
-                        screenshots_by_cell_id=screenshots_by_cell_id,
-                        baseline_shots_by_cell_id=baseline_shots_by_cell_id,
-                        diff_pngs_by_cell_id=diff_pngs_by_cell_id,
-                        logs_by_cell_id=logs_by_cell_id,
-                    )
+                    cell_start = time.monotonic()
+                    try:
+                        results_by_cell_id[cell.cell_id] = _execute_sweep_cell(
+                            plan=plan,
+                            cell=cell,
+                            manifest=manifest,
+                            driver=driver,
+                            bundle_id=resolved_bundle_id,
+                            tmp_root=tmp_root,
+                            screenshots_by_cell_id=screenshots_by_cell_id,
+                            baseline_shots_by_cell_id=baseline_shots_by_cell_id,
+                            diff_pngs_by_cell_id=diff_pngs_by_cell_id,
+                            logs_by_cell_id=logs_by_cell_id,
+                        )
+                    except (SimboxError, OSError, ValueError) as exc:
+                        safe_err = sanitize_detail(_err_text(exc))
+                        logs_by_cell_id[cell.cell_id] = safe_err
+                        results_by_cell_id[cell.cell_id] = SweepCellResult(
+                            cell=cell,
+                            node_id=manifest.node_id,
+                            backend=manifest.backend,
+                            provenance=manifest.provenance,
+                            ok=False,
+                            status="failed",
+                            duration_ms=_elapsed_ms(cell_start),
+                            detail=safe_err,
+                        )
     finally:
         if not plan.keep_running:
             cleanup_warnings = _cleanup_booted_devices(booted_by_sweep)
@@ -2104,7 +2408,10 @@ def run_visual_sweep(
     ordered_results = tuple(results_by_cell_id[cell.cell_id] for cell in cells)
     passed_count = sum(1 for r in ordered_results if r.ok)
     failed_count = len(ordered_results) - passed_count
-    baselines_updated = sum(1 for r in ordered_results if r.status == "baseline_updated")
+    baselines_updated = sum(
+        (1 if r.visual_baseline_written else 0) + (1 if r.a11y_baseline_written else 0)
+        for r in ordered_results
+    )
     overall_ok = failed_count == 0
     summary = (
         f"Sweep {plan.name!r}: {passed_count}/{len(ordered_results)} cells passed"
@@ -2152,6 +2459,7 @@ __all__ = [
     "MAX_A11Y_BASELINE_BYTES",
     "MAX_SWEEP_CELLS",
     "VALID_A11Y_VIOLATION_KINDS",
+    "VALID_SWEEP_AXES",
     "A11yAuditReport",
     "A11yViolation",
     "SweepCell",

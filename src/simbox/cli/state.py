@@ -199,9 +199,17 @@ def handle_state_command(
         defaults: dict[str, Any] = {}
         if args.defaults_json is not None:
             def_path = require_cli_path(args.defaults_json, "--defaults-json", err_cls=FabricError)
-            raw_bytes = read_bounded_regular_bytes(def_path, _MAX_DEFAULTS_JSON_BYTES)
+            try:
+                raw_bytes = read_bounded_regular_bytes(def_path, _MAX_DEFAULTS_JSON_BYTES)
+            except OSError as exc:
+                raise FabricError(f"Failed to read {def_path}: {exc}") from exc
             try:
                 parsed = strict_json_loads(raw_bytes.decode("utf-8"))
+            except RecursionError as exc:
+                raise FabricError(
+                    "Defaults JSON exceeds maximum nesting depth",
+                    hint="Flatten nested structures in --defaults-json to 32 levels or fewer.",
+                ) from exc
             except (UnicodeDecodeError, ValueError) as exc:
                 raise FabricError(f"Invalid JSON in {def_path}: {exc}") from exc
             if not isinstance(parsed, dict):
@@ -215,6 +223,7 @@ def handle_state_command(
             platform=args.platform,
             files_dir=files_dir,
             defaults=defaults,
+            defaults_encoded=True,
             permissions=perms,
             notes=args.notes,
             redact=not bool(args.no_redact),
@@ -276,13 +285,22 @@ def handle_state_command(
             emit_fabric_json({"ok": True, "diff": diff.to_dict()}, domain="state")
         else:
             status = "identical" if diff.identical else "changed"
-            print_output(
+            summary_parts = [
                 f"Simstate diff ({status}): +{len(diff.added_files)} -{len(diff.removed_files)} "
-                f"~{len(diff.modified_files)} files; "
+                f"~{len(diff.modified_files)} files",
                 f"+{len(diff.defaults_added)} -{len(diff.defaults_removed)} "
-                f"~{len(diff.defaults_changed)} defaults; "
-                f"{len(diff.permissions_changed)} permission change(s)."
-            )
+                f"~{len(diff.defaults_changed)} defaults",
+                f"{len(diff.permissions_changed)} permission change(s)",
+            ]
+            if diff.bundle_id_changed:
+                summary_parts.append(
+                    f"bundle_id changed ({diff.left_bundle_id} -> {diff.right_bundle_id})"
+                )
+            if diff.platform_changed:
+                summary_parts.append("platform changed")
+            if diff.keychain_stubs_changed:
+                summary_parts.append(f"{len(diff.keychain_stubs_changed)} keychain stub change(s)")
+            print_output("; ".join(summary_parts) + ".")
         return 0
 
     if cmd == "capture":

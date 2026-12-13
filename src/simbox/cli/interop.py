@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 from simbox.cli.common import (
     optional_cli_path,
@@ -72,7 +72,8 @@ def register_interop_parsers(
     )
     sl_acq.add_argument(
         "--process-scoped",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=None,
         help="Expire lease automatically if --owner-pid (or current PID) exits.",
     )
     sl_acq.add_argument(
@@ -140,6 +141,7 @@ def register_interop_parsers(
     ad_run.add_argument("--timeout", type=float, default=60.0, help="Command timeout in seconds.")
     _add_remote_flags(ad_run)
     ad_run.add_argument("extra_args", nargs="*", help="Forwarded args (pass after '--').")
+    cast(Any, ad_run).double_dash_tail_dest = "extra_args"
 
     # maestro
     m_p = interop_sub.add_parser(
@@ -226,19 +228,23 @@ def register_interop_parsers(
     xt_run.add_argument("--timeout", type=float, default=300.0, help="Command timeout in seconds.")
     _add_remote_flags(xt_run)
     xt_run.add_argument("extra_args", nargs="*", help="Forwarded args (pass after '--').")
+    cast(Any, xt_run).double_dash_tail_dest = "extra_args"
 
 
 def _handle_simlock(paths: SimboxPaths, args: argparse.Namespace) -> int:
     sub = args.simlock_cmd
     want_json = bool(getattr(args, "json", False))
     if sub == "acquire":
+        process_scoped_arg: bool | None = args.process_scoped
+        if process_scoped_arg is None and args.owner_pid is not None:
+            process_scoped_arg = True
         lease = resolve_attr("acquire_simlock_lease")(
             paths,
             args.resource,
             owner=args.owner,
             ttl_seconds=int(args.ttl),
             reentrant=bool(args.reentrant),
-            process_scoped=bool(args.process_scoped or args.owner_pid is not None),
+            process_scoped=process_scoped_arg,
             owner_pid=args.owner_pid,
             prefer_builtin=bool(args.builtin),
         )

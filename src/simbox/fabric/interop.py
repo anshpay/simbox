@@ -5,6 +5,8 @@ from __future__ import annotations
 import contextlib
 import errno
 import fcntl
+import logging
+import math
 import os
 import re
 import secrets
@@ -30,6 +32,7 @@ from simbox.fabric.drivers.remote_mesh import RemoteMeshClient
 from simbox.fabric.mesh_protocol import validate_mesh_timeout
 from simbox.fabric.models import (
     BackendKind,
+    DriverActionResult,
     HardwareProvenance,
     NodeCapabilityManifest,
     PolicyConfig,
@@ -64,12 +67,18 @@ from simbox.turbo.dev import probe_xctest_platform
 
 MAX_MAESTRO_FLOW_BYTES = 512 * 1024  # 512 KiB
 MAX_MAESTRO_STEPS = 256
+MAX_MAESTRO_RUNFLOW_DEPTH = 8
+MAX_MAESTRO_RUNFLOW_FILES = 32
+DEFAULT_WAIT_ANIMATION_MS = 5000
+MAX_WAIT_ANIMATION_SECONDS = 60.0
 MAX_XTOOL_CONFIG_BYTES = 256 * 1024  # 256 KiB
 MAX_SIMLOCK_LEASE_BYTES = 64 * 1024  # 64 KiB
 MIN_SIMLOCK_TTL_SECONDS = 5
 MAX_SIMLOCK_TTL_SECONDS = 86_400
 DEFAULT_SIMLOCK_TTL_SECONDS = 300
 MAX_EXTRA_ARGS = 32
+
+logger = logging.getLogger(__name__)
 
 VALID_AGENT_DEVICE_ACTIONS: frozenset[str] = frozenset(
     {
@@ -107,8 +116,15 @@ VALID_MAESTRO_COMMANDS: frozenset[str] = frozenset(
         "pressKey",
         "runFlow",
         "runScript",
+        "evalScript",
     }
 )
+
+_MAESTRO_SCRIPT_COMMANDS: frozenset[str] = frozenset({"runScript", "evalScript"})
+_EXTERNAL_MAESTRO_UNSUPPORTED_BACKENDS: frozenset[BackendKind] = frozenset(
+    {BackendKind.LINUX_X86SIM, BackendKind.LINUX_KVM_VM}
+)
+_SUPPORTED_A11Y_SELECTOR_KEYS: frozenset[str] = frozenset({"text", "id", "label"})
 
 VALID_XTOOL_SUBCOMMANDS: frozenset[str] = frozenset(
     {"dev", "build", "test", "setup", "sdk", "version", "release", "sign", "deploy"}
@@ -130,6 +146,14 @@ _SEMVER_RE = re.compile(r"\b(?:v)?(\d+)\.(\d+)(?:\.(\d+))?\b")
 _YAML_KEY_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_.-]*)\s*:\s*(.*)$")
 _SWIFT_PKG_NAME_STRICT_RE = re.compile(r'name\s*:\s*"([^"\r\n]{1,128})"')
 _LEASE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{3,63}\Z")
+_UUID_RE = re.compile(
+    r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\Z"
+)
+_SIMLOCK_SUBCMD_LEASE_RE = re.compile(r"(?m)^[ \t]*(?:simlock[ \t]+)?lease(?=[ \t]|$)")
+_SIMLOCK_SUBCMD_RELEASE_RE = re.compile(r"(?m)^[ \t]*(?:simlock[ \t]+)?release(?=[ \t]|$)")
+_SIMLOCK_TEXT_LEASE_ID_RE = re.compile(
+    r"(?i)\blease[ _-]?id[ \t]*[:=][ \t]*([A-Za-z0-9][A-Za-z0-9._-]{3,63})\b"
+)
 
 
 def _probe_tool_version(binary_path: str, *, args: Sequence[str] = ("--version",)) -> str | None:
@@ -249,19 +273,32 @@ def probe_interop_status(
     tools: dict[str, InteropToolStatus] = {}
 
     simlock_bin = shutil.which("simlock")
-    simlock_ver = _probe_tool_version(simlock_bin) if simlock_bin else None
+    simlock_probe = (
+        _probe_external_simlock_cli(simlock_bin, include_version=True) if simlock_bin else None
+    )
+    simlock_supported = simlock_probe is not None and simlock_probe.supported
+    simlock_meta: dict[str, Any] = {"leases_dir": str(paths.home / "interop" / "leases")}
+    if simlock_probe is not None:
+        simlock_meta["adapter"] = simlock_probe.adapter
+        simlock_meta["supported_cli"] = simlock_probe.supported
+        if simlock_probe.warning:
+            simlock_meta["warning"] = simlock_probe.warning
     tools["simlock"] = InteropToolStatus(
         tool="simlock",
-        available=simlock_bin is not None,
+        available=simlock_supported,
         binary_path=simlock_bin,
-        version=simlock_ver,
+        version=simlock_probe.version if simlock_probe is not None else None,
         fallback_available=True,
         detail=(
-            f"External simlock available at {simlock_bin}"
-            if simlock_bin
-            else "External simlock not installed; built-in flock lease manager is active."
+            f"External simlock available at {simlock_bin} (adapter={simlock_probe.adapter})"
+            if simlock_supported and simlock_probe is not None
+            else (
+                simlock_probe.warning
+                if simlock_probe is not None and simlock_probe.warning
+                else "External simlock not installed; built-in flock lease manager is active."
+            )
         ),
-        metadata={"leases_dir": str(paths.home / "interop" / "leases")},
+        metadata=simlock_meta,
     )
 
     ad_bin = shutil.which("agent-device")
@@ -469,6 +506,134 @@ def _read_lease_file(lease_path: Path, now: datetime) -> SimlockLease | None:
     )
 
 
+@dataclass(frozen=True)
+class _ExternalSimlockProbe:
+    """Probed CLI compatibility result for an external ``simlock`` executable."""
+
+    supported: bool
+    adapter: str | None
+    binary_path: str
+    version: str | None = None
+    supports_json: bool = False
+    supports_timeout: bool = False
+    supports_ttl: bool = False
+    supports_detach: bool = False
+    supports_device: bool = False
+    warning: str | None = None
+
+
+def _probe_external_simlock_cli(
+    simlock_bin: str,
+    *,
+    timeout: float = 5.0,
+    include_version: bool = False,
+) -> _ExternalSimlockProbe:
+    """Probe ``<simlock_bin> --help`` under ``LC_ALL=C`` to verify Callstack simlock CLI."""
+    probe_timeout = min(max(timeout, 0.5), 5.0)
+    try:
+        proc = run_argv(
+            [simlock_bin, "--help"],
+            timeout=probe_timeout,
+            c_locale=True,
+            error_cls=FabricError,
+        )
+    except (SimboxError, OSError) as exc:
+        return _ExternalSimlockProbe(
+            supported=False,
+            adapter=None,
+            binary_path=simlock_bin,
+            warning=sanitize_warning(
+                f"Failed to probe external simlock CLI at {simlock_bin} ({exc}); "
+                "using built-in flock lease manager."
+            ),
+        )
+    if proc.returncode != 0:
+        return _ExternalSimlockProbe(
+            supported=False,
+            adapter=None,
+            binary_path=simlock_bin,
+            warning=sanitize_warning(
+                f"External simlock --help exited {proc.returncode} at {simlock_bin}; "
+                "using built-in flock lease manager."
+            ),
+        )
+    help_text = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+    has_lease = _SIMLOCK_SUBCMD_LEASE_RE.search(help_text) is not None
+    has_release = _SIMLOCK_SUBCMD_RELEASE_RE.search(help_text) is not None
+    if not (has_lease and has_release):
+        return _ExternalSimlockProbe(
+            supported=False,
+            adapter=None,
+            binary_path=simlock_bin,
+            warning=sanitize_warning(
+                f"External simlock CLI at {simlock_bin} does not advertise supported "
+                "Callstack 'lease' and 'release' subcommands; using built-in flock lease manager."
+            ),
+        )
+    flag_text = help_text
+    if not any(
+        tok in flag_text for tok in ("--json", "--timeout", "--ttl", "--detach", "--device")
+    ):
+        with contextlib.suppress(SimboxError, OSError):
+            lease_help = run_argv(
+                [simlock_bin, "lease", "--help"],
+                timeout=probe_timeout,
+                c_locale=True,
+                error_cls=FabricError,
+            )
+            if lease_help.returncode == 0:
+                flag_text = f"{flag_text}\n{lease_help.stdout or ''}\n{lease_help.stderr or ''}"
+    version = _probe_tool_version(simlock_bin) if include_version else None
+    return _ExternalSimlockProbe(
+        supported=True,
+        adapter="callstack-simlock",
+        binary_path=simlock_bin,
+        version=version,
+        supports_json="--json" in flag_text,
+        supports_timeout="--timeout" in flag_text,
+        supports_ttl="--ttl" in flag_text,
+        supports_detach="--detach" in flag_text,
+        supports_device="--device" in flag_text,
+    )
+
+
+def _extract_external_simlock_lease_id(stdout: str) -> str | None:
+    """Extract a validated lease ID from external ``simlock lease`` JSON or text output."""
+    text = stdout.strip()
+    if not text:
+        return None
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    json_candidates = [text]
+    if len(lines) > 1:
+        json_candidates.extend(reversed(lines))
+    for blob in json_candidates:
+        if not blob.startswith("{"):
+            continue
+        with contextlib.suppress(ValueError):
+            parsed = strict_json_loads(blob)
+            if isinstance(parsed, Mapping):
+                raw_id: Any = parsed.get("lease_id") or parsed.get("leaseId") or parsed.get("id")
+                if raw_id is None and isinstance(parsed.get("lease"), Mapping):
+                    nested_lease = parsed["lease"]
+                    raw_id = (
+                        nested_lease.get("id")
+                        or nested_lease.get("lease_id")
+                        or nested_lease.get("leaseId")
+                    )
+                if isinstance(raw_id, str):
+                    candidate = raw_id.strip()
+                    if _LEASE_ID_RE.match(candidate):
+                        return candidate
+    match = _SIMLOCK_TEXT_LEASE_ID_RE.search(text)
+    if match is not None:
+        candidate = match.group(1).strip()
+        if _LEASE_ID_RE.match(candidate):
+            return candidate
+    if len(lines) == 1 and _LEASE_ID_RE.match(lines[0]):
+        return lines[0]
+    return None
+
+
 def acquire_simlock_lease(
     paths: SimboxPaths,
     resource: str,
@@ -477,7 +642,7 @@ def acquire_simlock_lease(
     ttl_seconds: int = DEFAULT_SIMLOCK_TTL_SECONDS,
     timeout_seconds: float = 10.0,
     reentrant: bool = False,
-    process_scoped: bool = False,
+    process_scoped: bool | None = None,
     owner_pid: int | None = None,
     prefer_builtin: bool = False,
 ) -> SimlockLease:
@@ -492,56 +657,78 @@ def acquire_simlock_lease(
         error_cls=FabricError,
     )
     clean_timeout = validate_mesh_timeout(timeout_seconds, field_name="timeout_seconds")
+    if process_scoped is not None and not isinstance(process_scoped, bool):
+        raise FabricError(
+            f"process_scoped must be a bool or None, got {type(process_scoped).__name__}"
+        )
+    clean_owner_pid = (
+        validate_int_range(owner_pid, label="owner_pid", minimum=1, error_cls=FabricError)
+        if owner_pid is not None
+        else None
+    )
+    if process_scoped is False and clean_owner_pid is not None:
+        raise FabricError(
+            "owner_pid cannot be specified when process_scoped is False",
+            hint="Omit --no-process-scoped or omit --owner-pid.",
+        )
 
+    fallback_note: str | None = None
     simlock_bin = None if prefer_builtin else shutil.which("simlock")
     if simlock_bin is not None:
-        proc = run_argv(
-            [
-                simlock_bin,
-                "acquire",
-                "--resource",
-                clean_resource,
-                "--owner",
-                clean_owner,
-                "--ttl",
-                str(clean_ttl),
-                "--json",
-            ],
-            timeout=clean_timeout,
-            c_locale=True,
-            error_cls=FabricError,
-        )
-        if proc.returncode != 0:
-            raise FabricError(
-                f"simlock acquire failed (exit {proc.returncode}): "
-                f"{sanitize_detail(proc.stderr or proc.stdout)}",
-                hint="Inspect active leases or release the conflicting lease before retrying.",
+        ext_probe = _probe_external_simlock_cli(simlock_bin, timeout=clean_timeout)
+        if ext_probe.supported:
+            cmd = [simlock_bin, "lease"]
+            if ext_probe.supports_device:
+                cmd.extend(["--device", clean_resource])
+            if ext_probe.supports_ttl:
+                cmd.extend(["--ttl", str(clean_ttl)])
+            if ext_probe.supports_timeout:
+                cmd.extend(["--timeout", str(int(max(1, round(clean_timeout))))])
+            if ext_probe.supports_detach:
+                cmd.append("--detach")
+            if ext_probe.supports_json:
+                cmd.append("--json")
+            proc = run_argv(
+                cmd,
+                timeout=clean_timeout,
+                c_locale=True,
+                error_cls=FabricError,
             )
-        now = datetime.now(UTC)
-        acquired_iso = now.isoformat().replace("+00:00", "Z")
-        expires_iso = (now + timedelta(seconds=clean_ttl)).isoformat().replace("+00:00", "Z")
-        lease_id = f"ext-{secrets.token_hex(8)}"
-        if proc.stdout.strip():
-            with contextlib.suppress(ValueError):
-                parsed = strict_json_loads(proc.stdout)
-                if isinstance(parsed, Mapping) and isinstance(parsed.get("lease_id"), str):
-                    candidate = parsed["lease_id"].strip()
-                    if _LEASE_ID_RE.match(candidate):
-                        lease_id = candidate
-        return SimlockLease(
-            lease_id=lease_id,
-            resource=clean_resource,
-            owner=clean_owner,
-            acquired_at=acquired_iso,
-            expires_at=expires_iso,
-            ttl_seconds=clean_ttl,
-            backend_mode="external",
-            pid=os.getpid(),
-            hostname=socket.gethostname(),
-            active=True,
-            expired=False,
-            detail=f"Acquired external simlock lease {lease_id} for {clean_resource}.",
+            if proc.returncode != 0:
+                raise FabricError(
+                    f"simlock lease failed (exit {proc.returncode}): "
+                    f"{sanitize_detail(proc.stderr or proc.stdout)}",
+                    hint="Inspect active leases or release the conflicting lease before retrying.",
+                )
+            lease_id = _extract_external_simlock_lease_id(proc.stdout)
+            if lease_id is None:
+                raise FabricError(
+                    "External simlock lease succeeded without returning a valid lease ID",
+                    hint="Verify the installed simlock CLI version or pass --builtin.",
+                )
+            now = datetime.now(UTC)
+            acquired_iso = now.isoformat().replace("+00:00", "Z")
+            expires_iso = (now + timedelta(seconds=clean_ttl)).isoformat().replace("+00:00", "Z")
+            return SimlockLease(
+                lease_id=lease_id,
+                resource=clean_resource,
+                owner=clean_owner,
+                acquired_at=acquired_iso,
+                expires_at=expires_iso,
+                ttl_seconds=clean_ttl,
+                backend_mode="external",
+                pid=clean_owner_pid if clean_owner_pid is not None else os.getpid(),
+                hostname=socket.gethostname(),
+                process_scoped=bool(process_scoped) if process_scoped is not None else False,
+                active=True,
+                expired=False,
+                detail=f"Acquired external simlock lease {lease_id} for {clean_resource}.",
+            )
+        fallback_note = ext_probe.warning or (
+            f"External simlock CLI at {simlock_bin} is unsupported; "
+            "using built-in flock lease manager."
         )
+        logger.warning("%s", fallback_note)
 
     leases_dir = _simlock_leases_dir(paths)
     lease_file = leases_dir / f"{clean_resource}.json"
@@ -559,18 +746,34 @@ def acquire_simlock_lease(
                     ),
                 )
             lease_id = existing.lease_id
+            if process_scoped is None and clean_owner_pid is None:
+                effective_process_scoped = existing.process_scoped
+                effective_pid = existing.pid
+                effective_hostname = existing.hostname
+            elif process_scoped is True or clean_owner_pid is not None:
+                effective_process_scoped = True
+                effective_pid = clean_owner_pid if clean_owner_pid is not None else os.getpid()
+                effective_hostname = socket.gethostname()
+            else:
+                effective_process_scoped = False
+                effective_pid = None
+                effective_hostname = socket.gethostname()
         else:
             lease_id = f"lease-{secrets.token_hex(8)}"
+            if process_scoped is True or clean_owner_pid is not None:
+                effective_process_scoped = True
+                effective_pid = clean_owner_pid if clean_owner_pid is not None else os.getpid()
+                effective_hostname = socket.gethostname()
+            else:
+                effective_process_scoped = False
+                effective_pid = None
+                effective_hostname = socket.gethostname()
 
         acquired_iso = now.isoformat().replace("+00:00", "Z")
         expires_iso = (now + timedelta(seconds=clean_ttl)).isoformat().replace("+00:00", "Z")
-        effective_pid: int | None = None
-        if process_scoped:
-            effective_pid = (
-                validate_int_range(owner_pid, label="owner_pid", minimum=1, error_cls=FabricError)
-                if owner_pid is not None
-                else os.getpid()
-            )
+        detail = f"Acquired built-in simlock lease {lease_id} for {clean_resource}."
+        if fallback_note:
+            detail = f"{detail} ({fallback_note})"
         lease = SimlockLease(
             lease_id=lease_id,
             resource=clean_resource,
@@ -580,11 +783,11 @@ def acquire_simlock_lease(
             ttl_seconds=clean_ttl,
             backend_mode="builtin",
             pid=effective_pid,
-            hostname=socket.gethostname(),
-            process_scoped=process_scoped,
+            hostname=effective_hostname,
+            process_scoped=effective_process_scoped,
             active=True,
             expired=False,
-            detail=f"Acquired built-in simlock lease {lease_id} for {clean_resource}.",
+            detail=detail,
         )
         atomic_write_json(lease_file, lease.to_dict(), mode=0o600)
         return lease
@@ -607,64 +810,81 @@ def release_simlock_lease(
         raise FabricError(f"Invalid lease_id {lease_id!r}")
     clean_owner = validate_fabric_slug(owner, "owner") if owner is not None else None
 
-    simlock_bin = None if prefer_builtin else shutil.which("simlock")
-    if simlock_bin is not None:
-        cmd = [simlock_bin, "release", "--resource", clean_resource]
-        if lease_id is not None:
-            cmd.extend(["--lease-id", lease_id])
-        if force:
-            cmd.append("--force")
-        proc = run_argv(cmd, timeout=clean_timeout, c_locale=True, error_cls=FabricError)
-        if proc.returncode != 0:
-            raise FabricError(
-                f"simlock release failed (exit {proc.returncode}): "
-                f"{sanitize_detail(proc.stderr or proc.stdout)}"
-            )
-        return {
-            "ok": True,
-            "released": True,
-            "resource": clean_resource,
-            "backend_mode": "external",
-            "detail": f"Released external simlock lease for {clean_resource}.",
-        }
-
     leases_dir = _simlock_leases_dir(paths)
     lease_file = leases_dir / f"{clean_resource}.json"
     with _simlock_dir_lock(leases_dir, timeout_seconds=clean_timeout):
         now = datetime.now(UTC)
         existing = _read_lease_file(lease_file, now)
-        if existing is None:
+        if existing is not None:
+            if not force and existing.active:
+                if lease_id is not None and existing.lease_id != lease_id:
+                    raise FabricError(
+                        f"Lease ID mismatch for {clean_resource!r}: held by {existing.lease_id!r}, "
+                        f"not {lease_id!r}",
+                        hint="Pass the matching --lease-id or use --force.",
+                    )
+                if clean_owner is not None and existing.owner != clean_owner:
+                    raise FabricError(
+                        f"Lease owner mismatch for {clean_resource!r}: held by {existing.owner!r}, "
+                        f"not {clean_owner!r}",
+                        hint="Pass the matching --owner or use --force.",
+                    )
             lease_file.unlink(missing_ok=True)
             return {
                 "ok": True,
-                "released": False,
+                "released": True,
                 "resource": clean_resource,
+                "lease_id": existing.lease_id,
+                "owner": existing.owner,
                 "backend_mode": "builtin",
-                "detail": f"No active lease held for {clean_resource}.",
+                "detail": (
+                    f"Released built-in simlock lease {existing.lease_id} for {clean_resource}."
+                ),
             }
-        if not force and existing.active:
-            if lease_id is not None and existing.lease_id != lease_id:
-                raise FabricError(
-                    f"Lease ID mismatch for {clean_resource!r}: held by {existing.lease_id!r}, "
-                    f"not {lease_id!r}",
-                    hint="Pass the matching --lease-id or use --force.",
-                )
-            if clean_owner is not None and existing.owner != clean_owner:
-                raise FabricError(
-                    f"Lease owner mismatch for {clean_resource!r}: held by {existing.owner!r}, "
-                    f"not {clean_owner!r}",
-                    hint="Pass the matching --owner or use --force.",
-                )
         lease_file.unlink(missing_ok=True)
-        return {
-            "ok": True,
-            "released": True,
-            "resource": clean_resource,
-            "lease_id": existing.lease_id,
-            "owner": existing.owner,
-            "backend_mode": "builtin",
-            "detail": f"Released built-in simlock lease {existing.lease_id} for {clean_resource}.",
-        }
+
+    fallback_note: str | None = None
+    simlock_bin = None if prefer_builtin else shutil.which("simlock")
+    if simlock_bin is not None:
+        ext_probe = _probe_external_simlock_cli(simlock_bin, timeout=clean_timeout)
+        if ext_probe.supported:
+            if lease_id is None:
+                raise FabricError(
+                    f"External simlock release requires --lease-id for {clean_resource!r}",
+                    hint=(
+                        "Pass the lease ID returned by 'simbox interop simlock acquire' "
+                        "(or use --builtin for local flock leases)."
+                    ),
+                )
+            cmd = [simlock_bin, "release", lease_id]
+            proc = run_argv(cmd, timeout=clean_timeout, c_locale=True, error_cls=FabricError)
+            if proc.returncode != 0:
+                raise FabricError(
+                    f"simlock release failed (exit {proc.returncode}): "
+                    f"{sanitize_detail(proc.stderr or proc.stdout)}"
+                )
+            return {
+                "ok": True,
+                "released": True,
+                "resource": clean_resource,
+                "lease_id": lease_id,
+                "backend_mode": "external",
+                "detail": f"Released external simlock lease {lease_id} for {clean_resource}.",
+            }
+        fallback_note = ext_probe.warning
+        if fallback_note:
+            logger.warning("%s", fallback_note)
+
+    detail = f"No active lease held for {clean_resource}."
+    if fallback_note:
+        detail = f"{detail} ({fallback_note})"
+    return {
+        "ok": True,
+        "released": False,
+        "resource": clean_resource,
+        "backend_mode": "builtin",
+        "detail": detail,
+    }
 
 
 def list_simlock_leases(
@@ -674,9 +894,9 @@ def list_simlock_leases(
 ) -> tuple[SimlockLease, ...]:
     """List current built-in simlock leases stored under ``SIMBOX_HOME/interop/leases``."""
     leases_dir = _simlock_leases_dir(paths)
-    now = datetime.now(UTC)
     found: list[SimlockLease] = []
     with _simlock_dir_lock(leases_dir):
+        now = datetime.now(UTC)
         for entry in sorted(leases_dir.iterdir(), key=lambda p: p.name):
             if not entry.name.endswith(".json"):
                 continue
@@ -1087,13 +1307,369 @@ def _strip_yaml_comment(line: str) -> str:
     return line
 
 
-def parse_maestro_flow(
+def _split_top_level_yaml_csv(inner: str) -> list[str]:
+    parts: list[str] = []
+    buf: list[str] = []
+    in_single = False
+    in_double = False
+    depth_brace = 0
+    depth_bracket = 0
+    for ch in inner:
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            buf.append(ch)
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+            buf.append(ch)
+        elif not in_single and not in_double:
+            if ch == "{":
+                depth_brace += 1
+                buf.append(ch)
+            elif ch == "}":
+                depth_brace -= 1
+                buf.append(ch)
+            elif ch == "[":
+                depth_bracket += 1
+                buf.append(ch)
+            elif ch == "]":
+                depth_bracket -= 1
+                buf.append(ch)
+            elif ch == "," and depth_brace == 0 and depth_bracket == 0:
+                parts.append("".join(buf).strip())
+                buf = []
+            else:
+                buf.append(ch)
+        else:
+            buf.append(ch)
+    if in_single or in_double or depth_brace != 0 or depth_bracket != 0:
+        raise ValueError("Unbalanced quotes or brackets in inline YAML collection")
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _parse_inline_yaml_value(raw: str, *, depth: int = 0) -> Any:
+    text = raw.strip()
+    if not text:
+        return ""
+    if depth > 8:
+        return text
+    if text.startswith("{") and text.endswith("}"):
+        inner = text[1:-1].strip()
+        if not inner:
+            return {}
+        try:
+            items = _split_top_level_yaml_csv(inner)
+        except ValueError:
+            return text
+        parsed_map: dict[str, Any] = {}
+        for entry in items:
+            colon_idx = entry.find(":")
+            if colon_idx <= 0:
+                return text
+            key = str(_unquote_yaml_scalar(entry[:colon_idx].strip()))
+            if not key or not _YAML_KEY_RE.match(f"{key}:"):
+                return text
+            val_part = entry[colon_idx + 1 :].strip()
+            parsed_map[key] = _parse_inline_yaml_value(val_part, depth=depth + 1)
+        return parsed_map
+    if text.startswith("[") and text.endswith("]"):
+        inner = text[1:-1].strip()
+        if not inner:
+            return []
+        try:
+            items = _split_top_level_yaml_csv(inner)
+        except ValueError:
+            return text
+        return [_parse_inline_yaml_value(item, depth=depth + 1) for item in items]
+    return _unquote_yaml_scalar(text)
+
+
+def _contains_maestro_template_expr(obj: Any, *, depth: int = 0) -> bool:
+    if depth > 16:
+        return True
+    if isinstance(obj, str):
+        return "${" in obj
+    if isinstance(obj, Mapping):
+        return any(
+            _contains_maestro_template_expr(k, depth=depth + 1)
+            or _contains_maestro_template_expr(v, depth=depth + 1)
+            for k, v in obj.items()
+        )
+    if isinstance(obj, Sequence) and not isinstance(obj, (str, bytes, bytearray)):
+        return any(_contains_maestro_template_expr(item, depth=depth + 1) for item in obj)
+    return False
+
+
+def _resolve_contained_subflow_path(
+    raw_ref: str,
+    *,
+    line: int,
+    current_dir: Path | None,
+    root_dir: Path | None,
+) -> tuple[Path, Path]:
+    if not raw_ref or not raw_ref.strip() or raw_ref != raw_ref.strip():
+        raise FabricError(
+            f"Maestro runFlow target at line {line} must be a non-empty relative path",
+            hint="Pass a local relative YAML flow path or --allow-run-script for trusted flows.",
+        )
+    if (
+        "\x00" in raw_ref
+        or has_control_chars(raw_ref)
+        or has_surrogates(raw_ref)
+        or "\\" in raw_ref
+        or raw_ref.startswith(("~", "{", "["))
+        or Path(raw_ref).is_absolute()
+    ):
+        raise FabricError(
+            f"Maestro runFlow target {raw_ref!r} at line {line} is not a verifiable local path",
+            hint="Use a relative path inside the flow directory or pass --allow-run-script.",
+        )
+    if current_dir is None or root_dir is None:
+        raise FabricError(
+            f"Maestro runFlow target {raw_ref!r} at line {line} cannot be verified without "
+            "an on-disk flow directory",
+            hint="Load the flow from disk via load_maestro_flow() or pass --allow-run-script.",
+        )
+    candidate = current_dir
+    for part in Path(raw_ref).parts:
+        if part == ".":
+            continue
+        if part == "..":
+            candidate = candidate.parent
+            if not candidate.is_relative_to(root_dir):
+                raise FabricError(
+                    f"Maestro runFlow target {raw_ref!r} at line {line} escapes flow root",
+                    hint=(
+                        "Keep referenced sub-flows inside the flow directory or pass "
+                        "--allow-run-script for trusted flows."
+                    ),
+                )
+            continue
+        candidate = candidate / part
+        if not os.path.lexists(candidate):
+            raise FabricError(
+                f"Maestro runFlow target {raw_ref!r} at line {line} does not exist: {candidate}",
+                hint=(
+                    "Ensure the referenced sub-flow file exists locally or pass --allow-run-script."
+                ),
+            )
+        if candidate.is_symlink():
+            raise FabricError(
+                f"Maestro runFlow target {raw_ref!r} at line {line} traverses a symlink: "
+                f"{candidate}",
+                hint="Refusing symlinked runFlow targets unless --allow-run-script is set.",
+            )
+    try:
+        resolved = candidate.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise FabricError(
+            f"Failed to resolve Maestro runFlow target {raw_ref!r} at line {line}: {exc}",
+            hint="Ensure the referenced sub-flow exists locally or pass --allow-run-script.",
+        ) from exc
+    if not resolved.is_relative_to(root_dir):
+        raise FabricError(
+            f"Maestro runFlow target {raw_ref!r} at line {line} escapes flow root directory",
+            hint="Keep referenced sub-flows inside the flow directory or pass --allow-run-script.",
+        )
+    if not resolved.is_file():
+        raise FabricError(
+            f"Maestro runFlow target {raw_ref!r} at line {line} is not a regular file: {resolved}",
+            hint="Reference a local YAML flow file or pass --allow-run-script.",
+        )
+    return resolved, root_dir
+
+
+def _verify_subflow_file(
+    subflow_path: Path,
+    *,
+    root_dir: Path,
+    depth: int,
+    visited_files: set[Path],
+) -> None:
+    if subflow_path in visited_files:
+        return
+    if len(visited_files) >= MAX_MAESTRO_RUNFLOW_FILES:
+        raise FabricError(
+            f"Maestro flow exceeds maximum of {MAX_MAESTRO_RUNFLOW_FILES} nested runFlow files",
+            hint="Reduce nested runFlow references or pass --allow-run-script for trusted flows.",
+        )
+    visited_files.add(subflow_path)
+    raw = read_bounded_regular_bytes(subflow_path, MAX_MAESTRO_FLOW_BYTES)
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise FabricError(f"Maestro sub-flow {subflow_path} is not valid UTF-8: {exc}") from exc
+    sub_flow = _parse_maestro_flow_raw(text, path=str(subflow_path), allow_run_script=False)
+    _verify_flow_runflows(
+        sub_flow,
+        current_dir=subflow_path.parent,
+        root_dir=root_dir,
+        depth=depth,
+        visited_files=visited_files,
+    )
+
+
+def _verify_runflow_step(
+    args: Any,
+    *,
+    line: int,
+    current_dir: Path | None,
+    root_dir: Path | None,
+    depth: int,
+    visited_files: set[Path],
+) -> None:
+    if depth > MAX_MAESTRO_RUNFLOW_DEPTH:
+        raise FabricError(
+            f"Maestro runFlow nesting exceeds maximum depth of {MAX_MAESTRO_RUNFLOW_DEPTH} "
+            f"at line {line}",
+            hint="Simplify nested runFlow chains or pass --allow-run-script for trusted flows.",
+        )
+    if _contains_maestro_template_expr(args):
+        raise FabricError(
+            f"Maestro runFlow at line {line} contains dynamic/templated expression (${{...}}), "
+            "which is blocked without --allow-run-script",
+            hint="Pass --allow-run-script only when executing trusted Maestro flows.",
+        )
+    if isinstance(args, str):
+        resolved, resolved_root = _resolve_contained_subflow_path(
+            args, line=line, current_dir=current_dir, root_dir=root_dir
+        )
+        _verify_subflow_file(
+            resolved, root_dir=resolved_root, depth=depth + 1, visited_files=visited_files
+        )
+        return
+    if not isinstance(args, Mapping):
+        raise FabricError(
+            f"Maestro runFlow at line {line} has unverifiable form ({type(args).__name__})",
+            hint="Use a local relative flow file, inline commands, or pass --allow-run-script.",
+        )
+    if "when" in args:
+        raise FabricError(
+            f"Maestro runFlow at line {line} uses conditional 'when' syntax whose executable "
+            "content cannot be statically verified without --allow-run-script",
+            hint="Pass --allow-run-script only when executing trusted Maestro flows.",
+        )
+    has_file = "file" in args
+    has_commands = "commands" in args
+    if (has_file and has_commands) or (not has_file and not has_commands):
+        raise FabricError(
+            f"Maestro runFlow at line {line} has unrecognized or ambiguous structure",
+            hint="Specify either static 'file' or inline 'commands', or pass --allow-run-script.",
+        )
+    allowed_keys = (
+        frozenset({"file", "label", "optional", "env"})
+        if has_file
+        else frozenset({"commands", "label", "optional", "env"})
+    )
+    unknown_keys = sorted(str(k) for k in args if k not in allowed_keys)
+    if unknown_keys:
+        raise FabricError(
+            f"Maestro runFlow at line {line} uses unsupported/unverifiable keys: "
+            f"{', '.join(unknown_keys)}",
+            hint="Pass --allow-run-script only when executing trusted Maestro flows.",
+        )
+    if "optional" in args and not isinstance(args["optional"], bool):
+        raise FabricError(
+            f"Maestro runFlow 'optional' property at line {line} must be a boolean",
+            hint="Pass --allow-run-script only when executing trusted Maestro flows.",
+        )
+    if "label" in args and not isinstance(args["label"], str):
+        raise FabricError(
+            f"Maestro runFlow 'label' property at line {line} must be a string",
+            hint="Pass --allow-run-script only when executing trusted Maestro flows.",
+        )
+    if "env" in args:
+        env_obj = args["env"]
+        if not isinstance(env_obj, Mapping) or any(
+            not isinstance(k, str) or not isinstance(v, (str, int, float, bool))
+            for k, v in env_obj.items()
+        ):
+            raise FabricError(
+                f"Maestro runFlow 'env' at line {line} cannot be statically verified",
+                hint="Pass --allow-run-script only when executing trusted Maestro flows.",
+            )
+    if has_file:
+        raw_file = args["file"]
+        if not isinstance(raw_file, str):
+            raise FabricError(
+                f"Maestro runFlow 'file' at line {line} must be a static string path",
+                hint="Pass --allow-run-script only when executing trusted Maestro flows.",
+            )
+        resolved, resolved_root = _resolve_contained_subflow_path(
+            raw_file, line=line, current_dir=current_dir, root_dir=root_dir
+        )
+        _verify_subflow_file(
+            resolved, root_dir=resolved_root, depth=depth + 1, visited_files=visited_files
+        )
+        return
+    raw_cmds = args["commands"]
+    if not isinstance(raw_cmds, list) or not raw_cmds:
+        raise FabricError(
+            f"Maestro inline runFlow 'commands' at line {line} must be a non-empty command list",
+            hint="Pass --allow-run-script only when executing trusted Maestro flows.",
+        )
+    for entry in raw_cmds:
+        if isinstance(entry, str):
+            sub_cmd: Any = entry
+            sub_args: Any = None
+        elif isinstance(entry, Mapping) and len(entry) == 1:
+            sub_cmd, sub_args = next(iter(entry.items()))
+        else:
+            raise FabricError(
+                f"Maestro inline runFlow command at line {line} has unverifiable syntax",
+                hint="Pass --allow-run-script only when executing trusted Maestro flows.",
+            )
+        if not isinstance(sub_cmd, str) or sub_cmd not in VALID_MAESTRO_COMMANDS:
+            raise FabricError(
+                f"Unsupported command {sub_cmd!r} inside inline runFlow at line {line}",
+                hint="Use supported Maestro commands or pass --allow-run-script.",
+            )
+        if sub_cmd in _MAESTRO_SCRIPT_COMMANDS:
+            raise FabricError(
+                f"Maestro inline runFlow at line {line} uses {sub_cmd!r}, "
+                "which is blocked by default",
+                hint="Pass --allow-run-script only when executing trusted Maestro flows.",
+            )
+        if sub_cmd == "runFlow":
+            _verify_runflow_step(
+                sub_args,
+                line=line,
+                current_dir=current_dir,
+                root_dir=root_dir,
+                depth=depth + 1,
+                visited_files=visited_files,
+            )
+
+
+def _verify_flow_runflows(
+    flow: MaestroFlow,
+    *,
+    current_dir: Path | None,
+    root_dir: Path | None,
+    depth: int = 0,
+    visited_files: set[Path],
+) -> None:
+    for step in flow.steps:
+        if step.command == "runFlow":
+            _verify_runflow_step(
+                step.args,
+                line=step.raw_line,
+                current_dir=current_dir,
+                root_dir=root_dir,
+                depth=depth,
+                visited_files=visited_files,
+            )
+
+
+def _parse_maestro_flow_raw(
     source: str,
     *,
     path: str | None = None,
     allow_run_script: bool = False,
 ) -> MaestroFlow:
-    """Parse and security-validate a Maestro YAML flow using pure stdlib."""
+    """Parse a Maestro YAML flow document without recursively loading external ``runFlow`` files."""
     if not isinstance(source, str):
         raise FabricError(f"Maestro flow source must be a string, got {type(source).__name__}")
     raw_bytes = source.encode("utf-8")
@@ -1143,6 +1719,14 @@ def parse_maestro_flow(
                     tags.extend(str(_unquote_yaml_scalar(t)) for t in inner)
                 else:
                     section = "tags"
+            elif key in ("onFlowStart", "onFlowComplete"):
+                if not allow_run_script:
+                    raise FabricError(
+                        f"Maestro frontmatter hook {key!r} cannot be statically verified without "
+                        "--allow-run-script",
+                        hint="Pass --allow-run-script only when executing trusted Maestro flows.",
+                    )
+                warnings.append(sanitize_warning(f"Ignoring optional Maestro header key {key!r}"))
             else:
                 warnings.append(sanitize_warning(f"Ignoring optional Maestro header key {key!r}"))
         elif section == "env":
@@ -1158,9 +1742,14 @@ def parse_maestro_flow(
     cur_args: Any = None
     cur_line = 0
     cur_indent = 0
+    top_indent: int | None = None
+    cur_nested_key: str | None = None
+    cur_nested_indent: int | None = None
+    cur_nested_item_indent: int | None = None
 
     def _flush_step() -> None:
         nonlocal cur_cmd, cur_args, cur_line
+        nonlocal cur_nested_key, cur_nested_indent, cur_nested_item_indent
         if cur_cmd is None:
             return
         if cur_cmd not in VALID_MAESTRO_COMMANDS:
@@ -1171,9 +1760,9 @@ def parse_maestro_flow(
                     "(launchApp, tapOn, inputText, assertVisible, etc.)."
                 ),
             )
-        if cur_cmd == "runScript" and not allow_run_script:
+        if cur_cmd in _MAESTRO_SCRIPT_COMMANDS and not allow_run_script:
             raise FabricError(
-                f"Maestro flow uses 'runScript' at line {cur_line}, which is blocked by default",
+                f"Maestro flow uses {cur_cmd!r} at line {cur_line}, which is blocked by default",
                 hint="Pass --allow-run-script only when executing trusted Maestro flows.",
             )
         if len(steps) >= MAX_MAESTRO_STEPS:
@@ -1184,6 +1773,9 @@ def parse_maestro_flow(
         cur_cmd = None
         cur_args = None
         cur_line = 0
+        cur_nested_key = None
+        cur_nested_indent = None
+        cur_nested_item_indent = None
 
     for rel_idx, raw_line in enumerate(body_lines):
         lineno = body_start + rel_idx + 1
@@ -1192,7 +1784,11 @@ def parse_maestro_flow(
             continue
         indent = len(clean) - len(clean.lstrip(" "))
         stripped = clean.strip()
-        if stripped.startswith("- "):
+        if top_indent is None:
+            if not stripped.startswith("- "):
+                raise FabricError(f"Unexpected line in Maestro flow at line {lineno}: {stripped!r}")
+            top_indent = indent
+        if stripped.startswith("- ") and indent == top_indent:
             _flush_step()
             item = stripped[2:].strip()
             cur_indent = indent
@@ -1203,19 +1799,97 @@ def parse_maestro_flow(
                     raise FabricError(f"Invalid Maestro step syntax at line {lineno}: {item!r}")
                 cur_cmd = match.group(1)
                 val_text = match.group(2).strip()
-                cur_args = {} if not val_text else _unquote_yaml_scalar(val_text)
+                cur_args = {} if not val_text else _parse_inline_yaml_value(val_text)
             else:
                 cur_cmd = str(_unquote_yaml_scalar(item))
                 cur_args = None
         elif cur_cmd is not None and indent > cur_indent:
-            match = _YAML_KEY_RE.match(stripped)
-            if match is None:
-                raise FabricError(
-                    f"Invalid nested Maestro step property at line {lineno}: {stripped!r}"
-                )
             if not isinstance(cur_args, dict):
                 cur_args = {}
-            cur_args[match.group(1)] = _unquote_yaml_scalar(match.group(2))
+            if (
+                cur_nested_key is not None
+                and cur_nested_indent is not None
+                and indent > cur_nested_indent
+            ):
+                if stripped.startswith("- "):
+                    if cur_args[cur_nested_key] == "":
+                        cur_args[cur_nested_key] = []
+                    if not isinstance(cur_args[cur_nested_key], list):
+                        raise FabricError(
+                            f"Invalid nested Maestro list item at line {lineno}: {stripped!r}"
+                        )
+                    cur_nested_item_indent = indent
+                    sub_item = stripped[2:].strip()
+                    if ":" in sub_item:
+                        sub_match = _YAML_KEY_RE.match(sub_item)
+                        if sub_match is None:
+                            raise FabricError(
+                                f"Invalid nested Maestro step syntax at line {lineno}: {sub_item!r}"
+                            )
+                        sub_val_text = sub_match.group(2).strip()
+                        sub_entry: Any = {
+                            sub_match.group(1): (
+                                {} if not sub_val_text else _parse_inline_yaml_value(sub_val_text)
+                            )
+                        }
+                    else:
+                        sub_entry = _parse_inline_yaml_value(sub_item)
+                    cur_args[cur_nested_key].append(sub_entry)
+                elif (
+                    isinstance(cur_args[cur_nested_key], list)
+                    and cur_args[cur_nested_key]
+                    and cur_nested_item_indent is not None
+                    and indent > cur_nested_item_indent
+                ):
+                    match = _YAML_KEY_RE.match(stripped)
+                    if match is None:
+                        raise FabricError(
+                            f"Invalid nested Maestro step property at line {lineno}: {stripped!r}"
+                        )
+                    last_item = cur_args[cur_nested_key][-1]
+                    if isinstance(last_item, dict) and len(last_item) == 1:
+                        only_key = next(iter(last_item))
+                        if not isinstance(last_item[only_key], dict):
+                            last_item[only_key] = {}
+                        last_item[only_key][match.group(1)] = _parse_inline_yaml_value(
+                            match.group(2)
+                        )
+                    else:
+                        raise FabricError(
+                            f"Invalid nested Maestro step property at line {lineno}: {stripped!r}"
+                        )
+                else:
+                    match = _YAML_KEY_RE.match(stripped)
+                    if match is None:
+                        raise FabricError(
+                            f"Invalid nested Maestro property at line {lineno}: {stripped!r}"
+                        )
+                    if cur_args[cur_nested_key] == "":
+                        cur_args[cur_nested_key] = {}
+                    if not isinstance(cur_args[cur_nested_key], dict):
+                        raise FabricError(
+                            f"Invalid nested Maestro mapping at line {lineno}: {stripped!r}"
+                        )
+                    cur_args[cur_nested_key][match.group(1)] = _parse_inline_yaml_value(
+                        match.group(2)
+                    )
+            else:
+                cur_nested_key = None
+                cur_nested_indent = None
+                cur_nested_item_indent = None
+                match = _YAML_KEY_RE.match(stripped)
+                if match is None:
+                    raise FabricError(
+                        f"Invalid nested Maestro step property at line {lineno}: {stripped!r}"
+                    )
+                prop_key = match.group(1)
+                prop_val = match.group(2).strip()
+                if not prop_val:
+                    cur_args[prop_key] = ""
+                    cur_nested_key = prop_key
+                    cur_nested_indent = indent
+                else:
+                    cur_args[prop_key] = _parse_inline_yaml_value(prop_val)
         else:
             raise FabricError(f"Unexpected line in Maestro flow at line {lineno}: {stripped!r}")
 
@@ -1236,6 +1910,19 @@ def parse_maestro_flow(
     )
 
 
+def parse_maestro_flow(
+    source: str,
+    *,
+    path: str | None = None,
+    allow_run_script: bool = False,
+) -> MaestroFlow:
+    """Parse and security-validate a Maestro YAML flow using pure stdlib."""
+    flow = _parse_maestro_flow_raw(source, path=path, allow_run_script=allow_run_script)
+    if not allow_run_script:
+        _verify_flow_runflows(flow, current_dir=None, root_dir=None, visited_files=set())
+    return flow
+
+
 def load_maestro_flow(
     flow_path: Path | str,
     *,
@@ -1248,7 +1935,17 @@ def load_maestro_flow(
         text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise FabricError(f"Maestro flow {clean_path} is not valid UTF-8: {exc}") from exc
-    return parse_maestro_flow(text, path=str(clean_path), allow_run_script=allow_run_script)
+    flow = _parse_maestro_flow_raw(text, path=str(clean_path), allow_run_script=allow_run_script)
+    if not allow_run_script:
+        resolved_file = clean_path.resolve(strict=True)
+        root_dir = resolved_file.parent
+        _verify_flow_runflows(
+            flow,
+            current_dir=root_dir,
+            root_dir=root_dir,
+            visited_files={resolved_file},
+        )
+    return flow
 
 
 def _tree_contains_text(elements: Any, expected: str) -> bool:
@@ -1278,13 +1975,323 @@ def _tree_contains_text(elements: Any, expected: str) -> bool:
 
 def _extract_step_target_text(args: Any) -> str:
     if isinstance(args, str):
-        return args
+        return args.strip()
     if isinstance(args, Mapping):
-        for key in ("text", "id", "label"):
-            val = args.get(key)
-            if isinstance(val, str) and val.strip():
-                return val.strip()
+        if not args or any(k not in _SUPPORTED_A11Y_SELECTOR_KEYS for k in args):
+            return ""
+        matches = [
+            val.strip()
+            for key in ("text", "id", "label")
+            if key in args and isinstance((val := args[key]), str) and val.strip()
+        ]
+        if len(matches) == 1 and len(matches) == len(args):
+            return matches[0]
     return ""
+
+
+def _validate_native_assertion_selector(command: str, args: Any) -> tuple[str | None, str | None]:
+    if args is None:
+        return None, f"{command} requires a non-empty text, id, or label selector."
+    if isinstance(args, str):
+        cleaned = args.strip()
+        if not cleaned:
+            return None, f"{command} selector must not be empty."
+        return cleaned, None
+    if isinstance(args, Mapping):
+        if not args:
+            return None, f"{command} selector mapping must not be empty."
+        unsupported = sorted(str(k) for k in args if k not in _SUPPORTED_A11Y_SELECTOR_KEYS)
+        if unsupported:
+            return (
+                None,
+                f"Native runner does not support {command} selector keys: "
+                f"{', '.join(unsupported)}; use text/id/label or install Maestro CLI.",
+            )
+        matched: list[str] = []
+        for key in ("text", "id", "label"):
+            if key in args:
+                val = args[key]
+                if not isinstance(val, str) or not val.strip():
+                    return None, f"{command} selector {key!r} must be a non-empty string."
+                matched.append(val.strip())
+        if len(matched) != 1:
+            return (
+                None,
+                f"Native runner supports exactly one of text/id/label in {command} selector.",
+            )
+        return matched[0], None
+    return (
+        None,
+        f"Unsupported {command} selector type {type(args).__name__!r}; expected string or mapping.",
+    )
+
+
+def _extract_maestro_device_id(dev: Mapping[str, Any]) -> str | None:
+    for key in ("udid", "device_id"):
+        val = dev.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
+
+def _resolve_external_maestro_device_id(
+    selected: NodeCapabilityManifest,
+    driver: SimboxDriver,
+    device_name: str,
+) -> str:
+    """Resolve a Maestro-visible simulator/device UDID from the selected local driver."""
+    hint = "Use --native to run on Linux x86sim or ensure the simulator exists on mac-native."
+    if selected.backend in _EXTERNAL_MAESTRO_UNSUPPORTED_BACKENDS:
+        raise FabricError(
+            f"External Maestro CLI cannot target backend {selected.backend.value!r} "
+            f"(no Maestro-visible simulator/device ID for {device_name!r})",
+            hint=hint,
+        )
+    try:
+        devices = driver.list_devices()
+    except (SimboxError, OSError, ValueError) as exc:
+        raise FabricError(
+            f"Failed to resolve Maestro-visible device ID for {device_name!r} on "
+            f"{selected.node_id} ({selected.backend.value}): {exc}",
+            hint=hint,
+        ) from exc
+
+    is_uuid = _UUID_RE.match(device_name) is not None
+    id_matches: list[str] = []
+    name_matches: list[Mapping[str, Any]] = []
+    for dev in devices:
+        if not isinstance(dev, Mapping):
+            continue
+        cand_id = _extract_maestro_device_id(dev)
+        if cand_id is not None and (
+            (is_uuid and cand_id.lower() == device_name.lower()) or cand_id == device_name
+        ):
+            id_matches.append(cand_id)
+        if dev.get("name") == device_name and dev.get("isAvailable") is not False:
+            name_matches.append(dev)
+
+    resolved_id: str | None = None
+    if id_matches:
+        resolved_id = id_matches[0]
+    elif name_matches:
+        unique_ids: list[str] = []
+        for matched_dev in name_matches:
+            cand_id = _extract_maestro_device_id(matched_dev)
+            if cand_id is not None and cand_id not in unique_ids:
+                unique_ids.append(cand_id)
+        if not unique_ids:
+            raise FabricError(
+                f"Simulator/device {device_name!r} on {selected.node_id} "
+                f"({selected.backend.value}) does not expose a Maestro-visible UDID/device_id",
+                hint=hint,
+            )
+        if len(unique_ids) > 1:
+            raise FabricError(
+                f"Ambiguous simulator/device name {device_name!r} on {selected.node_id}: "
+                f"matched multiple device IDs ({', '.join(unique_ids)})",
+                hint="Pass the explicit simulator UDID to --device.",
+            )
+        resolved_id = unique_ids[0]
+    else:
+        raise FabricError(
+            f"Simulator/device {device_name!r} was not found on {selected.node_id} "
+            f"({selected.backend.value}) for external Maestro execution",
+            hint=hint,
+        )
+
+    clean_id = _validate_safe_arg(resolved_id, "device_id", max_len=128)
+    if clean_id.startswith("-"):
+        raise FabricError(f"Resolved Maestro device ID must not start with '-': {clean_id!r}")
+    return clean_id
+
+
+def _normalize_a11y_tree_payload(tree_res: DriverActionResult) -> Any:
+    raw_tree = tree_res.data.get("elements")
+    if raw_tree is None:
+        raw_tree = tree_res.data.get("tree", [])
+    return sanitize_json_data(raw_tree)
+
+
+def _run_native_assertion_step(
+    step: MaestroStep,
+    driver: SimboxDriver,
+    selected: NodeCapabilityManifest,
+    clean_dev: str,
+    clean_timeout: float,
+) -> MaestroRunStepResult:
+    needle, selector_err = _validate_native_assertion_selector(step.command, step.args)
+    if selector_err is not None or needle is None:
+        return MaestroRunStepResult(
+            index=step.index,
+            command=step.command,
+            ok=False,
+            skipped=False,
+            detail=selector_err or f"Invalid selector for {step.command!r}.",
+        )
+    if not isinstance(driver, SweepCapableDriver):
+        return MaestroRunStepResult(
+            index=step.index,
+            command=step.command,
+            ok=False,
+            skipped=False,
+            detail=(
+                f"Backend {selected.backend.value!r} does not support accessibility "
+                f"assertions for {step.command!r}; install Maestro CLI for full support"
+            ),
+        )
+    tree_res = driver.capture_accessibility_tree(clean_dev, timeout=clean_timeout)
+    if (
+        not tree_res.ok
+        or tree_res.data.get("supported") is False
+        or tree_res.data.get("unsupported") is True
+        or tree_res.data.get("parse_failed") is True
+    ):
+        return MaestroRunStepResult(
+            index=step.index,
+            command=step.command,
+            ok=False,
+            skipped=False,
+            detail=sanitize_detail(tree_res.detail or "Failed to read UI tree"),
+        )
+    raw_tree = tree_res.data.get("elements")
+    if raw_tree is None:
+        raw_tree = tree_res.data.get("tree", [])
+    found = _tree_contains_text(raw_tree, needle)
+    passed = found if step.command == "assertVisible" else (not found)
+    return MaestroRunStepResult(
+        index=step.index,
+        command=step.command,
+        ok=passed,
+        skipped=False,
+        detail=(
+            f"{step.command}({needle!r}) passed."
+            if passed
+            else f"{step.command}({needle!r}) failed (found={found})."
+        ),
+    )
+
+
+def _parse_wait_animation_seconds(
+    args: Any, step_timeout: float
+) -> tuple[float | None, str | None]:
+    if args is None or (isinstance(args, Mapping) and not args):
+        default_s = min(
+            DEFAULT_WAIT_ANIMATION_MS / 1000.0,
+            step_timeout,
+            MAX_WAIT_ANIMATION_SECONDS,
+        )
+        return default_s, None
+    if not isinstance(args, Mapping):
+        return None, "waitForAnimationToEnd accepts no arguments or a mapping with 'timeout' (ms)."
+    unknown = sorted(str(k) for k in args if k != "timeout")
+    if unknown:
+        return (
+            None,
+            f"waitForAnimationToEnd does not support keys: {', '.join(unknown)}.",
+        )
+    raw_ms = args["timeout"]
+    if isinstance(raw_ms, bool) or not isinstance(raw_ms, (int, float)):
+        return None, "waitForAnimationToEnd 'timeout' must be a positive number (milliseconds)."
+    try:
+        numeric_ms = float(raw_ms)
+    except OverflowError:
+        return None, "waitForAnimationToEnd 'timeout' is out of range."
+    if not math.isfinite(numeric_ms) or numeric_ms <= 0:
+        return None, "waitForAnimationToEnd 'timeout' must be a finite positive number."
+    return min(numeric_ms / 1000.0, step_timeout, MAX_WAIT_ANIMATION_SECONDS), None
+
+
+def _run_native_wait_for_animation(
+    step: MaestroStep,
+    driver: SimboxDriver,
+    selected: NodeCapabilityManifest,
+    clean_dev: str,
+    clean_timeout: float,
+) -> MaestroRunStepResult:
+    wait_seconds, err = _parse_wait_animation_seconds(step.args, clean_timeout)
+    if err is not None or wait_seconds is None:
+        return MaestroRunStepResult(
+            index=step.index,
+            command=step.command,
+            ok=False,
+            skipped=False,
+            detail=err or "Invalid waitForAnimationToEnd arguments.",
+        )
+    if not isinstance(driver, SweepCapableDriver):
+        return MaestroRunStepResult(
+            index=step.index,
+            command=step.command,
+            ok=False,
+            skipped=True,
+            detail=(
+                f"Backend {selected.backend.value!r} does not support accessibility-tree "
+                "stability polling for 'waitForAnimationToEnd'; "
+                "install Maestro CLI for full support."
+            ),
+        )
+    poll_interval = 0.05
+    deadline = time.monotonic() + wait_seconds
+    prev_tree: Any = None
+    has_prev = False
+    polls = 0
+    while True:
+        remaining = deadline - time.monotonic()
+        if polls > 0 and remaining <= 0:
+            break
+        per_call_timeout = max(0.05, min(clean_timeout, remaining if remaining > 0 else 0.05))
+        tree_res = driver.capture_accessibility_tree(clean_dev, timeout=per_call_timeout)
+        if tree_res.data.get("supported") is False or tree_res.data.get("unsupported") is True:
+            return MaestroRunStepResult(
+                index=step.index,
+                command=step.command,
+                ok=False,
+                skipped=True,
+                detail=sanitize_detail(
+                    tree_res.detail
+                    or (
+                        f"waitForAnimationToEnd requires accessibility-tree stability polling, "
+                        f"which is unsupported on {selected.backend.value!r}; install Maestro CLI."
+                    )
+                ),
+            )
+        if not tree_res.ok or tree_res.data.get("parse_failed") is True:
+            return MaestroRunStepResult(
+                index=step.index,
+                command=step.command,
+                ok=False,
+                skipped=False,
+                detail=sanitize_detail(
+                    tree_res.detail or "Failed to capture accessibility tree during animation wait."
+                ),
+            )
+        cur_tree = _normalize_a11y_tree_payload(tree_res)
+        polls += 1
+        if has_prev and cur_tree == prev_tree:
+            return MaestroRunStepResult(
+                index=step.index,
+                command=step.command,
+                ok=True,
+                skipped=False,
+                detail=f"Accessibility tree stabilized after {polls} poll(s).",
+                data={"polls": polls},
+            )
+        prev_tree = cur_tree
+        has_prev = True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(poll_interval, remaining))
+    return MaestroRunStepResult(
+        index=step.index,
+        command=step.command,
+        ok=False,
+        skipped=False,
+        detail=(
+            f"waitForAnimationToEnd timed out after {wait_seconds:.2f}s ({polls} poll(s)) "
+            "before accessibility tree stabilized."
+        ),
+        data={"polls": polls, "timeout_seconds": round(wait_seconds, 3)},
+    )
 
 
 def run_maestro_flow(
@@ -1351,6 +2358,12 @@ def run_maestro_flow(
     maestro_bin = None if prefer_native else shutil.which("maestro")
     mode = "external" if maestro_bin is not None else "native"
 
+    if maestro_bin is not None and bundle_id is not None and effective_bundle != flow.app_id:
+        raise FabricError(
+            "`--bundle-id` override is not supported when delegating to external `maestro`",
+            hint="Pass --native or update appId in the flow YAML.",
+        )
+
     if dry_run:
         return MaestroRunResult(
             ok=True,
@@ -1375,7 +2388,11 @@ def run_maestro_flow(
                 f"Cannot execute local Maestro CLI against remote mesh node {selected.node_id!r}",
                 hint=("Target a local node or pass --native to run portable steps via the driver."),
             )
-        cmd = [maestro_bin, "test", "--no-ansi", "--device", clean_dev, str(flow_path)]
+        resolved_device_id = _resolve_external_maestro_device_id(selected, driver, clean_dev)
+        flow_arg = flow.path or str(flow_path)
+        if flow_arg.startswith("-"):
+            flow_arg = os.path.abspath(flow_arg)
+        cmd = [maestro_bin, "test", "--no-ansi", "--device", resolved_device_id, flow_arg]
         proc = run_argv(cmd, timeout=clean_timeout, c_locale=True, error_cls=FabricError)
         ok = proc.returncode == 0
         return MaestroRunResult(
@@ -1505,67 +2522,19 @@ def run_maestro_flow(
                 all_ok = False
                 break
         elif step.command in ("assertVisible", "assertNotVisible"):
-            needle = _extract_step_target_text(step.args)
-            if not isinstance(driver, SweepCapableDriver):
-                step_results.append(
-                    MaestroRunStepResult(
-                        index=step.index,
-                        command=step.command,
-                        ok=False,
-                        skipped=False,
-                        detail=(
-                            f"Backend {selected.backend.value!r} does not support accessibility "
-                            f"assertions for {step.command!r}; install Maestro CLI for full support"
-                        ),
-                    )
-                )
-                all_ok = False
-                break
-            tree_res = driver.capture_accessibility_tree(clean_dev, timeout=clean_timeout)
-            if not tree_res.ok or tree_res.data.get("parse_failed") is True:
-                step_results.append(
-                    MaestroRunStepResult(
-                        index=step.index,
-                        command=step.command,
-                        ok=False,
-                        skipped=False,
-                        detail=sanitize_detail(tree_res.detail or "Failed to read UI tree"),
-                    )
-                )
-                all_ok = False
-                break
-            raw_tree = tree_res.data.get("elements")
-            if raw_tree is None:
-                raw_tree = tree_res.data.get("tree", [])
-            found = _tree_contains_text(raw_tree, needle)
-            passed = found if step.command == "assertVisible" else (not found)
-            step_results.append(
-                MaestroRunStepResult(
-                    index=step.index,
-                    command=step.command,
-                    ok=passed,
-                    skipped=False,
-                    detail=(
-                        f"{step.command}({needle!r}) passed."
-                        if passed
-                        else f"{step.command}({needle!r}) failed (found={found})."
-                    ),
-                )
-            )
-            if not passed:
+            step_res = _run_native_assertion_step(step, driver, selected, clean_dev, clean_timeout)
+            step_results.append(step_res)
+            if not step_res.ok:
                 all_ok = False
                 break
         elif step.command == "waitForAnimationToEnd":
-            time.sleep(0.05)
-            step_results.append(
-                MaestroRunStepResult(
-                    index=step.index,
-                    command=step.command,
-                    ok=True,
-                    skipped=False,
-                    detail="Completed animation settle wait.",
-                )
+            step_res = _run_native_wait_for_animation(
+                step, driver, selected, clean_dev, clean_timeout
             )
+            step_results.append(step_res)
+            if not step_res.ok:
+                all_ok = False
+                break
         else:
             step_results.append(
                 MaestroRunStepResult(
@@ -1882,7 +2851,8 @@ def run_xtool_command(
     validate_executor_binding(selected, executor_map.get(selected.node_id), step=step)
     applied_rule = router.effective_policy_rule(step)
 
-    xtool_bin = shutil.which("xtool")
+    raw_xtool_bin = shutil.which("xtool")
+    xtool_bin = os.path.abspath(raw_xtool_bin) if raw_xtool_bin is not None else None
     argv = (xtool_bin or "xtool", subcommand, *clean_extra)
     if dry_run:
         return XtoolRunResult(

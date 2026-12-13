@@ -65,14 +65,24 @@ class _FakeSweepDriver:
         unsupported_axes: tuple[str, ...] = (),
         a11y_supported: bool = True,
         a11y_elements: list[dict[str, Any]] | None = None,
+        a11y_extra_data: dict[str, Any] | None = None,
         screenshot_by_appearance: dict[str, bytes] | None = None,
+        screenshot_extra_data: dict[str, Any] | None = None,
         memory_mb: float | None = None,
         launch_delay_s: float = 0.0,
+        stop_ok: bool = True,
+        stop_detail: str = "",
+        supported_runtimes: tuple[str, ...] = (),
     ) -> None:
         self.node_id = node_id
         self.already_booted = already_booted
         self.unsupported_axes = unsupported_axes
         self.a11y_supported = a11y_supported
+        self.a11y_extra_data = dict(a11y_extra_data or {})
+        self.screenshot_extra_data = dict(screenshot_extra_data or {})
+        self.stop_ok = stop_ok
+        self.stop_detail = stop_detail
+        self.supported_runtimes = supported_runtimes
         self.a11y_elements = (
             a11y_elements
             if a11y_elements is not None
@@ -107,6 +117,7 @@ class _FakeSweepDriver:
             cpu_cores=8,
             memory_gb=16.0,
             supported_platforms=("ios",),
+            supported_runtimes=self.supported_runtimes,
             supported_steps=(StepKind.SWEEP, StepKind.DEV_RUN, StepKind.TEST),
             labels=("local",),
         )
@@ -156,11 +167,12 @@ class _FakeSweepDriver:
     def stop_device(self, name: str) -> DriverActionResult:
         self.calls.append(("stop", name))
         return DriverActionResult(
-            ok=True,
+            ok=self.stop_ok,
             action="stop_device",
             node_id=self.node_id,
             backend=self.backend,
             device=name,
+            detail=self.stop_detail,
         )
 
     def install_app(
@@ -206,7 +218,12 @@ class _FakeSweepDriver:
         )
         output_path.write_bytes(payload)
         return DriverActionResult(
-            ok=True, action="screenshot", node_id=self.node_id, backend=self.backend, device=name
+            ok=True,
+            action="screenshot",
+            node_id=self.node_id,
+            backend=self.backend,
+            device=name,
+            data=dict(self.screenshot_extra_data),
         )
 
     def configure_ui(
@@ -255,13 +272,15 @@ class _FakeSweepDriver:
                 detail="Accessibility capture unsupported on stub backend.",
                 data={"supported": False},
             )
+        a11y_payload: dict[str, Any] = {"supported": True, "elements": list(self.a11y_elements)}
+        a11y_payload.update(self.a11y_extra_data)
         return DriverActionResult(
             ok=True,
             action="capture_accessibility_tree",
             node_id=self.node_id,
             backend=self.backend,
             device=name,
-            data={"supported": True, "elements": list(self.a11y_elements)},
+            data=a11y_payload,
         )
 
 
@@ -434,7 +453,7 @@ def test_run_visual_sweep_baseline_update_regression_diff_and_simtrace(tmp_path:
     )
     up_report = run_visual_sweep(paths, update_plan, executors={manifest.node_id: (manifest, drv)})
     assert up_report.ok is True
-    assert up_report.baselines_updated == 2
+    assert up_report.baselines_updated == 4
     assert any(call[0] == "stop" for call in drv.calls)
 
     # 2. Verify matching pass without stopping an already-booted device
@@ -610,6 +629,8 @@ def test_cli_sweep_dry_run_json(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setenv("SIMBOX_HOME", str(tmp_path / "simbox-home"))
+    monkeypatch.delenv("SIMBOX_CONSOLE_URL", raising=False)
+    monkeypatch.setattr("simbox.fabric.discover_project_spec", lambda *a, **kw: None)
     drv = _FakeSweepDriver()
     manifest = drv.probe_capabilities()
     monkeypatch.setattr(
@@ -819,6 +840,7 @@ def test_cli_sweep_spec_override_precedence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setenv("SIMBOX_HOME", str(tmp_path / "simbox-home"))
+    monkeypatch.delenv("SIMBOX_CONSOLE_URL", raising=False)
     spec_file = tmp_path / "simbox.toml"
     spec_file.write_text(render_default_simbox_toml(include_duo=False), encoding="utf-8")
 
@@ -862,3 +884,586 @@ def test_cli_sweep_spec_override_precedence(
     assert p.max_diff_ratio == 0.0
     assert p.launch_budget_ms == 100
     assert p.memory_budget_mb == 256
+
+
+def test_a11y_non_interactive_node_cannot_satisfy_interactive_baseline() -> None:
+    baseline = [
+        {
+            "role": "AXButton",
+            "label": "Checkout",
+            "identifier": "btn-checkout",
+            "frame": {"x": 10, "y": 10, "width": 100, "height": 48},
+        },
+        {
+            "role": "AXButton",
+            "identifier": "btn-pay",
+            "label": "Pay Now",
+            "frame": {"x": 10, "y": 70, "width": 100, "height": 48},
+        },
+    ]
+    current = [
+        # Same role + label, but explicitly non-interactive!
+        {
+            "role": "AXButton",
+            "label": "Checkout",
+            "identifier": "btn-checkout",
+            "interactive": False,
+            "frame": {"x": 10, "y": 10, "width": 100, "height": 48},
+        },
+        # Still interactive -> satisfied
+        {
+            "role": "AXButton",
+            "label": "Pay Now",
+            "identifier": "btn-pay",
+            "interactive": True,
+            "frame": {"x": 10, "y": 70, "width": 100, "height": 48},
+        },
+    ]
+    report = audit_accessibility_tree(current, baseline_elements=baseline)
+    assert report.passed is False
+    assert report.missing_baseline_labels == ("button:Checkout",)
+    assert any(
+        v.kind == "missing_baseline_element" and v.label == "button:Checkout"
+        for v in report.violations
+    )
+
+
+def test_sweep_unrequested_ui_axes_omitted_vs_explicit_light_appearance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("SIMBOX_HOME", str(tmp_path / "simbox-home"))
+    monkeypatch.delenv("SIMBOX_CONSOLE_URL", raising=False)
+    monkeypatch.setattr("simbox.fabric.discover_project_spec", lambda *a, **kw: None)
+
+    class _X86LikeSweepDriver(_FakeSweepDriver):
+        """Mirrors LinuxX86SimDriver.configure_ui: supports posture, rejects other axes."""
+
+        def configure_ui(
+            self,
+            name: str,
+            *,
+            posture: str | None = None,
+            appearance: str | None = None,
+            dynamic_type: str | None = None,
+            locale: str | None = None,
+            timeout: float = 60.0,
+        ) -> DriverActionResult:
+            self.calls.append(("configure_ui", (name, posture, appearance, dynamic_type, locale)))
+            applied: dict[str, str] = {}
+            unsupported: dict[str, str] = {}
+            if posture is not None:
+                self.current_posture = posture
+                applied["posture"] = posture
+            if appearance is not None:
+                unsupported["appearance"] = f"x86sim does not support appearance={appearance!r}"
+            if dynamic_type is not None:
+                unsupported["dynamic_type"] = (
+                    f"x86sim does not support dynamic_type={dynamic_type!r}"
+                )
+            if locale is not None:
+                unsupported["locale"] = f"x86sim does not support locale={locale!r}"
+            return DriverActionResult(
+                ok=True,
+                action="configure-ui",
+                node_id=self.node_id,
+                backend=self.backend,
+                device=name,
+                data={"applied": applied, "unsupported_axes": unsupported},
+            )
+
+    # 1. Axis-free CLI sweep skips configure_ui entirely and publishes baselines cleanly
+    drv_clean = _X86LikeSweepDriver()
+    manifest = drv_clean.probe_capabilities()
+    monkeypatch.setattr(
+        "simbox.fabric.sweep.discover_fabric_executors",
+        lambda paths, **kw: ({manifest.node_id: drv_clean}, [manifest]),
+    )
+    base_dir_ok = tmp_path / "axis-free-baselines"
+    rc_ok = cli_main(
+        [
+            "sweep",
+            "--device",
+            "duo",
+            "--bundle-id",
+            "com.example.demo",
+            "--baselines-dir",
+            str(base_dir_ok),
+            "--update-baselines",
+            "--json",
+        ]
+    )
+    assert rc_ok == 0
+    ok_payload = json.loads(capsys.readouterr().out)
+    assert ok_payload["ok"] is True
+    assert ok_payload["baselines_updated"] == 1
+    assert not any(c[0] == "configure_ui" for c in drv_clean.calls)
+
+    # 2. Explicit --appearance light sends appearance="light" and trips degraded-baseline guard
+    drv_explicit = _X86LikeSweepDriver()
+    monkeypatch.setattr(
+        "simbox.fabric.sweep.discover_fabric_executors",
+        lambda paths, **kw: ({manifest.node_id: drv_explicit}, [manifest]),
+    )
+    base_dir_blocked = tmp_path / "explicit-light-baselines"
+    rc_blocked = cli_main(
+        [
+            "sweep",
+            "--device",
+            "duo",
+            "--appearance",
+            "light",
+            "--bundle-id",
+            "com.example.demo",
+            "--baselines-dir",
+            str(base_dir_blocked),
+            "--update-baselines",
+            "--json",
+        ]
+    )
+    assert rc_blocked == 1
+    blocked_payload = json.loads(capsys.readouterr().out)
+    assert blocked_payload["ok"] is False
+    assert blocked_payload["cells"][0]["status"] == "axis_unsupported"
+    assert blocked_payload["baselines_updated"] == 0
+    assert not base_dir_blocked.exists()
+    ui_calls = [c[1] for c in drv_explicit.calls if c[0] == "configure_ui"]
+    assert ui_calls == [("duo", None, "light", None, None)]
+
+    # 3. Posture-only sweep sends only posture (not appearance/dynamic_type/locale) and passes
+    drv_posture = _X86LikeSweepDriver()
+    paths = SimboxPaths(home=tmp_path / "simbox-home")
+    posture_base = tmp_path / "posture-baselines"
+    posture_plan = SweepPlan(
+        name="fold-only",
+        bundle_id="com.example.demo",
+        devices=("duo",),
+        postures=("folded",),
+        baselines_dir=posture_base,
+        update_baselines=True,
+    )
+    posture_rep = run_visual_sweep(
+        paths, posture_plan, executors={manifest.node_id: (manifest, drv_posture)}
+    )
+    assert posture_rep.ok is True
+    assert posture_rep.baselines_updated == 1
+    assert [c[1] for c in drv_posture.calls if c[0] == "configure_ui"] == [
+        ("duo", "folded", None, None, None)
+    ]
+
+
+def test_sweep_defers_baseline_writes_until_all_cell_checks_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = SimboxPaths(home=tmp_path / "simbox-home")
+    baselines_dir = tmp_path / "baselines"
+    a11y_baselines_dir = tmp_path / "a11y-baselines"
+    baselines_dir.mkdir()
+    a11y_baselines_dir.mkdir()
+
+    cell_id = "duo__default__light__L__en_US"
+    vis_file = baselines_dir / f"{cell_id}.png"
+    a11y_file = a11y_baselines_dir / f"{cell_id}.a11y.json"
+    original_png = _solid_png(120, 120, (10, 20, 30, 255))
+    original_a11y = json.dumps({"elements": [{"role": "AXButton", "label": "Sentinel"}]})
+    vis_file.write_bytes(original_png)
+    a11y_file.write_text(original_a11y, encoding="utf-8")
+
+    # 1. Failing launch budget leaves BOTH visual PNG and a11y JSON untouched
+    clock = {"now": 100.0}
+
+    class _SlowLaunchDriver(_FakeSweepDriver):
+        def launch_app(
+            self,
+            name: str,
+            bundle_id: str,
+            *,
+            args: Sequence[str] = (),
+            timeout: float = 60.0,
+        ) -> DriverActionResult:
+            clock["now"] += 0.5  # Deterministic 500 ms launch latency
+            return super().launch_app(name, bundle_id, args=args, timeout=timeout)
+
+    drv_slow = _SlowLaunchDriver(
+        screenshot_by_appearance={"light": _solid_png(120, 120, (250, 250, 250, 255))}
+    )
+    manifest = drv_slow.probe_capabilities()
+    monkeypatch.setattr("simbox.fabric.sweep.time.monotonic", lambda: clock["now"])
+    launch_plan = SweepPlan(
+        name="launch-fail",
+        bundle_id="com.example.demo",
+        devices=("duo",),
+        baselines_dir=baselines_dir,
+        a11y_baselines_dir=a11y_baselines_dir,
+        update_baselines=True,
+        launch_budget_ms=100,
+    )
+    launch_rep = run_visual_sweep(
+        paths, launch_plan, executors={manifest.node_id: (manifest, drv_slow)}
+    )
+    assert launch_rep.ok is False
+    assert launch_rep.cells[0].status == "budget_exceeded"
+    assert launch_rep.baselines_updated == 0
+    assert vis_file.read_bytes() == original_png
+    assert a11y_file.read_text(encoding="utf-8") == original_a11y
+
+    # Restore real monotonic for remaining checks
+    monkeypatch.undo()
+
+    # 2. Failing memory budget leaves BOTH visual PNG and a11y JSON untouched
+    drv_mem = _FakeSweepDriver(
+        memory_mb=900.0,
+        screenshot_by_appearance={"light": _solid_png(120, 120, (250, 250, 250, 255))},
+    )
+    mem_plan = SweepPlan(
+        name="mem-fail",
+        bundle_id="com.example.demo",
+        devices=("duo",),
+        baselines_dir=baselines_dir,
+        a11y_baselines_dir=a11y_baselines_dir,
+        update_baselines=True,
+        memory_budget_mb=256,
+    )
+    mem_rep = run_visual_sweep(paths, mem_plan, executors={manifest.node_id: (manifest, drv_mem)})
+    assert mem_rep.ok is False
+    assert mem_rep.cells[0].status == "budget_exceeded"
+    assert mem_rep.baselines_updated == 0
+    assert vis_file.read_bytes() == original_png
+    assert a11y_file.read_text(encoding="utf-8") == original_a11y
+
+    # 3. Failing a11y audit leaves BOTH visual PNG and a11y JSON untouched
+    drv_bad_a11y = _FakeSweepDriver(
+        a11y_elements=[
+            {"role": "AXButton", "frame": {"x": 10, "y": 10, "width": 50, "height": 50}},
+        ],
+        screenshot_by_appearance={"light": _solid_png(120, 120, (250, 250, 250, 255))},
+    )
+    a11y_plan = SweepPlan(
+        name="a11y-fail",
+        bundle_id="com.example.demo",
+        devices=("duo",),
+        baselines_dir=baselines_dir,
+        a11y_baselines_dir=a11y_baselines_dir,
+        update_baselines=True,
+    )
+    a11y_rep = run_visual_sweep(
+        paths, a11y_plan, executors={manifest.node_id: (manifest, drv_bad_a11y)}
+    )
+    assert a11y_rep.ok is False
+    assert a11y_rep.cells[0].status == "a11y_regression"
+    assert a11y_rep.baselines_updated == 0
+    assert vis_file.read_bytes() == original_png
+    assert a11y_file.read_text(encoding="utf-8") == original_a11y
+
+
+def test_sweep_a11y_unsupported_fails_closed_with_a11y_baselines_dir(tmp_path: Path) -> None:
+    paths = SimboxPaths(home=tmp_path / "simbox-home")
+    drv = _FakeSweepDriver(a11y_supported=False)
+    manifest = drv.probe_capabilities()
+
+    # 1. Optional --a11y without --a11y-baselines-dir stays warning-only (when not strict)
+    opt_plan = SweepPlan(
+        name="opt-a11y",
+        bundle_id="com.example.demo",
+        devices=("duo",),
+        audit_accessibility=True,
+    )
+    opt_rep = run_visual_sweep(paths, opt_plan, executors={manifest.node_id: (manifest, drv)})
+    assert opt_rep.ok is True
+    assert opt_rep.cells[0].a11y_report is not None
+    assert opt_rep.cells[0].a11y_report.supported is False
+    assert opt_rep.cells[0].a11y_report.passed is True
+    assert len(opt_rep.cells[0].warnings) >= 1
+
+    # 2. Explicit --a11y-baselines-dir + --update-baselines MUST fail closed even without strict
+    a11y_dir = tmp_path / "a11y-base"
+    upd_plan = SweepPlan(
+        name="a11y-upd",
+        bundle_id="com.example.demo",
+        devices=("duo",),
+        a11y_baselines_dir=a11y_dir,
+        update_baselines=True,
+        strict_axes=False,
+    )
+    upd_rep = run_visual_sweep(paths, upd_plan, executors={manifest.node_id: (manifest, drv)})
+    assert upd_rep.ok is False
+    assert upd_rep.cells[0].status == "a11y_regression"
+    assert upd_rep.cells[0].a11y_report is not None
+    assert upd_rep.cells[0].a11y_report.supported is False
+    assert upd_rep.cells[0].a11y_report.passed is False
+    assert upd_rep.baselines_updated == 0
+    assert not a11y_dir.exists()
+
+    # 3. Explicit --a11y-baselines-dir in verify mode MUST also fail closed
+    chk_plan = SweepPlan(
+        name="a11y-chk",
+        bundle_id="com.example.demo",
+        devices=("duo",),
+        a11y_baselines_dir=a11y_dir,
+        strict_axes=False,
+    )
+    chk_rep = run_visual_sweep(paths, chk_plan, executors={manifest.node_id: (manifest, drv)})
+    assert chk_rep.ok is False
+    assert chk_rep.cells[0].status == "a11y_regression"
+
+
+def test_sweep_isolates_per_cell_errors_and_still_writes_simtrace(tmp_path: Path) -> None:
+    paths = SimboxPaths(home=tmp_path / "simbox-home")
+    a11y_dir = tmp_path / "a11y-baselines"
+    a11y_dir.mkdir()
+    trace_out = tmp_path / "isolated.simtrace"
+
+    # Cell 1 has corrupt JSON; cell 2 has a valid baseline matching _FakeSweepDriver
+    (a11y_dir / "duo__default__light__L__en_US.a11y.json").write_text(
+        "{not valid json", encoding="utf-8"
+    )
+    (a11y_dir / "duo__default__dark__L__en_US.a11y.json").write_text(
+        json.dumps({"elements": [{"role": "AXButton", "label": "Continue"}]}),
+        encoding="utf-8",
+    )
+
+    drv = _FakeSweepDriver()
+    manifest = drv.probe_capabilities()
+    plan = SweepPlan(
+        name="isolate",
+        bundle_id="com.example.demo",
+        devices=("duo",),
+        appearances=("light", "dark"),
+        a11y_baselines_dir=a11y_dir,
+        trace_out=trace_out,
+    )
+    report = run_visual_sweep(paths, plan, executors={manifest.node_id: (manifest, drv)})
+    assert report.ok is False
+    assert report.total_cells == 2
+    assert report.failed_cells == 1
+    assert report.passed_cells == 1
+    assert report.cells[0].ok is False
+    assert report.cells[0].status == "failed"
+    assert "invalid json" in report.cells[0].detail.lower()
+    assert report.cells[1].ok is True
+    assert report.cells[1].status == "passed"
+    assert report.trace_path == str(trace_out)
+    assert report.trace_error is None
+    bundle = load_simtrace(trace_out)
+    assert len(bundle.runs) == 2
+
+
+def test_expand_sweep_matrix_deterministic_non_colliding_cell_ids() -> None:
+    cells_ab = expand_sweep_matrix(SweepPlan(devices=("duo", "duo-")))
+    cells_ba = expand_sweep_matrix(SweepPlan(devices=("duo-", "duo")))
+    cells_only_b = expand_sweep_matrix(SweepPlan(devices=("duo-",)))
+
+    ids_ab = {c.device: c.cell_id for c in cells_ab}
+    ids_ba = {c.device: c.cell_id for c in cells_ba}
+    ids_only_b = {c.device: c.cell_id for c in cells_only_b}
+
+    assert ids_ab["duo"] != ids_ab["duo-"]
+    assert ids_ab == ids_ba
+    assert ids_only_b["duo-"] == ids_ab["duo-"]
+    assert ids_ab["duo"] == "duo__default__light__L__en_US"
+    assert ids_ab["duo-"] == "duo-__default__light__L__en_US"
+
+    # Case-colliding device names fail closed instead of assigning order-dependent -2 suffixes
+    with pytest.raises(FabricError, match="colliding cell_id"):
+        expand_sweep_matrix(SweepPlan(devices=("duo", "Duo")))
+
+
+def test_cli_sweep_named_spec_preserves_explicit_selectors_for_undeclared_device(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("SIMBOX_HOME", str(tmp_path / "simbox-home"))
+    monkeypatch.delenv("SIMBOX_CONSOLE_URL", raising=False)
+    spec_file = tmp_path / "simbox.toml"
+    spec_file.write_text(render_default_simbox_toml(include_duo=True), encoding="utf-8")
+
+    captured_plans: list[SweepPlan] = []
+    drv = _FakeSweepDriver(supported_runtimes=("iOS 27.2 (24B8117)",))
+    manifest = drv.probe_capabilities()
+
+    def _spy_run(paths: SimboxPaths, plan: SweepPlan, **kw: Any) -> Any:
+        captured_plans.append(plan)
+        return run_visual_sweep(paths, plan, executors={manifest.node_id: (manifest, drv)}, **kw)
+
+    monkeypatch.setattr("simbox.fabric.sweep.run_visual_sweep", _spy_run)
+    rc = cli_main(
+        [
+            "sweep",
+            "--spec",
+            str(spec_file),
+            "--name",
+            "pr-visual",
+            "--device",
+            "scratch",
+            "--runtime",
+            "27.2",
+            "--platform",
+            "ios",
+            "--preset",
+            "iphone18",
+            "--dry-run",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert len(captured_plans) == 1
+    plan = captured_plans[0]
+    assert plan.devices == ("scratch",)
+    assert plan.platform == "ios"
+    assert plan.preset == "iphone18"
+    assert plan.runtime == "27.2"
+    first_cell = payload["cells"][0]["cell"]
+    assert first_cell["device"] == "scratch"
+    assert first_cell["platform"] == "ios"
+    assert first_cell["preset"] == "iphone18"
+    assert first_cell["runtime"] == "27.2"
+
+
+def test_sweep_baselines_updated_counts_individual_files_written(tmp_path: Path) -> None:
+    paths = SimboxPaths(home=tmp_path / "simbox-home")
+    drv = _FakeSweepDriver()
+    manifest = drv.probe_capabilities()
+
+    # Single cell updating both visual PNG and a11y JSON -> baselines_updated == 2
+    both_plan = SweepPlan(
+        name="both-files",
+        bundle_id="com.example.demo",
+        devices=("duo",),
+        baselines_dir=tmp_path / "vis",
+        a11y_baselines_dir=tmp_path / "a11y",
+        update_baselines=True,
+    )
+    both_rep = run_visual_sweep(paths, both_plan, executors={manifest.node_id: (manifest, drv)})
+    assert both_rep.ok is True
+    assert both_rep.baselines_updated == 2
+    assert both_rep.cells[0].visual_baseline_written is True
+    assert both_rep.cells[0].a11y_baseline_written is True
+
+    # Single cell updating only visual PNG -> baselines_updated == 1
+    vis_only_plan = SweepPlan(
+        name="vis-only",
+        bundle_id="com.example.demo",
+        devices=("duo",),
+        baselines_dir=tmp_path / "vis-only",
+        update_baselines=True,
+    )
+    vis_rep = run_visual_sweep(paths, vis_only_plan, executors={manifest.node_id: (manifest, drv)})
+    assert vis_rep.ok is True
+    assert vis_rep.baselines_updated == 1
+    assert vis_rep.cells[0].visual_baseline_written is True
+    assert vis_rep.cells[0].a11y_baseline_written is False
+
+
+def test_a11y_tree_truncation_boundary_10000_vs_10001(tmp_path: Path) -> None:
+    exact_10k = [{"role": "AXStaticText", "label": f"t-{i}"} for i in range(10_000)]
+    rep_10k = audit_accessibility_tree(exact_10k)
+    assert rep_10k.passed is True
+    assert rep_10k.element_count == 10_000
+    assert not any(v.kind == "a11y_tree_truncated" for v in rep_10k.violations)
+
+    over_10k = [*exact_10k, {"role": "AXStaticText", "label": "t-10000"}]
+    rep_over = audit_accessibility_tree(over_10k)
+    assert rep_over.passed is False
+    assert rep_over.element_count == 10_000
+    assert any(v.kind == "a11y_tree_truncated" for v in rep_over.violations)
+
+    # Update mode refuses to publish truncated baselines (neither visual PNG nor a11y JSON)
+    paths = SimboxPaths(home=tmp_path / "simbox-home")
+    vis_dir = tmp_path / "vis-trunc"
+    a11y_dir = tmp_path / "a11y-trunc"
+    drv = _FakeSweepDriver(a11y_elements=over_10k)
+    manifest = drv.probe_capabilities()
+    plan = SweepPlan(
+        name="trunc-update",
+        bundle_id="com.example.demo",
+        devices=("duo",),
+        baselines_dir=vis_dir,
+        a11y_baselines_dir=a11y_dir,
+        update_baselines=True,
+    )
+    rep = run_visual_sweep(paths, plan, executors={manifest.node_id: (manifest, drv)})
+    assert rep.ok is False
+    assert rep.cells[0].status == "a11y_regression"
+    assert rep.baselines_updated == 0
+    assert not vis_dir.exists()
+    assert not a11y_dir.exists()
+
+
+def test_sweep_a11y_viewport_clipping_respects_pixel_scale(tmp_path: Path) -> None:
+    paths = SimboxPaths(home=tmp_path / "simbox-home")
+    # 3x Retina width (1170 px -> 390 pt viewport width); element at x=400 pt is clipped!
+    retina_png = _solid_png(1170, 300, (240, 240, 240, 255))
+    clipped_elements = [
+        {
+            "role": "AXButton",
+            "label": "OffscreenRight",
+            "identifier": "btn-off",
+            "frame": {"x": 400, "y": 10, "width": 60, "height": 48},
+        }
+    ]
+    drv_scaled = _FakeSweepDriver(
+        a11y_elements=clipped_elements,
+        a11y_extra_data={"scale": 3.0},
+        screenshot_by_appearance={"light": retina_png},
+    )
+    manifest = drv_scaled.probe_capabilities()
+    plan = SweepPlan(
+        name="scale-clip",
+        bundle_id="com.example.demo",
+        devices=("duo",),
+        audit_accessibility=True,
+    )
+    rep = run_visual_sweep(paths, plan, executors={manifest.node_id: (manifest, drv_scaled)})
+    assert rep.ok is False
+    assert rep.cells[0].status == "a11y_regression"
+    assert rep.cells[0].a11y_report is not None
+    assert any(v.kind == "zero_or_clipped_frame" for v in rep.cells[0].a11y_report.violations)
+
+    # Explicit viewport_points also enforces clipping in point space
+    drv_vp = _FakeSweepDriver(
+        a11y_elements=clipped_elements,
+        a11y_extra_data={"viewport_points": {"width": 390.0, "height": 844.0}},
+        screenshot_by_appearance={"light": _solid_png(120, 120, (240, 240, 240, 255))},
+    )
+    rep_vp = run_visual_sweep(paths, plan, executors={manifest.node_id: (manifest, drv_vp)})
+    assert rep_vp.ok is False
+    assert rep_vp.cells[0].a11y_report is not None
+    assert any(v.kind == "zero_or_clipped_frame" for v in rep_vp.cells[0].a11y_report.violations)
+
+    # When scale/viewport_points is unknown and PNG doesn't match preset resolution,
+    # point frames are NOT compared against raw unscaled pixels
+    drv_unknown_scale = _FakeSweepDriver(
+        a11y_elements=clipped_elements,
+        screenshot_by_appearance={"light": _solid_png(120, 120, (240, 240, 240, 255))},
+    )
+    rep_unknown = run_visual_sweep(
+        paths, plan, executors={manifest.node_id: (manifest, drv_unknown_scale)}
+    )
+    assert rep_unknown.ok is True
+
+
+def test_cli_sweep_rejects_kvm_backend_and_prints_cleanup_warnings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("SIMBOX_HOME", str(tmp_path / "simbox-home"))
+    monkeypatch.delenv("SIMBOX_CONSOLE_URL", raising=False)
+    monkeypatch.setattr("simbox.fabric.discover_project_spec", lambda *a, **kw: None)
+
+    # 1. --backend linux-kvm-vm is rejected by argparse choices
+    with pytest.raises(SystemExit) as exc_info:
+        cli_main(["sweep", "--backend", "linux-kvm-vm", "--dry-run"])
+    assert exc_info.value.code == 2
+    err_text = capsys.readouterr().err
+    assert "linux-kvm-vm" in err_text
+
+    # 2. Text output surfaces report.cleanup_warnings after cell results
+    drv = _FakeSweepDriver(stop_ok=False, stop_detail="simulator refused shutdown")
+    manifest = drv.probe_capabilities()
+    monkeypatch.setattr(
+        "simbox.fabric.sweep.discover_fabric_executors",
+        lambda paths, **kw: ({manifest.node_id: drv}, [manifest]),
+    )
+    rc = cli_main(["sweep", "--device", "duo", "--bundle-id", "com.example.demo"])
+    assert rc == 0
+    out_text = capsys.readouterr().out
+    assert "cleanup_warning:" in out_text
+    assert "simulator refused shutdown" in out_text

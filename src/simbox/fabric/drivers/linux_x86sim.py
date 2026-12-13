@@ -28,7 +28,6 @@ from simbox.fabric.models import (
 )
 from simbox.fabric.protocol import (
     copy_contained_regular_files,
-    decode_plist_defaults,
     encode_plist_defaults,
     host_cpu_cores,
     host_memory_gb,
@@ -40,6 +39,7 @@ from simbox.fabric.protocol import (
     sanitize_json_data,
     sanitize_single_line,
     sanitize_warning,
+    serialize_plist_defaults,
     utc_now_iso,
     validate_driver_bundle_id,
     validate_driver_device_name,
@@ -1818,7 +1818,14 @@ class LinuxX86SimDriver:
 
     def _resolve_x86sim_app_container(self, device_name: str, bundle_id: str) -> Path:
         data_root = x86sim_data_dir(self._effective_env_overrides())
-        dev_root = data_root / "devices" / device_name
+        devices_root = data_root / "devices"
+        if os.path.lexists(devices_root) and (
+            devices_root.is_symlink() or not devices_root.is_dir()
+        ):
+            raise FabricError(
+                f"Refusing symlinked or non-directory x86sim devices path: {devices_root}"
+            )
+        dev_root = devices_root / device_name
         if not dev_root.exists() or dev_root.is_symlink() or not dev_root.is_dir():
             raise FabricError(
                 f"x86sim device data directory not found for {device_name!r}: {dev_root}",
@@ -1827,9 +1834,20 @@ class LinuxX86SimDriver:
         resolved_dev = dev_root.resolve(strict=True)
         if not resolved_dev.is_relative_to(data_root.resolve(strict=True)):
             raise FabricError(f"x86sim device root escapes data dir: {dev_root}")
-        app_root = resolved_dev / "app-state" / bundle_id
-        if os.path.lexists(app_root) and app_root.is_symlink():
-            raise FabricError(f"Refusing symlinked x86sim app-state path: {app_root}")
+        app_state_root = resolved_dev / "app-state"
+        if os.path.lexists(app_state_root) and (
+            app_state_root.is_symlink() or not app_state_root.is_dir()
+        ):
+            raise FabricError(
+                f"Refusing symlinked or non-directory x86sim app-state parent: {app_state_root}"
+            )
+        app_root = app_state_root / bundle_id
+        if os.path.lexists(app_root) and (app_root.is_symlink() or not app_root.is_dir()):
+            raise FabricError(
+                f"Refusing symlinked or non-directory x86sim app-state path: {app_root}"
+            )
+        if not app_root.resolve(strict=False).is_relative_to(resolved_dev):
+            raise FabricError(f"x86sim app-state path escapes device root: {app_root}")
         return app_root
 
     def capture_app_state(
@@ -1853,10 +1871,21 @@ class LinuxX86SimDriver:
                 f"No x86sim app container found for {clean_bundle!r} on {clean_name!r}",
                 hint="Install or seed the app container on the device before capturing state.",
             )
-        copied_files, copied_bytes = copy_contained_regular_files(container, stage_root / "files")
         defaults_map: dict[str, Any] = {}
-        prefs_plist = container / "Library" / "Preferences" / f"{clean_bundle}.plist"
-        if prefs_plist.is_file() and not prefs_plist.is_symlink():
+        exclude_paths: frozenset[str] = frozenset()
+        lib_dir = container / "Library"
+        prefs_dir = lib_dir / "Preferences"
+        if os.path.lexists(lib_dir) and lib_dir.is_symlink():
+            raise FabricError(f"Refusing symlinked Library directory in app state: {lib_dir}")
+        if os.path.lexists(prefs_dir) and prefs_dir.is_symlink():
+            raise FabricError(f"Refusing symlinked Preferences directory in app state: {prefs_dir}")
+        prefs_rel = f"Library/Preferences/{clean_bundle}.plist"
+        prefs_plist = prefs_dir / f"{clean_bundle}.plist"
+        if os.path.lexists(prefs_plist):
+            if prefs_plist.is_symlink() or not prefs_plist.is_file():
+                raise FabricError(
+                    f"Refusing symlinked or non-regular preferences plist: {prefs_plist}"
+                )
             raw_plist = read_bounded_regular_bytes(prefs_plist, 4 * 1024 * 1024)
             try:
                 parsed = plistlib.loads(raw_plist)
@@ -1874,6 +1903,12 @@ class LinuxX86SimDriver:
                 ) from exc
             if isinstance(parsed, Mapping):
                 defaults_map = encode_plist_defaults(dict(parsed))
+                exclude_paths = frozenset({prefs_rel})
+        copied_files, copied_bytes = copy_contained_regular_files(
+            container,
+            stage_root / "files",
+            exclude_rel_paths=exclude_paths,
+        )
         return DriverActionResult(
             ok=True,
             backend=self.backend,
@@ -1903,36 +1938,44 @@ class LinuxX86SimDriver:
         *,
         defaults: Mapping[str, Any] | None = None,
         permissions: Mapping[str, str] | None = None,
+        strict_permissions: bool = False,
         timeout: float = 60.0,
     ) -> DriverActionResult:
         """Transactionally restore local ``x86sim`` app container files and plist defaults."""
         clean_name = validate_driver_device_name(device_name)
         clean_bundle = validate_driver_bundle_id(bundle_id)
         validate_positive_timeout(timeout, "timeout", error_cls=FabricError)
+        if not isinstance(strict_permissions, bool):
+            raise FabricError("strict_permissions must be a bool")
         clean_perms = validate_tcc_permissions(permissions) if permissions is not None else {}
         stage_root = validate_driver_path(staging_dir, "staging_dir")
         started = time.monotonic()
 
+        if strict_permissions and clean_perms:
+            raise FabricError(
+                "Backend 'linux-x86sim' could not apply TCC permissions: "
+                + ", ".join(f"{k}={v}" for k, v in sorted(clean_perms.items())),
+                hint="Target a mac-native node or omit --strict-permissions.",
+            )
+
+        staged_files = stage_root / "files"
+        if not os.path.lexists(staged_files):
+            src_files_root: Path | None = None
+        elif staged_files.is_symlink() or not staged_files.is_dir():
+            raise FabricError(f"Staged files path must be a real directory: {staged_files}")
+        else:
+            src_files_root = staged_files
+
         extra_writes: dict[str, bytes] = {}
         defaults_written = False
         if defaults:
-            decoded_defaults = decode_plist_defaults(defaults)
-            try:
-                plist_bytes = plistlib.dumps(decoded_defaults, fmt=plistlib.FMT_XML)
-            except (TypeError, ValueError, OverflowError) as exc:
-                raise FabricError(
-                    f"Failed to serialize defaults to Apple property list: {exc}",
-                    hint="Ensure defaults contain only valid Apple plist types (no null values).",
-                ) from exc
-            extra_writes[f"Library/Preferences/{clean_bundle}.plist"] = plist_bytes
+            extra_writes[f"Library/Preferences/{clean_bundle}.plist"] = serialize_plist_defaults(
+                defaults
+            )
             defaults_written = True
 
         container = self._resolve_x86sim_app_container(clean_name, clean_bundle)
         container.mkdir(mode=0o700, parents=True, exist_ok=True)
-        staged_files = stage_root / "files"
-        src_files_root = (
-            staged_files if staged_files.is_dir() and not staged_files.is_symlink() else None
-        )
         copied_files, copied_bytes = restore_contained_regular_files(
             src_files_root,
             container,

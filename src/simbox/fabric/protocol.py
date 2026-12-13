@@ -9,6 +9,7 @@ import errno
 import math
 import os
 import platform
+import plistlib
 import re
 import secrets
 import stat
@@ -16,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -102,8 +104,11 @@ SIMSTATE_ALLOWED_SUBDIRS: tuple[str, ...] = (
     "Library/Application Support",
     "Library/Preferences",
 )
-_MAX_STATE_COPY_FILES = 4096
-_MAX_STATE_COPY_BYTES = 64 * 1024 * 1024  # 64 MiB
+MAX_SIMSTATE_FILES = 4096
+MAX_SIMSTATE_DATA_BYTES = 64 * 1024 * 1024  # 64 MiB
+MAX_SIMSTATE_JSON_BYTES = 4 * 1024 * 1024  # 4 MiB
+_MAX_STATE_COPY_FILES = MAX_SIMSTATE_FILES
+_MAX_STATE_COPY_BYTES = MAX_SIMSTATE_DATA_BYTES
 
 
 def utc_now_iso() -> str:
@@ -452,11 +457,18 @@ def validate_tcc_permissions(permissions: object) -> dict[str, str]:
     return out
 
 
+def _raise_walk_error(err: OSError) -> None:
+    """Fail closed when ``os.walk`` encounters an unreadable directory."""
+    target = err.filename if err.filename is not None else "<unknown>"
+    raise FabricError(f"Failed to traverse app state directory {target}: {err}") from err
+
+
 def copy_contained_regular_files(
     src_root: Path,
     dst_root: Path,
     *,
     subdirs: tuple[str, ...] = SIMSTATE_ALLOWED_SUBDIRS,
+    exclude_rel_paths: frozenset[str] = frozenset(),
     max_files: int = _MAX_STATE_COPY_FILES,
     max_bytes: int = _MAX_STATE_COPY_BYTES,
 ) -> tuple[list[str], int]:
@@ -481,7 +493,9 @@ def copy_contained_regular_files(
             raise FabricError(f"Refusing non-directory or symlinked state subdir: {sub_src}")
         if not sub_src.resolve(strict=True).is_relative_to(resolved_src):
             raise FabricError(f"State subdir escapes source root: {sub_src}")
-        for dirpath, dirnames, filenames in os.walk(sub_src, topdown=True, followlinks=False):
+        for dirpath, dirnames, filenames in os.walk(
+            sub_src, topdown=True, followlinks=False, onerror=_raise_walk_error
+        ):
             dirnames.sort()
             filenames.sort()
             cur_dir = Path(dirpath)
@@ -499,6 +513,9 @@ def copy_contained_regular_files(
                     raise FabricError(f"Refusing symlinked file in app state: {fpath}")
                 if not stat.S_ISREG(st.st_mode):
                     raise FabricError(f"Refusing non-regular file in app state: {fpath}")
+                rel = fpath.relative_to(resolved_src).as_posix()
+                if rel in exclude_rel_paths:
+                    continue
                 if len(copied) >= max_files:
                     raise FabricError(f"App state exceeds maximum file limit ({max_files})")
                 rem = max_bytes - total_bytes
@@ -506,7 +523,6 @@ def copy_contained_regular_files(
                     raise FabricError(f"App state exceeds maximum byte limit ({max_bytes} bytes)")
                 payload = read_bounded_regular_bytes(fpath, rem)
                 total_bytes += len(payload)
-                rel = fpath.relative_to(resolved_src).as_posix()
                 target = resolved_dst / rel
                 target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                 if not target.parent.resolve(strict=True).is_relative_to(resolved_dst):
@@ -519,7 +535,13 @@ def copy_contained_regular_files(
 
 
 def encode_plist_defaults(value: Mapping[str, Any], *, max_depth: int = 32) -> dict[str, Any]:
-    """Losslessly encode Apple plist values into strict JSON-safe structures without truncation."""
+    """Losslessly encode raw native Apple plist values into strict JSON-safe structures.
+
+    Treats ``value`` strictly as native plist data: any mapping that literally contains the
+    reserved marker key ``__simbox_plist_type__`` is escaped as
+    ``{"__simbox_plist_type__": "dict", "entries": {...}}`` so it round-trips as a plain dict
+    without colliding with encoded ``data`` or ``date`` markers.
+    """
 
     def _encode(item: Any, depth: int) -> Any:
         if depth > max_depth:
@@ -556,27 +578,18 @@ def encode_plist_defaults(value: Mapping[str, Any], *, max_depth: int = 32) -> d
             return [_encode(el, depth + 1) for el in item]
         if isinstance(item, Mapping):
             if _PLIST_TYPE_MARKER in item:
-                # Already encoded marker? Validate round-trip explicitly.
-                marker = item.get(_PLIST_TYPE_MARKER)
-                if marker == "data" and set(item.keys()) == {_PLIST_TYPE_MARKER, "base64"}:
-                    b64 = item.get("base64")
-                    if not isinstance(b64, str):
-                        raise FabricError("Encoded plist data 'base64' field must be a string")
-                    try:
-                        base64.b64decode(b64.encode("ascii"), validate=True)
-                    except (binascii.Error, UnicodeEncodeError) as exc:
-                        raise FabricError(f"Invalid base64 in encoded plist data: {exc}") from exc
-                    return {_PLIST_TYPE_MARKER: "data", "base64": b64}
-                if marker == "date" and set(item.keys()) == {_PLIST_TYPE_MARKER, "iso"}:
-                    iso = item.get("iso")
-                    if not isinstance(iso, str):
-                        raise FabricError("Encoded plist date 'iso' field must be a string")
-                    try:
-                        datetime.fromisoformat(iso.replace("Z", "+00:00"))
-                    except ValueError as exc:
-                        raise FabricError(f"Invalid ISO date in encoded plist date: {exc}") from exc
-                    return {_PLIST_TYPE_MARKER: "date", "iso": iso}
-                raise FabricError(f"Reserved plist type marker {_PLIST_TYPE_MARKER!r} is invalid")
+                if depth + 1 > max_depth:
+                    raise FabricError(
+                        f"Defaults structure exceeds maximum nesting depth of {max_depth}"
+                    )
+                escaped: dict[str, Any] = {}
+                for k, v in item.items():
+                    if not isinstance(k, str) or "\x00" in k or has_surrogates(k):
+                        raise FabricError(
+                            f"Defaults keys must be valid strings, got {type(k).__name__}"
+                        )
+                    escaped[k] = _encode(v, depth + 2)
+                return {_PLIST_TYPE_MARKER: "dict", "entries": escaped}
             out: dict[str, Any] = {}
             for k, v in item.items():
                 if not isinstance(k, str) or "\x00" in k or has_surrogates(k):
@@ -592,7 +605,96 @@ def encode_plist_defaults(value: Mapping[str, Any], *, max_depth: int = 32) -> d
     if not isinstance(value, Mapping):
         raise FabricError(f"defaults must be a mapping, got {type(value).__name__}")
     encoded = _encode(value, 0)
-    return encoded if isinstance(encoded, dict) else {}
+    if not isinstance(encoded, dict):
+        raise FabricError("Encoded plist defaults root must be a dictionary")
+    return encoded
+
+
+def validate_encoded_plist_defaults(
+    value: Mapping[str, Any], *, max_depth: int = 32
+) -> dict[str, Any]:
+    """Validate an already-encoded JSON plist defaults mapping, rejecting non-dict roots."""
+
+    def _validate(item: Any, depth: int) -> Any:
+        if depth > max_depth:
+            raise FabricError(f"Defaults structure exceeds maximum nesting depth of {max_depth}")
+        if item is None:
+            raise FabricError(
+                "Apple property-list defaults cannot contain null/None values",
+                hint="Remove null keys from defaults before packing or restoring .simstate.",
+            )
+        if isinstance(item, (bool, int)):
+            return item
+        if isinstance(item, float):
+            if not math.isfinite(item):
+                raise FabricError("Defaults float values must be finite (no NaN or Infinity)")
+            return item
+        if isinstance(item, str):
+            if "\x00" in item or has_surrogates(item):
+                raise FabricError("Defaults string values must not contain NUL or surrogates")
+            return item
+        if isinstance(item, list):
+            return [_validate(el, depth + 1) for el in item]
+        if isinstance(item, Mapping):
+            if _PLIST_TYPE_MARKER in item:
+                marker = item.get(_PLIST_TYPE_MARKER)
+                if marker == "data" and set(item.keys()) == {_PLIST_TYPE_MARKER, "base64"}:
+                    if depth == 0:
+                        raise FabricError("Decoded plist defaults root must be a dictionary")
+                    b64 = item.get("base64")
+                    if not isinstance(b64, str):
+                        raise FabricError("Encoded plist data 'base64' field must be a string")
+                    try:
+                        base64.b64decode(b64.encode("ascii"), validate=True)
+                    except (binascii.Error, UnicodeEncodeError) as exc:
+                        raise FabricError(f"Invalid base64 in encoded plist data: {exc}") from exc
+                    return {_PLIST_TYPE_MARKER: "data", "base64": b64}
+                if marker == "date" and set(item.keys()) == {_PLIST_TYPE_MARKER, "iso"}:
+                    if depth == 0:
+                        raise FabricError("Decoded plist defaults root must be a dictionary")
+                    iso = item.get("iso")
+                    if not isinstance(iso, str):
+                        raise FabricError("Encoded plist date 'iso' field must be a string")
+                    try:
+                        datetime.fromisoformat(iso.replace("Z", "+00:00"))
+                    except ValueError as exc:
+                        raise FabricError(f"Invalid ISO date in encoded plist date: {exc}") from exc
+                    return {_PLIST_TYPE_MARKER: "date", "iso": iso}
+                if marker == "dict" and set(item.keys()) == {_PLIST_TYPE_MARKER, "entries"}:
+                    if depth + 1 > max_depth:
+                        raise FabricError(
+                            f"Defaults structure exceeds maximum nesting depth of {max_depth}"
+                        )
+                    entries = item.get("entries")
+                    if not isinstance(entries, Mapping):
+                        raise FabricError("Encoded plist dict 'entries' field must be a mapping")
+                    clean_entries: dict[str, Any] = {}
+                    for k, v in entries.items():
+                        if not isinstance(k, str) or "\x00" in k or has_surrogates(k):
+                            raise FabricError(
+                                f"Defaults keys must be valid strings, got {type(k).__name__}"
+                            )
+                        clean_entries[k] = _validate(v, depth + 2)
+                    return {_PLIST_TYPE_MARKER: "dict", "entries": clean_entries}
+                raise FabricError(f"Reserved plist type marker {_PLIST_TYPE_MARKER!r} is invalid")
+            out: dict[str, Any] = {}
+            for k, v in item.items():
+                if not isinstance(k, str) or "\x00" in k or has_surrogates(k):
+                    raise FabricError(
+                        f"Defaults keys must be valid strings, got {type(k).__name__}"
+                    )
+                out[k] = _validate(v, depth + 1)
+            return out
+        raise FabricError(
+            f"Unsupported type {type(item).__name__!r} in Apple property-list defaults"
+        )
+
+    if not isinstance(value, Mapping):
+        raise FabricError(f"defaults must be a mapping, got {type(value).__name__}")
+    validated = _validate(value, 0)
+    if not isinstance(validated, dict):
+        raise FabricError("Decoded plist defaults root must be a dictionary")
+    return validated
 
 
 def decode_plist_defaults(value: Mapping[str, Any], *, max_depth: int = 32) -> dict[str, Any]:
@@ -642,6 +744,22 @@ def decode_plist_defaults(value: Mapping[str, Any], *, max_depth: int = 32) -> d
                     except ValueError as exc:
                         raise FabricError(f"Invalid ISO date in encoded plist date: {exc}") from exc
                     return parsed.astimezone(UTC) if parsed.tzinfo is not None else parsed
+                if marker == "dict" and set(item.keys()) == {_PLIST_TYPE_MARKER, "entries"}:
+                    if depth + 1 > max_depth:
+                        raise FabricError(
+                            f"Defaults structure exceeds maximum nesting depth of {max_depth}"
+                        )
+                    entries = item.get("entries")
+                    if not isinstance(entries, Mapping):
+                        raise FabricError("Encoded plist dict 'entries' field must be a mapping")
+                    decoded_entries: dict[str, Any] = {}
+                    for k, v in entries.items():
+                        if not isinstance(k, str) or "\x00" in k or has_surrogates(k):
+                            raise FabricError(
+                                f"Defaults keys must be valid strings, got {type(k).__name__}"
+                            )
+                        decoded_entries[k] = _decode(v, depth + 2)
+                    return decoded_entries
                 raise FabricError(f"Invalid plist type marker payload: {marker!r}")
             out: dict[str, Any] = {}
             for k, v in item.items():
@@ -658,7 +776,241 @@ def decode_plist_defaults(value: Mapping[str, Any], *, max_depth: int = 32) -> d
     if not isinstance(value, Mapping):
         raise FabricError(f"defaults must be a mapping, got {type(value).__name__}")
     decoded = _decode(value, 0)
-    return decoded if isinstance(decoded, dict) else {}
+    if not isinstance(decoded, dict):
+        raise FabricError("Decoded plist defaults root must be a dictionary")
+    return decoded
+
+
+def _normalize_plist_datetimes_utc_naive(item: Any) -> Any:
+    """Recursively convert aware datetimes to naive UTC for Python 3.12+ binary plist dumps."""
+    if isinstance(item, datetime):
+        return item.astimezone(UTC).replace(tzinfo=None) if item.tzinfo is not None else item
+    if isinstance(item, list):
+        return [_normalize_plist_datetimes_utc_naive(el) for el in item]
+    if isinstance(item, dict):
+        return {k: _normalize_plist_datetimes_utc_naive(v) for k, v in item.items()}
+    return item
+
+
+def serialize_plist_defaults(defaults: Mapping[str, Any], *, max_depth: int = 32) -> bytes:
+    """Decode plist defaults and serialize as binary plist preserving fractional seconds."""
+    decoded = decode_plist_defaults(defaults, max_depth=max_depth)
+    normalized = _normalize_plist_datetimes_utc_naive(decoded)
+    try:
+        return plistlib.dumps(normalized, fmt=plistlib.FMT_BINARY)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise FabricError(
+            f"Failed to serialize defaults to Apple property list: {exc}",
+            hint="Ensure defaults contain only valid Apple plist types (no null values).",
+        ) from exc
+
+
+def _validate_extra_write_relpath(
+    rel_path: object,
+    subdirs: tuple[str, ...],
+) -> tuple[str, str]:
+    """Validate an ``extra_writes`` key as a canonical relative POSIX path under ``subdirs``."""
+    if not isinstance(rel_path, str) or not rel_path:
+        raise FabricError(f"extra_writes path must be a non-empty string, got {rel_path!r}")
+    if (
+        "\x00" in rel_path
+        or "\\" in rel_path
+        or has_control_chars(rel_path)
+        or has_surrogates(rel_path)
+    ):
+        raise FabricError(f"extra_writes path contains disallowed characters: {rel_path!r}")
+    if rel_path.startswith("/") or rel_path.endswith("/") or Path(rel_path).is_absolute():
+        raise FabricError(
+            f"extra_writes path must be a canonical relative POSIX path: {rel_path!r}"
+        )
+    if any(seg in ("", ".", "..") for seg in rel_path.split("/")):
+        raise FabricError(f"extra_writes path contains non-canonical segment: {rel_path!r}")
+
+    for rel_sub in subdirs:
+        prefix = f"{rel_sub}/"
+        if rel_path.startswith(prefix):
+            rel_in_sub = rel_path[len(prefix) :]
+            if (
+                not rel_in_sub
+                or rel_in_sub.startswith("/")
+                or rel_in_sub.endswith("/")
+                or Path(rel_in_sub).is_absolute()
+                or any(seg in ("", ".", "..") for seg in rel_in_sub.split("/"))
+            ):
+                raise FabricError(f"extra_writes path {rel_path!r} has an invalid relative suffix")
+            return rel_sub, rel_in_sub
+
+    raise FabricError(f"extra_writes path {rel_path!r} is outside allowed state subdirs")
+
+
+@dataclass
+class _RestoreCommitEntry:
+    target_sub: Path
+    backup_path: Path | None
+    existed: bool
+    state: str  # "exchanging" | "backing_up" | "backed_up" | "creating" | "published"
+    orig_target_id: tuple[int, int] | None = None
+    orig_stage_id: tuple[int, int] | None = None
+
+
+def _lstat_identity(path: Path) -> tuple[bool, tuple[int, int] | None]:
+    """Return ``(exists, (st_dev, st_ino))`` via ``os.lstat``, propagating unexpected OSErrors."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False, None
+    return True, (int(st.st_dev), int(st.st_ino))
+
+
+def _restore_backup_dir(
+    target_sub: Path,
+    backup_path: Path,
+    orig_stage_id: tuple[int, int] | None,
+    preserved_backups: list[str],
+    protected_stages: set[Path],
+    *,
+    pre_publication: bool = False,
+) -> None:
+    """Restore a single backup directory back to ``target_sub``, preserving on failure."""
+    try:
+        target_exists, target_id = _lstat_identity(target_sub)
+    except OSError:
+        protected_stages.add(backup_path)
+        preserved_backups.append(str(backup_path))
+        return
+
+    if not target_exists:
+        try:
+            os.replace(backup_path, target_sub)
+            fsync_dir(target_sub.parent)
+        except OSError:
+            protected_stages.add(backup_path)
+            preserved_backups.append(str(backup_path))
+        return
+
+    if (orig_stage_id is not None and target_id == orig_stage_id) or (
+        not pre_publication and orig_stage_id is None
+    ):
+        try:
+            if try_atomic_dir_exchange(backup_path, target_sub):
+                remove_path_force(backup_path)
+            else:
+                remove_path_force(target_sub)
+                os.replace(backup_path, target_sub)
+            fsync_dir(target_sub.parent)
+        except OSError:
+            protected_stages.add(backup_path)
+            preserved_backups.append(str(backup_path))
+        return
+
+    # Unexpected/unrelated target appeared; do not clobber it — preserve backup instead.
+    protected_stages.add(backup_path)
+    preserved_backups.append(str(backup_path))
+
+
+def _rollback_restore_commits(
+    committed: list[_RestoreCommitEntry],
+    staged_dirs: list[tuple[str, Path, Path]],
+) -> list[str]:
+    """Roll back committed/in-flight state subdir swaps; return any preserved backup paths."""
+    preserved_backups: list[str] = []
+    protected_stages: set[Path] = set()
+
+    for entry in reversed(committed):
+        target_sub = entry.target_sub
+        entry_backup = entry.backup_path
+        if entry.existed and entry_backup is not None:
+            if entry.state == "exchanging":
+                try:
+                    stage_exists, stage_id = _lstat_identity(entry_backup)
+                    target_exists, target_id = _lstat_identity(target_sub)
+                except OSError:
+                    protected_stages.add(entry_backup)
+                    preserved_backups.append(str(entry_backup))
+                    continue
+                if (
+                    stage_exists
+                    and entry.orig_target_id is not None
+                    and stage_id == entry.orig_target_id
+                ):
+                    _restore_backup_dir(
+                        target_sub,
+                        entry_backup,
+                        entry.orig_stage_id,
+                        preserved_backups,
+                        protected_stages,
+                    )
+                elif (
+                    target_exists
+                    and entry.orig_target_id is not None
+                    and target_id == entry.orig_target_id
+                ):
+                    pass
+                else:
+                    protected_stages.add(entry_backup)
+                    preserved_backups.append(str(entry_backup))
+            elif entry.state == "backing_up":
+                try:
+                    bak_exists, bak_id = _lstat_identity(entry_backup)
+                    target_exists, target_id = _lstat_identity(target_sub)
+                except OSError:
+                    protected_stages.add(entry_backup)
+                    preserved_backups.append(str(entry_backup))
+                    continue
+                if (
+                    bak_exists
+                    and entry.orig_target_id is not None
+                    and bak_id == entry.orig_target_id
+                ):
+                    _restore_backup_dir(
+                        target_sub,
+                        entry_backup,
+                        entry.orig_stage_id,
+                        preserved_backups,
+                        protected_stages,
+                        pre_publication=True,
+                    )
+                elif (
+                    target_exists
+                    and entry.orig_target_id is not None
+                    and target_id == entry.orig_target_id
+                    and not bak_exists
+                ):
+                    pass
+                elif bak_exists:
+                    protected_stages.add(entry_backup)
+                    preserved_backups.append(str(entry_backup))
+            elif entry.state == "backed_up":
+                _restore_backup_dir(
+                    target_sub,
+                    entry_backup,
+                    entry.orig_stage_id,
+                    preserved_backups,
+                    protected_stages,
+                    pre_publication=True,
+                )
+            else:
+                _restore_backup_dir(
+                    target_sub,
+                    entry_backup,
+                    entry.orig_stage_id,
+                    preserved_backups,
+                    protected_stages,
+                )
+        elif not entry.existed:
+            with contextlib.suppress(OSError):
+                target_exists, target_id = _lstat_identity(target_sub)
+                if target_exists and (
+                    entry.orig_stage_id is None or target_id == entry.orig_stage_id
+                ):
+                    remove_path_force(target_sub)
+
+    for _sub, _target_sub, stage_dir in staged_dirs:
+        if stage_dir not in protected_stages and os.path.lexists(stage_dir):
+            with contextlib.suppress(OSError):
+                remove_path_force(stage_dir)
+
+    return preserved_backups
 
 
 def _check_path_components_no_symlink(root: Path, rel_posix: str) -> None:
@@ -708,7 +1060,9 @@ def restore_contained_regular_files(
                 raise FabricError(f"Refusing non-directory or symlinked state subdir: {sub_src}")
             if not sub_src.resolve(strict=True).is_relative_to(resolved_src):
                 raise FabricError(f"State subdir escapes source root: {sub_src}")
-            for dirpath, dirnames, filenames in os.walk(sub_src, topdown=True, followlinks=False):
+            for dirpath, dirnames, filenames in os.walk(
+                sub_src, topdown=True, followlinks=False, onerror=_raise_walk_error
+            ):
                 dirnames.sort()
                 filenames.sort()
                 cur_dir = Path(dirpath)
@@ -738,17 +1092,10 @@ def restore_contained_regular_files(
 
     if extra_writes:
         for rel_path, payload in sorted(extra_writes.items()):
-            matched_sub: str | None = None
-            rel_in_sub = ""
-            for rel_sub in subdirs:
-                prefix = f"{rel_sub}/"
-                if rel_path.startswith(prefix):
-                    matched_sub = rel_sub
-                    rel_in_sub = rel_path[len(prefix) :]
-                    break
-            if matched_sub is None or not rel_in_sub or ".." in rel_in_sub.split("/"):
+            matched_sub, rel_in_sub = _validate_extra_write_relpath(rel_path, subdirs)
+            if not isinstance(payload, bytes):
                 raise FabricError(
-                    f"extra_writes path {rel_path!r} is outside allowed state subdirs"
+                    f"extra_writes[{rel_path!r}] must be bytes, got {type(payload).__name__}"
                 )
             if rel_in_sub not in staged_payloads[matched_sub]:
                 if total_files >= max_files:
@@ -775,7 +1122,7 @@ def restore_contained_regular_files(
 
     # 2. Materialize every target subdir into a sibling temp staging directory first.
     staged_dirs: list[tuple[str, Path, Path]] = []  # (sub, target_path, stage_dir)
-    committed: list[tuple[Path, Path | None, bool]] = []  # (target, backup_or_none, existed)
+    committed: list[_RestoreCommitEntry] = []
     copied_rel: list[str] = []
     try:
         for sub in active_subdirs:
@@ -788,8 +1135,16 @@ def restore_contained_regular_files(
             staged_dirs.append((sub, target_sub, stage_dir))
             if not replace_subdirs and target_sub.is_dir():
                 # Preserve existing files when merging.
-                for dirpath, _dirnames, filenames in os.walk(target_sub, followlinks=False):
+                for dirpath, dirnames, filenames in os.walk(
+                    target_sub, topdown=True, followlinks=False, onerror=_raise_walk_error
+                ):
+                    dirnames.sort()
+                    filenames.sort()
                     cur_dir = Path(dirpath)
+                    for dname in dirnames:
+                        dpath = cur_dir / dname
+                        if dpath.is_symlink():
+                            raise FabricError(f"Refusing symlinked directory in app state: {dpath}")
                     for fname in filenames:
                         fpath = cur_dir / fname
                         if not fpath.is_symlink() and fpath.is_file():
@@ -811,65 +1166,66 @@ def restore_contained_regular_files(
 
         # 3. Publish each staged subdir with explicit backup + rollback tracking.
         for _sub, target_sub, stage_dir in staged_dirs:
-            existed = os.path.lexists(target_sub)
-            backup_path: Path | None = None
+            existed, orig_target_id = _lstat_identity(target_sub)
+            _stage_exists, orig_stage_id = _lstat_identity(stage_dir)
             if existed:
+                # Record pre-exchange intent BEFORE calling try_atomic_dir_exchange so a
+                # KeyboardInterrupt immediately after kernel exchange still rolls back cleanly.
+                entry = _RestoreCommitEntry(
+                    target_sub=target_sub,
+                    backup_path=stage_dir,
+                    existed=True,
+                    state="exchanging",
+                    orig_target_id=orig_target_id,
+                    orig_stage_id=orig_stage_id,
+                )
+                committed.append(entry)
                 if try_atomic_dir_exchange(stage_dir, target_sub):
-                    # stage_dir now holds the previous target_sub contents as backup!
-                    backup_path = stage_dir
-                    committed.append((target_sub, backup_path, True))
+                    # stage_dir now holds the previous target_sub contents as backup.
+                    entry.state = "published"
                 else:
+                    committed.pop()
                     backup_path = target_sub.parent / f".simstate-bak-{secrets.token_hex(6)}"
+                    fallback_entry = _RestoreCommitEntry(
+                        target_sub=target_sub,
+                        backup_path=backup_path,
+                        existed=True,
+                        state="backing_up",
+                        orig_target_id=orig_target_id,
+                        orig_stage_id=orig_stage_id,
+                    )
+                    committed.append(fallback_entry)
                     os.replace(target_sub, backup_path)
-                    try:
-                        os.replace(stage_dir, target_sub)
-                    except BaseException:
-                        with contextlib.suppress(OSError):
-                            os.replace(backup_path, target_sub)
-                        raise
-                    committed.append((target_sub, backup_path, True))
+                    fallback_entry.state = "backed_up"
+                    os.replace(stage_dir, target_sub)
+                    fallback_entry.state = "published"
             else:
+                create_entry = _RestoreCommitEntry(
+                    target_sub=target_sub,
+                    backup_path=None,
+                    existed=False,
+                    state="creating",
+                    orig_target_id=None,
+                    orig_stage_id=orig_stage_id,
+                )
+                committed.append(create_entry)
                 os.replace(stage_dir, target_sub)
-                committed.append((target_sub, None, False))
+                create_entry.state = "published"
             fsync_dir(target_sub.parent)
-
-        # 4. All subdirs published cleanly — remove backups.
-        for _target_sub, backup_path, _existed in committed:
-            if backup_path is not None:
-                remove_path_force(backup_path)
-        return sorted(copied_rel), total_bytes
     except BaseException as exc:
-        # Roll back committed subdirs in reverse order, preserving any backup that fails restore.
-        preserved_backups: list[str] = []
-        for target_sub, backup_path, existed in reversed(committed):
-            if existed and backup_path is not None:
-                try:
-                    if os.path.lexists(target_sub) and try_atomic_dir_exchange(
-                        backup_path, target_sub
-                    ):
-                        remove_path_force(backup_path)
-                    else:
-                        with contextlib.suppress(OSError):
-                            remove_path_force(target_sub)
-                        os.replace(backup_path, target_sub)
-                    fsync_dir(target_sub.parent)
-                except OSError:
-                    preserved_backups.append(str(backup_path))
-            elif not existed:
-                with contextlib.suppress(OSError):
-                    remove_path_force(target_sub)
-        # Clean up any unswapped stage dirs (never deleting preserved backups).
-        committed_backups = {b for _, b, _ in committed if b is not None}
-        for _sub, _target_sub, stage_dir in staged_dirs:
-            if stage_dir not in committed_backups and os.path.lexists(stage_dir):
-                with contextlib.suppress(OSError):
-                    remove_path_force(stage_dir)
+        preserved_backups = _rollback_restore_commits(committed, staged_dirs)
         if preserved_backups and isinstance(exc, Exception):
             raise FabricError(
                 f"State restore failed ({exc}); rollback could not restore backup(s) "
                 f"preserved at: {', '.join(preserved_backups)}"
             ) from exc
         raise
+
+    # 4. All subdirs published cleanly — remove backups.
+    for entry in committed:
+        if entry.backup_path is not None:
+            remove_path_force(entry.backup_path)
+    return sorted(copied_rel), total_bytes
 
 
 def reconcile_boot_ownership(
@@ -893,10 +1249,10 @@ def reconcile_boot_ownership(
             if did_trans is True:
                 return (not cleaned_up, False, False, False)
             if did_trans is False:
-                if (created_by_ensure or prior_state == "absent") and attempted and not cleaned_up:
-                    return (True, False, False, False)
                 if prior_state == "running":
                     return (False, True, False, False)
+                if (created_by_ensure or prior_state == "absent") and attempted and not cleaned_up:
+                    return (True, False, False, False)
                 return (False, False, False, False)
             return (False, False, True, False)
         if transition_rec.get("already_booted") is True:
@@ -1125,6 +1481,7 @@ class StateCapableDriver(Protocol):
         *,
         defaults: Mapping[str, Any] | None = None,
         permissions: Mapping[str, str] | None = None,
+        strict_permissions: bool = False,
         timeout: float = 60.0,
     ) -> DriverActionResult: ...
 
@@ -1282,6 +1639,9 @@ def probe_driver_defensively(
 
 __all__ = [
     "DYNAMIC_TYPE_TO_SIMCTL",
+    "MAX_SIMSTATE_DATA_BYTES",
+    "MAX_SIMSTATE_FILES",
+    "MAX_SIMSTATE_JSON_BYTES",
     "POSTURE_ANGLE_ALIASES",
     "SIMSTATE_ALLOWED_SUBDIRS",
     "VALID_TCC_ACTIONS",
@@ -1309,6 +1669,7 @@ __all__ = [
     "sanitize_json_data",
     "sanitize_single_line",
     "sanitize_warning",
+    "serialize_plist_defaults",
     "utc_now_iso",
     "validate_driver_bundle_id",
     "validate_driver_device_name",
@@ -1317,6 +1678,7 @@ __all__ = [
     "validate_driver_path",
     "validate_driver_preset",
     "validate_dynamic_type",
+    "validate_encoded_plist_defaults",
     "validate_tcc_permissions",
     "validate_ui_appearance",
     "validate_ui_locale",

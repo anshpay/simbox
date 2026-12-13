@@ -5,8 +5,8 @@ from __future__ import annotations
 import argparse
 import os
 import sys
-from collections.abc import Sequence
-from typing import Any
+from collections.abc import Iterable, Sequence
+from typing import Any, TypeVar, overload
 
 from simbox import get_version
 from simbox.cli.common import add_verbosity_flags, make_json_parent, print_json
@@ -98,8 +98,65 @@ class _LazyVersionAction(argparse.Action):
         parser.exit()
 
 
+_N = TypeVar("_N")
+
+
+class _SimboxArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser preserving ``--`` forwarded tails consistently across CPython 3.12.0+."""
+
+    double_dash_tail_dest: str | None = None
+
+    @overload
+    def parse_known_args(
+        self,
+        args: Iterable[str] | None = None,
+        namespace: None = None,
+    ) -> tuple[argparse.Namespace, list[str]]: ...
+
+    @overload
+    def parse_known_args(
+        self,
+        args: Iterable[str] | None,
+        namespace: _N,
+    ) -> tuple[_N, list[str]]: ...
+
+    @overload
+    def parse_known_args(
+        self,
+        *,
+        namespace: _N,
+    ) -> tuple[_N, list[str]]: ...
+
+    def parse_known_args(
+        self,
+        args: Iterable[str] | None = None,
+        namespace: Any = None,
+    ) -> tuple[Any, list[str]]:
+        dest = self.double_dash_tail_dest
+        if isinstance(dest, str) and dest and args is not None:
+            arg_list = list(args)
+            tail: list[str] = []
+            if "--" in arg_list:
+                sep_idx = arg_list.index("--")
+                head = arg_list[:sep_idx]
+                tail = arg_list[sep_idx + 1 :]
+            else:
+                head = arg_list
+            ns, extras = super().parse_known_args(head, namespace)
+            # CPython 3.12.0-3.12.6 pops nargs='*' positionals when seeing an option
+            # before them, stranding subsequent non-option positionals in ``extras``.
+            if extras and all(not tok.startswith("-") for tok in extras):
+                tail = [*extras, *tail]
+                extras = []
+            if tail:
+                existing = list(getattr(ns, dest, None) or [])
+                setattr(ns, dest, [*existing, *tail])
+            return ns, extras
+        return super().parse_known_args(args, namespace)
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser: argparse.ArgumentParser = _SimboxArgumentParser(
         prog="simbox",
         description=_CLI_DESCRIPTION,
         epilog=_CLI_EPILOG,

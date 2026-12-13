@@ -39,7 +39,7 @@ from simbox.core.validate import (
     strict_json_loads,
     validate_positive_timeout,
 )
-from simbox.errors import FabricError
+from simbox.errors import FabricError, SimboxError
 from simbox.fabric.models import (
     BackendKind,
     DeviceSpec,
@@ -53,9 +53,10 @@ from simbox.fabric.models import (
 from simbox.fabric.protocol import (
     DYNAMIC_TYPE_TO_SIMCTL,
     copy_contained_regular_files,
-    decode_plist_defaults,
     encode_plist_defaults,
     restore_contained_regular_files,
+    sanitize_detail,
+    serialize_plist_defaults,
     validate_dynamic_type,
     validate_tcc_permissions,
     validate_ui_appearance,
@@ -2410,6 +2411,34 @@ class MacNativeDriver:
 
         if clean_loc is not None:
             lang_tag = clean_loc.replace("_", "-")
+            prior_locale: str | None = None
+            prior_locale_known = False
+            try:
+                read_proc = self._run_tool(
+                    [
+                        xcrun_bin,
+                        "simctl",
+                        "spawn",
+                        udid,
+                        "defaults",
+                        "read",
+                        ".GlobalPreferences",
+                        "AppleLocale",
+                    ],
+                    timeout=validated_timeout,
+                    max_bytes=_MAX_TOOL_OUTPUT_BYTES,
+                )
+            except (FabricError, SimboxError, OSError):
+                prior_locale_known = False
+                prior_locale = None
+            else:
+                prior_locale_known = True
+                if read_proc.returncode == 0:
+                    existing_loc = read_proc.stdout.strip()
+                    prior_locale = existing_loc or None
+                else:
+                    prior_locale = None
+
             proc = self._run_tool(
                 [
                     xcrun_bin,
@@ -2431,23 +2460,64 @@ class MacNativeDriver:
                 raise FabricError(
                     f"simctl spawn defaults AppleLocale failed (exit {proc.returncode}): {detail}"
                 )
-            lang_proc = self._run_tool(
-                [
-                    xcrun_bin,
-                    "simctl",
-                    "spawn",
-                    udid,
-                    "defaults",
-                    "write",
-                    ".GlobalPreferences",
-                    "AppleLanguages",
-                    "-array",
-                    lang_tag,
-                ],
-                timeout=validated_timeout,
-                max_bytes=_MAX_TOOL_OUTPUT_BYTES,
-            )
+
+            def _rollback_locale() -> None:
+                if not prior_locale_known:
+                    return
+                rollback_cmd = (
+                    [
+                        xcrun_bin,
+                        "simctl",
+                        "spawn",
+                        udid,
+                        "defaults",
+                        "write",
+                        ".GlobalPreferences",
+                        "AppleLocale",
+                        "-string",
+                        prior_locale,
+                    ]
+                    if prior_locale is not None
+                    else [
+                        xcrun_bin,
+                        "simctl",
+                        "spawn",
+                        udid,
+                        "defaults",
+                        "delete",
+                        ".GlobalPreferences",
+                        "AppleLocale",
+                    ]
+                )
+                with contextlib.suppress(FabricError, SimboxError, OSError):
+                    self._run_tool(
+                        rollback_cmd,
+                        timeout=validated_timeout,
+                        max_bytes=_MAX_TOOL_OUTPUT_BYTES,
+                    )
+
+            try:
+                lang_proc = self._run_tool(
+                    [
+                        xcrun_bin,
+                        "simctl",
+                        "spawn",
+                        udid,
+                        "defaults",
+                        "write",
+                        ".GlobalPreferences",
+                        "AppleLanguages",
+                        "-array",
+                        lang_tag,
+                    ],
+                    timeout=validated_timeout,
+                    max_bytes=_MAX_TOOL_OUTPUT_BYTES,
+                )
+            except BaseException:
+                _rollback_locale()
+                raise
             if lang_proc.returncode != 0:
+                _rollback_locale()
                 detail = _sanitize_single_line(lang_proc.stderr or lang_proc.stdout)
                 raise FabricError(
                     f"simctl spawn defaults AppleLanguages failed (exit {lang_proc.returncode}): "
@@ -2500,7 +2570,7 @@ class MacNativeDriver:
             backend=self.backend,
             node_id=self._node_id,
             action="capture-a11y",
-            device=validated_name,
+            device=_to_result_device_slug(validated_name),
             detail=(
                 "xcrun simctl does not provide a native accessibility tree dump CLI; use "
                 "'simbox interop agent-device' or linux-x86sim snapshot for a11y tree capture."
@@ -2549,13 +2619,21 @@ class MacNativeDriver:
         container_path = _resolve_path_safe(
             _validate_raw_path(container_raw, "app container"), "app container"
         )
-        copied_files, copied_bytes = copy_contained_regular_files(
-            container_path, stage_root / "files"
-        )
-
         defaults_map: dict[str, Any] = {}
-        prefs_plist = container_path / "Library" / "Preferences" / f"{validated_bundle}.plist"
-        if prefs_plist.is_file() and not prefs_plist.is_symlink():
+        exclude_paths: frozenset[str] = frozenset()
+        lib_dir = container_path / "Library"
+        prefs_dir = lib_dir / "Preferences"
+        if os.path.lexists(lib_dir) and lib_dir.is_symlink():
+            raise FabricError(f"Refusing symlinked Library directory in app state: {lib_dir}")
+        if os.path.lexists(prefs_dir) and prefs_dir.is_symlink():
+            raise FabricError(f"Refusing symlinked Preferences directory in app state: {prefs_dir}")
+        prefs_rel = f"Library/Preferences/{validated_bundle}.plist"
+        prefs_plist = prefs_dir / f"{validated_bundle}.plist"
+        if os.path.lexists(prefs_plist):
+            if prefs_plist.is_symlink() or not prefs_plist.is_file():
+                raise FabricError(
+                    f"Refusing symlinked or non-regular preferences plist: {prefs_plist}"
+                )
             raw_plist = read_bounded_regular_bytes(prefs_plist, _MAX_SIMCTL_JSON_BYTES)
             try:
                 parsed_plist = plistlib.loads(raw_plist)
@@ -2573,6 +2651,12 @@ class MacNativeDriver:
                 ) from exc
             if isinstance(parsed_plist, Mapping):
                 defaults_map = encode_plist_defaults(dict(parsed_plist))
+                exclude_paths = frozenset({prefs_rel})
+        copied_files, copied_bytes = copy_contained_regular_files(
+            container_path,
+            stage_root / "files",
+            exclude_rel_paths=exclude_paths,
+        )
 
         return DriverActionResult(
             ok=True,
@@ -2658,33 +2742,44 @@ class MacNativeDriver:
         *,
         defaults: Mapping[str, Any] | None = None,
         permissions: Mapping[str, str] | None = None,
+        strict_permissions: bool = False,
         timeout: float = 60.0,
     ) -> DriverActionResult:
-        """Transactionally restore app container files, lossless defaults, and TCC permissions."""
+        """Restore app container files transactionally and apply TCC permissions best-effort.
+
+        App-container files and lossless binary preference plists are staged and swapped
+        transactionally with rollback on interruption. Subsequent TCC privacy updates via
+        ``xcrun simctl privacy`` are non-transactional and reported per service in
+        ``permissions_applied`` / ``permissions_failed``.
+        """
         validated_name = _validate_device_identifier(device_name)
         validated_bundle = _validate_bundle_id(bundle_id)
         validated_timeout = validate_positive_timeout(
             timeout, "timeout", max_value=_MAX_TIMEOUT_SECONDS, error_cls=FabricError
         )
+        if not isinstance(strict_permissions, bool):
+            raise FabricError("strict_permissions must be a bool")
         clean_perms = validate_tcc_permissions(permissions) if permissions is not None else {}
         stage_root = _resolve_path_safe(
             _validate_raw_path(staging_dir, "staging_dir"), "staging_dir"
         )
         started = time.monotonic()
 
+        staged_files = stage_root / "files"
+        if not os.path.lexists(staged_files):
+            src_files_root: Path | None = None
+        elif staged_files.is_symlink() or not staged_files.is_dir():
+            raise FabricError(f"Staged files path must be a real directory: {staged_files}")
+        else:
+            src_files_root = staged_files
+
         # Pre-serialize and validate defaults BEFORE touching the simulator or live container.
         extra_writes: dict[str, bytes] = {}
         defaults_written = False
         if defaults:
-            decoded_defaults = decode_plist_defaults(defaults)
-            try:
-                plist_bytes = plistlib.dumps(decoded_defaults, fmt=plistlib.FMT_XML)
-            except (TypeError, ValueError, OverflowError) as exc:
-                raise FabricError(
-                    f"Failed to serialize defaults to Apple property list: {exc}",
-                    hint="Ensure defaults contain only valid Apple plist types (no null values).",
-                ) from exc
-            extra_writes[f"Library/Preferences/{validated_bundle}.plist"] = plist_bytes
+            extra_writes[f"Library/Preferences/{validated_bundle}.plist"] = (
+                serialize_plist_defaults(defaults)
+            )
             defaults_written = True
 
         xcrun_bin = self._require_binary(
@@ -2709,10 +2804,6 @@ class MacNativeDriver:
             _validate_raw_path(cont_proc.stdout.strip(), "app container"), "app container"
         )
 
-        staged_files = stage_root / "files"
-        src_files_root = (
-            staged_files if staged_files.is_dir() and not staged_files.is_symlink() else None
-        )
         copied_files, copied_bytes = restore_contained_regular_files(
             src_files_root,
             container_path,
@@ -2723,11 +2814,20 @@ class MacNativeDriver:
         applied_perms: dict[str, str] = {}
         failed_perms: dict[str, str] = {}
         for svc, act in sorted(clean_perms.items()):
-            perm_proc = self._run_tool(
-                [xcrun_bin, "simctl", "privacy", udid, act, svc, validated_bundle],
-                timeout=validated_timeout,
-                max_bytes=_MAX_TOOL_OUTPUT_BYTES,
-            )
+            try:
+                perm_proc = self._run_tool(
+                    [xcrun_bin, "simctl", "privacy", udid, act, svc, validated_bundle],
+                    timeout=validated_timeout,
+                    max_bytes=_MAX_TOOL_OUTPUT_BYTES,
+                )
+            except (FabricError, SimboxError, OSError) as exc:
+                msg = (
+                    exc.message
+                    if isinstance(exc, SimboxError)
+                    else (str(exc) or type(exc).__name__)
+                )
+                failed_perms[svc] = sanitize_detail(msg)
+                continue
             if perm_proc.returncode != 0:
                 detail = _sanitize_single_line(perm_proc.stderr or perm_proc.stdout)
                 failed_perms[svc] = detail or f"exit {perm_proc.returncode}"

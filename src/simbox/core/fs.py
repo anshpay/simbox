@@ -11,6 +11,7 @@ import os
 import secrets
 import shutil
 import stat
+import sys
 import tempfile
 import threading
 import weakref
@@ -33,7 +34,9 @@ MAX_TOML_BYTES = 2 * 1024 * 1024  # 2 MiB cap for reading vm.toml / vms.toml
 VM_LIFECYCLE_LOCK_NAME = ".simbox-vm.lock"
 
 _AT_FDCWD = -100
+_RENAME_NOREPLACE = 1
 _RENAME_EXCHANGE = 2
+_DARWIN_RENAME_EXCL = 0x00000004
 
 
 def fsync_dir(directory: Path) -> None:
@@ -194,6 +197,81 @@ def try_atomic_dir_exchange(path_a: Path, path_b: Path) -> bool:
         _RENAME_EXCHANGE,
     )
     return rc == 0
+
+
+def try_rename_noreplace(src: Path, dst: Path) -> bool | None:
+    """Atomically rename ``src`` to ``dst`` only when ``dst`` does not exist.
+
+    Uses macOS ``renamex_np(RENAME_EXCL)`` and Linux ``renameat2(RENAME_NOREPLACE)``.
+    Returns ``True`` on success, ``False`` if ``dst`` already exists (``EEXIST``/``ENOTEMPTY``),
+    or ``None`` if atomic no-replace rename is unavailable on this host/filesystem.
+    Re-raises ``OSError`` for any other rename failure.
+    """
+    if sys.platform == "darwin":
+        import ctypes
+
+        try:
+            libsystem = ctypes.CDLL("libSystem.B.dylib", use_errno=True)
+            renamex_np = libsystem.renamex_np
+        except (OSError, AttributeError):
+            return None
+
+        renamex_np.argtypes = [
+            ctypes.c_char_p,
+            ctypes.c_char_p,
+            ctypes.c_uint,
+        ]
+        renamex_np.restype = ctypes.c_int
+        ctypes.set_errno(0)
+        rc = renamex_np(
+            os.fsencode(src),
+            os.fsencode(dst),
+            _DARWIN_RENAME_EXCL,
+        )
+        if rc == 0:
+            return True
+        err = ctypes.get_errno()
+        if err in (errno.EEXIST, errno.ENOTEMPTY):
+            return False
+        if err in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL, errno.ENOSYS):
+            return None
+        raise OSError(err, os.strerror(err), str(src), None, str(dst))
+
+    if sys.platform != "linux":
+        return None
+
+    import ctypes
+
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        renameat2 = libc.renameat2
+    except (OSError, AttributeError):
+        return None
+
+    renameat2.argtypes = [
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_uint,
+    ]
+    renameat2.restype = ctypes.c_int
+    ctypes.set_errno(0)
+    rc = renameat2(
+        _AT_FDCWD,
+        os.fsencode(src),
+        _AT_FDCWD,
+        os.fsencode(dst),
+        _RENAME_NOREPLACE,
+    )
+    if rc == 0:
+        return True
+    err = ctypes.get_errno()
+    if err in (errno.EEXIST, errno.ENOTEMPTY):
+        return False
+    if err in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP, errno.ENOTSUP):
+        return None
+    raise OSError(err, os.strerror(err), str(src), None, str(dst))
 
 
 def read_bounded_proc_bytes(path: Path, max_bytes: int) -> bytes:

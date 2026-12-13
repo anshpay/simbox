@@ -10,20 +10,27 @@ import hmac
 import io
 import json
 import os
+import plistlib
 import re
 import secrets
 import stat
 import tarfile
 import tempfile
+import xml.parsers.expat
 import zlib
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from simbox import get_version
-from simbox.core.fs import fsync_dir, remove_path_force, try_atomic_dir_exchange
+from simbox.core.fs import (
+    fsync_dir,
+    remove_path_force,
+    try_atomic_dir_exchange,
+    try_rename_noreplace,
+)
 from simbox.core.validate import (
     has_control_chars,
     has_surrogates,
@@ -43,6 +50,9 @@ from simbox.fabric.models import (
     validate_fabric_slug,
 )
 from simbox.fabric.protocol import (
+    MAX_SIMSTATE_DATA_BYTES,
+    MAX_SIMSTATE_FILES,
+    MAX_SIMSTATE_JSON_BYTES,
     SIMSTATE_ALLOWED_SUBDIRS,
     DriverRegistry,
     SimboxDriver,
@@ -50,10 +60,12 @@ from simbox.fabric.protocol import (
     encode_plist_defaults,
     sanitize_detail,
     sanitize_warning,
+    serialize_plist_defaults,
     utc_now_iso,
     validate_driver_bundle_id,
     validate_driver_device_name,
     validate_driver_path,
+    validate_encoded_plist_defaults,
     validate_tcc_permissions,
 )
 from simbox.fabric.router import PolicyRouter
@@ -67,10 +79,9 @@ from simbox.fabric.simtrace import redact_sensitive_data, redact_sensitive_text
 from simbox.paths import SimboxPaths
 
 SIMSTATE_SCHEMA_VERSION = 1
-MAX_SIMSTATE_WIRE_BYTES = 64 * 1024 * 1024  # 64 MiB
-MAX_SIMSTATE_UNCOMPRESSED_BYTES = 128 * 1024 * 1024  # 128 MiB
-MAX_SIMSTATE_MEMBERS = 4096
-MAX_SIMSTATE_JSON_BYTES = 4 * 1024 * 1024  # 4 MiB
+MAX_SIMSTATE_WIRE_BYTES = MAX_SIMSTATE_DATA_BYTES  # 64 MiB
+MAX_SIMSTATE_UNCOMPRESSED_BYTES = MAX_SIMSTATE_DATA_BYTES  # 64 MiB
+MAX_SIMSTATE_MEMBERS = MAX_SIMSTATE_FILES
 
 _STREAM_CHUNK_BYTES = 64 * 1024
 _TAR_HEADER_OVERHEAD_PER_MEMBER = 4096
@@ -207,13 +218,40 @@ def _normalize_tar_member_path(raw_name: str) -> str:
     return _validate_files_relpath(cleaned, "simstate member", allow_state_json=True)
 
 
-def _validate_defaults_mapping(raw: object) -> dict[str, Any]:
-    if raw is None:
-        return {}
-    if not isinstance(raw, Mapping):
-        raise FabricError(f"SimstateFixture.defaults must be a mapping, got {type(raw).__name__}")
-    _validate_json_depth(raw, label="SimstateFixture.defaults")
-    encoded = encode_plist_defaults(raw, max_depth=_MAX_JSON_DEPTH)
+def _register_member_path_no_conflict(
+    norm_path: str,
+    seen_paths: set[str],
+    seen_dirs: set[str],
+    *,
+    label: str,
+) -> None:
+    """Reject duplicate paths and regular-file vs ancestor-directory conflicts in either order."""
+    if norm_path in seen_paths:
+        raise FabricError(f"{label} contains duplicate normalized path: {norm_path!r}")
+    if norm_path in seen_dirs:
+        raise FabricError(f"{label} contains file/directory path conflict at {norm_path!r}")
+    parts = norm_path.split("/")
+    for idx in range(1, len(parts)):
+        parent = "/".join(parts[:idx])
+        if parent in seen_paths:
+            raise FabricError(
+                f"{label} contains file/directory path conflict between "
+                f"{parent!r} and {norm_path!r}"
+            )
+    for idx in range(1, len(parts)):
+        seen_dirs.add("/".join(parts[:idx]))
+    seen_paths.add(norm_path)
+
+
+def _validate_no_path_tree_conflicts(paths: Iterable[str], *, label: str) -> None:
+    """Validate that no member path is a directory ancestor of another member path."""
+    seen_paths: set[str] = set()
+    seen_dirs: set[str] = set()
+    for rel in paths:
+        _register_member_path_no_conflict(rel, seen_paths, seen_dirs, label=label)
+
+
+def _check_serialized_defaults_size(encoded: dict[str, Any]) -> dict[str, Any]:
     try:
         serialized = json.dumps(encoded, allow_nan=False)
     except (TypeError, ValueError) as exc:
@@ -223,6 +261,26 @@ def _validate_defaults_mapping(raw: object) -> dict[str, Any]:
     if len(serialized.encode("utf-8")) > MAX_SIMSTATE_JSON_BYTES:
         raise FabricError("SimstateFixture.defaults exceeds maximum JSON size")
     return encoded
+
+
+def _validate_encoded_defaults_mapping(raw: object) -> dict[str, Any]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, Mapping):
+        raise FabricError(f"SimstateFixture.defaults must be a mapping, got {type(raw).__name__}")
+    _validate_json_depth(raw, label="SimstateFixture.defaults")
+    validated = validate_encoded_plist_defaults(raw, max_depth=_MAX_JSON_DEPTH)
+    return _check_serialized_defaults_size(validated)
+
+
+def _validate_raw_defaults_mapping(raw: object) -> dict[str, Any]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, Mapping):
+        raise FabricError(f"SimstateFixture.defaults must be a mapping, got {type(raw).__name__}")
+    _validate_json_depth(raw, label="SimstateFixture.defaults")
+    encoded = encode_plist_defaults(raw, max_depth=_MAX_JSON_DEPTH)
+    return _check_serialized_defaults_size(encoded)
 
 
 def _validate_keychain_stubs(raw: object) -> dict[str, str]:
@@ -295,7 +353,7 @@ class SimstateFixture:
             if self.source_device is not None
             else None
         )
-        clean_defaults = _validate_defaults_mapping(self.defaults)
+        clean_defaults = _validate_encoded_defaults_mapping(self.defaults)
         clean_perms = validate_tcc_permissions(self.permissions)
         clean_stubs = _validate_keychain_stubs(self.keychain_stubs)
         if not isinstance(self.member_hashes, Mapping):
@@ -310,6 +368,9 @@ class SimstateFixture:
             )
             digest = _validate_sha256(raw_digest, f"SimstateFixture.member_hashes[{member!r}]")
             cloned_hashes[member] = digest
+        _validate_no_path_tree_conflicts(
+            cloned_hashes.keys(), label="SimstateFixture.member_hashes"
+        )
         if (
             not isinstance(self.notes, str)
             or "\x00" in self.notes
@@ -464,6 +525,11 @@ class SimstateTransferResult:
         }
 
 
+def _raise_collect_walk_error(err: OSError) -> None:
+    target = err.filename if err.filename is not None else "<unknown>"
+    raise FabricError(f"Failed to traverse state directory {target}: {err}") from err
+
+
 def _collect_files_from_dir(files_dir: Path) -> dict[str, bytes]:
     """Read regular files from ``files_dir`` under allowed subdirs with symlink/cap guards."""
     if os.path.lexists(files_dir) and files_dir.is_symlink():
@@ -489,7 +555,9 @@ def _collect_files_from_dir(files_dir: Path) -> dict[str, bytes]:
             raise FabricError(f"Refusing to pack symlink subdirectory: {sub_path}")
         if not sub_path.is_dir():
             raise FabricError(f"Expected directory at {sub_path}, found non-directory")
-        for cur_root, dirs, files in os.walk(sub_path, followlinks=False):
+        for cur_root, dirs, files in os.walk(
+            sub_path, followlinks=False, onerror=_raise_collect_walk_error
+        ):
             dirs.sort()
             files.sort()
             cur_path = Path(cur_root)
@@ -547,6 +615,7 @@ def create_simstate(
     files_dir: Path | str | None = None,
     files_map: Mapping[str, bytes] | None = None,
     defaults: Mapping[str, Any] | None = None,
+    defaults_encoded: bool = False,
     permissions: Mapping[str, str] | None = None,
     keychain_stubs: Mapping[str, str] | None = None,
     notes: str = "",
@@ -558,6 +627,7 @@ def create_simstate(
 ) -> SimstateFixture:
     """Create a deterministic, tamper-evident, optionally secret-redacted ``.simstate`` archive."""
     dest = validate_driver_path(dest_path, "dest_path")
+    clean_bundle = validate_driver_bundle_id(bundle_id)
     if os.path.lexists(dest):
         if dest.is_symlink():
             raise FabricError(f"Refusing to overwrite symlink destination: {dest}")
@@ -565,6 +635,8 @@ def create_simstate(
             raise FabricError(f"Destination path is a directory: {dest}")
     if not isinstance(redact, bool):
         raise FabricError("redact must be a bool")
+    if not isinstance(defaults_encoded, bool):
+        raise FabricError("defaults_encoded must be a bool")
 
     embedded: dict[str, bytes] = {}
     if files_dir is not None:
@@ -586,7 +658,42 @@ def create_simstate(
             )
             embedded[clean_member] = raw_bytes
 
-    effective_defaults: dict[str, Any] = _validate_defaults_mapping(defaults)
+    _validate_no_path_tree_conflicts(embedded.keys(), label="Simstate files")
+
+    prefs_member = f"files/Library/Preferences/{clean_bundle}.plist"
+    if redact and prefs_member in embedded:
+        raw_plist = embedded[prefs_member]
+        try:
+            parsed_plist = plistlib.loads(raw_plist)
+        except (
+            plistlib.InvalidFileException,
+            ValueError,
+            TypeError,
+            AttributeError,
+            IndexError,
+            LookupError,
+            xml.parsers.expat.ExpatError,
+        ) as exc:
+            raise FabricError(
+                f"Cannot redact unparseable preferences plist {prefs_member!r}: {exc}",
+                hint=(
+                    "Fix the preferences plist or pass --no-redact only for non-sensitive fixtures."
+                ),
+            ) from exc
+        if not isinstance(parsed_plist, Mapping):
+            raise FabricError(
+                f"Cannot redact non-dictionary preferences plist {prefs_member!r}",
+                hint="Ensure the preferences plist root is a dictionary.",
+            )
+        encoded_plist = encode_plist_defaults(dict(parsed_plist), max_depth=_MAX_JSON_DEPTH)
+        redacted_plist = redact_sensitive_data(encoded_plist)
+        embedded[prefs_member] = serialize_plist_defaults(redacted_plist, max_depth=_MAX_JSON_DEPTH)
+
+    effective_defaults: dict[str, Any] = (
+        _validate_encoded_defaults_mapping(defaults)
+        if defaults_encoded
+        else _validate_raw_defaults_mapping(defaults)
+    )
     effective_stubs: dict[str, str] = dict(keychain_stubs) if keychain_stubs is not None else {}
     effective_notes = notes
     if redact:
@@ -611,7 +718,7 @@ def create_simstate(
         schema_version=SIMSTATE_SCHEMA_VERSION,
         state_id=effective_state_id,
         name=name,
-        bundle_id=bundle_id,
+        bundle_id=clean_bundle,
         platform=platform,
         created_at=effective_created_at,
         simbox_version=get_version(),
@@ -646,6 +753,19 @@ def create_simstate(
             f"Simstate uncompressed payload ({total_uncompressed} bytes) exceeds "
             f"MAX_SIMSTATE_UNCOMPRESSED_BYTES ({MAX_SIMSTATE_UNCOMPRESSED_BYTES})"
         )
+    if fixture.defaults:
+        generated_plist_bytes = len(
+            serialize_plist_defaults(fixture.defaults, max_depth=_MAX_JSON_DEPTH)
+        )
+        restore_bytes = (
+            sum(len(payload) for key, payload in embedded.items() if key != prefs_member)
+            + generated_plist_bytes
+        )
+        if restore_bytes > MAX_SIMSTATE_DATA_BYTES:
+            raise FabricError(
+                f"Simstate restored payload ({restore_bytes} bytes including generated preferences "
+                f"plist) exceeds MAX_SIMSTATE_DATA_BYTES ({MAX_SIMSTATE_DATA_BYTES})"
+            )
 
     try:
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -760,7 +880,9 @@ def _stream_verify_simstate(
 
     state_json_bytes: bytes | None = None
     actual_hashes: dict[str, str] = {}
+    actual_sizes: dict[str, int] = {}
     seen_paths: set[str] = set()
+    seen_dirs: set[str] = set()
     member_count = 0
     total_uncompressed = 0
 
@@ -817,12 +939,12 @@ def _stream_verify_simstate(
                             )
 
                         norm_path = _normalize_tar_member_path(member.name)
-                        if norm_path in seen_paths:
-                            raise FabricError(
-                                "Simstate archive contains duplicate normalized path: "
-                                f"{norm_path!r}"
-                            )
-                        seen_paths.add(norm_path)
+                        _register_member_path_no_conflict(
+                            norm_path,
+                            seen_paths,
+                            seen_dirs,
+                            label="Simstate archive",
+                        )
 
                         total_uncompressed += member.size
                         if total_uncompressed > uncompressed_limit:
@@ -881,6 +1003,7 @@ def _stream_verify_simstate(
                             state_json_bytes = bytes(buf)
                         else:
                             actual_hashes[norm_path] = hasher.hexdigest()
+                            actual_sizes[norm_path] = member.size
 
                 # Drain trailing tar/gzip blocks so CRC32/ISIZE and EOF are verified.
                 while bounded_decomp.read(_STREAM_CHUNK_BYTES):
@@ -927,6 +1050,21 @@ def _stream_verify_simstate(
                 f"expected {expected_digest}, got {actual_digest}"
             )
 
+    if fixture.defaults:
+        prefs_member = f"files/Library/Preferences/{fixture.bundle_id}.plist"
+        generated_plist_bytes = len(
+            serialize_plist_defaults(fixture.defaults, max_depth=_MAX_JSON_DEPTH)
+        )
+        restore_bytes = (
+            sum(size for path, size in actual_sizes.items() if path != prefs_member)
+            + generated_plist_bytes
+        )
+        if restore_bytes > MAX_SIMSTATE_DATA_BYTES:
+            raise FabricError(
+                f"Simstate restored payload ({restore_bytes} bytes including generated preferences "
+                f"plist) exceeds MAX_SIMSTATE_DATA_BYTES ({MAX_SIMSTATE_DATA_BYTES})"
+            )
+
     return fixture
 
 
@@ -967,7 +1105,45 @@ def extract_simstate(
     try:
         fixture = _stream_verify_simstate(src, stage_dir=stage_dir)
         fsync_dir(stage_dir)
+        if not overwrite:
+            noreplace_res = try_rename_noreplace(stage_dir, dest)
+            if noreplace_res is True:
+                published = True
+                fsync_dir(dest.parent)
+                return fixture
+            if noreplace_res is False:
+                raise FabricError(
+                    f"Destination directory already exists: {dest}",
+                    hint="Pass --overwrite (or choose a new output directory).",
+                )
+            if os.path.lexists(dest):
+                raise FabricError(
+                    f"Destination directory already exists: {dest}",
+                    hint="Pass --overwrite (or choose a new output directory).",
+                )
+            try:
+                os.rename(stage_dir, dest)
+            except OSError as rename_exc:
+                if rename_exc.errno in (
+                    errno.EEXIST,
+                    errno.ENOTEMPTY,
+                    errno.ENOTDIR,
+                    errno.EISDIR,
+                ):
+                    raise FabricError(
+                        f"Destination directory already exists: {dest}",
+                        hint="Pass --overwrite (or choose a new output directory).",
+                    ) from rename_exc
+                raise
+            published = True
+            fsync_dir(dest.parent)
+            return fixture
+
         if os.path.lexists(dest):
+            if dest.is_symlink():
+                raise FabricError(f"Refusing to extract simstate into symlink: {dest}")
+            if not dest.is_dir():
+                raise FabricError(f"Destination exists and is not a directory: {dest}")
             if try_atomic_dir_exchange(stage_dir, dest):
                 published = True
                 # stage_dir now contains previous dest contents; remove only after publish.
@@ -1255,6 +1431,7 @@ def capture_device_state(
             platform=platform,
             files_dir=files_stage,
             defaults=defaults_map,
+            defaults_encoded=True,
             permissions=merged_perms,
             notes=notes,
             redact=redact,
@@ -1309,6 +1486,8 @@ def restore_device_state(
     clean_src = validate_driver_path(state_path, "state_path")
     clean_dev = validate_driver_device_name(device_name)
     clean_timeout = validate_mesh_timeout(timeout_seconds, field_name="timeout_seconds")
+    if not isinstance(strict_permissions, bool):
+        raise FabricError("strict_permissions must be a bool")
     requested_bundle = validate_driver_bundle_id(bundle_id) if bundle_id is not None else None
 
     work_root = paths.home / "state-work"
@@ -1340,6 +1519,17 @@ def restore_device_state(
             preferred_backends=preferred_backends,
         )
 
+        if (
+            strict_permissions
+            and fixture.permissions
+            and manifest.backend == BackendKind.LINUX_X86SIM
+        ):
+            raise FabricError(
+                f"Backend {manifest.backend.value!r} could not apply TCC permissions: "
+                + ", ".join(f"{k}={v}" for k, v in sorted(fixture.permissions.items())),
+                hint="Target a mac-native node or omit --strict-permissions.",
+            )
+
         (extracted_dir / "files").mkdir(parents=True, exist_ok=True)
         try:
             rest_res = driver.restore_app_state(
@@ -1348,6 +1538,7 @@ def restore_device_state(
                 extracted_dir,
                 defaults=fixture.defaults,
                 permissions=fixture.permissions,
+                strict_permissions=strict_permissions,
                 timeout=clean_timeout,
             )
         except (SimboxError, OSError, ValueError) as exc:

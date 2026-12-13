@@ -23,7 +23,7 @@ from simbox.paths import SimboxPaths
 if TYPE_CHECKING:
     from simbox.config import SimboxConfig
 
-_BACKEND_CHOICES: tuple[str, ...] = ("linux-x86sim", "linux-kvm-vm", "mac-native")
+_BACKEND_CHOICES: tuple[str, ...] = ("mac-native", "linux-x86sim")
 
 
 def register_sweep_parsers(
@@ -49,18 +49,16 @@ def register_sweep_parsers(
     p.add_argument(
         "--device",
         action="append",
-        default=[],
+        default=None,
         help="Device name to include in matrix (repeatable; overrides spec sweep devices).",
     )
-    p.add_argument("--platform", default="ios", help="Fallback platform (default: ios).")
-    p.add_argument(
-        "--preset", default="iphone-18-pro", help="Fallback preset (default: iphone-18-pro)."
-    )
+    p.add_argument("--platform", default=None, help="Fallback platform (default: ios).")
+    p.add_argument("--preset", default=None, help="Fallback preset (default: iphone-18-pro).")
     p.add_argument("--runtime", default=None, help="Optional target runtime selector.")
     p.add_argument(
         "--posture",
         action="append",
-        default=[],
+        default=None,
         help=(
             "Posture axis value: default, folded, unfolded, both, "
             "half-portrait, half-landscape, 0, 90, 180."
@@ -69,19 +67,19 @@ def register_sweep_parsers(
     p.add_argument(
         "--appearance",
         action="append",
-        default=[],
+        default=None,
         help="Appearance axis value: light, dark, liquid-glass.",
     )
     p.add_argument(
         "--dynamic-type",
         action="append",
-        default=[],
+        default=None,
         help="Dynamic Type axis value (XS..XXXL, AX1..AX5).",
     )
     p.add_argument(
         "--locale",
         action="append",
-        default=[],
+        default=None,
         help="Locale axis value (e.g. en_US, ar_SA, ja_JP).",
     )
     p.add_argument(
@@ -228,11 +226,21 @@ def handle_sweep_command(
     )
     trace_out = optional_cli_path(args.trace_out, "--trace-out", err_cls=FabricError)
 
-    cli_devices = tuple(args.device) if args.device else None
-    cli_postures = tuple(args.posture) if args.posture else None
-    cli_appearances = tuple(args.appearance) if args.appearance else None
-    cli_dts = tuple(args.dynamic_type) if args.dynamic_type else None
-    cli_locales = tuple(args.locale) if args.locale else None
+    cli_devices = tuple(args.device) if args.device is not None else None
+    cli_postures = tuple(args.posture) if args.posture is not None else None
+    cli_appearances = tuple(args.appearance) if args.appearance is not None else None
+    cli_dts = tuple(args.dynamic_type) if args.dynamic_type is not None else None
+    cli_locales = tuple(args.locale) if args.locale is not None else None
+
+    cli_requested_axes: set[str] = set()
+    if cli_postures is not None:
+        cli_requested_axes.add("posture")
+    if cli_appearances is not None:
+        cli_requested_axes.add("appearance")
+    if cli_dts is not None:
+        cli_requested_axes.add("dynamic_type")
+    if cli_locales is not None:
+        cli_requested_axes.add("locale")
 
     use_spec_sweep = bool(
         spec is not None
@@ -252,10 +260,14 @@ def handle_sweep_command(
             app_path=app_path,
             artifact_id=args.artifact_id,
             devices=cli_devices,
+            default_platform=args.platform,
+            default_preset=args.preset,
+            default_runtime=args.runtime,
             postures=cli_postures,
             appearances=cli_appearances,
             dynamic_types=cli_dts,
             locales=cli_locales,
+            requested_axes=frozenset(cli_requested_axes),
             launch_args=launch_args,
             baselines_dir=baselines_dir,
             diff_out_dir=diff_out_dir,
@@ -282,18 +294,19 @@ def handle_sweep_command(
         )
     else:
         plan = resolve_attr("SweepPlan")(
-            name=args.name or "default",
+            name="default" if args.name is None else args.name,
             bundle_id=args.bundle_id,
             app_path=app_path,
             artifact_id=args.artifact_id,
-            devices=cli_devices or (),
-            platform=args.platform,
-            preset=args.preset,
+            devices=() if cli_devices is None else cli_devices,
+            platform="ios" if args.platform is None else args.platform,
+            preset="iphone-18-pro" if args.preset is None else args.preset,
             runtime=args.runtime,
-            postures=cli_postures or ("default",),
-            appearances=cli_appearances or ("light",),
-            dynamic_types=cli_dts or ("L",),
-            locales=cli_locales or ("en_US",),
+            postures=("default",) if cli_postures is None else cli_postures,
+            appearances=("light",) if cli_appearances is None else cli_appearances,
+            dynamic_types=("L",) if cli_dts is None else cli_dts,
+            locales=("en_US",) if cli_locales is None else cli_locales,
+            requested_axes=frozenset(cli_requested_axes),
             launch_args=launch_args,
             baselines_dir=baselines_dir,
             diff_out_dir=diff_out_dir,
@@ -339,6 +352,10 @@ def handle_sweep_command(
                 lines.append(f"    unsupported_axes: {', '.join(cell_res.unsupported_axes)}")
             for warn in cell_res.warnings:
                 lines.append(f"    warning: {warn}")
+        for warn in report.warnings:
+            lines.append(f"  warning: {warn}")
+        for warn in report.cleanup_warnings:
+            lines.append(f"  cleanup_warning: {warn}")
         if report.trace_path:
             lines.append(f"  trace: {report.trace_path}")
         if report.trace_error:
