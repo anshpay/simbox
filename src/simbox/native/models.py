@@ -204,6 +204,215 @@ _BUNDLE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,254}\Z")
 _URL_SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.-]*://[^\s\x00-\x1f\x7f]+\Z")
 _GPU_SELECTOR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:,\-/ ()]{0,127}\Z")
 _FPS_NUMBER_RE = re.compile(r"\b([0-9]+(?:\.[0-9]+)?)\s*fps\b", re.IGNORECASE)
+_CANONICAL_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z"
+)
+_MAX_SIM_ENV_BYTES = 65_536
+
+
+def extract_x86sim_uuid(raw: object) -> str | None:
+    """Return a canonical lowercase UUID if ``raw`` is a UUID string, else ``None``."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not _CANONICAL_UUID_RE.fullmatch(cleaned):
+        return None
+    return cleaned.lower()
+
+
+def _open_x86sim_device_dir_fd(
+    raw_path: object,
+    *,
+    expected_id: str | None = None,
+) -> tuple[Path, int] | None:
+    """Validate an x86sim device path and return ``(path, dir_fd)`` anchored via O_NOFOLLOW."""
+    if isinstance(raw_path, Path):
+        raw_str = str(raw_path)
+    elif isinstance(raw_path, str):
+        raw_str = raw_path
+    else:
+        return None
+    if (
+        not raw_str
+        or raw_str != raw_str.strip()
+        or raw_str.startswith("-")
+        or _has_control_chars(raw_str)
+    ):
+        return None
+    candidate = Path(raw_str)
+    if not candidate.is_absolute() or ".." in candidate.parts or candidate == candidate.parent:
+        return None
+    if isinstance(expected_id, str):
+        clean_id = expected_id.strip()
+        if clean_id and extract_x86sim_uuid(clean_id) is None and candidate.name != clean_id:
+            return None
+    try:
+        st_path = os.lstat(candidate)
+    except OSError:
+        return None
+    if not stat.S_ISDIR(st_path.st_mode):
+        return None
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        dir_fd = os.open(candidate, flags)
+    except OSError:
+        return None
+    try:
+        st_dir = os.fstat(dir_fd)
+        if not stat.S_ISDIR(st_dir.st_mode):
+            os.close(dir_fd)
+            return None
+        has_marker = False
+        for marker_name, expect_dir in (
+            ("data", True),
+            ("sim.env", False),
+            ("name", False),
+            ("model", False),
+        ):
+            try:
+                m_st = os.stat(marker_name, dir_fd=dir_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                os.close(dir_fd)
+                return None
+            if expect_dir:
+                if not stat.S_ISDIR(m_st.st_mode):
+                    os.close(dir_fd)
+                    return None
+                has_marker = True
+            else:
+                if not stat.S_ISREG(m_st.st_mode):
+                    os.close(dir_fd)
+                    return None
+                has_marker = True
+        if not has_marker:
+            os.close(dir_fd)
+            return None
+    except BaseException:
+        os.close(dir_fd)
+        raise
+    return candidate, dir_fd
+
+
+def validate_x86sim_device_path(
+    raw_path: object,
+    *,
+    expected_id: str | None = None,
+) -> Path | None:
+    """Return a validated absolute x86sim device directory ``Path``, or ``None``."""
+    opened = _open_x86sim_device_dir_fd(raw_path, expected_id=expected_id)
+    if opened is None:
+        return None
+    candidate, dir_fd = opened
+    os.close(dir_fd)
+    return candidate
+
+
+def read_x86sim_device_udid_from_path(
+    raw_path: object,
+    *,
+    expected_id: str | None = None,
+) -> str | None:
+    """Read ``SIMULATOR_UDID`` safely from ``<device_path>/sim.env`` via anchored ``dir_fd``."""
+    opened = _open_x86sim_device_dir_fd(raw_path, expected_id=expected_id)
+    if opened is None:
+        return None
+    _candidate, dir_fd = opened
+    fd: int | None = None
+    try:
+        file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        try:
+            fd = os.open("sim.env", file_flags, dir_fd=dir_fd)
+        except OSError:
+            return None
+        try:
+            st = os.fstat(fd)
+        except OSError:
+            return None
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_SIM_ENV_BYTES:
+            return None
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            try:
+                chunk = os.read(fd, _MAX_SIM_ENV_BYTES + 1 - total)
+            except OSError:
+                return None
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > _MAX_SIM_ENV_BYTES:
+                return None
+    finally:
+        if fd is not None:
+            os.close(fd)
+        os.close(dir_fd)
+
+    text = b"".join(chunks).decode("utf-8", errors="replace")
+    found_uuids: set[str] = set()
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].lstrip()
+        key, sep, val = line.partition("=")
+        if sep != "=" or key.strip() != "SIMULATOR_UDID":
+            continue
+        cleaned_val = val.strip()
+        if len(cleaned_val) >= 2 and cleaned_val[0] == cleaned_val[-1] and cleaned_val[0] in "'\"":
+            cleaned_val = cleaned_val[1:-1].strip()
+        uid = extract_x86sim_uuid(cleaned_val)
+        if uid is None:
+            return None
+        found_uuids.add(uid)
+    if len(found_uuids) != 1:
+        return None
+    return next(iter(found_uuids))
+
+
+def resolve_x86sim_device_uuid(dev: Any) -> str | None:
+    """Resolve a canonical lowercase simulator UUID from an x86sim device or mapping.
+
+    Supports both explicit UUID fields (``udid``, ``uuid``, ``device_uuid``, ``id``) and
+    x86sim v0.12.6 schema-1 folder IDs (``device-a64-<slug>``) whose canonical
+    ``SIMULATOR_UDID`` lives in ``<device.path>/sim.env``. Returns ``None`` on ambiguity
+    or disagreement between explicit fields and ``sim.env``.
+    """
+    if dev is None:
+        return None
+    explicit_uuids: set[str] = set()
+    if isinstance(dev, Mapping):
+        for key in ("udid", "uuid", "device_uuid", "id"):
+            uid = extract_x86sim_uuid(dev.get(key))
+            if uid is not None:
+                explicit_uuids.add(uid)
+        raw_path = dev.get("path")
+        raw_id = dev.get("id")
+    else:
+        for attr in ("udid", "uuid", "device_uuid", "id"):
+            uid = extract_x86sim_uuid(getattr(dev, attr, None))
+            if uid is not None:
+                explicit_uuids.add(uid)
+        raw_path = getattr(dev, "path", None)
+        raw_id = getattr(dev, "id", None)
+    if len(explicit_uuids) > 1:
+        return None
+    expected_id = raw_id if isinstance(raw_id, str) else None
+    env_uid = read_x86sim_device_udid_from_path(raw_path, expected_id=expected_id)
+    if explicit_uuids:
+        explicit_uid = next(iter(explicit_uuids))
+        if env_uid is not None and env_uid != explicit_uid:
+            return None
+        return explicit_uid
+    return env_uid
 
 
 def _validate_timeout(
@@ -971,6 +1180,8 @@ class NativeBootResult:
     memory_mb: float | None = None
     gpu_name: str | None = None
     output: str = ""
+    device_uuid: str | None = None
+    device_path: str | None = None
 
     def require_ready(self) -> None:
         """Require a confirmed home screen before reporting a completed boot."""
@@ -982,7 +1193,7 @@ class NativeBootResult:
             )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "device": self.device,
             "elapsed_seconds": round(self.elapsed_seconds, 2),
             "reached_home": self.reached_home,
@@ -991,6 +1202,11 @@ class NativeBootResult:
             "gpu_name": self.gpu_name,
             "output": self.output,
         }
+        if self.device_uuid is not None:
+            out["device_uuid"] = self.device_uuid
+        if self.device_path is not None:
+            out["device_path"] = self.device_path
+        return out
 
 
 @dataclass(frozen=True)

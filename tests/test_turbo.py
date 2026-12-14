@@ -3373,15 +3373,129 @@ def test_round66_listing_fails_closed_on_fallback_stat_and_uses_single_read(
         intent_doc = json.loads(primary.read_text(encoding="utf-8"))
         intent_doc.pop("record_fingerprint", None)
         primary.write_text(json.dumps(intent_doc), encoding="utf-8")
-        orig_read = turbo_pool.read_regular_file_bytes_bounded
 
-        def _forbid_second_read(path: Path, *args: object, **kwargs: object) -> bytes | None:
-            if path == state_file:
-                raise OSError(errno.EIO, "unexpected second read")
-            return orig_read(path, *args, **kwargs)  # type: ignore[arg-type]
+    opened_state_reads: list[str] = []
+    if mode == "digest_single_read":
+        orig_open = os.open
 
-        monkeypatch.setattr(turbo_pool, "read_regular_file_bytes_bounded", _forbid_second_read)
+        def _count_state_opens(path: object, flags: int, *args: object, **kwargs: object) -> int:
+            if str(path) == str(state_file) and not (flags & (os.O_WRONLY | os.O_RDWR)):
+                opened_state_reads.append(str(path))
+            return orig_open(path, flags, *args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(os, "open", _count_state_opens)
 
     for strict in (False, True):
+        before_opens = len(opened_state_reads)
         listed = client.list_frozen_devices(strict=strict)
         assert len(listed) == 1 and listed[0].thaw_recovery_needed is True
+        if mode == "digest_single_read":
+            assert len(opened_state_reads) - before_opens == 1
+
+
+@pytest.mark.parametrize(
+    "mode", ["replacement", "same", "fresh_cycle", "none", "old_digest", "corrupt_other"]
+)
+def test_round67_retained_thaw_guard_survives_name_reuse_and_digest_rename(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """CR R67 #6 & F4b: Retained thaw guards survive replacement/same-name freezes and fresh
+    thaw cycles while a guarded copy remains, digest-only intents still taint renamed records,
+    and corrupt intents with a replacement at the original basename still taint moved copies."""
+    from dataclasses import replace
+
+    from simbox.native import X86SimDevice
+    from simbox.turbo import pool as turbo_pool
+    from simbox.turbo.freeze import FrozenDeviceRecord, thaw_intent_paths
+
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+    paths = SimboxPaths(home=tmp_path / "box")
+    dev_a = X86SimDevice(
+        name="phone",
+        id=udid_a,
+        model="iPhone 18 Pro",
+        os_version="iOS 27.2",
+        state="Running",
+        installed=True,
+        home=True,
+        responsive=True,
+        hung=False,
+        memory_mb=512.0,
+        gpu_memory_mb=64.0,
+        cpu_pct=0.0,
+        processes=1,
+        uptime_ms=10,
+        path="/fake",
+    )
+    live_inventory: list[X86SimDevice] = [dev_a]
+    ps_udid = [udid_a]
+    client = NativeTurboClient(paths=paths, list_devices_fn=lambda: list(live_inventory))
+    monkeypatch.setenv("SIMBOX_CGROUP_FREEZE_EXCLUSIVE", "1")
+    monkeypatch.setattr(turbo_pool, "_discover_device_pids", lambda *_a, **_kw: [(4242, 123)])
+    monkeypatch.setattr(
+        turbo_pool,
+        "_find_dedicated_cgroup_freeze_file",
+        lambda *_a, **_kw: paths.home / "cgroup.freeze",
+    )
+    monkeypatch.setattr(
+        client, "ps", lambda *_a, **_kw: {"udid": ps_udid[0], "processes": [{"linux_pid": 4242}]}
+    )
+    monkeypatch.setattr(turbo_pool, "_write_cgroup_freeze_value", lambda *_a, **_kw: (10, 20))
+
+    assert client.freeze_device("phone").device_uuid == udid_a
+    state_file = paths.native_freeze_dir / "phone.json"
+    backup_file = paths.native_freeze_dir / "backup.json"
+    marker = thaw_intent_paths(paths.native_freeze_dir, "phone")[0]
+
+    if mode in {"old_digest", "corrupt_other"}:
+        orig_unlink = Path.unlink
+
+        def _interrupt(self_path: Path, *args: object, **kwargs: object) -> None:
+            if self_path == state_file:
+                raise KeyboardInterrupt("interrupted")
+            orig_unlink(self_path, *args, **kwargs)  # type: ignore[arg-type]
+
+        with monkeypatch.context() as mp:
+            mp.setattr(Path, "unlink", _interrupt)
+            with pytest.raises(KeyboardInterrupt):
+                client.thaw_device("phone")
+        state_file.rename(backup_file)
+        if mode == "old_digest":
+            doc = json.loads(marker.read_text(encoding="utf-8"))
+            doc.pop("record_fingerprint", None)
+            marker.write_text(json.dumps(doc), encoding="utf-8")
+        else:
+            marker.write_text("{", encoding="utf-8")
+            rec_b = FrozenDeviceRecord(
+                device="phone",
+                method="sigstop",
+                frozen_at="2026-12-14T00:00:01Z",
+                pids=((9999, 123),),
+                device_uuid=udid_b,
+            )
+            state_file.write_text(json.dumps(rec_b.to_dict()), encoding="utf-8")
+    else:
+        if mode != "none":
+            backup_file.write_bytes(state_file.read_bytes())
+        client.thaw_device("phone")
+        assert marker.exists() is (mode != "none")
+        if mode in {"replacement", "none"}:
+            live_inventory[:] = [replace(dev_a, id=udid_b), replace(dev_a, name="old")]
+            ps_udid[0] = udid_b
+        fresh = client.freeze_device("phone")
+        assert fresh.device_uuid == (udid_b if mode in {"replacement", "none"} else udid_a)
+        if mode == "fresh_cycle":
+            client.thaw_device("phone")
+
+    for strict in (False, True):
+        rows = [
+            (r.device_uuid, r.thaw_recovery_needed)
+            for r in client.list_frozen_devices(strict=strict)
+        ]
+        if mode == "none":
+            assert rows == [(udid_b, False)]
+        elif mode == "replacement":
+            assert (udid_a, True) in rows and (udid_b, False) in rows
+        else:
+            assert (udid_a, True) in rows

@@ -13,6 +13,7 @@ import os
 import re
 import shlex
 import stat
+import threading
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -38,7 +39,9 @@ _MAX_FREEZE_JSON_DEPTH = 32
 _THAW_INTENT_SUFFIX = ".thawing"
 _THAW_REPAIR_SUFFIX = ".thawed"
 _THAW_INTENT_FALLBACK_DIRNAME = ".thaw-intents"
+_MAX_RETAINED_INTENT_GUARDS = 32
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}\Z")
+_ADVISORY_LOCK_STATE = threading.local()
 
 
 # Strict single-token validators (no overlapping quantifiers; O(N) guaranteed).
@@ -576,6 +579,92 @@ def _read_regular_file_bytes_bounded(
                 os.close(fd)
 
 
+def _parse_retained_intent_records(raw_retained: Any) -> tuple[dict[str, Any], ...] | None:
+    """Validate optional ``retained_records`` entries carried across thaw generations."""
+    if raw_retained is None:
+        return ()
+    if not isinstance(raw_retained, list) or len(raw_retained) > _MAX_RETAINED_INTENT_GUARDS:
+        return None
+    normalized: list[dict[str, Any]] = []
+    for item in raw_retained:
+        if not isinstance(item, Mapping):
+            return None
+        item_keys = set(item.keys())
+        if not item_keys or not item_keys.issubset(
+            {"device_uuid", "record_fingerprint", "record_sha256"}
+        ):
+            return None
+        sha_val = item.get("record_sha256")
+        fp_val = item.get("record_fingerprint")
+        uuid_val = item.get("device_uuid")
+        clean_sha: str | None = None
+        clean_fp: str | None = None
+        clean_uuid: str | None = None
+        if sha_val is not None:
+            if not isinstance(sha_val, str) or not _SHA256_HEX_RE.match(sha_val):
+                return None
+            clean_sha = sha_val
+        if fp_val is not None:
+            if not isinstance(fp_val, str) or not _SHA256_HEX_RE.match(fp_val):
+                return None
+            clean_fp = fp_val
+        if clean_sha is None and clean_fp is None:
+            return None
+        if uuid_val is not None:
+            if not isinstance(uuid_val, str) or not _CANONICAL_UUID_RE.match(uuid_val):
+                return None
+            clean_uuid = uuid_val.lower()
+        normalized.append(
+            {
+                "device_uuid": clean_uuid,
+                "record_fingerprint": clean_fp,
+                "record_sha256": clean_sha,
+            }
+        )
+    return tuple(normalized)
+
+
+def _thaw_intent_guarded_entries(
+    parsed: Mapping[str, Any],
+) -> tuple[tuple[str | None, str | None, str | None], ...]:
+    """Return ``(record_fingerprint, record_sha256, device_uuid)`` for primary + retained guards."""
+    entries: list[tuple[str | None, str | None, str | None]] = [
+        (
+            parsed.get("record_fingerprint"),
+            parsed.get("record_sha256"),
+            parsed.get("device_uuid"),
+        )
+    ]
+    for item in parsed.get("retained_records") or ():
+        if isinstance(item, Mapping):
+            entries.append(
+                (
+                    item.get("record_fingerprint"),
+                    item.get("record_sha256"),
+                    item.get("device_uuid"),
+                )
+            )
+    return tuple(entries)
+
+
+def _has_unreadable_thaw_intent_dir(freeze_dir: Path) -> bool:
+    """Return True iff the fallback ``.thaw-intents`` directory cannot be safely inspected."""
+    fallback_dir = freeze_dir.parent / _THAW_INTENT_FALLBACK_DIRNAME
+    try:
+        fb_st = os.lstat(fallback_dir)
+    except OSError as exc:
+        return exc.errno not in {errno.ENOENT, errno.ENOTDIR}
+    if not stat.S_ISDIR(fb_st.st_mode):
+        return True
+    try:
+        with os.scandir(fallback_dir) as entries:
+            for _ in entries:
+                pass
+    except OSError as exc:
+        return exc.errno not in {errno.ENOENT, errno.ENOTDIR}
+    return False
+
+
 def _parse_thaw_intent(doc: Mapping[str, Any]) -> dict[str, Any] | None:
     """Validate a persisted thaw-intent journal payload; return normalized dict or None."""
     if not isinstance(doc, Mapping):
@@ -589,7 +678,7 @@ def _parse_thaw_intent(doc: Mapping[str, Any]) -> dict[str, Any] | None:
     }
     keys = set(doc.keys())
     if not required_keys.issubset(keys) or not keys.issubset(
-        required_keys | {"record_fingerprint"}
+        required_keys | {"record_fingerprint", "retained_records"}
     ):
         return None
     device = doc.get("device")
@@ -598,6 +687,9 @@ def _parse_thaw_intent(doc: Mapping[str, Any]) -> dict[str, Any] | None:
     started_at = doc.get("started_at")
     raw_uuid = doc.get("device_uuid")
     raw_fp = doc.get("record_fingerprint")
+    retained_records = _parse_retained_intent_records(doc.get("retained_records"))
+    if retained_records is None:
+        return None
     if (
         not isinstance(device, str)
         or not _SAFE_NAME_RE.match(device)
@@ -630,6 +722,7 @@ def _parse_thaw_intent(doc: Mapping[str, Any]) -> dict[str, Any] | None:
         "state_filename": state_filename,
         "record_sha256": record_sha256,
         "record_fingerprint": record_fingerprint,
+        "retained_records": retained_records,
         "started_at": started_at,
     }
 
@@ -831,6 +924,20 @@ def _read_strict_freeze_json_file(path: Path, *, max_bytes: int) -> dict[str, An
 
 @contextlib.contextmanager
 def _dir_advisory_lock(directory: Path, lock_name: str) -> Iterator[None]:
+    depths: dict[tuple[str, str], int] | None = getattr(_ADVISORY_LOCK_STATE, "depths", None)
+    if depths is None:
+        depths = {}
+        _ADVISORY_LOCK_STATE.depths = depths
+    lock_key = (os.path.realpath(str(directory)), lock_name)
+    if depths.get(lock_key, 0) > 0:
+        depths[lock_key] += 1
+        try:
+            yield
+        finally:
+            depths[lock_key] -= 1
+            if depths[lock_key] <= 0:
+                depths.pop(lock_key, None)
+        return
     lock_path = directory / lock_name
     open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     fd = -1
@@ -844,12 +951,15 @@ def _dir_advisory_lock(directory: Path, lock_name: str) -> Iterator[None]:
                 raise HostCheckError(f"Lock path is not a regular file: {lock_path}")
             fcntl.flock(fd, fcntl.LOCK_EX)
             locked = True
+            depths[lock_key] = 1
         except HostCheckError:
             raise
         except OSError as exc:
             raise HostCheckError(f"Failed to acquire lock {lock_path}: {exc}") from exc
         yield
     finally:
+        if locked:
+            depths.pop(lock_key, None)
         if fd >= 0:
             try:
                 if locked:
@@ -1660,6 +1770,9 @@ hash_freeze_record_bytes = _hash_freeze_record_bytes
 freeze_record_fingerprint = _freeze_record_fingerprint
 read_regular_file_bytes_bounded = _read_regular_file_bytes_bounded
 parse_thaw_intent = _parse_thaw_intent
+thaw_intent_guarded_entries = _thaw_intent_guarded_entries
+has_unreadable_thaw_intent_dir = _has_unreadable_thaw_intent_dir
+MAX_RETAINED_INTENT_GUARDS = _MAX_RETAINED_INTENT_GUARDS
 parse_thaw_repair_marker = _parse_thaw_repair_marker
 is_trusted_repaired_empty_record = _is_trusted_repaired_empty_record
 dir_advisory_lock = _dir_advisory_lock

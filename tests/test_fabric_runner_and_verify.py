@@ -139,6 +139,7 @@ class _StubVerifyDriver:
         self.launch_detail = launch_detail
         self.shot_exc = shot_exc
         self.calls: list[str] = []
+        self.stop_calls: list[tuple[str, bool | None, bool]] = []
 
     @property
     def node_id(self) -> str:
@@ -189,9 +190,15 @@ class _StubVerifyDriver:
         )
 
     def stop_device(
-        self, device_name: str, *, allow_ambiguous_cli: bool = True, dry_run: bool = False
+        self,
+        device_name: str,
+        *,
+        by_uuid: bool | None = None,
+        allow_ambiguous_cli: bool = True,
+        dry_run: bool = False,
     ) -> DriverActionResult:
         self.calls.append("stop")
+        self.stop_calls.append((device_name, by_uuid, allow_ambiguous_cli))
         return DriverActionResult(
             ok=True,
             backend=self.backend,
@@ -1560,3 +1567,42 @@ class TestWorkflowCliAndLazyImports:
         assert (
             res_explicit.trace_error is not None and "directory" in res_explicit.trace_error.lower()
         )
+
+    def test_round67_verify_cleanup_forwards_uuid_and_disables_ambiguous_cli(
+        self, tmp_path: Path
+    ) -> None:
+        """CR R67 T19: Differential verify cleanup passes the verified boot UUID with
+        by_uuid=True and allow_ambiguous_cli=False to stop_device."""
+        paths = SimboxPaths(home=tmp_path / "simbox")
+        udid = "11111111-aaaa-4bbb-8ccc-111111111111"
+        png = encode_rgba8_png(2, 2, bytes([20, 120, 220, 255] * 4))
+        n_mac = _manifest(
+            "mac-1",
+            backend=BackendKind.MAC_NATIVE,
+            provenance=HardwareProvenance.APPLE_HARDWARE,
+            host_os="darwin",
+        )
+        n_lin = _manifest(
+            "linux-1",
+            backend=BackendKind.LINUX_X86SIM,
+            provenance=HardwareProvenance.LINUX_EMULATED,
+            host_os="linux",
+        )
+        drv_mac = _StubVerifyDriver(n_mac, png_bytes=png)
+        drv_lin = _StubVerifyDriver(
+            n_lin,
+            png_bytes=png,
+            boot_data={"lifecycle_transition": "started", "udid": udid},
+        )
+        res = run_differential_verify(
+            paths,
+            VerifyPlan(
+                device_name="phone",
+                bundle_id="com.ex.app",
+                target_node_ids=("mac-1", "linux-1"),
+            ),
+            executors={"mac-1": drv_mac, "linux-1": drv_lin},
+            nodes=[n_mac, n_lin],
+        )
+        assert res.ok is True
+        assert drv_lin.stop_calls == [(udid, True, False)]

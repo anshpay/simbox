@@ -1581,7 +1581,7 @@ def _setup_device_group(
     resolved_artifact_id: str | None,
     store: ArtifactStore,
     tmp_root: Path,
-    booted_by_sweep: dict[tuple[str, str], tuple[SimboxDriver, str]],
+    booted_by_sweep: dict[tuple[str, str], tuple[SimboxDriver, str, bool]],
 ) -> str | None:
     """Ensure, boot, and optionally install the app once for a ``(node_id, device)`` group."""
     node_id = manifest.node_id
@@ -1624,10 +1624,9 @@ def _setup_device_group(
             created_by_ensure=created_by_ensure,
         )
         if started:
-            stop_target = (
-                extract_verified_boot_uuid(driver, boot_res=None, boot_exc=boot_exc) or dev_name
-            )
-            booted_by_sweep[(node_id, dev_name)] = (driver, stop_target)
+            verified_uuid = extract_verified_boot_uuid(driver, boot_res=None, boot_exc=boot_exc)
+            stop_target = verified_uuid or dev_name
+            booted_by_sweep[(node_id, dev_name)] = (driver, stop_target, verified_uuid is not None)
         if isinstance(boot_exc, (SimboxError, OSError, ValueError)):
             return _err_text(boot_exc)
         raise
@@ -1639,8 +1638,9 @@ def _setup_device_group(
         created_by_ensure=created_by_ensure,
     )
     if started:
-        stop_target = extract_verified_boot_uuid(driver, boot_res=boot_res) or dev_name
-        booted_by_sweep[(node_id, dev_name)] = (driver, stop_target)
+        verified_uuid = extract_verified_boot_uuid(driver, boot_res=boot_res)
+        stop_target = verified_uuid or dev_name
+        booted_by_sweep[(node_id, dev_name)] = (driver, stop_target, verified_uuid is not None)
     if not boot_res.ok:
         return boot_res.detail or f"boot_device failed for {dev_name!r} on {node_id}"
 
@@ -2248,12 +2248,18 @@ def _execute_sweep_cell(
 
 
 def _cleanup_booted_devices(
-    booted_by_sweep: Mapping[tuple[str, str], tuple[SimboxDriver, str]],
+    booted_by_sweep: Mapping[
+        tuple[str, str], tuple[SimboxDriver, str, bool] | tuple[SimboxDriver, str]
+    ],
 ) -> tuple[str, ...]:
     warnings: list[str] = []
-    for (node_id, dev_name), (driver, target_name) in booted_by_sweep.items():
+    for (node_id, dev_name), entry in booted_by_sweep.items():
+        if len(entry) == 3:
+            driver, target_name, stop_by_uuid = entry
+        else:
+            driver, target_name = entry
+            stop_by_uuid = is_uuid_identifier(target_name) and target_name != dev_name
         try:
-            stop_by_uuid = target_name != dev_name and is_uuid_identifier(target_name)
             stop_res = call_driver_stop_device(
                 driver, target_name, by_uuid=stop_by_uuid, allow_ambiguous_cli=False
             )
@@ -2595,7 +2601,7 @@ def run_visual_sweep(
     baseline_shots_by_cell_id: dict[str, bytes] = {}
     diff_pngs_by_cell_id: dict[str, bytes] = {}
     logs_by_cell_id: dict[str, str] = {}
-    booted_by_sweep: dict[tuple[str, str], tuple[SimboxDriver, str]] = {}
+    booted_by_sweep: dict[tuple[str, str], tuple[SimboxDriver, str, bool]] = {}
     cleanup_warnings: tuple[str, ...] = ()
 
     work_root = paths.home / "sweep-work"

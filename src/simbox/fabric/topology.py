@@ -1235,9 +1235,24 @@ def _validate_device_state_entry(
     device_name = validate_fabric_slug(raw_device_name, f"{field_prefix}.device_name")
 
     raw_device_id = raw_entry.get("device_id")
+    had_explicit_id = raw_device_id is not None or raw_entry.get("udid") is not None
     if raw_device_id is None:
         raw_device_id = raw_entry.get("udid") or device_name
     device_id = _validate_required_state_token(raw_device_id, f"{field_prefix}.device_id")
+    if "device_id_kind" not in raw_entry:
+        # Only legacy rows lack provenance. Never infer a UUID from a damaged tag.
+        device_id_kind = (
+            "uuid" if device_id != device_name and is_uuid_identifier(device_id) else "name"
+        )
+    else:
+        raw_kind = raw_entry["device_id_kind"]
+        if (
+            not isinstance(raw_kind, str)
+            or raw_kind not in ("name", "uuid")
+            or (raw_kind == "uuid" and (not had_explicit_id or not is_uuid_identifier(device_id)))
+        ):
+            raise FabricError(f"Invalid {field_prefix}.device_id_kind for recorded device ID")
+        device_id_kind = raw_kind
 
     node_id = validate_fabric_slug(raw_entry.get("node_id"), f"{field_prefix}.node_id")
     raw_backend = raw_entry.get("backend")
@@ -1281,6 +1296,7 @@ def _validate_device_state_entry(
     return {
         "device_name": device_name,
         "device_id": device_id,
+        "device_id_kind": device_id_kind,
         "node_id": node_id,
         "backend": backend.value,
         "platform": platform,
@@ -1573,6 +1589,7 @@ def _build_device_state_entry(
     dev: DeviceSpec,
     *,
     device_id: str,
+    device_id_kind: str = "name",
     node_id: str,
     backend: BackendKind,
     timestamp: str,
@@ -1581,6 +1598,9 @@ def _build_device_state_entry(
     return {
         "device_name": dev.name,
         "device_id": device_id,
+        "device_id_kind": (
+            "uuid" if device_id_kind == "uuid" and is_uuid_identifier(device_id) else "name"
+        ),
         "node_id": node_id,
         "backend": backend.value,
         "platform": dev.platform,
@@ -2073,9 +2093,15 @@ def _rollback_and_persist_apply_state(
                     continue
                 try:
                     rb_driver, _ = bound_local_drivers[(node_id, backend)]
-                    rb_by_uuid = bool(
-                        stop_target_id != dev_name and is_uuid_identifier(stop_target_id)
-                    )
+                    active_rb_rec = active_devices_state.get(target_key)
+                    if isinstance(active_rb_rec, Mapping) and "device_id_kind" in active_rb_rec:
+                        rb_by_uuid = active_rb_rec.get(
+                            "device_id_kind"
+                        ) == "uuid" and is_uuid_identifier(stop_target_id)
+                    else:
+                        rb_by_uuid = bool(
+                            stop_target_id != dev_name and is_uuid_identifier(stop_target_id)
+                        )
                     rb_res = call_driver_stop_device(
                         rb_driver,
                         stop_target_id,
@@ -2295,7 +2321,9 @@ class _BootProvisionalTracker:
                 self._executed_routes_by_device.pop(self._dev.name, None)
             self._active_key = None
 
-    def set_active(self, target_id: str, *, state: str = "degraded") -> None:
+    def set_active(
+        self, target_id: str, *, state: str = "degraded", verified_uuid: bool = False
+    ) -> None:
         self.remove_active()
         key = _make_device_record_key(
             self._dev.name, self._act.node_id, self._act.backend.value, target_id
@@ -2303,6 +2331,7 @@ class _BootProvisionalTracker:
         entry = _build_device_state_entry(
             self._dev,
             device_id=target_id,
+            device_id_kind="uuid" if verified_uuid else "name",
             node_id=self._act.node_id,
             backend=self._act.backend,
             timestamp=utc_now_iso(),
@@ -2378,7 +2407,17 @@ class _BootProvisionalTracker:
                 )
                 if trans_other_owner is None and trans_alias is None:
                     self.set_rollback(trans_id)
-                    self.set_active(trans_id, state="degraded")
+                    trans_verified = bool(
+                        (
+                            isinstance(transition.get("udid"), str)
+                            and bool(str(transition.get("udid")).strip())
+                        )
+                        or (
+                            isinstance(transition.get("device_id"), str)
+                            and bool(str(transition.get("device_id")).strip())
+                        )
+                    ) and is_uuid_identifier(trans_id)
+                    self.set_active(trans_id, state="degraded", verified_uuid=trans_verified)
                 else:
                     self.remove_rollback()
                     self.remove_active()
@@ -2628,6 +2667,9 @@ def _execute_apply_boot_step(
             )
 
         device_id = boot_udid if boot_udid is not None else resolved_id
+        device_id_is_verified_uuid = bool(
+            (boot_udid is not None or ensure_udid is not None) and is_uuid_identifier(device_id)
+        )
 
         if boot_self_id_conflict:
             # Contradictory udid vs device_id leaves physical identity ambiguous: never
@@ -2809,6 +2851,7 @@ def _execute_apply_boot_step(
         active_devices_state[final_key] = _build_device_state_entry(
             dev,
             device_id=device_id,
+            device_id_kind="uuid" if device_id_is_verified_uuid else "name",
             node_id=act.node_id,
             backend=act.backend,
             timestamp=utc_now_iso(),
@@ -3485,7 +3528,9 @@ def teardown_topology(
                 driver, _ = bound_local_drivers[(node_id, backend)]
 
                 try:
-                    stop_by_uuid = bool(target_id != dev_name and is_uuid_identifier(target_id))
+                    stop_by_uuid = rec.get("device_id_kind") == "uuid" and is_uuid_identifier(
+                        target_id
+                    )
                     stop_res = call_driver_stop_device(
                         driver,
                         target_id,

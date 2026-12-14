@@ -106,6 +106,7 @@ class _FakeSweepDriver:
         self.current_posture = "default"
         self.last_boot_transition: dict[str, Any] | None = None
         self.calls: list[tuple[str, Any]] = []
+        self.stop_calls: list[tuple[str, bool | None, bool]] = []
 
     def probe_capabilities(self) -> NodeCapabilityManifest:
         return NodeCapabilityManifest(
@@ -165,8 +166,15 @@ class _FakeSweepDriver:
             ok=True, action="terminate-app", node_id=self.node_id, backend=self.backend, device=name
         )
 
-    def stop_device(self, name: str, *, allow_ambiguous_cli: bool = True) -> DriverActionResult:
+    def stop_device(
+        self,
+        name: str,
+        *,
+        by_uuid: bool | None = None,
+        allow_ambiguous_cli: bool = True,
+    ) -> DriverActionResult:
         self.calls.append(("stop", name))
+        self.stop_calls.append((name, by_uuid, allow_ambiguous_cli))
         return DriverActionResult(
             ok=self.stop_ok,
             action="stop_device",
@@ -2217,3 +2225,40 @@ def test_audit_accessibility_tree_and_x86sim_support_4_element_list_frames(
     bad_driver_audit = audit_accessibility_tree([els[1], els[2]], viewport=(402.0, 874.0))
     assert bad_driver_audit.passed is False
     assert sum(1 for v in bad_driver_audit.violations if v.kind == "malformed_geometry") == 2
+
+
+def test_round67_sweep_cleanup_forwards_uuid_and_disables_ambiguous_cli(tmp_path: Path) -> None:
+    """CR R67 T19: Sweep cleanup passes the verified boot UUID with by_uuid=True and
+    allow_ambiguous_cli=False to stop_device, even when device_name equals the UUID."""
+    udid = "11111111-aaaa-4bbb-8ccc-111111111111"
+
+    class _UuidSweepDriver(_FakeSweepDriver):
+        def boot_device(self, name: str, *, preset: str | None = None) -> DriverActionResult:
+            res = super().boot_device(name, preset=preset)
+            assert self.last_boot_transition is not None
+            self.last_boot_transition["udid"] = udid
+            return DriverActionResult(
+                ok=res.ok,
+                action=res.action,
+                node_id=res.node_id,
+                backend=res.backend,
+                device=res.device,
+                data={**res.data, "udid": udid},
+            )
+
+    paths = SimboxPaths(home=tmp_path / "simbox")
+    drv = _UuidSweepDriver(already_booted=False)
+    manifest = drv.probe_capabilities()
+    plan = SweepPlan(
+        name="uuid-cleanup",
+        bundle_id="com.ex.app",
+        devices=(udid,),
+        appearances=("light",),
+        baselines_dir=tmp_path / "baselines",
+        a11y_baselines_dir=tmp_path / "a11y-baselines",
+        update_baselines=True,
+        audit_accessibility=False,
+    )
+    out = run_visual_sweep(paths, plan, executors={manifest.node_id: (manifest, drv)})
+    assert out.ok is True
+    assert drv.stop_calls == [(udid, True, False)]

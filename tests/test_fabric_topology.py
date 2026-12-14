@@ -109,6 +109,7 @@ class _FakeDriver:
         self._probe_error = probe_error
         self._probe_barrier = probe_barrier
         self.calls: list[tuple[str, Any]] = []
+        self.stop_calls: list[tuple[str, bool | None, bool, bool]] = []
 
     @property
     def _effective_result_node_id(self) -> str:
@@ -202,9 +203,15 @@ class _FakeDriver:
         )
 
     def stop_device(
-        self, device_name: str, *, allow_ambiguous_cli: bool = True, dry_run: bool = False
+        self,
+        device_name: str,
+        *,
+        by_uuid: bool | None = None,
+        allow_ambiguous_cli: bool = True,
+        dry_run: bool = False,
     ) -> DriverActionResult:
         self.calls.append(("stop_device", (device_name, dry_run)))
+        self.stop_calls.append((device_name, by_uuid, allow_ambiguous_cli, dry_run))
         if device_name in self._fail_stop:
             return DriverActionResult(
                 ok=False,
@@ -5573,3 +5580,65 @@ class TestAstraReviewFixes:
         assert "Release topology ownership" in fallback_by_dev["usb-phone"].reason
         assert "(fallback)" in fallback_by_dev["usb-phone"].reason
         assert fallback_by_dev["sim-phone"].action == "stop"
+
+    def test_round67_teardown_and_rollback_forward_uuid_and_disable_ambiguous_cli(
+        self, tmp_path: Path
+    ) -> None:
+        """CR R67 T19: Topology teardown and rollback pass verified UUIDs with by_uuid=True and
+        allow_ambiguous_cli=False to stop_device, even when device_name equals the UUID."""
+        udid = "11111111-aaaa-4bbb-8ccc-111111111111"
+        paths = SimboxPaths(home=tmp_path / "simbox")
+        drv = _FakeDriver(
+            BackendKind.LINUX_X86SIM,
+            HardwareProvenance.LINUX_EMULATED,
+            boot_data_by_device={udid: {"udid": udid, "lifecycle_transition": "started"}},
+        )
+        reg = DriverRegistry()
+        reg.register(drv)
+        spec = SimboxProjectSpec(
+            project_name="uuid-named",
+            devices=(DeviceSpec(name=udid, platform="ios", preset="iphone-18-pro"),),
+        )
+        up = apply_topology(spec, paths=paths, registry=reg, dry_run=False, record_provenance=False)
+        assert up.ok, up.errors
+        down = teardown_topology(spec, paths=paths, registry=reg, dry_run=False)
+        assert down.ok, down.errors
+        assert drv.stop_calls == [(udid, True, False, False)]
+
+
+@pytest.mark.parametrize("kind", ["legacy", "name", "uuid", "typo", False, None, []])
+def test_teardown_accepts_only_known_selector_kinds(tmp_path: Path, kind: object) -> None:
+    uid = "11111111-aaaa-4bbb-8ccc-111111111111"
+    paths = SimboxPaths(home=tmp_path)
+    driver = _FakeDriver(
+        BackendKind.LINUX_X86SIM,
+        HardwareProvenance.LINUX_EMULATED,
+        boot_data_by_device={"phone": {"udid": uid, "lifecycle_transition": "started"}},
+    )
+    registry = DriverRegistry()
+    registry.register(driver)
+    spec = SimboxProjectSpec(
+        project_name="selectors",
+        devices=(DeviceSpec(name="phone", platform="ios", preset="iphone-18-pro"),),
+    )
+    assert apply_topology(
+        spec, paths=paths, registry=registry, dry_run=False, record_provenance=False
+    ).ok
+    state = paths.home / "fabric" / TOPOLOGY_STATE_FILENAME
+    data = json.loads(state.read_bytes())
+    row = data["projects"]["selectors"]["devices"][0]
+    assert row["device_id"] == uid and row["device_id_kind"] == "uuid"
+    if kind == "legacy":
+        del row["device_id_kind"]
+    else:
+        row["device_id_kind"] = kind
+    state.write_text(json.dumps(data), encoding="utf-8")
+    before = state.read_bytes()
+
+    if kind in ("legacy", "name", "uuid"):
+        assert teardown_topology(spec, paths=paths, registry=registry, dry_run=False).ok
+        assert driver.stop_calls == [(uid, kind != "name", False, False)]
+    else:
+        with pytest.raises(FabricError, match="device_id_kind"):
+            teardown_topology(spec, paths=paths, registry=registry, dry_run=False)
+        assert not driver.stop_calls and state.read_bytes() == before

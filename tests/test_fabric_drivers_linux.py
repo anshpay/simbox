@@ -751,6 +751,14 @@ class TestLinuxX86SimDriver:
         assert mock_client.start_device.call_count == 1
 
         # boot missing device with preset -> created_and_started
+        def _create_and_list(name: str, _preset: str) -> dict[str, Any]:
+            mock_client.list_devices.return_value = [
+                _make_x86sim_device("iphone-1", state="running"),
+                _make_x86sim_device(name, state="running", home=True),
+            ]
+            return {"name": name, "created": True}
+
+        mock_client.create_device.side_effect = _create_and_list
         res_create_boot = driver.boot_device("iphone-3", preset="iphone18-pro")
         assert res_create_boot.ok is True
         assert res_create_boot.data["lifecycle_transition"] == "created_and_started"
@@ -1327,16 +1335,28 @@ class TestLinuxX86SimDriver:
         assert "Failed to probe x86sim runtimes" in err_ensure.detail
 
     def test_boot_device_stale_cgroup_retirement_falls_back_to_start(self, tmp_path: Path) -> None:
+        from dataclasses import replace
+
+        udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+        stopped_dev = replace(_make_x86sim_device("iphone-1", state="stopped"), id=udid_a)
+        running_dev = replace(stopped_dev, state="running", home=True)
         mock_client = MagicMock()
-        mock_client.list_devices.return_value = [_make_x86sim_device("iphone-1", state="stopped")]
-        mock_client.start_device.return_value = NativeBootResult(
-            device="iphone-1",
-            elapsed_seconds=1.1,
-            reached_home=True,
-            state="running",
-            memory_mb=1024.0,
-            gpu_name="RADV",
-        )
+        mock_client.list_devices.return_value = [stopped_dev]
+
+        def _exclusive_start(_uid: str) -> NativeBootResult:
+            mock_client.list_devices.return_value = [running_dev]
+            return NativeBootResult(
+                device="iphone-1",
+                elapsed_seconds=1.1,
+                reached_home=True,
+                state="running",
+                memory_mb=1024.0,
+                gpu_name="RADV",
+                device_uuid=udid_a,
+            )
+
+        mock_client.supports_exclusive_uuid_start = True
+        mock_client.start_device_by_uuid = MagicMock(side_effect=_exclusive_start)
         mock_turbo = MagicMock()
         mock_turbo.list_frozen_devices.return_value = [
             FrozenDeviceRecord(
@@ -1345,6 +1365,7 @@ class TestLinuxX86SimDriver:
                 frozen_at="2026-01-01T00:00:00+00:00",
                 cgroup_freeze_file="/sys/fs/cgroup/simbox/iphone-1/cgroup.freeze",
                 pids=((1234, 99),),
+                device_uuid=udid_a,
             )
         ]
         mock_turbo.thaw_device.return_value = {
@@ -1367,20 +1388,33 @@ class TestLinuxX86SimDriver:
         assert res.data["lifecycle_transition"] == "started"
         assert res.data["prior_state"] == "stopped"
         assert res.data["thaw_fallback"] is True
-        mock_turbo.thaw_device.assert_called_once_with("iphone-1")
-        mock_client.start_device.assert_called_once_with("iphone-1")
+        mock_turbo.thaw_device.assert_called_once_with("iphone-1", expected_uuid=udid_a)
+        mock_client.start_device_by_uuid.assert_called_once_with(udid_a)
+        mock_client.start_device.assert_not_called()
 
     def test_boot_device_zero_resumed_processes_falls_back_to_start(self, tmp_path: Path) -> None:
+        from dataclasses import replace
+
+        udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+        stopped_dev = replace(_make_x86sim_device("iphone-1", state="stopped"), id=udid_a)
+        running_dev = replace(stopped_dev, state="running", home=True)
         mock_client = MagicMock()
-        mock_client.list_devices.return_value = [_make_x86sim_device("iphone-1", state="stopped")]
-        mock_client.start_device.return_value = NativeBootResult(
-            device="iphone-1",
-            elapsed_seconds=1.3,
-            reached_home=True,
-            state="running",
-            memory_mb=1024.0,
-            gpu_name="RADV",
-        )
+        mock_client.list_devices.return_value = [stopped_dev]
+
+        def _exclusive_start(_uid: str) -> NativeBootResult:
+            mock_client.list_devices.return_value = [running_dev]
+            return NativeBootResult(
+                device="iphone-1",
+                elapsed_seconds=1.3,
+                reached_home=True,
+                state="running",
+                memory_mb=1024.0,
+                gpu_name="RADV",
+                device_uuid=udid_a,
+            )
+
+        mock_client.supports_exclusive_uuid_start = True
+        mock_client.start_device_by_uuid = MagicMock(side_effect=_exclusive_start)
         mock_turbo = MagicMock()
         mock_turbo.list_frozen_devices.return_value = [
             FrozenDeviceRecord(
@@ -1389,6 +1423,7 @@ class TestLinuxX86SimDriver:
                 frozen_at="2026-01-01T00:00:00+00:00",
                 cgroup_freeze_file=None,
                 pids=((1234, 99), (1235, 100)),
+                device_uuid=udid_a,
             )
         ]
         mock_turbo.thaw_device.return_value = {
@@ -1409,8 +1444,9 @@ class TestLinuxX86SimDriver:
         assert res.data["lifecycle_transition"] == "started"
         assert res.data["prior_state"] == "stopped"
         assert res.data["thaw_fallback"] is True
-        mock_turbo.thaw_device.assert_called_once_with("iphone-1")
-        mock_client.start_device.assert_called_once_with("iphone-1")
+        mock_turbo.thaw_device.assert_called_once_with("iphone-1", expected_uuid=udid_a)
+        mock_client.start_device_by_uuid.assert_called_once_with(udid_a)
+        mock_client.start_device.assert_not_called()
 
     @pytest.mark.parametrize("bound", ["exclusive", "non_exclusive", "unbound"])
     def test_boot_device_thaw_not_running_and_partial_boot_transitions(
@@ -1482,7 +1518,8 @@ class TestLinuxX86SimDriver:
         else:
             assert res.data["partial_boot"] is False
             assert res.data["rollback_unauthorized"] is True
-            mock_client.start_device.assert_called_once_with("iphone-1")
+            assert res.data["dispatched"] is False
+            mock_client.start_device.assert_not_called()
 
     def test_boot_device_preexisting_running_readiness_failure_never_marks_partial_boot(
         self, tmp_path: Path
@@ -3652,17 +3689,28 @@ class TestLinuxX86SimDriver:
             assert driver.last_boot_transition is not None
             assert driver.last_boot_transition["rollback_unauthorized"] is True
             assert driver.last_boot_transition["did_transition"] is False
-            # Normal immediate reboot without a freeze record still works on stock client:
+            # Retrying on the same paths after refusal must still refuse before dispatch:
+            retry_res = driver.boot_device("phone")
+            assert retry_res.ok is False
+            assert dispatched == []
+            client.start_device.assert_not_called()
+            # Normal immediate reboot without a prior freeze record still works on stock client:
             if mode == "stable":
-                client.list_devices.return_value = [replace(dev_a, state="Stopped", home=False)]
+                clean_paths = _make_paths(tmp_path / "clean")
+                clean_client = MagicMock()
+                clean_client.supports_exclusive_uuid_start = False
+                clean_client.list_devices.return_value = [
+                    replace(dev_a, state="Stopped", home=False)
+                ]
 
                 def _normal_start(name: str) -> NativeBootResult:
                     dispatched.append(("normal", name))
-                    client.list_devices.return_value = [dev_a]
+                    clean_client.list_devices.return_value = [dev_a]
                     return NativeBootResult(name, 1.0, True, "Running")
 
-                client.start_device = MagicMock(side_effect=_normal_start)
-                normal_res = driver.boot_device("phone")
+                clean_client.start_device = MagicMock(side_effect=_normal_start)
+                clean_driver = LinuxX86SimDriver(paths=clean_paths, client=clean_client)
+                normal_res = clean_driver.boot_device("phone")
                 assert normal_res.ok is True
                 assert dispatched == [("normal", "phone")]
         else:
@@ -3749,18 +3797,18 @@ class TestLinuxX86SimDriver:
                 errors=[],
             )
         except KeyboardInterrupt:
-            assert mode == "interrupt" and bound != "non_exclusive"
+            assert mode == "interrupt" and bound == "exclusive"
 
         if bound == "exclusive":
             client.start_device_by_uuid.assert_called_once_with(udid_a)
             client.start_device.assert_not_called()
             assert [t[1] for t in targets] == [udid_a]
-        elif bound == "non_exclusive":
+        else:
             client.start_device.assert_not_called()
             assert targets == []
-        else:
-            assert client.start_device.called
-            assert targets == []
+            assert driver.last_boot_transition is not None
+            assert driver.last_boot_transition.get("rollback_unauthorized") is True
+            assert driver.last_boot_transition.get("did_transition") is False
 
     @pytest.mark.parametrize(
         "mode", ["tombstone", "repair", "empty", "corrupt", "foreign_tombstone"]
@@ -3971,7 +4019,11 @@ class TestLinuxX86SimDriver:
             else dev_a
         )
         client = MagicMock()
-        client.list_devices.return_value = [dev_live]
+        client.list_devices.return_value = (
+            [dev_a, replace(dev_a, name=udid_a, id=udid_b)]
+            if mode in {"exclusive", "shadow"}
+            else [dev_live]
+        )
         effects: list[str] = []
         client.stop_device = MagicMock(side_effect=lambda sel: effects.append(sel) or "stopped")
         if mode == "exclusive":
@@ -4015,20 +4067,675 @@ class TestLinuxX86SimDriver:
         saved = data["projects"]["example"]["devices"][0]
         if mode == "legacy":
             saved.pop("device_id", None)
+            saved.pop("device_id_kind", None)
         elif mode == "id":
             saved["device_id"] = udid_b
         elif mode in {"bound_missing", "exclusive", "shadow"}:
             saved["device_id"] = udid_a
+            saved["device_id_kind"] = "uuid"
         state_file.write_text(json.dumps(data), encoding="utf-8")
 
+        stop_spy = MagicMock(wraps=driver.stop_device)
+        monkeypatch.setattr(driver, "stop_device", stop_spy)
         down = topology.teardown_topology(spec, paths=paths, registry=reg, dry_run=False)
         after = topology.load_topology_state(paths)["projects"]
+        if mode in {"exclusive", "shadow"}:
+            assert stop_spy.call_args is not None
+            assert stop_spy.call_args.kwargs["by_uuid"] is True
+            assert stop_spy.call_args.kwargs["allow_ambiguous_cli"] is False
         if mode == "bound_missing":
             assert down.ok is True and not client.stop_device.called
         elif mode == "exclusive":
             assert down.ok is True and effects == [udid_a] and not client.stop_device.called
+            client.stop_device_by_uuid.assert_called_once_with(udid_a)
         else:
             assert down.ok is False and not effects and "example" in after
+
+    @pytest.mark.parametrize("mode", ["none", "other", "same", "unbound", "unrelated"])
+    def test_round67_post_thaw_rescan_rejects_same_name_freeze_of_any_device(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+    ) -> None:
+        """CR R67 #1: Post-thaw rescan fails when any freeze record claims clean_name
+        (different UUID, same UUID, or unbound) while allowing unrelated devices."""
+        from dataclasses import replace
+
+        from simbox.turbo import pool as turbo_pool
+
+        udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+        udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+        paths = _make_paths(tmp_path)
+        dev_a = replace(_make_x86sim_device("phone", state="Running", home=True), id=udid_a)
+        client = MagicMock()
+        client.list_devices.return_value = [dev_a]
+        turbo = NativeTurboClient(paths=paths, list_devices_fn=client.list_devices)
+        monkeypatch.setenv("SIMBOX_CGROUP_FREEZE_EXCLUSIVE", "1")
+        monkeypatch.setattr(turbo_pool, "_discover_device_pids", lambda *_a, **_kw: [(4242, 123)])
+        monkeypatch.setattr(
+            turbo_pool,
+            "_find_dedicated_cgroup_freeze_file",
+            lambda *_a, **_kw: paths.home / "cgroup.freeze",
+        )
+        monkeypatch.setattr(turbo_pool, "_write_cgroup_freeze_value", lambda *_a, **_kw: (10, 20))
+        ps_uid = [udid_a]
+        monkeypatch.setattr(
+            turbo, "ps", lambda *_a, **_kw: {"udid": ps_uid[0], "processes": [{"linux_pid": 4242}]}
+        )
+        assert turbo.freeze_device("phone").device_uuid == udid_a
+
+        driver = LinuxX86SimDriver(paths=paths, client=client, turbo_client=turbo)
+        orig_remaining = driver._remaining_freezes_after_thaw
+
+        def _mutate_during_rescan(*args: Any, **kwargs: Any) -> tuple[FrozenDeviceRecord, ...]:
+            if mode == "other":
+                client.list_devices.return_value = [
+                    replace(dev_a, id=udid_b),
+                    replace(dev_a, name="old"),
+                ]
+                ps_uid[0] = udid_b
+                assert turbo.freeze_device("phone").device_uuid == udid_b
+            elif mode == "same":
+                turbo.freeze_device("phone")
+            elif mode == "unbound":
+                rec = FrozenDeviceRecord(
+                    device="phone",
+                    method="sigstop",
+                    frozen_at="2026-12-14T00:00:01Z",
+                    pids=((4242, 123),),
+                    device_uuid=None,
+                )
+                (paths.native_freeze_dir / "phone.json").write_text(
+                    json.dumps(rec.to_dict()), encoding="utf-8"
+                )
+            elif mode == "unrelated":
+                rec = FrozenDeviceRecord(
+                    device="tablet",
+                    method="sigstop",
+                    frozen_at="2026-12-14T00:00:01Z",
+                    pids=((4242, 123),),
+                    device_uuid=udid_b,
+                )
+                (paths.native_freeze_dir / "tablet.json").write_text(
+                    json.dumps(rec.to_dict()), encoding="utf-8"
+                )
+            return orig_remaining(*args, **kwargs)
+
+        monkeypatch.setattr(driver, "_remaining_freezes_after_thaw", _mutate_during_rescan)
+        res = driver.boot_device("phone")
+        assert res.ok is (mode in {"none", "unrelated"})
+
+    @pytest.mark.parametrize(
+        "mode",
+        [
+            "hung_swap",
+            "dup_name_a_first",
+            "dup_name_b_first",
+            "dup_uuid_rows",
+            "pre_home_dup",
+            "stop_dup_uuid",
+            "create_post_gone",
+            "create_post_stopped",
+            "create_ordinary_ready",
+            "unbound_create_refused",
+        ],
+    )
+    def test_round67_hung_duplicates_creation_and_stop_uuid_uniqueness(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+    ) -> None:
+        """CR R67 #2/#3/#4/#5 & F1b: Verify hung fallback start, reject duplicate post-start
+        and pre-settle inventory regardless of row order, reject duplicate UUID matches on
+        plain-name stop, verify created-device readiness, and refuse unbound create fallback."""
+        from dataclasses import replace
+
+        from simbox.turbo import pool as turbo_pool
+
+        udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+        udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+        paths = _make_paths(tmp_path)
+        paths.native_freeze_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        dev_a = replace(_make_x86sim_device("phone", state="Running", home=True), id=udid_a)
+        client = MagicMock()
+        turbo = NativeTurboClient(paths=paths, list_devices_fn=client.list_devices)
+        monkeypatch.setattr(turbo_pool, "_open_verified_pidfd", lambda *_a, **_kw: None)
+        driver = LinuxX86SimDriver(paths=paths, client=client, turbo_client=turbo)
+
+        if mode == "stop_dup_uuid":
+            client.list_devices.return_value = [dev_a, replace(dev_a, name="other")]
+            client.supports_exclusive_uuid_stop = True
+            client.stop_device_by_uuid = MagicMock(return_value="stopped")
+            res = driver.stop_device("phone", allow_ambiguous_cli=False)
+            assert res.ok is False
+            client.stop_device_by_uuid.assert_not_called()
+            client.stop_device.assert_not_called()
+            return
+
+        if mode in {"create_post_gone", "create_post_stopped", "create_ordinary_ready"}:
+            client.list_devices.return_value = []
+            client.create_device = MagicMock(return_value={"name": "phone", "model": "iPhone"})
+
+            def _start_created(name: str) -> NativeBootResult:
+                if mode == "create_post_gone":
+                    client.list_devices.return_value = []
+                elif mode == "create_post_stopped":
+                    client.list_devices.return_value = [
+                        replace(dev_a, id=udid_b, state="Stopped", home=False)
+                    ]
+                else:
+                    client.list_devices.return_value = [replace(dev_a, id=udid_b)]
+                return NativeBootResult(name, 1.0, True, "Running")
+
+            client.start_device = MagicMock(side_effect=_start_created)
+            res = driver.boot_device("phone", preset="iphone-18-pro")
+            assert res.ok is (mode == "create_ordinary_ready")
+            return
+
+        rec = FrozenDeviceRecord(
+            device="phone",
+            method="sigstop",
+            frozen_at="2026-12-14T00:00:00Z",
+            pids=((4242, 123),),
+            device_uuid=None if mode == "unbound_create_refused" else udid_a,
+        )
+        (paths.native_freeze_dir / "phone.json").write_text(
+            json.dumps(rec.to_dict()), encoding="utf-8"
+        )
+        client.create_device = MagicMock(side_effect=AssertionError("create must not run"))
+        client.start_device = MagicMock(side_effect=AssertionError("CLI start must not run"))
+
+        if mode == "unbound_create_refused":
+            client.list_devices.return_value = []
+            client.supports_exclusive_uuid_start = False
+            res = driver.boot_device("phone", preset="iphone-18-pro")
+            assert res.ok is False
+            client.create_device.assert_not_called()
+            assert driver.last_boot_transition is not None
+            assert driver.last_boot_transition.get("rollback_unauthorized") is True
+            assert driver.last_boot_transition.get("did_transition") is False
+            return
+
+        client.supports_exclusive_uuid_start = True
+        if mode == "hung_swap":
+            client.list_devices.return_value = [
+                replace(dev_a, state="Running", home=False, hung=True)
+            ]
+        elif mode == "pre_home_dup":
+            client.list_devices.return_value = [dev_a, replace(dev_a, id=udid_b)]
+        else:
+            client.list_devices.return_value = [replace(dev_a, state="Stopped", home=False)]
+
+        def _start_uuid(uid: str) -> NativeBootResult:
+            if mode == "hung_swap":
+                client.list_devices.return_value = [replace(dev_a, id=udid_b)]
+            elif mode == "dup_name_a_first":
+                client.list_devices.return_value = [dev_a, replace(dev_a, id=udid_b)]
+            elif mode == "dup_name_b_first":
+                client.list_devices.return_value = [replace(dev_a, id=udid_b), dev_a]
+            elif mode == "dup_uuid_rows":
+                client.list_devices.return_value = [
+                    dev_a,
+                    replace(dev_a, name="other", state="Stopped", home=False),
+                ]
+            return NativeBootResult(uid, 1.0, True, "Running")
+
+        client.start_device_by_uuid = MagicMock(side_effect=_start_uuid)
+        res = driver.boot_device("phone")
+        assert res.ok is False
+        if mode == "pre_home_dup":
+            client.start_device_by_uuid.assert_not_called()
+
+    @pytest.mark.parametrize("mode", ["repair", "tombstone", "unreadable_lstat", "unreadable_scan"])
+    def test_round67_clearance_lock_and_unreadable_fallback_intent_dir(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+    ) -> None:
+        """CR R67 F5c & F4e: Completed-thaw clearance runs under Turbo's .freeze.lock (blocking
+        concurrent freeze interleaving), and unreadable .thaw-intents refuses before thaw."""
+        import errno as errno_mod
+        import fcntl as fcntl_mod
+        from dataclasses import replace
+
+        from simbox.errors import IphoneBridgeError
+        from simbox.turbo import pool as turbo_pool
+        from simbox.turbo.freeze import thaw_intent_paths
+
+        udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+        paths = _make_paths(tmp_path)
+        dev_a = replace(_make_x86sim_device("phone", state="Running", home=True), id=udid_a)
+        client = MagicMock()
+        client.list_devices.return_value = [dev_a]
+        turbo = NativeTurboClient(paths=paths, list_devices_fn=client.list_devices)
+        monkeypatch.setenv("SIMBOX_CGROUP_FREEZE_EXCLUSIVE", "1")
+        monkeypatch.setattr(turbo_pool, "_discover_device_pids", lambda *_a, **_kw: [(4242, 123)])
+        monkeypatch.setattr(
+            turbo_pool,
+            "_find_dedicated_cgroup_freeze_file",
+            lambda *_a, **_kw: paths.home / "cgroup.freeze",
+        )
+        cg_writes: list[str] = []
+        monkeypatch.setattr(
+            turbo_pool,
+            "_write_cgroup_freeze_value",
+            lambda _p, val, **_kw: cg_writes.append(val) or (10, 20),
+        )
+        monkeypatch.setattr(
+            turbo, "ps", lambda *_a, **_kw: {"udid": udid_a, "processes": [{"linux_pid": 4242}]}
+        )
+        assert turbo.freeze_device("phone").device_uuid == udid_a
+        driver = LinuxX86SimDriver(paths=paths, client=client, turbo_client=turbo)
+
+        if mode in {"unreadable_lstat", "unreadable_scan"}:
+            fb_dir = thaw_intent_paths(paths.native_freeze_dir, "phone")[1].parent
+            fb_dir.mkdir(parents=True, exist_ok=True)
+            attr = "lstat" if mode == "unreadable_lstat" else "scandir"
+            orig_fn = getattr(os, attr)
+
+            def _deny(path: object, *a: object, **kw: object) -> Any:
+                if path == fb_dir:
+                    raise PermissionError(errno_mod.EACCES, "unreadable")
+                return orig_fn(path, *a, **kw)
+
+            monkeypatch.setattr(os, attr, _deny)
+            res = driver.boot_device("phone")
+            assert res.ok is False
+            assert cg_writes == ["1"]
+            return
+
+        state_file = paths.native_freeze_dir / "phone.json"
+        orig_unlink = Path.unlink
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                Path,
+                "unlink",
+                lambda self_p, *a, **kw: (
+                    (_ for _ in ()).throw(PermissionError(errno_mod.EACCES, "no unlink"))
+                    if self_p == state_file
+                    else orig_unlink(self_p, *a, **kw)
+                ),
+            )
+            if mode == "repair":
+                orig_write = os.write
+                mp.setattr(
+                    os,
+                    "write",
+                    lambda fd, data: (
+                        (_ for _ in ()).throw(OSError(errno_mod.EIO, "tombstone fail"))
+                        if b'"thawed"' in data
+                        else orig_write(fd, data)
+                    ),
+                )
+            with pytest.raises(IphoneBridgeError):
+                turbo.thaw_device("phone")
+
+        lock_blocked = [False]
+        orig_classify = driver._is_completed_thaw_clearance
+
+        def _probe_lock(*args: Any, **kwargs: Any) -> bool:
+            with (paths.native_freeze_dir / ".freeze.lock").open("r+") as lf:
+                try:
+                    fcntl_mod.flock(lf, fcntl_mod.LOCK_EX | fcntl_mod.LOCK_NB)
+                except BlockingIOError:
+                    lock_blocked[0] = True
+                else:
+                    fcntl_mod.flock(lf, fcntl_mod.LOCK_UN)
+            return orig_classify(*args, **kwargs)
+
+        monkeypatch.setattr(driver, "_is_completed_thaw_clearance", _probe_lock)
+        res = driver.boot_device("phone")
+        assert res.ok is True
+        assert lock_blocked[0] is True
+
+    @pytest.mark.parametrize("mode", ["steady", "rename_after_ready", "swap_out", "swap_back"])
+    def test_round67_native_start_readiness_uuid_binding_and_topology_uuid_persist(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+    ) -> None:
+        """CR R67 F1 & F3b/F3d: NativeBootResult readiness UUID binds cold start to the expected
+        device (rejecting swap_out/swap_back while preserving post-readiness rename), and
+        apply_topology persists the verified UUID from already-running x86sim devices."""
+        from dataclasses import replace
+
+        from simbox.fabric import topology
+
+        udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+        udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+        paths = _make_paths(tmp_path)
+        dev_a = replace(_make_x86sim_device("phone", state="Running", home=True), id=udid_a)
+        client = MagicMock()
+        client.supports_exclusive_uuid_start = False
+        client.list_devices.return_value = [replace(dev_a, state="Stopped", home=False)]
+
+        def _start(name: str, *, expected_uuid: str | None = None) -> NativeBootResult:
+            assert expected_uuid == udid_a
+            if mode == "steady":
+                client.list_devices.return_value = [dev_a]
+                return NativeBootResult(name, 1.0, True, "Running", device_uuid=udid_a)
+            if mode == "rename_after_ready":
+                client.list_devices.return_value = [replace(dev_a, name="other")]
+                return NativeBootResult(name, 1.0, True, "Running", device_uuid=udid_a)
+            if mode == "swap_out":
+                client.list_devices.return_value = [
+                    replace(dev_a, name="other"),
+                    replace(dev_a, name="third", id=udid_b),
+                ]
+                return NativeBootResult(name, 1.0, True, "Running", device_uuid=udid_b)
+            client.list_devices.return_value = [dev_a, replace(dev_a, name="third", id=udid_b)]
+            return NativeBootResult(name, 1.0, True, "Running", device_uuid=udid_b)
+
+        client.start_device = _start
+        driver = LinuxX86SimDriver(paths=paths, client=client)
+        res = driver.boot_device("phone")
+        # Non-exclusive start requires preserving the display-name binding (only steady passes).
+        assert res.ok is (mode == "steady")
+        if mode == "steady":
+            # Verify apply_topology persists verified UUID from already_running so teardown
+            # never stops a replacement holding the display name.
+            client.list_devices.return_value = [dev_a]
+            client.supports_exclusive_uuid_stop = True
+            client.stop_device_by_uuid = MagicMock(return_value="stopped")
+            client.stop_device = MagicMock(return_value="stopped")
+            monkeypatch.setattr(
+                driver,
+                "probe_capabilities",
+                lambda *_a, **_kw: NodeCapabilityManifest(
+                    node_id=driver._node_id,
+                    backend=BackendKind.LINUX_X86SIM,
+                    provenance=HardwareProvenance.LINUX_EMULATED,
+                    host_os="linux",
+                    host_arch="x86_64",
+                    status=NodeStatus.READY,
+                    cpu_cores=4,
+                    memory_gb=16.0,
+                    supported_platforms=("ios",),
+                    supported_steps=(StepKind.BOOT,),
+                    labels=("local",),
+                    probed_at="2026-01-01T00:00:00Z",
+                ),
+            )
+            reg = DriverRegistry()
+            reg.register(driver)
+            spec = topology.SimboxProjectSpec(
+                project_name="example",
+                devices=(DeviceSpec(name="phone", platform="ios", preset="iPhone"),),
+            )
+            up = topology.apply_topology(
+                spec, paths=paths, registry=reg, dry_run=False, record_provenance=False
+            )
+            assert up.ok, up.errors
+            client.list_devices.return_value = [
+                replace(dev_a, name="other"),
+                replace(dev_a, id=udid_b),
+            ]
+            down = topology.teardown_topology(spec, paths=paths, registry=reg, dry_run=False)
+            assert down.ok, down.errors
+            client.stop_device_by_uuid.assert_called_once_with(udid_a)
+            client.stop_device.assert_not_called()
+
+    @pytest.mark.parametrize("outcome", ["steady", "swap", "lost_name", "sim_env_replaced"])
+    @pytest.mark.parametrize("via", ["direct", "pool"])
+    def test_round67_x86sim_folder_ids_bind_start_and_wait_to_validated_device_path(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        outcome: str,
+        via: str,
+    ) -> None:
+        """F1 production schema-1 folder IDs: resolve SIMULATOR_UDID from sim.env, bind start
+        and wait to the same validated device path, prevent display-name swaps from starting B,
+        and reject replacement, lost name bindings, and delete/recreate UDID changes before grant.
+        Paths alone are never treated as UUID exclusivity for post-thaw fallback."""
+        from dataclasses import replace
+
+        from simbox.core.fs import atomic_write_json
+        from simbox.fabric.warm_pool import (
+            WarmPoolSlot,
+            WarmPoolSnapshot,
+            acquire_warm_slot,
+            canonical_slot_id,
+            get_warm_pool_status,
+            warm_pool_state_path,
+        )
+        from simbox.turbo import pool as turbo_pool
+
+        udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+        udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+        paths = _make_paths(tmp_path)
+        alpha_dir = tmp_path / "device-a64-alpha"
+        beta_dir = tmp_path / "device-a64-beta"
+        for dev_dir, uid in ((alpha_dir, udid_a), (beta_dir, udid_b)):
+            dev_dir.mkdir()
+            (dev_dir / "data").mkdir()
+            (dev_dir / "sim.env").write_text(f"SIMULATOR_UDID={uid}\n", encoding="utf-8")
+
+        alpha = replace(
+            _make_x86sim_device("phone", state="off", home=False),
+            id=alpha_dir.name,
+            path=str(alpha_dir),
+        )
+        beta = replace(
+            _make_x86sim_device("tablet", state="off", home=False),
+            id=beta_dir.name,
+            path=str(beta_dir),
+        )
+        current: list[X86SimDevice] = [alpha, beta]
+        client = NativeSimulatorClient(paths=paths)
+        seen_args: list[list[str]] = []
+        started_ids: list[str] = []
+
+        def _fake_run(args: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+            seen_args.append(list(args))
+            if args[0] == "start":
+                if outcome == "swap":
+                    current[:] = [replace(alpha, name="tablet"), replace(beta, name="phone")]
+                elif outcome == "lost_name":
+                    current[:] = [replace(alpha, name="tablet"), beta]
+                elif outcome == "sim_env_replaced":
+                    (alpha_dir / "sim.env").write_text(
+                        f"SIMULATOR_UDID={udid_b}\n", encoding="utf-8"
+                    )
+                key = args[1]
+                target = next(x for x in current if key in (x.name, x.path, x.id))
+                started_ids.append(target.id)
+                current[:] = [
+                    replace(x, state="running", home=True) if x.id == target.id else x
+                    for x in current
+                ]
+            elif args[2:4] == ["wait", "home"]:
+                pass
+            else:
+                raise AssertionError(f"Unexpected x86sim args: {args}")
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        monkeypatch.setattr(client, "_run", _fake_run)
+        monkeypatch.setattr(client, "list_devices", lambda **_kw: list(current))
+
+        driver = LinuxX86SimDriver(paths=paths, client=client)
+        # Driver list_devices enriches schema-1 folder entries with SIMULATOR_UDID from sim.env.
+        listed = driver.list_devices()
+        assert listed[0]["id"] == "device-a64-alpha"
+        assert listed[0]["udid"] == udid_a
+        assert listed[1]["udid"] == udid_b
+
+        slot = WarmPoolSlot(
+            slot_id=canonical_slot_id(BackendKind.LINUX_X86SIM, "phone"),
+            device_name="phone",
+            backend=BackendKind.LINUX_X86SIM,
+            state="cold",
+            aliases=("phone", udid_a),
+            updated_at="2026-12-14T00:00:00Z",
+        )
+        state_file = warm_pool_state_path(paths)
+        state_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        atomic_write_json(state_file, WarmPoolSnapshot(slots=(slot,)).to_dict(), mode=0o600)
+
+        res = (
+            acquire_warm_slot(
+                paths,
+                backend=BackendKind.LINUX_X86SIM,
+                device_name="phone",
+                driver=driver,
+                owner="bob",
+                auto_warm=True,
+            )
+            if via == "pool"
+            else driver.boot_device("phone")
+        )
+        persisted = get_warm_pool_status(paths).slots[0]
+
+        # Both start and wait MUST bind to the exact same validated device path (never bare name).
+        assert seen_args[0][:2] == ["start", str(alpha_dir)]
+        assert seen_args[1][:4] == ["--phone", str(alpha_dir), "wait", "home"]
+        assert beta_dir.name not in started_ids
+        if outcome == "steady":
+            assert res.ok is True
+            assert started_ids == [alpha_dir.name]
+            if via == "pool":
+                assert persisted.lease_owner == "bob"
+        else:
+            assert res.ok is False
+            assert persisted.lease_owner is None
+
+        # Post-thaw zero-resume fallback STILL refuses without exclusive UUID start even when
+        # a validated device path exists (paths alone do not protect delete/recreate).
+        if outcome == "steady" and via == "direct":
+            paths_fb = _make_paths(tmp_path / "fb")
+            paths_fb.native_freeze_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            current[:] = [alpha, beta]
+            seen_args.clear()
+            started_ids.clear()
+            turbo = NativeTurboClient(paths=paths_fb, list_devices_fn=client.list_devices)
+            rec = FrozenDeviceRecord(
+                device="phone",
+                method="sigstop",
+                frozen_at="2026-12-14T00:00:00Z",
+                pids=((42424, 98765),),
+                device_uuid=udid_a,
+            )
+            (paths_fb.native_freeze_dir / "phone.json").write_text(
+                json.dumps(rec.to_dict()), encoding="utf-8"
+            )
+            monkeypatch.setattr(turbo_pool, "_open_verified_pidfd", lambda *_a, **_kw: None)
+            fb_driver = LinuxX86SimDriver(paths=paths_fb, client=client, turbo_client=turbo)
+            fb_res = fb_driver.boot_device("phone")
+            assert fb_res.ok is False
+            assert fb_res.data.get("ambiguous_cli_selector") is True
+            assert seen_args == []
+            assert started_ids == []
+
+    @pytest.mark.parametrize(
+        "outcome", ["steady", "swap", "lost_name", "unverified_path", "corrupt_sim_env"]
+    )
+    @pytest.mark.parametrize("via", ["direct", "pool"])
+    def test_round67_x86sim_created_device_binds_folder_path_and_uuid_before_start(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        outcome: str,
+        via: str,
+    ) -> None:
+        """F1 creation path: bind newly created x86sim folder path and SIMULATOR_UDID from
+        create_device() before dispatching start/wait, prevent swaps from starting B, and
+        fail closed on unverified created folders or corrupt sim.env."""
+        from dataclasses import replace
+
+        from simbox.fabric.warm_pool import acquire_warm_slot, get_warm_pool_status
+
+        udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+        udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+        paths = _make_paths(tmp_path)
+
+        def _make_folder(uid: str | None, dev_name: str, slug: str) -> X86SimDevice:
+            folder = tmp_path / f"device-a64-{slug}"
+            folder.mkdir()
+            (folder / "data").mkdir()
+            if uid is not None:
+                (folder / "sim.env").write_text(f"SIMULATOR_UDID={uid}\n", encoding="utf-8")
+            elif outcome == "corrupt_sim_env":
+                (folder / "sim.env").write_text("SIMULATOR_UDID=not-a-uuid\n", encoding="utf-8")
+            return replace(
+                _make_x86sim_device(dev_name, state="off", home=False),
+                id=folder.name,
+                path=str(folder),
+            )
+
+        beta = _make_folder(udid_b, "tablet", "beta")
+        current: list[X86SimDevice] = [beta]
+        client = NativeSimulatorClient(paths=paths)
+        seen_args: list[list[str]] = []
+        started_ids: list[str] = []
+
+        def _fake_run(args: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+            seen_args.append(list(args))
+            out = ""
+            if args[:2] == ["device", "create"]:
+                if outcome == "unverified_path":
+                    out = "\n"
+                else:
+                    alpha_uid = None if outcome == "corrupt_sim_env" else udid_a
+                    alpha = _make_folder(alpha_uid, "phone", "alpha")
+                    current.insert(0, alpha)
+                    out = f"{alpha.path}\n"
+            elif args[0] == "start":
+                if outcome == "swap":
+                    current[:] = [replace(current[0], name="tablet"), replace(beta, name="phone")]
+                elif outcome == "lost_name":
+                    current[:] = [replace(current[0], name="tablet"), beta]
+                target = next(x for x in current if args[1] in (x.name, x.path, x.id))
+                started_ids.append(target.id)
+                current[:] = [
+                    replace(x, state="running", home=True) if x.id == target.id else x
+                    for x in current
+                ]
+            elif args[2:4] == ["wait", "home"]:
+                pass
+            else:
+                raise AssertionError(f"Unexpected args: {args}")
+            return subprocess.CompletedProcess(args, 0, out, "")
+
+        monkeypatch.setattr(client, "_run", _fake_run)
+        monkeypatch.setattr(client, "list_devices", lambda **_kw: list(current))
+        driver = LinuxX86SimDriver(paths=paths, client=client)
+
+        res = (
+            acquire_warm_slot(
+                paths,
+                backend=BackendKind.LINUX_X86SIM,
+                device_name="phone",
+                preset="iphone18-pro",
+                driver=driver,
+                owner="bob",
+                auto_warm=True,
+            )
+            if via == "pool"
+            else driver.boot_device("phone", preset="iphone18-pro")
+        )
+        rows = get_warm_pool_status(paths).slots
+        assert beta.id not in started_ids
+        if outcome == "steady":
+            assert res.ok is True
+            assert started_ids == ["device-a64-alpha"]
+            assert seen_args[1][:2] == ["start", str(tmp_path / "device-a64-alpha")]
+            assert seen_args[2][:4] == [
+                "--phone",
+                str(tmp_path / "device-a64-alpha"),
+                "wait",
+                "home",
+            ]
+            if via == "pool":
+                assert any(s.lease_owner == "bob" for s in rows)
+        elif outcome in {"unverified_path", "corrupt_sim_env"}:
+            assert res.ok is False
+            assert started_ids == []
+            assert not any(s.lease_owner for s in rows)
+            assert driver.last_boot_transition is not None
+            assert driver.last_boot_transition.get("rollback_unauthorized") is True
+            assert driver.last_boot_transition["did_transition"] is False
+        else:
+            assert res.ok is False
+            assert not any(s.lease_owner for s in rows)
+            assert seen_args[1][:2] == ["start", str(tmp_path / "device-a64-alpha")]
+            assert seen_args[2][:4] == [
+                "--phone",
+                str(tmp_path / "device-a64-alpha"),
+                "wait",
+                "home",
+            ]
 
 
 # ---------------------------------------------------------------------------

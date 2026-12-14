@@ -2834,3 +2834,122 @@ def test_native_boot_reports_readiness(
         assert payload["type"] == "IphoneBridgeError"
         assert state in payload["error"]
         assert "simbox native devices" in payload["hint"]
+
+
+def test_x86sim_device_path_validation_and_sim_env_udid_resolution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Validate x86sim v0.12.6 folder-ID path checks, sim.env UDID parsing, and symlink guards."""
+    from simbox.native import (
+        read_x86sim_device_udid_from_path,
+        resolve_x86sim_device_uuid,
+        validate_x86sim_device_path,
+    )
+
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+
+    alpha = tmp_path / "device-a64-alpha"
+    alpha.mkdir()
+    (alpha / "data").mkdir()
+    (alpha / "sim.env").write_text(
+        f"# x86sim env\nexport SIMULATOR_UDID='{udid_a.upper()}'\n",
+        encoding="utf-8",
+    )
+    assert validate_x86sim_device_path(str(alpha), expected_id="device-a64-alpha") == alpha
+    assert validate_x86sim_device_path(str(alpha), expected_id="device-a64-other") is None
+    assert read_x86sim_device_udid_from_path(str(alpha), expected_id="device-a64-alpha") == udid_a
+
+    dev = X86SimDevice(
+        id="device-a64-alpha",
+        name="phone",
+        model="iPhone 18 Pro",
+        os_version="27.2",
+        installed=True,
+        state="off",
+        home=False,
+        responsive=None,
+        hung=False,
+        memory_mb=0.0,
+        gpu_memory_mb=0.0,
+        cpu_pct=0.0,
+        processes=0,
+        uptime_ms=0,
+        path=str(alpha),
+    )
+    assert resolve_x86sim_device_uuid(dev) == udid_a
+
+    # Symlink device directory and symlink sim.env fail closed.
+    link_dir = tmp_path / "device-a64-link"
+    link_dir.symlink_to(alpha)
+    assert validate_x86sim_device_path(str(link_dir), expected_id="device-a64-link") is None
+    assert read_x86sim_device_udid_from_path(str(link_dir), expected_id="device-a64-link") is None
+
+    sym_dev = tmp_path / "device-a64-symenv"
+    sym_dev.mkdir()
+    (sym_dev / "data").mkdir()
+    (sym_dev / "sim.env").symlink_to(alpha / "sim.env")
+    assert validate_x86sim_device_path(str(sym_dev), expected_id="device-a64-symenv") is None
+    assert read_x86sim_device_udid_from_path(str(sym_dev), expected_id="device-a64-symenv") is None
+
+    # Conflicting SIMULATOR_UDID lines fail closed.
+    bad_env = tmp_path / "device-a64-conflict"
+    bad_env.mkdir()
+    (bad_env / "data").mkdir()
+    (bad_env / "sim.env").write_text(
+        f"SIMULATOR_UDID={udid_a}\nSIMULATOR_UDID={udid_b}\n",
+        encoding="utf-8",
+    )
+    assert (
+        read_x86sim_device_udid_from_path(str(bad_env), expected_id="device-a64-conflict") is None
+    )
+
+    # Direct NativeSimulatorClient.start_device(..., expected_uuid=...) binds start+wait to path
+    # and rejects an explicit invalid/mismatched device_path before dispatching start.
+    exe = tmp_path / "x86sim"
+    exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    exe.chmod(0o700)
+    client = NativeSimulatorClient(binary_path=exe)
+    called: list[list[str]] = []
+    monkeypatch.setattr(
+        client,
+        "_run",
+        lambda args, **_kw: (
+            called.append(list(args)) or subprocess.CompletedProcess(args, 0, "", "")
+        ),
+    )
+    monkeypatch.setattr(
+        client,
+        "list_devices",
+        lambda **_kw: [
+            X86SimDevice(
+                id="device-a64-alpha",
+                name="phone",
+                model="iPhone 18 Pro",
+                os_version="27.2",
+                installed=True,
+                state="running",
+                home=True,
+                responsive=True,
+                hung=False,
+                memory_mb=100.0,
+                gpu_memory_mb=10.0,
+                cpu_pct=1.0,
+                processes=10,
+                uptime_ms=1000,
+                path=str(alpha),
+            )
+        ],
+    )
+    with pytest.raises(IphoneBridgeError, match="Invalid or unreadable x86sim device path"):
+        client.start_device("phone", device_path=link_dir)
+    with pytest.raises(IphoneBridgeError, match=udid_b):
+        client.start_device("phone", expected_uuid=udid_b, device_path=alpha)
+    assert called == []
+
+    boot = client.start_device("phone", expected_uuid=udid_a)
+    assert boot.reached_home is True
+    assert boot.device_uuid == udid_a
+    assert boot.device_path == str(alpha)
+    assert called[0] == ["start", str(alpha)]
+    assert called[1][:4] == ["--phone", str(alpha), "wait", "home"]

@@ -228,8 +228,9 @@ def test_pending_retry_matches_last_released_selector_after_alias_removal(
         lease_id="wpl-live",
         lease_expires_at="2099-01-01T00:00:00Z",
     )
+    first = pending(FIRST, "alice")
     second = replace(pending(SECOND, "alice"), aliases=(SECOND,), last_released_selector="phone")
-    rows = (live, pending(FIRST, "alice"), second)
+    rows = (live, first, second)
     state = warm_pool_state_path(paths)
     state.parent.mkdir(parents=True, mode=0o700)
     atomic_write_json(state, WarmPoolSnapshot(slots=rows).to_dict(), mode=0o600)
@@ -249,4 +250,98 @@ def test_pending_retry_matches_last_released_selector_after_alias_removal(
     assert result.ok, result.detail
     assert result.slot_id == second.slot_id
     assert driver.stops == [SECOND]
-    assert get_warm_pool_status(paths).get_slot_by_id(live.slot_id) == live
+    snap_after = get_warm_pool_status(paths)
+    assert snap_after.get_slot_by_id(live.slot_id) == live
+    assert snap_after.get_slot_by_id(first.slot_id) == first
+
+
+@pytest.mark.parametrize("force", [True, False])
+@pytest.mark.parametrize("rebound", [True, False])
+def test_pending_release_stays_bound_to_original_uuid(
+    tmp_path: Path, force: bool, rebound: bool
+) -> None:
+    from dataclasses import replace
+
+    paths = SimboxPaths(home=tmp_path)
+    target = SECOND if rebound else FIRST
+    slot = replace(pending(target, "alice"), last_released_uuid=FIRST.upper())
+    state = warm_pool_state_path(paths)
+    state.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(state, WarmPoolSnapshot(slots=(slot,)).to_dict(), mode=0o600)
+    before = state.read_bytes()
+    driver = RecordingDriver()
+    result = release_warm_slot(
+        paths,
+        backend=BACKEND,
+        device_name=target,
+        driver=driver,
+        owner="alice",
+        lease_id=slot.last_released_lease_id,
+        cool_after=True,
+        allow_stop=True,
+        force=force,
+    )
+    if rebound:
+        assert not result.ok and not driver.stops and state.read_bytes() == before
+        assert result.data["cool_result"]["data"]["dispatched"] is False
+    else:
+        assert result.ok and driver.stops == [FIRST]
+
+
+@pytest.mark.parametrize("uid", [FIRST, SECOND])
+def test_round67_duplicate_lease_advice_distinguishes_overlapping_vs_distinct_uuids(
+    tmp_path: Path, uid: str
+) -> None:
+    """CR R67 F9: Recommend specifying a unique device UUID only when it distinguishes the
+    claimants; otherwise direct operators to matching_slot_ids without modifying state."""
+    from dataclasses import replace
+
+    paths = SimboxPaths(home=tmp_path / "box")
+    first = replace(pending(FIRST, "alice"), last_released_lease_id="dup")
+    second = replace(
+        first,
+        slot_id=canonical_slot_id(BACKEND, "old"),
+        device_name="old",
+        aliases=("old", "phone", uid),
+        last_released_uuid=uid,
+    )
+    state = warm_pool_state_path(paths)
+    state.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    atomic_write_json(state, WarmPoolSnapshot(slots=(first, second)).to_dict(), mode=0o600)
+    before = state.read_bytes()
+    driver = RecordingDriver()
+
+    by_name = release_warm_slot(
+        paths,
+        backend=BACKEND,
+        driver=driver,
+        device_name="phone",
+        owner="alice",
+        lease_id="dup",
+        cool_after=True,
+        allow_stop=True,
+    )
+    assert not by_name.ok and not driver.stops and state.read_bytes() == before
+    assert by_name.data.get("matching_slot_ids") == sorted([first.slot_id, second.slot_id])
+    if uid == FIRST:
+        assert "Specify a unique device UUID" not in by_name.detail
+        assert "matching_slot_ids" in by_name.detail
+    else:
+        assert "Specify a unique device UUID" in by_name.detail
+
+    by_uid = release_warm_slot(
+        paths,
+        backend=BACKEND,
+        driver=driver,
+        device_name=FIRST,
+        owner="alice",
+        lease_id="dup",
+        cool_after=True,
+        allow_stop=True,
+    )
+    if uid == FIRST:
+        assert not by_uid.ok and not driver.stops and state.read_bytes() == before
+        assert "Specify a unique device UUID" not in by_uid.detail
+        assert "matching_slot_ids" in by_uid.detail
+    else:
+        assert by_uid.ok and driver.stops == [FIRST]

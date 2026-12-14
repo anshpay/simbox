@@ -1397,6 +1397,65 @@ class TestWarmPoolReviewRegressions:
         assert acq_after.ok is True
         assert acq_after.state == "leased"
 
+    @pytest.mark.parametrize("cool", [True, False])
+    @pytest.mark.parametrize("fail", [True, False])
+    def test_release_during_boot_keeps_exact_retry_until_replacement(
+        self, tmp_path: Path, cool: bool, fail: bool
+    ) -> None:
+        paths = SimboxPaths(home=tmp_path)
+        backend = BackendKind.LINUX_X86SIM
+        driver = _FakeX86SimDriverWithThaw()
+        prior = acquire_warm_slot(
+            paths, backend=backend, device_name="phone", driver=driver, owner="alice"
+        ).slot
+        assert prior is not None and prior.lease_id is not None
+
+        def release(name: str) -> None:
+            result = release_warm_slot(
+                paths,
+                backend=backend,
+                device_name=name,
+                owner="alice",
+                lease_id=prior.lease_id,
+                driver=driver,
+                cool_after=cool,
+            )
+            assert result.data["released"]
+            if cool:
+                assert result.transition == "warming_in_progress"
+
+        driver.on_boot = release
+        driver.fail_boot = fail
+        result = warm_pool_device(
+            paths, backend=backend, device_name="phone", driver=driver, lease_owner="alice"
+        )
+        assert not result.ok
+        current = get_warm_pool_status(paths).slots[0]
+        assert current.lease_id is None and current.lease_generation == prior.lease_generation + 1
+        assert current.last_released_lease_id == prior.lease_id
+        assert current.last_released_owner == "alice"
+        assert (current.cooling_pending, current.late_cool_eligible) == (cool, not cool)
+
+        driver.on_boot = None
+        driver.fail_boot = False
+        next_lease = acquire_warm_slot(
+            paths, backend=backend, device_name="phone", driver=driver, owner="bob"
+        ).slot
+        assert next_lease is not None and next_lease.lease_id not in (None, prior.lease_id)
+        assert next_lease.last_released_lease_id is None
+        driver.calls.clear()
+        retry = release_warm_slot(
+            paths,
+            backend=backend,
+            device_name="phone",
+            owner="alice",
+            lease_id=prior.lease_id,
+            driver=driver,
+            cool_after=True,
+        )
+        assert not retry.ok and get_warm_pool_status(paths).slots[0] == next_lease
+        assert not any(call[0] in {"freeze_device", "stop_device"} for call in driver.calls)
+
     def test_warm_does_not_restore_lease_released_during_warming(self, tmp_path: Path) -> None:
         """CodeRabbit 1589: release during same-owner warm must stay released on commit."""
         paths = SimboxPaths(home=tmp_path / "simbox")
@@ -22806,13 +22865,23 @@ class TestWarmPoolRound27Regressions:
             def _thaw(*args: Any, **kwargs: Any) -> Any:
                 out = orig_thaw(*args, **kwargs)
                 assert out["resumed_processes"] == 0
-                native.list_devices.return_value = [
-                    replace(
-                        dev_a,
-                        state="Running" if mode == "settling" else "Stopped",
-                        home=False,
-                    )
-                ]
+                if mode == "lost":
+                    native.list_devices.return_value = [
+                        replace(dev_a, id=udid_b, state="Stopped", home=False)
+                    ]
+                elif mode == "concurrent":
+                    native.list_devices.return_value = [
+                        replace(dev_a, state="Stopped", home=False),
+                        replace(dev_a, id=udid_b, state="Running", home=True),
+                    ]
+                else:
+                    native.list_devices.return_value = [
+                        replace(
+                            dev_a,
+                            state="Running" if mode == "settling" else "Stopped",
+                            home=False,
+                        )
+                    ]
                 return out
 
             monkeypatch.setattr(turbo, "thaw_device", _thaw)
@@ -22830,6 +22899,9 @@ class TestWarmPoolRound27Regressions:
             return NativeBootResult(name, 1.0, True, "Running")
 
         native.start_device = MagicMock(side_effect=_start)
+        native.start_device_by_uuid = MagicMock(
+            side_effect=AssertionError("start_device_by_uuid must not be called")
+        )
         native.create_device = MagicMock(side_effect=AssertionError("create must not be called"))
 
         driver = LinuxX86SimDriver(paths=paths, client=native, turbo_client=turbo)
@@ -22843,6 +22915,7 @@ class TestWarmPoolRound27Regressions:
         after = get_warm_pool_status(paths).get_slot(backend, "phone")
         assert after is not None
         native.create_device.assert_not_called()
+        native.start_device_by_uuid.assert_not_called()
         if mode == "normal_cold_no_freeze":
             assert res.ok is True
             assert effects == [("start", udid_a)]
@@ -23399,8 +23472,10 @@ class TestWarmPoolRound27Regressions:
             assert acq.ok is False
             return
 
-        assert isinstance(turbo.freeze_device("phone"), FrozenDeviceRecord)
-        if mode != "lock":
+        assert isinstance(
+            turbo.freeze_device(name if mode == "incomplete" else "phone"), FrozenDeviceRecord
+        )
+        if mode not in {"lock", "incomplete"}:
             orig_unlink = Path.unlink
 
             def _interrupt_unlink(self_path: Path, *args: object, **kwargs: object) -> None:
@@ -23413,13 +23488,32 @@ class TestWarmPoolRound27Regressions:
                 with pytest.raises(KeyboardInterrupt):
                     turbo.thaw_device("phone")
             marker = thaw_intent_paths(paths.native_freeze_dir, "phone")[0]
-            if mode in {"move_corrupt", "incomplete"}:
-                freeze_file.rename(freeze_file.with_name("old.json"))
             if mode == "move_corrupt":
+                freeze_file.rename(freeze_file.with_name("old.json"))
                 marker.write_text("{", encoding="utf-8")
 
         reads: list[str] = []
         if mode == "incomplete":
+            # Positive control: complete signature with no thaw intent certifies frozen.
+            ctrl_paths = SimboxPaths(home=tmp_path / "home_ctrl")
+            ctrl_turbo = NativeTurboClient(paths=ctrl_paths, list_devices_fn=drv.list_devices)
+            monkeypatch.setattr(
+                ctrl_turbo,
+                "ps",
+                lambda *_a, **_kw: {"udid": udid_a, "processes": [{"linux_pid": 4242}]},
+            )
+            assert isinstance(ctrl_turbo.freeze_device(name), FrozenDeviceRecord)
+            ctrl_state = warm_pool_state_path(ctrl_paths)
+            ctrl_state.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            ctrl_state.write_text(
+                json.dumps(WarmPoolSnapshot(slots=(slot,), updated_at=utc_now_iso()).to_dict()),
+                encoding="utf-8",
+            )
+            ctrl_state.chmod(0o600)
+            reconcile_warm_pool(ctrl_paths, drivers={backend: drv})
+            ctrl_cur = get_warm_pool_status(ctrl_paths).get_slot(backend, name)
+            assert ctrl_cur is not None and ctrl_cur.state == "frozen"
+
             monkeypatch.setattr(
                 wp, "_capture_x86sim_freeze_dir_signature", lambda *_a: ("incomplete", None)
             )
@@ -23459,10 +23553,19 @@ class TestWarmPoolRound27Regressions:
             reconcile_warm_pool(paths, drivers={backend: drv})
             cur = get_warm_pool_status(paths).get_slot(backend, name)
             assert cur is not None
-            assert cur.state != "frozen"
+            assert cur.state == "cold"
             assert cur.cooling_pending is True
             assert cur.last_error == err
         assert reads == []
+        cached_acq = acquire_warm_slot(
+            paths,
+            device_name="phone",
+            backend=backend,
+            owner="alice",
+            driver=drv,
+            auto_warm=False,
+        )
+        assert cached_acq.ok is False
 
     @pytest.mark.parametrize(
         "mode", ["normal", "full", "reassign", "cool", "cached_by_id", "cached_by_name"]
@@ -23596,3 +23699,318 @@ class TestWarmPoolRound27Regressions:
         assert dict(after.tracked_freeze_record_owners).get("old.json") == (
             udid_a if mode == "reassign" else udid_b
         )
+
+    @pytest.mark.parametrize("fault", ["lstat", "scandir"])
+    def test_round67_pool_acquire_refuses_before_thaw_when_fallback_intent_dir_unreadable(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+    ) -> None:
+        """CR R67 Outside #1 (F4e): acquire_warm_slot refuses before cgroup thaw when
+        .thaw-intents returns EACCES on lstat or scandir."""
+        import errno as _errno
+        from unittest.mock import MagicMock
+
+        from simbox.fabric.drivers import LinuxX86SimDriver
+        from simbox.native import X86SimDevice
+        from simbox.turbo import NativeTurboClient
+        from simbox.turbo import pool as turbo_pool
+        from simbox.turbo.freeze import thaw_intent_paths
+
+        udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+        paths = SimboxPaths(home=tmp_path / "home")
+        backend = BackendKind.LINUX_X86SIM
+        dev_a = X86SimDevice(
+            name="phone",
+            id=udid_a,
+            model="iPhone 18 Pro",
+            os_version="iOS 27.2",
+            state="Running",
+            installed=True,
+            home=True,
+            responsive=True,
+            hung=False,
+            memory_mb=512.0,
+            gpu_memory_mb=64.0,
+            cpu_pct=0.0,
+            processes=1,
+            uptime_ms=10,
+            path="/fake",
+        )
+        native = MagicMock()
+        native.list_devices.return_value = [dev_a]
+        turbo = NativeTurboClient(paths=paths, list_devices_fn=native.list_devices)
+        monkeypatch.setenv("SIMBOX_CGROUP_FREEZE_EXCLUSIVE", "1")
+        monkeypatch.setattr(turbo_pool, "_discover_device_pids", lambda *_a, **_kw: [(4242, 123)])
+        monkeypatch.setattr(
+            turbo_pool,
+            "_find_dedicated_cgroup_freeze_file",
+            lambda *_a, **_kw: paths.home / "cgroup.freeze",
+        )
+        cg_writes: list[str] = []
+        monkeypatch.setattr(
+            turbo_pool,
+            "_write_cgroup_freeze_value",
+            lambda _p, val, **_kw: cg_writes.append(val) or (10, 20),
+        )
+        monkeypatch.setattr(
+            turbo, "ps", lambda *_a, **_kw: {"udid": udid_a, "processes": [{"linux_pid": 4242}]}
+        )
+        assert turbo.freeze_device("phone").device_uuid == udid_a
+        fb = thaw_intent_paths(paths.native_freeze_dir, "phone")[1].parent
+        fb.mkdir(parents=True, exist_ok=True)
+        orig_fn = getattr(os, fault)
+
+        def _deny(path: object, *a: object, **kw: object) -> Any:
+            if path == fb:
+                raise PermissionError(_errno.EACCES, "unreadable")
+            return orig_fn(path, *a, **kw)
+
+        monkeypatch.setattr(os, fault, _deny)
+        drv = LinuxX86SimDriver(paths=paths, client=native, turbo_client=turbo)
+        res = acquire_warm_slot(
+            paths, device_name="phone", backend=backend, owner="bob", driver=drv
+        )
+        assert res.ok is False
+        assert cg_writes == ["1"]
+
+    @pytest.mark.parametrize("prior_owner", ["other", "same", "none"])
+    def test_round67_name_addressed_cool_records_backend_confirmed_owner(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prior_owner: str
+    ) -> None:
+        """CR R67 Outside #4 (F7c): Name-addressed x86sim freeze updates tracked owner from the
+        single backend-confirmed UUID even when dispatched_uuid is None."""
+        from unittest.mock import MagicMock
+
+        from simbox.fabric.drivers import LinuxX86SimDriver
+        from simbox.native import X86SimDevice
+        from simbox.turbo import NativeTurboClient
+        from simbox.turbo import pool as turbo_pool
+
+        udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+        udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+        paths = SimboxPaths(home=tmp_path / "home")
+        backend = BackendKind.LINUX_X86SIM
+        dev_a = X86SimDevice(
+            name="phone",
+            id=udid_a,
+            model="iPhone 18 Pro",
+            os_version="iOS 27.2",
+            state="Running",
+            installed=True,
+            home=True,
+            responsive=True,
+            hung=False,
+            memory_mb=512.0,
+            gpu_memory_mb=64.0,
+            cpu_pct=0.0,
+            processes=1,
+            uptime_ms=10,
+            path="/fake",
+        )
+        native = MagicMock()
+        native.list_devices.return_value = [dev_a]
+        turbo = NativeTurboClient(paths=paths, list_devices_fn=native.list_devices)
+        monkeypatch.setenv("SIMBOX_CGROUP_FREEZE_EXCLUSIVE", "1")
+        monkeypatch.setattr(turbo_pool, "_discover_device_pids", lambda *_a, **_kw: [(4242, 123)])
+        monkeypatch.setattr(
+            turbo_pool,
+            "_find_dedicated_cgroup_freeze_file",
+            lambda *_a, **_kw: paths.home / "cgroup.freeze",
+        )
+        monkeypatch.setattr(turbo_pool, "_write_cgroup_freeze_value", lambda *_a, **_kw: (10, 20))
+        monkeypatch.setattr(
+            turbo, "ps", lambda *_a, **_kw: {"udid": udid_a, "processes": [{"linux_pid": 4242}]}
+        )
+        drv = LinuxX86SimDriver(paths=paths, client=native, turbo_client=turbo)
+        prior_uid = {"other": udid_b, "same": udid_a, "none": None}[prior_owner]
+        slot = WarmPoolSlot(
+            slot_id=canonical_slot_id(backend, "phone"),
+            device_name="phone",
+            backend=backend,
+            state="warm",
+            aliases=("phone", udid_a),
+            tracked_freeze_record_basenames=("phone.json",) if prior_uid else (),
+            tracked_freeze_record_owners=(("phone.json", prior_uid),) if prior_uid else (),
+            updated_at=utc_now_iso(),
+        )
+        state_path = warm_pool_state_path(paths)
+        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        state_path.write_text(
+            json.dumps(WarmPoolSnapshot(slots=(slot,), updated_at=utc_now_iso()).to_dict()),
+            encoding="utf-8",
+        )
+        state_path.chmod(0o600)
+
+        cool_res = cool_pool_device(paths, backend=backend, device_name="phone", driver=drv)
+        assert cool_res.ok is True
+        cur = get_warm_pool_status(paths).get_slot(backend, "phone")
+        assert cur is not None
+        assert dict(cur.tracked_freeze_record_owners).get("phone.json") == udid_a
+        (paths.native_freeze_dir / "phone.json").write_text("{", encoding="utf-8")
+        reconcile_warm_pool(paths, drivers={backend: drv})
+        granted = acquire_warm_slot(
+            paths, device_name=udid_a, backend=backend, owner="bob", driver=drv, auto_warm=False
+        )
+        assert granted.ok is False
+
+    @pytest.mark.parametrize("copies", [31, 32, 34])
+    def test_round67_reconcile_cap_preserves_secondary_damaged_owner_and_mismatch_retains_refs(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, copies: int
+    ) -> None:
+        """CR R67 F7c & Outside #3 (F1c/F7c): Unresolved secondary freeze refs survive cap
+        merging ahead of 32+ verified copies across repeated reconciliations, and refused boot
+        commits (identity_mismatch) retain prior tracked freeze references."""
+        from unittest.mock import MagicMock
+
+        from simbox.fabric.drivers import LinuxX86SimDriver
+        from simbox.native import NativeBootResult, X86SimDevice
+        from simbox.turbo import FrozenDeviceRecord, NativeTurboClient
+
+        udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+        udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+        paths = SimboxPaths(home=tmp_path / "home")
+        paths.native_freeze_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        backend = BackendKind.LINUX_X86SIM
+        slot = WarmPoolSlot(
+            slot_id=canonical_slot_id(backend, udid_a),
+            device_name=udid_a,
+            backend=backend,
+            state="cold",
+            aliases=(udid_a, udid_b),
+            cooling_pending=True,
+            tracked_freeze_record_basenames=("old.json",),
+            tracked_freeze_record_owners=(("old.json", udid_b),),
+            updated_at=utc_now_iso(),
+        )
+        state_path = warm_pool_state_path(paths)
+        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        state_path.write_text(
+            json.dumps(WarmPoolSnapshot(slots=(slot,), updated_at=utc_now_iso()).to_dict()),
+            encoding="utf-8",
+        )
+        state_path.chmod(0o600)
+        (paths.native_freeze_dir / "old.json").write_text("{", encoding="utf-8")
+        for idx in range(copies):
+            rec = FrozenDeviceRecord(
+                device=f"copy{idx}",
+                method="sigstop",
+                frozen_at="2026-12-14T00:00:00Z",
+                pids=((4242, 123),),
+                device_uuid=udid_a,
+            )
+            (paths.native_freeze_dir / f"copy{idx}.json").write_text(
+                json.dumps(rec.to_dict()), encoding="utf-8"
+            )
+        drv = _FakeX86SimDriverWithThaw(
+            devices={
+                "phone": {"name": "phone", "id": udid_a, "state": "Running"},
+                "other": {"name": "other", "id": udid_b, "state": "Stopped"},
+            }
+        )
+        for _ in range(2):
+            reconcile_warm_pool(paths, drivers={backend: drv})
+            row_after = get_warm_pool_status(paths).get_slot(backend, udid_a)
+            assert row_after is not None
+            assert row_after.cooling_pending is True
+            assert dict(row_after.tracked_freeze_record_owners).get("old.json") == udid_b
+
+        # Verify boot_identity_mismatch retains tracked freeze references for A on refused commit.
+        if copies == 32:
+            m_paths = SimboxPaths(home=tmp_path / "mismatch")
+            m_paths.native_freeze_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            dev_a = X86SimDevice(
+                name="phone",
+                id=udid_a,
+                model="iPhone 18 Pro",
+                os_version="iOS 27.2",
+                state="Stopped",
+                installed=True,
+                home=False,
+                responsive=True,
+                hung=False,
+                memory_mb=512.0,
+                gpu_memory_mb=64.0,
+                cpu_pct=0.0,
+                processes=0,
+                uptime_ms=10,
+                path="/fake",
+            )
+            native = MagicMock()
+            native.list_devices.return_value = [dev_a]
+            turbo = NativeTurboClient(paths=m_paths, list_devices_fn=native.list_devices)
+            real_drv = LinuxX86SimDriver(paths=m_paths, client=native, turbo_client=turbo)
+            m_slot = WarmPoolSlot(
+                slot_id=canonical_slot_id(backend, "phone"),
+                device_name="phone",
+                backend=backend,
+                state="cold",
+                aliases=("phone", udid_a),
+                lease_owner="alice",
+                lease_id="wpl-current",
+                lease_generation=9,
+                lease_expires_at="2099-01-01T00:00:00Z",
+                freeze_record_name="old",
+                freeze_record_basename="old.json",
+                tracked_freeze_record_basenames=("old.json",),
+                tracked_freeze_record_owners=(("old.json", udid_a),),
+                updated_at=utc_now_iso(),
+            )
+            m_state = warm_pool_state_path(m_paths)
+            m_state.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            m_state.write_text(
+                json.dumps(WarmPoolSnapshot(slots=(m_slot,), updated_at=utc_now_iso()).to_dict()),
+                encoding="utf-8",
+            )
+            m_state.chmod(0o600)
+            orig_boot = real_drv.boot_device
+
+            def _swap_and_damage(name: str, *a: Any, **kw: Any) -> Any:
+                native.list_devices.return_value = [
+                    replace(dev_a, id=udid_b, state="Stopped", home=False),
+                    replace(dev_a, name="other", state="Stopped", home=False),
+                ]
+                out = orig_boot(name, *a, **kw)
+                (m_paths.native_freeze_dir / "old.json").write_text("{", encoding="utf-8")
+                return out
+
+            def _start_b(name: str) -> NativeBootResult:
+                native.list_devices.return_value = [
+                    replace(x, state="Running", home=True) if x.name == name else x
+                    for x in native.list_devices.return_value
+                ]
+                return NativeBootResult(name, 1.0, True, "Running")
+
+            native.start_device = MagicMock(side_effect=_start_b)
+            monkeypatch.setattr(real_drv, "boot_device", _swap_and_damage)
+            res = acquire_warm_slot(
+                m_paths,
+                backend=backend,
+                device_name="phone",
+                driver=real_drv,
+                owner="alice",
+                reentrant=True,
+                auto_warm=True,
+            )
+            assert res.ok is False and res.transition == "identity_mismatch"
+            cur_m = get_warm_pool_status(m_paths).get_slot(backend, "phone")
+            assert cur_m is not None
+            assert dict(cur_m.tracked_freeze_record_owners).get("old.json") == udid_a
+            release_warm_slot(
+                m_paths,
+                backend=backend,
+                device_name="phone",
+                driver=real_drv,
+                owner="alice",
+                lease_id="wpl-current",
+                cool_after=False,
+            )
+            native.list_devices.return_value = [replace(dev_a, state="Running", home=True)]
+            reconcile_warm_pool(m_paths, drivers={backend: real_drv})
+            bob = acquire_warm_slot(
+                m_paths,
+                backend=backend,
+                device_name=udid_a,
+                driver=real_drv,
+                owner="bob",
+                auto_warm=False,
+            )
+            assert bob.ok is False
