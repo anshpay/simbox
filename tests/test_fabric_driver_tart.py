@@ -15,7 +15,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -76,9 +76,12 @@ def _deterministic_try_rename_noreplace(src: Path, dst: Path) -> bool | None:
     return True
 
 
+_REAL_PROBE_OS_PROCESS_IDENTITY = mac_tart_vm._probe_os_process_identity
+
+
 @pytest.fixture(autouse=True)
 def _isolate_tart_host_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Keep all Tart unit tests isolated from host ~/.tart, disk space, and native rename."""
+    """Keep all Tart unit tests isolated from host ~/.tart, disk space, /proc/ps, and rename."""
     tart_home = tmp_path / "tart-home"
     (tart_home / "tmp").mkdir(parents=True, exist_ok=True)
     (tart_home / "vms").mkdir(parents=True, exist_ok=True)
@@ -86,6 +89,11 @@ def _isolate_tart_host_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> P
     monkeypatch.setenv("TART_HOME", str(tart_home))
     monkeypatch.setattr(core_fs.shutil, "disk_usage", lambda _path: _PLENTY_DISK_USAGE)
     monkeypatch.setattr(mac_tart_vm, "try_rename_noreplace", _deterministic_try_rename_noreplace)
+    monkeypatch.setattr(
+        mac_tart_vm,
+        "_probe_os_process_identity",
+        lambda _pid, *, timeout=2.0: ("dead", None),
+    )
     return tart_home
 
 
@@ -201,15 +209,21 @@ class _FakePopen:
         pid: int = 424242,
         poll_sequence: list[int | None] | None = None,
         exit_on_terminate: bool = True,
+        on_terminate: Callable[[], None] | None = None,
     ) -> None:
         self.argv = list(argv)
         self.pid = pid
         self._poll_sequence = list(poll_sequence) if poll_sequence is not None else []
         self._exit_on_terminate = exit_on_terminate
+        self._on_terminate = on_terminate
         self._returncode: int | None = None
         self.terminated = False
         self.killed = False
         self.wait_calls: list[float | None] = []
+
+    @property
+    def returncode(self) -> int | None:
+        return self._returncode
 
     def poll(self) -> int | None:
         if self._returncode is not None:
@@ -225,10 +239,14 @@ class _FakePopen:
         self.terminated = True
         if self._exit_on_terminate:
             self._returncode = -15
+            if self._on_terminate is not None:
+                self._on_terminate()
 
     def kill(self) -> None:
         self.killed = True
         self._returncode = -9
+        if self._on_terminate is not None:
+            self._on_terminate()
 
     def wait(self, timeout: float | None = None) -> int:
         self.wait_calls.append(timeout)
@@ -9520,8 +9538,13 @@ class TestTartLifecycleAndRollback:
 
         monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run_c)
         drv_c = MacTartVmDriver(paths=paths_c, tart_home=store_c, poll_interval=0.005)
-        proc_c1 = _FakePopen(["tart", "run", "vm-r22-1c"])
-        proc_c2 = _FakePopen(["tart", "run", "vm-r22-1c"])
+
+        def _stop_vm_c() -> None:
+            nonlocal vm_running_c
+            vm_running_c = False
+
+        proc_c1 = _FakePopen(["tart", "run", "vm-r22-1c"], on_terminate=_stop_vm_c)
+        proc_c2 = _FakePopen(["tart", "run", "vm-r22-1c"], on_terminate=_stop_vm_c)
         spawn_queue_c = [proc_c1, proc_c2]
 
         def _spawn_c(argv: list[str], **_kw: Any) -> _FakePopen:
@@ -9550,7 +9573,9 @@ class TestTartLifecycleAndRollback:
         assert ledger_c[res_key_c]["cleanup_retry_needed"] is True
 
         # Retry completes fenced cleanup while our exact token is still valid (no marker),
-        # reaps `proc_c1`, retires the reservation, and starts `proc_c2` cleanly!
+        # terminating ONLY `proc_c1` (NEVER name-based `tart stop`!), retiring the reservation,
+        # and starting `proc_c2` cleanly!
+        stop_cmds_c.clear()
         interrupt_stop_c = False
         ip_fail_c = False
         res_c2 = drv_c.boot_device("vm-r22-1c", boot_timeout=10.0)
@@ -9558,6 +9583,7 @@ class TestTartLifecycleAndRollback:
         assert res_c2.data["lifecycle_transition"] == "started"
         assert res_c2.data["published_live"] is False
         assert proc_c1.terminated is True
+        assert stop_cmds_c == []
         assert _read_sla_ledger(paths_c)["reservations"] == {}
         # Positive control: a normal successful boot STILL yields `started_by_us=True`!
         assert reconcile_boot_ownership(
@@ -9744,8 +9770,13 @@ class TestTartLifecycleAndRollback:
 
         monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run_b)
         drv_b = MacTartVmDriver(paths=paths_b, tart_home=store_b, poll_interval=0.005)
-        proc_b1 = _FakePopen(["tart", "run", "vm-r22-2b"])
-        proc_b2 = _FakePopen(["tart", "run", "vm-r22-2b"])
+
+        def _stop_vm_b() -> None:
+            nonlocal vm_running_b
+            vm_running_b = False
+
+        proc_b1 = _FakePopen(["tart", "run", "vm-r22-2b"], on_terminate=_stop_vm_b)
+        proc_b2 = _FakePopen(["tart", "run", "vm-r22-2b"], on_terminate=_stop_vm_b)
         spawn_queue_b = [proc_b1, proc_b2]
 
         def _spawn_b(argv: list[str], **_kw: Any) -> _FakePopen:
@@ -9776,8 +9807,8 @@ class TestTartLifecycleAndRollback:
         res_key_b = drv_b._sla_reservation_key("vm-r22-2b")
         assert res_key_b in _read_sla_ledger(paths_b)["reservations"]
 
-        # Clear EIO: retry via a FRESH driver instance in the same process cleans up `proc_b1`
-        # under the rollback fence and starts `proc_b2` (NEVER `already_running`, NEVER wedged)!
+        # Clear EIO: retry via a FRESH driver instance in the same process terminates `proc_b1`
+        # under the rollback fence (NEVER calling name-based `tart stop`!) and starts `proc_b2`!
         fail_eio_b = False
         ip_fail_b = False
         drv_b_retry = MacTartVmDriver(paths=paths_b, tart_home=store_b, poll_interval=0.005)
@@ -9786,11 +9817,12 @@ class TestTartLifecycleAndRollback:
         assert res_b2.ok is True
         assert res_b2.data["lifecycle_transition"] == "started"
         assert proc_b1.terminated is True
-        assert ["/opt/homebrew/bin/tart", "stop", "vm-r22-2b"] in stop_cmds_b
+        assert stop_cmds_b == []
         assert _read_sla_ledger(paths_b)["reservations"] == {}
 
         # (c) Seeded persisted-record reader coverage: verifies recovery of a pre-existing
-        #     `cleanup_retry_needed=True` ledger entry with zero in-process state (see also
+        #     `cleanup_retry_needed=True` ledger entry with zero in-process state via verified
+        #     child PID termination (NEVER calling name-based `tart stop`; see also
         #     `test_true_cross_process_persisted_cleanup_retry_needed_recovery` for end-to-end
         #     production persistence + fresh isolated subprocess recovery).
         paths_c = SimboxPaths(home=tmp_path / "home-r22-2c")
@@ -9800,6 +9832,11 @@ class TestTartLifecycleAndRollback:
         store_c_fs = mac_tart_vm._stat_store_fs_identity(store_c)
         key_c = drv_c._sla_reservation_key("vm-r22-2c", tart_home=store_c, store_fs_id=store_c_fs)
         now = time.time()
+        seeded_child_pid = 515151
+        seeded_fp = {
+            "start": "ps-utc:Sun Dec 14 01:00:00 2026",
+            "command": "/opt/homebrew/bin/tart run --no-graphics vm-r22-2c",
+        }
         _write_sla_ledger(
             paths_c,
             {
@@ -9809,6 +9846,8 @@ class TestTartLifecycleAndRollback:
                     "store_ino": store_c_fs[1] if store_c_fs else None,
                     "vm_name": "vm-r22-2c",
                     "pid": os.getpid(),
+                    "child_pid": seeded_child_pid,
+                    "child_fingerprint": seeded_fp,
                     "token": "cc11dd22ee33ff44556677889900aabb",
                     "prior_state": "stopped",
                     "cleanup_interrupted": True,
@@ -9819,10 +9858,30 @@ class TestTartLifecycleAndRollback:
             },
         )
         vm_running_c = True
-        stop_cmds_c: list[list[str]] = []
+        seeded_child_alive = True
+        seeded_signals: list[tuple[int, int]] = []
+        real_kill = os.kill
+
+        def _fake_kill_c(pid: int, sig: int) -> None:
+            nonlocal seeded_child_alive, vm_running_c
+            if pid == seeded_child_pid:
+                seeded_signals.append((pid, sig))
+                if sig == 0:
+                    if not seeded_child_alive:
+                        raise ProcessLookupError(errno.ESRCH, "dead")
+                    return
+                seeded_child_alive = False
+                vm_running_c = False
+                return
+            real_kill(pid, sig)
+
+        def _fake_probe_c(pid: int, *, timeout: float = 2.0) -> tuple[Any, dict[str, str] | None]:
+            _ = timeout
+            if pid == seeded_child_pid:
+                return ("alive", dict(seeded_fp)) if seeded_child_alive else ("dead", None)
+            return ("dead", None)
 
         def _fake_run_c(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
-            nonlocal vm_running_c
             if argv[1] == "list":
                 return _completed(
                     argv,
@@ -9840,11 +9899,11 @@ class TestTartLifecycleAndRollback:
             if argv[1] == "ip":
                 return _completed(argv, stdout="192.168.64.133\n")
             if argv[1] == "stop":
-                stop_cmds_c.append(list(argv))
-                vm_running_c = False
-                return _completed(argv, returncode=0)
+                raise AssertionError("deferred recovery MUST NEVER invoke name-based 'tart stop'")
             raise AssertionError(f"Unexpected cmd: {argv}")
 
+        monkeypatch.setattr(mac_tart_vm.os, "kill", _fake_kill_c)
+        monkeypatch.setattr(mac_tart_vm, "_probe_os_process_identity", _fake_probe_c)
         monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run_c)
         proc_c = _FakePopen(["tart", "run", "vm-r22-2c"])
 
@@ -9857,7 +9916,7 @@ class TestTartLifecycleAndRollback:
         res_c = drv_c.boot_device("vm-r22-2c", boot_timeout=10.0)
         assert res_c.ok is True
         assert res_c.data["lifecycle_transition"] == "started"
-        assert ["/opt/homebrew/bin/tart", "stop", "vm-r22-2c"] in stop_cmds_c
+        assert (seeded_child_pid, signal.SIGTERM) in seeded_signals
         assert _read_sla_ledger(paths_c)["reservations"] == {}
 
         # (d) Inverse control: if a durable handoff marker exists OR the token is gone (adopted),
@@ -10112,7 +10171,7 @@ class TestTartLifecycleAndRollback:
         )
         fake_child_pid = 424242
         expected_fp = {
-            "start": "ps:Sun Dec 14 01:00:00 2026",
+            "start": "ps-utc:Sun Dec 14 01:00:00 2026",
             "command": "/opt/homebrew/bin/tart run --no-graphics --suspendable vm-r23-fp",
         }
 
@@ -10252,7 +10311,7 @@ class TestTartLifecycleAndRollback:
                 return (
                     "alive",
                     {
-                        "start": "ps:Sun Dec 14 01:05:00 2026",
+                        "start": "ps-utc:Sun Dec 14 01:05:00 2026",
                         "command": "/usr/bin/python3 unrelated-worker.py",
                     },
                 )
@@ -10296,10 +10355,10 @@ class TestTartLifecycleAndRollback:
         assert signals_sent_b == []
         assert _read_sla_ledger(paths_b)["reservations"] == {}
 
-        # (c) Missing fingerprint or probe failure -> NEVER signals PID, NEVER calls `tart stop`,
-        #     preserves reservation, and raises actionable operator hint avoiding `tart stop`!
-        paths_c = SimboxPaths(home=tmp_path / "home-r23-3c")
-        store_c = (tmp_path / "store-r23-3c").resolve()
+        # (c1) Missing fingerprint (omitted from reservation) -> NEVER signals PID, NEVER calls
+        #      `tart stop`, preserves reservation, and raises actionable operator hint!
+        paths_c = SimboxPaths(home=tmp_path / "home-r23-3c1")
+        store_c = (tmp_path / "store-r23-3c1").resolve()
         store_c.mkdir()
         drv_c = MacTartVmDriver(paths=paths_c, tart_home=store_c, poll_interval=0.005)
         fs_c = mac_tart_vm._stat_store_fs_identity(store_c)
@@ -10353,11 +10412,6 @@ class TestTartLifecycleAndRollback:
             raise AssertionError(f"Unexpected cmd: {argv}")
 
         monkeypatch.setattr(mac_tart_vm.os, "kill", _fake_kill_c)
-        monkeypatch.setattr(
-            mac_tart_vm,
-            "_probe_os_process_identity",
-            lambda _pid, *, timeout=2.0: ("error", None),
-        )
         monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run_c)
         with pytest.raises(FabricError, match="already has an active startup reservation") as exc_c:
             drv_c.boot_device("vm-r23-fp", boot_timeout=10.0)
@@ -10366,11 +10420,57 @@ class TestTartLifecycleAndRollback:
         assert "avoid 'tart stop'" in (exc_c.value.hint or "")
         assert str(fake_child_pid) in (exc_c.value.hint or "")
 
+        # (c2) CR R24 #7: Probe error with seeded valid `expected_fp` -> fake probe MUST be
+        #      actually invoked (`probe_calls >= 1`), no signal sent, no `tart stop`, retry kept!
+        paths_c2 = SimboxPaths(home=tmp_path / "home-r23-3c2")
+        store_c2 = (tmp_path / "store-r23-3c2").resolve()
+        store_c2.mkdir()
+        drv_c2 = MacTartVmDriver(paths=paths_c2, tart_home=store_c2, poll_interval=0.005)
+        fs_c2 = mac_tart_vm._stat_store_fs_identity(store_c2)
+        key_c2 = drv_c2._sla_reservation_key("vm-r23-fp", tart_home=store_c2, store_fs_id=fs_c2)
+        _write_sla_ledger(
+            paths_c2,
+            {
+                key_c2: {
+                    "tart_home": str(store_c2),
+                    "store_dev": fs_c2[0] if fs_c2 else None,
+                    "store_ino": fs_c2[1] if fs_c2 else None,
+                    "vm_name": "vm-r23-fp",
+                    "pid": os.getpid(),
+                    "child_pid": fake_child_pid,
+                    "child_fingerprint": expected_fp,
+                    "token": "dd23ee23ff2300112233445566778899",
+                    "prior_state": "suspended",
+                    "cleanup_interrupted": True,
+                    "cleanup_retry_needed": True,
+                    "acquired_at": now,
+                    "expires_at": now + 120.0,
+                }
+            },
+        )
+        probe_calls_c2: list[int] = []
+
+        def _error_probe_c2(pid: int, *, timeout: float = 2.0) -> tuple[Any, dict[str, str] | None]:
+            _ = timeout
+            probe_calls_c2.append(pid)
+            return ("error", None)
+
+        monkeypatch.setattr(mac_tart_vm, "_probe_os_process_identity", _error_probe_c2)
+        with pytest.raises(
+            FabricError, match="already has an active startup reservation"
+        ) as exc_c2:
+            drv_c2.boot_device("vm-r23-fp", boot_timeout=10.0)
+        assert fake_child_pid in probe_calls_c2
+        assert signals_sent_c == []
+        assert key_c2 in _read_sla_ledger(paths_c2)["reservations"]
+        assert "avoid 'tart stop'" in (exc_c2.value.hint or "")
+
     def test_fenced_recovery_cleanup_recomputes_budget_before_every_step(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """CR R23 #4: `_execute_fenced_recovery_cleanup` recomputes remaining `deadline` budget
-        before EVERY command/wait step so post-stop `tart list` is NEVER invoked past `deadline`."""
+        """CR R23 #4 + R24 #1: `_execute_fenced_recovery_cleanup` recomputes remaining `deadline`
+        budget before EVERY step (never calling `tart stop`) so post-reap `tart list` is NEVER
+        invoked past `deadline`."""
         monkeypatch.setattr(
             mac_tart_vm.shutil,
             "which",
@@ -10383,6 +10483,11 @@ class TestTartLifecycleAndRollback:
         store_fs = mac_tart_vm._stat_store_fs_identity(store)
         key = drv._sla_reservation_key("vm-r23-budget", tart_home=store, store_fs_id=store_fs)
         now = time.time()
+        budget_child_pid = 434343
+        budget_fp = {
+            "start": "ps-utc:Sun Dec 14 01:00:00 2026",
+            "command": "/opt/homebrew/bin/tart run --no-graphics vm-r23-budget",
+        }
         _write_sla_ledger(
             paths,
             {
@@ -10392,6 +10497,8 @@ class TestTartLifecycleAndRollback:
                     "store_ino": store_fs[1] if store_fs else None,
                     "vm_name": "vm-r23-budget",
                     "pid": os.getpid(),
+                    "child_pid": budget_child_pid,
+                    "child_fingerprint": budget_fp,
                     "token": "44235523662377238823992300112233",
                     "prior_state": "stopped",
                     "cleanup_interrupted": True,
@@ -10403,17 +10510,41 @@ class TestTartLifecycleAndRollback:
         )
         clock = [100.0]
         vm_running = True
+        child_alive = True
         list_calls_with_timeouts: list[float] = []
-        stop_calls_with_timeouts: list[float] = []
+        signals_sent: list[tuple[int, int]] = []
+        real_kill = os.kill
 
         monkeypatch.setattr(mac_tart_vm.time, "monotonic", lambda: clock[0])
 
+        def _fake_kill(pid: int, sig: int) -> None:
+            nonlocal child_alive, vm_running
+            if pid == budget_child_pid:
+                signals_sent.append((pid, sig))
+                if sig == 0:
+                    if not child_alive:
+                        raise ProcessLookupError(errno.ESRCH, "dead")
+                    return
+                child_alive = False
+                vm_running = False
+                return
+            real_kill(pid, sig)
+
+        def _fake_probe(pid: int, *, timeout: float = 2.0) -> tuple[Any, dict[str, str] | None]:
+            _ = timeout
+            if pid == budget_child_pid:
+                if child_alive:
+                    return ("alive", dict(budget_fp))
+                # Post-SIGTERM poll consumes remaining budget past deadline=105.0!
+                clock[0] = 106.0
+                return ("dead", None)
+            return ("dead", None)
+
         def _fake_run(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
-            nonlocal vm_running
             timeout = float(kw["timeout"])
             if argv[1] == "list":
                 list_calls_with_timeouts.append(timeout)
-                clock[0] += 1.0  # Pre-stop list consumes 1s -> 4s remaining
+                clock[0] += 1.0  # Pre-reap list consumes 1s -> 4s remaining
                 return _completed(
                     argv,
                     stdout=_tart_list_payload(
@@ -10428,15 +10559,14 @@ class TestTartLifecycleAndRollback:
                     ),
                 )
             if argv[1] == "stop":
-                stop_calls_with_timeouts.append(timeout)
-                vm_running = False
-                clock[0] += 5.0  # Consumes past deadline=105.0 (clock=106.0)!
-                return _completed(argv, returncode=0)
+                raise AssertionError("deferred recovery MUST NEVER invoke name-based 'tart stop'")
             raise AssertionError(f"Unexpected cmd: {argv}")
 
+        monkeypatch.setattr(mac_tart_vm.os, "kill", _fake_kill)
+        monkeypatch.setattr(mac_tart_vm, "_probe_os_process_identity", _fake_probe)
         monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
-        # First attempt with tight deadline=105.0: pre-stop list sees 5.0s, stop sees 4.0s and
-        # exhausts budget -> post-stop confirmation `tart list` MUST NOT be invoked past deadline!
+        # First attempt with tight deadline=105.0: pre-reap list sees 5.0s, verified child exit
+        # consumes past deadline=105.0 -> post-reap `tart list` MUST NOT be invoked past deadline!
         with drv._sla_lock(timeout=5.0):
             act, known, mut = drv._load_and_reconcile_sla_ledger(now=now)
             drv._recover_pending_failed_cleanups(
@@ -10447,12 +10577,11 @@ class TestTartLifecycleAndRollback:
                 deadline=105.0,
             )
         assert list_calls_with_timeouts == [5.0]
-        assert stop_calls_with_timeouts == [4.0]
+        assert (budget_child_pid, signal.SIGTERM) in signals_sent
         assert key in _read_sla_ledger(paths)["reservations"]
 
         # Second attempt with sufficient budget confirms `running=False` and retires reservation.
         list_calls_with_timeouts.clear()
-        stop_calls_with_timeouts.clear()
         with drv._sla_lock(timeout=5.0):
             act2, known2, mut2 = drv._load_and_reconcile_sla_ledger(now=now)
             drv._recover_pending_failed_cleanups(
@@ -10463,15 +10592,15 @@ class TestTartLifecycleAndRollback:
                 deadline=200.0,
             )
         assert len(list_calls_with_timeouts) == 1
-        assert stop_calls_with_timeouts == []
         assert _read_sla_ledger(paths)["reservations"] == {}
 
     def test_marker_lstat_eio_during_cleanup_schedules_fenced_retry_and_recovers(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """CR R23 #5: a transient `EIO` inspecting `<token>.json` during `_cleanup_failed_boot`
-        preserves the stop veto AND schedules fenced cleanup retry once `lstat` recovers, whereas
-        a confirmed present handoff marker NEVER schedules retry or stops the VM."""
+        """CR R23 #5 + R24 #1: a transient `EIO` inspecting `<token>.json` during
+        `_cleanup_failed_boot` preserves the stop veto AND schedules fenced cleanup retry once
+        `lstat` recovers (terminating ONLY owned child, never calling `tart stop`), whereas a
+        confirmed present handoff marker NEVER schedules retry or stops the VM."""
         monkeypatch.setattr(
             mac_tart_vm.shutil,
             "which",
@@ -10480,7 +10609,7 @@ class TestTartLifecycleAndRollback:
 
         # (a) Transient `EIO` on `os.lstat(marker_path)` during cleanup + finally -> veto kept,
         #     `cleanup_retry_needed=True` persisted, then once `EIO` clears to `ENOENT`, retry
-        #     cleans up under rollback fence and starts cleanly!
+        #     terminates owned `proc_a1` under rollback fence (zero `tart stop`) and starts cleanly!
         paths_a = SimboxPaths(home=tmp_path / "home-r23-5a")
         store_a = (tmp_path / "store-r23-5a").resolve()
         store_a.mkdir()
@@ -10489,7 +10618,6 @@ class TestTartLifecycleAndRollback:
         stop_cmds_a: list[list[str]] = []
 
         def _fake_run_a(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
-            nonlocal vm_running_a
             if argv[1] == "list":
                 return _completed(
                     argv,
@@ -10510,14 +10638,18 @@ class TestTartLifecycleAndRollback:
                 return _completed(argv, stdout="192.168.64.161\n")
             if argv[1] == "stop":
                 stop_cmds_a.append(list(argv))
-                vm_running_a = False
-                return _completed(argv, returncode=0)
+                raise AssertionError("deferred recovery MUST NEVER invoke name-based 'tart stop'")
             raise AssertionError(f"Unexpected cmd: {argv}")
 
         monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run_a)
         drv_a = MacTartVmDriver(paths=paths_a, tart_home=store_a, poll_interval=0.005)
-        proc_a1 = _FakePopen(["tart", "run", "vm-r23-marker"])
-        proc_a2 = _FakePopen(["tart", "run", "vm-r23-marker"])
+
+        def _stop_vm_a() -> None:
+            nonlocal vm_running_a
+            vm_running_a = False
+
+        proc_a1 = _FakePopen(["tart", "run", "vm-r23-marker"], on_terminate=_stop_vm_a)
+        proc_a2 = _FakePopen(["tart", "run", "vm-r23-marker"], on_terminate=_stop_vm_a)
         spawn_queue_a = [proc_a1, proc_a2]
 
         def _spawn_a(argv: list[str], **_kw: Any) -> _FakePopen:
@@ -10553,7 +10685,7 @@ class TestTartLifecycleAndRollback:
         assert res_a2.ok is True
         assert res_a2.data["lifecycle_transition"] == "started"
         assert proc_a1.terminated is True
-        assert ["/opt/homebrew/bin/tart", "stop", "vm-r23-marker"] in stop_cmds_a
+        assert stop_cmds_a == []
         assert _read_sla_ledger(paths_a)["reservations"] == {}
 
         # (b) Inverse control: confirmed present handoff marker -> keeps veto, NEVER retries
@@ -10618,22 +10750,50 @@ class TestTartLifecycleAndRollback:
     def test_true_cross_process_persisted_cleanup_retry_needed_recovery(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """CR R23 #6: end-to-end cross-process recovery where production
-        `_finalize_failed_boot_reservation()` itself persists `cleanup_retry_needed=True` +
-        `prior_state='stopped'`, all in-process state is cleared, and a genuinely fresh isolated
-        `python -I -S` subprocess runs `tart stop`, retires the reservation, and boots cleanly."""
+        """CR R23 #6 + R24 #1: end-to-end cross-process recovery where production
+        `_finalize_failed_boot_reservation()` persists `cleanup_retry_needed=True` + real child
+        OS fingerprint (`linux:<ticks>` + `/opt/homebrew/bin/tart run --no-graphics vm-r23-xproc`),
+        all in-process state is cleared, and a genuinely fresh isolated `python -I -S` subprocess
+        verifies the real `/proc/<pid>` fingerprint, terminates ONLY that child via SIGTERM
+        (NEVER invoking `tart stop`), retires the reservation, and boots cleanly."""
         monkeypatch.setattr(
             mac_tart_vm.shutil,
             "which",
             lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
         )
+        # Restore real OS process inspection for Process 1 so it captures the real child's
+        # kernel `/proc/<pid>/stat` + `/proc/<pid>/cmdline` fingerprint.
+        monkeypatch.setattr(
+            mac_tart_vm, "_probe_os_process_identity", _REAL_PROBE_OS_PROCESS_IDENTITY
+        )
         paths = SimboxPaths(home=tmp_path / "home-r23-6")
         store = (tmp_path / "store-r23-6").resolve()
         store.mkdir()
-        vm_running = False
+        state_file = tmp_path / "xproc-vm.state"
+        cmd_log = tmp_path / "xproc-tart.log"
+        state_file.write_text("stopped\n", encoding="utf-8")
+
+        # Create a real script named `run` so `Popen(["/opt/homebrew/bin/tart", "run",
+        # "--no-graphics", "vm-r23-xproc"], executable=sys.executable, cwd=child_cwd)` has exact
+        # kernel `/proc/<pid>/cmdline`: `/opt/homebrew/bin/tart run --no-graphics vm-r23-xproc`!
+        child_cwd = tmp_path / "fake-tart-run-cwd"
+        child_cwd.mkdir()
+        (child_cwd / "run").write_text(
+            "import signal, sys, time\n"
+            "from pathlib import Path\n"
+            f"state_path = Path({str(state_file)!r})\n"
+            "state_path.write_text('running\\n', encoding='utf-8')\n"
+            "def _on_term(_signum, _frame):\n"
+            "    state_path.write_text('stopped\\n', encoding='utf-8')\n"
+            "    sys.exit(0)\n"
+            "signal.signal(signal.SIGTERM, _on_term)\n"
+            "time.sleep(30)\n",
+            encoding="utf-8",
+        )
 
         def _fake_run_p1(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
             if argv[1] == "list":
+                is_running = state_file.read_text(encoding="utf-8").strip() == "running"
                 return _completed(
                     argv,
                     stdout=_tart_list_payload(
@@ -10641,8 +10801,8 @@ class TestTartLifecycleAndRollback:
                             {
                                 "Source": "local",
                                 "Name": "vm-r23-xproc",
-                                "State": "running" if vm_running else "stopped",
-                                "Running": vm_running,
+                                "State": "running" if is_running else "stopped",
+                                "Running": is_running,
                             }
                         ]
                     ),
@@ -10654,144 +10814,952 @@ class TestTartLifecycleAndRollback:
             raise AssertionError(f"Unexpected cmd: {argv}")
 
         monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run_p1)
-        drv1 = MacTartVmDriver(paths=paths, tart_home=store, poll_interval=0.005)
-        proc1 = _FakePopen(["tart", "run", "vm-r23-xproc"], exit_on_terminate=False)
+        drv1 = MacTartVmDriver(paths=paths, tart_home=store, poll_interval=0.01)
+        real_child: subprocess.Popen[bytes] | None = None
 
-        def _spawn_p1(argv: list[str], **_kw: Any) -> _FakePopen:
-            nonlocal vm_running
-            vm_running = True
-            return proc1
+        def _spawn_real_p1(argv: list[str], **_kw: Any) -> subprocess.Popen[bytes]:
+            nonlocal real_child
+            real_child = subprocess.Popen(
+                ["/opt/homebrew/bin/tart", "run", "--no-graphics", "vm-r23-xproc"],
+                executable=sys.executable,
+                cwd=child_cwd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            # Wait briefly until child writes "running" and installs its SIGTERM handler.
+            wait_dl = time.monotonic() + 5.0
+            while time.monotonic() < wait_dl:
+                if state_file.read_text(encoding="utf-8").strip() == "running":
+                    break
+                time.sleep(0.01)
+            return real_child
 
-        monkeypatch.setattr(drv1, "_spawn_tart_run", _spawn_p1)
-        # Process 1 fails IP -> cleanup ownership read hits transient EIO -> `finally:` re-runs
-        # cleanup while `tart stop` exits 1 -> production `_finalize_failed_boot_reservation()`
-        # persists `cleanup_retry_needed=True` + `prior_state="stopped"` into `tart-sla.json`!
+        monkeypatch.setattr(drv1, "_spawn_tart_run", _spawn_real_p1)
+        # Process 1 fails IP -> cleanup ownership read hits transient EIO -> `finally:` retry
+        # hits EIO too (leaving `real_child` alive!) -> production finalization persists
+        # `cleanup_retry_needed=True` + real `child_pid` + real `child_fingerprint`!
         real_rec = drv1._load_and_reconcile_sla_ledger
         rec_calls = 0
 
-        def _eio_on_first_cleanup(
+        def _eio_on_cleanup_reads(
             *, now: float
         ) -> tuple[dict[str, dict[str, Any]], list[str], bool]:
             nonlocal rec_calls
             rec_calls += 1
-            if rec_calls == 3:
+            # Call 1 = admission, Call 2 = post-spawn child_pid + fingerprint,
+            # Call 3 = immediate cleanup read, Call 4 = finally immediate-retry cleanup read;
+            # Call 5 = `_update_sla_reservation_state` persisting `cleanup_retry_needed=True`!
+            if rec_calls in (3, 4):
                 raise OSError(errno.EIO, "transient ledger EIO in cleanup")
             return real_rec(now=now)
 
-        monkeypatch.setattr(drv1, "_load_and_reconcile_sla_ledger", _eio_on_first_cleanup)
-        res1 = drv1.boot_device("vm-r23-xproc", boot_timeout=10.0)
-        assert res1.ok is False
-        assert res1.data["published_live"] is True
+        monkeypatch.setattr(drv1, "_load_and_reconcile_sla_ledger", _eio_on_cleanup_reads)
+        try:
+            res1 = drv1.boot_device("vm-r23-xproc", boot_timeout=10.0)
+            assert res1.ok is False
+            assert res1.data["published_live"] is True
+            assert real_child is not None
+            assert real_child.poll() is None
 
-        res_key = drv1._sla_reservation_key("vm-r23-xproc")
-        persisted = _read_sla_ledger(paths)["reservations"]
-        assert res_key in persisted
-        assert persisted[res_key]["cleanup_interrupted"] is True
-        assert persisted[res_key]["cleanup_retry_needed"] is True
-        assert persisted[res_key]["prior_state"] == "stopped"
-        persisted_token = persisted[res_key]["token"]
+            res_key = drv1._sla_reservation_key("vm-r23-xproc")
+            persisted = _read_sla_ledger(paths)["reservations"]
+            assert res_key in persisted
+            assert persisted[res_key]["cleanup_interrupted"] is True
+            assert persisted[res_key]["cleanup_retry_needed"] is True
+            assert persisted[res_key]["prior_state"] == "stopped"
+            assert persisted[res_key]["child_pid"] == real_child.pid
+            assert isinstance(persisted[res_key].get("child_fingerprint"), dict)
+            persisted_token = persisted[res_key]["token"]
 
-        # Clear ALL in-process pending cleanup state so recovery depends purely on disk ledger.
-        with mac_tart_vm._PROCESS_PENDING_CLEANUP_LOCK:
-            mac_tart_vm._PROCESS_PENDING_FAILED_CLEANUPS.clear()
+            # Clear ALL in-process pending cleanup state so recovery depends purely on disk ledger.
+            with mac_tart_vm._PROCESS_PENDING_CLEANUP_LOCK:
+                mac_tart_vm._PROCESS_PENDING_FAILED_CLEANUPS.clear()
 
-        # Launch a genuinely fresh isolated `python -I -S` subprocess with a stateful fake `tart`.
-        fake_bin = tmp_path / "fake-tart-xproc"
-        fake_bin.mkdir()
-        state_file = tmp_path / "xproc-vm.state"
-        cmd_log = tmp_path / "xproc-tart.log"
-        state_file.write_text("running\n", encoding="utf-8")
-        fake_tart = fake_bin / "tart"
-        running_json = json.dumps(
-            [{"Source": "local", "Name": "vm-r23-xproc", "State": "running", "Running": True}]
+            # Launch a genuinely fresh isolated `python -I -S` subprocess with a stateful fake
+            # `tart` that EXITS 99 if `tart stop` is ever invoked!
+            fake_bin = tmp_path / "fake-tart-xproc"
+            fake_bin.mkdir()
+            fake_tart = fake_bin / "tart"
+            running_json = json.dumps(
+                [{"Source": "local", "Name": "vm-r23-xproc", "State": "running", "Running": True}]
+            )
+            stopped_json = json.dumps(
+                [{"Source": "local", "Name": "vm-r23-xproc", "State": "stopped", "Running": False}]
+            )
+            fake_tart.write_text(
+                "#!/bin/sh\n"
+                f'STATE_FILE="{state_file}"\n'
+                f'CMD_LOG="{cmd_log}"\n'
+                'printf "%s\\n" "$*" >> "$CMD_LOG"\n'
+                'case "$1" in\n'
+                "  list)\n"
+                '    st=$(cat "$STATE_FILE")\n'
+                '    if [ "$st" = "running" ]; then\n'
+                f"      printf '%s\\n' '{running_json}'\n"
+                "    else\n"
+                f"      printf '%s\\n' '{stopped_json}'\n"
+                "    fi\n"
+                "    exit 0\n"
+                "    ;;\n"
+                "  stop)\n"
+                "    exit 99\n"
+                "    ;;\n"
+                "  run)\n"
+                '    printf "running\\n" > "$STATE_FILE"\n'
+                "    sleep 15\n"
+                "    exit 0\n"
+                "    ;;\n"
+                "  ip)\n"
+                '    printf "192.168.64.201\\n"\n'
+                "    exit 0\n"
+                "    ;;\n"
+                "esac\n"
+                "exit 1\n",
+                encoding="utf-8",
+            )
+            fake_tart.chmod(0o755)
+            src_root = str(Path(mac_tart_vm.__file__).resolve().parents[3])
+            child_script = (
+                "import json, os, signal, sys\n"
+                "from pathlib import Path\n"
+                "sys.path.insert(0, sys.argv[4])\n"
+                "from simbox.paths import SimboxPaths\n"
+                "from simbox.fabric.drivers.mac_tart_vm import MacTartVmDriver\n"
+                "drv = MacTartVmDriver(\n"
+                "    paths=SimboxPaths(home=Path(sys.argv[1])),\n"
+                "    tart_home=Path(sys.argv[2]),\n"
+                "    poll_interval=0.01,\n"
+                ")\n"
+                "res = drv.boot_device(sys.argv[3], boot_timeout=10.0)\n"
+                "pid = res.data.get('pid')\n"
+                "if isinstance(pid, int) and pid > 0:\n"
+                "    try:\n"
+                "        os.kill(pid, signal.SIGTERM)\n"
+                "    except OSError:\n"
+                "        pass\n"
+                "print(json.dumps({'ok': res.ok, 'lt': res.data.get('lifecycle_transition'), "
+                "'ip': res.data.get('ip'), 'detail': res.detail}))\n"
+            )
+            sub = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-S",
+                    "-c",
+                    child_script,
+                    str(paths.home),
+                    str(store),
+                    "vm-r23-xproc",
+                    src_root,
+                ],
+                env={"PATH": f"{fake_bin}:/usr/bin:/bin", "HOME": str(tmp_path)},
+                capture_output=True,
+                text=True,
+                timeout=15.0,
+                check=False,
+            )
+            assert sub.returncode == 0, sub.stderr
+            out = json.loads(sub.stdout.strip())
+            assert out["ok"] is True, out
+            assert out["lt"] == "started"
+            assert out["ip"] == "192.168.64.201"
+            assert real_child.wait(timeout=5.0) == 0
+            logged_cmds = cmd_log.read_text(encoding="utf-8").splitlines()
+            assert not any(line.startswith("stop ") for line in logged_cmds), logged_cmds
+            assert any(line.startswith("run ") for line in logged_cmds)
+            assert _read_sla_ledger(paths)["reservations"] == {}
+            assert persisted_token not in json.dumps(_read_sla_ledger(paths))
+        finally:
+            if real_child is not None and real_child.poll() is None:
+                real_child.kill()
+                real_child.wait(timeout=5.0)
+
+    def test_deferred_rollback_preserves_concurrent_suspend_never_calls_tart_stop(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """CR R24 #1: even if a concurrent `suspend_device()` completes right after deferred
+        recovery's pre-check `tart list` observes `Running: true`, deferred rollback terminates
+        ONLY the owned child and NEVER calls `tart stop`, preserving the saved suspended session;
+        and cross-process `child_pid=None` with `running=True` fails closed without `tart stop`."""
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
         )
-        stopped_json = json.dumps(
-            [{"Source": "local", "Name": "vm-r23-xproc", "State": "stopped", "Running": False}]
+        paths = SimboxPaths(home=tmp_path / "home-r24-1")
+        store = (tmp_path / "store-r24-1").resolve()
+        store.mkdir()
+        drv = MacTartVmDriver(paths=paths, tart_home=store, poll_interval=0.005)
+        store_fs = mac_tart_vm._stat_store_fs_identity(store)
+        key = drv._sla_reservation_key("vm-r24-conc", tart_home=store, store_fs_id=store_fs)
+        now = time.time()
+        tok = "11242224332444245524662477248824"
+        _write_sla_ledger(
+            paths,
+            {
+                key: {
+                    "tart_home": str(store),
+                    "store_dev": store_fs[0] if store_fs else None,
+                    "store_ino": store_fs[1] if store_fs else None,
+                    "vm_name": "vm-r24-conc",
+                    "pid": os.getpid(),
+                    "token": tok,
+                    "prior_state": "stopped",
+                    "cleanup_interrupted": True,
+                    "cleanup_retry_needed": True,
+                    "acquired_at": now,
+                    "expires_at": now + 120.0,
+                }
+            },
         )
-        fake_tart.write_text(
-            "#!/bin/sh\n"
-            f'STATE_FILE="{state_file}"\n'
-            f'CMD_LOG="{cmd_log}"\n'
-            'printf "%s\\n" "$*" >> "$CMD_LOG"\n'
-            'case "$1" in\n'
-            "  list)\n"
-            '    st=$(cat "$STATE_FILE")\n'
-            '    if [ "$st" = "running" ]; then\n'
-            f"      printf '%s\\n' '{running_json}'\n"
-            "    else\n"
-            f"      printf '%s\\n' '{stopped_json}'\n"
-            "    fi\n"
-            "    exit 0\n"
-            "    ;;\n"
-            "  stop)\n"
-            '    printf "stopped\\n" > "$STATE_FILE"\n'
-            "    exit 0\n"
-            "    ;;\n"
-            "  run)\n"
-            '    printf "running\\n" > "$STATE_FILE"\n'
-            "    sleep 15\n"
-            "    exit 0\n"
-            "    ;;\n"
-            "  ip)\n"
-            '    printf "192.168.64.201\\n"\n'
-            "    exit 0\n"
-            "    ;;\n"
-            "esac\n"
-            "exit 1\n",
-            encoding="utf-8",
+        # First `tart list` sees `Running: true`, THEN a concurrent suspend saves the session
+        # before the owned child terminates (simulating the exact TOCTOU window where calling
+        # `tart stop` would destroy the newly saved suspended session!).
+        list_step = 0
+        vm_state = "running"
+        vm_running = True
+
+        def _on_child_term() -> None:
+            nonlocal vm_state, vm_running
+            vm_state = "suspended"
+            vm_running = False
+
+        proc_owned = _FakePopen(["tart", "run", "vm-r24-conc"], on_terminate=_on_child_term)
+        drv._record_pending_failed_cleanup(
+            tok,
+            vm_name="vm-r24-conc",
+            tart_home=store,
+            store_fs_id=store_fs,
+            prior_state="stopped",
+            proc=proc_owned,
+            tart_bin="/opt/homebrew/bin/tart",
         )
-        fake_tart.chmod(0o755)
-        src_root = str(Path(mac_tart_vm.__file__).resolve().parents[3])
-        child_script = (
-            "import json, os, signal, sys\n"
-            "from pathlib import Path\n"
-            "sys.path.insert(0, sys.argv[4])\n"
-            "from simbox.paths import SimboxPaths\n"
-            "from simbox.fabric.drivers.mac_tart_vm import MacTartVmDriver\n"
-            "drv = MacTartVmDriver(\n"
-            "    paths=SimboxPaths(home=Path(sys.argv[1])),\n"
-            "    tart_home=Path(sys.argv[2]),\n"
-            "    poll_interval=0.005,\n"
-            ")\n"
-            "res = drv.boot_device(sys.argv[3], boot_timeout=10.0)\n"
-            "pid = res.data.get('pid')\n"
-            "if isinstance(pid, int) and pid > 0:\n"
-            "    try:\n"
-            "        os.kill(pid, signal.SIGTERM)\n"
-            "    except OSError:\n"
-            "        pass\n"
-            "print(json.dumps({'ok': res.ok, 'lt': res.data.get('lifecycle_transition'), "
-            "'ip': res.data.get('ip'), 'detail': res.detail}))\n"
-        )
-        sub = subprocess.run(
-            [
-                sys.executable,
-                "-I",
-                "-S",
-                "-c",
-                child_script,
-                str(paths.home),
-                str(store),
-                "vm-r23-xproc",
-                src_root,
-            ],
-            env={"PATH": f"{fake_bin}:/usr/bin:/bin", "HOME": str(tmp_path)},
-            capture_output=True,
-            text=True,
-            timeout=15.0,
-            check=False,
-        )
-        assert sub.returncode == 0, sub.stderr
-        out = json.loads(sub.stdout.strip())
-        assert out["ok"] is True, out
-        assert out["lt"] == "started"
-        assert out["ip"] == "192.168.64.201"
-        logged_cmds = cmd_log.read_text(encoding="utf-8").splitlines()
-        stop_idx = next(i for i, line in enumerate(logged_cmds) if line == "stop vm-r23-xproc")
-        run_idx = next(i for i, line in enumerate(logged_cmds) if line.startswith("run "))
-        assert stop_idx < run_idx
+
+        def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            nonlocal list_step, vm_state, vm_running
+            if argv[1] == "list":
+                list_step += 1
+                if list_step == 1:
+                    # Report running right before concurrent suspend finishes!
+                    payload = _tart_list_payload(
+                        [
+                            {
+                                "Source": "local",
+                                "Name": "vm-r24-conc",
+                                "State": "running",
+                                "Running": True,
+                            }
+                        ]
+                    )
+                    vm_state = "suspended"
+                    vm_running = False
+                    return _completed(argv, stdout=payload)
+                return _completed(
+                    argv,
+                    stdout=_tart_list_payload(
+                        [
+                            {
+                                "Source": "local",
+                                "Name": "vm-r24-conc",
+                                "State": vm_state,
+                                "Running": vm_running,
+                            }
+                        ]
+                    ),
+                )
+            if argv[1] == "stop":
+                raise AssertionError(
+                    "deferred rollback MUST NEVER invoke 'tart stop' (destroys concurrent suspend!)"
+                )
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
+        with drv._sla_lock(timeout=5.0):
+            act, known, mut = drv._load_and_reconcile_sla_ledger(now=now)
+            drv._recover_pending_failed_cleanups(
+                act, known_stores=known, mutated=mut, tart_bin="/opt/homebrew/bin/tart"
+            )
+        assert proc_owned.terminated is True
+        assert vm_state == "suspended"
         assert _read_sla_ledger(paths)["reservations"] == {}
-        assert persisted_token not in json.dumps(_read_sla_ledger(paths))
+
+        # Cross-process `child_pid=None` while `Running: true` -> MUST fail closed (retain
+        # retry record) WITHOUT calling `tart stop`!
+        _write_sla_ledger(
+            paths,
+            {
+                key: {
+                    "tart_home": str(store),
+                    "store_dev": store_fs[0] if store_fs else None,
+                    "store_ino": store_fs[1] if store_fs else None,
+                    "vm_name": "vm-r24-conc",
+                    "pid": os.getpid(),
+                    "token": "22243324442455246624772488249924",
+                    "prior_state": "stopped",
+                    "cleanup_interrupted": True,
+                    "cleanup_retry_needed": True,
+                    "acquired_at": now,
+                    "expires_at": now + 120.0,
+                }
+            },
+        )
+        monkeypatch.setattr(
+            mac_tart_vm,
+            "run_bounded",
+            lambda argv, **_kw: (
+                _completed(
+                    argv,
+                    stdout=_tart_list_payload(
+                        [
+                            {
+                                "Source": "local",
+                                "Name": "vm-r24-conc",
+                                "State": "running",
+                                "Running": True,
+                            }
+                        ]
+                    ),
+                )
+                if argv[1] == "list"
+                else (_ for _ in ()).throw(AssertionError(f"Unexpected cmd: {argv}"))
+            ),
+        )
+        with drv._sla_lock(timeout=5.0):
+            act2, known2, mut2 = drv._load_and_reconcile_sla_ledger(now=now)
+            drv._recover_pending_failed_cleanups(
+                act2, known_stores=known2, mutated=mut2, tart_bin="/opt/homebrew/bin/tart"
+            )
+        assert key in _read_sla_ledger(paths)["reservations"]
+
+    def test_cleanup_retry_needed_survives_startup_expiry_while_ordinary_reservation_expires(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """CR R24 #2: `cleanup_retry_needed=True` recovery records MUST survive past startup
+        `expires_at` (never allowing `already_running` handoff before fenced recovery confirms
+        the failed boot stopped), while ordinary startup reservations still expire normally."""
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+        real_kill = os.kill
+        past = time.time() - 600.0
+
+        # (a) Failed cold boot + failed suspended resume both past `expires_at`: next
+        #     `boot_device()` runs fenced recovery on verified child (never `already_running`,
+        #     never `tart stop`), retires reservation, and starts/resumes cleanly!
+        for prior_state, expected_lt in (("stopped", "started"), ("suspended", "woken")):
+            paths = SimboxPaths(home=tmp_path / f"home-r24-2-{prior_state}")
+            store = (tmp_path / f"store-r24-2-{prior_state}").resolve()
+            store.mkdir()
+            drv = MacTartVmDriver(paths=paths, tart_home=store, poll_interval=0.005)
+            fs_id = mac_tart_vm._stat_store_fs_identity(store)
+            vm_name = f"vm-r24-exp-{prior_state}"
+            key = drv._sla_reservation_key(vm_name, tart_home=store, store_fs_id=fs_id)
+            child_pid = 616161
+            child_fp = {
+                "start": "ps-utc:Sun Dec 14 01:00:00 2026",
+                "command": f"/opt/homebrew/bin/tart run --no-graphics {vm_name}",
+            }
+            _write_sla_ledger(
+                paths,
+                {
+                    key: {
+                        "tart_home": str(store),
+                        "store_dev": fs_id[0] if fs_id else None,
+                        "store_ino": fs_id[1] if fs_id else None,
+                        "vm_name": vm_name,
+                        "pid": os.getpid(),
+                        "child_pid": child_pid,
+                        "child_fingerprint": child_fp,
+                        "token": f"aa24bb24cc24dd24ee24ff24{len(prior_state):08x}",
+                        "prior_state": prior_state,
+                        "cleanup_interrupted": True,
+                        "cleanup_retry_needed": True,
+                        "acquired_at": past - 120.0,
+                        "expires_at": past,  # ALREADY EXPIRED!
+                    }
+                },
+            )
+            loop_state = {"child_alive": True, "vm_running": True}
+            signals_sent: list[tuple[int, int]] = []
+
+            def _fake_kill(
+                pid: int,
+                sig: int,
+                *,
+                _cpid: int = child_pid,
+                _sigs: list[tuple[int, int]] = signals_sent,
+                _st: dict[str, bool] = loop_state,
+            ) -> None:
+                if pid == _cpid:
+                    _sigs.append((pid, sig))
+                    if sig == 0:
+                        if not _st["child_alive"]:
+                            raise ProcessLookupError(errno.ESRCH, "dead")
+                        return
+                    _st["child_alive"] = False
+                    _st["vm_running"] = False
+                    return
+                real_kill(pid, sig)
+
+            def _fake_probe(
+                pid: int,
+                *,
+                timeout: float = 2.0,
+                _cpid: int = child_pid,
+                _fp: dict[str, str] = child_fp,
+                _st: dict[str, bool] = loop_state,
+            ) -> tuple[Any, dict[str, str] | None]:
+                _ = timeout
+                if pid == _cpid:
+                    return ("alive", dict(_fp)) if _st["child_alive"] else ("dead", None)
+                return ("dead", None)
+
+            def _fake_run(
+                argv: list[str],
+                *,
+                _vm: str = vm_name,
+                _ps: str = prior_state,
+                _st: dict[str, bool] = loop_state,
+                **_kw: Any,
+            ) -> subprocess.CompletedProcess[str]:
+                if argv[1] == "list":
+                    return _completed(
+                        argv,
+                        stdout=_tart_list_payload(
+                            [
+                                {
+                                    "Source": "local",
+                                    "Name": _vm,
+                                    "State": "running" if _st["vm_running"] else _ps,
+                                    "Running": _st["vm_running"],
+                                }
+                            ]
+                        ),
+                    )
+                if argv[1] == "ip":
+                    return _completed(argv, stdout="192.168.64.170\n")
+                if argv[1] == "stop":
+                    raise AssertionError("deferred recovery must NEVER call 'tart stop'!")
+                raise AssertionError(f"Unexpected cmd: {argv}")
+
+            monkeypatch.setattr(mac_tart_vm.os, "kill", _fake_kill)
+            monkeypatch.setattr(mac_tart_vm, "_probe_os_process_identity", _fake_probe)
+            monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
+            proc_new = _FakePopen(["tart", "run", vm_name])
+
+            def _spawn_new(
+                argv: list[str],
+                *,
+                _p: _FakePopen = proc_new,
+                _st: dict[str, bool] = loop_state,
+                **_kw: Any,
+            ) -> _FakePopen:
+                _st["vm_running"] = True
+                return _p
+
+            monkeypatch.setattr(drv, "_spawn_tart_run", _spawn_new)
+            res = drv.boot_device(vm_name, boot_timeout=10.0)
+            assert res.ok is True
+            assert res.data["lifecycle_transition"] == expected_lt
+            assert (child_pid, signal.SIGTERM) in signals_sent
+            assert _read_sla_ledger(paths)["reservations"] == {}
+
+        # (b) Past `expires_at` when child CANNOT be verified -> STILL blocks with FabricError
+        #     instead of dropping reservation and returning `already_running`!
+        paths_blk = SimboxPaths(home=tmp_path / "home-r24-2-blk")
+        store_blk = (tmp_path / "store-r24-2-blk").resolve()
+        store_blk.mkdir()
+        drv_blk = MacTartVmDriver(paths=paths_blk, tart_home=store_blk, poll_interval=0.005)
+        fs_blk = mac_tart_vm._stat_store_fs_identity(store_blk)
+        key_blk = drv_blk._sla_reservation_key(
+            "vm-r24-exp-blk", tart_home=store_blk, store_fs_id=fs_blk
+        )
+        _write_sla_ledger(
+            paths_blk,
+            {
+                key_blk: {
+                    "tart_home": str(store_blk),
+                    "store_dev": fs_blk[0] if fs_blk else None,
+                    "store_ino": fs_blk[1] if fs_blk else None,
+                    "vm_name": "vm-r24-exp-blk",
+                    "pid": os.getpid(),
+                    "child_pid": 626262,
+                    "token": "bb24cc24dd24ee24ff24001122334455",
+                    "prior_state": "stopped",
+                    "cleanup_interrupted": True,
+                    "cleanup_retry_needed": True,
+                    "acquired_at": past - 120.0,
+                    "expires_at": past,
+                }
+            },
+        )
+        monkeypatch.setattr(
+            mac_tart_vm.os,
+            "kill",
+            lambda pid, sig: None if (pid == 626262 and sig == 0) else real_kill(pid, sig),
+        )
+        monkeypatch.setattr(
+            mac_tart_vm,
+            "run_bounded",
+            lambda argv, **_kw: _completed(
+                argv,
+                stdout=_tart_list_payload(
+                    [
+                        {
+                            "Source": "local",
+                            "Name": "vm-r24-exp-blk",
+                            "State": "running",
+                            "Running": True,
+                        }
+                    ]
+                ),
+            ),
+        )
+        with pytest.raises(FabricError, match="already has an active startup reservation"):
+            drv_blk.boot_device("vm-r24-exp-blk", boot_timeout=10.0)
+        assert key_blk in _read_sla_ledger(paths_blk)["reservations"]
+
+        # (c) Inverse control: ordinary startup reservation WITHOUT `cleanup_retry_needed`
+        #     STILL expires normally once `now >= expires_at`!
+        paths_ord = SimboxPaths(home=tmp_path / "home-r24-2-ord")
+        store_ord = (tmp_path / "store-r24-2-ord").resolve()
+        store_ord.mkdir()
+        drv_ord = MacTartVmDriver(paths=paths_ord, tart_home=store_ord, poll_interval=0.005)
+        fs_ord = mac_tart_vm._stat_store_fs_identity(store_ord)
+        key_ord = drv_ord._sla_reservation_key(
+            "vm-r24-ord", tart_home=store_ord, store_fs_id=fs_ord
+        )
+        _write_sla_ledger(
+            paths_ord,
+            {
+                key_ord: {
+                    "tart_home": str(store_ord),
+                    "store_dev": fs_ord[0] if fs_ord else None,
+                    "store_ino": fs_ord[1] if fs_ord else None,
+                    "vm_name": "vm-r24-ord",
+                    "pid": os.getpid(),
+                    "token": "cc24dd24ee24ff240011223344556677",
+                    "acquired_at": past - 120.0,
+                    "expires_at": past,
+                }
+            },
+        )
+        with drv_ord._sla_lock(timeout=5.0):
+            active_ord, _, mut_ord = drv_ord._load_and_reconcile_sla_ledger(now=time.time())
+        assert active_ord == {}
+        assert mut_ord is True
+
+    def test_process_probe_and_child_termination_respect_tight_deadline(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """CR R24 #3: `_probe_os_process_identity` passes tight timeouts (e.g. 0.05s) without
+        rounding up to 0.1s (failing immediately on `timeout <= 0`), and verified/spawned child
+        termination re-checks `deadline` immediately before SIGTERM and SIGKILL."""
+        # (a) Darwin `ps` receives exact `timeout=0.05` (NOT 0.1!), and `<= 0` skips `ps`!
+        seen_timeouts: list[float] = []
+        monkeypatch.setattr(mac_tart_vm.sys, "platform", "darwin")
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/bin/ps" if name == "ps" else None,
+        )
+
+        def _fake_ps_run(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+            seen_timeouts.append(float(kw["timeout"]))
+            return _completed(
+                argv,
+                stdout=(
+                    "S+ Sun Dec 14 01:00:00 2026 /opt/homebrew/bin/tart run --no-graphics vm-t\n"
+                ),
+            )
+
+        monkeypatch.setattr(mac_tart_vm.subprocess, "run", _fake_ps_run)
+        st_zero, fp_zero = _REAL_PROBE_OS_PROCESS_IDENTITY(12345, timeout=0.0)
+        assert (st_zero, fp_zero) == ("error", None)
+        assert seen_timeouts == []
+        st_tight, fp_tight = _REAL_PROBE_OS_PROCESS_IDENTITY(12345, timeout=0.05)
+        assert st_tight == "alive" and fp_tight is not None
+        assert seen_timeouts == [0.05]
+
+        # (b) Pre-SIGTERM deadline expiry during verification probe -> `os.kill` MUST NOT be called!
+        paths = SimboxPaths(home=tmp_path / "home-r24-3")
+        drv = MacTartVmDriver(paths=paths, poll_interval=0.005)
+        fp = {
+            "start": "ps-utc:Sun Dec 14 01:00:00 2026",
+            "command": "/opt/homebrew/bin/tart run --no-graphics vm-t",
+        }
+        clock = [100.0]
+        monkeypatch.setattr(mac_tart_vm.time, "monotonic", lambda: clock[0])
+        signals_b: list[tuple[int, int]] = []
+        real_kill = os.kill
+
+        def _forbid_kill(pid: int, sig: int) -> None:
+            if pid == 717171:
+                signals_b.append((pid, sig))
+                raise AssertionError("os.kill MUST NOT be called after deadline expired!")
+            real_kill(pid, sig)
+
+        def _probe_exhausts_before_sigterm(
+            pid: int, *, timeout: float = 2.0
+        ) -> tuple[Any, dict[str, str] | None]:
+            _ = (pid, timeout)
+            clock[0] = 102.0  # Past deadline=101.0!
+            return ("alive", dict(fp))
+
+        monkeypatch.setattr(mac_tart_vm.os, "kill", _forbid_kill)
+        monkeypatch.setattr(
+            mac_tart_vm, "_probe_os_process_identity", _probe_exhausts_before_sigterm
+        )
+        assert (
+            drv._terminate_verified_child_pid(
+                child_pid=717171,
+                child_fingerprint=fp,
+                vm_name="vm-t",
+                deadline=101.0,
+                max_step_timeout=5.0,
+            )
+            is False
+        )
+        assert signals_b == []
+
+        # (c) Pre-SIGKILL deadline expiry during re-verification -> SIGTERM sent, SIGKILL NOT sent!
+        clock[0] = 200.0
+        signals_c: list[tuple[int, int]] = []
+        probe_count_c = 0
+
+        def _record_kill_c(pid: int, sig: int) -> None:
+            if pid == 727272:
+                signals_c.append((pid, sig))
+                if sig == signal.SIGKILL:
+                    raise AssertionError("SIGKILL MUST NOT be sent after deadline expired!")
+                return
+            real_kill(pid, sig)
+
+        def _probe_exhausts_before_sigkill(
+            pid: int, *, timeout: float = 2.0
+        ) -> tuple[Any, dict[str, str] | None]:
+            nonlocal probe_count_c
+            _ = (pid, timeout)
+            probe_count_c += 1
+            if probe_count_c == 1:
+                return ("alive", dict(fp))  # Pre-SIGTERM match within deadline=205.0
+            if probe_count_c == 2:
+                clock[0] = 203.0  # Advance past term_deadline (202.0) while still < deadline=205.0
+                return ("alive", dict(fp))
+            # Pre-SIGKILL re-verification probe exhausts past deadline=205.0!
+            clock[0] = 206.0
+            return ("alive", dict(fp))
+
+        monkeypatch.setattr(mac_tart_vm.os, "kill", _record_kill_c)
+        monkeypatch.setattr(
+            mac_tart_vm, "_probe_os_process_identity", _probe_exhausts_before_sigkill
+        )
+        assert (
+            drv._terminate_verified_child_pid(
+                child_pid=727272,
+                child_fingerprint=fp,
+                vm_name="vm-t",
+                deadline=205.0,
+                max_step_timeout=5.0,
+            )
+            is False
+        )
+        assert signals_c == [(727272, signal.SIGTERM)]
+
+        # (d) `_terminate_spawned_proc` skips terminate/kill when `deadline` already elapsed!
+        proc_exp = _FakePopen(["tart", "run", "vm-t"])
+        clock[0] = 300.0
+        assert drv._terminate_spawned_proc(proc_exp, deadline=299.0) is False
+        assert proc_exp.terminated is False
+        assert proc_exp.killed is False
+
+        # (e) Positive control: normal verified termination succeeds when within deadline!
+        clock[0] = 400.0
+        alive_e = True
+        signals_e: list[tuple[int, int]] = []
+
+        def _kill_e(pid: int, sig: int) -> None:
+            nonlocal alive_e
+            if pid == 737373:
+                signals_e.append((pid, sig))
+                alive_e = False
+                return
+            real_kill(pid, sig)
+
+        monkeypatch.setattr(mac_tart_vm.os, "kill", _kill_e)
+        monkeypatch.setattr(
+            mac_tart_vm,
+            "_probe_os_process_identity",
+            lambda _pid, *, timeout=2.0: ("alive", dict(fp)) if alive_e else ("dead", None),
+        )
+        assert (
+            drv._terminate_verified_child_pid(
+                child_pid=737373,
+                child_fingerprint=fp,
+                vm_name="vm-t",
+                deadline=410.0,
+                max_step_timeout=5.0,
+            )
+            is True
+        )
+        assert signals_e == [(737373, signal.SIGTERM)]
+
+    def test_darwin_ps_process_identity_uses_utc_and_rejects_legacy_local_ps_prefix(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """CR R24 #4: Darwin `ps` MUST run with `TZ=UTC0` + `LC_ALL=C` producing `ps-utc:...`
+        independent of caller's `TZ`, and legacy local-time `ps:...` fingerprints MUST classify
+        as `inconclusive` on live PIDs without signaling."""
+        monkeypatch.setattr(mac_tart_vm.sys, "platform", "darwin")
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/bin/ps" if name == "ps" else None,
+        )
+        captured_envs: list[dict[str, str]] = []
+
+        def _fake_ps(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+            env = dict(kw["env"])
+            captured_envs.append(env)
+            assert env["TZ"] == "UTC0"
+            assert env["LC_ALL"] == "C"
+            return _completed(
+                argv,
+                stdout=(
+                    "S+ Sun Dec 14 01:00:00 2026 /opt/homebrew/bin/tart run --no-graphics vm-tz\n"
+                ),
+            )
+
+        monkeypatch.setattr(mac_tart_vm.subprocess, "run", _fake_ps)
+        monkeypatch.setenv("TZ", "America/Los_Angeles")
+        st1, fp1 = _REAL_PROBE_OS_PROCESS_IDENTITY(88888, timeout=1.0)
+        monkeypatch.setenv("TZ", "Asia/Tokyo")
+        st2, fp2 = _REAL_PROBE_OS_PROCESS_IDENTITY(88888, timeout=1.0)
+        assert st1 == "alive" and st2 == "alive"
+        assert fp1 == fp2
+        assert fp1 is not None and fp1["start"] == "ps-utc:Sun Dec 14 01:00:00 2026"
+        assert len(captured_envs) == 2
+
+        # Darwin zombie (even with empty args) classifies cleanly as "dead".
+        monkeypatch.setattr(
+            mac_tart_vm.subprocess,
+            "run",
+            lambda argv, **_kw: _completed(argv, stdout="Z Sun Dec 14 01:00:00 2026\n"),
+        )
+        assert _REAL_PROBE_OS_PROCESS_IDENTITY(88888, timeout=1.0) == ("dead", None)
+
+        # Legacy local-time `ps:...` fingerprint MUST return "inconclusive" on live PID (never
+        # falsely matching or mismatching across TZ changes) and "dead" on dead PID!
+        legacy_fp = {
+            "start": "ps:Sun Dec 14 01:00:00 2026",
+            "command": "/opt/homebrew/bin/tart run --no-graphics vm-tz",
+        }
+        real_kill = os.kill
+        monkeypatch.setattr(
+            mac_tart_vm.os,
+            "kill",
+            lambda pid, sig: None if (pid == 88888 and sig == 0) else real_kill(pid, sig),
+        )
+        assert (
+            mac_tart_vm._verify_process_fingerprint(88888, legacy_fp, vm_name="vm-tz")
+            == "inconclusive"
+        )
+        monkeypatch.setattr(
+            mac_tart_vm.os,
+            "kill",
+            lambda pid, sig: (
+                (_ for _ in ()).throw(ProcessLookupError(errno.ESRCH, "dead"))
+                if pid == 88888
+                else real_kill(pid, sig)
+            ),
+        )
+        assert mac_tart_vm._verify_process_fingerprint(88888, legacy_fp, vm_name="vm-tz") == "dead"
+
+    def test_spawn_time_fingerprint_capture_retries_transient_error_and_finalization_fallback(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """CR R24 #5: spawn-time fingerprint capture retries transient probe errors within a
+        bounded budget while original `proc` handle is alive, and finalization performs one
+        bounded fallback capture while `proc` is still alive (never after exit)."""
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+        valid_fp = {
+            "start": "ps-utc:Sun Dec 14 02:00:00 2026",
+            "command": "/opt/homebrew/bin/tart run --no-graphics vm-r24-cap",
+        }
+
+        # (a) First probe errors transiently, second succeeds while `proc` is alive -> captured!
+        paths_a = SimboxPaths(home=tmp_path / "home-r24-5a")
+        store_a = (tmp_path / "store-r24-5a").resolve()
+        store_a.mkdir()
+        drv_a = MacTartVmDriver(paths=paths_a, tart_home=store_a, poll_interval=0.005)
+        proc_a = _FakePopen(["tart", "run", "vm-r24-cap"], pid=919191)
+        attempts_a = 0
+
+        def _transient_probe_a(
+            pid: int, *, timeout: float = 2.0
+        ) -> tuple[Any, dict[str, str] | None]:
+            nonlocal attempts_a
+            _ = (pid, timeout)
+            attempts_a += 1
+            if attempts_a == 1:
+                return ("error", None)
+            return ("alive", dict(valid_fp))
+
+        monkeypatch.setattr(mac_tart_vm, "_probe_os_process_identity", _transient_probe_a)
+        captured_a = drv_a._capture_owned_child_fingerprint(
+            proc_a, vm_name="vm-r24-cap", deadline=time.monotonic() + 5.0
+        )
+        assert captured_a == valid_fp
+        assert attempts_a == 2
+
+        # (b) All 3 spawn-time probes fail transiently, boot fails IP, and finalization's
+        #     bounded fallback succeeds while `proc` is STILL alive -> persisted in ledger!
+        paths_b = SimboxPaths(home=tmp_path / "home-r24-5b")
+        store_b = (tmp_path / "store-r24-5b").resolve()
+        store_b.mkdir()
+        vm_running_b = False
+
+        def _fake_run_b(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            if argv[1] == "list":
+                return _completed(
+                    argv,
+                    stdout=_tart_list_payload(
+                        [
+                            {
+                                "Source": "local",
+                                "Name": "vm-r24-cap",
+                                "State": "running" if vm_running_b else "stopped",
+                                "Running": vm_running_b,
+                            }
+                        ]
+                    ),
+                )
+            if argv[1] == "ip":
+                return _completed(argv, returncode=1, stderr="simulated IP failure")
+            if argv[1] == "stop":
+                return _completed(argv, returncode=1, stderr="simulated stop failure")
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run_b)
+        drv_b = MacTartVmDriver(paths=paths_b, tart_home=store_b, poll_interval=0.005)
+        proc_b = _FakePopen(["tart", "run", "vm-r24-cap"], pid=929292, exit_on_terminate=False)
+
+        def _spawn_b(argv: list[str], **_kw: Any) -> _FakePopen:
+            nonlocal vm_running_b
+            vm_running_b = True
+            return proc_b
+
+        monkeypatch.setattr(drv_b, "_spawn_tart_run", _spawn_b)
+        probe_calls_b = 0
+
+        def _fail_spawn_succeed_finalize(
+            pid: int, *, timeout: float = 2.0
+        ) -> tuple[Any, dict[str, str] | None]:
+            nonlocal probe_calls_b
+            _ = (pid, timeout)
+            probe_calls_b += 1
+            if probe_calls_b <= 3:
+                return ("error", None)
+            return ("alive", dict(valid_fp))
+
+        monkeypatch.setattr(mac_tart_vm, "_probe_os_process_identity", _fail_spawn_succeed_finalize)
+        # Prevent `proc.kill()` inside `_terminate_spawned_proc` from reaping `proc_b` so
+        # `proc_b` remains alive when `_finalize_failed_boot_reservation` runs!
+        monkeypatch.setattr(drv_b, "_terminate_spawned_proc", lambda _p, **_kw: False)
+        res_b = drv_b.boot_device("vm-r24-cap", boot_timeout=10.0)
+        assert res_b.ok is False
+        assert probe_calls_b == 4
+        key_b = drv_b._sla_reservation_key("vm-r24-cap")
+        entry_b = _read_sla_ledger(paths_b)["reservations"][key_b]
+        assert entry_b["cleanup_retry_needed"] is True
+        assert entry_b["child_pid"] == 929292
+        assert entry_b["child_fingerprint"] == valid_fp
+
+        # (c) Negative control: if `proc` has already exited, capture returns None (never
+        #     backfills from a bare PID after process exit!).
+        proc_dead = _FakePopen(["tart", "run", "vm-r24-cap"], pid=939393)
+        proc_dead.terminate()
+        monkeypatch.setattr(
+            mac_tart_vm,
+            "_probe_os_process_identity",
+            lambda _pid, *, timeout=2.0: (_ for _ in ()).throw(
+                AssertionError("must not probe an already-exited proc handle")
+            ),
+        )
+        assert (
+            drv_a._capture_owned_child_fingerprint(
+                proc_dead, vm_name="vm-r24-cap", deadline=time.monotonic() + 5.0
+            )
+            is None
+        )
+
+    def test_shared_fixture_isolates_boot_device_from_host_proc_and_ps(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """CR R24 #6: under the shared autouse fixture, `_FakePopen` boots NEVER read host
+        `/proc` or spawn `ps`."""
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+        real_read = mac_tart_vm.read_bounded_regular_bytes
+
+        def _forbid_proc_read(path: Path, max_bytes: int) -> bytes:
+            if str(path).startswith("/proc/"):
+                raise AssertionError(f"Test leaked to host procfs: {path}")
+            return real_read(path, max_bytes)
+
+        monkeypatch.setattr(mac_tart_vm, "read_bounded_regular_bytes", _forbid_proc_read)
+        monkeypatch.setattr(
+            mac_tart_vm.subprocess,
+            "run",
+            lambda *args, **kwargs: (_ for _ in ()).throw(
+                AssertionError(f"Test leaked to host subprocess.run: {args}")
+            ),
+        )
+        paths = SimboxPaths(home=tmp_path / "home-r24-6")
+        store = (tmp_path / "store-r24-6").resolve()
+        store.mkdir()
+        vm_running = False
+
+        def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            if argv[1] == "list":
+                return _completed(
+                    argv,
+                    stdout=_tart_list_payload(
+                        [
+                            {
+                                "Source": "local",
+                                "Name": "vm-r24-iso",
+                                "State": "running" if vm_running else "stopped",
+                                "Running": vm_running,
+                            }
+                        ]
+                    ),
+                )
+            if argv[1] == "ip":
+                return _completed(argv, stdout="192.168.64.180\n")
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
+        drv = MacTartVmDriver(paths=paths, tart_home=store, poll_interval=0.005)
+        proc = _FakePopen(["tart", "run", "vm-r24-iso"], pid=os.getpid())
+
+        def _spawn(argv: list[str], **_kw: Any) -> _FakePopen:
+            nonlocal vm_running
+            vm_running = True
+            return proc
+
+        monkeypatch.setattr(drv, "_spawn_tart_run", _spawn)
+        res = drv.boot_device("vm-r24-iso", boot_timeout=10.0)
+        assert res.ok is True
 
     def test_second_keyboard_interrupt_during_release_readback_preserves_stop_veto_in_topology(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

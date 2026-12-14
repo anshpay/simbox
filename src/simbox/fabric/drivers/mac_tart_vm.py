@@ -363,11 +363,19 @@ def _probe_os_process_identity(
     """Inspect OS process start token and command line for ``pid`` without ``shell=True``.
 
     Returns ``("alive", {"start": ..., "command": ...})``, ``("dead", None)``, or
-    ``("error", None)``. Uses ``/proc`` on Linux and ``LC_ALL=C ps -o lstart=,args=`` on
+    ``("error", None)``. Uses timezone-independent ``/proc`` start ticks (``linux:<ticks>``) on
+    Linux and ``LC_ALL=C TZ=UTC0 ps -o stat=,lstart=,args=`` (``ps-utc:<lstart>``) on
     Darwin/BSD POSIX hosts.
     """
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return "dead", None
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not math.isfinite(timeout)
+        or timeout <= 0.0
+    ):
+        return "error", None
     if sys.platform.startswith("linux"):
         proc_dir = Path("/proc") / str(pid)
         try:
@@ -407,13 +415,15 @@ def _probe_os_process_identity(
     ps_bin = shutil.which("ps")
     if not ps_bin:
         return ("dead", None) if not _is_pid_alive(pid) else ("error", None)
+    ps_env = c_locale_env()
+    ps_env["TZ"] = "UTC0"
     try:
         proc = subprocess.run(
             [ps_bin, "-o", "stat=,lstart=,args=", "-p", str(pid)],
-            env=c_locale_env(),
+            env=ps_env,
             capture_output=True,
             text=True,
-            timeout=max(0.1, timeout),
+            timeout=float(timeout),
             check=False,
         )
     except (subprocess.TimeoutExpired, OSError):
@@ -428,7 +438,7 @@ def _probe_os_process_identity(
         return "dead", None
     if len(tokens) < 7:
         return "error", None
-    start_str = f"ps:{' '.join(tokens[1:6])}"
+    start_str = f"ps-utc:{' '.join(tokens[1:6])}"
     cmd_str = tokens[6].strip()
     if has_control_chars(start_str) or has_surrogates(start_str):
         return "error", None
@@ -475,6 +485,7 @@ def _verify_process_fingerprint(
         or not exp_start
         or not isinstance(exp_cmd, str)
         or not exp_cmd
+        or not (exp_start.startswith("linux:") or exp_start.startswith("ps-utc:"))
     ):
         return "dead" if not _is_pid_alive(pid) else "inconclusive"
     state, actual_fp = _probe_os_process_identity(pid, timeout=timeout)
@@ -2305,9 +2316,13 @@ class MacTartVmDriver:
                 if (entry_rolling_back and owner_alive)
                 else False
             )
-            # Kernel-fenced active rollback stays protected regardless of wall-clock `expires_at`
-            # (survives arbitrarily long host sleep or scheduling stalls until `proc` is reaped).
-            if not math.isfinite(expires_at) or (not rollback_fence_held and expires_at <= now):
+            # Kernel-fenced active rollbacks and persisted `cleanup_retry_needed=True` recovery
+            # records stay protected regardless of wall-clock startup `expires_at` until fenced
+            # recovery confirms the failed boot is no longer running (surviving host sleep,
+            # scheduling stalls, or late retries past startup TTL).
+            if not math.isfinite(expires_at) or (
+                not rollback_fence_held and not entry_cleanup_retry_needed and expires_at <= now
+            ):
                 mutated = True
                 continue
             if rollback_fence_held:
@@ -4333,6 +4348,58 @@ class MacTartVmDriver:
             if mutated:
                 self._save_sla_ledger(active, known_stores=known_stores)
 
+    def _capture_owned_child_fingerprint(
+        self,
+        proc: subprocess.Popen[bytes] | None,
+        *,
+        vm_name: str,
+        deadline: float | None,
+        max_attempts: int = 3,
+    ) -> dict[str, str] | None:
+        """Capture OS process fingerprint for an owned live ``proc`` with bounded retries.
+
+        Probes ONLY while ``proc`` itself is still un-reaped (``proc.poll() is None``) so PID
+        ownership is proven by the original handle; never backfills from a bare PID later.
+        """
+        if proc is None or getattr(proc, "returncode", None) is not None:
+            return None
+        raw_child_pid = getattr(proc, "pid", None)
+        if (
+            not isinstance(raw_child_pid, int)
+            or isinstance(raw_child_pid, bool)
+            or raw_child_pid <= 0
+        ):
+            return None
+        sub_deadline = time.monotonic() + 2.0
+        if deadline is not None:
+            sub_deadline = min(sub_deadline, deadline)
+        for attempt in range(max_attempts):
+            if getattr(proc, "returncode", None) is not None:
+                return None
+            rem = sub_deadline - time.monotonic()
+            if rem <= 0.0:
+                return None
+            fp_state, child_fp = _probe_os_process_identity(
+                raw_child_pid,
+                timeout=min(1.0, rem),
+            )
+            if fp_state == "dead":
+                return None
+            if (
+                fp_state == "alive"
+                and child_fp is not None
+                and _command_matches_tart_run_vm(child_fp["command"], vm_name)
+                and proc.poll() is None
+            ):
+                return child_fp
+            if attempt + 1 >= max_attempts or proc.poll() is not None:
+                return None
+            rem_sleep = sub_deadline - time.monotonic()
+            if rem_sleep <= 0.0:
+                return None
+            time.sleep(min(0.05, self._poll_interval, rem_sleep))
+        return None
+
     def _record_boot_child_pid(
         self,
         *,
@@ -4356,16 +4423,11 @@ class MacTartVmDriver:
             or rem_for_pid <= 0.0
         ):
             return None
-        fp_state, child_fp = _probe_os_process_identity(
-            raw_child_pid,
-            timeout=min(2.0, rem_for_pid),
-        )
-        verified_fp = (
-            child_fp
-            if fp_state == "alive"
-            and child_fp is not None
-            and _command_matches_tart_run_vm(child_fp["command"], vm_name)
-            else None
+        verified_fp = self._capture_owned_child_fingerprint(
+            proc,
+            vm_name=vm_name,
+            deadline=deadline,
+            max_attempts=3,
         )
         rem_after_fp = deadline - time.monotonic()
         if rem_after_fp <= 0.0:
@@ -4563,6 +4625,8 @@ class MacTartVmDriver:
             return True
         if verdict != "match":
             return False
+        if self._remaining_step_timeout(deadline, max_step_timeout) is None:
+            return False
         try:
             os.kill(child_pid, signal.SIGTERM)
         except ProcessLookupError:
@@ -4570,9 +4634,10 @@ class MacTartVmDriver:
         except OSError:
             return False
 
-        term_deadline = time.monotonic() + min(2.0, step_timeout)
-        if deadline is not None:
-            term_deadline = min(term_deadline, deadline)
+        rem_after_term = self._remaining_step_timeout(deadline, min(2.0, max_step_timeout))
+        if rem_after_term is None:
+            return False
+        term_deadline = time.monotonic() + rem_after_term
         while True:
             rem_probe = self._remaining_step_timeout(deadline, min(2.0, max_step_timeout))
             if rem_probe is None:
@@ -4606,6 +4671,8 @@ class MacTartVmDriver:
             return True
         if verdict != "match":
             return False
+        if self._remaining_step_timeout(deadline, max_step_timeout) is None:
+            return False
         try:
             os.kill(child_pid, signal.SIGKILL)
         except ProcessLookupError:
@@ -4613,9 +4680,10 @@ class MacTartVmDriver:
         except OSError:
             return False
 
-        kill_deadline = time.monotonic() + min(2.0, kill_probe)
-        if deadline is not None:
-            kill_deadline = min(kill_deadline, deadline)
+        rem_after_kill = self._remaining_step_timeout(deadline, min(2.0, max_step_timeout))
+        if rem_after_kill is None:
+            return False
+        kill_deadline = time.monotonic() + rem_after_kill
         while True:
             rem_probe = self._remaining_step_timeout(deadline, min(2.0, max_step_timeout))
             if rem_probe is None:
@@ -4651,19 +4719,28 @@ class MacTartVmDriver:
     ) -> bool:
         """Stop/reap a confirmed-owned failed boot under an already-held rollback fence.
 
-        - Recomputes remaining budget from ``deadline`` BEFORE EVERY command/wait step.
-        - Queries live ``tart list`` BEFORE ever calling ``tart stop`` so a VM that is currently
-          ``suspended`` or already stopped NEVER loses its saved session even if cached
-          ``prior_state == "stopped"``.
-        - For suspended/non-stopped VMs across processes (``proc is None``), terminates ONLY a
-          fingerprint-verified ``tart run ... <vm_name>`` child PID without calling ``tart stop``.
+        NEVER uses name-based ``tart stop`` (even when ``prior_state == "stopped"``) because a
+        concurrent ``suspend_device()`` can finish between ``tart list`` and ``tart stop`` and
+        ``tart stop`` would destroy the saved suspended session. Terminates ONLY the owned
+        ``proc`` handle (in-process) or a fingerprint-verified ``tart run ... <vm_name>`` child
+        PID (cross-process), recomputing remaining ``deadline`` budget before EVERY step and
+        re-confirming ``Running: false`` via live ``tart list`` before returning ``True``.
         """
+        _ = prior_state  # Deferred rollback never calls name-based `tart stop` regardless of state.
         try:
             self._verify_admitted_store_available(tart_home, store_fs_id)
         except _TartBootFailure:
             if proc is not None:
                 return self._terminate_spawned_proc(proc, deadline=deadline)
-            return False
+            if child_pid is None:
+                return False
+            return self._terminate_verified_child_pid(
+                child_pid=child_pid,
+                child_fingerprint=child_fingerprint,
+                vm_name=vm_name,
+                deadline=deadline,
+                max_step_timeout=max_step_timeout,
+            )
 
         if not tart_bin:
             return False
@@ -4677,7 +4754,8 @@ class MacTartVmDriver:
             return False
         live_vm = next((entry for entry in pre_vms if entry["name"] == vm_name), None)
 
-        # If VM is absent or already not running (stopped or suspended): NEVER invoke `tart stop`!
+        # If VM is absent or already not running (stopped or suspended): reap/verify owned child
+        # only and never call `tart stop`.
         if live_vm is None or live_vm["running"] is False:
             if proc is not None:
                 return self._terminate_spawned_proc(proc, deadline=deadline)
@@ -4689,47 +4767,20 @@ class MacTartVmDriver:
                 max_step_timeout=max_step_timeout,
             )
 
-        # VM is currently running. If prior_state was suspended/unknown OR live state reports
-        # suspended, NEVER call `tart stop` (discards saved state): terminate ONLY owned/verified
-        # child and re-confirm `Running: false`.
-        if prior_state != "stopped" or str(live_vm.get("state", "")).lower() == "suspended":
-            if proc is not None:
-                proc_reaped = self._terminate_spawned_proc(proc, deadline=deadline)
-            else:
-                proc_reaped = self._terminate_verified_child_pid(
-                    child_pid=child_pid,
-                    child_fingerprint=child_fingerprint,
-                    vm_name=vm_name,
-                    deadline=deadline,
-                    max_step_timeout=max_step_timeout,
-                )
-            if not proc_reaped:
+        # VM is currently running: terminate ONLY our owned child handle or fingerprint-verified
+        # child PID (never name-based `tart stop`!), then re-confirm `Running: false`.
+        if proc is not None:
+            proc_reaped = self._terminate_spawned_proc(proc, deadline=deadline)
+        else:
+            if child_pid is None:
                 return False
-            confirm_timeout = self._remaining_step_timeout(deadline, max_step_timeout)
-            if confirm_timeout is None:
-                return False
-            try:
-                vms = self._list_local_vms(tart_bin, timeout=confirm_timeout, tart_home=tart_home)
-                vm = next((entry for entry in vms if entry["name"] == vm_name), None)
-                return vm is None or vm["running"] is False
-            except (FabricError, OSError):
-                return False
-
-        # Confirmed `prior_state == "stopped"` AND live `running is True` (not suspended):
-        stop_timeout = self._remaining_step_timeout(deadline, max_step_timeout)
-        if stop_timeout is None:
-            return False
-        with contextlib.suppress(FabricError, OSError):
-            self._run_tool(
-                [tart_bin, "stop", vm_name],
-                timeout=stop_timeout,
-                max_bytes=_MAX_TOOL_OUTPUT_BYTES,
-                tart_home=tart_home,
+            proc_reaped = self._terminate_verified_child_pid(
+                child_pid=child_pid,
+                child_fingerprint=child_fingerprint,
+                vm_name=vm_name,
+                deadline=deadline,
+                max_step_timeout=max_step_timeout,
             )
-
-        proc_reaped = (
-            self._terminate_spawned_proc(proc, deadline=deadline) if proc is not None else True
-        )
         if not proc_reaped:
             return False
         confirm_timeout = self._remaining_step_timeout(deadline, max_step_timeout)
@@ -5262,6 +5313,16 @@ class MacTartVmDriver:
             if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 0
             else None
         )
+        # If spawn-time fingerprint capture failed transiently while our original `proc` handle
+        # is still alive and un-reaped, make one bounded retry before persisting the reservation
+        # so cross-process recovery can verify and terminate the stalled child safely.
+        if child_fingerprint is None and proc is not None and not child_exited:
+            child_fingerprint = self._capture_owned_child_fingerprint(
+                proc,
+                vm_name=vm_name,
+                deadline=time.monotonic() + min(self._tart_timeout, 2.0),
+                max_attempts=2,
+            )
         self._update_sla_reservation_state(
             vm_name,
             expected_token=reservation_token,
@@ -5365,6 +5426,8 @@ class MacTartVmDriver:
         """Terminate/kill a detached ``tart run`` process group and reap ``proc``."""
         if proc.poll() is not None:
             return True
+        if deadline is not None and self._remaining_step_timeout(deadline, 2.0) is None:
+            return False
         pid = getattr(proc, "pid", None)
         can_signal_pg = False
         if (
@@ -5382,19 +5445,23 @@ class MacTartVmDriver:
         with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
             proc.terminate()
         term_wait = self._remaining_step_timeout(deadline, 2.0)
-        if term_wait is not None:
-            with contextlib.suppress(subprocess.TimeoutExpired):
-                proc.wait(timeout=term_wait)
+        if term_wait is None:
+            return proc.poll() is not None
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=term_wait)
         if proc.poll() is None:
+            if deadline is not None and self._remaining_step_timeout(deadline, 2.0) is None:
+                return False
             if can_signal_pg and isinstance(pid, int):
                 with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
                     os.killpg(pid, signal.SIGKILL)
             with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
                 proc.kill()
             kill_wait = self._remaining_step_timeout(deadline, 2.0)
-            if kill_wait is not None:
-                with contextlib.suppress(subprocess.TimeoutExpired, OSError):
-                    proc.wait(timeout=kill_wait)
+            if kill_wait is None:
+                return proc.poll() is not None
+            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                proc.wait(timeout=kill_wait)
         return proc.poll() is not None
 
     def _cleanup_failed_boot(
@@ -7433,6 +7500,18 @@ class MacTartVmDriver:
                             "(e.g. 'ps -o pid,lstart,args -p <pid>') and terminate ONLY the "
                             "stalled 'tart run' process (avoid 'tart stop', which discards "
                             "the saved suspended session) before retrying."
+                        )
+                    elif dup_entry.get("cleanup_retry_needed"):
+                        pid_desc = (
+                            f"child PID {dup_child_pid}"
+                            if dup_child_pid is not None
+                            else f"owner PID {owner_pid}"
+                        )
+                        dup_hint = (
+                            f"Deferred rollback could not verify/terminate {pid_desc} without "
+                            "risking a concurrent suspend: inspect and terminate the stalled "
+                            "'tart run' process (or stop the VM once confirmed safe) before "
+                            "retrying."
                         )
                     else:
                         dup_hint = (
