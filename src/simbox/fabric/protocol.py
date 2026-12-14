@@ -1537,6 +1537,8 @@ def reconcile_boot_ownership(
     Returns ``(started_by_us, already_booted, boot_uncertain, ownership_unknown)``.
     """
     is_failed_or_exc = boot_exc is not None or (boot_res is not None and not boot_res.ok)
+    if boot_res is not None and not boot_res.ok and _forbids_stop_rollback(boot_res.data):
+        return (False, False, False, False)
     transition_rec = resolve_boot_transition_record(
         driver,
         boot_res=boot_res,

@@ -1099,27 +1099,58 @@ def plan_topology(
                         f"falling back to {node_id} ({backend.value})."
                     )
                 )
+                if backend is BackendKind.PHYSICAL_IOS:
+                    actions.append(
+                        TopologyAction(
+                            device_name=dev.name,
+                            action="noop",
+                            node_id=node_id,
+                            backend=backend,
+                            reason=_sanitize_reason(
+                                f"Release topology ownership of externally managed physical iOS "
+                                f"device {dev.name} on {node_id} without powering it off (fallback)"
+                            ),
+                        )
+                    )
+                else:
+                    actions.append(
+                        TopologyAction(
+                            device_name=dev.name,
+                            action="stop",
+                            node_id=node_id,
+                            backend=backend,
+                            reason=_sanitize_reason(f"Stop {dev.name} on {node_id} (fallback)"),
+                        )
+                    )
+                continue
+
+            routes.append(decision)
+            if decision.selected_node.backend is BackendKind.PHYSICAL_IOS:
+                actions.append(
+                    TopologyAction(
+                        device_name=dev.name,
+                        action="noop",
+                        node_id=decision.selected_node.node_id,
+                        backend=decision.selected_node.backend,
+                        reason=_sanitize_reason(
+                            f"Release topology ownership of externally managed physical iOS "
+                            f"device {dev.name} on {decision.selected_node.node_id} "
+                            "without powering it off"
+                        ),
+                    )
+                )
+            else:
                 actions.append(
                     TopologyAction(
                         device_name=dev.name,
                         action="stop",
-                        node_id=node_id,
-                        backend=backend,
-                        reason=_sanitize_reason(f"Stop {dev.name} on {node_id} (fallback)"),
+                        node_id=decision.selected_node.node_id,
+                        backend=decision.selected_node.backend,
+                        reason=_sanitize_reason(
+                            f"Stop {dev.name} on {decision.selected_node.node_id}"
+                        ),
                     )
                 )
-                continue
-
-            routes.append(decision)
-            actions.append(
-                TopologyAction(
-                    device_name=dev.name,
-                    action="stop",
-                    node_id=decision.selected_node.node_id,
-                    backend=decision.selected_node.backend,
-                    reason=_sanitize_reason(f"Stop {dev.name} on {decision.selected_node.node_id}"),
-                )
-            )
 
     return TopologyPlan(
         project_name=clean_spec.project_name,

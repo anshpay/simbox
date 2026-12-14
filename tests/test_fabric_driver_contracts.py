@@ -1119,7 +1119,38 @@ def test_reconcile_boot_ownership_suppresses_stop_for_failed_or_interrupted_prot
         created_by_ensure=False,
     ) == (False, False, False, False)
 
-    # 4) Inverse control: normal ok=True boot with published_live=True STILL retains ownership!
+    # 4) CR R17 #1: outer veto in `boot_res.data` MUST win even when embedded `boot_transition`
+    # has `did_transition=True` WITHOUT repeating the veto flag!
+    unflagged_transition: dict[str, object] = {
+        "op_id": "op-outer-only",
+        "did_transition": True,
+        "partial_boot": True,
+        "attempted": True,
+        "cleanup_succeeded": False,
+    }
+    drv.last_boot_transition = dict(unflagged_transition)
+    outer_veto_failed = DriverActionResult(
+        ok=False,
+        backend=BackendKind.MAC_TART_VM,
+        node_id="local-mac-tart-vm",
+        action="boot-device",
+        device="mac_a",
+        data={
+            "boot_op_id": "op-outer-only",
+            "boot_transition": dict(unflagged_transition),
+            "partial_boot": True,
+            "cleanup_succeeded": False,
+            flag_key: True,
+        },
+    )
+    assert reconcile_boot_ownership(
+        drv,  # type: ignore[arg-type]
+        boot_res=outer_veto_failed,
+        boot_exc=None,
+        created_by_ensure=False,
+    ) == (False, False, False, False)
+
+    # 5) Inverse control: normal ok=True boot with published_live=True STILL retains ownership!
     ok_transition = {
         "op_id": "op-ok",
         "did_transition": True,

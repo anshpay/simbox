@@ -5411,12 +5411,27 @@ class TestAstraReviewFixes:
                     "cleanup_succeeded": False if flag_key == "preserve_saved_state" else None,
                     flag_key: True,
                 }
-                self.last_boot_transition = transition
                 if exc_mode:
+                    # CR R17 #12: shared `last_boot_transition` deliberately describes a DIFFERENT
+                    # boot with NO veto so this test proves topology honors the exception's own
+                    # scoped `boot_transition` veto rather than falling back to shared state!
+                    self.last_boot_transition = {
+                        "op_id": "op-other-no-veto",
+                        "device": "other-vm",
+                        "prior_state": "stopped",
+                        "did_transition": True,
+                        "partial_boot": True,
+                        "attempted": True,
+                        "cleanup_attempted": True,
+                        "cleanup_succeeded": False,
+                        "preserve_saved_state": False,
+                        "published_live": False,
+                    }
                     exc = KeyboardInterrupt(f"interrupted ({flag_key})")
                     object.__setattr__(exc, "boot_op_id", "op-suppress")
                     object.__setattr__(exc, "boot_transition", dict(transition))
                     raise exc
+                self.last_boot_transition = transition
                 return DriverActionResult(
                     ok=False,
                     backend=self.backend,
@@ -5471,3 +5486,82 @@ class TestAstraReviewFixes:
             )
             assert apply_res.ok is False
         assert stopped == []
+
+    def test_plan_topology_down_releases_physical_ios_without_stop_in_routed_and_fallback_paths(
+        self,
+    ) -> None:
+        """CR R17 #7: `plan_topology(action='down')` emits non-destructive ownership release for
+        physical iOS (both routed and fallback) while preserving `stop` for simulators."""
+        spec = SimboxProjectSpec(
+            project_name="phys-down-plan",
+            devices=(
+                DeviceSpec(
+                    name="sim-phone",
+                    platform="ios",
+                    preset="iphone-18-pro",
+                    backend=BackendKind.LINUX_X86SIM,
+                ),
+                DeviceSpec(
+                    name="usb-phone",
+                    platform="ios",
+                    preset="iphone-physical",
+                    backend=BackendKind.PHYSICAL_IOS,
+                ),
+            ),
+        )
+
+        # Case 1: Successful routing (both nodes READY).
+        ready_nodes = [
+            _make_manifest(
+                "local-linux-x86sim",
+                BackendKind.LINUX_X86SIM,
+                HardwareProvenance.LINUX_EMULATED,
+                platforms=("ios",),
+                runtimes=("iOS 27.2",),
+                labels=("local",),
+            ),
+            _make_manifest(
+                "local-physical-ios",
+                BackendKind.PHYSICAL_IOS,
+                HardwareProvenance.PHYSICAL_DEVICE,
+                platforms=("ios",),
+                runtimes=("iOS 18.2",),
+                labels=("local", "physical-ios", "physical-device"),
+            ),
+        ]
+        routed_plan = plan_topology(spec, nodes=ready_nodes, action="down")
+        routed_by_dev = {act.device_name: act for act in routed_plan.actions}
+        assert routed_by_dev["usb-phone"].action == "noop"
+        assert routed_by_dev["usb-phone"].backend is BackendKind.PHYSICAL_IOS
+        assert "Release topology ownership" in routed_by_dev["usb-phone"].reason
+        assert "without powering it off" in routed_by_dev["usb-phone"].reason
+        assert routed_by_dev["sim-phone"].action == "stop"
+
+        # Case 2: Teardown fallback (nodes degraded / offline with no ready route).
+        degraded_nodes = [
+            _make_manifest(
+                "local-linux-x86sim",
+                BackendKind.LINUX_X86SIM,
+                HardwareProvenance.LINUX_EMULATED,
+                status=NodeStatus.DEGRADED,
+                platforms=("ios",),
+                runtimes=("iOS 27.2",),
+                labels=("local",),
+            ),
+            _make_manifest(
+                "local-physical-ios",
+                BackendKind.PHYSICAL_IOS,
+                HardwareProvenance.PHYSICAL_DEVICE,
+                status=NodeStatus.OFFLINE,
+                platforms=("ios",),
+                runtimes=("iOS 18.2",),
+                labels=("local", "physical-ios", "physical-device"),
+            ),
+        ]
+        fallback_plan = plan_topology(spec, nodes=degraded_nodes, action="down")
+        fallback_by_dev = {act.device_name: act for act in fallback_plan.actions}
+        assert fallback_by_dev["usb-phone"].action == "noop"
+        assert fallback_by_dev["usb-phone"].backend is BackendKind.PHYSICAL_IOS
+        assert "Release topology ownership" in fallback_by_dev["usb-phone"].reason
+        assert "(fallback)" in fallback_by_dev["usb-phone"].reason
+        assert fallback_by_dev["sim-phone"].action == "stop"
