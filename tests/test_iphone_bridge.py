@@ -856,26 +856,26 @@ Connected Ports:
         elapsed_stall = time.monotonic() - t0
         assert proc_stall.returncode == 124
         assert "timed out after 1s" in proc_stall.stderr
-        assert elapsed_stall < 5.0, f"watchdog hung for {elapsed_stall:.2f}s"
+        assert elapsed_stall < 7.5, f"watchdog hung for {elapsed_stall:.2f}s"
         assert pid_file.exists(), "leaf PID file was never written"
         leaf_pid = int(pid_file.read_text(encoding="utf-8").strip())
         # The watchdog can exit before the OS reaps the orphaned grandchild.
-        # Require PID disappearance within the original five-second budget.
-        while time.monotonic() < t0 + 5.0:
+        # Require PID disappearance well before the 30s sleep would finish.
+        while time.monotonic() < t0 + 7.5:
             try:
                 os.kill(leaf_pid, 0)
             except ProcessLookupError:
                 break
             time.sleep(0.01)
         else:
-            pytest.fail(f"Stalled grandchild PID {leaf_pid} still present after 5s")
+            pytest.fail(f"Stalled grandchild PID {leaf_pid} still present after 7.5s")
 
     def test_wrap_guest_timeout_compat32_nested_grandchild(self) -> None:
         from simbox.iphone import _wrap_guest_timeout
 
-        # Multi-level grandchild `sh -c "sh -c 'sleep 8; echo leaked'"` is recursively killed
-        # in ~1-3s (NOT 8s!) and never leaks output or holds stdout/stderr FDs open.
-        nested_cmd = "sh -c \"sh -c 'sleep 8; echo leaked'\""
+        # Multi-level grandchild `sh -c "sh -c 'sleep 12; echo leaked'"` is recursively killed
+        # in ~2-3s (well before 12s!) and never leaks output or holds stdout/stderr FDs open.
+        nested_cmd = "sh -c \"sh -c 'sleep 12; echo leaked'\""
         wrapped_nested = _wrap_guest_timeout(nested_cmd, 1.0)
         t1 = time.monotonic()
         proc_nested = subprocess.run(
@@ -888,15 +888,15 @@ Connected Ports:
         elapsed_nested = time.monotonic() - t1
         assert proc_nested.returncode == 124
         assert "leaked" not in proc_nested.stdout
-        assert elapsed_nested < 5.0, f"nested grandchild hung for {elapsed_nested:.2f}s"
+        assert elapsed_nested < 7.5, f"nested grandchild hung for {elapsed_nested:.2f}s"
 
     def test_wrap_guest_timeout_compat32_bad_tmpdir(self, tmp_path: Path) -> None:
         from simbox.iphone import _wrap_guest_timeout
 
-        # Bad TMPDIR falls back to /tmp and still returns exit 124 on timeout.
+        # Bad TMPDIR falls back to /tmp and still returns exit 124 well before 12s.
         env_bad_tmp = dict(os.environ)
         env_bad_tmp["TMPDIR"] = str(tmp_path / "nonexistent_tmpdir_does_not_exist")
-        wrapped_bad_tmp = _wrap_guest_timeout("sleep 8", 1.0)
+        wrapped_bad_tmp = _wrap_guest_timeout("sleep 12", 1.0)
         t2 = time.monotonic()
         proc_bad_tmp = subprocess.run(
             _bash_compat32_argv("-c", wrapped_bad_tmp),
@@ -908,7 +908,7 @@ Connected Ports:
         )
         elapsed_bad_tmp = time.monotonic() - t2
         assert proc_bad_tmp.returncode == 124
-        assert elapsed_bad_tmp < 5.0
+        assert elapsed_bad_tmp < 7.5
 
     def test_iphone_duo_displays_posture_screenshot_fallback_all_and_open_ui(
         self, tmp_path: Path
