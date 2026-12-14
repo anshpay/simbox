@@ -15774,11 +15774,11 @@ class TestWarmPoolRound27Regressions:
         initial_expiry = clock[0] + timedelta(seconds=wp_mod._COOL_GUARD_TTL_SECONDS)
         heartbeat_attempted = threading.Event()
         heartbeat_saw_expected_id = False
-        heartbeat_raised = False
+        heartbeat_exc: BaseException | None = None
         real_acquire_simlock = wp_mod.acquire_simlock_lease
 
         def _spy_acquire_simlock(*args: Any, **kwargs: Any) -> Any:
-            nonlocal heartbeat_saw_expected_id, heartbeat_raised
+            nonlocal heartbeat_saw_expected_id, heartbeat_exc
             is_post_expiry_hb = (
                 kwargs.get("expected_lease_id") is not None and clock[0] > initial_expiry
             )
@@ -15786,15 +15786,24 @@ class TestWarmPoolRound27Regressions:
                 heartbeat_saw_expected_id = True
             try:
                 return real_acquire_simlock(*args, **kwargs)
-            except BaseException:
-                if is_post_expiry_hb:
-                    heartbeat_raised = True
+            except BaseException as exc:
+                if is_post_expiry_hb and heartbeat_exc is None:
+                    heartbeat_exc = exc
                 raise
             finally:
                 if is_post_expiry_hb:
                     heartbeat_attempted.set()
 
         monkeypatch.setattr(wp_mod, "acquire_simlock_lease", _spy_acquire_simlock)
+
+        during_same_backend_acq: list[WarmPoolActionResult] = []
+        during_cross_backend_acq: list[WarmPoolActionResult] = []
+        during_simlock_err: list[BaseException] = []
+        x86_drv = _FakeDriver(
+            BackendKind.LINUX_X86SIM,
+            provenance=HardwareProvenance.LINUX_EMULATED,
+            devices={uuid_a: {"name": "sim-a", "udid": uuid_a, "state": "Booted"}},
+        )
 
         class _ExpireGuardOnStopDriver(_FakeDriver):
             def stop_device(self, device_name: str, *, dry_run: bool = False) -> DriverActionResult:
@@ -15804,6 +15813,37 @@ class TestWarmPoolRound27Regressions:
                 assert heartbeat_attempted.wait(timeout=5.0), (
                     "Expected cooling heartbeat to attempt strict renewal after guard expiry"
                 )
+                # CR R37 #5: While the cooling stop is still in flight after guard expiry,
+                # same-backend acquire, cross-backend acquire, AND direct simlock acquisition
+                # for the same UUID MUST all be refused!
+                during_same_backend_acq.append(
+                    acquire_warm_slot(
+                        paths,
+                        device_name=uuid_a,
+                        backend=backend,
+                        owner="owner-during-stop",
+                        driver=self,
+                    )
+                )
+                during_cross_backend_acq.append(
+                    acquire_warm_slot(
+                        paths,
+                        device_name=uuid_a,
+                        backend=BackendKind.LINUX_X86SIM,
+                        owner="owner-during-stop-x86sim",
+                        driver=x86_drv,
+                    )
+                )
+                try:
+                    real_acquire_simlock(
+                        paths,
+                        uuid_a,
+                        owner="owner-during-stop-simlock",
+                        ttl_seconds=60,
+                        prefer_builtin=True,
+                    )
+                except FabricError as exc:
+                    during_simlock_err.append(exc)
                 return super().stop_device(device_name, dry_run=dry_run)
 
         drv = _ExpireGuardOnStopDriver(
@@ -15819,11 +15859,21 @@ class TestWarmPoolRound27Regressions:
             allow_stop=True,
         )
         assert heartbeat_saw_expected_id is True
-        assert heartbeat_raised is True
+        assert isinstance(heartbeat_exc, FabricError)
+        assert "expected active lease is no longer held" in str(heartbeat_exc)
+        assert len(during_same_backend_acq) == 1
+        assert during_same_backend_acq[0].ok is False
+        assert during_same_backend_acq[0].transition == "cooling_in_progress"
+        assert len(during_cross_backend_acq) == 1
+        assert during_cross_backend_acq[0].ok is False
+        assert during_cross_backend_acq[0].transition == "cooling_in_progress"
+        assert len(during_simlock_err) == 1
+        assert "in-flight cooling stop" in str(during_simlock_err[0])
         assert res.ok is False
         assert res.data["guard_exclusivity_lost"] is True
-        # No orphan guard G2 was minted by heartbeat or final verification!
+        # No orphan guard G2 was minted by heartbeat or final verification, and barrier is freed!
         assert list_simlock_leases(paths) == ()
+        assert interop_mod.is_simlock_cooling_barrier_held(paths, uuid_a) is False
         # A subsequent owner can immediately acquire without being blocked!
         acq = acquire_warm_slot(
             paths,

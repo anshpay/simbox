@@ -31,8 +31,11 @@ from simbox.core.validate import (
 from simbox.errors import FabricError, SimboxError
 from simbox.fabric.drivers import LinuxKvmVmDriver, LinuxX86SimDriver, build_default_registry
 from simbox.fabric.interop import (
+    SimlockCoolingBarrier,
     SimlockLease,
+    acquire_simlock_cooling_barrier,
     acquire_simlock_lease,
+    find_held_simlock_cooling_barriers,
     list_simlock_leases,
     release_simlock_lease,
 )
@@ -2050,6 +2053,37 @@ def _is_distinct_uuid_cool_guard(
     return False
 
 
+def _is_distinct_uuid_cool_barrier(
+    resource: str,
+    *,
+    op_id: str,
+    snapshot: WarmPoolSnapshot | None,
+    backend: BackendKind,
+    target_uuid: str | None,
+    ambiguous_names: frozenset[str],
+) -> bool:
+    """Return True if a held cooling barrier on ``resource`` is for a PROVEN-DISTINCT UUID."""
+    if snapshot is None or target_uuid is None or not ambiguous_names or not op_id:
+        return False
+    if _is_uuid(resource):
+        return False
+    res_key = _normalize_simlock_resource_key(resource, backend=backend)
+    if ":" in res_key:
+        res_key = res_key.split(":", 1)[1]
+        matches_ambiguous = res_key in ambiguous_names
+    else:
+        matches_ambiguous = res_key in ambiguous_names or res_key in {
+            canonical_simlock_resource_key(name) for name in ambiguous_names
+        }
+    if not matches_ambiguous:
+        return False
+    for slot in snapshot.slots:
+        if slot.backend is backend and slot.pending_op == "cooling" and slot.pending_op_id == op_id:
+            slot_uuid = slot.canonical_uuid()
+            return slot_uuid is not None and slot_uuid != target_uuid
+    return False
+
+
 def _cool_guard_slug_resources(
     aliases: Iterable[str],
     *,
@@ -2112,6 +2146,120 @@ def _release_cool_simlock_guards(
                 owner=owner,
                 prefer_builtin=True,
             )
+
+
+def _release_cool_guards_and_barrier(
+    paths: SimboxPaths,
+    guard_resources: list[str],
+    guard_leases: Sequence[SimlockLease],
+    guard_owner: str,
+    cooling_barrier: SimlockCoolingBarrier | None,
+) -> None:
+    """Release any acquired cooling simlock guards and in-flight cooling barrier cleanly."""
+    if guard_resources:
+        _release_cool_simlock_guards(
+            paths,
+            guard_resources,
+            guard_owner,
+            lease_ids={guard_lease.resource: guard_lease.lease_id for guard_lease in guard_leases},
+        )
+        guard_resources.clear()
+    if cooling_barrier is not None:
+        cooling_barrier.release()
+
+
+def _check_cooling_barrier_conflict(
+    paths: SimboxPaths,
+    *,
+    action: str,
+    slot_id: str,
+    device_name: str,
+    backend: BackendKind,
+    aliases: Iterable[str],
+    previous_state: str,
+    existing: WarmPoolSlot | None,
+    started: float,
+    extra_live_aliases: Iterable[str] = (),
+    snapshot: WarmPoolSnapshot | None = None,
+    target_uuid: str | None = None,
+    ambiguous_names: frozenset[str] = frozenset(),
+) -> tuple[bool, WarmPoolActionResult | None]:
+    """Fail closed if an in-flight cooling barrier is held on any non-exempt candidate resource."""
+    barrier_candidates = _cool_guard_slug_resources(
+        aliases,
+        backend=backend,
+        extra_live_aliases=extra_live_aliases,
+    )
+    if not barrier_candidates:
+        return False, None
+    try:
+        held_barriers = find_held_simlock_cooling_barriers(paths, barrier_candidates)
+    except (SimboxError, OSError) as exc:
+        warn = sanitize_warning(
+            f"Failed to verify cooling barrier state for {device_name!r}: {exc}"
+        )
+        return (
+            True,
+            WarmPoolActionResult(
+                ok=False,
+                action=action,
+                slot_id=slot_id,
+                device_name=device_name,
+                backend=backend,
+                state=previous_state,
+                previous_state=previous_state,
+                transition="refused_simlock",
+                detail=sanitize_detail(
+                    f"Cannot {action} {device_name!r}: failed to verify in-flight cooling "
+                    f"barrier state ({exc})."
+                ),
+                slot=existing,
+                duration_ms=_duration_ms(started),
+                warnings=(warn,),
+                data={"error_type": type(exc).__name__},
+            ),
+        )
+    blocking_barrier = next(
+        (
+            res_slug
+            for res_slug, barrier_op_id in held_barriers.items()
+            if not _is_distinct_uuid_cool_barrier(
+                res_slug,
+                op_id=barrier_op_id,
+                snapshot=snapshot,
+                backend=backend,
+                target_uuid=target_uuid,
+                ambiguous_names=ambiguous_names,
+            )
+        ),
+        None,
+    )
+    if blocking_barrier is not None:
+        warn = sanitize_warning(
+            f"Device {device_name!r} has an in-flight cooling stop on {blocking_barrier!r}."
+        )
+        return (
+            True,
+            WarmPoolActionResult(
+                ok=False,
+                action=action,
+                slot_id=slot_id,
+                device_name=device_name,
+                backend=backend,
+                state="cooling",
+                previous_state=previous_state,
+                transition="cooling_in_progress",
+                detail=sanitize_detail(
+                    f"Cannot {action} {device_name!r}: an in-flight cooling stop is active "
+                    f"for {blocking_barrier!r}; retry after stop completes."
+                ),
+                slot=existing,
+                duration_ms=_duration_ms(started),
+                warnings=(warn,),
+                data={"cooling_barrier_resource": blocking_barrier},
+            ),
+        )
+    return False, None
 
 
 def _resolve_dispatch_device_target(
@@ -3212,7 +3360,25 @@ def _check_simlock_for_owner(
                 },
             ),
         )
-    return False, None
+
+    # CodeRabbit R37 #5: Also fail closed if an in-flight cooling barrier is held on ANY
+    # candidate resource (excluding shared display names proven to belong to a distinct UUID),
+    # preventing overlapping grants even if the periodic cooling simlock guard TTL lapsed mid-stop.
+    return _check_cooling_barrier_conflict(
+        paths,
+        action=action,
+        slot_id=slot_id,
+        device_name=device_name,
+        backend=backend,
+        aliases=aliases,
+        previous_state=previous_state,
+        existing=existing,
+        started=started,
+        extra_live_aliases=extra_live_aliases,
+        snapshot=snapshot,
+        target_uuid=target_uuid,
+        ambiguous_names=ambiguous_names,
+    )
 
 
 def _fail_closed_on_probe_error(
@@ -3510,6 +3676,51 @@ def _evaluate_warm_or_acquire_locked(
                 merged_persistent,
                 merged_guard,
             )
+
+    # 1b. CodeRabbit R37 #5: Also reject if ANY cross-backend slot currently has a live in-flight
+    # cooling stop targeting the same canonical UUID (even after cooling simlock guard TTL lapse).
+    candidate_uuids = {u for a in merged_guard if (u := _extract_uuid(a)) is not None}
+    if target_uuid is not None:
+        candidate_uuids.add(target_uuid)
+    if candidate_uuids:
+        for slot in snapshot.slots:
+            if (
+                slot.backend is not clean_backend
+                and slot.pending_op == "cooling"
+                and _is_pending_op_owner_alive(slot)
+                and any(
+                    (slot_u := _extract_uuid(a)) is not None and slot_u in candidate_uuids
+                    for a in slot.all_aliases()
+                )
+            ):
+                return (
+                    _busy_pending_refusal(action=action, slot=slot, started=started),
+                    slot,
+                    merged_persistent,
+                    merged_guard,
+                )
+    if clean_owner is None:
+        barrier_err, barrier_res = _check_cooling_barrier_conflict(
+            clean_paths,
+            action=action,
+            slot_id=(
+                primary_slot.slot_id
+                if primary_slot is not None
+                else canonical_slot_id(clean_backend, clean_name)
+            ),
+            device_name=primary_slot.device_name if primary_slot is not None else clean_name,
+            backend=clean_backend,
+            aliases=merged_guard,
+            previous_state=primary_slot.state if primary_slot is not None else "cold",
+            existing=primary_slot,
+            started=started,
+            extra_live_aliases=extra_live_aliases,
+            snapshot=snapshot,
+            target_uuid=target_uuid,
+            ambiguous_names=ambiguous_names,
+        )
+        if barrier_err and barrier_res is not None:
+            return barrier_res, primary_slot, merged_persistent, merged_guard
 
     # 2. Check EVERY matching slot for lease conflicts BEFORE any renewal (CodeRabbit 1813).
     renewable_slots: list[WarmPoolSlot] = []
@@ -6135,6 +6346,7 @@ def _cool_pool_device_impl(
     acquired_guard_leases: list[SimlockLease] = []
     initial_guard_deadlines: dict[str, datetime] = {}
     guard_ttl = _COOL_GUARD_TTL_SECONDS
+    cooling_barrier: SimlockCoolingBarrier | None = None
     heartbeat: _CoolGuardHeartbeat | None = None
     reserved = False
     target_device_name: str = clean_name
@@ -6551,16 +6763,14 @@ def _cool_pool_device_impl(
                         if parsed_exp is not None:
                             initial_guard_deadlines[res_slug] = parsed_exp
                 except (SimboxError, OSError) as exc:
-                    _release_cool_simlock_guards(
+                    _release_cool_guards_and_barrier(
                         clean_paths,
                         acquired_guard_resources,
+                        acquired_guard_leases,
                         guard_owner,
-                        lease_ids={
-                            guard_lease.resource: guard_lease.lease_id
-                            for guard_lease in acquired_guard_leases
-                        },
+                        cooling_barrier,
                     )
-                    acquired_guard_resources.clear()
+                    cooling_barrier = None
                     warn = sanitize_warning(
                         f"Refusing to cool {target_device_name!r}: simlock guard rejected ({exc})."
                     )
@@ -6743,16 +6953,15 @@ def _cool_pool_device_impl(
                     last_error=pre_detail,
                 )
                 _save_snapshot_locked(clean_paths, _upsert_slot(abort_snap, saved_slot))
-            _release_cool_simlock_guards(
+            nonlocal cooling_barrier
+            _release_cool_guards_and_barrier(
                 clean_paths,
                 acquired_guard_resources,
+                acquired_guard_leases,
                 guard_owner,
-                lease_ids={
-                    guard_lease.resource: guard_lease.lease_id
-                    for guard_lease in acquired_guard_leases
-                },
+                cooling_barrier,
             )
-            acquired_guard_resources.clear()
+            cooling_barrier = None
             pre_warnings = tuple(
                 sanitize_warning(f"Cooling guard pre-dispatch check failed: {msg}")
                 for msg in (abort_failures or ("guard expired",))
@@ -6782,16 +6991,14 @@ def _cool_pool_device_impl(
                 pre_snap = _load_snapshot_locked(clean_paths)
                 pre_slot = pre_snap.get_slot(clean_backend, target_device_name)
                 if pre_slot is None or pre_slot.pending_op_id != my_op_id:
-                    _release_cool_simlock_guards(
+                    _release_cool_guards_and_barrier(
                         clean_paths,
                         acquired_guard_resources,
+                        acquired_guard_leases,
                         guard_owner,
-                        lease_ids={
-                            guard_lease.resource: guard_lease.lease_id
-                            for guard_lease in acquired_guard_leases
-                        },
+                        cooling_barrier,
                     )
-                    acquired_guard_resources.clear()
+                    cooling_barrier = None
                     warn = sanitize_warning(
                         f"Cool reservation {my_op_id!r} for {target_slot_id!r} was superseded "
                         "before dispatch."
@@ -6827,6 +7034,22 @@ def _cool_pool_device_impl(
                 if pre_lost:
                     return _abort_pre_dispatch_locked(pre_snap, pre_slot, pre_failures)
                 initial_guard_deadlines = refreshed_deadlines
+                try:
+                    cooling_barrier = acquire_simlock_cooling_barrier(
+                        clean_paths,
+                        acquired_guard_resources,
+                        op_id=my_op_id,
+                        lease_ids={
+                            guard_lease.resource: guard_lease.lease_id
+                            for guard_lease in acquired_guard_leases
+                        },
+                    )
+                except (SimboxError, OSError) as barrier_exc:
+                    return _abort_pre_dispatch_locked(
+                        pre_snap,
+                        pre_slot,
+                        (f"cooling barrier unavailable: {barrier_exc}",),
+                    )
 
             # Start renewal heartbeat with freshly verified deadlines for Phase 2 cooling I/O!
             renew_interval = min(guard_ttl / 3.0, _COOL_GUARD_RENEW_INTERVAL_SECONDS)
@@ -6963,17 +7186,14 @@ def _cool_pool_device_impl(
             current_snapshot = _load_snapshot_locked(clean_paths)
             cur_slot = current_snapshot.get_slot(clean_backend, target_device_name)
             if cur_slot is None or cur_slot.pending_op_id != my_op_id:
-                if acquired_guard_resources:
-                    _release_cool_simlock_guards(
-                        clean_paths,
-                        acquired_guard_resources,
-                        guard_owner,
-                        lease_ids={
-                            guard_lease.resource: guard_lease.lease_id
-                            for guard_lease in acquired_guard_leases
-                        },
-                    )
-                    acquired_guard_resources.clear()
+                _release_cool_guards_and_barrier(
+                    clean_paths,
+                    acquired_guard_resources,
+                    acquired_guard_leases,
+                    guard_owner,
+                    cooling_barrier,
+                )
+                cooling_barrier = None
                 warn = sanitize_warning(
                     f"Cool reservation {my_op_id!r} for {target_slot_id!r} was superseded."
                 )
@@ -7058,30 +7278,25 @@ def _cool_pool_device_impl(
             _save_snapshot_locked(clean_paths, _upsert_slot(current_snapshot, final_slot))
             # Release ONLY guards still owned by guard_owner (never force-releasing another
             # owner's replacement lease!) before dropping warm_pool_lock.
-            if acquired_guard_resources:
-                _release_cool_simlock_guards(
-                    clean_paths,
-                    acquired_guard_resources,
-                    guard_owner,
-                    lease_ids={
-                        guard_lease.resource: guard_lease.lease_id
-                        for guard_lease in acquired_guard_leases
-                    },
-                )
-                acquired_guard_resources.clear()
+            _release_cool_guards_and_barrier(
+                clean_paths,
+                acquired_guard_resources,
+                acquired_guard_leases,
+                guard_owner,
+                cooling_barrier,
+            )
+            cooling_barrier = None
     finally:
         if heartbeat is not None:
             heartbeat.stop()
-        if acquired_guard_resources:
-            _release_cool_simlock_guards(
-                clean_paths,
-                acquired_guard_resources,
-                guard_owner,
-                lease_ids={
-                    guard_lease.resource: guard_lease.lease_id
-                    for guard_lease in acquired_guard_leases
-                },
-            )
+        _release_cool_guards_and_barrier(
+            clean_paths,
+            acquired_guard_resources,
+            acquired_guard_leases,
+            guard_owner,
+            cooling_barrier,
+        )
+        cooling_barrier = None
         if reserved:
             _unregister_local_op(my_op_id)
 

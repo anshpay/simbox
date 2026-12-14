@@ -5006,14 +5006,14 @@ def test_simlock_round36_hardlink_retirement_strict_dirsync_and_release_order(
     now_iso = clock[0].isoformat().replace("+00:00", "Z")
     future_iso = (clock[0] + timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
 
-    # 1. Distinct hard links (simulated filesystem-independently via two iterdir entries sharing
-    #    inode) for an expired dead-PID process-scoped lease MUST be retired (tombstoned) before
-    #    publishing a different lease ID!
+    # 1. Distinct hard links (real `os.link` using a case-insensitive-safe filename) for an
+    #    expired dead-PID process-scoped lease MUST be retired (tombstoned) before publishing a
+    #    different lease ID!
     paths_hl = SimboxPaths(home=tmp_path / "r36-hardlink-retire")
     hl_dir = paths_hl.home / "interop" / "leases"
     hl_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     hl_canon = hl_dir / "emulator-5556.json"
-    hl_alt = hl_dir / "EMULATOR-5556.json"
+    hl_alt = hl_dir / "legacy-hardlink.json"
     hl_canon.write_text(
         json.dumps(
             {
@@ -5066,8 +5066,13 @@ def test_simlock_round36_hardlink_retirement_strict_dirsync_and_release_order(
     assert not hl_alt.exists()
     assert not hl_tomb.exists()
 
-    # 2. Strict dir-sync failure on fallback release tombstone leaves canonical record intact;
-    #    and strict dir-sync failure during read-time purge retains the tombstone!
+    # 2. CR R36 #2 & R37 #1: Strict dir-sync failure on fallback release tombstone:
+    #    - (2a) Transient dir-sync failure where rollback succeeds preserves the active lease AND
+    #      `list_simlock_leases()` still returns it as active (no leftover tombstone!).
+    #    - (2b) Persistent dir-sync failure (both create and rollback sync fail) removes the
+    #      uncommitted marker from the live dir so `list_simlock_leases()` still sees the active
+    #      lease after recovery, AND explicitly reports an indeterminate fallback release!
+    #    - (2c) If unlinking the marker ALSO fails, explicitly reports an indeterminate release!
     paths_sync = SimboxPaths(home=tmp_path / "r36-strict-sync")
     sync_uuid = "11111111-aaaa-4bbb-8ccc-111111111111"
     sync_lease = acquire_simlock_lease(
@@ -5079,7 +5084,49 @@ def test_simlock_round36_hardlink_retirement_strict_dirsync_and_release_order(
     )
     sync_dir = paths_sync.home / "interop" / "leases"
     sync_canon = sync_dir / f"{sync_uuid}.json"
+    sync_tomb = interop_mod._released_tombstone_path(sync_dir, sync_lease.lease_id)
     sync_unrel = sync_dir / "unrelated-sync-eio.json"
+    sync_unrel.write_text('{"lease_id":"lease-other"}', encoding="utf-8")
+    os.chmod(sync_unrel, 0o600)
+    real_fsync_strict = interop_mod._fsync_dir_strict
+
+    # (2a) Transient dir-sync failure on create, rollback dir-sync succeeds.
+    sync_calls = [0]
+
+    def _fail_first_sync(directory: Path) -> None:
+        sync_calls[0] += 1
+        if sync_calls[0] == 1:
+            raise OSError(errno.EIO, "transient dir sync eio")
+        real_fsync_strict(directory)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            interop_mod,
+            "read_bounded_regular_bytes",
+            lambda p, m: (
+                (_ for _ in ()).throw(OSError(errno.EIO, "unrel eio"))
+                if p == sync_unrel
+                else real_read_bytes(p, m)
+            ),
+        )
+        mp.setattr(interop_mod, "_fsync_dir_strict", _fail_first_sync)
+        with pytest.raises(FabricError, match="active lease preserved"):
+            release_simlock_lease(
+                paths_sync,
+                sync_uuid,
+                lease_id=sync_lease.lease_id,
+                owner="simbox-cool-sync",
+                prefer_builtin=True,
+            )
+    assert sync_canon.is_file()
+    assert not sync_tomb.exists()
+    sync_unrel.unlink(missing_ok=True)
+    listed_2a = list_simlock_leases(paths_sync)
+    assert [le.lease_id for le in listed_2a] == [sync_lease.lease_id]
+    assert listed_2a[0].active is True
+
+    # (2b) Persistent dir-sync failure (both create and rollback sync fail) reports indeterminate
+    #      AND still removes the uncommitted tombstone so `list_simlock_leases` keeps the lease!
     sync_unrel.write_text('{"lease_id":"lease-other"}', encoding="utf-8")
     os.chmod(sync_unrel, 0o600)
     with monkeypatch.context() as mp:
@@ -5095,9 +5142,9 @@ def test_simlock_round36_hardlink_retirement_strict_dirsync_and_release_order(
         mp.setattr(
             interop_mod,
             "_fsync_dir_strict",
-            lambda d: (_ for _ in ()).throw(OSError(errno.EIO, "dir sync eio")),
+            lambda d: (_ for _ in ()).throw(OSError(errno.EIO, "persistent dir sync eio")),
         )
-        with pytest.raises(FabricError, match="Failed to retire simlock lease"):
+        with pytest.raises(FabricError, match="Indeterminate fallback release"):
             release_simlock_lease(
                 paths_sync,
                 sync_uuid,
@@ -5106,6 +5153,47 @@ def test_simlock_round36_hardlink_retirement_strict_dirsync_and_release_order(
                 prefer_builtin=True,
             )
     assert sync_canon.is_file()
+    assert not sync_tomb.exists()
+    sync_unrel.unlink(missing_ok=True)
+    listed_2b = list_simlock_leases(paths_sync)
+    assert [le.lease_id for le in listed_2b] == [sync_lease.lease_id]
+    assert listed_2b[0].active is True
+
+    # (2c) Both dir-sync and tombstone rollback unlink fail -> reports indeterminate!
+    sync_unrel.write_text('{"lease_id":"lease-other"}', encoding="utf-8")
+    os.chmod(sync_unrel, 0o600)
+
+    def _deny_tomb_unlink(path: Path, *args: Any, **kwargs: Any) -> None:
+        if path == sync_tomb:
+            raise OSError(errno.EIO, "tomb rollback unlink eio")
+        real_unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            interop_mod,
+            "read_bounded_regular_bytes",
+            lambda p, m: (
+                (_ for _ in ()).throw(OSError(errno.EIO, "unrel eio"))
+                if p == sync_unrel
+                else real_read_bytes(p, m)
+            ),
+        )
+        mp.setattr(
+            interop_mod,
+            "_fsync_dir_strict",
+            lambda d: (_ for _ in ()).throw(OSError(errno.EIO, "persistent dir sync eio")),
+        )
+        mp.setattr(Path, "unlink", _deny_tomb_unlink)
+        with pytest.raises(FabricError, match="Indeterminate fallback release"):
+            release_simlock_lease(
+                paths_sync,
+                sync_uuid,
+                lease_id=sync_lease.lease_id,
+                owner="simbox-cool-sync",
+                prefer_builtin=True,
+            )
+    sync_tomb.unlink(missing_ok=True)
+    sync_unrel.unlink(missing_ok=True)
 
     # 3. Read-time purge retains tombstone if `_fsync_dir_strict` fails after unlinking lease file!
     paths_purge = SimboxPaths(home=tmp_path / "r36-purge-sync")
@@ -5185,3 +5273,131 @@ def test_simlock_round36_hardlink_retirement_strict_dirsync_and_release_order(
         )
         assert granted.active is True and granted.owner == "two"
         assert not ord_legacy.exists()
+
+    # 5. CR R37 #2: Even when a second release attempt sees ONLY the canonical copy (after attempt 1
+    #    unlinked the alternate copy and failed `_fsync_dir_strict`), strict dir-sync MUST still run
+    #    and abort BEFORE unlinking `canonical_file`!
+    clock[0] = datetime(2026, 6, 1, 22, 0, 0, tzinfo=UTC)
+    paths_retry = SimboxPaths(home=tmp_path / "r37-release-dirsync-retry")
+    retry_init = acquire_simlock_lease(
+        paths_retry, "emulator-5568", owner="one", ttl_seconds=600, prefer_builtin=True
+    )
+    retry_canon = paths_retry.home / "interop" / "leases" / "emulator-5568.json"
+    retry_legacy = retry_canon.with_name("legacy-retry-copy.json")
+    retry_canon.rename(retry_legacy)
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            Path,
+            "unlink",
+            lambda p, *a, **kw: (
+                (_ for _ in ()).throw(OSError(errno.EIO, "skip alt cleanup"))
+                if p == retry_legacy
+                else real_unlink(p, *a, **kw)
+            ),
+        )
+        retry_renewed = acquire_simlock_lease(
+            paths_retry,
+            "emulator-5568",
+            owner="one",
+            ttl_seconds=60,
+            reentrant=True,
+            prefer_builtin=True,
+        )
+    assert retry_renewed.lease_id == retry_init.lease_id
+    assert retry_canon.is_file() and retry_legacy.is_file()
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            interop_mod,
+            "_fsync_dir_strict",
+            lambda d: (_ for _ in ()).throw(OSError(errno.EIO, "release dir sync eio")),
+        )
+        # Attempt 1: unlinks `retry_legacy`, then fails `_fsync_dir_strict` -> canonical survives!
+        with pytest.raises(OSError, match="release dir sync eio"):
+            release_simlock_lease(
+                paths_retry,
+                "emulator-5568",
+                lease_id=retry_renewed.lease_id,
+                owner="one",
+                prefer_builtin=True,
+            )
+        assert not retry_legacy.exists()
+        assert retry_canon.is_file()
+        # Attempt 2: scans ONLY `retry_canon`, MUST still run `_fsync_dir_strict` and abort!
+        with pytest.raises(OSError, match="release dir sync eio"):
+            release_simlock_lease(
+                paths_retry,
+                "emulator-5568",
+                lease_id=retry_renewed.lease_id,
+                owner="one",
+                prefer_builtin=True,
+            )
+        assert retry_canon.is_file()
+    # Attempt 3: once dir sync recovers, release succeeds and removes canonical.
+    rel_ok = release_simlock_lease(
+        paths_retry,
+        "emulator-5568",
+        lease_id=retry_renewed.lease_id,
+        owner="one",
+        prefer_builtin=True,
+    )
+    assert rel_ok["ok"] is True and rel_ok["released"] is True
+    assert not retry_canon.exists()
+
+    # 6. CR R37 #5: In-flight cooling barrier blocks new simlock grants even after lease TTL
+    #    expiry, permits strict `expected_lease_id` renewal while active, still fails expired
+    #    strict renewals with the expired-lease error, and unblocks immediately on release.
+    clock[0] = datetime(2026, 6, 1, 22, 0, 0, tzinfo=UTC)
+    paths_bar = SimboxPaths(home=tmp_path / "r37-cooling-barrier")
+    bar_uuid = "22222222-aaaa-4bbb-8ccc-222222222222"
+    bar_lease = acquire_simlock_lease(
+        paths_bar,
+        bar_uuid,
+        owner="simbox-cool-bar",
+        ttl_seconds=60,
+        reentrant=True,
+        process_scoped=True,
+        prefer_builtin=True,
+    )
+    barrier = interop_mod.acquire_simlock_cooling_barrier(paths_bar, (bar_uuid,))
+    try:
+        assert interop_mod.is_simlock_cooling_barrier_held(paths_bar, bar_uuid) is True
+        # Active strict renewal of the cooling guard itself is permitted while barrier is held.
+        renewed_bar = acquire_simlock_lease(
+            paths_bar,
+            bar_uuid,
+            owner="simbox-cool-bar",
+            ttl_seconds=60,
+            reentrant=True,
+            process_scoped=True,
+            prefer_builtin=True,
+            expected_lease_id=bar_lease.lease_id,
+        )
+        assert renewed_bar.lease_id == bar_lease.lease_id
+        # Advance clock past guard TTL while barrier remains held.
+        clock[0] = clock[0] + timedelta(seconds=120)
+        with pytest.raises(FabricError, match="expected active lease is no longer held"):
+            acquire_simlock_lease(
+                paths_bar,
+                bar_uuid,
+                owner="simbox-cool-bar",
+                ttl_seconds=60,
+                reentrant=True,
+                process_scoped=True,
+                prefer_builtin=True,
+                expected_lease_id=bar_lease.lease_id,
+            )
+        with pytest.raises(FabricError, match="in-flight cooling stop"):
+            acquire_simlock_lease(
+                paths_bar,
+                bar_uuid,
+                owner="other-owner",
+                ttl_seconds=60,
+                prefer_builtin=True,
+            )
+    finally:
+        barrier.release()
+    assert interop_mod.is_simlock_cooling_barrier_held(paths_bar, bar_uuid) is False
+    granted_after = acquire_simlock_lease(
+        paths_bar, bar_uuid, owner="other-owner", ttl_seconds=60, prefer_builtin=True
+    )
+    assert granted_after.active is True and granted_after.owner == "other-owner"
