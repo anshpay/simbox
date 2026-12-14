@@ -1272,6 +1272,66 @@ def _upsert_slot(
     )
 
 
+def _retire_completed_cool_siblings(
+    snapshot: WarmPoolSnapshot,
+    completed_slot: WarmPoolSlot,
+    *,
+    backend_stop_ok: bool,
+    final_state: str,
+    dispatched_uuid: str | None,
+    now: datetime,
+    now_iso: str,
+) -> WarmPoolSnapshot:
+    """Retire pending/late-cooling authority on inactive siblings for the stopped UUID."""
+    backend = completed_slot.backend
+    if (
+        not backend_stop_ok
+        or final_state not in _COOLED_STATES
+        or backend not in _ALIAS_CAPABLE_BACKENDS
+    ):
+        return snapshot
+    stopped_uuid: str | None = None
+    if backend in _UUID_SIMULATOR_BACKENDS:
+        stopped_uuid = dispatched_uuid
+    elif not completed_slot.identity_unresolved and not _slot_aliases_have_multiple_uuids(
+        backend, completed_slot.all_aliases()
+    ):
+        stopped_uuid = completed_slot.canonical_uuid()
+    if stopped_uuid is None:
+        return snapshot
+    updated_slots: list[WarmPoolSlot] = []
+    changed = False
+    for slot in snapshot.slots:
+        if (
+            slot.slot_id != completed_slot.slot_id
+            and slot.backend in _ALIAS_CAPABLE_BACKENDS
+            and (slot.cooling_pending or slot.late_cool_eligible)
+            and not slot.identity_unresolved
+            and not slot.is_actively_leased(now=now)
+            and not _slot_aliases_have_multiple_uuids(slot.backend, slot.all_aliases())
+            and slot.canonical_uuid() == stopped_uuid
+        ):
+            updated_slots.append(
+                replace(
+                    slot,
+                    cooling_pending=False,
+                    late_cool_eligible=False,
+                    revision=slot.revision + 1,
+                    updated_at=now_iso,
+                )
+            )
+            changed = True
+        else:
+            updated_slots.append(slot)
+    if not changed:
+        return snapshot
+    return replace(
+        snapshot,
+        updated_at=now_iso,
+        slots=tuple(updated_slots),
+    )
+
+
 def _upsert_lease_grant(
     snapshot: WarmPoolSnapshot,
     granted_slot: WarmPoolSlot,
@@ -7443,6 +7503,7 @@ def _cool_pool_device_impl(
             backend_cool_completed = (
                 ok and final_state in _COOLED_STATES and cool_covered_all_stored_candidates
             )
+            out_data["cooling_completed"] = backend_cool_completed
             final_slot = WarmPoolSlot(
                 slot_id=target_slot_id,
                 device_name=target_device_name,
@@ -7477,7 +7538,16 @@ def _cool_pool_device_impl(
                 updated_at=utc_now_iso(),
                 last_error=None if result_ok else result_detail,
             )
-            _save_snapshot_locked(clean_paths, _upsert_slot(current_snapshot, final_slot))
+            committed_snap = _retire_completed_cool_siblings(
+                _upsert_slot(current_snapshot, final_slot),
+                final_slot,
+                backend_stop_ok=ok,
+                final_state=final_state,
+                dispatched_uuid=dispatched_uuid,
+                now=verify_now,
+                now_iso=final_slot.updated_at,
+            )
+            _save_snapshot_locked(clean_paths, committed_snap)
             # Release ONLY guards still owned by guard_owner (never force-releasing another
             # owner's replacement lease!) before dropping warm_pool_lock.
             _release_cool_guards_and_barrier(
@@ -7566,6 +7636,39 @@ def _owner_matches_released_slot(
     )
 
 
+def _find_ambiguous_pending_retries(
+    matched_slots: Sequence[WarmPoolSlot],
+    *,
+    lease_id: str | None,
+    owner: str | None,
+    force: bool,
+    cool_after: bool,
+) -> list[WarmPoolSlot]:
+    """Return matching pending-cooldown rows when an ID-less retry is ambiguous (>1 row)."""
+    if not cool_after or lease_id is not None or not matched_slots:
+        return []
+
+    def _holds_lease(slot: WarmPoolSlot) -> bool:
+        return slot.state == "leased" or slot.lease_owner is not None or slot.lease_id is not None
+
+    if owner is not None and any(_holds_lease(s) and s.lease_owner == owner for s in matched_slots):
+        return []
+    has_foreign_lease = any(_holds_lease(s) for s in matched_slots)
+    if has_foreign_lease:
+        if force or owner is None:
+            return []
+        candidates = [
+            s for s in matched_slots if s.cooling_pending and s.last_released_owner == owner
+        ]
+    else:
+        candidates = [
+            s
+            for s in matched_slots
+            if s.cooling_pending and _owner_matches_released_slot(s, owner=owner, force=force)
+        ]
+    return candidates if len(candidates) > 1 else []
+
+
 def _select_slot_for_release(
     matched_slots: Sequence[WarmPoolSlot],
     *,
@@ -7593,19 +7696,25 @@ def _select_slot_for_release(
             if _holds_lease(slot) and slot.lease_owner == owner:
                 return slot
     if cool_after and lease_id is None and owner is not None and not force:
-        for slot in matched_slots:
-            if slot.cooling_pending and slot.last_released_owner == owner:
-                return slot
+        owned_pending = [
+            slot
+            for slot in matched_slots
+            if slot.cooling_pending and slot.last_released_owner == owner
+        ]
+        if len(owned_pending) == 1:
+            return owned_pending[0]
     for slot in matched_slots:
         if _holds_lease(slot):
             return slot
-    for slot in matched_slots:
-        if (
-            slot.cooling_pending
-            and (lease_id is None or slot.last_released_lease_id == lease_id)
-            and _owner_matches_released_slot(slot, owner=owner, force=force)
-        ):
-            return slot
+    pending_matches = [
+        slot
+        for slot in matched_slots
+        if slot.cooling_pending
+        and (lease_id is None or slot.last_released_lease_id == lease_id)
+        and _owner_matches_released_slot(slot, owner=owner, force=force)
+    ]
+    if len(pending_matches) == 1:
+        return pending_matches[0]
     return matched_slots[0]
 
 
@@ -7692,6 +7801,45 @@ def release_warm_slot(
                 and (slot.cooling_pending or slot.late_cool_eligible)
                 and slot.last_released_selector == clean_name
                 and slot not in matched_slots
+            )
+        ambiguous_pending = _find_ambiguous_pending_retries(
+            matched_slots,
+            lease_id=clean_lease_id,
+            owner=clean_owner,
+            force=clean_force,
+            cool_after=clean_cool_after,
+        )
+        if ambiguous_pending:
+            matching_ids = sorted(s.slot_id for s in ambiguous_pending)
+            warn = sanitize_warning(
+                f"Ambiguous pending cooling retry for {clean_name!r}: "
+                f"{len(matching_ids)} pending rows match."
+            )
+            raw_ambig = (
+                f"Refused ambiguous pending cooling retry for {clean_name!r}: "
+                f"{len(matching_ids)} matching pending rows ({', '.join(matching_ids)}); "
+                "specify an exact lease_id or device UUID."
+            )
+            return WarmPoolActionResult(
+                ok=False,
+                action="release",
+                slot_id=slot_id,
+                device_name=clean_name,
+                backend=clean_backend,
+                state="warm",
+                previous_state="warm",
+                transition="identity_unresolved",
+                detail=sanitize_detail(raw_ambig, max_len=MAX_DETAIL_LENGTH),
+                slot=None,
+                duration_ms=_duration_ms(started),
+                warnings=(warn,),
+                data={
+                    "released": False,
+                    "cool_failed": True,
+                    "dispatched": False,
+                    "ambiguous_pending": True,
+                    "matching_slot_ids": matching_ids,
+                },
             )
         existing: WarmPoolSlot | None = _select_slot_for_release(
             matched_slots,
@@ -7992,6 +8140,7 @@ def release_warm_slot(
                 cool_target_slot.lease_generation if cool_target_slot is not None else None
             ),
         )
+        cool_completed = bool(cool_res.data.get("cooling_completed"))
         if cool_res.data.get("stale_release"):
             raw_detail = (
                 f"Released lease {prev_lease_id or 'none'} for {target_slot_id!r}, "
@@ -7999,24 +8148,32 @@ def release_warm_slot(
                 if released_now
                 else f"Skipped cooling for {target_slot_id!r}: {cool_res.detail}"
             )
-        elif released_now:
+        elif cool_res.ok:
             raw_detail = (
                 f"Released lease {prev_lease_id or 'none'} and cooled: {cool_res.detail}"
-                if cool_res.ok
+                if released_now
+                else f"Lease already released; cooled {target_slot_id!r}: {cool_res.detail}"
+            )
+        elif cool_completed:
+            raw_detail = (
+                f"Released lease {prev_lease_id or 'none'} for {target_slot_id!r}; "
+                f"cooling completed, but guard verification failed ({cool_res.detail})."
+                if released_now
                 else (
-                    f"Released lease {prev_lease_id or 'none'} for {target_slot_id!r}, "
-                    f"but cooling failed ({cool_res.detail}); retry cool_pool_device() "
-                    "to complete cooling."
+                    f"Lease already released for {target_slot_id!r}; "
+                    f"cooling completed, but guard verification failed ({cool_res.detail})."
                 )
+            )
+        elif released_now:
+            raw_detail = (
+                f"Released lease {prev_lease_id or 'none'} for {target_slot_id!r}, "
+                f"but cooling failed ({cool_res.detail}); retry cool_pool_device() "
+                "to complete cooling."
             )
         else:
             raw_detail = (
-                f"Lease already released; cooled {target_slot_id!r}: {cool_res.detail}"
-                if cool_res.ok
-                else (
-                    f"Lease already released for {target_slot_id!r}, but cooling failed "
-                    f"({cool_res.detail}); retry cool_pool_device() to complete cooling."
-                )
+                f"Lease already released for {target_slot_id!r}, but cooling failed "
+                f"({cool_res.detail}); retry cool_pool_device() to complete cooling."
             )
         bounded_detail = sanitize_detail(raw_detail, max_len=MAX_DETAIL_LENGTH)
         return WarmPoolActionResult(
@@ -8034,7 +8191,8 @@ def release_warm_slot(
             warnings=cool_res.warnings,
             data={
                 "released": released_now,
-                "cool_failed": not cool_res.ok,
+                "cool_failed": not cool_res.ok and not cool_completed,
+                "cool_completed": cool_completed,
                 "previous_lease_id": prev_lease_id,
                 "previous_owner": prev_owner,
                 "cool_result": cool_res.to_dict(),
