@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import signal
 import stat
 import time
@@ -15,9 +16,10 @@ from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from simbox.core.fs import fsync_dir
+from simbox.core.validate import strict_json_loads
 from simbox.errors import HostCheckError, IphoneBridgeError, SimboxError
 from simbox.native import (
     NativeSimulatorClient,
@@ -38,14 +40,19 @@ from simbox.turbo.freeze import (
     CgroupFreezeUncertainError,
     CgroupGoneError,
     FrozenDeviceRecord,
+    check_json_nesting_depth,
     dir_advisory_lock,
     discover_device_pids,
     find_dedicated_cgroup_freeze_file,
+    hash_freeze_record_bytes,
+    is_thawed_tombstone,
     open_dedicated_cgroup_freeze_fd,
     open_dedicated_cgroup_handles,
     open_verified_pidfd,
     read_bounded_json_file,
+    read_regular_file_bytes_bounded,
     read_strict_freeze_json_file,
+    thaw_intent_paths,
     validate_non_flag_text,
     validate_safe_name,
     wait_cgroup_frozen,
@@ -83,12 +90,120 @@ _CANONICAL_UUID_RE = re.compile(
 )
 
 
-def _invalidate_freeze_state_file_in_place(state_file: Path, clean_dev: str) -> bool:
+def _atomic_write_intent_file(target: Path, payload: Mapping[str, Any]) -> None:
+    """Atomically publish a 0o600 thaw-intent JSON file via sibling temp + os.replace."""
+    data = (json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
+    tmp_path = target.parent / f".simbox-ti-{os.getpid()}-{secrets.token_hex(6)}.tmp"
+    open_flags = (
+        os.O_WRONLY
+        | os.O_CREAT
+        | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = -1
+    created = False
+    try:
+        fd = os.open(tmp_path, open_flags, 0o600)
+        created = True
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise OSError(errno.EIO, f"Short write creating thaw intent {tmp_path}")
+            view = view[written:]
+        try:
+            os.fsync(fd)
+        except OSError as sync_exc:
+            logger.warning("Failed to fsync thaw intent %s: %s", target, sync_exc)
+        os.close(fd)
+        fd = -1
+        os.replace(tmp_path, target)
+        created = False
+        try:
+            fsync_dir(target.parent)
+        except OSError as dir_sync_exc:
+            logger.warning("Failed to fsync thaw intent dir %s: %s", target.parent, dir_sync_exc)
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        if created:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+
+
+def _write_thaw_intent(
+    freeze_dir: Path,
+    *,
+    clean_dev: str,
+    state_file: Path,
+    record_sha256: str,
+    device_uuid: str | None,
+) -> Path:
+    """Record a thaw-intent marker before unfreezing so failed/interrupted cleanup fails closed."""
+    payload: dict[str, Any] = {
+        "device": clean_dev,
+        "device_uuid": device_uuid,
+        "state_filename": state_file.name,
+        "record_sha256": record_sha256,
+        "started_at": datetime.now(UTC).isoformat(),
+    }
+    primary, fallback = thaw_intent_paths(freeze_dir, clean_dev)
+    first_exc: OSError | None = None
+    try:
+        _atomic_write_intent_file(primary, payload)
+        return primary
+    except OSError as exc:
+        first_exc = exc
+    try:
+        fallback.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _atomic_write_intent_file(fallback, payload)
+        return fallback
+    except OSError as fallback_exc:
+        raise IphoneBridgeError(
+            f"Cannot record thaw intent for {clean_dev!r} before unfreezing "
+            f"({first_exc}; fallback: {fallback_exc})",
+            hint=f"Ensure {freeze_dir} is writable before thawing {clean_dev!r}.",
+        ) from fallback_exc
+
+
+def _clear_thaw_intent(
+    freeze_dir: Path,
+    clean_dev: str,
+    intent_path: Path | None = None,
+) -> None:
+    """Best-effort removal of thaw-intent marker(s) for ``clean_dev``."""
+    candidates: list[Path] = []
+    if intent_path is not None:
+        candidates.append(intent_path)
+    for path in thaw_intent_paths(freeze_dir, clean_dev):
+        if path not in candidates:
+            candidates.append(path)
+    for path in candidates:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("Failed to remove thaw intent %s: %s", path, exc)
+            continue
+        with contextlib.suppress(OSError):
+            fsync_dir(path.parent)
+
+
+def _invalidate_freeze_state_file_in_place(
+    state_file: Path,
+    clean_dev: str,
+) -> tuple[Literal["confirmed", "uncertain", "intact"], OSError | None]:
     """Overwrite an un-unlinkable freeze state file in place with a non-frozen tombstone.
 
-    Returns ``True`` when the file is either already absent (``ENOENT``) or has been
-    truncated, overwritten with a thawed marker, and fsynced so it can no longer certify
-    a freeze record. Raises ``OSError`` if opening, validating, writing, or fsyncing fails.
+    Returns ``(status, error)`` distinguishing three outcomes:
+    - ``("confirmed", None)``: the file is already absent (``ENOENT``), or was truncated,
+      overwritten (or repaired to 0 bytes), and durably ``fsync``ed.
+    - ``("uncertain", err)``: ``ftruncate(0)`` already mutated the file, but neither the tombstone
+      ``fsync`` nor the fallback truncation ``fsync`` succeeded; callers must NOT re-freeze
+      against destroyed recovery metadata and must NOT report confirmed invalidation.
+    - ``("intact", err)``: opening, validating, or initial ``ftruncate(0)`` failed before the file
+      was mutated, so the original freeze record remains intact on disk.
     """
     open_flags = (
         os.O_WRONLY
@@ -102,12 +217,20 @@ def _invalidate_freeze_state_file_in_place(state_file: Path, clean_dev: str) -> 
             fd = os.open(state_file, open_flags)
         except OSError as exc:
             if exc.errno == errno.ENOENT:
-                return True
-            raise
-        st = os.fstat(fd)
+                return "confirmed", None
+            return "intact", exc
+        try:
+            st = os.fstat(fd)
+        except OSError as exc:
+            return "intact", exc
         if not stat.S_ISREG(st.st_mode):
-            raise OSError(errno.EINVAL, f"Freeze state file is not a regular file: {state_file}")
-        os.ftruncate(fd, 0)
+            return "intact", OSError(
+                errno.EINVAL, f"Freeze state file is not a regular file: {state_file}"
+            )
+        try:
+            os.ftruncate(fd, 0)
+        except OSError as exc:
+            return "intact", exc
         payload = (
             json.dumps(
                 {
@@ -128,18 +251,29 @@ def _invalidate_freeze_state_file_in_place(state_file: Path, clean_dev: str) -> 
                     raise OSError(errno.EIO, f"Short write invalidating {state_file}")
                 view = view[written:]
             os.fsync(fd)
+            return "confirmed", None
         except OSError as write_exc:
-            # Original record was already truncated to 0 bytes; keep it empty so it cannot
-            # certify cooling and report invalidation succeeded rather than re-freezing onto it.
-            with contextlib.suppress(OSError):
+            # Original record was already truncated to 0 bytes; try to repair to a durably synced
+            # empty file so callers can distinguish confirmed clearing from uncertain durability.
+            try:
                 os.ftruncate(fd, 0)
                 os.fsync(fd)
+            except OSError as repair_exc:
+                logger.warning(
+                    "Truncated freeze state file %s after write/sync error (%s), and fallback "
+                    "sync also failed (%s); on-disk clearing durability is uncertain",
+                    state_file,
+                    write_exc,
+                    repair_exc,
+                )
+                return "uncertain", repair_exc
             logger.warning(
-                "Truncated freeze state file %s after write error (%s); marker left empty",
+                "Durably truncated freeze state file %s after write/sync error (%s); marker left "
+                "empty",
                 state_file,
                 write_exc,
             )
-        return True
+            return "confirmed", None
     finally:
         if fd >= 0:
             with contextlib.suppress(OSError):
@@ -594,11 +728,13 @@ class TurboPoolMixin(TurboAutomationMixin):
             try:
                 atomic_write_json(state_file, record.to_dict())
                 saved = True
+                _clear_thaw_intent(state_file.parent, clean_dev)
                 if pre_freeze_uuid is not None:
                     observed_uuid = self._probe_device_uuid(clean_dev, timeout=clean_timeout)
                     if observed_uuid == pre_freeze_uuid:
                         record = replace(record, device_uuid=observed_uuid)
                         atomic_write_json(state_file, record.to_dict())
+                        _clear_thaw_intent(state_file.parent, clean_dev)
             except BaseException as exc:
                 self._rollback_freeze(
                     record, state_file, saved=saved, proc_root=proc_root, cgroup_root=cgroup_root
@@ -620,8 +756,38 @@ class TurboPoolMixin(TurboAutomationMixin):
         cgroup_root: Path | None,
     ) -> None:
         """Keep recovery metadata under the freeze lock unless rollback is confirmed."""
+        intent_path: Path | None = None
+        if saved or os.path.lexists(state_file):
+            try:
+                raw_state = read_regular_file_bytes_bounded(
+                    state_file, max_bytes=_MAX_FREEZE_STATE_BYTES
+                )
+            except (SimboxError, OSError):
+                raw_state = None
+            if raw_state is not None:
+                try:
+                    intent_path = _write_thaw_intent(
+                        state_file.parent,
+                        clean_dev=record.device,
+                        state_file=state_file,
+                        record_sha256=hash_freeze_record_bytes(raw_state),
+                        device_uuid=record.device_uuid,
+                    )
+                except SimboxError as intent_exc:
+                    logger.warning(
+                        "Skipping freeze rollback unfreeze for %r because thaw-intent guard "
+                        "could not be written (%s); keeping recovery record at %s",
+                        record.device,
+                        intent_exc,
+                        state_file,
+                    )
+                    return
+        resumed_pids: list[int] = []
         restored = self._thaw_record_best_effort(
-            record, proc_root=proc_root, cgroup_root=cgroup_root
+            record,
+            proc_root=proc_root,
+            cgroup_root=cgroup_root,
+            resumed_out=resumed_pids,
         )
         if restored:
             # An atomic write can be interrupted after rename but before it returns.
@@ -632,12 +798,45 @@ class TurboPoolMixin(TurboAutomationMixin):
             ):
                 try:
                     state_file.unlink(missing_ok=True)
-                    fsync_dir(state_file.parent)
+                    with contextlib.suppress(OSError):
+                        fsync_dir(state_file.parent)
+                    _clear_thaw_intent(state_file.parent, record.device, intent_path)
                 except OSError as exc:
                     logger.warning("Failed to remove freeze state file %s: %s", state_file, exc)
-                    with contextlib.suppress(OSError):
-                        _invalidate_freeze_state_file_in_place(state_file, record.device)
+                    try:
+                        inv_status, inv_exc = _invalidate_freeze_state_file_in_place(
+                            state_file, record.device
+                        )
+                    except OSError as fallback_exc:
+                        inv_status, inv_exc = "intact", fallback_exc
+                    if inv_status == "confirmed":
+                        _clear_thaw_intent(state_file.parent, record.device, intent_path)
+                        logger.warning(
+                            "Invalidated un-unlinkable freeze state file %s in place during "
+                            "freeze rollback",
+                            state_file,
+                        )
+                    elif inv_status == "uncertain":
+                        logger.warning(
+                            "Freeze rollback resumed %r, but durability of in-place clearing for "
+                            "%s is uncertain (%s); keeping thaw-intent guard on disk",
+                            record.device,
+                            state_file,
+                            inv_exc,
+                        )
+                    else:
+                        logger.warning(
+                            "Freeze rollback resumed %r, but %s remained intact after in-place "
+                            "clearing failed (%s); keeping thaw-intent guard on disk",
+                            record.device,
+                            state_file,
+                            inv_exc,
+                        )
+            else:
+                _clear_thaw_intent(state_file.parent, record.device, intent_path)
             return
+        if not resumed_pids:
+            _clear_thaw_intent(state_file.parent, record.device, intent_path)
         if not saved:
             # Retry the initial write if storage failed and the device is still paused.
             try:
@@ -657,6 +856,7 @@ class TurboPoolMixin(TurboAutomationMixin):
         *,
         proc_root: Path | None = None,
         cgroup_root: Path | None = None,
+        resumed_out: list[int] | None = None,
     ) -> bool:
         """Return True only when the cgroup or every recorded PID was released."""
         if record.method == "cgroup_v2" and record.cgroup_freeze_file:
@@ -688,6 +888,8 @@ class TurboPoolMixin(TurboAutomationMixin):
                     restored = False
                     continue
                 signal.pidfd_send_signal(pidfd, signal.SIGCONT)
+                if resumed_out is not None:
+                    resumed_out.append(pid)
             except ProcessLookupError:
                 continue
             except OSError:
@@ -753,11 +955,28 @@ class TurboPoolMixin(TurboAutomationMixin):
         resumed: int | None = None
         resumed_pids: list[tuple[int, int]] = []
         my_uid = os.geteuid()
-        with _dir_advisory_lock(self._paths.native_freeze_dir, ".freeze.lock"):
-            doc = _read_bounded_json_file(state_file, max_bytes=_MAX_FREEZE_STATE_BYTES)
+        freeze_dir = self._paths.native_freeze_dir
+        with _dir_advisory_lock(freeze_dir, ".freeze.lock"):
+            raw_state_bytes: bytes | None = None
+            doc: dict[str, Any] = {}
+            try:
+                raw_state_bytes = read_regular_file_bytes_bounded(
+                    state_file, max_bytes=_MAX_FREEZE_STATE_BYTES
+                )
+            except (SimboxError, OSError):
+                raw_state_bytes = None
+            if raw_state_bytes is not None:
+                try:
+                    raw_text = raw_state_bytes.decode("utf-8")
+                    check_json_nesting_depth(raw_text)
+                    parsed_doc = strict_json_loads(raw_text)
+                    if isinstance(parsed_doc, dict):
+                        doc = parsed_doc
+                except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
+                    doc = {}
             record = FrozenDeviceRecord.from_dict(doc)
             if record is None or record.device != clean_dev:
-                if doc.get("thawed") is True and doc.get("device") == clean_dev:
+                if is_thawed_tombstone(doc, expected_filename=state_file.name):
                     raise IphoneBridgeError(
                         f"Native device {clean_dev!r} was already thawed, but stale freeze state "
                         f"file {state_file} could not be removed",
@@ -799,8 +1018,22 @@ class TurboPoolMixin(TurboAutomationMixin):
                     state_filename=state_file.name,
                     target_uuid=clean_dup_uuid,
                 )
+            if raw_state_bytes is None:
+                raise IphoneBridgeError(
+                    f"Native device {clean_dev!r} is not recorded as frozen",
+                    hint="Run 'simbox turbo frozen' to list currently frozen devices.",
+                )
+            record_sha256 = hash_freeze_record_bytes(raw_state_bytes)
+            intent_path = _write_thaw_intent(
+                freeze_dir,
+                clean_dev=clean_dev,
+                state_file=state_file,
+                record_sha256=record_sha256,
+                device_uuid=record.device_uuid,
+            )
             if record.method == "cgroup_v2":
                 if not record.cgroup_freeze_file:
+                    _clear_thaw_intent(freeze_dir, clean_dev, intent_path)
                     raise IphoneBridgeError(
                         f"Corrupted cgroup freeze state for {clean_dev!r}: missing cgroup path"
                     )
@@ -823,6 +1056,10 @@ class TurboPoolMixin(TurboAutomationMixin):
                     # Confirmed gone (host rebooted or empty frozen cgroup removed): retire record.
                     cgroup_unfrozen = False
                     stale_record_retired = True
+                except (SimboxError, OSError):
+                    if not self.last_thaw_left_running:
+                        _clear_thaw_intent(freeze_dir, clean_dev, intent_path)
+                    raise
             else:
                 try:
                     for pid, starttime in record.pids:
@@ -851,7 +1088,7 @@ class TurboPoolMixin(TurboAutomationMixin):
                             if pidfd is not None and pidfd >= 0:
                                 with contextlib.suppress(OSError):
                                     os.close(pidfd)
-                except BaseException:
+                except BaseException as exc:
                     if resumed_pids:
                         all_refrozen = _refreeze_resumed_pids_best_effort(
                             resumed_pids,
@@ -860,23 +1097,37 @@ class TurboPoolMixin(TurboAutomationMixin):
                             proc_root=proc_root,
                         )
                         self.last_thaw_left_running = not all_refrozen
+                        if all_refrozen:
+                            _clear_thaw_intent(freeze_dir, clean_dev, intent_path)
+                    elif isinstance(exc, (SimboxError, OSError)):
+                        _clear_thaw_intent(freeze_dir, clean_dev, intent_path)
                     raise
                 resumed = len(resumed_pids)
             try:
                 state_file.unlink(missing_ok=True)
             except OSError as unlink_exc:
                 logger.warning("Failed to remove freeze state file %s: %s", state_file, unlink_exc)
-                invalidated = False
+                inv_status: Literal["confirmed", "uncertain", "intact"]
                 invalidate_exc: OSError | None = None
                 try:
-                    invalidated = _invalidate_freeze_state_file_in_place(state_file, clean_dev)
+                    inv_status, invalidate_exc = _invalidate_freeze_state_file_in_place(
+                        state_file, clean_dev
+                    )
                 except OSError as exc:
-                    invalidate_exc = exc
-                if invalidated:
+                    inv_status, invalidate_exc = "intact", exc
+                if inv_status == "confirmed":
+                    _clear_thaw_intent(freeze_dir, clean_dev, intent_path)
                     raise IphoneBridgeError(
                         f"Thawed native device {clean_dev!r} and invalidated freeze state "
                         f"file {state_file} in place, but could not unlink it: {unlink_exc}",
                         hint=f"Remove stale freeze state file {state_file} once permissions allow.",
+                    ) from unlink_exc
+                if inv_status == "uncertain":
+                    raise IphoneBridgeError(
+                        f"Thawed native device {clean_dev!r}, could not unlink freeze state "
+                        f"file {state_file} ({unlink_exc}), and in-place clearing durability is "
+                        f"uncertain after sync failure ({invalidate_exc})",
+                        hint=f"Inspect and remove stale freeze state file {state_file} manually.",
                     ) from unlink_exc
                 refrozen = False
                 if cgroup_unfrozen and record.cgroup_freeze_file:
@@ -910,6 +1161,8 @@ class TurboPoolMixin(TurboAutomationMixin):
                     )
                     if refrozen:
                         self.last_thaw_left_running = False
+                if refrozen:
+                    _clear_thaw_intent(freeze_dir, clean_dev, intent_path)
                 status_note = (
                     "device was re-frozen to match the retained record"
                     if refrozen
@@ -917,11 +1170,12 @@ class TurboPoolMixin(TurboAutomationMixin):
                 )
                 raise IphoneBridgeError(
                     f"Failed to remove freeze state file {state_file} after thaw ({unlink_exc}) "
-                    f"and in-place invalidation failed ({invalidate_exc}); {status_note}",
+                    f"and in-place clearing failed ({invalidate_exc}); {status_note}",
                     hint=f"Fix permissions on {state_file} and inspect 'simbox turbo frozen'.",
                 ) from unlink_exc
             with contextlib.suppress(OSError):
                 fsync_dir(state_file.parent)
+            _clear_thaw_intent(freeze_dir, clean_dev, intent_path)
         elapsed_ms = (time.monotonic() - t0) * 1000.0
         result: dict[str, Any] = {
             "device": clean_dev,
@@ -964,6 +1218,8 @@ class TurboPoolMixin(TurboAutomationMixin):
                 continue
             sib_rec = FrozenDeviceRecord.from_dict(sib_doc)
             if sib_rec is None:
+                if is_thawed_tombstone(sib_doc, expected_filename=name):
+                    continue
                 raise IphoneBridgeError(
                     f"Invalid freeze record {name!r}: unusable freeze metadata; refusing thaw",
                     hint="Inspect 'simbox turbo frozen' before thawing manually.",
@@ -1018,6 +1274,8 @@ class TurboPoolMixin(TurboAutomationMixin):
                         continue
                     rec = FrozenDeviceRecord.from_dict(doc)
                     if rec is None:
+                        if is_thawed_tombstone(doc, expected_filename=name):
+                            continue
                         raise IphoneBridgeError(
                             f"Invalid freeze record {name!r}: unusable freeze metadata",
                             hint=(

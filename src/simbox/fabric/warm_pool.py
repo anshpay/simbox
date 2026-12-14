@@ -61,7 +61,16 @@ from simbox.fabric.protocol import (
 )
 from simbox.paths import SimboxPaths
 from simbox.turbo.client import NativeTurboClient
-from simbox.turbo.freeze import FrozenDeviceRecord, dir_advisory_lock
+from simbox.turbo.freeze import (
+    THAW_INTENT_FALLBACK_DIRNAME,
+    THAW_INTENT_SUFFIX,
+    FrozenDeviceRecord,
+    check_json_nesting_depth,
+    dir_advisory_lock,
+    hash_freeze_record_bytes,
+    parse_thaw_intent,
+    thaw_intent_paths,
+)
 from simbox.vm import VmManager
 
 WARM_POOL_SCHEMA_VERSION = 1
@@ -494,6 +503,9 @@ class WarmPoolSlot:
     # Validated single-component freeze record basenames tracked for this slot (verified copies
     # and unresolved/damaged files) until affirmatively removed or reassigned to another UUID.
     tracked_freeze_record_basenames: tuple[str, ...] = ()
+    # Optional per-basename canonical lowercase UUID owners as sorted (basename, uuid) pairs so
+    # secondary cooldown references stay separate from primary readiness and drop on retirement.
+    tracked_freeze_record_owners: tuple[tuple[str, str], ...] = ()
 
     def __post_init__(self) -> None:
         _validate_backend(self.backend)
@@ -575,6 +587,44 @@ class WarmPoolSlot:
             )
         for tracked_name in self.tracked_freeze_record_basenames:
             _validate_freeze_record_basename(tracked_name)
+        if not isinstance(self.tracked_freeze_record_owners, tuple):
+            raise FabricError(
+                "tracked_freeze_record_owners must be a tuple of (basename, uuid) pairs, "
+                f"got {type(self.tracked_freeze_record_owners).__name__}"
+            )
+        if len(self.tracked_freeze_record_owners) > _MAX_TRACKED_FREEZE_BASENAMES:
+            raise FabricError(
+                "tracked_freeze_record_owners exceeds maximum of "
+                f"{_MAX_TRACKED_FREEZE_BASENAMES} entries"
+            )
+        tracked_set = set(self.tracked_freeze_record_basenames)
+        seen_owner_bases: set[str] = set()
+        for pair in self.tracked_freeze_record_owners:
+            if (
+                not isinstance(pair, tuple)
+                or len(pair) != 2
+                or not isinstance(pair[0], str)
+                or not isinstance(pair[1], str)
+            ):
+                raise FabricError(
+                    "Each tracked_freeze_record_owners entry must be a (basename, uuid) pair"
+                )
+            owner_base, owner_uuid = pair
+            _validate_freeze_record_basename(owner_base)
+            if not _is_uuid(owner_uuid):
+                raise FabricError(
+                    f"tracked_freeze_record_owners UUID must be canonical, got {owner_uuid!r}"
+                )
+            if owner_base not in tracked_set:
+                raise FabricError(
+                    f"tracked_freeze_record_owners entry {owner_base!r} is not in "
+                    "tracked_freeze_record_basenames"
+                )
+            if owner_base in seen_owner_bases:
+                raise FabricError(
+                    f"Duplicate tracked_freeze_record_owners entry for {owner_base!r}"
+                )
+            seen_owner_bases.add(owner_base)
 
     def is_lease_expired(self, *, now: datetime | None = None) -> bool:
         """Return True if ``lease_expires_at`` is set and at or before ``now``."""
@@ -662,6 +712,10 @@ class WarmPoolSlot:
             payload["freeze_record_basename"] = self.freeze_record_basename
         if self.tracked_freeze_record_basenames:
             payload["tracked_freeze_record_basenames"] = list(self.tracked_freeze_record_basenames)
+        if self.tracked_freeze_record_owners:
+            payload["tracked_freeze_record_owners"] = {
+                base: uid for base, uid in self.tracked_freeze_record_owners
+            }
         return payload
 
     @classmethod
@@ -702,6 +756,19 @@ class WarmPoolSlot:
             raise FabricError(
                 "WarmPoolSlot.tracked_freeze_record_basenames must be a list of strings"
             )
+        dedup_tracked_freeze = tuple(dict.fromkeys(raw_tracked_freeze))
+        raw_tracked_owners = data.get("tracked_freeze_record_owners", {})
+        if not isinstance(raw_tracked_owners, Mapping):
+            raise FabricError(
+                "WarmPoolSlot.tracked_freeze_record_owners must be a mapping of basename -> uuid"
+            )
+        parsed_tracked_owners: list[tuple[str, str]] = []
+        for raw_base, raw_uid in sorted(raw_tracked_owners.items()):
+            if not isinstance(raw_base, str) or not isinstance(raw_uid, str):
+                raise FabricError(
+                    "WarmPoolSlot.tracked_freeze_record_owners must map strings to strings"
+                )
+            parsed_tracked_owners.append((raw_base, raw_uid.strip().lower()))
         return cls(
             slot_id=raw_slot_id,
             device_name=raw_device,
@@ -743,7 +810,8 @@ class WarmPoolSlot:
             last_released_selector=data.get("last_released_selector"),
             freeze_record_name=data.get("freeze_record_name"),
             freeze_record_basename=data.get("freeze_record_basename"),
-            tracked_freeze_record_basenames=tuple(dict.fromkeys(raw_tracked_freeze)),
+            tracked_freeze_record_basenames=dedup_tracked_freeze,
+            tracked_freeze_record_owners=tuple(parsed_tracked_owners),
         )
 
 
@@ -974,6 +1042,7 @@ class _LiveDeviceProbe:
     verified_freeze_record_name: str | None = None
     verified_freeze_record_basename: str | None = None
     tracked_freeze_record_basenames: tuple[str, ...] = ()
+    tracked_freeze_record_owners: tuple[tuple[str, str], ...] = ()
 
 
 # ---------------------------------------------------------------------------
@@ -1900,6 +1969,7 @@ class _X86SimFreezeIndex:
     dir_signature: _FreezeDirSig | None = None
     verified_uuid_basenames: Mapping[str, str] = field(default_factory=dict)
     verified_uuid_all_basenames: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    tainted_uuid_basenames: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -1933,8 +2003,10 @@ def _x86sim_freeze_lock(paths: SimboxPaths) -> Iterator[bool]:
             lock_cm.__exit__(None, None, None)
 
 
-def _inspect_x86sim_freeze_file(freeze_path: Path) -> tuple[bool, bool, str | None, bool]:
-    """Return ``(exists, valid, verified_device_uuid, read_error)`` for a freeze JSON file."""
+def _inspect_x86sim_freeze_file_with_digest(
+    freeze_path: Path,
+) -> tuple[bool, bool, str | None, bool, str | None]:
+    """Return ``(exists, valid, verified_device_uuid, read_error, sha256)`` for a freeze file."""
     open_flags = (
         os.O_RDONLY
         | getattr(os, "O_NOFOLLOW", 0)
@@ -1946,7 +2018,7 @@ def _inspect_x86sim_freeze_file(freeze_path: Path) -> tuple[bool, bool, str | No
         fd = os.open(freeze_path, open_flags)
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
-            return True, False, None, False
+            return True, False, None, False, None
         chunks: list[bytes] = []
         total = 0
         max_bytes = _MAX_X86SIM_FREEZE_RECORD_BYTES
@@ -1958,46 +2030,91 @@ def _inspect_x86sim_freeze_file(freeze_path: Path) -> tuple[bool, bool, str | No
             total += len(chunk)
     except OSError as exc:
         if exc.errno in {getattr(errno, "ELOOP", -1), errno.EISDIR}:
-            return True, False, None, False
+            return True, False, None, False, None
         if exc.errno not in {errno.ENOENT, errno.ENOTDIR}:
             try:
                 st_l = os.lstat(freeze_path)
                 if stat.S_ISLNK(st_l.st_mode) or not stat.S_ISREG(st_l.st_mode):
-                    return True, False, None, False
+                    return True, False, None, False, None
                 if stat.S_ISREG(st_l.st_mode):
-                    return True, False, None, True
+                    return True, False, None, True, None
             except OSError:
                 pass
-            return False, False, None, True
-        return False, False, None, False
+            return False, False, None, True, None
+        return False, False, None, False, None
     finally:
         if fd >= 0:
             with contextlib.suppress(OSError):
                 os.close(fd)
     if total > max_bytes:
-        return True, False, None, False
+        return True, False, None, False, None
+    raw_bytes = b"".join(chunks)
+    raw_sha256 = hash_freeze_record_bytes(raw_bytes)
     try:
-        doc = strict_json_loads(b"".join(chunks).decode("utf-8"))
+        raw_text = raw_bytes.decode("utf-8")
+        check_json_nesting_depth(raw_text)
+        doc = strict_json_loads(raw_text)
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
-        return True, False, None, False
+        return True, False, None, False, raw_sha256
     if not isinstance(doc, Mapping):
-        return True, False, None, False
+        return True, False, None, False, raw_sha256
     rec = FrozenDeviceRecord.from_dict(doc)
     if rec is None:
-        return True, False, None, False
-    return True, True, rec.device_uuid, False
+        return True, False, None, False, raw_sha256
+    return True, True, rec.device_uuid, False, raw_sha256
 
 
-def _inspect_x86sim_freeze_record(paths: SimboxPaths, device_name: str) -> tuple[bool, str | None]:
-    """Return ``(record_exists, verified_device_uuid)`` for an x86sim freeze metadata file."""
-    exists, _valid, rec_uuid, _read_error = _inspect_x86sim_freeze_file(
-        paths.native_freeze_dir / f"{device_name}.json"
+def _inspect_x86sim_freeze_file(freeze_path: Path) -> tuple[bool, bool, str | None, bool]:
+    """Return ``(exists, valid, verified_device_uuid, read_error)`` for a freeze JSON file."""
+    exists, valid, rec_uuid, read_error, _sha = _inspect_x86sim_freeze_file_with_digest(freeze_path)
+    return exists, valid, rec_uuid, read_error
+
+
+def _read_x86sim_thaw_intent_file(intent_path: Path) -> tuple[dict[str, Any] | None, bool]:
+    """Read and parse one thaw-intent journal file; return ``(parsed_or_none, error)``."""
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
     )
-    return exists, rec_uuid
+    fd = -1
+    try:
+        fd = os.open(intent_path, open_flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, True
+        chunks: list[bytes] = []
+        total = 0
+        while total <= 4096:
+            chunk = os.read(fd, 4097 - total)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > 4096:
+            return None, True
+        raw_text = b"".join(chunks).decode("utf-8")
+        check_json_nesting_depth(raw_text)
+        doc = strict_json_loads(raw_text)
+        parsed = parse_thaw_intent(doc)
+        if parsed is None:
+            return None, True
+        return parsed, False
+    except OSError as exc:
+        if exc.errno in {errno.ENOENT, errno.ENOTDIR}:
+            return None, False
+        return None, True
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
+        return None, True
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
 
 
 def _capture_x86sim_freeze_dir_signature(paths: SimboxPaths) -> tuple[str, _FreezeDirSig | None]:
-    """Capture a zero-open stat signature of ``native_freeze_dir`` excluding ``.freeze.lock``."""
+    """Capture a zero-open stat signature of ``native_freeze_dir`` and fallback thaw intents."""
     sig_items: list[tuple[str, int, int, int, int, int]] = []
     try:
         with os.scandir(paths.native_freeze_dir) as entries:
@@ -2016,9 +2133,42 @@ def _capture_x86sim_freeze_dir_signature(paths: SimboxPaths) -> tuple[str, _Free
                     (entry.name, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
                 )
     except OSError as exc:
-        if exc.errno in {errno.ENOENT, errno.ENOTDIR}:
-            return "ok", frozenset()
-        return "incomplete", None
+        if exc.errno not in {errno.ENOENT, errno.ENOTDIR}:
+            return "incomplete", None
+    fallback_dir = paths.native_freeze_dir.parent / THAW_INTENT_FALLBACK_DIRNAME
+    fallback_is_dir = False
+    try:
+        fb_st = os.lstat(fallback_dir)
+    except OSError as exc:
+        if exc.errno not in {errno.ENOENT, errno.ENOTDIR}:
+            return "incomplete", None
+    else:
+        if not stat.S_ISDIR(fb_st.st_mode):
+            return "incomplete", None
+        fallback_is_dir = True
+    if fallback_is_dir:
+        try:
+            with os.scandir(fallback_dir) as entries:
+                for scanned_fb, entry in enumerate(entries, start=1):
+                    if scanned_fb > _MAX_X86SIM_FREEZE_DIR_SCAN:
+                        return "incomplete", None
+                    stat_fn = getattr(entry, "stat", None)
+                    if not callable(stat_fn):
+                        return "no_stat", None
+                    st = stat_fn(follow_symlinks=False)
+                    sig_items.append(
+                        (
+                            f"{THAW_INTENT_FALLBACK_DIRNAME}/{entry.name}",
+                            st.st_dev,
+                            st.st_ino,
+                            st.st_size,
+                            st.st_mtime_ns,
+                            st.st_ctime_ns,
+                        )
+                    )
+        except OSError as exc:
+            if exc.errno not in {errno.ENOENT, errno.ENOTDIR}:
+                return "incomplete", None
     return "ok", frozenset(sig_items)
 
 
@@ -2058,6 +2208,14 @@ def _valid_freeze_record_name(raw: object) -> str | None:
         return None
 
 
+def _inspect_x86sim_freeze_record(paths: SimboxPaths, device_name: str) -> tuple[bool, str | None]:
+    """Return ``(record_exists, verified_device_uuid)`` for an x86sim freeze metadata file."""
+    exists, _valid, rec_uuid, _read_error = _inspect_x86sim_freeze_file(
+        paths.native_freeze_dir / f"{device_name}.json"
+    )
+    return exists, rec_uuid
+
+
 def _build_x86sim_freeze_index(paths: SimboxPaths) -> _X86SimFreezeIndex:
     """Scan ``native_freeze_dir`` once, preserving exhaustive-miss vs incomplete-scan status."""
     by_name: dict[str, tuple[bool, bool, str | None, bool]] = {}
@@ -2065,9 +2223,29 @@ def _build_x86sim_freeze_index(paths: SimboxPaths) -> _X86SimFreezeIndex:
     verified_uuid_names: dict[str, str] = {}
     verified_uuid_basenames: dict[str, str] = {}
     verified_uuid_all_basenames_lists: dict[str, list[str]] = {}
+    tainted_uuid_basenames_lists: dict[str, list[str]] = {}
+    tainted_by_filename: dict[str, set[str]] = {}
+    uuids_by_file_digest: dict[tuple[str, str], set[str]] = {}
+    parsed_json_records: list[tuple[str, str, bool, bool, str | None, bool, str | None]] = []
     scan_incomplete = False
     sig_items: list[tuple[str, int, int, int, int, int]] = []
     sig_valid = True
+
+    def _record_intent(entry_path: Path) -> None:
+        nonlocal scan_incomplete
+        parsed, had_err = _read_x86sim_thaw_intent_file(entry_path)
+        if had_err:
+            scan_incomplete = True
+            return
+        if parsed is None:
+            return
+        fname = str(parsed["state_filename"])
+        digest = str(parsed["record_sha256"])
+        tainted_by_filename.setdefault(fname, set()).add(digest)
+        intent_uuid = parsed.get("device_uuid")
+        if isinstance(intent_uuid, str):
+            uuids_by_file_digest.setdefault((fname, digest), set()).add(intent_uuid)
+
     try:
         with os.scandir(paths.native_freeze_dir) as entries:
             scanned = 0
@@ -2096,6 +2274,9 @@ def _build_x86sim_freeze_index(paths: SimboxPaths) -> _X86SimFreezeIndex:
                             sig_valid = False
                     else:
                         sig_valid = False
+                if entry.name.startswith(".") and entry.name.endswith(THAW_INTENT_SUFFIX):
+                    _record_intent(Path(entry.path))
+                    continue
                 if not entry.name.endswith(".json"):
                     continue
                 valid_basename = _valid_freeze_record_basename(entry.name)
@@ -2116,28 +2297,105 @@ def _build_x86sim_freeze_index(paths: SimboxPaths) -> _X86SimFreezeIndex:
                 except OSError:
                     scan_incomplete = True
                     continue
-                exists, valid, rec_uuid, read_error = _inspect_x86sim_freeze_file(Path(entry.path))
-                if read_error:
-                    scan_incomplete = True
-                if exists or read_error:
-                    by_name[stem] = (exists, valid, rec_uuid, read_error)
-                    if exists and valid and rec_uuid is not None:
-                        verified_uuids.add(rec_uuid)
-                        all_for_uuid = verified_uuid_all_basenames_lists.setdefault(rec_uuid, [])
-                        if valid_basename not in all_for_uuid:
-                            all_for_uuid.append(valid_basename)
-                        # Retain a validated basename for lookup even when the stem cannot be
-                        # stored as a warm-pool device selector, preferring valid-selector files.
-                        valid_stem = _valid_freeze_record_name(stem)
-                        if valid_stem is not None:
-                            verified_uuid_names.setdefault(rec_uuid, valid_stem)
-                            verified_uuid_basenames[rec_uuid] = valid_basename
-                        else:
-                            verified_uuid_basenames.setdefault(rec_uuid, valid_basename)
+                exists, valid, rec_uuid, read_error, raw_sha256 = (
+                    _inspect_x86sim_freeze_file_with_digest(Path(entry.path))
+                )
+                parsed_json_records.append(
+                    (stem, valid_basename, exists, valid, rec_uuid, read_error, raw_sha256)
+                )
     except OSError as exc:
         if exc.errno not in {errno.ENOENT, errno.ENOTDIR}:
             scan_incomplete = True
             sig_valid = False
+
+    fallback_dir = paths.native_freeze_dir.parent / THAW_INTENT_FALLBACK_DIRNAME
+    fallback_is_dir = False
+    try:
+        fb_st = os.lstat(fallback_dir)
+    except OSError as exc:
+        if exc.errno not in {errno.ENOENT, errno.ENOTDIR}:
+            scan_incomplete = True
+            sig_valid = False
+    else:
+        if not stat.S_ISDIR(fb_st.st_mode):
+            scan_incomplete = True
+            sig_valid = False
+        else:
+            fallback_is_dir = True
+    if fallback_is_dir:
+        try:
+            with os.scandir(fallback_dir) as entries:
+                for scanned_fb, entry in enumerate(entries, start=1):
+                    if scanned_fb > _MAX_X86SIM_FREEZE_DIR_SCAN:
+                        scan_incomplete = True
+                        sig_valid = False
+                        break
+                    if sig_valid:
+                        stat_fn = getattr(entry, "stat", None)
+                        if callable(stat_fn):
+                            try:
+                                st = stat_fn(follow_symlinks=False)
+                                sig_items.append(
+                                    (
+                                        f"{THAW_INTENT_FALLBACK_DIRNAME}/{entry.name}",
+                                        st.st_dev,
+                                        st.st_ino,
+                                        st.st_size,
+                                        st.st_mtime_ns,
+                                        st.st_ctime_ns,
+                                    )
+                                )
+                            except OSError:
+                                sig_valid = False
+                        else:
+                            sig_valid = False
+                    if entry.name.startswith(".") and entry.name.endswith(THAW_INTENT_SUFFIX):
+                        _record_intent(Path(entry.path))
+        except OSError as exc:
+            if exc.errno not in {errno.ENOENT, errno.ENOTDIR}:
+                scan_incomplete = True
+                sig_valid = False
+
+    for (
+        stem,
+        valid_basename,
+        exists,
+        valid,
+        rec_uuid,
+        read_error,
+        raw_sha256,
+    ) in parsed_json_records:
+        if (
+            exists
+            and raw_sha256 is not None
+            and raw_sha256 in tainted_by_filename.get(valid_basename, ())
+        ):
+            taint_uuids = set(uuids_by_file_digest.get((valid_basename, raw_sha256), ()))
+            if rec_uuid is not None:
+                taint_uuids.add(rec_uuid)
+            for t_uid in taint_uuids:
+                t_list = tainted_uuid_basenames_lists.setdefault(t_uid, [])
+                if valid_basename not in t_list:
+                    t_list.append(valid_basename)
+            valid = False
+            rec_uuid = None
+        if read_error:
+            scan_incomplete = True
+        if exists or read_error:
+            by_name[stem] = (exists, valid, rec_uuid, read_error)
+            if exists and valid and rec_uuid is not None:
+                verified_uuids.add(rec_uuid)
+                all_for_uuid = verified_uuid_all_basenames_lists.setdefault(rec_uuid, [])
+                if valid_basename not in all_for_uuid:
+                    all_for_uuid.append(valid_basename)
+                # Retain a validated basename for lookup even when the stem cannot be
+                # stored as a warm-pool device selector, preferring valid-selector files.
+                valid_stem = _valid_freeze_record_name(stem)
+                if valid_stem is not None:
+                    verified_uuid_names.setdefault(rec_uuid, valid_stem)
+                    verified_uuid_basenames[rec_uuid] = valid_basename
+                else:
+                    verified_uuid_basenames.setdefault(rec_uuid, valid_basename)
     return _X86SimFreezeIndex(
         by_name=by_name,
         verified_uuids=frozenset(verified_uuids),
@@ -2147,6 +2405,9 @@ def _build_x86sim_freeze_index(paths: SimboxPaths) -> _X86SimFreezeIndex:
         verified_uuid_basenames=verified_uuid_basenames,
         verified_uuid_all_basenames={
             uid: tuple(sorted(names)) for uid, names in verified_uuid_all_basenames_lists.items()
+        },
+        tainted_uuid_basenames={
+            uid: tuple(sorted(names)) for uid, names in tainted_uuid_basenames_lists.items()
         },
     )
 
@@ -2230,9 +2491,20 @@ def _lookup_x86sim_freeze_record(
             return cached[0], cached[2], cached[3]
         if not freeze_index.scan_incomplete:
             return False, None, False
-    exists, _valid, rec_uuid, read_error = _inspect_x86sim_freeze_file(
+    exists, _valid, rec_uuid, read_error, raw_sha256 = _inspect_x86sim_freeze_file_with_digest(
         paths.native_freeze_dir / f"{device_name}.json"
     )
+    if exists and raw_sha256 is not None:
+        for intent_path in thaw_intent_paths(paths.native_freeze_dir, device_name):
+            if not os.path.lexists(intent_path):
+                continue
+            parsed, had_err = _read_x86sim_thaw_intent_file(intent_path)
+            if had_err or (
+                parsed is not None
+                and parsed["state_filename"] == f"{device_name}.json"
+                and parsed["record_sha256"] == raw_sha256
+            ):
+                return True, None, False
     return exists, rec_uuid, read_error
 
 
@@ -2362,6 +2634,12 @@ def _check_x86sim_freeze_records(
 
     if len(expected_uuids) == 1:
         expected_uuid = next(iter(expected_uuids))
+        tainted_for_uuid = idx.tainted_uuid_basenames.get(expected_uuid, ())
+        if tainted_for_uuid:
+            has_unverified = True
+            for t_base in tainted_for_uuid:
+                if t_base not in tracked_unresolved:
+                    tracked_unresolved.append(t_base)
         if expected_uuid in idx.verified_uuids:
             has_confirmed = True
             idx_name = _valid_freeze_record_name(idx.verified_uuid_names.get(expected_uuid))
@@ -2375,6 +2653,14 @@ def _check_x86sim_freeze_records(
             for all_base in idx.verified_uuid_all_basenames.get(expected_uuid, ()):
                 if all_base not in tracked_verified:
                     tracked_verified.append(all_base)
+    elif expected_uuids:
+        for exp_uid in expected_uuids:
+            tainted_for_uuid = idx.tainted_uuid_basenames.get(exp_uid, ())
+            if tainted_for_uuid:
+                has_unverified = True
+                for t_base in tainted_for_uuid:
+                    if t_base not in tracked_unresolved:
+                        tracked_unresolved.append(t_base)
     if idx.scan_incomplete and not has_confirmed:
         has_unverified = True
 
@@ -2396,6 +2682,64 @@ def _check_x86sim_freeze_records(
 
 def _has_x86sim_freeze_record(paths: SimboxPaths, device_name: str) -> bool:
     return _inspect_x86sim_freeze_record(paths, device_name)[0]
+
+
+def _filter_tracked_basenames_for_uuids(
+    prior_tracked: Iterable[str],
+    prior_owners: Mapping[str, str],
+    allowed_uuids: frozenset[str],
+) -> tuple[str, ...]:
+    """Return prior tracked basenames relevant to ``allowed_uuids`` (unscoped or matching owner)."""
+    if not prior_owners:
+        return tuple(prior_tracked)
+    filtered: list[str] = []
+    for base in prior_tracked:
+        owner = prior_owners.get(base)
+        if owner is None or owner in allowed_uuids:
+            filtered.append(base)
+    return tuple(filtered)
+
+
+def _filter_tracked_owners(
+    owners: Iterable[tuple[str, str]],
+    allowed_basenames: Iterable[str],
+    *,
+    allowed_uuids: frozenset[str] | None = None,
+) -> tuple[tuple[str, str], ...]:
+    """Keep valid ``(basename, uuid)`` owner entries present in ``allowed_basenames``."""
+    allowed_base_set = set(allowed_basenames)
+    dedup: dict[str, str] = {}
+    for base, uid in owners:
+        if base not in allowed_base_set:
+            continue
+        norm_uid = uid.strip().lower()
+        if not _is_uuid(norm_uid):
+            continue
+        if allowed_uuids is not None and norm_uid not in allowed_uuids:
+            continue
+        dedup[base] = norm_uid
+    return tuple(sorted(dedup.items()))
+
+
+def _merge_tracked_freeze_owners(
+    basenames: Iterable[str],
+    *owner_maps: Mapping[str, str | None],
+) -> tuple[tuple[str, str], ...]:
+    """Merge per-basename UUID owners for ``basenames``; conflicting owners become unscoped."""
+    allowed = set(basenames)
+    merged: dict[str, str | None] = {}
+    for mapping in owner_maps:
+        for base, raw_uid in mapping.items():
+            if base not in allowed:
+                continue
+            uid = (
+                raw_uid.strip().lower() if isinstance(raw_uid, str) and _is_uuid(raw_uid) else None
+            )
+            if base not in merged:
+                merged[base] = uid
+            elif merged[base] != uid:
+                merged[base] = None
+    return tuple(sorted((base, uid) for base, uid in merged.items() if uid is not None))
 
 
 def _normalize_live_device_state(raw_state: object, *, frozen: bool = False) -> str:
@@ -2578,6 +2922,8 @@ def _evaluate_all_stored_uuid_candidates(
     prior_freeze_record_name: str | None = None,
     prior_freeze_record_basename: str | None = None,
     prior_tracked_freeze_basenames: Iterable[str] = (),
+    prior_tracked_freeze_owners: Mapping[str, str] | None = None,
+    candidate_owners_out: dict[str, str | None] | None = None,
 ) -> tuple[bool, bool, tuple[str, ...]]:
     """Return ``(all_stored_uuids_cooled, any_unverified_freeze, tracked_basenames)``."""
     uuid_to_entries: dict[
@@ -2592,10 +2938,31 @@ def _evaluate_all_stored_uuid_candidates(
         if norm_u is not None:
             raw_uuids_by_norm.setdefault(norm_u, []).append(raw_u)
 
+    owners_map = dict(prior_tracked_freeze_owners) if prior_tracked_freeze_owners else {}
     all_cooled = has_stable_cool_identity
     any_unverified = False
     tracked_groups: list[tuple[str, ...]] = []
     for cand_uuid in sorted(all_candidate_uuids):
+        cand_allowed = frozenset({cand_uuid})
+        cand_prior_tracked = _filter_tracked_basenames_for_uuids(
+            prior_tracked_freeze_basenames, owners_map, cand_allowed
+        )
+        cand_prior_name = (
+            prior_freeze_record_name
+            if (
+                prior_freeze_record_name is not None
+                and owners_map.get(f"{prior_freeze_record_name}.json") in (None, cand_uuid)
+            )
+            else None
+        )
+        cand_prior_basename = (
+            prior_freeze_record_basename
+            if (
+                prior_freeze_record_basename is not None
+                and owners_map.get(prior_freeze_record_basename) in (None, cand_uuid)
+            )
+            else None
+        )
         cand_entries = uuid_to_entries.get(cand_uuid, ())
         if cand_entries:
             for entry_c, raw_u_c, _norm_u_c, names_c in cand_entries:
@@ -2610,12 +2977,18 @@ def _evaluate_all_stored_uuid_candidates(
                     entry_c,
                     entry_ids_c,
                     freeze_index=freeze_index,
-                    prior_freeze_record_name=prior_freeze_record_name,
-                    prior_freeze_record_basename=prior_freeze_record_basename,
-                    prior_tracked_freeze_basenames=prior_tracked_freeze_basenames,
+                    prior_freeze_record_name=cand_prior_name,
+                    prior_freeze_record_basename=cand_prior_basename,
+                    prior_tracked_freeze_basenames=cand_prior_tracked,
                 )
                 if tracked_c:
                     tracked_groups.append(tracked_c)
+                    if candidate_owners_out is not None:
+                        for base_c in tracked_c:
+                            if base_c not in candidate_owners_out:
+                                candidate_owners_out[base_c] = cand_uuid
+                            elif candidate_owners_out[base_c] != cand_uuid:
+                                candidate_owners_out[base_c] = None
                 if unv_c:
                     any_unverified = True
                 if st_c not in _COOLED_STATES:
@@ -2631,12 +3004,18 @@ def _evaluate_all_stored_uuid_candidates(
                 absent_names,
                 frozenset({cand_uuid}),
                 freeze_index=freeze_index,
-                prior_freeze_record_name=prior_freeze_record_name,
-                prior_freeze_record_basename=prior_freeze_record_basename,
-                prior_tracked_freeze_basenames=prior_tracked_freeze_basenames,
+                prior_freeze_record_name=cand_prior_name,
+                prior_freeze_record_basename=cand_prior_basename,
+                prior_tracked_freeze_basenames=cand_prior_tracked,
             )
             if absent_check.tracked_basenames:
                 tracked_groups.append(absent_check.tracked_basenames)
+                if candidate_owners_out is not None:
+                    for base_a in absent_check.tracked_basenames:
+                        if base_a not in candidate_owners_out:
+                            candidate_owners_out[base_a] = cand_uuid
+                        elif candidate_owners_out[base_a] != cand_uuid:
+                            candidate_owners_out[base_a] = None
             if absent_check.unverified:
                 any_unverified = True
                 all_cooled = False
@@ -2720,15 +3099,50 @@ def _check_x86sim_cached_grant_freeze(
         backend=BackendKind.LINUX_X86SIM,
         max_items=None,
     )
-    expected_uuids = frozenset(u for a in check_names if (u := _extract_uuid(a)) is not None)
+    direct_uuid = _extract_uuid(clean_name)
+    expected_uuids = (
+        frozenset({direct_uuid})
+        if direct_uuid is not None
+        else frozenset(u for a in check_names if (u := _extract_uuid(a)) is not None)
+    )
+    owners_map = dict(slot.tracked_freeze_record_owners)
+    scoped_tracked = (
+        _filter_tracked_basenames_for_uuids(
+            slot.tracked_freeze_record_basenames, owners_map, expected_uuids
+        )
+        if expected_uuids
+        else slot.tracked_freeze_record_basenames
+    )
+    scoped_name = (
+        slot.freeze_record_name
+        if (
+            slot.freeze_record_name is not None
+            and (
+                not expected_uuids
+                or owners_map.get(f"{slot.freeze_record_name}.json") in (None, *expected_uuids)
+            )
+        )
+        else None
+    )
+    scoped_basename = (
+        slot.freeze_record_basename
+        if (
+            slot.freeze_record_basename is not None
+            and (
+                not expected_uuids
+                or owners_map.get(slot.freeze_record_basename) in (None, *expected_uuids)
+            )
+        )
+        else None
+    )
     return _check_x86sim_freeze_records(
         paths,
         check_names,
         expected_uuids,
         freeze_index=idx,
-        prior_freeze_record_name=slot.freeze_record_name,
-        prior_freeze_record_basename=slot.freeze_record_basename,
-        prior_tracked_freeze_basenames=slot.tracked_freeze_record_basenames,
+        prior_freeze_record_name=scoped_name,
+        prior_freeze_record_basename=scoped_basename,
+        prior_tracked_freeze_basenames=scoped_tracked,
     )
 
 
@@ -2745,6 +3159,7 @@ def _probe_live_device(
     prior_freeze_record_name: str | None = None,
     prior_freeze_record_basename: str | None = None,
     prior_tracked_freeze_basenames: Iterable[str] = (),
+    prior_tracked_freeze_owners: Mapping[str, str] | None = None,
 ) -> _LiveDeviceProbe:
     """Probe live driver inventory with disambiguated display-name and Android-serial handling."""
     direct_uuid = _extract_uuid(device_name) if backend is not BackendKind.ANDROID else None
@@ -2811,10 +3226,42 @@ def _probe_live_device(
     )
 
     if raw_entries is None:
+        raw_owners_map = dict(prior_tracked_freeze_owners) if prior_tracked_freeze_owners else {}
         primary_expected_uuids = (
             frozenset({direct_uuid})
             if direct_uuid is not None
             else frozenset(u for u in search_uuids if u is not None)
+        )
+        raw_prior_tracked = (
+            _filter_tracked_basenames_for_uuids(
+                prior_tracked_freeze_basenames, raw_owners_map, primary_expected_uuids
+            )
+            if primary_expected_uuids
+            else prior_tracked_freeze_basenames
+        )
+        raw_prior_name = (
+            prior_freeze_record_name
+            if (
+                prior_freeze_record_name is not None
+                and (
+                    not primary_expected_uuids
+                    or raw_owners_map.get(f"{prior_freeze_record_name}.json")
+                    in (None, *primary_expected_uuids)
+                )
+            )
+            else None
+        )
+        raw_prior_basename = (
+            prior_freeze_record_basename
+            if (
+                prior_freeze_record_basename is not None
+                and (
+                    not primary_expected_uuids
+                    or raw_owners_map.get(prior_freeze_record_basename)
+                    in (None, *primary_expected_uuids)
+                )
+            )
+            else None
         )
         raw_check = (
             _check_x86sim_freeze_records(
@@ -2822,13 +3269,14 @@ def _probe_live_device(
                 (device_name, *non_uuid_search_terms),
                 primary_expected_uuids,
                 freeze_index=x86_freeze_index,
-                prior_freeze_record_name=prior_freeze_record_name,
-                prior_freeze_record_basename=prior_freeze_record_basename,
-                prior_tracked_freeze_basenames=prior_tracked_freeze_basenames,
+                prior_freeze_record_name=raw_prior_name,
+                prior_freeze_record_basename=raw_prior_basename,
+                prior_tracked_freeze_basenames=raw_prior_tracked,
             )
             if backend is BackendKind.LINUX_X86SIM
             else _X86SimFreezeCheckResult(confirmed=False, unverified=False)
         )
+        raw_owners_out = _filter_tracked_owners(raw_owners_map.items(), raw_check.tracked_basenames)
         frozen_state = "frozen" if raw_check.confirmed else "unknown"
         error_persistent = _merge_aliases(
             (device_name,),
@@ -2853,6 +3301,7 @@ def _probe_live_device(
             verified_freeze_record_name=raw_check.confirmed_name,
             verified_freeze_record_basename=raw_check.confirmed_basename,
             tracked_freeze_record_basenames=raw_check.tracked_basenames,
+            tracked_freeze_record_owners=raw_owners_out,
             probe_error="inventory unavailable (driver does not expose a usable list_devices())",
         )
 
@@ -2942,9 +3391,11 @@ def _probe_live_device(
         and bool(search_uuids - {direct_uuid})
     )
     has_complete_cool_coverage = has_stable_cool_identity and not probe_missed_stored_uuids
+    prior_owners_map = dict(prior_tracked_freeze_owners) if prior_tracked_freeze_owners else {}
     all_stored_uuids_cooled: bool | None = None
     any_candidate_unverified_freeze = False
     candidate_tracked_basenames: tuple[str, ...] = ()
+    candidate_owners_out: dict[str, str | None] = {}
     if eval_all_uuids:
         (
             all_stored_uuids_cooled,
@@ -2962,9 +3413,12 @@ def _probe_live_device(
             prior_freeze_record_name=prior_freeze_record_name,
             prior_freeze_record_basename=prior_freeze_record_basename,
             prior_tracked_freeze_basenames=prior_tracked_freeze_basenames,
+            prior_tracked_freeze_owners=prior_owners_map,
+            candidate_owners_out=candidate_owners_out,
         )
 
     if not matched:
+        absent_primary_owners: dict[str, str | None] = {}
         if eval_all_uuids and direct_uuid is None and len(all_candidate_uuids) > 1:
             # Every stored candidate UUID and display alias was already evaluated per-UUID in
             # _evaluate_all_stored_uuid_candidates; do not treat one candidate's verified freeze
@@ -2975,6 +3429,37 @@ def _probe_live_device(
                 frozenset({direct_uuid})
                 if direct_uuid is not None
                 else frozenset(u for u in search_uuids if u is not None)
+            )
+            absent_prior_tracked = (
+                _filter_tracked_basenames_for_uuids(
+                    prior_tracked_freeze_basenames, prior_owners_map, primary_expected_uuids
+                )
+                if primary_expected_uuids
+                else prior_tracked_freeze_basenames
+            )
+            absent_prior_name = (
+                prior_freeze_record_name
+                if (
+                    prior_freeze_record_name is not None
+                    and (
+                        not primary_expected_uuids
+                        or prior_owners_map.get(f"{prior_freeze_record_name}.json")
+                        in (None, *primary_expected_uuids)
+                    )
+                )
+                else None
+            )
+            absent_prior_basename = (
+                prior_freeze_record_basename
+                if (
+                    prior_freeze_record_basename is not None
+                    and (
+                        not primary_expected_uuids
+                        or prior_owners_map.get(prior_freeze_record_basename)
+                        in (None, *primary_expected_uuids)
+                    )
+                )
+                else None
             )
             absent_primary_names: list[str] = [device_name]
             if direct_uuid is not None:
@@ -2991,16 +3476,34 @@ def _probe_live_device(
                     absent_primary_names,
                     primary_expected_uuids,
                     freeze_index=x86_freeze_index,
-                    prior_freeze_record_name=prior_freeze_record_name,
-                    prior_freeze_record_basename=prior_freeze_record_basename,
-                    prior_tracked_freeze_basenames=prior_tracked_freeze_basenames,
+                    prior_freeze_record_name=absent_prior_name,
+                    prior_freeze_record_basename=absent_prior_basename,
+                    prior_tracked_freeze_basenames=absent_prior_tracked,
                 )
                 if backend is BackendKind.LINUX_X86SIM
                 else _X86SimFreezeCheckResult(confirmed=False, unverified=False)
             )
+            if len(primary_expected_uuids) == 1:
+                only_primary_uid = next(iter(primary_expected_uuids))
+                for base_p in absent_primary_check.tracked_basenames:
+                    if (
+                        base_p in prior_owners_map
+                        or absent_primary_check.confirmed
+                        or base_p in (absent_primary_check.confirmed_basename,)
+                    ):
+                        absent_primary_owners[base_p] = prior_owners_map.get(
+                            base_p, only_primary_uid
+                        )
+                    else:
+                        absent_primary_owners[base_p] = None
         combined_absent_tracked, absent_tracked_overflow = _merge_tracked_freeze_basenames(
             absent_primary_check.tracked_basenames,
             candidate_tracked_basenames,
+        )
+        combined_absent_owners = _merge_tracked_freeze_owners(
+            combined_absent_tracked,
+            absent_primary_owners,
+            candidate_owners_out,
         )
         unverified_freeze = (
             absent_primary_check.unverified
@@ -3067,6 +3570,7 @@ def _probe_live_device(
             verified_freeze_record_name=absent_primary_check.confirmed_name,
             verified_freeze_record_basename=absent_primary_check.confirmed_basename,
             tracked_freeze_record_basenames=combined_absent_tracked,
+            tracked_freeze_record_owners=combined_absent_owners,
         )
 
     if len(matched) == 1:
@@ -3120,6 +3624,37 @@ def _probe_live_device(
             if backend is BackendKind.LINUX_X86SIM
             else guard_aliases
         )
+        primary_allowed = frozenset({canonical_uuid}) if canonical_uuid is not None else frozenset()
+        primary_prior_tracked = (
+            _filter_tracked_basenames_for_uuids(
+                prior_tracked_freeze_basenames, prior_owners_map, primary_allowed
+            )
+            if primary_allowed
+            else prior_tracked_freeze_basenames
+        )
+        primary_prior_name = (
+            prior_freeze_record_name
+            if (
+                prior_freeze_record_name is not None
+                and (
+                    not primary_allowed
+                    or prior_owners_map.get(f"{prior_freeze_record_name}.json")
+                    in (None, canonical_uuid)
+                )
+            )
+            else None
+        )
+        primary_prior_basename = (
+            prior_freeze_record_basename
+            if (
+                prior_freeze_record_basename is not None
+                and (
+                    not primary_allowed
+                    or prior_owners_map.get(prior_freeze_record_basename) in (None, canonical_uuid)
+                )
+            )
+            else None
+        )
         (
             live_state,
             primary_unverified_freeze,
@@ -3132,13 +3667,29 @@ def _probe_live_device(
             entry,
             freeze_check_names,
             freeze_index=x86_freeze_index,
-            prior_freeze_record_name=prior_freeze_record_name,
-            prior_freeze_record_basename=prior_freeze_record_basename,
-            prior_tracked_freeze_basenames=prior_tracked_freeze_basenames,
+            prior_freeze_record_name=primary_prior_name,
+            prior_freeze_record_basename=primary_prior_basename,
+            prior_tracked_freeze_basenames=primary_prior_tracked,
         )
+        primary_owners: dict[str, str | None] = {}
+        if canonical_uuid is not None:
+            for base_p in tracked_record_basenames:
+                if (
+                    base_p in prior_owners_map
+                    or confirmed_record_basename is not None
+                    or base_p == confirmed_record_basename
+                ):
+                    primary_owners[base_p] = prior_owners_map.get(base_p, canonical_uuid)
+                else:
+                    primary_owners[base_p] = None
         combined_tracked_basenames, combined_tracked_overflow = _merge_tracked_freeze_basenames(
             tracked_record_basenames,
             candidate_tracked_basenames,
+        )
+        combined_tracked_owners = _merge_tracked_freeze_owners(
+            combined_tracked_basenames,
+            primary_owners,
+            candidate_owners_out,
         )
         unverified_freeze = (
             primary_unverified_freeze
@@ -3173,6 +3724,7 @@ def _probe_live_device(
             verified_freeze_record_name=confirmed_record_name,
             verified_freeze_record_basename=confirmed_record_basename,
             tracked_freeze_record_basenames=combined_tracked_basenames,
+            tracked_freeze_record_owners=combined_tracked_owners,
         )
 
     # Ambiguous display name matching multiple distinct devices: NEVER merge their UUIDs into
@@ -3186,13 +3738,22 @@ def _probe_live_device(
     ambig_tracked_groups: list[tuple[str, ...]] = (
         [candidate_tracked_basenames] if candidate_tracked_basenames else []
     )
-    for entry, raw_uuid, _norm_uuid, names in matched:
+    ambig_owner_maps: list[Mapping[str, str | None]] = [candidate_owners_out]
+    for entry, raw_uuid, norm_uuid, names in matched:
         entry_ids = [*([] if raw_uuid is None else [raw_uuid]), *names]
         all_guard.extend(entry_ids)
         if backend is BackendKind.ANDROID:
             if entry.get("ambiguous") is True:
                 any_row_marked_ambiguous = True
             all_ephemeral.extend(_extract_live_android_serials(entry))
+        entry_allowed = frozenset({norm_uuid}) if norm_uuid is not None else frozenset()
+        entry_prior_tracked = (
+            _filter_tracked_basenames_for_uuids(
+                prior_tracked_freeze_basenames, prior_owners_map, entry_allowed
+            )
+            if entry_allowed
+            else prior_tracked_freeze_basenames
+        )
         st_m, unv_m, _name_m, _base_m, tracked_m = _entry_live_state_with_freeze_info(
             paths,
             backend,
@@ -3203,16 +3764,29 @@ def _probe_live_device(
             freeze_index=x86_freeze_index,
             prior_freeze_record_name=prior_freeze_record_name,
             prior_freeze_record_basename=prior_freeze_record_basename,
-            prior_tracked_freeze_basenames=prior_tracked_freeze_basenames,
+            prior_tracked_freeze_basenames=entry_prior_tracked,
         )
         if tracked_m:
             ambig_tracked_groups.append(tracked_m)
+            if norm_uuid is not None:
+                ambig_owner_maps.append(
+                    {
+                        b: prior_owners_map.get(b, norm_uuid)
+                        if (b in prior_owners_map or _base_m is not None)
+                        else None
+                        for b in tracked_m
+                    }
+                )
         if unv_m:
             ambig_unverified_freeze = True
         observed_states.append(st_m)
 
     ambig_tracked_basenames, ambig_tracked_overflow = _merge_tracked_freeze_basenames(
         *ambig_tracked_groups
+    )
+    ambig_tracked_owners = _merge_tracked_freeze_owners(
+        ambig_tracked_basenames,
+        *ambig_owner_maps,
     )
     if ambig_tracked_overflow:
         ambig_unverified_freeze = True
@@ -3258,6 +3832,7 @@ def _probe_live_device(
         all_candidates_cooled=all_cooled,
         unverified_freeze_record=ambig_unverified_freeze,
         tracked_freeze_record_basenames=ambig_tracked_basenames,
+        tracked_freeze_record_owners=ambig_tracked_owners,
     )
 
 
@@ -4956,14 +5531,42 @@ def _check_x86sim_pre_warm_freeze_conflict(
             disk_slot = snapshot.get_slot(backend, existing_slot.device_name)
             base_slot = disk_slot if disk_slot is not None else existing_slot
             is_active = base_slot.is_actively_leased(now=now)
+            base_owners = dict(base_slot.tracked_freeze_record_owners)
+            other_tracked = tuple(
+                b
+                for b in base_slot.tracked_freeze_record_basenames
+                if (owner := base_owners.get(b)) is not None and owner != target_uuid
+            )
+            scoped_tracked = _filter_tracked_basenames_for_uuids(
+                base_slot.tracked_freeze_record_basenames,
+                base_owners,
+                frozenset({target_uuid}),
+            )
+            scoped_name = (
+                base_slot.freeze_record_name
+                if (
+                    base_slot.freeze_record_name is not None
+                    and base_owners.get(f"{base_slot.freeze_record_name}.json")
+                    in (None, target_uuid)
+                )
+                else None
+            )
+            scoped_basename = (
+                base_slot.freeze_record_basename
+                if (
+                    base_slot.freeze_record_basename is not None
+                    and base_owners.get(base_slot.freeze_record_basename) in (None, target_uuid)
+                )
+                else None
+            )
             slot_check = _check_x86sim_freeze_records(
                 paths,
                 (),
                 frozenset({target_uuid}),
                 freeze_index=idx,
-                prior_freeze_record_name=base_slot.freeze_record_name,
-                prior_freeze_record_basename=base_slot.freeze_record_basename,
-                prior_tracked_freeze_basenames=base_slot.tracked_freeze_record_basenames,
+                prior_freeze_record_name=scoped_name,
+                prior_freeze_record_basename=scoped_basename,
+                prior_tracked_freeze_basenames=scoped_tracked,
             )
             next_name = (
                 slot_check.confirmed_name
@@ -4971,15 +5574,35 @@ def _check_x86sim_pre_warm_freeze_conflict(
                 else (
                     None
                     if slot_check.confirmed_basename is not None
-                    else (base_slot.freeze_record_name if slot_check.unverified else None)
+                    else (scoped_name if slot_check.unverified else None)
                 )
             )
             next_basename = (
                 slot_check.confirmed_basename
                 if slot_check.confirmed_basename is not None
-                else (base_slot.freeze_record_basename if slot_check.unverified else None)
+                else (scoped_basename if slot_check.unverified else None)
             )
-            next_tracked = slot_check.tracked_basenames
+            next_tracked, _ = _merge_tracked_freeze_basenames(
+                slot_check.tracked_basenames,
+                other_tracked,
+            )
+            target_owner_map: dict[str, str | None] = {
+                b: (
+                    base_owners.get(b, target_uuid)
+                    if (
+                        b in base_owners
+                        or slot_check.confirmed
+                        or b == slot_check.confirmed_basename
+                    )
+                    else None
+                )
+                for b in slot_check.tracked_basenames
+            }
+            next_tracked_owners = _merge_tracked_freeze_owners(
+                next_tracked,
+                {b: base_owners[b] for b in other_tracked},
+                target_owner_map,
+            )
             next_state = (
                 base_slot.state
                 if is_active
@@ -4989,6 +5612,7 @@ def _check_x86sim_pre_warm_freeze_conflict(
                 next_name == base_slot.freeze_record_name
                 and next_basename == base_slot.freeze_record_basename
                 and next_tracked == base_slot.tracked_freeze_record_basenames
+                and next_tracked_owners == base_slot.tracked_freeze_record_owners
                 and next_state == base_slot.state
             ):
                 return base_slot
@@ -4998,6 +5622,7 @@ def _check_x86sim_pre_warm_freeze_conflict(
                 freeze_record_name=next_name,
                 freeze_record_basename=next_basename,
                 tracked_freeze_record_basenames=next_tracked,
+                tracked_freeze_record_owners=next_tracked_owners,
                 revision=base_slot.revision + 1,
                 updated_at=utc_now_iso(),
             )
@@ -5080,6 +5705,7 @@ def _check_x86sim_post_warm_freeze_locked(
     prior_freeze_record_name: str | None,
     prior_freeze_record_basename: str | None = None,
     prior_tracked_freeze_basenames: Iterable[str] = (),
+    prior_tracked_freeze_owners: Mapping[str, str] | None = None,
 ) -> _X86SimFreezeCheckResult:
     """Check freeze evidence under an already-held ``.freeze.lock`` before committing warm/lease."""
     if not lock_acquired:
@@ -5109,14 +5735,44 @@ def _check_x86sim_post_warm_freeze_locked(
         if resolved_post_uuid is not None
         else frozenset(u for a in check_names if (u := _extract_uuid(a)) is not None)
     )
+    owners_map = dict(prior_tracked_freeze_owners) if prior_tracked_freeze_owners else {}
+    scoped_tracked = (
+        _filter_tracked_basenames_for_uuids(
+            prior_tracked_freeze_basenames, owners_map, expected_uuids
+        )
+        if expected_uuids
+        else prior_tracked_freeze_basenames
+    )
+    scoped_name = (
+        prior_freeze_record_name
+        if (
+            prior_freeze_record_name is not None
+            and (
+                not expected_uuids
+                or owners_map.get(f"{prior_freeze_record_name}.json") in (None, *expected_uuids)
+            )
+        )
+        else None
+    )
+    scoped_basename = (
+        prior_freeze_record_basename
+        if (
+            prior_freeze_record_basename is not None
+            and (
+                not expected_uuids
+                or owners_map.get(prior_freeze_record_basename) in (None, *expected_uuids)
+            )
+        )
+        else None
+    )
     return _check_x86sim_freeze_records(
         paths,
         check_names,
         expected_uuids,
         freeze_index=idx,
-        prior_freeze_record_name=prior_freeze_record_name,
-        prior_freeze_record_basename=prior_freeze_record_basename,
-        prior_tracked_freeze_basenames=prior_tracked_freeze_basenames,
+        prior_freeze_record_name=scoped_name,
+        prior_freeze_record_basename=scoped_basename,
+        prior_tracked_freeze_basenames=scoped_tracked,
     )
 
 
@@ -5165,18 +5821,24 @@ def _grant_renewed_slot_locked(
                     if freeze_check.tracked_basenames
                     else renew_slot.tracked_freeze_record_basenames
                 )
+                next_tracked_owners = _filter_tracked_owners(
+                    renew_slot.tracked_freeze_record_owners,
+                    next_tracked,
+                )
                 if not clean_auto_warm:
                     preserved_slot = renew_slot
                     if (
                         next_freeze_name != renew_slot.freeze_record_name
                         or next_freeze_basename != renew_slot.freeze_record_basename
                         or next_tracked != renew_slot.tracked_freeze_record_basenames
+                        or next_tracked_owners != renew_slot.tracked_freeze_record_owners
                     ):
                         preserved_slot = replace(
                             renew_slot,
                             freeze_record_name=next_freeze_name,
                             freeze_record_basename=next_freeze_basename,
                             tracked_freeze_record_basenames=next_tracked,
+                            tracked_freeze_record_owners=next_tracked_owners,
                             revision=renew_slot.revision + 1,
                             updated_at=utc_now_iso(),
                         )
@@ -5219,6 +5881,7 @@ def _grant_renewed_slot_locked(
                     freeze_record_name=next_freeze_name,
                     freeze_record_basename=next_freeze_basename,
                     tracked_freeze_record_basenames=next_tracked,
+                    tracked_freeze_record_owners=next_tracked_owners,
                 )
                 return None, observed_renew, merged_persistent, merged_guard
         # CodeRabbit 1829 + Astra P2 New #3: Read fresh clock AFTER final simlock check!
@@ -5251,6 +5914,7 @@ def _grant_renewed_slot_locked(
             freeze_record_name=None,
             freeze_record_basename=None,
             tracked_freeze_record_basenames=(),
+            tracked_freeze_record_owners=(),
         )
         if not clean_dry_run:
             _save_snapshot_locked(
@@ -5326,6 +5990,10 @@ def _grant_warm_slot_locked(
                     if freeze_check.tracked_basenames
                     else warm_slot.tracked_freeze_record_basenames
                 )
+                next_tracked_owners = _filter_tracked_owners(
+                    warm_slot.tracked_freeze_record_owners,
+                    next_tracked,
+                )
                 if not clean_auto_warm:
                     updated_frozen = replace(
                         warm_slot,
@@ -5333,6 +6001,7 @@ def _grant_warm_slot_locked(
                         freeze_record_name=next_freeze_name,
                         freeze_record_basename=next_freeze_basename,
                         tracked_freeze_record_basenames=next_tracked,
+                        tracked_freeze_record_owners=next_tracked_owners,
                         revision=warm_slot.revision + 1,
                         updated_at=utc_now_iso(),
                     )
@@ -5367,6 +6036,7 @@ def _grant_warm_slot_locked(
                     freeze_record_name=next_freeze_name,
                     freeze_record_basename=next_freeze_basename,
                     tracked_freeze_record_basenames=next_tracked,
+                    tracked_freeze_record_owners=next_tracked_owners,
                 )
                 return None, observed_slot, merged_persistent, merged_guard
         # CodeRabbit 1902 + Astra P2 New #3: Read fresh clock AFTER final simlock check!
@@ -5393,6 +6063,7 @@ def _grant_warm_slot_locked(
             freeze_record_name=None,
             freeze_record_basename=None,
             tracked_freeze_record_basenames=(),
+            tracked_freeze_record_owners=(),
         )
         if not clean_dry_run:
             _save_snapshot_locked(
@@ -6515,6 +7186,11 @@ def _warm_or_acquire_slot(
             if fast_slot is not None and clean_backend is BackendKind.LINUX_X86SIM
             else ()
         ),
+        prior_tracked_freeze_owners=(
+            dict(fast_slot.tracked_freeze_record_owners)
+            if fast_slot is not None and clean_backend is BackendKind.LINUX_X86SIM
+            else None
+        ),
     )
     combined_persistent = _merge_aliases(
         probe.persistent_aliases,
@@ -6836,6 +7512,9 @@ def _warm_or_acquire_slot(
                     existing_slot.tracked_freeze_record_basenames
                     if existing_slot is not None
                     else ()
+                ),
+                tracked_freeze_record_owners=(
+                    existing_slot.tracked_freeze_record_owners if existing_slot is not None else ()
                 ),
             )
             _register_local_op(my_op_id)
@@ -7172,6 +7851,7 @@ def _warm_or_acquire_slot(
                     prior_freeze_record_name=cur_slot.freeze_record_name,
                     prior_freeze_record_basename=cur_slot.freeze_record_basename,
                     prior_tracked_freeze_basenames=cur_slot.tracked_freeze_record_basenames,
+                    prior_tracked_freeze_owners=dict(cur_slot.tracked_freeze_record_owners),
                 )
                 post_already_running_frozen = post_freeze_check.confirmed
                 post_already_running_unverified = post_freeze_check.unverified
@@ -7184,6 +7864,9 @@ def _warm_or_acquire_slot(
             )
             committed_tracked_freeze_basenames: tuple[str, ...] = (
                 () if ok else cur_slot.tracked_freeze_record_basenames
+            )
+            committed_tracked_freeze_owners: tuple[tuple[str, str], ...] = (
+                () if ok else cur_slot.tracked_freeze_record_owners
             )
             if alias_overflow_error is not None:
                 (
@@ -7309,6 +7992,20 @@ def _warm_or_acquire_slot(
                     post_tracked_basenames
                     if post_tracked_basenames
                     else cur_slot.tracked_freeze_record_basenames
+                )
+                post_owner_overrides: dict[str, str | None] = (
+                    {post_freeze_basename: resolved_post_uuid}
+                    if (
+                        post_already_running_frozen
+                        and post_freeze_basename is not None
+                        and resolved_post_uuid is not None
+                    )
+                    else {}
+                )
+                committed_tracked_freeze_owners = _merge_tracked_freeze_owners(
+                    committed_tracked_freeze_basenames,
+                    dict(cur_slot.tracked_freeze_record_owners),
+                    post_owner_overrides,
                 )
                 result_ok = False
                 result_transition = "not_warm"
@@ -7658,6 +8355,7 @@ def _warm_or_acquire_slot(
                 tracked_freeze_record_basenames=(
                     () if result_ok else committed_tracked_freeze_basenames
                 ),
+                tracked_freeze_record_owners=(() if result_ok else committed_tracked_freeze_owners),
                 updated_at=commit_updated_at,
                 last_error=(
                     result_detail
@@ -8190,6 +8888,48 @@ def cool_pool_device(
     )
 
 
+def _next_cool_freeze_refs(
+    cur_slot: WarmPoolSlot,
+    *,
+    clean_backend: BackendKind,
+    cool_froze_x86sim: bool,
+    dispatch_device_name: str,
+    dispatched_uuid: str | None,
+) -> tuple[str | None, str | None, tuple[str, ...], tuple[tuple[str, str], ...]]:
+    """Compute persisted x86sim freeze refs and per-basename UUID owners after cool."""
+    if clean_backend is not BackendKind.LINUX_X86SIM:
+        return None, None, (), ()
+    if not cool_froze_x86sim:
+        return (
+            cur_slot.freeze_record_name,
+            cur_slot.freeze_record_basename,
+            cur_slot.tracked_freeze_record_basenames,
+            cur_slot.tracked_freeze_record_owners,
+        )
+    new_basename = _valid_freeze_record_basename(f"{dispatch_device_name}.json")
+    next_tracked = _merge_tracked_freeze_basenames(
+        cur_slot.tracked_freeze_record_basenames,
+        (
+            f"{cur_slot.freeze_record_name}.json"
+            if cur_slot.freeze_record_name is not None
+            else None,
+            cur_slot.freeze_record_basename,
+            new_basename,
+        ),
+    )[0]
+    new_owner: dict[str, str | None] = (
+        {new_basename: dispatched_uuid}
+        if new_basename is not None and dispatched_uuid is not None
+        else {}
+    )
+    next_owners = _merge_tracked_freeze_owners(
+        next_tracked,
+        dict(cur_slot.tracked_freeze_record_owners),
+        new_owner,
+    )
+    return dispatch_device_name, new_basename, next_tracked, next_owners
+
+
 def _cool_pool_device_impl(
     paths: SimboxPaths,
     *,
@@ -8412,6 +9152,11 @@ def _cool_pool_device_impl(
                     initial_slot.tracked_freeze_record_basenames
                     if initial_slot is not None and clean_backend is BackendKind.LINUX_X86SIM
                     else ()
+                ),
+                prior_tracked_freeze_owners=(
+                    dict(initial_slot.tracked_freeze_record_owners)
+                    if initial_slot is not None and clean_backend is BackendKind.LINUX_X86SIM
+                    else None
                 ),
             )
             combined_persistent = _merge_aliases(
@@ -8963,6 +9708,11 @@ def _cool_pool_device_impl(
                         if existing_slot is not None
                         else ()
                     ),
+                    tracked_freeze_record_owners=(
+                        existing_slot.tracked_freeze_record_owners
+                        if existing_slot is not None
+                        else ()
+                    ),
                 )
                 _register_local_op(my_op_id)
                 reserved = True
@@ -9032,6 +9782,7 @@ def _cool_pool_device_impl(
                     freeze_record_name=abort_slot.freeze_record_name,
                     freeze_record_basename=abort_slot.freeze_record_basename,
                     tracked_freeze_record_basenames=abort_slot.tracked_freeze_record_basenames,
+                    tracked_freeze_record_owners=abort_slot.tracked_freeze_record_owners,
                     updated_at=utc_now_iso(),
                     last_error=pre_detail,
                 )
@@ -9386,6 +10137,24 @@ def _cool_pool_device_impl(
                 out_data=out_data,
             )
             out_data["cooling_completed"] = backend_cool_completed
+            cool_froze_x86sim = (
+                clean_backend is BackendKind.LINUX_X86SIM
+                and backend_cool_completed
+                and final_state == "frozen"
+                and selected_op in {"freeze", "turbo_freeze"}
+            )
+            (
+                next_cool_freeze_name,
+                next_cool_freeze_basename,
+                next_cool_tracked_basenames,
+                next_cool_tracked_owners,
+            ) = _next_cool_freeze_refs(
+                cur_slot,
+                clean_backend=clean_backend,
+                cool_froze_x86sim=cool_froze_x86sim,
+                dispatch_device_name=dispatch_device_name,
+                dispatched_uuid=dispatched_uuid,
+            )
             final_slot = WarmPoolSlot(
                 slot_id=target_slot_id,
                 device_name=target_device_name,
@@ -9417,57 +10186,10 @@ def _cool_pool_device_impl(
                 last_released_owner=cur_slot.last_released_owner,
                 last_released_uuid=cur_slot.last_released_uuid,
                 last_released_selector=cur_slot.last_released_selector,
-                freeze_record_name=(
-                    dispatch_device_name
-                    if (
-                        clean_backend is BackendKind.LINUX_X86SIM
-                        and backend_cool_completed
-                        and final_state == "frozen"
-                        and selected_op in {"freeze", "turbo_freeze"}
-                    )
-                    else (
-                        cur_slot.freeze_record_name
-                        if clean_backend is BackendKind.LINUX_X86SIM
-                        else None
-                    )
-                ),
-                freeze_record_basename=(
-                    _valid_freeze_record_basename(f"{dispatch_device_name}.json")
-                    if (
-                        clean_backend is BackendKind.LINUX_X86SIM
-                        and backend_cool_completed
-                        and final_state == "frozen"
-                        and selected_op in {"freeze", "turbo_freeze"}
-                    )
-                    else (
-                        cur_slot.freeze_record_basename
-                        if clean_backend is BackendKind.LINUX_X86SIM
-                        else None
-                    )
-                ),
-                tracked_freeze_record_basenames=(
-                    _merge_tracked_freeze_basenames(
-                        cur_slot.tracked_freeze_record_basenames,
-                        (
-                            f"{cur_slot.freeze_record_name}.json"
-                            if cur_slot.freeze_record_name is not None
-                            else None,
-                            cur_slot.freeze_record_basename,
-                            _valid_freeze_record_basename(f"{dispatch_device_name}.json"),
-                        ),
-                    )[0]
-                    if (
-                        clean_backend is BackendKind.LINUX_X86SIM
-                        and backend_cool_completed
-                        and final_state == "frozen"
-                        and selected_op in {"freeze", "turbo_freeze"}
-                    )
-                    else (
-                        cur_slot.tracked_freeze_record_basenames
-                        if clean_backend is BackendKind.LINUX_X86SIM
-                        else ()
-                    )
-                ),
+                freeze_record_name=next_cool_freeze_name,
+                freeze_record_basename=next_cool_freeze_basename,
+                tracked_freeze_record_basenames=next_cool_tracked_basenames,
+                tracked_freeze_record_owners=next_cool_tracked_owners,
                 updated_at=utc_now_iso(),
                 last_error=None if result_ok else result_detail,
             )
@@ -10027,6 +10749,7 @@ def release_warm_slot(
                 freeze_record_name=existing.freeze_record_name,
                 freeze_record_basename=existing.freeze_record_basename,
                 tracked_freeze_record_basenames=existing.tracked_freeze_record_basenames,
+                tracked_freeze_record_owners=existing.tracked_freeze_record_owners,
                 updated_at=utc_now_iso(),
                 last_error=existing.last_error,
             )
@@ -10324,6 +11047,9 @@ def _probe_reconcile_slot(
         prior_freeze_record_name=slot.freeze_record_name if is_x86sim else None,
         prior_freeze_record_basename=slot.freeze_record_basename if is_x86sim else None,
         prior_tracked_freeze_basenames=(slot.tracked_freeze_record_basenames if is_x86sim else ()),
+        prior_tracked_freeze_owners=(
+            dict(slot.tracked_freeze_record_owners) if is_x86sim else None
+        ),
     )
     if is_x86sim and not freeze_lock_ok:
         return replace(
@@ -10338,12 +11064,14 @@ def _probe_reconcile_slot(
 def _next_reconciled_freeze_refs(
     slot: WarmPoolSlot,
     probe: _LiveDeviceProbe,
-) -> tuple[str | None, str | None, tuple[str, ...]]:
+    *,
+    remaining_uuids: frozenset[str] = frozenset(),
+) -> tuple[str | None, str | None, tuple[str, ...], tuple[tuple[str, str], ...]]:
     """Compute persisted freeze-record references after reconciliation."""
     if slot.backend is not BackendKind.LINUX_X86SIM:
-        return None, None, ()
+        return None, None, (), ()
     keep_prior = probe.unverified_freeze_record or probe.ambiguous_display_name
-    next_name = (
+    raw_name = (
         probe.verified_freeze_record_name
         if probe.verified_freeze_record_name is not None
         else (
@@ -10352,24 +11080,60 @@ def _next_reconciled_freeze_refs(
             else (slot.freeze_record_name if keep_prior else None)
         )
     )
-    next_basename = (
+    raw_basename = (
         probe.verified_freeze_record_basename
         if probe.verified_freeze_record_basename is not None
         else (slot.freeze_record_basename if keep_prior else None)
     )
     if probe.tracked_freeze_record_basenames:
-        next_tracked = probe.tracked_freeze_record_basenames
+        raw_tracked = probe.tracked_freeze_record_basenames
+        raw_owners_map = dict(probe.tracked_freeze_record_owners)
     elif keep_prior:
-        next_tracked, _overflow = _merge_tracked_freeze_basenames(
+        raw_tracked, _overflow = _merge_tracked_freeze_basenames(
             slot.tracked_freeze_record_basenames,
             (
                 f"{slot.freeze_record_name}.json" if slot.freeze_record_name is not None else None,
                 slot.freeze_record_basename,
             ),
         )
+        raw_owners_map = dict(slot.tracked_freeze_record_owners)
     else:
-        next_tracked = ()
-    return next_name, next_basename, next_tracked
+        raw_tracked = ()
+        raw_owners_map = {}
+
+    if remaining_uuids:
+        next_tracked = tuple(
+            b
+            for b in raw_tracked
+            if (owner := raw_owners_map.get(b)) is None or owner in remaining_uuids
+        )
+        next_owners = _filter_tracked_owners(
+            raw_owners_map.items(),
+            next_tracked,
+            allowed_uuids=remaining_uuids,
+        )
+        next_name = (
+            raw_name
+            if (
+                raw_name is not None
+                and raw_owners_map.get(f"{raw_name}.json") in (None, *remaining_uuids)
+            )
+            else None
+        )
+        next_basename = (
+            raw_basename
+            if (
+                raw_basename is not None
+                and raw_owners_map.get(raw_basename) in (None, *remaining_uuids)
+            )
+            else None
+        )
+    else:
+        next_tracked = raw_tracked
+        next_owners = _filter_tracked_owners(raw_owners_map.items(), next_tracked)
+        next_name = raw_name
+        next_basename = raw_basename
+    return next_name, next_basename, next_tracked, next_owners
 
 
 def _probe_backends_for_reconcile(
@@ -10823,11 +11587,21 @@ def reconcile_warm_pool(
                 #   None), ALWAYS advance inventory_generation and persist the snapshot even when
                 #   no semantic field changed, because ephemeral live serial(s) are not persisted
                 #   on the row and a concurrent unlocked acquire may hold a superseded serial!
+                remaining_slot_uuids = (
+                    frozenset(
+                        u
+                        for a in (slot.device_name, *merged_aliases)
+                        if (u := _extract_uuid(a)) is not None
+                    )
+                    if slot.backend is BackendKind.LINUX_X86SIM
+                    else frozenset()
+                )
                 (
                     next_freeze_record_name,
                     next_freeze_record_basename,
                     next_tracked_freeze_basenames,
-                ) = _next_reconciled_freeze_refs(slot, probe)
+                    next_tracked_freeze_owners,
+                ) = _next_reconciled_freeze_refs(slot, probe, remaining_uuids=remaining_slot_uuids)
                 slot_mutated = (
                     slot.pending_op is not None
                     or slot.state != target_state
@@ -10842,6 +11616,7 @@ def reconcile_warm_pool(
                     or slot.freeze_record_name != next_freeze_record_name
                     or slot.freeze_record_basename != next_freeze_record_basename
                     or slot.tracked_freeze_record_basenames != next_tracked_freeze_basenames
+                    or slot.tracked_freeze_record_owners != next_tracked_freeze_owners
                     or android_confirmed_ambiguous
                 )
                 android_inventory_observed = (
@@ -10879,6 +11654,7 @@ def reconcile_warm_pool(
                     freeze_record_name=next_freeze_record_name,
                     freeze_record_basename=next_freeze_record_basename,
                     tracked_freeze_record_basenames=next_tracked_freeze_basenames,
+                    tracked_freeze_record_owners=next_tracked_freeze_owners,
                     updated_at=utc_now_iso() if slot_mutated else slot.updated_at,
                     last_error=next_error,
                 )

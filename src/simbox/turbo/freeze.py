@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import fcntl
+import hashlib
 import ipaddress
 import json
 import logging
@@ -15,6 +16,7 @@ import stat
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +34,10 @@ _validate_path = validate_path
 _PROC_ROOT = Path("/proc")
 _SYS_CGROUP_ROOT = Path("/sys/fs/cgroup")
 _MAX_FREEZE_STATE_BYTES = 128 * 1024
+_MAX_FREEZE_JSON_DEPTH = 32
+_THAW_INTENT_SUFFIX = ".thawing"
+_THAW_INTENT_FALLBACK_DIRNAME = ".thaw-intents"
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}\Z")
 
 
 # Strict single-token validators (no overlapping quantifiers; O(N) guaranteed).
@@ -413,6 +419,165 @@ def _read_bounded_sysfs_text(path: Path, *, max_bytes: int = 16384) -> str | Non
                 os.close(fd)
 
 
+def _check_json_nesting_depth(raw_text: str, *, max_depth: int = _MAX_FREEZE_JSON_DEPTH) -> None:
+    """Reject excessively nested JSON before parsing, deterministically across Python versions."""
+    depth = 0
+    in_string = False
+    escape = False
+    for ch in raw_text:
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError(f"JSON nesting depth exceeds maximum of {max_depth}")
+        elif ch in "}]" and depth > 0:
+            depth -= 1
+
+
+def _is_thawed_tombstone(
+    doc: Mapping[str, Any],
+    *,
+    expected_filename: str | None = None,
+) -> bool:
+    """Return True iff ``doc`` is a well-formed completed-thaw tombstone marker."""
+    if not isinstance(doc, Mapping):
+        return False
+    if set(doc.keys()) != {"device", "thawed", "thawed_at"}:
+        return False
+    if doc.get("thawed") is not True:
+        return False
+    device = doc.get("device")
+    if not isinstance(device, str) or not _SAFE_NAME_RE.match(device):
+        return False
+    if expected_filename is not None and f"{device}.json" != expected_filename:
+        return False
+    thawed_at = doc.get("thawed_at")
+    if not isinstance(thawed_at, str) or not thawed_at.strip() or _has_control_chars(thawed_at):
+        return False
+    try:
+        datetime.fromisoformat(thawed_at)
+    except ValueError:
+        return False
+    return True
+
+
+def _thaw_intent_filename(device: str) -> str:
+    return f".{device}{_THAW_INTENT_SUFFIX}"
+
+
+def _thaw_intent_paths(freeze_dir: Path, device: str) -> tuple[Path, Path]:
+    fname = _thaw_intent_filename(device)
+    return (
+        freeze_dir / fname,
+        freeze_dir.parent / _THAW_INTENT_FALLBACK_DIRNAME / fname,
+    )
+
+
+def _hash_freeze_record_bytes(raw_bytes: bytes) -> str:
+    return hashlib.sha256(raw_bytes).hexdigest()
+
+
+def _read_regular_file_bytes_bounded(
+    path: Path,
+    *,
+    max_bytes: int = _MAX_FREEZE_STATE_BYTES,
+) -> bytes | None:
+    """Read bounded raw bytes from a regular non-symlink file; return None on ENOENT/ENOTDIR."""
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = -1
+    try:
+        fd = os.open(path, open_flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise IphoneBridgeError(f"Freeze record {path.name!r} is not a regular file")
+        if st.st_size > max_bytes:
+            raise IphoneBridgeError(
+                f"Freeze record {path.name!r} exceeds maximum size of {max_bytes} bytes"
+            )
+        chunks: list[bytes] = []
+        total = 0
+        while total <= max_bytes:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise IphoneBridgeError(
+                    f"Freeze record {path.name!r} exceeds maximum size of {max_bytes} bytes"
+                )
+            chunks.append(chunk)
+        return b"".join(chunks)
+    except OSError as exc:
+        if exc.errno in {errno.ENOENT, errno.ENOTDIR}:
+            return None
+        raise
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+def _parse_thaw_intent(doc: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Validate a persisted thaw-intent journal payload; return normalized dict or None."""
+    if not isinstance(doc, Mapping):
+        return None
+    if set(doc.keys()) != {
+        "device",
+        "device_uuid",
+        "record_sha256",
+        "started_at",
+        "state_filename",
+    }:
+        return None
+    device = doc.get("device")
+    state_filename = doc.get("state_filename")
+    record_sha256 = doc.get("record_sha256")
+    started_at = doc.get("started_at")
+    raw_uuid = doc.get("device_uuid")
+    if (
+        not isinstance(device, str)
+        or not _SAFE_NAME_RE.match(device)
+        or not isinstance(state_filename, str)
+        or state_filename != f"{device}.json"
+        or not isinstance(record_sha256, str)
+        or not _SHA256_HEX_RE.match(record_sha256)
+        or not isinstance(started_at, str)
+        or not started_at.strip()
+        or _has_control_chars(started_at)
+    ):
+        return None
+    try:
+        datetime.fromisoformat(started_at)
+    except ValueError:
+        return None
+    device_uuid: str | None = None
+    if raw_uuid is not None:
+        if not isinstance(raw_uuid, str) or not _CANONICAL_UUID_RE.match(raw_uuid):
+            return None
+        device_uuid = raw_uuid.lower()
+    return {
+        "device": device,
+        "device_uuid": device_uuid,
+        "state_filename": state_filename,
+        "record_sha256": record_sha256,
+        "started_at": started_at,
+    }
+
+
 def _read_bounded_json_file(
     path: Path, *, max_bytes: int, raise_on_io_error: bool = False
 ) -> dict[str, Any]:
@@ -442,7 +607,9 @@ def _read_bounded_json_file(
             if total > max_bytes:
                 return {}
             chunks.append(chunk)
-        parsed = _strict_json_loads(b"".join(chunks).decode("utf-8"))
+        raw_text = b"".join(chunks).decode("utf-8")
+        _check_json_nesting_depth(raw_text)
+        parsed = _strict_json_loads(raw_text)
         return parsed if isinstance(parsed, dict) else {}
     except OSError as exc:
         if raise_on_io_error and exc.errno not in {errno.ENOENT, errno.ENOTDIR}:
@@ -461,7 +628,8 @@ def _read_strict_freeze_json_file(path: Path, *, max_bytes: int) -> dict[str, An
 
     Returns ``None`` only when the file disappeared (``ENOENT``/``ENOTDIR``) before open.
     Raises :class:`IphoneBridgeError` naming ``path.name`` for any I/O error, non-regular file,
-    oversized payload, invalid UTF-8/JSON, or non-object JSON document.
+    oversized payload, excessive JSON nesting depth, invalid UTF-8/JSON, or non-object JSON
+    document.
     """
     open_flags = (
         os.O_RDONLY
@@ -491,7 +659,9 @@ def _read_strict_freeze_json_file(path: Path, *, max_bytes: int) -> dict[str, An
                     f"Freeze record {path.name!r} exceeds maximum size of {max_bytes} bytes"
                 )
             chunks.append(chunk)
-        parsed = _strict_json_loads(b"".join(chunks).decode("utf-8"))
+        raw_text = b"".join(chunks).decode("utf-8")
+        _check_json_nesting_depth(raw_text)
+        parsed = _strict_json_loads(raw_text)
         if not isinstance(parsed, dict):
             raise IphoneBridgeError(f"Invalid freeze record {path.name!r}: expected JSON object")
         return parsed
@@ -1266,6 +1436,9 @@ def _write_cgroup_freeze_value(
 
 # Public aliases for clean sibling imports
 MAX_FREEZE_STATE_BYTES = _MAX_FREEZE_STATE_BYTES
+MAX_FREEZE_JSON_DEPTH = _MAX_FREEZE_JSON_DEPTH
+THAW_INTENT_SUFFIX = _THAW_INTENT_SUFFIX
+THAW_INTENT_FALLBACK_DIRNAME = _THAW_INTENT_FALLBACK_DIRNAME
 MAX_LINUX_PID = _MAX_LINUX_PID
 MAX_STARTTIME_TICKS = _MAX_STARTTIME_TICKS
 MAX_PASSTHROUGH_ARGS = _MAX_PASSTHROUGH_ARGS
@@ -1314,6 +1487,13 @@ validate_limit_kv = _validate_limit_kv
 read_bounded_sysfs_text = _read_bounded_sysfs_text
 read_bounded_json_file = _read_bounded_json_file
 read_strict_freeze_json_file = _read_strict_freeze_json_file
+check_json_nesting_depth = _check_json_nesting_depth
+is_thawed_tombstone = _is_thawed_tombstone
+thaw_intent_filename = _thaw_intent_filename
+thaw_intent_paths = _thaw_intent_paths
+hash_freeze_record_bytes = _hash_freeze_record_bytes
+read_regular_file_bytes_bounded = _read_regular_file_bytes_bounded
+parse_thaw_intent = _parse_thaw_intent
 dir_advisory_lock = _dir_advisory_lock
 read_pidfd_pid = _read_pidfd_pid
 open_verified_pidfd = _open_verified_pidfd

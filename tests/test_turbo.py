@@ -2205,9 +2205,13 @@ def test_thaw_device_reject_duplicate_for_uuid_blocks_in_lock_before_effects(
         assert not phone_file.exists() and old_file.exists()
 
 
-def test_round63_strict_freeze_reader_translates_deep_json_recursion_error(tmp_path: Path) -> None:
-    """CR R63 Inline #2: Deeply nested JSON translates RecursionError into IphoneBridgeError
-    naming the record file, while preserving vanished-file None and valid-record dict returns."""
+def test_round63_strict_freeze_reader_translates_deep_json_recursion_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR R63 Inline #2 + T1: Deeply nested JSON (across Python 3.12-3.14) and parser
+    RecursionError translate into IphoneBridgeError naming the record file, while preserving
+    brackets-in-strings, vanished-file None, and valid-record dict returns."""
+    from simbox.turbo import freeze as turbo_freeze
     from simbox.turbo.freeze import read_strict_freeze_json_file
 
     paths = SimboxPaths(home=tmp_path / "home")
@@ -2222,12 +2226,28 @@ def test_round63_strict_freeze_reader_translates_deep_json_recursion_error(tmp_p
     with pytest.raises(IphoneBridgeError, match=r"old\.json"):
         client.list_frozen_devices(strict=True)
 
-    # Positive controls: vanished returns None, valid object returns dict.
+    # Positive controls: vanished returns None, valid object (incl. deep brackets inside strings)
+    # returns dict.
     gone_file = paths.native_freeze_dir / "gone.json"
     assert read_strict_freeze_json_file(gone_file, max_bytes=65536) is None
     valid_file = paths.native_freeze_dir / "valid.json"
-    valid_file.write_text('{"device": "phone"}', encoding="utf-8")
-    assert read_strict_freeze_json_file(valid_file, max_bytes=65536) == {"device": "phone"}
+    string_brackets = "[" * 100 + "]" * 100
+    valid_file.write_text(
+        json.dumps({"device": "phone", "note": string_brackets}), encoding="utf-8"
+    )
+    assert read_strict_freeze_json_file(valid_file, max_bytes=65536) == {
+        "device": "phone",
+        "note": string_brackets,
+    }
+
+    # Deterministic parser RecursionError translation independent of CPython's C stack depth.
+    def _raise_recursion(_raw: str) -> object:
+        raise RecursionError("simulated parser recursion limit")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(turbo_freeze, "_strict_json_loads", _raise_recursion)
+        with pytest.raises(IphoneBridgeError, match=r"valid\.json"):
+            read_strict_freeze_json_file(valid_file, max_bytes=65536)
 
 
 @pytest.mark.parametrize(
@@ -2462,6 +2482,29 @@ def test_round63_thaw_unlink_failure_invalidates_record_or_refreezes(
         assert on_disk.get("thawed") is True
         assert FrozenDeviceRecord.from_dict(on_disk) is None
         assert client.list_frozen_devices(strict=False) == []
+        # CR R64 F5: Well-formed completed-thaw tombstone must not block strict listing or
+        # unrelated devices, while direct retry of 'phone' still reports 'already thawed'.
+        assert client.list_frozen_devices(strict=True) == []
+        with pytest.raises(IphoneBridgeError, match="already thawed"):
+            client.thaw_device("phone")
+        # Unrelated device 'tablet' can still thaw cleanly under strict sibling scanning.
+        udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+        rec_tablet = FrozenDeviceRecord(
+            device="tablet",
+            method="cgroup_v2",
+            frozen_at="2026-12-14T00:00:00Z",
+            cgroup_freeze_file=str(tmp_path / "cg-tablet" / "cgroup.freeze"),
+            cgroup_dev=11,
+            cgroup_ino=21,
+            pids=(),
+            device_uuid=udid_b,
+        )
+        tablet_file = paths.native_freeze_dir / "tablet.json"
+        tablet_file.write_text(json.dumps(rec_tablet.to_dict()), encoding="utf-8")
+        thaw_tablet = client.thaw_device("tablet", reject_duplicate_for_uuid=udid_b)
+        assert thaw_tablet["device"] == "tablet" and not tablet_file.exists()
+        # Corrupting the marker back to invalid JSON still fails strict listing!
+        state_file.write_text("{", encoding="utf-8")
         with pytest.raises(IphoneBridgeError, match=r"phone\.json"):
             client.list_frozen_devices(strict=True)
     else:
@@ -2469,3 +2512,197 @@ def test_round63_thaw_unlink_failure_invalidates_record_or_refreezes(
         assert client.last_thaw_left_running is False
         reloaded = FrozenDeviceRecord.from_dict(json.loads(state_file.read_text(encoding="utf-8")))
         assert reloaded == rec
+
+
+@pytest.mark.parametrize("fault", ["none", "marker", "both"])
+def test_round64_thaw_invalidation_fsync_distinguishes_durable_uncertain_intact(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fault: str,
+) -> None:
+    """CR R64 F6: Failed fsync on both marker and repair truncation must not claim confirmed
+    invalidation and must not re-freeze against destroyed recovery metadata."""
+    import errno
+
+    from simbox.turbo import FrozenDeviceRecord
+    from simbox.turbo import pool as turbo_pool
+    from simbox.turbo.freeze import thaw_intent_paths
+
+    paths = SimboxPaths(home=tmp_path / "home")
+    paths.native_freeze_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    rec = FrozenDeviceRecord(
+        device="phone",
+        method="cgroup_v2",
+        frozen_at="2026-12-14T00:00:00Z",
+        cgroup_freeze_file=str(tmp_path / "cg" / "cgroup.freeze"),
+        cgroup_dev=10,
+        cgroup_ino=20,
+        pids=(),
+        device_uuid=udid_a,
+    )
+    state_file = paths.native_freeze_dir / "phone.json"
+    state_file.write_text(json.dumps(rec.to_dict()), encoding="utf-8")
+
+    writes: list[str] = []
+    monkeypatch.setattr(
+        turbo_pool,
+        "_write_cgroup_freeze_value",
+        lambda _p, val, **_kw: writes.append(val) or (10, 20),
+    )
+    orig_unlink = Path.unlink
+    orig_fsync = os.fsync
+    state_syncs: list[bool] = []
+    state_inode = state_file.stat().st_ino
+
+    def _deny_unlink(self_path: Path, *args: object, **kwargs: object) -> None:
+        if self_path == state_file:
+            raise PermissionError(errno.EACCES, "unlink unavailable")
+        orig_unlink(self_path, *args, **kwargs)  # type: ignore[arg-type]
+
+    def _faulty_fsync(fd: int) -> None:
+        is_state_fd = os.fstat(fd).st_ino == state_inode
+        if fault == "both" or (fault == "marker" and is_state_fd and not state_syncs):
+            if is_state_fd:
+                state_syncs.append(False)
+            raise OSError(errno.EIO, "fsync failed")
+        if is_state_fd:
+            state_syncs.append(True)
+        orig_fsync(fd)
+
+    client = NativeTurboClient(paths=paths)
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "unlink", _deny_unlink)
+        mp.setattr(os, "fsync", _faulty_fsync)
+        with pytest.raises(IphoneBridgeError) as exc_info:
+            client.thaw_device("phone")
+
+    assert writes == ["0"]  # Never re-freeze after truncation!
+    assert client.last_thaw_left_running is True
+    assert ("invalidated" in str(exc_info.value)) == any(state_syncs)
+    intent_exists = any(p.exists() for p in thaw_intent_paths(paths.native_freeze_dir, "phone"))
+    if fault == "both":
+        assert state_file.stat().st_size == 0
+        assert intent_exists is True
+    else:
+        assert intent_exists is False
+
+
+def test_round64_thaw_intent_guards_unrecoverable_thaw_and_freeze_rollback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CR R64 F4 + F6: Write-ahead thaw-intent preserves uncertain thaw state across failed
+    cleanup, KeyboardInterrupt, and freeze rollback, and refuses thaw if intent write fails."""
+    import errno
+
+    from simbox.turbo import FrozenDeviceRecord
+    from simbox.turbo import pool as turbo_pool
+    from simbox.turbo.freeze import thaw_intent_paths
+
+    paths = SimboxPaths(home=tmp_path / "home")
+    paths.native_freeze_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    rec = FrozenDeviceRecord(
+        device="phone",
+        method="cgroup_v2",
+        frozen_at="2026-12-14T00:00:00Z",
+        cgroup_freeze_file=str(tmp_path / "cg" / "cgroup.freeze"),
+        cgroup_dev=10,
+        cgroup_ino=20,
+        pids=(),
+        device_uuid=udid_a,
+    )
+    state_file = paths.native_freeze_dir / "phone.json"
+    state_file.write_text(json.dumps(rec.to_dict()), encoding="utf-8")
+
+    writes: list[str] = []
+    monkeypatch.setattr(
+        turbo_pool,
+        "_write_cgroup_freeze_value",
+        lambda _p, val, **_kw: writes.append(val) or (10, 20),
+    )
+
+    client = NativeTurboClient(paths=paths)
+
+    # 1. If thaw-intent cannot be written, refuse BEFORE touching cgroup.freeze.
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            turbo_pool,
+            "_atomic_write_intent_file",
+            lambda *_a, **_kw: (_ for _ in ()).throw(OSError(errno.EROFS, "read-only fs")),
+        )
+        with pytest.raises(IphoneBridgeError, match="thaw intent"):
+            client.thaw_device("phone")
+    assert writes == []
+    assert client.last_thaw_left_running is False
+    assert state_file.exists()
+
+    # 2. KeyboardInterrupt at unlink keeps the thaw-intent on disk; retrying thaw cleans up both.
+    orig_unlink = Path.unlink
+
+    def _interrupt_unlink(self_path: Path, *args: object, **kwargs: object) -> None:
+        if self_path == state_file:
+            raise KeyboardInterrupt("interrupted at unlink")
+        orig_unlink(self_path, *args, **kwargs)  # type: ignore[arg-type]
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "unlink", _interrupt_unlink)
+        with pytest.raises(KeyboardInterrupt):
+            client.thaw_device("phone")
+    assert writes == ["0"]
+    assert client.last_thaw_left_running is True
+    assert state_file.exists()
+    assert any(p.exists() for p in thaw_intent_paths(paths.native_freeze_dir, "phone"))
+
+    # Recovery retry succeeds and clears both the freeze file and the thaw-intent marker.
+    res = client.thaw_device("phone")
+    assert res["cgroup_unfrozen"] is True
+    assert not state_file.exists()
+    assert not any(p.exists() for p in thaw_intent_paths(paths.native_freeze_dir, "phone"))
+
+    # 3. Freeze rollback when post-save UUID probe fails AND rollback unlink/invalidation fails
+    # keeps the thaw-intent marker on disk so the surviving record is tainted.
+    writes.clear()
+    client_rb = NativeTurboClient(
+        paths=paths,
+        list_devices_fn=lambda: [{"id": udid_a, "name": "phone"}],
+    )
+    monkeypatch.setenv("SIMBOX_CGROUP_FREEZE_EXCLUSIVE", "1")
+    monkeypatch.setattr(turbo_pool, "_discover_device_pids", lambda *_a, **_kw: [(4242, 123)])
+    monkeypatch.setattr(
+        turbo_pool,
+        "_find_dedicated_cgroup_freeze_file",
+        lambda *_a, **_kw: tmp_path / "cg" / "cgroup.freeze",
+    )
+    monkeypatch.setattr(
+        client_rb, "ps", lambda *_a, **_kw: {"udid": udid_a, "processes": [{"linux_pid": 4242}]}
+    )
+    orig_write_json = turbo_pool.atomic_write_json
+    write_count = 0
+
+    def _fail_second_save(path: Path, payload: Any) -> None:
+        nonlocal write_count
+        write_count += 1
+        if write_count == 2:
+            raise OSError(errno.EIO, "second save failed")
+        orig_write_json(path, payload)
+
+    def _deny_unlink_rb(self_path: Path, *args: object, **kwargs: object) -> None:
+        if self_path == state_file:
+            raise PermissionError(errno.EACCES, "unlink denied during rollback")
+        orig_unlink(self_path, *args, **kwargs)  # type: ignore[arg-type]
+
+    with monkeypatch.context() as mp:
+        mp.setattr(turbo_pool, "atomic_write_json", _fail_second_save)
+        mp.setattr(Path, "unlink", _deny_unlink_rb)
+        mp.setattr(
+            turbo_pool,
+            "_invalidate_freeze_state_file_in_place",
+            lambda *_a, **_kw: ("intact", PermissionError(errno.EACCES, "unwritable")),
+        )
+        with pytest.raises(IphoneBridgeError, match="second save failed"):
+            client_rb.freeze_device("phone")
+    assert writes == ["1", "0"]
+    assert state_file.exists()
+    assert any(p.exists() for p in thaw_intent_paths(paths.native_freeze_dir, "phone"))

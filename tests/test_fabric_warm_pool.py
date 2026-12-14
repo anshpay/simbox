@@ -21643,6 +21643,9 @@ class TestWarmPoolRound27Regressions:
             reconcile_warm_pool(paths, drivers={backend: driver})
             after = get_warm_pool_status(paths).get_slot(backend, uid)
             assert after is not None and after.cooling_pending and after.state == "cold"
+        # CR R64 T3: Clear driver.calls immediately before acquire so probe assertions measure
+        # only acquisition activity (reconcile-first rows are already cold and need no probe).
+        driver.calls.clear()
         result = acquire_warm_slot(
             paths,
             device_name="phone" if selector == "name" else uid,
@@ -21652,7 +21655,9 @@ class TestWarmPoolRound27Regressions:
             auto_warm=False,
         )
         assert not result.ok and result.transition == "not_warm"
-        assert driver.calls and all(op == "list_devices" for op, _, _ in driver.calls)
+        assert all(op == "list_devices" for op, _, _ in driver.calls)
+        if not reconcile_first:
+            assert driver.calls
         assert all(s.lease_id is None for s in get_warm_pool_status(paths).slots)
 
     @pytest.mark.parametrize("leased", [False, True])
@@ -22140,3 +22145,423 @@ class TestWarmPoolRound27Regressions:
         resumed = drv.devices["phone"]["state"] == "Running"
         expected = (not late, late, err) if resumed else (False, False, None)
         assert observed == [expected, expected]
+
+    @pytest.mark.parametrize("refreshed_state", ["Stopped", "Running"])
+    @pytest.mark.parametrize("replaced", [True, False])
+    def test_round64_zero_resume_replacement_refuses_pool_lease(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        refreshed_state: str,
+        replaced: bool,
+    ) -> None:
+        """CR R64 F1: Zero-resume fallback through acquire_warm_slot(auto_warm=True) must never
+        start replacement simulator B or grant a lease bound to A."""
+        from dataclasses import replace as _replace
+        from unittest.mock import MagicMock, Mock
+
+        from simbox.fabric.drivers.linux_x86sim import LinuxX86SimDriver
+        from simbox.native.models import NativeBootResult, X86SimDevice
+        from simbox.turbo import FrozenDeviceRecord, NativeTurboClient
+        from simbox.turbo import pool as turbo_pool
+
+        udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+        udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+        paths = SimboxPaths(home=tmp_path / "home")
+        paths.native_freeze_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        backend = BackendKind.LINUX_X86SIM
+        slot = WarmPoolSlot(
+            slot_id=canonical_slot_id(backend, "phone"),
+            device_name="phone",
+            backend=backend,
+            state="cold",
+            aliases=("phone", udid_a),
+            updated_at=utc_now_iso(),
+        )
+        state_path = warm_pool_state_path(paths)
+        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        state_path.write_text(
+            json.dumps(WarmPoolSnapshot(slots=(slot,), updated_at=utc_now_iso()).to_dict()),
+            encoding="utf-8",
+        )
+        state_path.chmod(0o600)
+
+        dev_a = X86SimDevice(
+            id=udid_a,
+            name="phone",
+            model="iPhone 18 Pro",
+            os_version="27.2",
+            installed=True,
+            state="Running",
+            home=True,
+            responsive=True,
+            hung=False,
+            memory_mb=1024.0,
+            gpu_memory_mb=256.0,
+            cpu_pct=1.0,
+            processes=10,
+            uptime_ms=1000,
+            path="/isolated/a",
+            gpu_name="lavapipe",
+        )
+        native = MagicMock()
+        native.list_devices.return_value = [dev_a]
+        started_uuids: list[str] = []
+
+        def _fake_start(name: str) -> NativeBootResult:
+            cur = next(d for d in native.list_devices.return_value if d.name == name)
+            started_uuids.append(cur.id)
+            native.list_devices.return_value = [_replace(cur, state="Running", home=True)]
+            return NativeBootResult(name, 1.0, True, "Running")
+
+        native.start_device = Mock(side_effect=_fake_start)
+        turbo = NativeTurboClient(paths=paths, list_devices_fn=native.list_devices)
+        rec = FrozenDeviceRecord(
+            device="phone",
+            method="sigstop",
+            frozen_at="2026-12-14T00:00:00Z",
+            pids=((42424, 98765),),
+            device_uuid=udid_a,
+        )
+        (paths.native_freeze_dir / "phone.json").write_text(
+            json.dumps(rec.to_dict()), encoding="utf-8"
+        )
+        monkeypatch.setattr(turbo_pool, "_open_verified_pidfd", lambda *_a, **_kw: None)
+        orig_thaw = turbo.thaw_device
+
+        def _thaw_then_swap(*args: Any, **kwargs: Any) -> Any:
+            out = orig_thaw(*args, **kwargs)
+            assert out["resumed_processes"] == 0
+            target_id = udid_b if replaced else udid_a
+            home = refreshed_state == "Running"
+            native.list_devices.return_value = [
+                _replace(dev_a, id=target_id, state=refreshed_state, home=home)
+            ]
+            return out
+
+        monkeypatch.setattr(turbo, "thaw_device", _thaw_then_swap)
+        driver = LinuxX86SimDriver(paths=paths, client=native, turbo_client=turbo)
+        res = acquire_warm_slot(
+            paths,
+            device_name="phone",
+            backend=backend,
+            owner="bob",
+            driver=driver,
+            auto_warm=True,
+        )
+        after = get_warm_pool_status(paths).get_slot(backend, "phone")
+        assert after is not None
+        if replaced:
+            assert res.ok is False
+            assert started_uuids == []
+            assert after.lease_owner is None and after.lease_id is None
+        else:
+            assert res.ok is True
+            assert after.lease_owner == "bob" and after.state == "leased"
+            expected_starts = [udid_a] if refreshed_state == "Stopped" else []
+            assert started_uuids == expected_starts
+
+    @pytest.mark.parametrize("late", [False, True])
+    @pytest.mark.parametrize("mode", ["running", "interrupt", "refrozen", "rollback_uncertain"])
+    def test_round64_surviving_freeze_record_with_thaw_intent_preserves_cooldown(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        mode: str,
+        late: bool,
+    ) -> None:
+        """CR R64 F4: Write-ahead thaw-intent prevents an intact surviving freeze record from
+        retiring pending/late cooldown across failed cleanup, KeyboardInterrupt, and freeze
+        rollback, while confirmed re-freeze legitimately retires the cooldown."""
+        import errno as _errno
+
+        from simbox.errors import IphoneBridgeError
+        from simbox.turbo import NativeTurboClient
+        from simbox.turbo import pool as turbo_pool
+
+        udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+        paths = SimboxPaths(home=tmp_path / "home")
+        backend = BackendKind.LINUX_X86SIM
+        drv = _FakeX86SimDriverWithThaw(
+            devices={"phone": {"name": "phone", "id": udid_a, "state": "Running"}}
+        )
+        turbo = NativeTurboClient(paths=paths, list_devices_fn=drv.list_devices)
+        monkeypatch.setenv("SIMBOX_CGROUP_FREEZE_EXCLUSIVE", "1")
+        monkeypatch.setattr(turbo_pool, "_discover_device_pids", lambda *_a, **_kw: [(4242, 123)])
+        monkeypatch.setattr(
+            turbo_pool,
+            "_find_dedicated_cgroup_freeze_file",
+            lambda *_a, **_kw: paths.home / "cgroup.freeze",
+        )
+        monkeypatch.setattr(
+            turbo, "ps", lambda *_a, **_kw: {"udid": udid_a, "processes": [{"linux_pid": 4242}]}
+        )
+        effects: list[str] = []
+
+        def _cg_write(_p: Path, val: str, **_kw: Any) -> tuple[int, int]:
+            if val == "1" and mode == "running" and effects:
+                raise OSError(_errno.EIO, "refreeze failed")
+            effects.append(val)
+            return (10, 20)
+
+        monkeypatch.setattr(turbo_pool, "_write_cgroup_freeze_value", _cg_write)
+
+        freeze_file = paths.native_freeze_dir / "phone.json"
+        err = "Reconciled interrupted cooling operation: still pending."
+        slot = WarmPoolSlot(
+            slot_id=canonical_slot_id(backend, "phone"),
+            device_name="phone",
+            backend=backend,
+            state="cold",
+            aliases=("phone", udid_a),
+            cooling_pending=not late,
+            late_cool_eligible=late,
+            last_released_lease_id="wpl-r64",
+            last_released_uuid=udid_a,
+            last_error=err,
+            updated_at=utc_now_iso(),
+        )
+        state_path = warm_pool_state_path(paths)
+        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        state_path.write_text(
+            json.dumps(WarmPoolSnapshot(slots=(slot,), updated_at=utc_now_iso()).to_dict()),
+            encoding="utf-8",
+        )
+        state_path.chmod(0o600)
+
+        orig_unlink = Path.unlink
+        orig_open = os.open
+
+        def _deny_unlink(self_path: Path, *args: object, **kwargs: object) -> None:
+            if self_path == freeze_file:
+                if mode == "interrupt":
+                    raise KeyboardInterrupt("interrupted at unlink")
+                raise PermissionError(_errno.EACCES, "unlink denied")
+            orig_unlink(self_path, *args, **kwargs)  # type: ignore[arg-type]
+
+        def _deny_write_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+            if path == freeze_file and (flags & os.O_WRONLY):
+                raise PermissionError(_errno.EACCES, "record read only")
+            return orig_open(path, flags, *args, **kwargs)
+
+        if mode == "rollback_uncertain":
+            orig_write_json = turbo_pool.atomic_write_json
+            writes = 0
+
+            def _fail_second_save(path: Path, payload: Any) -> None:
+                nonlocal writes
+                writes += 1
+                if writes == 2:
+                    raise OSError(_errno.EIO, "post-probe save failed")
+                orig_write_json(path, payload)
+
+            with monkeypatch.context() as mp:
+                mp.setattr(turbo_pool, "atomic_write_json", _fail_second_save)
+                mp.setattr(Path, "unlink", _deny_unlink)
+                mp.setattr(os, "open", _deny_write_open)
+                with pytest.raises(IphoneBridgeError, match="post-probe save failed"):
+                    turbo.freeze_device("phone")
+            assert freeze_file.exists()
+        else:
+            assert turbo.freeze_device("phone").device_uuid == udid_a
+            effects.clear()
+            with monkeypatch.context() as mp:
+                mp.setattr(Path, "unlink", _deny_unlink)
+                if mode in {"running", "refrozen"}:
+                    mp.setattr(os, "open", _deny_write_open)
+                with pytest.raises(KeyboardInterrupt if mode == "interrupt" else IphoneBridgeError):
+                    turbo.thaw_device("phone")
+            assert effects == (["0", "1"] if mode == "refrozen" else ["0"])
+            assert turbo.last_thaw_left_running is (mode != "refrozen")
+
+        observed: list[tuple[str, bool, bool, str | None]] = []
+        for _ in range(2):
+            reconcile_warm_pool(paths, drivers={backend: drv})
+            r = get_warm_pool_status(paths).get_slot(backend, "phone")
+            assert r is not None
+            observed.append((r.state, r.cooling_pending, r.late_cool_eligible, r.last_error))
+
+        if mode == "refrozen":
+            assert observed == [("frozen", False, False, None), ("frozen", False, False, None)]
+        else:
+            expected = ("cold", not late, late, err)
+            assert observed == [expected, expected]
+
+    @pytest.mark.parametrize("mode", ["primary", "secondary", "gone", "valid"])
+    @pytest.mark.parametrize("late", [False, True])
+    def test_round64_retired_secondary_freeze_record_does_not_block_primary_lease(
+        self, tmp_path: Path, mode: str, late: bool
+    ) -> None:
+        """CR R64 F7: Per-UUID tracked freeze ownership drops retired secondary B's basename
+        on cooldown completion so damage to B's old record cannot block running primary A, while
+        damaged primary A evidence still blocks A."""
+        from simbox.turbo import FrozenDeviceRecord
+
+        udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+        udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+        paths = SimboxPaths(home=tmp_path / "home")
+        paths.native_freeze_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        backend = BackendKind.LINUX_X86SIM
+
+        slot = WarmPoolSlot(
+            slot_id=canonical_slot_id(backend, udid_a),
+            device_name=udid_a,
+            backend=backend,
+            state="cold",
+            aliases=(udid_a, udid_b),
+            identity_unresolved=True,
+            cooling_pending=not late,
+            late_cool_eligible=late,
+            last_released_lease_id="wpl-sec",
+            last_released_uuid=udid_a,
+            updated_at=utc_now_iso(),
+        )
+        state_path = warm_pool_state_path(paths)
+        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        state_path.write_text(
+            json.dumps(WarmPoolSnapshot(slots=(slot,), updated_at=utc_now_iso()).to_dict()),
+            encoding="utf-8",
+        )
+        state_path.chmod(0o600)
+
+        owner_uid = udid_a if mode == "primary" else udid_b
+        old_rec = FrozenDeviceRecord(
+            device="old",
+            method="sigstop",
+            frozen_at="2026-12-14T00:00:00Z",
+            pids=((4242, 123),),
+            device_uuid=owner_uid,
+        )
+        old_file = paths.native_freeze_dir / "old.json"
+        old_file.write_text(json.dumps(old_rec.to_dict()), encoding="utf-8")
+
+        stopped_drv = _FakeX86SimDriverWithThaw(
+            devices={"phone": {"name": "phone", "id": udid_a, "state": "Stopped"}}
+        )
+        reconcile_warm_pool(paths, drivers={backend: stopped_drv})
+        first = get_warm_pool_status(paths).get_slot(backend, udid_a)
+        assert first is not None
+        assert not first.cooling_pending and not first.late_cool_eligible
+        assert udid_b not in first.aliases
+        if mode == "primary":
+            assert first.tracked_freeze_record_basenames == ("old.json",)
+            assert first.tracked_freeze_record_owners == (("old.json", udid_a),)
+        else:
+            assert first.tracked_freeze_record_basenames == ()
+            assert first.tracked_freeze_record_owners == ()
+
+        if mode == "gone":
+            old_file.unlink()
+        elif mode != "valid":
+            old_file.write_text("{", encoding="utf-8")
+
+        running_drv = _FakeX86SimDriverWithThaw(
+            devices={"phone": {"name": "phone", "id": udid_a, "state": "Running"}}
+        )
+        reconcile_warm_pool(paths, drivers={backend: running_drv})
+        after = get_warm_pool_status(paths).get_slot(backend, udid_a)
+        assert after is not None
+        result = acquire_warm_slot(
+            paths,
+            device_name=udid_a,
+            backend=backend,
+            owner="bob",
+            driver=running_drv,
+            auto_warm=False,
+        )
+        assert result.ok is (mode != "primary")
+        if mode == "primary":
+            assert after.state == "cold" and result.transition == "not_warm"
+        else:
+            assert after.state == "warm" and result.state == "leased"
+
+    def test_round64_pending_secondary_damaged_record_blocks_cooldown_not_primary_readiness(
+        self, tmp_path: Path
+    ) -> None:
+        """CR R64 F7: While secondary B's cooldown is still pending, B's tracked basename stays
+        associated with B so damaging it keeps B's cooldown blocked even after A stops, without
+        marking running primary A cold."""
+        from simbox.turbo import FrozenDeviceRecord
+
+        udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+        udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+        paths = SimboxPaths(home=tmp_path / "home")
+        paths.native_freeze_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        backend = BackendKind.LINUX_X86SIM
+
+        slot = WarmPoolSlot(
+            slot_id=canonical_slot_id(backend, udid_a),
+            device_name=udid_a,
+            backend=backend,
+            state="cold",
+            aliases=(udid_a, udid_b),
+            identity_unresolved=True,
+            cooling_pending=True,
+            last_released_lease_id="wpl-pend",
+            last_released_uuid=udid_a,
+            updated_at=utc_now_iso(),
+        )
+        state_path = warm_pool_state_path(paths)
+        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        state_path.write_text(
+            json.dumps(WarmPoolSnapshot(slots=(slot,), updated_at=utc_now_iso()).to_dict()),
+            encoding="utf-8",
+        )
+        state_path.chmod(0o600)
+
+        old_b = paths.native_freeze_dir / "old-b.json"
+        old_b.write_text(
+            json.dumps(
+                FrozenDeviceRecord(
+                    device="old-b",
+                    method="sigstop",
+                    frozen_at="2026-12-14T00:00:00Z",
+                    pids=((4242, 123),),
+                    device_uuid=udid_b,
+                ).to_dict()
+            ),
+            encoding="utf-8",
+        )
+
+        # A is running, B is frozen under old-b.json -> cooldown remains pending and old-b.json
+        # is recorded with explicit owner B.
+        running_drv = _FakeX86SimDriverWithThaw(
+            devices={"phone": {"name": "phone", "id": udid_a, "state": "Running"}}
+        )
+        reconcile_warm_pool(paths, drivers={backend: running_drv})
+        s1 = get_warm_pool_status(paths).get_slot(backend, udid_a)
+        assert s1 is not None
+        assert s1.state == "warm"
+        assert s1.cooling_pending is True
+        assert udid_b in s1.aliases
+        assert s1.tracked_freeze_record_basenames == ("old-b.json",)
+        assert s1.tracked_freeze_record_owners == (("old-b.json", udid_b),)
+
+        # Damage old-b.json: running A stays 'warm' (not poisoned by B's damaged record), while
+        # B's pending cooldown remains blocked even after A stops.
+        old_b.write_text("{", encoding="utf-8")
+        reconcile_warm_pool(paths, drivers={backend: running_drv})
+        s2 = get_warm_pool_status(paths).get_slot(backend, udid_a)
+        assert s2 is not None
+        assert s2.state == "warm"
+        assert s2.cooling_pending is True
+        assert s2.tracked_freeze_record_owners == (("old-b.json", udid_b),)
+
+        stopped_drv = _FakeX86SimDriverWithThaw(
+            devices={"phone": {"name": "phone", "id": udid_a, "state": "Stopped"}}
+        )
+        reconcile_warm_pool(paths, drivers={backend: stopped_drv})
+        s3 = get_warm_pool_status(paths).get_slot(backend, udid_a)
+        assert s3 is not None
+        assert s3.cooling_pending is True
+        assert udid_b in s3.aliases
+
+        # Once damaged old-b.json is removed while A is stopped, cooldown finally retires cleanly.
+        old_b.unlink()
+        reconcile_warm_pool(paths, drivers={backend: stopped_drv})
+        s4 = get_warm_pool_status(paths).get_slot(backend, udid_a)
+        assert s4 is not None
+        assert s4.cooling_pending is False
+        assert udid_b not in s4.aliases
+        assert s4.tracked_freeze_record_basenames == ()
+        assert s4.tracked_freeze_record_owners == ()
