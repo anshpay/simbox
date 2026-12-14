@@ -15633,6 +15633,17 @@ class TestWarmPoolRound27Regressions:
         import errno
 
         from simbox.fabric import interop as interop_mod
+        from simbox.fabric import warm_pool as wp_mod
+
+        fixed_now = datetime(2026, 6, 1, 20, 0, 0, tzinfo=UTC)
+
+        class _FixedDatetime(datetime):
+            @classmethod
+            def now(cls, tz: Any = None) -> datetime:
+                return fixed_now
+
+        monkeypatch.setattr(wp_mod, "datetime", _FixedDatetime)
+        monkeypatch.setattr(interop_mod, "datetime", _FixedDatetime)
 
         backend = BackendKind.MAC_NATIVE
         uuid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
@@ -15643,7 +15654,7 @@ class TestWarmPoolRound27Regressions:
         unrelated_file.write_text('{"lease_id":"lease-unrelated"}', encoding="utf-8")
         os.chmod(unrelated_file, 0o600)
 
-        now = utc_now_iso()
+        now = fixed_now.isoformat().replace("+00:00", "Z")
         sf = warm_pool_state_path(paths)
         sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         sf.write_text(
@@ -15713,3 +15724,85 @@ class TestWarmPoolRound27Regressions:
         assert acq.ok is True
         assert acq.slot is not None
         assert acq.slot.lease_owner == "owner-next"
+
+    def test_round35_cool_heartbeat_and_verify_never_mint_orphan_guard_after_expiry(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """CR R35 outside-diff #1: if a cooling guard G1 expires mid-stop, neither
+        `_CoolGuardHeartbeat` nor `_verify_cool_guard_exclusivity` may mint a new guard G2 under
+        the cooling owner; exclusivity loss is reported and ZERO cooling-owned leases remain."""
+        from simbox.fabric import interop as interop_mod
+        from simbox.fabric import warm_pool as wp_mod
+
+        clock = [datetime(2026, 6, 1, 21, 0, 0, tzinfo=UTC)]
+
+        class _ClockDatetime(datetime):
+            @classmethod
+            def now(cls, tz: Any = None) -> datetime:
+                return clock[0]
+
+        monkeypatch.setattr(wp_mod, "datetime", _ClockDatetime)
+        monkeypatch.setattr(interop_mod, "datetime", _ClockDatetime)
+        monkeypatch.setattr(wp_mod, "_COOL_GUARD_RENEW_INTERVAL_SECONDS", 0.01)
+
+        backend = BackendKind.MAC_NATIVE
+        uuid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+        paths = SimboxPaths(home=tmp_path / "r35-cool-expired-no-orphan")
+        now_iso = clock[0].isoformat().replace("+00:00", "Z")
+        sf = warm_pool_state_path(paths)
+        sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        sf.write_text(
+            json.dumps(
+                WarmPoolSnapshot(
+                    slots=(
+                        WarmPoolSlot(
+                            slot_id=canonical_slot_id(backend, uuid_a),
+                            device_name=uuid_a,
+                            backend=backend,
+                            state="warm",
+                            aliases=(uuid_a, "sim-a"),
+                            updated_at=now_iso,
+                        ),
+                    ),
+                    updated_at=now_iso,
+                ).to_dict()
+            ),
+            encoding="utf-8",
+        )
+        os.chmod(sf, 0o600)
+
+        class _ExpireGuardOnStopDriver(_FakeDriver):
+            def stop_device(self, device_name: str, *, dry_run: bool = False) -> DriverActionResult:
+                # Advance clock past the cooling guard TTL while stop is in flight so heartbeat
+                # runs after G1 has expired!
+                clock[0] = clock[0] + timedelta(seconds=wp_mod._COOL_GUARD_TTL_SECONDS + 30)
+                time.sleep(0.05)
+                return super().stop_device(device_name, dry_run=dry_run)
+
+        drv = _ExpireGuardOnStopDriver(
+            backend,
+            provenance=HardwareProvenance.APPLE_HARDWARE,
+            devices={uuid_a: {"name": "sim-a", "udid": uuid_a, "state": "Booted"}},
+        )
+        res = cool_pool_device(
+            paths,
+            device_name=uuid_a,
+            backend=backend,
+            driver=drv,
+            allow_stop=True,
+        )
+        assert res.ok is False
+        assert res.data["guard_exclusivity_lost"] is True
+        # No orphan guard G2 was minted by heartbeat or final verification!
+        assert list_simlock_leases(paths) == ()
+        # A subsequent owner can immediately acquire without being blocked!
+        acq = acquire_warm_slot(
+            paths,
+            device_name=uuid_a,
+            backend=backend,
+            owner="owner-after-expiry",
+            driver=drv,
+        )
+        assert acq.ok is True
+        assert acq.slot is not None
+        assert acq.slot.lease_owner == "owner-after-expiry"

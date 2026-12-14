@@ -711,41 +711,116 @@ def _write_released_tombstone_locked(leases_dir: Path, lease_id: str) -> None:
     fsync_dir(leases_dir)
 
 
+def _validate_expected_lease_id(
+    expected_lease_id: str | None,
+    *,
+    prefer_builtin: bool,
+    reentrant: bool,
+) -> str | None:
+    """Validate optional ``expected_lease_id`` for strict built-in lease renewal."""
+    if expected_lease_id is None:
+        return None
+    if not isinstance(expected_lease_id, str) or not _LEASE_ID_RE.match(expected_lease_id):
+        raise FabricError(f"Invalid expected_lease_id {expected_lease_id!r}")
+    if not prefer_builtin or not reentrant:
+        raise FabricError(
+            "expected_lease_id requires prefer_builtin=True and reentrant=True",
+            hint="Use prefer_builtin=True and reentrant=True when renewing a specific lease ID.",
+        )
+    return expected_lease_id
+
+
+def _retire_superseded_alternates_before_publish_locked(
+    leases_dir: Path,
+    canonical_file: Path,
+    matches: Sequence[tuple[Path, SimlockLease | None]],
+    *,
+    published_lease_id: str,
+) -> set[str]:
+    """Ensure expired alternate copies of superseded lease IDs are removed or tombstoned first.
+
+    Runs BEFORE publishing ``canonical_file`` with a different ``published_lease_id`` so an old
+    superseded alternate copy (e.g. carrying an older longer deadline) can never reactivate if
+    post-write cleanup fails or crashes. If retirement fails, raises retryable :class:`FabricError`
+    while keeping the prior canonical record untouched. Same-ID renewals skip pre-write retirement
+    because ``canonical_file`` remains authoritative for that lease ID.
+    """
+    removed_alt = False
+    tombstoned_ids: set[str] = set()
+    unlinked_ids: set[str] = set()
+    for alt_path, alt_lease in matches:
+        if alt_path == canonical_file or alt_lease is None:
+            continue
+        if alt_lease.lease_id == published_lease_id:
+            continue
+        if _is_distinct_lstat_file(alt_path, canonical_file):
+            try:
+                alt_path.unlink(missing_ok=True)
+                removed_alt = True
+                unlinked_ids.add(alt_lease.lease_id)
+                continue
+            except OSError:
+                pass
+        if _same_lstat_file(alt_path, canonical_file):
+            continue
+        try:
+            _write_released_tombstone_locked(leases_dir, alt_lease.lease_id)
+            tombstoned_ids.add(alt_lease.lease_id)
+        except OSError as exc:
+            raise FabricError(
+                f"Failed to retire superseded simlock lease {alt_lease.lease_id!r} before "
+                f"publishing {published_lease_id!r}: {exc}",
+                hint="Verify storage health/permissions and retry.",
+            ) from exc
+    if removed_alt:
+        try:
+            fsync_dir(leases_dir)
+        except OSError as sync_exc:
+            for old_id in sorted(unlinked_ids - tombstoned_ids):
+                try:
+                    _write_released_tombstone_locked(leases_dir, old_id)
+                    tombstoned_ids.add(old_id)
+                except OSError as tomb_exc:
+                    raise FabricError(
+                        f"Failed to retire superseded simlock lease {old_id!r} after directory "
+                        f"sync error ({sync_exc}): {tomb_exc}",
+                        hint="Verify storage health/permissions and retry.",
+                    ) from tomb_exc
+    return tombstoned_ids
+
+
 def _cleanup_alternate_lease_files_locked(
     leases_dir: Path,
     canonical_file: Path,
     matches: Sequence[tuple[Path, SimlockLease | None]],
     *,
     published_lease_id: str,
+    tombstoned_ids: set[str] | frozenset[str] = frozenset(),
 ) -> None:
     """Remove distinct non-canonical legacy lease files after publishing ``canonical_file``.
 
     Uses :func:`_is_distinct_lstat_file` so an ``lstat`` failure can never unlink the freshly
-    published canonical entry on a case-insensitive filesystem. If an older superseded lease ID
-    could not be confirmed distinct and unlinked, writes an ID-scoped tombstone so the superseded
-    record can never resurface later.
+    published canonical entry on a case-insensitive filesystem. Cleans up any pre-publish
+    migration tombstone once all surviving copies of that superseded ID are confirmed removed.
     """
     removed_alt = False
-    for alt_path, alt_lease in matches:
+    for alt_path, _alt_lease in matches:
         if alt_path == canonical_file:
             continue
         if _is_distinct_lstat_file(alt_path, canonical_file):
-            try:
+            with contextlib.suppress(OSError):
                 alt_path.unlink(missing_ok=True)
                 removed_alt = True
-                continue
-            except OSError:
-                pass
-        if (
-            alt_lease is not None
-            and alt_lease.lease_id != published_lease_id
-            and not _same_lstat_file(alt_path, canonical_file)
-        ):
-            with contextlib.suppress(OSError):
-                _write_released_tombstone_locked(leases_dir, alt_lease.lease_id)
     if removed_alt:
         with contextlib.suppress(OSError):
             fsync_dir(leases_dir)
+        for old_id in sorted(set(tombstoned_ids)):
+            if old_id != published_lease_id and not _any_other_lease_file_has_id(
+                leases_dir, old_id, exclude=canonical_file
+            ):
+                with contextlib.suppress(OSError):
+                    _released_tombstone_path(leases_dir, old_id).unlink(missing_ok=True)
+                    fsync_dir(leases_dir)
 
 
 def _any_other_lease_file_has_id(leases_dir: Path, lease_id: str, *, exclude: Path) -> bool:
@@ -1354,6 +1429,7 @@ def acquire_simlock_lease(
     prefer_builtin: bool = False,
     platform: str | None = None,
     device_model: str | None = None,
+    expected_lease_id: str | None = None,
 ) -> SimlockLease:
     """Acquire an exclusive lease for ``resource`` via external ``simlock`` or built-in flock.
 
@@ -1393,6 +1469,12 @@ def acquire_simlock_lease(
             "owner_pid cannot be specified when process_scoped is False",
             hint="Omit --no-process-scoped or omit --owner-pid.",
         )
+
+    clean_expected_lease_id = _validate_expected_lease_id(
+        expected_lease_id,
+        prefer_builtin=prefer_builtin,
+        reentrant=reentrant,
+    )
 
     has_explicit_callstack_target = platform is not None or device_model is not None
     if prefer_builtin and has_explicit_callstack_target:
@@ -1578,6 +1660,12 @@ def acquire_simlock_lease(
                         _released_tombstone_path(coord_dir, ext_lease.lease_id).unlink(
                             missing_ok=True
                         )
+                        tombstoned_ext_ids = _retire_superseded_alternates_before_publish_locked(
+                            coord_dir,
+                            coord_file,
+                            matches_after,
+                            published_lease_id=ext_lease.lease_id,
+                        )
                         publish_now = max(publish_now, datetime.now(UTC))
                         if publish_now >= commit_exp:
                             raise FabricError(
@@ -1590,6 +1678,7 @@ def acquire_simlock_lease(
                             coord_file,
                             matches_after,
                             published_lease_id=ext_lease.lease_id,
+                            tombstoned_ids=tombstoned_ext_ids,
                         )
                         # CodeRabbit R30 #2: Re-check deadline AFTER write/cleanup while still
                         # holding the directory lock so an already-expired grant is never published!
@@ -1692,6 +1781,13 @@ def acquire_simlock_lease(
                 )
             # Matches are ordered canonical-first; all active matches share this single lease_id.
             existing = active_matches[0][1]
+            if clean_expected_lease_id is not None and existing.lease_id != clean_expected_lease_id:
+                raise FabricError(
+                    f"Cannot renew simlock lease {clean_expected_lease_id!r} for "
+                    f"{clean_resource!r}: active lease is {existing.lease_id!r}, expected lease "
+                    "is no longer held",
+                    hint="Acquire a fresh lease instead of renewing a superseded lease ID.",
+                )
             lease_id = existing.lease_id
             if process_scoped is None and clean_owner_pid is None:
                 effective_process_scoped = existing.process_scoped
@@ -1706,6 +1802,12 @@ def acquire_simlock_lease(
                 effective_pid = None
                 effective_hostname = socket.gethostname()
         else:
+            if clean_expected_lease_id is not None:
+                raise FabricError(
+                    f"Cannot renew simlock lease {clean_expected_lease_id!r} for "
+                    f"{clean_resource!r}: expected active lease is no longer held",
+                    hint="Acquire a fresh lease instead of renewing an expired or released ID.",
+                )
             lease_id = f"lease-{secrets.token_hex(8)}"
             if process_scoped is True or clean_owner_pid is not None:
                 effective_process_scoped = True
@@ -1740,6 +1842,15 @@ def acquire_simlock_lease(
             expired=False,
             detail=detail,
         )
+        # CodeRabbit R35 #1: Before replacing an expired canonical record with a different
+        # lease ID, ensure any surviving alternate copies of the superseded ID are unlinked or
+        # durably tombstoned so a post-write failure or crash can never reactivate them!
+        tombstoned_builtin_ids = _retire_superseded_alternates_before_publish_locked(
+            leases_dir,
+            lease_file,
+            matches,
+            published_lease_id=lease.lease_id,
+        )
         atomic_write_json(lease_file, lease.to_dict(), mode=0o600)
         # Unlink any alternate-spelling legacy files ONLY AFTER the canonical file is durable,
         # checking (st_dev, st_ino) so case-insensitive filesystems (macOS APFS) never unlink
@@ -1749,8 +1860,60 @@ def acquire_simlock_lease(
             lease_file,
             matches,
             published_lease_id=lease.lease_id,
+            tombstoned_ids=tombstoned_builtin_ids,
         )
         return lease
+
+
+def _try_verified_builtin_release_fallback_locked(
+    coord_leases_dir: Path,
+    clean_resource: str,
+    *,
+    clean_lease_id: str | None,
+    clean_owner: str | None,
+    now: datetime,
+) -> dict[str, Any] | None:
+    """Narrowly scoped release fallback for a positively identified built-in guard under EIO.
+
+    Verifies ONLY the canonical record against ``(canonical_key, builtin, lease_id, owner)``,
+    durably tombstones that verified lease ID BEFORE removing the canonical record so any
+    surviving legacy copy of that exact ID is discarded once reads recover, and leaves all
+    unreadable files untouched.
+    """
+    if clean_lease_id is None or clean_owner is None:
+        return None
+    canon_key = canonical_simlock_resource_key(clean_resource)
+    canon_file = coord_leases_dir / f"{canon_key}.json"
+    c_status, c_lease, _c_err = _read_lease_file_status(canon_file, now)
+    if not (
+        c_status == "ok"
+        and c_lease is not None
+        and c_lease.backend_mode == "builtin"
+        and canonical_simlock_resource_key(c_lease.resource) == canon_key
+        and c_lease.lease_id == clean_lease_id
+        and c_lease.owner == clean_owner
+    ):
+        return None
+    try:
+        _write_released_tombstone_locked(coord_leases_dir, c_lease.lease_id)
+    except OSError as tomb_exc:
+        raise FabricError(
+            f"Failed to retire simlock lease {c_lease.lease_id!r} during fallback release: "
+            f"{tomb_exc}",
+            hint="Verify storage health/permissions and retry.",
+        ) from tomb_exc
+    canon_file.unlink(missing_ok=True)
+    with contextlib.suppress(OSError):
+        fsync_dir(coord_leases_dir)
+    return {
+        "ok": True,
+        "released": True,
+        "resource": clean_resource,
+        "lease_id": c_lease.lease_id,
+        "owner": c_lease.owner,
+        "backend_mode": "builtin",
+        "detail": f"Released built-in simlock lease {c_lease.lease_id} for {clean_resource}.",
+    }
 
 
 def release_simlock_lease(
@@ -1791,37 +1954,16 @@ def release_simlock_lease(
                     coord_leases_dir, clean_resource, now
                 )
             except FabricError:
-                # CodeRabbit R34 #1: Keep the full directory scan fail-closed for new grants, but
-                # allow positively identified built-in guard cleanup (resource + lease_id + owner)
-                # to verify and remove ONLY its canonical record when an unrelated `.json` entry
-                # returns `EIO`; leave all unreadable aliases untouched.
-                if prefer_builtin and clean_lease_id is not None and clean_owner is not None:
-                    canon_key = canonical_simlock_resource_key(clean_resource)
-                    canon_file = coord_leases_dir / f"{canon_key}.json"
-                    c_status, c_lease, _c_err = _read_lease_file_status(canon_file, now)
-                    if (
-                        c_status == "ok"
-                        and c_lease is not None
-                        and c_lease.backend_mode == "builtin"
-                        and canonical_simlock_resource_key(c_lease.resource) == canon_key
-                        and c_lease.lease_id == clean_lease_id
-                        and c_lease.owner == clean_owner
-                    ):
-                        canon_file.unlink(missing_ok=True)
-                        with contextlib.suppress(OSError):
-                            fsync_dir(coord_leases_dir)
-                        return {
-                            "ok": True,
-                            "released": True,
-                            "resource": clean_resource,
-                            "lease_id": c_lease.lease_id,
-                            "owner": c_lease.owner,
-                            "backend_mode": "builtin",
-                            "detail": (
-                                f"Released built-in simlock lease {c_lease.lease_id} "
-                                f"for {clean_resource}."
-                            ),
-                        }
+                if prefer_builtin:
+                    fallback_result = _try_verified_builtin_release_fallback_locked(
+                        coord_leases_dir,
+                        clean_resource,
+                        clean_lease_id=clean_lease_id,
+                        clean_owner=clean_owner,
+                        now=now,
+                    )
+                    if fallback_result is not None:
+                        return fallback_result
                 raise
             parsed_matches = [
                 (match_path, match_lease)

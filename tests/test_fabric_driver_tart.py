@@ -16853,10 +16853,27 @@ class TestTartLifecycleAndRollback:
         assert same_state_doc["state"] == "dispatch"
         assert same_state_doc["attempt_id"] == "attempt-b-dispatch-id"
 
-        # Simulate Process B replacing attempt A's marker at the SAME path with an `invoking`
-        # marker carrying a DIFFERENT `attempt_id`: retry MUST follow attempt B's unconfirmed
-        # policy (refusing resend by default and exposing `invoking`, NOT treating B as accepted
-        # from A's cached record; allowing resend only with `allow_resend_unconfirmed=True`)!
+        # Simulate Process B replacing a fresh unpersisted attempt A's marker at the SAME path with
+        # an `invoking` marker carrying a DIFFERENT `attempt_id` (independent setup from `dispatch`
+        # above so a regression checking attempt_id only for `dispatch` is caught too!).
+        marker_d.unlink()
+        list_calls_d = 0
+        clock_d[0] = 5200.0
+        with monkeypatch.context() as mp:
+            mp.setattr(mac_tart_vm.time, "monotonic", lambda: clock_d[0])
+            mp.setattr(mac_tart_vm, "run_bounded", _fake_run_d)
+            mp.setattr(
+                drv_d,
+                "_persist_vm_suspend_accepted",
+                lambda th, n, *, store_fs_id=mac_tart_vm._UNSET_STORE_FS_ID, attempt_id: (
+                    mac_tart_vm._mark_suspend_accepted_unpersisted(marker_d, attempt_id)
+                    or "simulated all-writes-failed"
+                ),
+            )
+            first_d_inv = drv_d.suspend_device(vm_d, timeout=10.0)
+        assert first_d_inv.ok is False
+        assert suspend_calls_d == 2
+        assert marker_d.is_file()
         drv_d._write_vm_suspend_pending(
             store_d, vm_d, state="invoking", attempt_id="attempt-b-different-id"
         )
@@ -16869,7 +16886,7 @@ class TestTartLifecycleAndRollback:
         assert replaced_default.ok is False
         assert replaced_default.data["marker_state"] == "invoking"
         assert "allow_resend_unconfirmed=True" in replaced_default.detail
-        assert suspend_calls_d == 1
+        assert suspend_calls_d == 2
 
         # Now authorize resend for attempt B -> dispatches a fresh suspend and clears marker!
         next_list_b = 0
@@ -16903,7 +16920,7 @@ class TestTartLifecycleAndRollback:
             mp.setattr(mac_tart_vm, "run_bounded", _run_d_attempt_b)
             replaced_ok = drv_d.suspend_device(vm_d, timeout=10.0, allow_resend_unconfirmed=True)
         assert replaced_ok.ok is True
-        assert suspend_calls_d == 2
+        assert suspend_calls_d == 3
 
         # Also test cache invalidation when another process removes the marker completely.
         with monkeypatch.context() as mp:
@@ -16921,7 +16938,7 @@ class TestTartLifecycleAndRollback:
             )
             first_d2 = drv_d.suspend_device(vm_d, timeout=10.0)
         assert first_d2.ok is False
-        assert suspend_calls_d == 3
+        assert suspend_calls_d == 4
         marker_d.unlink()
         list_calls_d = 0
         clock_d[0] = 5500.0
@@ -16958,7 +16975,7 @@ class TestTartLifecycleAndRollback:
             mp.setattr(mac_tart_vm, "run_bounded", _run_d2)
             second_d = drv_d.suspend_device(vm_d, timeout=10.0)
         assert second_d.ok is True
-        assert suspend_calls_d == 4
+        assert suspend_calls_d == 5
 
         # (e) Dir-fsync failure after primary marker was replaced with `accepted`: next call runs
         #     strict dir sync BEFORE clearing the unpersisted retry record; retains retry record
@@ -18040,6 +18057,41 @@ class TestTartLifecycleAndRollback:
         assert res_1c.ok is False
         assert res_1c.data["marker_state"] == "unknown"
         assert res_1c.data["marker_persisted"] is False
+
+        # 1d. CR R35 nitpick #2: Signal termination where `invoking` write fails AND readback
+        #     returns a readable `invoking` marker belonging to a DIFFERENT `attempt_id` -> MUST
+        #     report `marker_state == "unknown"` and `marker_persisted is False`!
+        paths_1d = SimboxPaths(home=tmp_path / "home-r35-sig-other-attempt")
+        store_1d = (tmp_path / "store-r35-sig-other-attempt").resolve()
+        store_1d.mkdir()
+        vm_1d = "vm-r35-sig-other-attempt"
+        drv_1d = MacTartVmDriver(paths=paths_1d, tart_home=store_1d, poll_interval=0.005)
+        marker_1d = drv_1d._vm_suspend_pending_path(store_1d, vm_1d)
+        real_read_1d = drv_1d._read_vm_suspend_pending_info
+        return_other_attempt = False
+
+        def _other_attempt_readback(
+            th: Path | None, name: str, *, store_fs_id: Any = mac_tart_vm._UNSET_STORE_FS_ID
+        ) -> tuple[Any, str | None]:
+            if return_other_attempt:
+                return ("invoking", "other-attempt-id-r35")
+            return real_read_1d(th, name, store_fs_id=store_fs_id)
+
+        def _fail_invoking_other(p: Path, d: bytes, *, mode: int = 0o600) -> None:
+            nonlocal return_other_attempt
+            if p == marker_1d and b'"invoking"' in d:
+                return_other_attempt = True
+                raise OSError(errno.EIO, "invoking write EIO")
+            real_atomic(p, d, mode=mode)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(mac_tart_vm, "run_bounded", _run_sig(vm_1d))
+            mp.setattr(mac_tart_vm, "atomic_write_bytes", _fail_invoking_other)
+            mp.setattr(drv_1d, "_read_vm_suspend_pending_info", _other_attempt_readback)
+            res_1d = drv_1d.suspend_device(vm_1d, timeout=5.0)
+        assert res_1d.ok is False
+        assert res_1d.data["marker_state"] == "unknown"
+        assert res_1d.data["marker_persisted"] is False
 
         # 2. CR R34 outside-diff #2: Transient store check error sends recovery into early
         #    termination branch with a live `proc` whose termination fails -> invalidates stop

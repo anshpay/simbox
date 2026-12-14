@@ -2233,12 +2233,14 @@ class _CoolGuardHeartbeat:
                         reentrant=True,
                         process_scoped=True,
                         prefer_builtin=True,
+                        expected_lease_id=expected_lease_id,
                     )
                 except (SimboxError, OSError) as exc:
                     round_had_failure = True
                     after_now = datetime.now(UTC)
                     expired = prior_deadline is not None and after_now >= prior_deadline
-                    conflict = "already leased" in str(exc).lower()
+                    err_lower = str(exc).lower()
+                    conflict = "already leased" in err_lower or "no longer held" in err_lower
                     self._record_failure(res_slug, str(exc), lost=(expired or conflict))
                     continue
 
@@ -2327,6 +2329,7 @@ def _verify_cool_guard_exclusivity(
                 reentrant=True,
                 process_scoped=True,
                 prefer_builtin=True,
+                expected_lease_id=initial_lease.lease_id,
             )
         except (SimboxError, OSError) as exc:
             exclusivity_lost = True

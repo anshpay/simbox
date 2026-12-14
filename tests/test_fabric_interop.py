@@ -4723,6 +4723,14 @@ def test_simlock_round34_verified_guard_cleanup_and_canonical_shorter_renewal(
             release_simlock_lease(
                 paths_g,
                 guard_uuid,
+                lease_id="lease-wrong-id00",
+                owner="simbox-cool-op1",
+                prefer_builtin=True,
+            )
+        with pytest.raises(FabricError, match="Failed to read simlock lease file"):
+            release_simlock_lease(
+                paths_g,
+                guard_uuid,
                 owner="simbox-cool-op1",
                 prefer_builtin=True,
             )
@@ -4800,16 +4808,42 @@ def test_simlock_round34_verified_guard_cleanup_and_canonical_shorter_renewal(
 
     # Advance 90 seconds (past renewed 60s TTL, still well before old 10m deadline):
     # - `list_simlock_leases` sees the canonical 60s deadline as authoritative -> empty!
-    # - New owner `"owner-2"` acquires cleanly even if `lstat` fails on `legacy_copy` again;
-    #   the ID-scoped tombstone for `"lease-shorten-r34"` guarantees the legacy copy cannot
-    #   resurface once `lstat` recovers!
+    # - CR R35 #1: If `legacy_copy` cannot be confirmed distinct/unlinked AND tombstone write also
+    #   fails before publish, acquisition MUST fail with retryable `FabricError` and preserve the
+    #   old canonical record (`lease-shorten-r34`) untouched!
     clock[0] = clock[0] + timedelta(seconds=90)
     assert list_simlock_leases(paths_ren) == ()
 
-    wrote_canon = False
     with monkeypatch.context() as mp:
-        mp.setattr(interop_mod, "atomic_write_json", _track_canon_write)
-        mp.setattr(interop_mod, "_lstat_file_identity", _fail_legacy_lstat)
+        mp.setattr(
+            interop_mod,
+            "_lstat_file_identity",
+            lambda p: None if p == legacy_copy else real_lstat_id(p),
+        )
+        mp.setattr(
+            interop_mod,
+            "_write_released_tombstone_locked",
+            lambda *_a, **_kw: (_ for _ in ()).throw(OSError(errno.ENOSPC, "tombstone enospc")),
+        )
+        with pytest.raises(FabricError, match="Failed to retire superseded simlock lease"):
+            acquire_simlock_lease(
+                paths_ren,
+                "emulator-5556",
+                owner="owner-2",
+                ttl_seconds=120,
+                prefer_builtin=True,
+            )
+    # Old canonical record stays intact on disk when pre-publish retirement fails!
+    assert json.loads(canon_copy.read_text(encoding="utf-8"))["lease_id"] == "lease-shorten-r34"
+
+    # When tombstone write succeeds even while `lstat` fails on `legacy_copy`, new owner `"owner-2"`
+    # acquires cleanly with a pre-publish tombstone preventing `"lease-shorten-r34"` resurfacing!
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            interop_mod,
+            "_lstat_file_identity",
+            lambda p: None if p == legacy_copy else real_lstat_id(p),
+        )
         next_owner = acquire_simlock_lease(
             paths_ren,
             "emulator-5556",
@@ -4828,3 +4862,117 @@ def test_simlock_round34_verified_guard_cleanup_and_canonical_shorter_renewal(
     assert active_after[0].lease_id == next_owner.lease_id
     assert not legacy_copy.exists()
     assert not tomb_old.exists()
+
+    # 3. CR R35 #2: Fallback release under unrelated EIO retires verified lease ID via tombstone
+    #    BEFORE removing canonical record, so a surviving legacy copy with an older 10m deadline
+    #    is discarded once reads recover and NEVER blocks subsequent acquisition!
+    paths_rel_fb = SimboxPaths(home=tmp_path / "r35-fallback-tombstone")
+    fb_dir = paths_rel_fb.home / "interop" / "leases"
+    fb_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fb_legacy = fb_dir / "legacy-emulator-5558.json"
+    fb_canon = fb_dir / "emulator-5558.json"
+    fb_unrelated = fb_dir / "unrelated-eio.json"
+    fb_now_iso = clock[0].isoformat().replace("+00:00", "Z")
+    fb_ten_min = (clock[0] + timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
+    fb_legacy.write_text(
+        json.dumps(
+            {
+                "lease_id": "lease-fb-retire-r35",
+                "resource": "emulator-5558",
+                "owner": "owner-fb",
+                "acquired_at": fb_now_iso,
+                "expires_at": fb_ten_min,
+                "ttl_seconds": 600,
+                "backend_mode": "builtin",
+                "pid": None,
+                "hostname": "host-a",
+                "process_scoped": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.chmod(fb_legacy, 0o600)
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            interop_mod,
+            "_lstat_file_identity",
+            lambda p: None if p == fb_legacy else real_lstat_id(p),
+        )
+        fb_renewed = acquire_simlock_lease(
+            paths_rel_fb,
+            "emulator-5558",
+            owner="owner-fb",
+            ttl_seconds=60,
+            reentrant=True,
+            prefer_builtin=True,
+        )
+    assert fb_renewed.lease_id == "lease-fb-retire-r35"
+    assert fb_canon.is_file() and fb_legacy.is_file()
+    fb_unrelated.write_text('{"lease_id":"lease-other"}', encoding="utf-8")
+    os.chmod(fb_unrelated, 0o600)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            interop_mod,
+            "read_bounded_regular_bytes",
+            lambda p, m: (
+                (_ for _ in ()).throw(OSError(errno.EIO, "unrelated fb EIO"))
+                if p == fb_unrelated
+                else real_read_bytes(p, m)
+            ),
+        )
+        fb_rel = release_simlock_lease(
+            paths_rel_fb,
+            "emulator-5558",
+            lease_id="lease-fb-retire-r35",
+            owner="owner-fb",
+            prefer_builtin=True,
+        )
+    assert fb_rel["ok"] is True and fb_rel["released"] is True
+    assert not fb_canon.exists()
+    assert fb_unrelated.is_file()
+    fb_tomb = interop_mod._released_tombstone_path(fb_dir, "lease-fb-retire-r35")
+    assert fb_tomb.is_file()
+    # Once unrelated EIO clears, `fb_legacy` is purged by the tombstone and a new owner succeeds!
+    assert list_simlock_leases(paths_rel_fb) == ()
+    assert not fb_legacy.exists()
+    fb_next = acquire_simlock_lease(
+        paths_rel_fb, "emulator-5558", owner="owner-fb-next", ttl_seconds=60, prefer_builtin=True
+    )
+    assert fb_next.active is True and fb_next.owner == "owner-fb-next"
+
+    # 4. CR R35 outside-diff #1: `expected_lease_id` refuses to mint a new lease if the expected
+    #    lease expired or was removed, preserving strict renewal continuity!
+    paths_exp = SimboxPaths(home=tmp_path / "r35-expected-lease-id")
+    exp_first = acquire_simlock_lease(
+        paths_exp,
+        "emulator-5560",
+        owner="owner-exp",
+        ttl_seconds=60,
+        reentrant=True,
+        prefer_builtin=True,
+    )
+    # Matching active lease_id renews cleanly with the same lease_id.
+    exp_renewed = acquire_simlock_lease(
+        paths_exp,
+        "emulator-5560",
+        owner="owner-exp",
+        ttl_seconds=120,
+        reentrant=True,
+        prefer_builtin=True,
+        expected_lease_id=exp_first.lease_id,
+    )
+    assert exp_renewed.lease_id == exp_first.lease_id
+    # Advance past expiry: strict renewal MUST fail WITHOUT creating a new lease!
+    clock[0] = clock[0] + timedelta(seconds=300)
+    with pytest.raises(FabricError, match="expected active lease is no longer held"):
+        acquire_simlock_lease(
+            paths_exp,
+            "emulator-5560",
+            owner="owner-exp",
+            ttl_seconds=120,
+            reentrant=True,
+            prefer_builtin=True,
+            expected_lease_id=exp_first.lease_id,
+        )
+    assert list_simlock_leases(paths_exp) == ()
