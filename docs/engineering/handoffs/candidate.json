@@ -1,0 +1,12 @@
+{
+  "pr": null,
+  "base": "",
+  "head": "",
+  "review_ref": "",
+  "owner": "",
+  "revision": 1,
+  "risks": [],
+  "coverage": {"inline": "", "body": "", "overflow": ""},
+  "checks": {"ci": null, "review": null, "independent": null, "infra": null},
+  "findings": []
+}

@@ -22,3 +22,6 @@ When a user asks for one-click deploy, cloud setup or help hosting the Simbox co
 - **Safe subprocesses:** Never use `shell=True` with untrusted/interpolated input. Always pass argv lists, explicit timeouts, `LC_ALL=C` when parsing output, and structured error types.
 - **No secrets or binaries in git:** Store all runtime artifacts under `SIMBOX_HOME` (default `~/.local/share/simbox`).
 - **Verification discipline:** Verify every host interaction defensively (SHA-256 checksums on downloaded release archives, atomic file writes via temp+rename, `dir_fd` anchoring where applicable, and explicit disk-space guards before allocating/downloading large images).
+
+## Engineering handoffs
+For work that spans multiple agents or sessions, start with [the engineering record](docs/engineering/current-state.md). Confirm the active branch and owner. Use the [candidate handoff](docs/engineering/handoffs/README.md) before transferring verification or publishing responsibilities.
