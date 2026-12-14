@@ -183,7 +183,7 @@ _XTOOL_SUBCOMMAND_STEPS: dict[str, StepKind] = {
 _SEMVER_RE = re.compile(r"\b(?:v)?(\d+)\.(\d+)(?:\.(\d+))?\b")
 _YAML_KEY_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_.-]*)\s*:\s*(.*)$")
 _SWIFT_PKG_NAME_STRICT_RE = re.compile(r'name\s*:\s*"([^"\r\n]{1,128})"')
-_LEASE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{3,63}\Z")
+_LEASE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{3,63}\Z", re.ASCII)
 _SIMLOCK_SUBCMD_LEASE_RE = re.compile(r"(?m)^[ \t]*(?:simlock[ \t]+)?lease(?=[ \t]|$)")
 _SIMLOCK_SUBCMD_RELEASE_RE = re.compile(r"(?m)^[ \t]*(?:simlock[ \t]+)?release(?=[ \t]|$)")
 _SIMLOCK_TEXT_LEASE_ID_RE = re.compile(
@@ -622,7 +622,9 @@ def _read_lease_file(lease_path: Path, now: datetime) -> SimlockLease | None:
         isinstance(x, str) and x for x in (resource, lease_id, owner, acquired_at, expires_at)
     ):
         return None
-    tomb = _released_tombstone_path(lease_path.parent, str(lease_id))
+    if not isinstance(lease_id, str) or not _LEASE_ID_RE.match(lease_id):
+        return None
+    tomb = _released_tombstone_path(lease_path.parent, lease_id)
     if tomb.is_file() and not tomb.is_symlink():
         removed_lease = False
         try:
@@ -1086,21 +1088,30 @@ def _parse_external_simlock_lease_output(stdout: str) -> _ExternalSimlockLeaseIn
 
     expires_at = None
     invalid_deadline = False
-    ttl_dl_match = _SIMLOCK_TEXT_TTL_DEADLINE_RE.search(text)
-    if ttl_dl_match is not None:
+    ttl_dl_matches = list(_SIMLOCK_TEXT_TTL_DEADLINE_RE.finditer(text))
+    ttl_dl_spans = [(m.start(), m.end()) for m in ttl_dl_matches]
+    for ttl_dl_match in ttl_dl_matches:
         raw_tok = ttl_dl_match.group(1)
-        if raw_tok.lower() != "null":
-            expires_at = _parse_simlock_deadline_value(raw_tok, epoch_unit="ms")
+        if raw_tok.lower() == "null":
+            continue
+        expires_at = _parse_simlock_deadline_value(raw_tok, epoch_unit="ms")
+        if expires_at is None:
+            invalid_deadline = True
+        break
+    if expires_at is None and not invalid_deadline:
+        for exp_match in _SIMLOCK_TEXT_EXPIRES_RE.finditer(text):
+            if any(
+                exp_match.start() < span_end and exp_match.end() > span_start
+                for span_start, span_end in ttl_dl_spans
+            ):
+                continue
+            raw_tok = exp_match.group(1)
+            if raw_tok.lower() == "null":
+                continue
+            expires_at = _parse_simlock_deadline_value(raw_tok)
             if expires_at is None:
                 invalid_deadline = True
-    if expires_at is None and not invalid_deadline:
-        exp_match = _SIMLOCK_TEXT_EXPIRES_RE.search(text)
-        if exp_match is not None:
-            raw_tok = exp_match.group(1)
-            if raw_tok.lower() != "null":
-                expires_at = _parse_simlock_deadline_value(raw_tok)
-                if expires_at is None:
-                    invalid_deadline = True
+            break
     ttl_seconds = None
     if expires_at is None and not invalid_deadline:
         ttl_ms_match = _SIMLOCK_TEXT_TTL_MS_RE.search(text)
@@ -1372,9 +1383,28 @@ def acquire_simlock_lease(
                         if removed_alt:
                             with contextlib.suppress(OSError):
                                 fsync_dir(coord_dir)
+                        # CodeRabbit R30 #2: Re-check deadline AFTER write/cleanup while still
+                        # holding the directory lock so an already-expired grant is never published!
+                        if datetime.now(UTC) >= commit_exp:
+                            with contextlib.suppress(OSError):
+                                coord_file.unlink(missing_ok=True)
+                            with contextlib.suppress(OSError):
+                                fsync_dir(coord_dir)
+                            raise FabricError(
+                                "External simlock lease expired before it was published",
+                                hint="Increase --ttl or retry lease acquisition.",
+                            )
                 except BaseException:
                     _release_rejected_external_lease(ext_lease.lease_id)
                     raise
+            else:
+                ext_exp = _parse_iso_utc(ext_lease.expires_at)
+                if ext_exp is None or datetime.now(UTC) >= ext_exp:
+                    _release_rejected_external_lease(ext_lease.lease_id)
+                    raise FabricError(
+                        "External simlock lease expired before acquisition completed",
+                        hint="Increase --ttl or retry lease acquisition.",
+                    )
             return ext_lease
         fallback_note = ext_probe.warning or (
             f"External simlock CLI at {simlock_bin} is unsupported; "

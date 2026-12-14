@@ -3545,7 +3545,10 @@ def test_simlock_round29_deadline_recursion_pid_ttl_and_duplicate_tombstone(
     nested_blob = "[" * 10_000 + "]" * 10_000
     (rec_dir / "phone.json").write_text(nested_blob, encoding="utf-8")
     os.chmod(rec_dir / "phone.json", 0o600)
-    assert interop_mod._parse_external_simlock_lease_output("{" * 5_000 + "}" * 5_000) is None
+    over_nested_obj = '{"lease":' + "[" * 10_000 + "]" * 10_000 + "}"
+    with pytest.raises(RecursionError):
+        interop_mod.strict_json_loads(over_nested_obj)
+    assert interop_mod._parse_external_simlock_lease_output(over_nested_obj) is None
 
     rec_lease = acquire_simlock_lease(
         paths_rec, "emulator-5556", owner="owner-a", ttl_seconds=60, prefer_builtin=True
@@ -3725,3 +3728,151 @@ def test_simlock_round29_deadline_recursion_pid_ttl_and_duplicate_tombstone(
     assert interop_mod._read_lease_file(dup_b, now_real) is None
     assert not dup_b.exists()
     assert not tomb_path.exists()
+
+
+def test_simlock_round30_null_ttl_deadline_post_write_expiry_and_surrogate_lease_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CodeRabbit R30 #1-#4: null ttl-deadline overlap, post-write expiry, surrogate lease_id."""
+    from simbox.fabric import interop as interop_mod
+
+    fixed_now = datetime(2026, 6, 1, 15, 0, 0, tzinfo=UTC)
+
+    class _FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:
+            return fixed_now
+
+    monkeypatch.setattr("simbox.fabric.interop.datetime", _FrozenDatetime)
+    monkeypatch.setattr(
+        "simbox.fabric.interop.shutil.which",
+        lambda name: "/usr/local/bin/simlock" if name == "simlock" else None,
+    )
+
+    # 1. Text output with ttl-deadline=null followed by expired expires_at=... MUST NOT re-match
+    #    deadline=null inside ttl-deadline=null; it rejects & releases cs-expired, while
+    #    ttl-deadline=null without any other deadline falls back cleanly to ttl=60s!
+    r30_released: list[list[str]] = []
+    r30_outputs = [
+        "lease_id=cs-expired ttl-deadline=null expires_at=2000-01-01T00:00:00Z ttl=60s\n",
+        "lease_id=cs-ok ttl-deadline=null ttl=60s\n",
+    ]
+
+    def _r30_text_cli(argv: Sequence[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        cmd = list(argv)
+        if cmd[1:] == ["--help"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=(
+                    "Commands:\n  lease (--platform --device --ttl --detach --json)\n  release\n"
+                ),
+                stderr="",
+            )
+        if cmd[1] == "lease":
+            return subprocess.CompletedProcess(cmd, 0, stdout=r30_outputs.pop(0), stderr="")
+        if cmd[1] == "release":
+            r30_released.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="unexpected")
+
+    monkeypatch.setattr("simbox.fabric.interop.run_argv", _r30_text_cli)
+    with pytest.raises(FabricError, match="already-expired lease grant"):
+        acquire_simlock_lease(
+            SimboxPaths(home=tmp_path / "r30-null-exp"),
+            "iphone18",
+            owner="ci-1",
+            ttl_seconds=90,
+        )
+    assert r30_released == [["/usr/local/bin/simlock", "release", "cs-expired"]]
+
+    ok_lease = acquire_simlock_lease(
+        SimboxPaths(home=tmp_path / "r30-null-ok"),
+        "iphone18",
+        owner="ci-1",
+        ttl_seconds=90,
+    )
+    assert ok_lease.lease_id == "cs-ok"
+    assert ok_lease.ttl_seconds == 60
+    assert ok_lease.expires_at == "2026-06-01T15:01:00Z"
+
+    # 2. External grant expiring DURING atomic_write_json -> unlinks coord_file, invokes external
+    #    simlock release, and raises FabricError (never returns an expired active lease)!
+    paths_pw = SimboxPaths(home=tmp_path / "r30-post-write-exp")
+    pw_base = datetime(2026, 6, 1, 16, 0, 0, tzinfo=UTC)
+    pw_clock = [pw_base]
+
+    class _StepClock(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:
+            return pw_clock[0]
+
+    real_atomic_write = interop_mod.atomic_write_json
+
+    def _slow_atomic_write(path: Path, data: Any, *, mode: int = 0o600) -> None:
+        real_atomic_write(path, data, mode=mode)
+        pw_clock[0] = pw_base + timedelta(seconds=15)
+
+    pw_deadline_ms = int((pw_base + timedelta(seconds=10)).timestamp() * 1000)
+    pw_released: list[list[str]] = []
+
+    def _pw_cli(argv: Sequence[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        cmd = list(argv)
+        if cmd[1:] == ["--help"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=(
+                    "Commands:\n  lease (--platform --device --ttl --detach --json)\n  release\n"
+                ),
+                stderr="",
+            )
+        if cmd[1] == "lease":
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=json.dumps({"lease": {"id": "cs-pw-exp", "ttlDeadline": pw_deadline_ms}}),
+                stderr="",
+            )
+        if cmd[1] == "release":
+            pw_released.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="unexpected")
+
+    monkeypatch.setattr("simbox.fabric.interop.datetime", _StepClock)
+    monkeypatch.setattr("simbox.fabric.interop.atomic_write_json", _slow_atomic_write)
+    monkeypatch.setattr("simbox.fabric.interop.run_argv", _pw_cli)
+    with pytest.raises(FabricError, match="expired before it was published"):
+        acquire_simlock_lease(paths_pw, "iphone18", owner="job-pw", ttl_seconds=60)
+    assert pw_released == [["/usr/local/bin/simlock", "release", "cs-pw-exp"]]
+    assert not (paths_pw.home / "interop" / "leases" / "iphone18.json").exists()
+
+    # Restore patches before non-slug & surrogate tests.
+    monkeypatch.setattr("simbox.fabric.interop.atomic_write_json", real_atomic_write)
+    monkeypatch.setattr("simbox.fabric.interop.datetime", datetime)
+    monkeypatch.setattr("simbox.fabric.interop.shutil.which", lambda _name: None)
+
+    # 3. Unrelated phone.json with escaped unpaired surrogate in lease_id (\ud800) must be ignored
+    #    cleanly without raising UnicodeEncodeError during emulator-5556 acquisition/release!
+    paths_sur = SimboxPaths(home=tmp_path / "r30-surrogate-id")
+    sur_dir = paths_sur.home / "interop" / "leases"
+    sur_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    now_iso = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    future_iso = (datetime.now(UTC) + timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
+    sur_raw = (
+        '{"lease_id":"\\ud800","resource":"phone","owner":"bad-ci",'
+        f'"acquired_at":"{now_iso}","expires_at":"{future_iso}","ttl_seconds":600}}'
+    )
+    sur_file = sur_dir / "phone.json"
+    sur_file.write_text(sur_raw, encoding="utf-8")
+    os.chmod(sur_file, 0o600)
+    assert interop_mod._read_lease_file(sur_file, datetime.now(UTC)) is None
+
+    sur_lease = acquire_simlock_lease(
+        paths_sur, "emulator-5556", owner="owner-a", ttl_seconds=60, prefer_builtin=True
+    )
+    assert sur_lease.active is True
+    sur_rel = release_simlock_lease(
+        paths_sur, "emulator-5556", owner="owner-a", prefer_builtin=True
+    )
+    assert sur_rel["released"] is True

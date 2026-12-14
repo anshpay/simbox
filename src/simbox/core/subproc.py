@@ -196,8 +196,16 @@ def run_bounded(
     cwd: str | None,
     timeout: float,
     max_bytes: int,
+    stage_out: list[str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    """Drain both pipes on one thread, retaining a bounded tail of each stream."""
+    """Drain both pipes on one thread, retaining a bounded tail of each stream.
+
+    When ``stage_out`` is provided, records ``["pre_launch"]`` before validation/selector/``Popen``
+    and replaces it with ``["launched"]`` immediately after ``subprocess.Popen`` succeeds so
+    callers can distinguish pre-spawn failures from post-spawn pipe/wait errors.
+    """
+    if stage_out is not None:
+        stage_out[:] = ["pre_launch"]
     if max_bytes <= 0:
         raise ValueError("max_bytes must be positive")
     deadline = time.monotonic() + timeout
@@ -214,6 +222,8 @@ def run_bounded(
             cwd=cwd,
         ) as proc,
     ):
+        if stage_out is not None:
+            stage_out[:] = ["launched"]
         try:
             for index, pipe in enumerate((proc.stdout, proc.stderr)):
                 if pipe is None:

@@ -776,6 +776,79 @@ class TestCoreSubprocAndHost:
                 max_bytes=64,
             )
 
+    def test_run_bounded_stage_out_distinguishes_pre_launch_from_post_launch(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import errno
+        import selectors
+
+        from simbox.core import subproc as core_subproc
+
+        # Invalid max_bytes fails pre-launch.
+        stage_bad_bytes: list[str] = []
+        with pytest.raises(ValueError, match="max_bytes must be positive"):
+            run_bounded(
+                [sys.executable, "-c", "pass"],
+                env={},
+                cwd=None,
+                timeout=5.0,
+                max_bytes=0,
+                stage_out=stage_bad_bytes,
+            )
+        assert stage_bad_bytes == ["pre_launch"]
+
+        # Popen raising EMFILE fails pre-launch.
+        stage_emfile: list[str] = []
+        real_popen = core_subproc.subprocess.Popen
+        monkeypatch.setattr(
+            core_subproc.subprocess,
+            "Popen",
+            lambda *_a, **_kw: (_ for _ in ()).throw(OSError(errno.EMFILE, "Too many open files")),
+        )
+        with pytest.raises(OSError, match="Too many open files"):
+            run_bounded(
+                [sys.executable, "-c", "pass"],
+                env={},
+                cwd=None,
+                timeout=5.0,
+                max_bytes=64,
+                stage_out=stage_emfile,
+            )
+        assert stage_emfile == ["pre_launch"]
+        monkeypatch.setattr(core_subproc.subprocess, "Popen", real_popen)
+
+        # Post-launch selector.register raising ValueError reports "launched".
+        stage_post_val: list[str] = []
+        monkeypatch.setattr(
+            selectors.DefaultSelector,
+            "register",
+            lambda *_a, **_kw: (_ for _ in ()).throw(ValueError("bad fd")),
+        )
+        with pytest.raises(ValueError, match="bad fd"):
+            run_bounded(
+                [sys.executable, "-c", "pass"],
+                env={},
+                cwd=None,
+                timeout=5.0,
+                max_bytes=64,
+                stage_out=stage_post_val,
+            )
+        assert stage_post_val == ["launched"]
+
+        # Normal run reports "launched".
+        monkeypatch.undo()
+        stage_ok: list[str] = []
+        res = run_bounded(
+            [sys.executable, "-c", "print('ok')"],
+            env={},
+            cwd=None,
+            timeout=5.0,
+            max_bytes=64,
+            stage_out=stage_ok,
+        )
+        assert res.returncode == 0
+        assert stage_ok == ["launched"]
+
     def test_c_locale_env_and_run_argv(self) -> None:
         env = c_locale_env()
         assert env["LC_ALL"] == "C"
