@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import errno
 import importlib.resources
 import io
@@ -25,10 +26,12 @@ from _iphone_helpers import (
     SAMPLE_UDID,
     SAMPLE_UDID_2,
     _bash_compat32_argv,
+    _bash_supports_compat32,
     _completed,
     _completed_bytes,
     _controlled_bash_env,
     _minimal_valid_png,
+    _resolve_system_tool,
     _write_python3_wrapper,
 )
 
@@ -808,10 +811,18 @@ Connected Ports:
             with pytest.raises(SshError):
                 _wrap_guest_timeout("echo hi", bad_to)  # type: ignore[arg-type]
 
+        base_env = {
+            "PATH": "/usr/bin:/bin",
+            "HOME": str(tmp_path),
+            "LC_ALL": "C",
+            "TMPDIR": str(tmp_path),
+        }
+
         # Fast command preserves stdout and exit code cleanly under bash -O compat32.
         wrapped_ok = _wrap_guest_timeout("printf 'hello-duo\\n'", 5.0)
         proc_ok = subprocess.run(
             _bash_compat32_argv("-c", wrapped_ok),
+            env=base_env,
             capture_output=True,
             text=True,
             timeout=10,
@@ -824,6 +835,7 @@ Connected Ports:
         wrapped_rc = _wrap_guest_timeout("exit 7", 5.0)
         proc_rc = subprocess.run(
             _bash_compat32_argv("-c", wrapped_rc),
+            env=base_env,
             capture_output=True,
             text=True,
             timeout=10,
@@ -844,6 +856,7 @@ Connected Ports:
         t0 = time.monotonic()
         proc_stall = subprocess.run(
             _bash_compat32_argv("-c", wrapped_stall),
+            env=base_env,
             capture_output=True,
             text=True,
             timeout=15,
@@ -874,6 +887,7 @@ Connected Ports:
         t1 = time.monotonic()
         proc_nested = subprocess.run(
             _bash_compat32_argv("-c", wrapped_nested),
+            env=base_env,
             capture_output=True,
             text=True,
             timeout=15,
@@ -899,7 +913,7 @@ Connected Ports:
             "}\n",
             encoding="utf-8",
         )
-        env_yield = dict(os.environ, TMPDIR=str(tmp_path), BASH_ENV=str(hook_file))
+        env_yield = {**base_env, "BASH_ENV": str(hook_file)}
         t_to = time.monotonic()
         proc_yield_to = subprocess.run(
             _bash_compat32_argv("-c", wrapped_nested),
@@ -928,6 +942,7 @@ Connected Ports:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            start_new_session=True,
         )
         try:
             wait_dl = time.monotonic() + 5.0
@@ -939,20 +954,111 @@ Connected Ports:
             c_out, _c_err = cancel_proc.communicate(timeout=10)
             elapsed_cancel = time.monotonic() - t_cancel
         finally:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(cancel_proc.pid, signal.SIGKILL)
             if cancel_proc.poll() is None:
-                cancel_proc.kill()
                 cancel_proc.wait(timeout=5)
         assert (tmp_path / "term_observed").exists()
         assert cancel_proc.returncode == 143
         assert "leaked" not in c_out
         assert elapsed_cancel < 5.0
 
+        # CR R50 #1: Cancellation arriving AFTER guest root exits during watchdog timeout
+        # teardown (either mid-CONT resume before leaf CONT, or post-resume during grace wait)
+        # MUST NOT leave a stopped (T) or surviving (S) descendant behind.
+        resume_hook = tmp_path / "resume_cancel_hook.bash"
+        resume_hook.write_text(
+            "kill() {\n"
+            '  builtin kill "$@"\n'
+            "  local rc=$?\n"
+            '  if [[ $rc == 0 && "$1" == -CONT ]]; then\n'
+            '    printf \'%s\\n\' "$2" >> "$TMPDIR/resumes"\n'
+            '    if [[ "$STAGE" == mid-resume && "$2" == "$_sbx_pid" ]]; then\n'
+            "      sleep 0.8\n"
+            "    fi\n"
+            "  fi\n"
+            '  return "$rc"\n'
+            "}\n",
+            encoding="utf-8",
+        )
+        for stage in ("mid-resume", "post-resume"):
+            for ignore_term in (False, True):
+                case_dir = tmp_path / f"wd_cancel_{stage}_{ignore_term}"
+                case_dir.mkdir()
+                case_env = {
+                    "PATH": "/usr/bin:/bin",
+                    "HOME": str(case_dir),
+                    "LC_ALL": "C",
+                    "TMPDIR": str(case_dir),
+                    "BASH_ENV": str(resume_hook),
+                    "STAGE": stage,
+                }
+                leaf_script = (
+                    "trap '' TERM; " if ignore_term else ""
+                ) + 'printf "%s\\n" "$$" > "$TMPDIR/leaf"; exec sleep 15'
+                wd_cmd = f"sh -c {shlex.quote(leaf_script)}; echo leaked"
+                wd_proc = subprocess.Popen(
+                    _bash_compat32_argv("-c", _wrap_guest_timeout(wd_cmd, 1.0)),
+                    env=case_env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    start_new_session=True,
+                )
+                try:
+                    resumes_log = case_dir / "resumes"
+                    leaf_marker = case_dir / "leaf"
+                    seen_pids: list[str] = []
+                    dl = time.monotonic() + 5.0
+                    while time.monotonic() < dl:
+                        if resumes_log.exists():
+                            seen_pids = resumes_log.read_text(encoding="utf-8").splitlines()
+                        if seen_pids and (stage != "post-resume" or len(seen_pids) >= 2):
+                            break
+                        time.sleep(0.01)
+                    assert leaf_marker.exists(), f"leaf never started ({stage}, {ignore_term})"
+                    case_leaf_pid = int(leaf_marker.read_text(encoding="utf-8").strip())
+                    assert seen_pids and int(seen_pids[0]) != case_leaf_pid
+                    if stage == "post-resume":
+                        assert str(case_leaf_pid) in seen_pids
+                    root_pid = int(seen_pids[0])
+                    while time.monotonic() < dl:
+                        try:
+                            os.kill(root_pid, 0)
+                        except ProcessLookupError:
+                            break
+                        time.sleep(0.01)
+                    assert wd_proc.poll() is None
+                    wd_proc.terminate()
+                    wd_out, _wd_err = wd_proc.communicate(timeout=6)
+                    assert wd_proc.returncode in (124, 143)
+                    assert "leaked" not in wd_out
+                    reap_dl = time.monotonic() + 2.0
+                    while time.monotonic() < reap_dl:
+                        try:
+                            os.kill(case_leaf_pid, 0)
+                        except ProcessLookupError:
+                            break
+                        stat_path = Path(f"/proc/{case_leaf_pid}/stat")
+                        if stat_path.exists():
+                            with contextlib.suppress(FileNotFoundError):
+                                if stat_path.read_text(encoding="utf-8").split()[2] == "Z":
+                                    break
+                        time.sleep(0.02)
+                    else:
+                        pytest.fail(
+                            f"Watchdog cancel ({stage}, ignore={ignore_term}) "
+                            f"left PID {case_leaf_pid} alive or stopped"
+                        )
+                finally:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(wd_proc.pid, signal.SIGKILL)
+                    if wd_proc.poll() is None:
+                        wd_proc.wait(timeout=3)
+
         # Fallback path regression: without `pgrep` (both `ps`-only and `pkill`-only PATH),
         # normal and TERM-ignoring children are cleanly killed (never left stopped in state T
-        # or leaking output).
-        import contextlib
-        import shutil
-
+        # or leaking output). Resolve tools strictly from fixed system directories.
         for fb_mode in ("ps_only", "pkill_only"):
             fb_bins = tmp_path / f"fb_bins_{fb_mode}"
             fb_bins.mkdir()
@@ -961,13 +1067,26 @@ Connected Ports:
                 req_bins.append("ps")
             else:
                 req_bins.append("pkill")
-            resolved_bins = {b: shutil.which(b) for b in req_bins}
-            if not all(resolved_bins.values()):
-                continue
+            resolved_bins = {b: _resolve_system_tool(b) for b in req_bins}
+            missing_bins = [b for b, target in resolved_bins.items() if target is None]
+            if missing_bins:
+                pytest.skip(
+                    f"Missing required system tools for {fb_mode} fallback check: "
+                    f"{', '.join(missing_bins)}"
+                )
             for b, target in resolved_bins.items():
                 assert target is not None
                 (fb_bins / b).symlink_to(target)
-            fb_env = {"LC_ALL": "C", "TMPDIR": str(tmp_path), "PATH": str(fb_bins)}
+            fb_bash = str(fb_bins / "bash")
+            fb_argv_prefix = (
+                [fb_bash, "-O", "compat32"] if _bash_supports_compat32(fb_bash) else [fb_bash]
+            )
+            fb_env = {
+                "LC_ALL": "C",
+                "HOME": str(tmp_path),
+                "TMPDIR": str(tmp_path),
+                "PATH": str(fb_bins),
+            }
             for ignore_term in (False, True):
                 leaf_file = tmp_path / f"leaf_{fb_mode}_{ignore_term}"
                 child_script = (
@@ -978,7 +1097,7 @@ Connected Ports:
                 )
                 fb_cmd = f"sh -c {shlex.quote(child_script)}; echo leaked"
                 fb_proc = subprocess.Popen(
-                    _bash_compat32_argv("-c", _wrap_guest_timeout(fb_cmd, 1.0)),
+                    [*fb_argv_prefix, "-c", _wrap_guest_timeout(fb_cmd, 1.0)],
                     env=fb_env,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
@@ -1010,8 +1129,10 @@ Connected Ports:
                     )
 
         # Bad TMPDIR falls back to /tmp and still returns exit 124 on timeout.
-        env_bad_tmp = dict(os.environ)
-        env_bad_tmp["TMPDIR"] = str(tmp_path / "nonexistent_tmpdir_does_not_exist")
+        env_bad_tmp = {
+            **base_env,
+            "TMPDIR": str(tmp_path / "nonexistent_tmpdir_does_not_exist"),
+        }
         wrapped_bad_tmp = _wrap_guest_timeout("sleep 8", 1.0)
         t2 = time.monotonic()
         proc_bad_tmp = subprocess.run(

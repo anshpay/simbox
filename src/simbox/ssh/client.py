@@ -97,7 +97,7 @@ def _wrap_guest_timeout(
     secs = min(_MAX_GUEST_TIMEOUT_SECS, max(1, math.ceil(clean_timeout)))
     limit_expr = '"$1"' if secs_arg is not None else str(secs)
     script = (
-        '_sbx_pid=""; _sbx_wd=""; _sbx_tree=""; '
+        '_sbx_pid=""; _sbx_wd=""; _sbx_tree=""; _sbx_seen=""; '
         '_sbx_flag="$(mktemp "${TMPDIR:-/tmp}/.simbox-to.XXXXXX" 2>/dev/null '
         '|| mktemp "/tmp/.simbox-to.XXXXXX" 2>/dev/null || true)"; '
         'if [ -z "$_sbx_flag" ] || [ ! -f "$_sbx_flag" ]; then '
@@ -123,8 +123,10 @@ def _wrap_guest_timeout(
         "}; "
         "_sbx_freeze_tree() { "
         'local _p="$1" _c=""; '
+        'case " $_sbx_seen " in *" $_p "*) return 0 ;; esac; '
+        '_sbx_seen="$_sbx_seen $_p"; '
+        'case " $_sbx_tree " in *" $_p "*) ;; *) _sbx_tree="$_sbx_tree $_p" ;; esac; '
         'kill -STOP "$_p" 2>/dev/null || true; '
-        '_sbx_tree="$_sbx_tree $_p"; '
         'for _c in $(_sbx_children "$_p"); do '
         '_sbx_freeze_tree "$_c"; '
         "done; "
@@ -142,14 +144,14 @@ def _wrap_guest_timeout(
         "}; "
         "_sbx_term_tree() { "
         'local _p="$1" _k="" _prc=0; '
-        '_sbx_tree=""; '
+        '_sbx_tree=""; _sbx_seen=""; '
         "if command -v pgrep >/dev/null 2>&1 || command -v ps >/dev/null 2>&1; then "
         '_sbx_freeze_tree "$_p"; '
         'for _k in $_sbx_tree; do kill -TERM "$_k" 2>/dev/null || true; done; '
         'for _k in $_sbx_tree; do kill -CONT "$_k" 2>/dev/null || true; done; '
         "else "
-        'kill -STOP "$_p" 2>/dev/null || true; '
         '_sbx_tree="$_p"; '
+        'kill -STOP "$_p" 2>/dev/null || true; '
         "if command -v pkill >/dev/null 2>&1; then "
         'pkill -TERM -P "$_p" 2>/dev/null || true; '
         '_prc=0; pkill -0 -P "$_p" 2>/dev/null || _prc=$?; '
@@ -165,22 +167,26 @@ def _wrap_guest_timeout(
         "}; "
         "_sbx_kill_survivors() { "
         'local _p="$1" _k="" _prev="$_sbx_tree"; '
-        '_sbx_tree=""; '
+        '_sbx_seen=""; '
         "if command -v pgrep >/dev/null 2>&1 || command -v ps >/dev/null 2>&1; then "
         'if kill -0 "$_p" 2>/dev/null; then _sbx_freeze_tree "$_p"; fi; '
         "for _k in $_prev; do "
         'if kill -0 "$_k" 2>/dev/null; then _sbx_freeze_tree "$_k"; fi; '
         "done; "
         'for _k in $_sbx_tree; do kill -KILL "$_k" 2>/dev/null || true; done; '
+        'for _k in $_sbx_tree; do kill -CONT "$_k" 2>/dev/null || true; done; '
         "else "
+        'case " $_sbx_tree " in *" $_p "*) ;; *) _sbx_tree="$_sbx_tree $_p" ;; esac; '
         'kill -STOP "$_p" 2>/dev/null || true; '
         "if command -v pkill >/dev/null 2>&1; then "
         'pkill -KILL -P "$_p" 2>/dev/null || true; '
         "fi; "
         'kill -KILL "$_p" 2>/dev/null || true; '
+        'kill -CONT "$_p" 2>/dev/null || true; '
         "fi; "
         "}; "
         "_sbx_cleanup() { "
+        "trap ':' HUP INT TERM; "
         'if [ -n "$_sbx_wd" ]; then '
         '_sbx_signal_tree "$_sbx_wd" TERM; '
         'wait "$_sbx_wd" 2>/dev/null || true; '
@@ -207,7 +213,7 @@ def _wrap_guest_timeout(
         f"( {cmd} ) & "
         "_sbx_pid=$!; "
         "( "
-        '_sbx_slp=""; '
+        '_sbx_slp=""; _sbx_wd_cancel=0; '
         'trap \'if [ -n "$_sbx_slp" ]; then kill "$_sbx_slp" 2>/dev/null || true; fi; exit 0\' '
         "TERM INT HUP; "
         "SECONDS=0; "
@@ -217,15 +223,22 @@ def _wrap_guest_timeout(
         '_sbx_slp=""; '
         "done; "
         'if kill -0 "$_sbx_pid" 2>/dev/null; then '
+        "trap '_sbx_wd_cancel=1; "
+        'if [ -n "$_sbx_slp" ]; then kill "$_sbx_slp" 2>/dev/null || true; fi\' '
+        "TERM INT HUP; "
         'if [ -n "$_sbx_flag" ]; then printf \'1\\n\' > "$_sbx_flag" 2>/dev/null || true; fi; '
         '_sbx_term_tree "$_sbx_pid"; '
+        'if [ "$_sbx_wd_cancel" -eq 0 ]; then '
         'if kill -0 "$_sbx_pid" 2>/dev/null || _sbx_any_alive $_sbx_tree; then '
         'sleep 1 </dev/null >/dev/null 2>&1 & _sbx_slp=$!; wait "$_sbx_slp" 2>/dev/null || true; '
         '_sbx_slp=""; '
         "fi; "
+        "fi; "
+        'if [ "$_sbx_wd_cancel" -eq 0 ]; then '
         'if kill -0 "$_sbx_pid" 2>/dev/null || _sbx_any_alive $_sbx_tree; then '
         'sleep 1 </dev/null >/dev/null 2>&1 & _sbx_slp=$!; wait "$_sbx_slp" 2>/dev/null || true; '
         '_sbx_slp=""; '
+        "fi; "
         "fi; "
         'if kill -0 "$_sbx_pid" 2>/dev/null || _sbx_any_alive $_sbx_tree; then '
         '_sbx_kill_survivors "$_sbx_pid"; '

@@ -13,6 +13,7 @@ import threading
 import time
 from collections.abc import Collection
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -16287,6 +16288,13 @@ class TestWarmPoolRound27Regressions:
             drv.fail_cool = True
             assert _rel("first", first, True).ok is False
             drv.fail_cool = False
+            persisted = get_warm_pool_status(paths).get_slot(BackendKind.ANDROID, "pixel9")
+            assert persisted is not None
+            assert persisted.state != "leased"
+            assert persisted.lease_owner is None
+            assert persisted.lease_id is None
+            assert persisted.cooling_pending is True
+            assert persisted.last_released_lease_id == first
 
         interleaved_state: list[bytes] = []
 
@@ -16295,7 +16303,6 @@ class TestWarmPoolRound27Regressions:
             assert second != first
             assert _rel("second", second, False).ok is True
             interleaved_state.append(warm_pool_state_path(paths).read_bytes())
-            drv.calls.clear()
 
         hook_name = "_probe_live_device" if window == "probe" else "_cool_pool_device_impl"
         orig_fn = getattr(pool_mod, hook_name)
@@ -16373,10 +16380,12 @@ class TestWarmPoolRound27Regressions:
             _rel(lease_a, missing=True)
 
         before_bytes: list[bytes] = []
+        nested_stop_counts: list[int] = []
         orig_cool = pool_mod._cool_pool_device_impl
 
         def _intervene(*args: Any, **kwargs: Any) -> Any:
             monkeypatch.setattr(pool_mod, "_cool_pool_device_impl", orig_cool)
+            stops_before_nested = [c[1][0] for c in drv.calls if c[0] == "stop_device"]
             if gap.startswith("B-"):
                 lease_b = _acq("bob")
                 assert lease_b != lease_a
@@ -16386,11 +16395,14 @@ class TestWarmPoolRound27Regressions:
                     _rel(lease_b, missing=True)
             elif gap == "A-finished":
                 assert _rel(lease_a).ok is True
-                assert any(c[0] == "stop_device" for c in drv.calls)
-            drv.calls.clear()
+            stops_after_nested = [c[1][0] for c in drv.calls if c[0] == "stop_device"]
+            nested_stop_counts.append(len(stops_after_nested) - len(stops_before_nested))
+            if gap == "A-finished":
+                assert stops_after_nested == [*stops_before_nested, name]
             before_bytes.append(warm_pool_state_path(paths).read_bytes())
             return orig_cool(*args, **kwargs)
 
+        drv.calls.clear()
         monkeypatch.setattr(pool_mod, "_cool_pool_device_impl", _intervene)
         res = _rel(lease_a)
         assert len(before_bytes) == 1
@@ -16398,6 +16410,416 @@ class TestWarmPoolRound27Regressions:
         unchanged = warm_pool_state_path(paths).read_bytes() == before_bytes[0]
         if gap == "current":
             assert res.ok is True and stops == [name]
+        elif gap == "A-finished":
+            assert res.ok is False and unchanged
+            assert nested_stop_counts == [1]
+            assert stops == [name]
+            assert "cool_pool_device()" not in res.detail
         else:
             assert res.ok is False and not stops and unchanged
+            assert nested_stop_counts == [0]
             assert "cool_pool_device()" not in res.detail
+
+    @pytest.mark.parametrize("platform", ["android", "mac"])
+    @pytest.mark.parametrize(
+        ("mode", "window"),
+        [
+            ("owner", "same"),
+            ("owner", "before"),
+            ("owner", "probe"),
+            ("force", "same"),
+            ("force", "before"),
+            ("force", "probe"),
+            ("pending_retry", "same"),
+            ("pending_retry", "before"),
+            ("pending_retry", "probe"),
+            ("stop_failed_retry", "same"),
+            ("stop_failed_retry", "before"),
+            ("stop_failed_retry", "probe"),
+            ("wrong_owner", "same"),
+        ],
+    )
+    def test_round50_idless_release_cooling_tracks_lease_generation(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        platform: str,
+        mode: str,
+        window: str,
+    ) -> None:
+        """CR R49 follow-up (r4912143336): ID-less owner-only leases and legacy persisted
+        ``cooling_pending=True`` retries bind cooling to ``lease_generation`` so current
+        releases cool cleanly while newer ID-less generations are blocked at both gates."""
+        import simbox.fabric.warm_pool as pool_mod
+
+        paths = SimboxPaths(home=tmp_path / "home")
+        if platform == "mac":
+            name = "11111111-aaaa-4bbb-8ccc-111111111111"
+            backend = BackendKind.MAC_NATIVE
+            drv = _FakeDriver(
+                backend,
+                provenance=HardwareProvenance.APPLE_HARDWARE,
+                devices={name: {"name": "phone", "udid": name, "state": "Booted"}},
+            )
+        else:
+            name = "pixel9"
+            backend = BackendKind.ANDROID
+            drv = _FakeDriver(
+                backend,
+                provenance=HardwareProvenance.ANDROID_HOST,
+                devices={name: {"name": name, "state": "Running"}},
+            )
+
+        state = warm_pool_state_path(paths)
+        state.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        is_pending = mode == "pending_retry"
+        seed_slot = WarmPoolSlot(
+            slot_id=canonical_slot_id(backend, name),
+            device_name=name,
+            backend=backend,
+            state="warm" if is_pending else "leased",
+            lease_owner=None if is_pending else "alice",
+            lease_id=None,
+            lease_expires_at=(
+                None if is_pending else (datetime.now(UTC) + timedelta(hours=1)).isoformat()
+            ),
+            aliases=(name,),
+            cooling_pending=is_pending,
+            updated_at=utc_now_iso(),
+        )
+        payload = WarmPoolSnapshot(slots=(seed_slot,), updated_at=utc_now_iso()).to_dict()
+        # Simulate a legacy snapshot omitting lease_generation (defaults to 0 on load).
+        del payload["slots"][0]["lease_generation"]
+        state.write_text(json.dumps(payload), encoding="utf-8")
+        state.chmod(0o600)
+
+        def _release(*, force_flag: bool = False, owner_name: str | None = "alice") -> Any:
+            return release_warm_slot(
+                paths,
+                device_name=name,
+                backend=backend,
+                driver=drv,
+                owner=None if force_flag else owner_name,
+                force=force_flag,
+                cool_after=True,
+                allow_stop=True,
+            )
+
+        def _stops() -> list[str]:
+            return [c[1][0] for c in drv.calls if c[0] == "stop_device"]
+
+        if mode == "stop_failed_retry":
+            drv.fail_cool = True
+            first = _release()
+            assert first.ok is False and _stops() == [name]
+            assert first.slot is not None and first.slot.cooling_pending is True
+            assert first.slot.last_released_lease_id is None
+            drv.calls.clear()
+            drv.fail_cool = False
+
+        before_bytes: list[bytes] = [state.read_bytes()]
+        if window != "same":
+            hook_name = "_probe_live_device" if window == "probe" else "_cool_pool_device_impl"
+            orig_hook = getattr(pool_mod, hook_name)
+
+            def _intervene(*args: Any, **kwargs: Any) -> Any:
+                monkeypatch.setattr(pool_mod, hook_name, orig_hook)
+                snap = get_warm_pool_status(paths)
+                row = snap.slots[0]
+                assert row.cooling_pending is True and row.last_released_lease_id is None
+                newer = replace(
+                    row,
+                    lease_generation=row.lease_generation + 2,
+                    revision=row.revision + 2,
+                )
+                state.write_text(
+                    json.dumps(replace(snap, slots=(newer,)).to_dict()),
+                    encoding="utf-8",
+                )
+                before_bytes.append(state.read_bytes())
+                return orig_hook(*args, **kwargs)
+
+            monkeypatch.setattr(pool_mod, hook_name, _intervene)
+
+        res = _release(
+            force_flag=(mode == "force"),
+            owner_name="bob" if mode == "wrong_owner" else "alice",
+        )
+        if mode == "wrong_owner":
+            assert res.ok is False and res.transition == "owner_mismatch"
+            assert not _stops() and state.read_bytes() == before_bytes[-1]
+        elif window == "same":
+            assert res.ok is True and _stops() == [name]
+            final_slot = get_warm_pool_status(paths).get_slot(backend, name)
+            assert final_slot is not None and final_slot.cooling_pending is False
+            # Subsequent retry after cooling completes is a no-op with zero duplicate stops.
+            repeat = _release(force_flag=(mode == "force"))
+            assert repeat.ok is True and _stops() == [name]
+        else:
+            assert len(before_bytes) == 2
+            assert res.ok is False and not _stops()
+            assert state.read_bytes() == before_bytes[-1]
+            assert "cool_pool_device()" not in res.detail
+
+    @pytest.mark.parametrize("platform", ["android", "mac"])
+    @pytest.mark.parametrize(
+        "case",
+        ["same", "failed_then_retry", "newer_id", "unqualified_owner", "already_cooled"],
+    )
+    def test_round50_late_exact_id_cooling_arms_pending_and_blocks_unqualified_owner(
+        self,
+        tmp_path: Path,
+        platform: str,
+        case: str,
+    ) -> None:
+        """CR R50 outside-diff #2: Late exact-ID cooling on a keep-warm row arms
+        ``cooling_pending=True`` under lock (persisted across failed stops), while old IDs,
+        already-cooled rows, and unqualified owner-only callers on warm rows stay no-ops."""
+        paths = SimboxPaths(home=tmp_path / "home")
+        if platform == "mac":
+            name = "11111111-aaaa-4bbb-8ccc-111111111111"
+            backend = BackendKind.MAC_NATIVE
+            drv = _FakeDriver(
+                backend,
+                provenance=HardwareProvenance.APPLE_HARDWARE,
+                devices={name: {"name": "phone", "udid": name, "state": "Booted"}},
+            )
+        else:
+            name = "pixel9"
+            backend = BackendKind.ANDROID
+            drv = _FakeDriver(backend, provenance=HardwareProvenance.ANDROID_HOST)
+
+        def _get() -> WarmPoolSlot | None:
+            return get_warm_pool_status(paths).get_slot(backend, name)
+
+        def _acq(owner: str) -> str:
+            res = acquire_warm_slot(
+                paths, device_name=name, backend=backend, driver=drv, owner=owner
+            )
+            assert res.ok and res.slot is not None and res.slot.lease_id is not None
+            return res.slot.lease_id
+
+        def _rel(
+            *,
+            lid: str | None = None,
+            owner: str | None = None,
+            cool: bool = True,
+        ) -> WarmPoolActionResult:
+            return release_warm_slot(
+                paths,
+                device_name=name,
+                backend=backend,
+                driver=drv,
+                lease_id=lid,
+                owner=owner,
+                cool_after=cool,
+                allow_stop=True,
+            )
+
+        def _stops() -> list[str]:
+            return [c[1][0] for c in drv.calls if c[0] == "stop_device"]
+
+        lease_a = _acq("alice")
+        assert _rel(lid=lease_a, cool=(case == "already_cooled")).ok is True
+        row_after_a = _get()
+        assert row_after_a is not None
+        assert not row_after_a.has_active_lease()
+        assert row_after_a.last_released_lease_id == lease_a
+        assert row_after_a.cooling_pending is False
+
+        if case in ("newer_id", "unqualified_owner"):
+            lease_b = _acq("bob")
+            assert lease_b != lease_a
+            assert _rel(lid=lease_b, cool=False).ok is True
+            row_after_b = _get()
+            assert row_after_b is not None and row_after_b.last_released_lease_id == lease_b
+
+        if case == "failed_then_retry":
+            drv.fail_cool = True
+            failed = _rel(lid=lease_a, cool=True)
+            assert failed.ok is False and _stops() == [name]
+            mid = _get()
+            assert mid is not None and mid.cooling_pending is True
+            drv.fail_cool = False
+
+        stops_before = len(_stops())
+        snap_before = warm_pool_state_path(paths).read_bytes()
+        if case == "unqualified_owner":
+            result = _rel(owner="alice", cool=True)
+        else:
+            result = _rel(lid=lease_a, cool=True)
+
+        if case in ("same", "failed_then_retry"):
+            assert result.ok is True
+            assert _stops()[stops_before:] == [name]
+            final_row = _get()
+            assert final_row is not None and final_row.cooling_pending is False
+            # Second retry after cooling completes is a no-op with zero extra stops.
+            repeat = _rel(lid=lease_a, cool=True)
+            assert repeat.ok is True and len(_stops()) == stops_before + 1
+        else:
+            assert result.ok is True and result.transition == "noop"
+            assert len(_stops()) == stops_before
+            assert warm_pool_state_path(paths).read_bytes() == snap_before
+
+    def test_round50_late_exact_id_cooling_persists_selector_across_rename(
+        self, tmp_path: Path
+    ) -> None:
+        """Deferred exact-ID cooling via a display name persists ``last_released_selector``
+        so renaming/reusing that display name still cools the original released UUID."""
+        paths = SimboxPaths(home=tmp_path / "home")
+        udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+        udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+        drv = _FakeDriver(
+            BackendKind.MAC_NATIVE,
+            provenance=HardwareProvenance.APPLE_HARDWARE,
+            devices={
+                udid_a: {"name": "phone", "udid": udid_a, "state": "Booted"},
+                udid_b: {"name": "phone-other", "udid": udid_b, "state": "Booted"},
+            },
+        )
+        # Acquire by canonical UUID (recording display name "phone" as an alias).
+        acq = acquire_warm_slot(
+            paths,
+            device_name=udid_a,
+            backend=BackendKind.MAC_NATIVE,
+            owner="alice",
+            driver=drv,
+        )
+        assert acq.ok and acq.slot is not None and acq.slot.lease_id is not None
+        lease_a = acq.slot.lease_id
+
+        # Initial release via display name "phone" keeps warm (cool_after=False).
+        assert (
+            release_warm_slot(
+                paths,
+                device_name="phone",
+                backend=BackendKind.MAC_NATIVE,
+                lease_id=lease_a,
+                cool_after=False,
+                driver=drv,
+            ).ok
+            is True
+        )
+        # Deferred exact-ID cool via display name "phone" fails pre-dispatch (missing driver)
+        # and persists both cooling_pending=True and last_released_selector="phone".
+        deferred_fail = release_warm_slot(
+            paths,
+            device_name="phone",
+            backend=BackendKind.MAC_NATIVE,
+            lease_id=lease_a,
+            cool_after=True,
+            allow_stop=True,
+            driver=None,
+            registry=DriverRegistry(),
+        )
+        assert deferred_fail.ok is False and deferred_fail.transition == "unsupported"
+        row_a = get_warm_pool_status(paths).get_slot(BackendKind.MAC_NATIVE, udid_a)
+        assert row_a is not None and row_a.cooling_pending is True
+        assert row_a.last_released_selector == "phone"
+
+        # Rename original simulator away and reuse display name "phone" on a different UUID.
+        drv.devices = {
+            udid_a: {"name": "phone-old", "udid": udid_a, "state": "Booted"},
+            udid_b: {"name": "phone", "udid": udid_b, "state": "Booted"},
+        }
+        reconcile_warm_pool(paths, drivers={BackendKind.MAC_NATIVE: drv})
+        drv.calls.clear()
+
+        # Wrong lease ID for "phone" must NOT stop either simulator.
+        wrong_id = release_warm_slot(
+            paths,
+            device_name="phone",
+            backend=BackendKind.MAC_NATIVE,
+            lease_id="wpl-wrong",
+            cool_after=True,
+            allow_stop=True,
+            driver=drv,
+        )
+        assert wrong_id.ok is True and wrong_id.transition == "noop"
+        assert [c[1][0] for c in drv.calls if c[0] == "stop_device"] == []
+
+        retry = release_warm_slot(
+            paths,
+            device_name="phone",
+            backend=BackendKind.MAC_NATIVE,
+            lease_id=lease_a,
+            cool_after=True,
+            allow_stop=True,
+            driver=drv,
+        )
+        assert retry.ok is True
+        stops = [c[1][0] for c in drv.calls if c[0] == "stop_device"]
+        assert stops == [udid_a]
+        final_a = get_warm_pool_status(paths).get_slot(BackendKind.MAC_NATIVE, udid_a)
+        assert final_a is not None and final_a.cooling_pending is False
+
+    @pytest.mark.parametrize("pending", [False, True], ids=["active", "pending"])
+    @pytest.mark.parametrize("retry", ["alice", "bob", "wrong_id", "force"])
+    def test_round50_pending_cool_retry_enforces_last_released_owner(
+        self, tmp_path: Path, pending: bool, retry: str
+    ) -> None:
+        """Pending cooling retries honor ``--owner`` against ``last_released_owner`` while
+        preserving ``force=True`` and legacy rows with ``last_released_owner=None``."""
+        paths = SimboxPaths(home=tmp_path / "pool")
+        backend = BackendKind.ANDROID
+        drv = _FakeDriver(backend, provenance=HardwareProvenance.ANDROID_HOST)
+        acq = acquire_warm_slot(
+            paths, device_name="pixel9", backend=backend, driver=drv, owner="alice"
+        )
+        assert acq.ok and acq.slot is not None and acq.slot.lease_id is not None
+
+        if pending:
+            drv.fail_cool = True
+            first = release_warm_slot(
+                paths,
+                device_name="pixel9",
+                backend=backend,
+                driver=drv,
+                owner="alice",
+                lease_id=acq.slot.lease_id,
+                cool_after=True,
+            )
+            assert first.ok is False and first.data["released"] is True
+            mid = get_warm_pool_status(paths).get_slot(backend, "pixel9")
+            assert mid is not None and mid.cooling_pending is True
+            assert mid.last_released_owner == "alice"
+
+        drv.calls.clear()
+        drv.fail_cool = False
+        if retry == "force":
+            res = release_warm_slot(
+                paths,
+                device_name="pixel9",
+                backend=backend,
+                driver=drv,
+                force=True,
+                cool_after=True,
+            )
+        elif retry == "wrong_id":
+            res = release_warm_slot(
+                paths,
+                device_name="pixel9",
+                backend=backend,
+                driver=drv,
+                lease_id="wpl-other",
+                cool_after=True,
+            )
+        else:
+            res = release_warm_slot(
+                paths,
+                device_name="pixel9",
+                backend=backend,
+                driver=drv,
+                owner=retry,
+                cool_after=True,
+            )
+        stops = [c[1][0] for c in drv.calls if c[0] == "stop_device"]
+        if retry in ("alice", "force"):
+            assert res.ok is True and stops == ["pixel9"]
+        else:
+            assert stops == []
+            if pending:
+                assert res.ok is True and res.transition == "noop"
+            else:
+                assert res.ok is False

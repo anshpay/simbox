@@ -5,7 +5,6 @@ from __future__ import annotations
 import functools
 import os
 import shlex
-import shutil
 import struct
 import subprocess
 import sys
@@ -15,10 +14,20 @@ from pathlib import Path
 
 SAMPLE_UDID = "12345678-1234-1234-1234-1234567890AB"
 SAMPLE_UDID_2 = "ABCDEFAB-1234-5678-90AB-CDEFABCDEF12"
+_SYSTEM_TOOL_DIRS: tuple[str, ...] = ("/usr/bin", "/bin")
+
+
+def _resolve_system_tool(name: str) -> str | None:
+    """Resolve a standard POSIX tool from fixed system directories, ignoring host PATH."""
+    for directory in _SYSTEM_TOOL_DIRS:
+        candidate = Path(directory) / name
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
 
 
 def _bash_executable() -> str:
-    return shutil.which("bash") or "/bin/bash"
+    return _resolve_system_tool("bash") or "/bin/bash"
 
 
 @functools.lru_cache(maxsize=4)

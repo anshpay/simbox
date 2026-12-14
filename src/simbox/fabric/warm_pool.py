@@ -481,6 +481,7 @@ class WarmPoolSlot:
     identity_unresolved: bool = False
     cooling_pending: bool = False
     last_released_lease_id: str | None = None
+    last_released_owner: str | None = None
     # A historical release selector is not a live device alias.
     last_released_selector: str | None = None
 
@@ -534,6 +535,8 @@ class WarmPoolSlot:
         _validate_bool(self.cooling_pending, "cooling_pending")
         if self.last_released_lease_id is not None:
             validate_fabric_slug(self.last_released_lease_id, "last_released_lease_id")
+        if self.last_released_owner is not None:
+            validate_fabric_slug(self.last_released_owner, "last_released_owner")
         if self.last_released_selector is not None:
             validate_driver_device_name(self.last_released_selector)
             if self.last_released_lease_id is None:
@@ -611,6 +614,8 @@ class WarmPoolSlot:
             payload["cooling_pending"] = True
         if self.last_released_lease_id is not None:
             payload["last_released_lease_id"] = self.last_released_lease_id
+        if self.last_released_owner is not None:
+            payload["last_released_owner"] = self.last_released_owner
         if self.last_released_selector is not None:
             payload["last_released_selector"] = self.last_released_selector
         return payload
@@ -640,6 +645,9 @@ class WarmPoolSlot:
         raw_last_released = data.get("last_released_lease_id")
         if raw_last_released is not None and not isinstance(raw_last_released, str):
             raise FabricError("WarmPoolSlot.last_released_lease_id must be a string or None")
+        raw_last_released_owner = data.get("last_released_owner")
+        if raw_last_released_owner is not None and not isinstance(raw_last_released_owner, str):
+            raise FabricError("WarmPoolSlot.last_released_owner must be a string or None")
         return cls(
             slot_id=raw_slot_id,
             device_name=raw_device,
@@ -672,6 +680,7 @@ class WarmPoolSlot:
                 "cooling_pending",
             ),
             last_released_lease_id=raw_last_released,
+            last_released_owner=raw_last_released_owner,
             last_released_selector=data.get("last_released_selector"),
         )
 
@@ -1277,6 +1286,7 @@ def _upsert_lease_grant(
         has_stale_sibling_state = (
             slot.cooling_pending
             or slot.last_released_lease_id is not None
+            or slot.last_released_owner is not None
             or slot.state == "leased"
             or slot.lease_owner is not None
             or slot.lease_id is not None
@@ -1299,6 +1309,7 @@ def _upsert_lease_grant(
                     lease_expires_at=None,
                     cooling_pending=False,
                     last_released_lease_id=None,
+                    last_released_owner=None,
                     last_released_selector=None,
                     revision=slot.revision + 1,
                     updated_at=now_iso,
@@ -4324,6 +4335,7 @@ def _evaluate_warm_or_acquire_locked(
                     ),
                     cooling_pending=False,
                     last_released_lease_id=None,
+                    last_released_owner=None,
                     last_released_selector=None,
                 )
                 if not clean_dry_run:
@@ -6312,6 +6324,7 @@ def _cool_pool_device_impl(
     dry_run: bool = False,
     preferred_slot_id: str | None = None,
     released_lease_id: str | None = None,
+    released_lease_generation: int | None = None,
 ) -> WarmPoolActionResult:
     """Internal implementation of ``cool_pool_device`` supporting pinned release-retry slot IDs."""
     started = time.monotonic()
@@ -6346,8 +6359,8 @@ def _cool_pool_device_impl(
             return None
         row = next((s for s in snapshot.slots if s.slot_id == preferred_slot_id), None)
         if (
-            row
-            and released_lease_id is not None
+            row is not None
+            and row.lease_generation == released_lease_generation
             and row.cooling_pending
             and row.last_released_lease_id == released_lease_id
         ):
@@ -7030,6 +7043,9 @@ def _cool_pool_device_impl(
                     last_released_lease_id=(
                         existing_slot.last_released_lease_id if existing_slot is not None else None
                     ),
+                    last_released_owner=(
+                        existing_slot.last_released_owner if existing_slot is not None else None
+                    ),
                     last_released_selector=(
                         existing_slot.last_released_selector if existing_slot is not None else None
                     ),
@@ -7095,6 +7111,7 @@ def _cool_pool_device_impl(
                     identity_unresolved=abort_slot.identity_unresolved,
                     cooling_pending=abort_slot.cooling_pending,
                     last_released_lease_id=abort_slot.last_released_lease_id,
+                    last_released_owner=abort_slot.last_released_owner,
                     last_released_selector=abort_slot.last_released_selector,
                     updated_at=utc_now_iso(),
                     last_error=pre_detail,
@@ -7420,6 +7437,7 @@ def _cool_pool_device_impl(
                     else cur_slot.cooling_pending
                 ),
                 last_released_lease_id=cur_slot.last_released_lease_id,
+                last_released_owner=cur_slot.last_released_owner,
                 last_released_selector=cur_slot.last_released_selector,
                 updated_at=utc_now_iso(),
                 last_error=None if result_ok else result_detail,
@@ -7525,7 +7543,15 @@ def _select_slot_for_release(
         if _holds_lease(slot):
             return slot
     for slot in matched_slots:
-        if slot.cooling_pending and (lease_id is None or slot.last_released_lease_id == lease_id):
+        if (
+            slot.cooling_pending
+            and (lease_id is None or slot.last_released_lease_id == lease_id)
+            and (
+                owner is None
+                or slot.last_released_owner is None
+                or slot.last_released_owner == owner
+            )
+        ):
             return slot
     return matched_slots[0]
 
@@ -7629,18 +7655,33 @@ def release_warm_slot(
             target_device_name = existing.device_name if existing is not None else clean_name
             target_slot_id = existing.slot_id if existing is not None else slot_id
             previous_state = cur_state
-            is_matching_release_retry = clean_lease_id is None or (
-                existing is not None and existing.last_released_lease_id == clean_lease_id
+            is_mac_keep_warm_noop = clean_backend is BackendKind.MAC_NATIVE and not clean_allow_stop
+            owner_matches_release = (
+                clean_force
+                or clean_owner is None
+                or existing is None
+                or existing.last_released_owner is None
+                or existing.last_released_owner == clean_owner
             )
-            # CodeRabbit 2186, R15 #11 & R16 #9: Retry cooling on the exact released row whenever
-            # cooling_pending=True (including pre-dispatch refusals such as missing driver!) OR
-            # when the slot is still not in a cooled state; preserve no-op once cooled!
-            if not (
-                clean_cool_after
-                and existing is not None
-                and is_matching_release_retry
-                and (existing.cooling_pending or existing.state not in _COOLED_STATES)
-            ):
+            can_retry_pending_cool = (
+                existing is not None
+                and existing.cooling_pending
+                and owner_matches_release
+                and (clean_lease_id is None or existing.last_released_lease_id == clean_lease_id)
+            )
+            can_arm_late_cool = (
+                existing is not None
+                and not existing.cooling_pending
+                and existing.state not in _COOLED_STATES
+                and owner_matches_release
+                and clean_lease_id is not None
+                and existing.last_released_lease_id == clean_lease_id
+            )
+            # CodeRabbit 2186, R15 #11, R16 #9 & R50: Retry already-pending cooling (exact ID,
+            # owner-only, or legacy persisted ID-less rows) OR arm late cooling when the exact
+            # latest released lease ID requests cooling on an uncooled warm row. Never allow an
+            # unqualified caller without a matching lease_id to arm cooling on a newer warm row.
+            if not (clean_cool_after and (can_retry_pending_cool or can_arm_late_cool)):
                 return WarmPoolActionResult(
                     ok=True,
                     action="release",
@@ -7655,7 +7696,29 @@ def release_warm_slot(
                     duration_ms=_duration_ms(started),
                     data={"released": False},
                 )
-            cool_target_slot = existing
+            if existing is not None and can_arm_late_cool and not is_mac_keep_warm_noop:
+                armed_slot = replace(
+                    existing,
+                    cooling_pending=True,
+                    revision=existing.revision + 1,
+                    lease_generation=existing.lease_generation + 1,
+                    last_released_selector=(
+                        existing.last_released_selector
+                        if existing.last_released_selector is not None
+                        else (
+                            clean_name
+                            if clean_backend in _UUID_SIMULATOR_BACKENDS
+                            and direct_uuid is None
+                            and clean_name != existing.device_name
+                            else None
+                        )
+                    ),
+                    updated_at=utc_now_iso(),
+                )
+                _save_snapshot_locked(clean_paths, _upsert_slot(snapshot, armed_slot))
+                cool_target_slot = armed_slot
+            else:
+                cool_target_slot = existing
         else:
             target_device_name = existing.device_name
             target_slot_id = existing.slot_id
@@ -7722,6 +7785,7 @@ def release_warm_slot(
                 identity_unresolved=existing.identity_unresolved,
                 cooling_pending=clean_cool_after and not is_mac_keep_warm_noop,
                 last_released_lease_id=existing.lease_id,
+                last_released_owner=existing.lease_owner,
                 last_released_selector=(
                     clean_name
                     if clean_cool_after
@@ -7819,6 +7883,9 @@ def release_warm_slot(
             allow_stop=clean_allow_stop,
             preferred_slot_id=target_slot_id,
             released_lease_id=cool_target_slot.last_released_lease_id if cool_target_slot else None,
+            released_lease_generation=(
+                cool_target_slot.lease_generation if cool_target_slot is not None else None
+            ),
         )
         if cool_res.data.get("stale_release"):
             raw_detail = (
@@ -8340,6 +8407,7 @@ def reconcile_warm_pool(
                     identity_unresolved=next_identity_unresolved,
                     cooling_pending=next_cooling_pending,
                     last_released_lease_id=slot.last_released_lease_id,
+                    last_released_owner=slot.last_released_owner,
                     last_released_selector=slot.last_released_selector,
                     updated_at=utc_now_iso() if slot_mutated else slot.updated_at,
                     last_error=next_error,
