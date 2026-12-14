@@ -54,6 +54,16 @@ def fsync_dir(directory: Path) -> None:
         os.close(dir_fd)
 
 
+def fsync_dir_strict(directory: Path) -> None:
+    """Strictly fsync a directory fd, propagating open or sync OSErrors."""
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+    dir_fd = os.open(directory, flags)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
 def atomic_write_text(
     path: Path,
     content: str,

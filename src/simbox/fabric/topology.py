@@ -36,11 +36,13 @@ from simbox.fabric.models import (
     TopologyAction,
     TopologyApplyResult,
     TopologyPlan,
+    is_uuid_identifier,
     validate_fabric_slug,
 )
 from simbox.fabric.protocol import (
     DriverRegistry,
     SimboxDriver,
+    call_driver_stop_device,
     merge_labels,
     resolve_boot_transition_record,
     sanitize_detail,
@@ -1732,10 +1734,23 @@ def _forbids_stop_rollback(data: Mapping[str, Any]) -> bool:
     )
 
 
+def _is_rollback_unauthorized(data: Mapping[str, Any]) -> bool:
+    """Return True when boot could not establish rollback ownership of the addressed device."""
+    if data.get("rollback_unauthorized") is True:
+        return True
+    boot_transition = data.get("boot_transition")
+    return (
+        isinstance(boot_transition, Mapping)
+        and boot_transition.get("rollback_unauthorized") is True
+    )
+
+
 def _should_rollback_boot_result(result: DriverActionResult) -> bool:
     """Return True iff ``result`` indicates this run actually started/thawed/woke/partial-booted."""
     data = result.data if isinstance(result.data, dict) else {}
     if _is_prior_running(data):
+        return False
+    if _is_rollback_unauthorized(data):
         return False
     if not result.ok and (_boot_result_cleaned_up(data) or _forbids_stop_rollback(data)):
         return False
@@ -2058,7 +2073,18 @@ def _rollback_and_persist_apply_state(
                     continue
                 try:
                     rb_driver, _ = bound_local_drivers[(node_id, backend)]
-                    rb_res = rb_driver.stop_device(stop_target_id, dry_run=False)
+                    rb_by_uuid = (
+                        True
+                        if (stop_target_id != dev_name and is_uuid_identifier(stop_target_id))
+                        else None
+                    )
+                    rb_res = call_driver_stop_device(
+                        rb_driver,
+                        stop_target_id,
+                        dry_run=False,
+                        by_uuid=rb_by_uuid,
+                        allow_ambiguous_cli=False,
+                    )
                 except (SimboxError, OSError) as exc:
                     if record_errors:
                         rb_err = _sanitize_error_message(
@@ -2307,7 +2333,7 @@ class _BootProvisionalTracker:
             boot_exc=boot_exc,
         )
         if isinstance(transition, Mapping):
-            if _forbids_stop_rollback(transition):
+            if _forbids_stop_rollback(transition) or _is_rollback_unauthorized(transition):
                 self.remove_rollback()
                 self.remove_active()
                 return
@@ -3461,7 +3487,12 @@ def teardown_topology(
                 driver, _ = bound_local_drivers[(node_id, backend)]
 
                 try:
-                    stop_res = driver.stop_device(target_id, dry_run=dry_run)
+                    stop_by_uuid = (
+                        True if (target_id != dev_name and is_uuid_identifier(target_id)) else None
+                    )
+                    stop_res = call_driver_stop_device(
+                        driver, target_id, dry_run=dry_run, by_uuid=stop_by_uuid
+                    )
                 except (SimboxError, OSError) as exc:
                     err_msg = _sanitize_error_message(
                         f"stop-device failed for {dev_name!r} on {node_id}: {exc}"

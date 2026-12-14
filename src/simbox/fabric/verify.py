@@ -38,6 +38,7 @@ from simbox.fabric.models import (
 from simbox.fabric.protocol import (
     DriverRegistry,
     SimboxDriver,
+    call_driver_stop_device,
     reconcile_boot_ownership,
     sanitize_detail,
     sanitize_json_data,
@@ -745,7 +746,9 @@ def _run_verify_on_node(
             cleanup_action = "skipped_keep_running"
         elif started_by_us:
             try:
-                stop_res = driver.stop_device(plan.device_name)
+                stop_res = call_driver_stop_device(
+                    driver, plan.device_name, allow_ambiguous_cli=False
+                )
                 if stop_res.ok:
                     cleanup_action = "stopped"
                 else:

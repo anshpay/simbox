@@ -36,6 +36,7 @@ _SYS_CGROUP_ROOT = Path("/sys/fs/cgroup")
 _MAX_FREEZE_STATE_BYTES = 128 * 1024
 _MAX_FREEZE_JSON_DEPTH = 32
 _THAW_INTENT_SUFFIX = ".thawing"
+_THAW_REPAIR_SUFFIX = ".thawed"
 _THAW_INTENT_FALLBACK_DIRNAME = ".thaw-intents"
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}\Z")
 
@@ -482,8 +483,52 @@ def _thaw_intent_paths(freeze_dir: Path, device: str) -> tuple[Path, Path]:
     )
 
 
+def _intent_basename_from_filename(name: str) -> str | None:
+    """Map a thaw-intent filename (``.<device>.thawing``) to its freeze basename."""
+    if not (name.startswith(".") and name.endswith(_THAW_INTENT_SUFFIX)):
+        return None
+    stem = name[1 : -len(_THAW_INTENT_SUFFIX)]
+    if not stem or not _SAFE_NAME_RE.match(stem):
+        return None
+    return f"{stem}.json"
+
+
+def _thaw_repair_marker_filename(device: str) -> str:
+    return f".{device}{_THAW_REPAIR_SUFFIX}"
+
+
+def _thaw_repair_marker_paths(freeze_dir: Path, device: str) -> tuple[Path, Path]:
+    fname = _thaw_repair_marker_filename(device)
+    return (
+        freeze_dir / fname,
+        freeze_dir.parent / _THAW_INTENT_FALLBACK_DIRNAME / fname,
+    )
+
+
 def _hash_freeze_record_bytes(raw_bytes: bytes) -> str:
     return hashlib.sha256(raw_bytes).hexdigest()
+
+
+def _freeze_record_fingerprint(record: FrozenDeviceRecord) -> str:
+    """Compute a canonical semantic fingerprint over a freeze record's persisted identity."""
+    canonical: dict[str, Any] = {
+        "device": record.device,
+        "method": record.method,
+        "frozen_at": record.frozen_at,
+        "cgroup_freeze_file": record.cgroup_freeze_file,
+        "pids": [[p, st] for p, st in record.pids],
+        "cgroup_dev": record.cgroup_dev,
+        "cgroup_ino": record.cgroup_ino,
+        "device_uuid": (
+            record.device_uuid.strip().lower()
+            if isinstance(record.device_uuid, str) and record.device_uuid.strip()
+            else None
+        ),
+    }
+    encoded = json.dumps(canonical, sort_keys=True, separators=(",", ":"), allow_nan=False).encode(
+        "utf-8"
+    )
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def _read_regular_file_bytes_bounded(
@@ -535,19 +580,24 @@ def _parse_thaw_intent(doc: Mapping[str, Any]) -> dict[str, Any] | None:
     """Validate a persisted thaw-intent journal payload; return normalized dict or None."""
     if not isinstance(doc, Mapping):
         return None
-    if set(doc.keys()) != {
+    required_keys = {
         "device",
         "device_uuid",
         "record_sha256",
         "started_at",
         "state_filename",
-    }:
+    }
+    keys = set(doc.keys())
+    if not required_keys.issubset(keys) or not keys.issubset(
+        required_keys | {"record_fingerprint"}
+    ):
         return None
     device = doc.get("device")
     state_filename = doc.get("state_filename")
     record_sha256 = doc.get("record_sha256")
     started_at = doc.get("started_at")
     raw_uuid = doc.get("device_uuid")
+    raw_fp = doc.get("record_fingerprint")
     if (
         not isinstance(device, str)
         or not _SAFE_NAME_RE.match(device)
@@ -560,6 +610,11 @@ def _parse_thaw_intent(doc: Mapping[str, Any]) -> dict[str, Any] | None:
         or _has_control_chars(started_at)
     ):
         return None
+    record_fingerprint: str | None = None
+    if raw_fp is not None:
+        if not isinstance(raw_fp, str) or not _SHA256_HEX_RE.match(raw_fp):
+            return None
+        record_fingerprint = raw_fp
     try:
         datetime.fromisoformat(started_at)
     except ValueError:
@@ -574,8 +629,86 @@ def _parse_thaw_intent(doc: Mapping[str, Any]) -> dict[str, Any] | None:
         "device_uuid": device_uuid,
         "state_filename": state_filename,
         "record_sha256": record_sha256,
+        "record_fingerprint": record_fingerprint,
         "started_at": started_at,
     }
+
+
+def _parse_thaw_repair_marker(doc: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Validate a durable empty-truncation repair completion marker."""
+    if not isinstance(doc, Mapping):
+        return None
+    if set(doc.keys()) != {
+        "device",
+        "repaired_empty",
+        "state_dev",
+        "state_filename",
+        "state_ino",
+        "thawed_at",
+    }:
+        return None
+    if doc.get("repaired_empty") is not True:
+        return None
+    device = doc.get("device")
+    state_filename = doc.get("state_filename")
+    state_dev = doc.get("state_dev")
+    state_ino = doc.get("state_ino")
+    thawed_at = doc.get("thawed_at")
+    if (
+        not isinstance(device, str)
+        or not _SAFE_NAME_RE.match(device)
+        or not isinstance(state_filename, str)
+        or state_filename != f"{device}.json"
+        or isinstance(state_dev, bool)
+        or not isinstance(state_dev, int)
+        or state_dev < 0
+        or isinstance(state_ino, bool)
+        or not isinstance(state_ino, int)
+        or state_ino < 0
+        or not isinstance(thawed_at, str)
+        or not thawed_at.strip()
+        or _has_control_chars(thawed_at)
+    ):
+        return None
+    try:
+        datetime.fromisoformat(thawed_at)
+    except ValueError:
+        return None
+    return {
+        "device": device,
+        "repaired_empty": True,
+        "state_filename": state_filename,
+        "state_dev": state_dev,
+        "state_ino": state_ino,
+        "thawed_at": thawed_at,
+    }
+
+
+def _is_trusted_repaired_empty_record(freeze_dir: Path, state_file: Path) -> bool:
+    """Return True iff ``state_file`` is an empty regular file matching a trusted repair marker."""
+    name = state_file.name
+    if not name.endswith(".json"):
+        return False
+    stem = name[:-5]
+    if not _SAFE_NAME_RE.match(stem):
+        return False
+    try:
+        st = os.lstat(state_file)
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode) or st.st_size != 0:
+        return False
+    for marker_path in _thaw_repair_marker_paths(freeze_dir, stem):
+        doc = _read_bounded_json_file(marker_path, max_bytes=4096)
+        parsed = _parse_thaw_repair_marker(doc)
+        if (
+            parsed is not None
+            and parsed["state_filename"] == name
+            and parsed["state_dev"] == st.st_dev
+            and parsed["state_ino"] == st.st_ino
+        ):
+            return True
+    return False
 
 
 def _read_bounded_json_file(
@@ -725,6 +858,7 @@ class FrozenDeviceRecord:
     cgroup_dev: int | None = None
     cgroup_ino: int | None = None
     device_uuid: str | None = None
+    thaw_recovery_needed: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -739,6 +873,8 @@ class FrozenDeviceRecord:
             payload["cgroup_ino"] = self.cgroup_ino
         if self.device_uuid is not None:
             payload["device_uuid"] = self.device_uuid
+        if self.thaw_recovery_needed:
+            payload["thaw_recovery_needed"] = True
         return payload
 
     @classmethod
@@ -825,6 +961,9 @@ class FrozenDeviceRecord:
             if not isinstance(raw_uuid, str) or not _CANONICAL_UUID_RE.match(raw_uuid):
                 return None
             device_uuid = raw_uuid.lower()
+        raw_recovery = doc.get("thaw_recovery_needed", False)
+        if not isinstance(raw_recovery, bool):
+            return None
         return cls(
             device=device,
             method=method,
@@ -834,6 +973,7 @@ class FrozenDeviceRecord:
             cgroup_dev=cg_dev,
             cgroup_ino=cg_ino,
             device_uuid=device_uuid,
+            thaw_recovery_needed=raw_recovery,
         )
 
 
@@ -1438,6 +1578,7 @@ def _write_cgroup_freeze_value(
 MAX_FREEZE_STATE_BYTES = _MAX_FREEZE_STATE_BYTES
 MAX_FREEZE_JSON_DEPTH = _MAX_FREEZE_JSON_DEPTH
 THAW_INTENT_SUFFIX = _THAW_INTENT_SUFFIX
+THAW_REPAIR_SUFFIX = _THAW_REPAIR_SUFFIX
 THAW_INTENT_FALLBACK_DIRNAME = _THAW_INTENT_FALLBACK_DIRNAME
 MAX_LINUX_PID = _MAX_LINUX_PID
 MAX_STARTTIME_TICKS = _MAX_STARTTIME_TICKS
@@ -1491,9 +1632,15 @@ check_json_nesting_depth = _check_json_nesting_depth
 is_thawed_tombstone = _is_thawed_tombstone
 thaw_intent_filename = _thaw_intent_filename
 thaw_intent_paths = _thaw_intent_paths
+intent_basename_from_filename = _intent_basename_from_filename
+thaw_repair_marker_filename = _thaw_repair_marker_filename
+thaw_repair_marker_paths = _thaw_repair_marker_paths
 hash_freeze_record_bytes = _hash_freeze_record_bytes
+freeze_record_fingerprint = _freeze_record_fingerprint
 read_regular_file_bytes_bounded = _read_regular_file_bytes_bounded
 parse_thaw_intent = _parse_thaw_intent
+parse_thaw_repair_marker = _parse_thaw_repair_marker
+is_trusted_repaired_empty_record = _is_trusted_repaired_empty_record
 dir_advisory_lock = _dir_advisory_lock
 read_pidfd_pid = _read_pidfd_pid
 open_verified_pidfd = _open_verified_pidfd

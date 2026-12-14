@@ -53,6 +53,7 @@ from simbox.fabric.protocol import (
     DriverRegistry,
     SimboxDriver,
     SweepCapableDriver,
+    call_driver_stop_device,
     reconcile_boot_ownership,
     sanitize_detail,
     sanitize_json_data,
@@ -2246,7 +2247,7 @@ def _cleanup_booted_devices(
     warnings: list[str] = []
     for (node_id, dev_name), (driver, target_name) in booted_by_sweep.items():
         try:
-            stop_res = driver.stop_device(target_name)
+            stop_res = call_driver_stop_device(driver, target_name, allow_ambiguous_cli=False)
             if not stop_res.ok:
                 warnings.append(
                     sanitize_warning(f"Failed to stop {dev_name!r} on {node_id}: {stop_res.detail}")

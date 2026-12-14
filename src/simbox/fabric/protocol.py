@@ -2448,6 +2448,33 @@ def probe_driver_defensively(
             _release_driver_probe(driver_key)
 
 
+def call_driver_stop_device(
+    driver: Any,
+    target_id: str,
+    *,
+    dry_run: bool | None = None,
+    by_uuid: bool | None = None,
+    allow_ambiguous_cli: bool | None = None,
+) -> DriverActionResult:
+    """Invoke ``driver.stop_device``, forwarding optional selector/safety kwargs when declared."""
+    stop_fn = driver.stop_device
+    kwargs: dict[str, Any] = {}
+    if dry_run is not None:
+        kwargs["dry_run"] = dry_run
+    try:
+        sig = inspect.signature(stop_fn)
+    except (TypeError, ValueError):
+        sig = None
+    if sig is not None:
+        params = sig.parameters
+        if by_uuid is not None and "by_uuid" in params:
+            kwargs["by_uuid"] = by_uuid
+        if allow_ambiguous_cli is not None and "allow_ambiguous_cli" in params:
+            kwargs["allow_ambiguous_cli"] = allow_ambiguous_cli
+    res: DriverActionResult = stop_fn(target_id, **kwargs)
+    return res
+
+
 __all__ = [
     "DEFAULT_PROBE_MAX_WORKERS",
     "DYNAMIC_TYPE_TO_SIMCTL",
@@ -2466,6 +2493,7 @@ __all__ = [
     "SimboxDriver",
     "StateCapableDriver",
     "SweepCapableDriver",
+    "call_driver_stop_device",
     "capture_app_preferences_defaults",
     "copy_contained_regular_files",
     "decode_plist_defaults",

@@ -1,0 +1,158 @@
+"""Check release selection when three simulator UUIDs share a stored alias."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from simbox.core.fs import atomic_write_json
+from simbox.fabric.models import BackendKind, DriverActionResult, HardwareProvenance
+from simbox.fabric.warm_pool import (
+    WarmPoolSlot,
+    WarmPoolSnapshot,
+    canonical_slot_id,
+    get_warm_pool_status,
+    release_warm_slot,
+    warm_pool_state_path,
+)
+from simbox.paths import SimboxPaths
+
+BACKEND = BackendKind.MAC_NATIVE
+LIVE = "22222222-aaaa-4bbb-8ccc-222222222222"
+FIRST = "33333333-aaaa-4bbb-8ccc-333333333333"
+SECOND = "f1111111-aaaa-4bbb-8ccc-111111111111"
+
+
+class RecordingDriver:
+    backend = BACKEND
+    provenance = HardwareProvenance.APPLE_HARDWARE
+    node_id = "trial-mac"
+
+    def __init__(self) -> None:
+        self.stops: list[str] = []
+
+    def list_devices(self) -> list[dict[str, str]]:
+        # Only Bob's simulator still has the shared display name.
+        return [
+            {"udid": uid, "name": name, "state": "Booted"}
+            for uid, name in [(LIVE, "phone"), (FIRST, "phone-old"), (SECOND, "phone-older")]
+        ]
+
+    def stop_device(self, device_name: str, *, dry_run: bool = False) -> DriverActionResult:
+        self.stops.append(device_name)
+        assert not dry_run
+        return DriverActionResult(
+            ok=True, backend=BACKEND, node_id=self.node_id, action="stop-device", device=device_name
+        )
+
+
+def pending(uid: str, owner: str) -> WarmPoolSlot:
+    return WarmPoolSlot(
+        slot_id=canonical_slot_id(BACKEND, uid),
+        device_name=uid,
+        backend=BACKEND,
+        state="warm",
+        aliases=(uid, "phone"),
+        cooling_pending=True,
+        last_released_owner=owner,
+        last_released_lease_id=f"wpl-{uid}",
+        last_released_uuid=uid,
+    )
+
+
+@pytest.mark.parametrize("reverse", [False, True], ids=["live-first", "live-last"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "unique",
+        "ambiguous",
+        "exact-id",
+        "force-id",
+        "force",
+        "force-ambiguous",
+        "no-cool",
+        "wrong-owner",
+    ],
+)
+def test_pending_retry_with_foreign_live_lease(tmp_path: Path, case: str, reverse: bool) -> None:
+    paths = SimboxPaths(home=tmp_path / "simbox")
+    live = WarmPoolSlot(
+        slot_id=canonical_slot_id(BACKEND, "phone"),
+        device_name="phone",
+        backend=BACKEND,
+        state="leased",
+        aliases=("phone", LIVE),
+        lease_owner="bob",
+        lease_id="wpl-bob-live",
+        lease_expires_at="2099-01-01T00:00:00Z",
+    )
+    both_owned = case in {"ambiguous", "exact-id", "force-id", "force-ambiguous"}
+    first = pending(FIRST, "alice" if both_owned else "carol")
+    second = pending(SECOND, "alice")
+    rows = (live, first, second)
+    state = warm_pool_state_path(paths)
+    state.parent.mkdir(parents=True, mode=0o700)
+    snapshot = WarmPoolSnapshot(slots=rows[::-1] if reverse else rows)
+    atomic_write_json(state, snapshot.to_dict(), mode=0o600)
+    before = state.read_bytes()
+
+    driver = RecordingDriver()
+    force = case in {"force", "force-ambiguous"}
+    result = release_warm_slot(
+        paths,
+        device_name="phone",
+        backend=BACKEND,
+        driver=driver,
+        owner="dana" if case == "wrong-owner" else "alice",
+        lease_id=second.last_released_lease_id if case in {"exact-id", "force-id"} else None,
+        force=force or case == "force-id",
+        cool_after=case != "no-cool",
+        allow_stop=True,
+    )
+
+    if case in {"ambiguous", "no-cool", "wrong-owner"}:
+        assert driver.stops == []
+        assert state.read_bytes() == before
+        assert not result.ok
+        if case == "ambiguous":
+            assert result.transition == "identity_unresolved"
+            assert result.data["ambiguous_pending"] is True
+            assert sorted(result.data["matching_slot_ids"]) == sorted(
+                [first.slot_id, second.slot_id]
+            )
+        else:
+            assert result.transition == "owner_mismatch"
+        return
+
+    target = live if force else second
+    assert driver.stops == [LIVE if force else SECOND]
+    assert result.ok, result.detail
+    assert result.slot_id == target.slot_id
+    assert result.data["released"] is force
+    assert result.data["cool_result"]["slot_id"] == target.slot_id
+    after = get_warm_pool_status(paths)
+    assert len(after.slots) == len(rows)
+    for row in rows:
+        saved = after.get_slot_by_id(row.slot_id)
+        if row == target:
+            assert saved is not None and saved.state == "cold"
+            assert not saved.cooling_pending
+            assert saved.lease_id is None and saved.lease_owner is None
+        else:
+            assert saved == row
+
+
+def test_cooling_by_live_display_name_dispatches_uuid(tmp_path: Path) -> None:
+    from simbox.fabric.warm_pool import cool_pool_device
+
+    driver = RecordingDriver()
+    result = cool_pool_device(
+        SimboxPaths(home=tmp_path),
+        backend=BACKEND,
+        device_name="phone",
+        driver=driver,
+        allow_stop=True,
+    )
+    assert result.ok, result.detail
+    assert driver.stops == [LIVE]

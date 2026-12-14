@@ -805,7 +805,10 @@ def format_frozen_devices(records: Sequence[FrozenDeviceRecord]) -> str:
         "-" * 72,
     ]
     for rec in records:
-        lines.append(f"{rec.device:<20} {rec.method:<12} {len(rec.pids):<6} {rec.frozen_at}")
+        suffix = " [thaw recovery needed]" if rec.thaw_recovery_needed else ""
+        lines.append(
+            f"{rec.device:<20} {rec.method:<12} {len(rec.pids):<6} {rec.frozen_at}{suffix}"
+        )
     return "\n".join(lines)
 
 

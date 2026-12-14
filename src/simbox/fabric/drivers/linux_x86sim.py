@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import inspect
 import os
 import platform
@@ -9,7 +10,7 @@ import re
 import subprocess
 import sys
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -67,7 +68,7 @@ from simbox.native import (
 )
 from simbox.paths import SimboxPaths
 from simbox.turbo.client import NativeTurboClient
-from simbox.turbo.freeze import FrozenDeviceRecord
+from simbox.turbo.freeze import FrozenDeviceRecord, dir_advisory_lock
 
 LINUX_X86SIM_SUPPORTED_PLATFORMS: tuple[str, ...] = (
     "ios",
@@ -803,7 +804,8 @@ class LinuxX86SimDriver:
         created_result: Any = None
         try:
             client = self._get_client()
-            existing = next((d for d in client.list_devices() if d.name == spec.name), None)
+            inventory = list(client.list_devices())
+            existing = next((d for d in inventory if d.name == spec.name), None)
             if existing is not None:
                 prior_state = _normalize_x86sim_state(
                     existing.state, frozen=self._is_device_frozen(spec.name)
@@ -1009,7 +1011,17 @@ class LinuxX86SimDriver:
                         },
                     )
 
-            created = client.create_device(spec.name, spec.preset)
+            created, collision_res = self._create_device_locked(
+                client=client,
+                device_name=spec.name,
+                preset=spec.preset,
+                action="ensure-device",
+                prior_state="absent",
+                started=started,
+                boot_transition=None,
+            )
+            if collision_res is not None:
+                return collision_res
             created_here = True
             created_result = sanitize_json_data(created)
             created_data: dict[str, Any] = {
@@ -1119,6 +1131,72 @@ class LinuxX86SimDriver:
                 duration_ms=self._duration_ms(started),
                 data=err_data,
             )
+
+    @contextlib.contextmanager
+    def _device_mutation_lock(self) -> Iterator[None]:
+        """Serialize simbox-managed x86sim create/stop mutations under a per-home lock."""
+        lock_dir = self.paths.native_freeze_dir.parent
+        with dir_advisory_lock(lock_dir, ".x86sim-devices.lock"):
+            yield
+
+    def _create_device_locked(
+        self,
+        *,
+        client: Any,
+        device_name: str,
+        preset: str,
+        action: str,
+        prior_state: str,
+        started: float,
+        boot_transition: dict[str, Any] | None,
+    ) -> tuple[Any, DriverActionResult | None]:
+        """Create a simulator under the device lock, rejecting UUID-shadowing display names."""
+        target_uuid = _extract_x86sim_uuid(device_name)
+        with self._device_mutation_lock():
+            if target_uuid is not None:
+                locked_inventory = list(client.list_devices())
+                uuid_collision = next(
+                    (
+                        d
+                        for d in locked_inventory
+                        if _device_uuid(d) == target_uuid and d.name != device_name
+                    ),
+                    None,
+                )
+                if uuid_collision is not None:
+                    if boot_transition is not None:
+                        boot_transition["did_transition"] = False
+                    collision_data: dict[str, Any] = {
+                        "conflict": True,
+                        "conflict_field": "device_name",
+                        "colliding_uuid": target_uuid,
+                        "lifecycle_transition": "noop",
+                        "prior_state": prior_state,
+                    }
+                    if action == "ensure-device":
+                        collision_data["created"] = False
+                        collision_data["state"] = prior_state
+                    else:
+                        collision_data["action"] = "booted"
+                        collision_data["partial_boot"] = False
+                    return (
+                        None,
+                        DriverActionResult(
+                            ok=False,
+                            backend=self.backend,
+                            node_id=self._node_id,
+                            action=action,
+                            device=device_name,
+                            detail=(
+                                f"Refusing to create x86sim device {device_name!r}: another "
+                                f"simulator ({uuid_collision.name!r}) already has UUID "
+                                f"{target_uuid}."
+                            ),
+                            duration_ms=self._duration_ms(started),
+                            data=collision_data,
+                        ),
+                    )
+            return client.create_device(device_name, preset), None
 
     def _is_device_frozen(self, device_name: str) -> bool:
         if self._turbo_client_override is not None:
@@ -1477,6 +1555,7 @@ class LinuxX86SimDriver:
         prior_state = "unknown"
         created_here = False
         did_transition = False
+        by_name_rec: FrozenDeviceRecord | None = None
         verified_boot_uuid: str | None = None
         thaw_fallback_payload: Any = None
         try:
@@ -1659,6 +1738,15 @@ class LinuxX86SimDriver:
                         }
                         if verified_boot_uuid is not None:
                             thawed_data["udid"] = verified_boot_uuid
+                        else:
+                            # F2: Unbound legacy thaw cannot prove which simulator resumed;
+                            # keep transition metadata and return payload aligned so topology
+                            # rollback will never stop an unrelated simulator holding clean_name.
+                            did_transition = False
+                            boot_transition["did_transition"] = False
+                            boot_transition["rollback_unauthorized"] = True
+                            boot_transition.pop("udid", None)
+                            thawed_data["rollback_unauthorized"] = True
                         return DriverActionResult(
                             ok=True,
                             backend=self.backend,
@@ -1740,45 +1828,19 @@ class LinuxX86SimDriver:
             )
             boot_transition["prior_state"] = prior_state
             if by_name_rec is not None and expected_post_thaw_uuid is not None:
-                refreshed_uuid = _device_uuid(existing) if existing is not None else None
-                renamed_expected = existing is None and any(
-                    _device_uuid(d) == expected_post_thaw_uuid for d in devices
+                fallback_mismatch = self._check_post_thaw_fallback_identity(
+                    clean_name=clean_name,
+                    existing=existing,
+                    expected_post_thaw_uuid=expected_post_thaw_uuid,
+                    prior_state=prior_state,
+                    thaw_fallback_payload=thaw_fallback_payload,
+                    started=started,
+                    boot_transition=boot_transition,
                 )
-                if (
-                    existing is not None and refreshed_uuid != expected_post_thaw_uuid
-                ) or renamed_expected:
+                if fallback_mismatch is not None:
                     did_transition = False
-                    boot_transition["did_transition"] = False
                     verified_boot_uuid = None
-                    boot_transition.pop("udid", None)
-                    mismatch_data: dict[str, Any] = {
-                        "action": "thawed",
-                        "lifecycle_transition": "identity_mismatch",
-                        "prior_state": prior_state,
-                        "partial_boot": False,
-                        "identity_mismatch": True,
-                        "expected_uuid": expected_post_thaw_uuid,
-                        "actual_uuid": refreshed_uuid,
-                        "thaw_fallback": True,
-                    }
-                    if thaw_fallback_payload is not None:
-                        mismatch_data["thaw"] = thaw_fallback_payload
-                    if existing is not None:
-                        mismatch_data["device"] = sanitize_json_data(existing.to_dict())
-                    return DriverActionResult(
-                        ok=False,
-                        backend=self.backend,
-                        node_id=self._node_id,
-                        action="boot-device",
-                        device=clean_name,
-                        detail=(
-                            f"Refusing post-thaw fallback boot for x86sim device {clean_name!r}: "
-                            f"refreshed inventory resolved to UUID {refreshed_uuid!r} "
-                            f"(expected {expected_post_thaw_uuid!r})"
-                        ),
-                        duration_ms=self._duration_ms(started),
-                        data=mismatch_data,
-                    )
+                    return fallback_mismatch
 
             if existing is not None and prior_state == "running" and not existing.hung:
                 boot_transition["did_transition"] = False
@@ -1830,8 +1892,23 @@ class LinuxX86SimDriver:
                     },
                 )
 
+            expected_start_uuid = (
+                expected_post_thaw_uuid
+                if (by_name_rec is not None and expected_post_thaw_uuid is not None)
+                else (_device_uuid(existing) if existing is not None else None)
+            )
             if existing is None and clean_preset is not None:
-                client.create_device(clean_name, clean_preset)
+                _, collision_res = self._create_device_locked(
+                    client=client,
+                    device_name=clean_name,
+                    preset=clean_preset,
+                    action="boot-device",
+                    prior_state=prior_state,
+                    started=started,
+                    boot_transition=boot_transition,
+                )
+                if collision_res is not None:
+                    return collision_res
                 created_here = True
                 did_transition = True
                 boot_transition["did_transition"] = True
@@ -1839,10 +1916,39 @@ class LinuxX86SimDriver:
             if prior_state in {"stopped", "absent", "frozen", "paused"}:
                 did_transition = True
                 boot_transition["did_transition"] = True
+                if expected_start_uuid is not None:
+                    verified_boot_uuid = expected_start_uuid
+                    boot_transition["udid"] = expected_start_uuid
+                elif by_name_rec is not None and existing is None:
+                    # F1b: Zero-resume fallback with no existing device and no verified UUID
+                    # must not authorize name-only rollback on error/interrupt/not-ready.
+                    boot_transition["rollback_unauthorized"] = True
             boot_res = client.start_device(clean_name)
             ready = _normalize_x86sim_state(boot_res.state) == "running" and bool(
                 boot_res.reached_home
             )
+            if (
+                ready
+                and prior_state != "running"
+                and (expected_start_uuid is not None or created_here)
+            ):
+                post_start_uuid, mismatch_res = self._verify_post_start_identity(
+                    client=client,
+                    clean_name=clean_name,
+                    expected_start_uuid=expected_start_uuid,
+                    prior_state=prior_state,
+                    boot_res=boot_res,
+                    thaw_fallback_payload=thaw_fallback_payload,
+                    started=started,
+                    boot_transition=boot_transition,
+                )
+                if mismatch_res is not None:
+                    did_transition = False
+                    verified_boot_uuid = None
+                    return mismatch_res
+                if post_start_uuid is not None:
+                    verified_boot_uuid = post_start_uuid
+                    boot_transition["udid"] = verified_boot_uuid
             if prior_state == "running":
                 transition = "already_running"
                 partial_boot = False
@@ -1853,11 +1959,26 @@ class LinuxX86SimDriver:
                 partial_boot = False
                 ok = True
                 boot_transition["did_transition"] = True
+                if verified_boot_uuid is not None:
+                    boot_transition["udid"] = verified_boot_uuid
             elif did_transition or created_here:
-                transition = "partial_boot"
-                partial_boot = True
-                ok = False
-                boot_transition["did_transition"] = True
+                if (
+                    boot_transition.get("rollback_unauthorized") is True
+                    and verified_boot_uuid is None
+                ):
+                    transition = "identity_unverified"
+                    partial_boot = False
+                    ok = False
+                    did_transition = False
+                    boot_transition["did_transition"] = False
+                    boot_transition.pop("udid", None)
+                else:
+                    transition = "partial_boot"
+                    partial_boot = True
+                    ok = False
+                    boot_transition["did_transition"] = True
+                    if verified_boot_uuid is not None:
+                        boot_transition["udid"] = verified_boot_uuid
             else:
                 transition = "noop"
                 partial_boot = False
@@ -1871,6 +1992,11 @@ class LinuxX86SimDriver:
                 "partial_boot": partial_boot,
                 "boot": sanitize_json_data(boot_res.to_dict()),
             }
+            if verified_boot_uuid is not None and (ok or partial_boot):
+                boot_data["udid"] = verified_boot_uuid
+                boot_data["device_uuid"] = verified_boot_uuid
+            if boot_transition.get("rollback_unauthorized") is True and not verified_boot_uuid:
+                boot_data["rollback_unauthorized"] = True
             if thaw_fallback_payload is not None:
                 boot_data["thaw_fallback"] = True
                 boot_data["thaw"] = thaw_fallback_payload
@@ -1899,56 +2025,223 @@ class LinuxX86SimDriver:
                 data=boot_data,
             )
         except (SimboxError, OSError) as exc:
-            if prior_state == "running":
-                err_transition = "already_running"
+            return self._build_boot_error_result(
+                exc=exc,
+                clean_name=clean_name,
+                prior_state=prior_state,
+                did_transition=did_transition,
+                created_here=created_here,
+                by_name_rec=by_name_rec,
+                verified_boot_uuid=verified_boot_uuid,
+                started=started,
+                boot_transition=boot_transition,
+            )
+        except BaseException:
+            boot_transition["prior_state"] = prior_state
+            if boot_transition.get("rollback_unauthorized") is True and verified_boot_uuid is None:
+                boot_transition["did_transition"] = False
+                boot_transition.pop("udid", None)
+            else:
+                boot_transition["did_transition"] = (
+                    False if prior_state == "running" else bool(did_transition or created_here)
+                )
+                if verified_boot_uuid is not None and boot_transition["did_transition"]:
+                    boot_transition["udid"] = verified_boot_uuid
+                else:
+                    boot_transition.pop("udid", None)
+            raise
+
+    def _check_post_thaw_fallback_identity(
+        self,
+        *,
+        clean_name: str,
+        existing: Any,
+        expected_post_thaw_uuid: str,
+        prior_state: str,
+        thaw_fallback_payload: Any,
+        started: float,
+        boot_transition: dict[str, Any],
+    ) -> DriverActionResult | None:
+        """Refuse zero-resume fallback when the expected UUID is absent or replaced."""
+        refreshed_uuid = _device_uuid(existing) if existing is not None else None
+        if existing is not None and refreshed_uuid == expected_post_thaw_uuid:
+            return None
+        boot_transition["did_transition"] = False
+        boot_transition["rollback_unauthorized"] = True
+        boot_transition.pop("udid", None)
+        mismatch_data: dict[str, Any] = {
+            "action": "thawed",
+            "lifecycle_transition": "identity_mismatch",
+            "prior_state": prior_state,
+            "partial_boot": False,
+            "identity_mismatch": True,
+            "rollback_unauthorized": True,
+            "expected_uuid": expected_post_thaw_uuid,
+            "actual_uuid": refreshed_uuid,
+            "thaw_fallback": True,
+        }
+        if thaw_fallback_payload is not None:
+            mismatch_data["thaw"] = thaw_fallback_payload
+        if existing is not None:
+            mismatch_data["device"] = sanitize_json_data(existing.to_dict())
+        return DriverActionResult(
+            ok=False,
+            backend=self.backend,
+            node_id=self._node_id,
+            action="boot-device",
+            device=clean_name,
+            detail=(
+                f"Refusing post-thaw fallback boot for x86sim device {clean_name!r}: "
+                f"refreshed inventory resolved to UUID {refreshed_uuid!r} "
+                f"(expected {expected_post_thaw_uuid!r})"
+            ),
+            duration_ms=self._duration_ms(started),
+            data=mismatch_data,
+        )
+
+    def _build_boot_error_result(
+        self,
+        *,
+        exc: Exception,
+        clean_name: str,
+        prior_state: str,
+        did_transition: bool,
+        created_here: bool,
+        by_name_rec: FrozenDeviceRecord | None,
+        verified_boot_uuid: str | None,
+        started: float,
+        boot_transition: dict[str, Any],
+    ) -> DriverActionResult:
+        """Build a consistent error result and transition record for a failed ``boot_device``."""
+        del by_name_rec
+        if prior_state == "running":
+            err_transition = "already_running"
+            partial_boot = False
+            boot_transition["did_transition"] = False
+        elif did_transition or created_here:
+            if boot_transition.get("rollback_unauthorized") is True and verified_boot_uuid is None:
+                err_transition = "identity_unverified"
                 partial_boot = False
                 boot_transition["did_transition"] = False
-            elif did_transition or created_here:
+            else:
                 err_transition = "partial_boot"
                 partial_boot = True
                 boot_transition["did_transition"] = True
-            else:
-                err_transition = "noop"
-                partial_boot = False
-                boot_transition["did_transition"] = False
-            boot_transition["prior_state"] = prior_state
-            err_data: dict[str, Any] = {
-                "error_type": type(exc).__name__,
-                "lifecycle_transition": err_transition,
-                "prior_state": prior_state,
-                "partial_boot": partial_boot,
-            }
-            if partial_boot and verified_boot_uuid is not None:
-                boot_transition["udid"] = verified_boot_uuid
-                err_data["udid"] = verified_boot_uuid
-                err_data["device_uuid"] = verified_boot_uuid
-            else:
-                boot_transition.pop("udid", None)
-            return DriverActionResult(
+        else:
+            err_transition = "noop"
+            partial_boot = False
+            boot_transition["did_transition"] = False
+        boot_transition["prior_state"] = prior_state
+        err_data: dict[str, Any] = {
+            "error_type": type(exc).__name__,
+            "lifecycle_transition": err_transition,
+            "prior_state": prior_state,
+            "partial_boot": partial_boot,
+        }
+        if partial_boot and verified_boot_uuid is not None:
+            boot_transition["udid"] = verified_boot_uuid
+            err_data["udid"] = verified_boot_uuid
+            err_data["device_uuid"] = verified_boot_uuid
+        else:
+            boot_transition.pop("udid", None)
+            if boot_transition.get("rollback_unauthorized") is True:
+                err_data["rollback_unauthorized"] = True
+        return DriverActionResult(
+            ok=False,
+            backend=self.backend,
+            node_id=self._node_id,
+            action="boot-device",
+            device=clean_name,
+            detail=sanitize_detail(str(exc)),
+            duration_ms=self._duration_ms(started),
+            data=err_data,
+        )
+
+    def _verify_post_start_identity(
+        self,
+        *,
+        client: Any,
+        clean_name: str,
+        expected_start_uuid: str | None,
+        prior_state: str,
+        boot_res: Any,
+        thaw_fallback_payload: Any,
+        started: float,
+        boot_transition: dict[str, Any],
+    ) -> tuple[str | None, DriverActionResult | None]:
+        """Confirm post-start inventory agrees with ``expected_start_uuid`` and extract UUID."""
+        post_devices = list(client.list_devices())
+        post_by_name = next((d for d in post_devices if d.name == clean_name), None)
+        post_name_uuid = _device_uuid(post_by_name) if post_by_name is not None else None
+        if expected_start_uuid is None:
+            return post_name_uuid, None
+        expected_matches = [d for d in post_devices if _device_uuid(d) == expected_start_uuid]
+        expected_running = any(
+            _normalize_x86sim_state(d.state) == "running" for d in expected_matches
+        )
+        if expected_matches and (post_name_uuid == expected_start_uuid or expected_running):
+            return expected_start_uuid, None
+        boot_transition["did_transition"] = False
+        boot_transition["rollback_unauthorized"] = True
+        boot_transition.pop("udid", None)
+        mismatch_data: dict[str, Any] = {
+            "action": "booted",
+            "lifecycle_transition": "identity_mismatch",
+            "prior_state": prior_state,
+            "partial_boot": False,
+            "identity_mismatch": True,
+            "rollback_unauthorized": True,
+            "expected_uuid": expected_start_uuid,
+            "actual_uuid": post_name_uuid,
+            "boot": sanitize_json_data(boot_res.to_dict()),
+        }
+        if thaw_fallback_payload is not None:
+            mismatch_data["thaw_fallback"] = True
+            mismatch_data["thaw"] = thaw_fallback_payload
+        if post_by_name is not None:
+            mismatch_data["device"] = sanitize_json_data(post_by_name.to_dict())
+        return (
+            None,
+            DriverActionResult(
                 ok=False,
                 backend=self.backend,
                 node_id=self._node_id,
                 action="boot-device",
                 device=clean_name,
-                detail=sanitize_detail(str(exc)),
+                detail=(
+                    f"Started x86sim device {clean_name!r}, but post-start inventory resolved "
+                    f"to UUID {post_name_uuid!r} (expected {expected_start_uuid!r})"
+                ),
                 duration_ms=self._duration_ms(started),
-                data=err_data,
-            )
-        except BaseException:
-            boot_transition["prior_state"] = prior_state
-            boot_transition["did_transition"] = (
-                False if prior_state == "running" else bool(did_transition or created_here)
-            )
-            if verified_boot_uuid is not None and boot_transition["did_transition"]:
-                boot_transition["udid"] = verified_boot_uuid
-            else:
-                boot_transition.pop("udid", None)
-            raise
+                data=mismatch_data,
+            ),
+        )
 
-    def stop_device(self, device_name: str, *, dry_run: bool = False) -> DriverActionResult:
+    def stop_device(
+        self,
+        device_name: str,
+        *,
+        dry_run: bool = False,
+        by_uuid: bool | None = None,
+        allow_ambiguous_cli: bool = True,
+    ) -> DriverActionResult:
         clean_name = validate_driver_device_name(device_name)
         if not isinstance(dry_run, bool):
             raise FabricError(f"dry_run must be a bool, got {type(dry_run).__name__}")
+        if by_uuid is not None and not isinstance(by_uuid, bool):
+            raise FabricError(f"by_uuid must be a bool or None, got {type(by_uuid).__name__}")
+        if not isinstance(allow_ambiguous_cli, bool):
+            raise FabricError(
+                f"allow_ambiguous_cli must be a bool, got {type(allow_ambiguous_cli).__name__}"
+            )
+
+        parsed_uuid = _extract_x86sim_uuid(clean_name)
+        if by_uuid is True and parsed_uuid is None:
+            raise FabricError(
+                f"stop_device(..., by_uuid=True) requires a canonical UUID, got {clean_name!r}"
+            )
+        use_uuid = parsed_uuid is not None if by_uuid is None else by_uuid
+        target_uuid = parsed_uuid if use_uuid else None
 
         started = time.monotonic()
         if dry_run:
@@ -1964,63 +2257,216 @@ class LinuxX86SimDriver:
                     "dry_run": True,
                     "lifecycle_transition": "noop",
                     "prior_state": "unknown",
+                    "selector_mode": "uuid" if use_uuid else "name",
                 },
             )
 
-        target_uuid = _extract_x86sim_uuid(clean_name)
-        was_frozen = False if target_uuid is not None else self._is_device_frozen(clean_name)
+        was_frozen = False if use_uuid else self._is_device_frozen(clean_name)
         prior_state = "frozen" if was_frozen else "unknown"
         try:
             client = self._get_client()
             stop_target = clean_name
             resolved_device_name: str | None = None
+            resolved_uuid: str | None = target_uuid
             existing: Any = None
-            if target_uuid is not None:
-                inventory = list(client.list_devices())
-                matches = [d for d in inventory if _device_uuid(d) == target_uuid]
-                if len(matches) > 1:
-                    return DriverActionResult(
-                        ok=False,
-                        backend=self.backend,
-                        node_id=self._node_id,
-                        action="stop-device",
-                        device=clean_name,
-                        detail=(
-                            f"Refusing to stop x86sim device UUID {target_uuid}: "
-                            f"multiple devices matched ({len(matches)})."
-                        ),
-                        duration_ms=self._duration_ms(started),
-                        data={
-                            "lifecycle_transition": "noop",
-                            "prior_state": "unknown",
-                            "udid": target_uuid,
-                            "device_uuid": target_uuid,
-                        },
-                    )
-                if not matches:
-                    return DriverActionResult(
-                        ok=True,
-                        backend=self.backend,
-                        node_id=self._node_id,
-                        action="stop-device",
-                        device=clean_name,
-                        detail=f"x86sim device UUID {target_uuid} is not present in live inventory",
-                        duration_ms=self._duration_ms(started),
-                        data={
+            with self._device_mutation_lock():
+                if target_uuid is not None:
+                    inventory = list(client.list_devices())
+                    matches = [d for d in inventory if _device_uuid(d) == target_uuid]
+                    if len(matches) > 1:
+                        return DriverActionResult(
+                            ok=False,
+                            backend=self.backend,
+                            node_id=self._node_id,
+                            action="stop-device",
+                            device=clean_name,
+                            detail=(
+                                f"Refusing to stop x86sim device UUID {target_uuid}: "
+                                f"multiple devices matched ({len(matches)})."
+                            ),
+                            duration_ms=self._duration_ms(started),
+                            data={
+                                "lifecycle_transition": "noop",
+                                "prior_state": "unknown",
+                                "udid": target_uuid,
+                                "device_uuid": target_uuid,
+                                "selector_mode": "uuid",
+                            },
+                        )
+                    if not matches:
+                        return DriverActionResult(
+                            ok=True,
+                            backend=self.backend,
+                            node_id=self._node_id,
+                            action="stop-device",
+                            device=clean_name,
+                            detail=(
+                                f"x86sim device UUID {target_uuid} is not present in live inventory"
+                            ),
+                            duration_ms=self._duration_ms(started),
+                            data={
+                                "output": "",
+                                "lifecycle_transition": "already_stopped",
+                                "prior_state": "absent",
+                                "udid": target_uuid,
+                                "device_uuid": target_uuid,
+                                "selector_mode": "uuid",
+                            },
+                        )
+                    name_collisions = [
+                        d
+                        for d in inventory
+                        if _extract_x86sim_uuid(d.name) == target_uuid
+                        and _device_uuid(d) != target_uuid
+                    ]
+                    if name_collisions:
+                        return DriverActionResult(
+                            ok=False,
+                            backend=self.backend,
+                            node_id=self._node_id,
+                            action="stop-device",
+                            device=clean_name,
+                            detail=(
+                                f"Refusing to stop x86sim device UUID {target_uuid}: another "
+                                "simulator uses that UUID as its display name."
+                            ),
+                            duration_ms=self._duration_ms(started),
+                            data={
+                                "lifecycle_transition": "noop",
+                                "prior_state": "unknown",
+                                "udid": target_uuid,
+                                "device_uuid": target_uuid,
+                                "selector_mode": "uuid",
+                            },
+                        )
+                    existing = matches[0]
+                    resolved_device_name = validate_driver_device_name(existing.name)
+                    was_frozen = self._is_device_frozen(resolved_device_name)
+                    # Note: Upstream x86sim 0.12.6 CLI (`x86sim stop <arg>`) has no
+                    # identity-exclusive --udid flag and resolves display names before UDIDs.
+                    # Holding _device_mutation_lock() serializes simbox-managed create/stop
+                    # operations against collisions; out-of-band external renames remain an
+                    # upstream CLI boundary.
+                    stop_target = target_uuid
+                elif parsed_uuid is not None:
+                    # F3b: Explicit display-name stop (`by_uuid=False`) for a UUID-shaped name.
+                    # Require a unique live display-name match so `x86sim stop <arg>` can never
+                    # fall through to an unrelated simulator whose UUID equals clean_name.
+                    inventory = list(client.list_devices())
+                    name_matches = [d for d in inventory if d.name == clean_name]
+                    if len(name_matches) > 1:
+                        return DriverActionResult(
+                            ok=False,
+                            backend=self.backend,
+                            node_id=self._node_id,
+                            action="stop-device",
+                            device=clean_name,
+                            detail=(
+                                f"Refusing to stop x86sim device name {clean_name!r}: "
+                                f"multiple devices matched ({len(name_matches)})."
+                            ),
+                            duration_ms=self._duration_ms(started),
+                            data={
+                                "lifecycle_transition": "noop",
+                                "prior_state": "unknown",
+                                "selector_mode": "name",
+                            },
+                        )
+                    if not name_matches:
+                        return DriverActionResult(
+                            ok=True,
+                            backend=self.backend,
+                            node_id=self._node_id,
+                            action="stop-device",
+                            device=clean_name,
+                            detail=(
+                                f"x86sim device name {clean_name!r} is not present in live "
+                                "inventory"
+                            ),
+                            duration_ms=self._duration_ms(started),
+                            data={
+                                "output": "",
+                                "lifecycle_transition": "already_stopped",
+                                "prior_state": "absent",
+                                "selector_mode": "name",
+                            },
+                        )
+                    existing = name_matches[0]
+                    resolved_device_name = clean_name
+                    resolved_uuid = _device_uuid(existing)
+                else:
+                    try:
+                        plain_inventory = list(client.list_devices())
+                        existing = next((d for d in plain_inventory if d.name == clean_name), None)
+                    except (SimboxError, OSError):
+                        plain_inventory = None
+                        existing = None
+                    if not allow_ambiguous_cli and plain_inventory is not None and existing is None:
+                        return DriverActionResult(
+                            ok=True,
+                            backend=self.backend,
+                            node_id=self._node_id,
+                            action="stop-device",
+                            device=clean_name,
+                            detail=(
+                                f"x86sim device {clean_name!r} is not present in live inventory"
+                            ),
+                            duration_ms=self._duration_ms(started),
+                            data={
+                                "output": "",
+                                "lifecycle_transition": "already_stopped",
+                                "prior_state": "absent",
+                                "selector_mode": "name",
+                                "dispatched": False,
+                            },
+                        )
+                if existing is not None:
+                    prior_state = _normalize_x86sim_state(existing.state, frozen=was_frozen)
+                    if prior_state == "stopped":
+                        stopped_data: dict[str, Any] = {
                             "output": "",
                             "lifecycle_transition": "already_stopped",
-                            "prior_state": "absent",
-                            "udid": target_uuid,
-                            "device_uuid": target_uuid,
-                        },
-                    )
-                name_collisions = [
-                    d
-                    for d in inventory
-                    if _extract_x86sim_uuid(d.name) == target_uuid
-                    and _device_uuid(d) != target_uuid
-                ]
-                if name_collisions:
+                            "prior_state": "stopped",
+                            "selector_mode": "uuid" if use_uuid else "name",
+                        }
+                        if resolved_uuid is not None:
+                            stopped_data["udid"] = resolved_uuid
+                            stopped_data["device_uuid"] = resolved_uuid
+                            if resolved_device_name is not None:
+                                stopped_data["resolved_device"] = resolved_device_name
+                        return DriverActionResult(
+                            ok=True,
+                            backend=self.backend,
+                            node_id=self._node_id,
+                            action="stop-device",
+                            device=clean_name,
+                            detail=f"x86sim device {clean_name!r} is already stopped",
+                            duration_ms=self._duration_ms(started),
+                            data=stopped_data,
+                        )
+
+                exclusive_stop_fn = (
+                    getattr(client, "stop_device_by_uuid", None)
+                    if getattr(client, "supports_exclusive_uuid_stop", False) is True
+                    else None
+                )
+                if use_uuid and callable(exclusive_stop_fn):
+                    output = exclusive_stop_fn(stop_target)
+                elif not allow_ambiguous_cli:
+                    refuse_data: dict[str, Any] = {
+                        "output": "",
+                        "lifecycle_transition": "noop",
+                        "prior_state": prior_state,
+                        "selector_mode": "uuid" if use_uuid else "name",
+                        "ambiguous_cli_selector": True,
+                        "dispatched": False,
+                        "manual_recovery_required": True,
+                    }
+                    if resolved_uuid is not None:
+                        refuse_data["udid"] = resolved_uuid
+                        refuse_data["device_uuid"] = resolved_uuid
+                        if resolved_device_name is not None:
+                            refuse_data["resolved_device"] = resolved_device_name
                     return DriverActionResult(
                         ok=False,
                         backend=self.backend,
@@ -2028,64 +2474,26 @@ class LinuxX86SimDriver:
                         action="stop-device",
                         device=clean_name,
                         detail=(
-                            f"Refusing to stop x86sim device UUID {target_uuid}: another "
-                            "simulator uses that UUID as its display name."
+                            f"Refusing unattended automatic stop for x86sim device {clean_name!r}: "
+                            "upstream x86sim CLI resolves display names before UDIDs and cannot "
+                            "guarantee identity-exclusive stop under concurrent external renames; "
+                            "inspect 'simbox native list' and stop explicitly if still running."
                         ),
                         duration_ms=self._duration_ms(started),
-                        data={
-                            "lifecycle_transition": "noop",
-                            "prior_state": "unknown",
-                            "udid": target_uuid,
-                            "device_uuid": target_uuid,
-                        },
+                        data=refuse_data,
                     )
-                existing = matches[0]
-                resolved_device_name = validate_driver_device_name(existing.name)
-                was_frozen = self._is_device_frozen(resolved_device_name)
-                # Bind stop directly to the verified UUID (x86sim stop <UDID>), never to a
-                # mutable display name that another simulator could acquire concurrently.
-                stop_target = target_uuid
-            else:
-                try:
-                    existing = next(
-                        (d for d in client.list_devices() if d.name == clean_name), None
-                    )
-                except (SimboxError, OSError):
-                    existing = None
-            if existing is not None:
-                prior_state = _normalize_x86sim_state(existing.state, frozen=was_frozen)
-                if prior_state == "stopped":
-                    stopped_data: dict[str, Any] = {
-                        "output": "",
-                        "lifecycle_transition": "already_stopped",
-                        "prior_state": "stopped",
-                    }
-                    if target_uuid is not None:
-                        stopped_data["udid"] = target_uuid
-                        stopped_data["device_uuid"] = target_uuid
-                        if resolved_device_name is not None:
-                            stopped_data["resolved_device"] = resolved_device_name
-                    return DriverActionResult(
-                        ok=True,
-                        backend=self.backend,
-                        node_id=self._node_id,
-                        action="stop-device",
-                        device=clean_name,
-                        detail=f"x86sim device {clean_name!r} is already stopped",
-                        duration_ms=self._duration_ms(started),
-                        data=stopped_data,
-                    )
-
-            output = client.stop_device(stop_target)
+                else:
+                    output = client.stop_device(stop_target)
             clean_out = sanitize_detail(output)
             res_data: dict[str, Any] = {
                 "output": clean_out,
                 "lifecycle_transition": "stopped",
                 "prior_state": prior_state,
+                "selector_mode": "uuid" if use_uuid else "name",
             }
-            if target_uuid is not None:
-                res_data["udid"] = target_uuid
-                res_data["device_uuid"] = target_uuid
+            if resolved_uuid is not None:
+                res_data["udid"] = resolved_uuid
+                res_data["device_uuid"] = resolved_uuid
                 if resolved_device_name is not None:
                     res_data["resolved_device"] = resolved_device_name
             return DriverActionResult(

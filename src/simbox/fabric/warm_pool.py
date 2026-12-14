@@ -51,6 +51,7 @@ from simbox.fabric.models import (
 from simbox.fabric.protocol import (
     DriverRegistry,
     SimboxDriver,
+    call_driver_stop_device,
     sanitize_detail,
     sanitize_json_data,
     sanitize_single_line,
@@ -67,7 +68,11 @@ from simbox.turbo.freeze import (
     FrozenDeviceRecord,
     check_json_nesting_depth,
     dir_advisory_lock,
+    freeze_record_fingerprint,
     hash_freeze_record_bytes,
+    intent_basename_from_filename,
+    is_thawed_tombstone,
+    is_trusted_repaired_empty_record,
     parse_thaw_intent,
     thaw_intent_paths,
 )
@@ -763,12 +768,13 @@ class WarmPoolSlot:
                 "WarmPoolSlot.tracked_freeze_record_owners must be a mapping of basename -> uuid"
             )
         parsed_tracked_owners: list[tuple[str, str]] = []
-        for raw_base, raw_uid in sorted(raw_tracked_owners.items()):
+        for raw_base, raw_uid in raw_tracked_owners.items():
             if not isinstance(raw_base, str) or not isinstance(raw_uid, str):
                 raise FabricError(
                     "WarmPoolSlot.tracked_freeze_record_owners must map strings to strings"
                 )
             parsed_tracked_owners.append((raw_base, raw_uid.strip().lower()))
+        parsed_tracked_owners.sort(key=lambda pair: pair[0])
         return cls(
             slot_id=raw_slot_id,
             device_name=raw_device,
@@ -1981,6 +1987,8 @@ class _X86SimFreezeCheckResult:
     confirmed_name: str | None = None
     confirmed_basename: str | None = None
     tracked_basenames: tuple[str, ...] = ()
+    owned_basenames: tuple[str, ...] = ()
+    owner_uuid: str | None = None
 
 
 @contextlib.contextmanager
@@ -2005,8 +2013,8 @@ def _x86sim_freeze_lock(paths: SimboxPaths) -> Iterator[bool]:
 
 def _inspect_x86sim_freeze_file_with_digest(
     freeze_path: Path,
-) -> tuple[bool, bool, str | None, bool, str | None]:
-    """Return ``(exists, valid, verified_device_uuid, read_error, sha256)`` for a freeze file."""
+) -> tuple[bool, bool, str | None, bool, str | None, str | None, bool]:
+    """Return ``(exists, valid, verified_uuid, read_error, sha256, fingerprint, cleared)``."""
     open_flags = (
         os.O_RDONLY
         | getattr(os, "O_NOFOLLOW", 0)
@@ -2018,7 +2026,7 @@ def _inspect_x86sim_freeze_file_with_digest(
         fd = os.open(freeze_path, open_flags)
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
-            return True, False, None, False, None
+            return True, False, None, False, None, None, False
         chunks: list[bytes] = []
         total = 0
         max_bytes = _MAX_X86SIM_FREEZE_RECORD_BYTES
@@ -2030,43 +2038,49 @@ def _inspect_x86sim_freeze_file_with_digest(
             total += len(chunk)
     except OSError as exc:
         if exc.errno in {getattr(errno, "ELOOP", -1), errno.EISDIR}:
-            return True, False, None, False, None
+            return True, False, None, False, None, None, False
         if exc.errno not in {errno.ENOENT, errno.ENOTDIR}:
             try:
                 st_l = os.lstat(freeze_path)
                 if stat.S_ISLNK(st_l.st_mode) or not stat.S_ISREG(st_l.st_mode):
-                    return True, False, None, False, None
+                    return True, False, None, False, None, None, False
                 if stat.S_ISREG(st_l.st_mode):
-                    return True, False, None, True, None
+                    return True, False, None, True, None, None, False
             except OSError:
                 pass
-            return False, False, None, True, None
-        return False, False, None, False, None
+            return False, False, None, True, None, None, False
+        return False, False, None, False, None, None, False
     finally:
         if fd >= 0:
             with contextlib.suppress(OSError):
                 os.close(fd)
     if total > max_bytes:
-        return True, False, None, False, None
+        return True, False, None, False, None, None, False
     raw_bytes = b"".join(chunks)
+    if raw_bytes == b"" and is_trusted_repaired_empty_record(freeze_path.parent, freeze_path):
+        return False, False, None, False, None, None, True
     raw_sha256 = hash_freeze_record_bytes(raw_bytes)
     try:
         raw_text = raw_bytes.decode("utf-8")
         check_json_nesting_depth(raw_text)
         doc = strict_json_loads(raw_text)
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
-        return True, False, None, False, raw_sha256
+        return True, False, None, False, raw_sha256, None, False
     if not isinstance(doc, Mapping):
-        return True, False, None, False, raw_sha256
+        return True, False, None, False, raw_sha256, None, False
+    if is_thawed_tombstone(doc):
+        return False, False, None, False, None, None, True
     rec = FrozenDeviceRecord.from_dict(doc)
     if rec is None:
-        return True, False, None, False, raw_sha256
-    return True, True, rec.device_uuid, False, raw_sha256
+        return True, False, None, False, raw_sha256, None, False
+    return True, True, rec.device_uuid, False, raw_sha256, freeze_record_fingerprint(rec), False
 
 
 def _inspect_x86sim_freeze_file(freeze_path: Path) -> tuple[bool, bool, str | None, bool]:
     """Return ``(exists, valid, verified_device_uuid, read_error)`` for a freeze JSON file."""
-    exists, valid, rec_uuid, read_error, _sha = _inspect_x86sim_freeze_file_with_digest(freeze_path)
+    exists, valid, rec_uuid, read_error, _sha, _fp, _cleared = (
+        _inspect_x86sim_freeze_file_with_digest(freeze_path)
+    )
     return exists, valid, rec_uuid, read_error
 
 
@@ -2225,26 +2239,60 @@ def _build_x86sim_freeze_index(paths: SimboxPaths) -> _X86SimFreezeIndex:
     verified_uuid_all_basenames_lists: dict[str, list[str]] = {}
     tainted_uuid_basenames_lists: dict[str, list[str]] = {}
     tainted_by_filename: dict[str, set[str]] = {}
+    tainted_fingerprints: dict[str, set[str]] = {}
     uuids_by_file_digest: dict[tuple[str, str], set[str]] = {}
-    parsed_json_records: list[tuple[str, str, bool, bool, str | None, bool, str | None]] = []
+    intent_uuids_by_filename: dict[str, set[str]] = {}
+    unreadable_intent_basenames: set[str] = set()
+    has_unscoped_intent_error = False
+    parsed_json_records: list[
+        tuple[str, str, bool, bool, str | None, bool, str | None, str | None, bool]
+    ] = []
     scan_incomplete = False
     sig_items: list[tuple[str, int, int, int, int, int]] = []
     sig_valid = True
 
     def _record_intent(entry_path: Path) -> None:
-        nonlocal scan_incomplete
+        nonlocal scan_incomplete, has_unscoped_intent_error
         parsed, had_err = _read_x86sim_thaw_intent_file(entry_path)
         if had_err:
             scan_incomplete = True
+            mapped = intent_basename_from_filename(entry_path.name)
+            if mapped is not None:
+                unreadable_intent_basenames.add(mapped)
+            else:
+                has_unscoped_intent_error = True
             return
         if parsed is None:
             return
         fname = str(parsed["state_filename"])
         digest = str(parsed["record_sha256"])
         tainted_by_filename.setdefault(fname, set()).add(digest)
+        fname_uuids = intent_uuids_by_filename.setdefault(fname, set())
         intent_uuid = parsed.get("device_uuid")
         if isinstance(intent_uuid, str):
+            fname_uuids.add(intent_uuid)
             uuids_by_file_digest.setdefault((fname, digest), set()).add(intent_uuid)
+        rec_fp = parsed.get("record_fingerprint")
+        if isinstance(rec_fp, str):
+            fp_uuids = tainted_fingerprints.setdefault(rec_fp, set())
+            if isinstance(intent_uuid, str):
+                fp_uuids.add(intent_uuid)
+
+    def _append_stat_sig(entry: Any, key_name: str) -> None:
+        nonlocal sig_valid
+        if not sig_valid:
+            return
+        stat_fn = getattr(entry, "stat", None)
+        if not callable(stat_fn):
+            sig_valid = False
+            return
+        try:
+            st = stat_fn(follow_symlinks=False)
+            sig_items.append(
+                (key_name, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+            )
+        except OSError:
+            sig_valid = False
 
     try:
         with os.scandir(paths.native_freeze_dir) as entries:
@@ -2255,25 +2303,8 @@ def _build_x86sim_freeze_index(paths: SimboxPaths) -> _X86SimFreezeIndex:
                     scan_incomplete = True
                     sig_valid = False
                     break
-                if sig_valid and entry.name != _X86SIM_FREEZE_LOCK_NAME:
-                    stat_fn = getattr(entry, "stat", None)
-                    if callable(stat_fn):
-                        try:
-                            st = stat_fn(follow_symlinks=False)
-                            sig_items.append(
-                                (
-                                    entry.name,
-                                    st.st_dev,
-                                    st.st_ino,
-                                    st.st_size,
-                                    st.st_mtime_ns,
-                                    st.st_ctime_ns,
-                                )
-                            )
-                        except OSError:
-                            sig_valid = False
-                    else:
-                        sig_valid = False
+                if entry.name != _X86SIM_FREEZE_LOCK_NAME:
+                    _append_stat_sig(entry, entry.name)
                 if entry.name.startswith(".") and entry.name.endswith(THAW_INTENT_SUFFIX):
                     _record_intent(Path(entry.path))
                     continue
@@ -2288,20 +2319,34 @@ def _build_x86sim_freeze_index(paths: SimboxPaths) -> _X86SimFreezeIndex:
                 stem = entry.name[:-5]
                 try:
                     if entry.is_symlink():
-                        by_name[stem] = (True, False, None, False)
+                        parsed_json_records.append(
+                            (stem, valid_basename, True, False, None, False, None, None, False)
+                        )
                         continue
                     is_file_fn = getattr(entry, "is_file", None)
                     if callable(is_file_fn) and not is_file_fn(follow_symlinks=False):
-                        by_name[stem] = (True, False, None, False)
+                        parsed_json_records.append(
+                            (stem, valid_basename, True, False, None, False, None, None, False)
+                        )
                         continue
                 except OSError:
                     scan_incomplete = True
                     continue
-                exists, valid, rec_uuid, read_error, raw_sha256 = (
+                exists, valid, rec_uuid, read_error, raw_sha256, rec_fp, is_cleared = (
                     _inspect_x86sim_freeze_file_with_digest(Path(entry.path))
                 )
                 parsed_json_records.append(
-                    (stem, valid_basename, exists, valid, rec_uuid, read_error, raw_sha256)
+                    (
+                        stem,
+                        valid_basename,
+                        exists,
+                        valid,
+                        rec_uuid,
+                        read_error,
+                        raw_sha256,
+                        rec_fp,
+                        is_cleared,
+                    )
                 )
     except OSError as exc:
         if exc.errno not in {errno.ENOENT, errno.ENOTDIR}:
@@ -2315,10 +2360,12 @@ def _build_x86sim_freeze_index(paths: SimboxPaths) -> _X86SimFreezeIndex:
     except OSError as exc:
         if exc.errno not in {errno.ENOENT, errno.ENOTDIR}:
             scan_incomplete = True
+            has_unscoped_intent_error = True
             sig_valid = False
     else:
         if not stat.S_ISDIR(fb_st.st_mode):
             scan_incomplete = True
+            has_unscoped_intent_error = True
             sig_valid = False
         else:
             fallback_is_dir = True
@@ -2328,32 +2375,16 @@ def _build_x86sim_freeze_index(paths: SimboxPaths) -> _X86SimFreezeIndex:
                 for scanned_fb, entry in enumerate(entries, start=1):
                     if scanned_fb > _MAX_X86SIM_FREEZE_DIR_SCAN:
                         scan_incomplete = True
+                        has_unscoped_intent_error = True
                         sig_valid = False
                         break
-                    if sig_valid:
-                        stat_fn = getattr(entry, "stat", None)
-                        if callable(stat_fn):
-                            try:
-                                st = stat_fn(follow_symlinks=False)
-                                sig_items.append(
-                                    (
-                                        f"{THAW_INTENT_FALLBACK_DIRNAME}/{entry.name}",
-                                        st.st_dev,
-                                        st.st_ino,
-                                        st.st_size,
-                                        st.st_mtime_ns,
-                                        st.st_ctime_ns,
-                                    )
-                                )
-                            except OSError:
-                                sig_valid = False
-                        else:
-                            sig_valid = False
+                    _append_stat_sig(entry, f"{THAW_INTENT_FALLBACK_DIRNAME}/{entry.name}")
                     if entry.name.startswith(".") and entry.name.endswith(THAW_INTENT_SUFFIX):
                         _record_intent(Path(entry.path))
         except OSError as exc:
             if exc.errno not in {errno.ENOENT, errno.ENOTDIR}:
                 scan_incomplete = True
+                has_unscoped_intent_error = True
                 sig_valid = False
 
     for (
@@ -2364,13 +2395,45 @@ def _build_x86sim_freeze_index(paths: SimboxPaths) -> _X86SimFreezeIndex:
         rec_uuid,
         read_error,
         raw_sha256,
+        rec_fp,
+        is_cleared,
     ) in parsed_json_records:
-        if (
+        if is_cleared:
+            if (
+                has_unscoped_intent_error
+                or valid_basename in unreadable_intent_basenames
+                or valid_basename in intent_uuids_by_filename
+            ):
+                for t_uid in intent_uuids_by_filename.get(valid_basename, ()):
+                    t_list = tainted_uuid_basenames_lists.setdefault(t_uid, [])
+                    if valid_basename not in t_list:
+                        t_list.append(valid_basename)
+                by_name[stem] = (True, False, None, False)
+            continue
+        digest_taint = (
             exists
             and raw_sha256 is not None
             and raw_sha256 in tainted_by_filename.get(valid_basename, ())
-        ):
-            taint_uuids = set(uuids_by_file_digest.get((valid_basename, raw_sha256), ()))
+        )
+        fp_taint = exists and valid and rec_fp is not None and rec_fp in tainted_fingerprints
+        unreadable_taint = (
+            has_unscoped_intent_error or valid_basename in unreadable_intent_basenames
+        )
+        # F4f: Retain the intent UUID when the corresponding freeze path still exists on disk
+        # in a damaged/empty/unreadable state, without tainting a valid replacement record for B.
+        damaged_intent_taint = (
+            (exists or read_error)
+            and (not valid or read_error)
+            and valid_basename in intent_uuids_by_filename
+        )
+        if digest_taint or fp_taint or unreadable_taint or damaged_intent_taint:
+            taint_uuids: set[str] = set()
+            if digest_taint and raw_sha256 is not None:
+                taint_uuids.update(uuids_by_file_digest.get((valid_basename, raw_sha256), ()))
+            if fp_taint and rec_fp is not None:
+                taint_uuids.update(tainted_fingerprints.get(rec_fp, ()))
+            if damaged_intent_taint or unreadable_taint:
+                taint_uuids.update(intent_uuids_by_filename.get(valid_basename, ()))
             if rec_uuid is not None:
                 taint_uuids.add(rec_uuid)
             for t_uid in taint_uuids:
@@ -2491,20 +2554,37 @@ def _lookup_x86sim_freeze_record(
             return cached[0], cached[2], cached[3]
         if not freeze_index.scan_incomplete:
             return False, None, False
-    exists, _valid, rec_uuid, read_error, raw_sha256 = _inspect_x86sim_freeze_file_with_digest(
-        paths.native_freeze_dir / f"{device_name}.json"
+    exists, valid, rec_uuid, read_error, raw_sha256, rec_fp, is_cleared = (
+        _inspect_x86sim_freeze_file_with_digest(paths.native_freeze_dir / f"{device_name}.json")
     )
-    if exists and raw_sha256 is not None:
+    if exists or read_error or is_cleared:
+        intent_present = False
+        intent_tainted = False
         for intent_path in thaw_intent_paths(paths.native_freeze_dir, device_name):
             if not os.path.lexists(intent_path):
                 continue
+            intent_present = True
             parsed, had_err = _read_x86sim_thaw_intent_file(intent_path)
-            if had_err or (
-                parsed is not None
-                and parsed["state_filename"] == f"{device_name}.json"
-                and parsed["record_sha256"] == raw_sha256
+            if had_err:
+                intent_tainted = True
+                break
+            if parsed is not None and (
+                is_cleared
+                or not valid
+                or read_error
+                or (
+                    raw_sha256 is not None
+                    and parsed["state_filename"] == f"{device_name}.json"
+                    and parsed["record_sha256"] == raw_sha256
+                )
+                or (rec_fp is not None and parsed.get("record_fingerprint") == rec_fp)
             ):
-                return True, None, False
+                intent_tainted = True
+                break
+        if is_cleared:
+            return (True, None, False) if intent_present else (False, None, False)
+        if intent_tainted:
+            return True, None, read_error
     return exists, rec_uuid, read_error
 
 
@@ -2563,6 +2643,7 @@ def _check_x86sim_freeze_records(
     prior_freeze_record_name: str | None = None,
     prior_freeze_record_basename: str | None = None,
     prior_tracked_freeze_basenames: Iterable[str] = (),
+    prior_tracked_freeze_owners: Mapping[str, str] | None = None,
 ) -> _X86SimFreezeCheckResult:
     """Check candidate freeze filenames, prior tracked refs, and verified UUID records.
 
@@ -2571,12 +2652,14 @@ def _check_x86sim_freeze_records(
     records all simultaneously observed verified basenames for the target UUID.
     """
     idx = freeze_index if freeze_index is not None else _build_x86sim_freeze_index(paths)
+    owners_map = dict(prior_tracked_freeze_owners) if prior_tracked_freeze_owners else {}
     has_confirmed = False
     has_unverified = False
     confirmed_name: str | None = None
     confirmed_basename: str | None = None
     tracked_verified: list[str] = []
     tracked_unresolved: list[str] = []
+    owned_by_expected: set[str] = set()
     checked_stems: set[str] = set()
 
     def _record_confirmed(stem: str) -> None:
@@ -2584,8 +2667,11 @@ def _check_x86sim_freeze_records(
         has_confirmed = True
         valid_base = _valid_freeze_record_basename(f"{stem}.json")
         valid_sel = _valid_freeze_record_name(stem)
-        if valid_base is not None and valid_base not in tracked_verified:
-            tracked_verified.append(valid_base)
+        if valid_base is not None:
+            if valid_base not in tracked_verified:
+                tracked_verified.append(valid_base)
+            if len(expected_uuids) == 1:
+                owned_by_expected.add(valid_base)
         if valid_sel is not None:
             if confirmed_name is None:
                 confirmed_name = valid_sel
@@ -2598,6 +2684,18 @@ def _check_x86sim_freeze_records(
         if stem in checked_stems:
             return
         checked_stems.add(stem)
+        valid_base = _valid_freeze_record_basename(f"{stem}.json")
+        if expected_uuids and valid_base is not None:
+            known_owner = owners_map.get(valid_base)
+            if known_owner is not None and known_owner not in expected_uuids:
+                exists, rec_uuid, read_error = _lookup_x86sim_freeze_record(
+                    paths, stem, freeze_index=idx
+                )
+                # F7b: Scope unresolved/damaged records known to belong to another UUID even when
+                # reached via a reused live display name; never skip fresh verified records so
+                # reassignment to expected_uuids is still detected.
+                if (exists or read_error) and (read_error or rec_uuid is None):
+                    return
         confirmed, unverified = _x86sim_freeze_record_matches(
             paths, stem, expected_uuids, freeze_index=idx
         )
@@ -2605,9 +2703,11 @@ def _check_x86sim_freeze_records(
             _record_confirmed(stem)
         elif unverified:
             has_unverified = True
-            valid_base = _valid_freeze_record_basename(f"{stem}.json")
-            if valid_base is not None and valid_base not in tracked_unresolved:
-                tracked_unresolved.append(valid_base)
+            if valid_base is not None:
+                if valid_base not in tracked_unresolved:
+                    tracked_unresolved.append(valid_base)
+                if len(expected_uuids) == 1 and owners_map.get(valid_base) in expected_uuids:
+                    owned_by_expected.add(valid_base)
 
     for name in check_names:
         _inspect_stem(name)
@@ -2631,6 +2731,8 @@ def _check_x86sim_freeze_records(
             has_unverified = True
             if prior_base not in tracked_unresolved:
                 tracked_unresolved.append(prior_base)
+            if len(expected_uuids) == 1 and owners_map.get(prior_base) in expected_uuids:
+                owned_by_expected.add(prior_base)
 
     if len(expected_uuids) == 1:
         expected_uuid = next(iter(expected_uuids))
@@ -2640,6 +2742,7 @@ def _check_x86sim_freeze_records(
             for t_base in tainted_for_uuid:
                 if t_base not in tracked_unresolved:
                     tracked_unresolved.append(t_base)
+                owned_by_expected.add(t_base)
         if expected_uuid in idx.verified_uuids:
             has_confirmed = True
             idx_name = _valid_freeze_record_name(idx.verified_uuid_names.get(expected_uuid))
@@ -2653,6 +2756,7 @@ def _check_x86sim_freeze_records(
             for all_base in idx.verified_uuid_all_basenames.get(expected_uuid, ()):
                 if all_base not in tracked_verified:
                     tracked_verified.append(all_base)
+                owned_by_expected.add(all_base)
     elif expected_uuids:
         for exp_uid in expected_uuids:
             tainted_for_uuid = idx.tainted_uuid_basenames.get(exp_uid, ())
@@ -2677,6 +2781,8 @@ def _check_x86sim_freeze_records(
         confirmed_name=confirmed_name,
         confirmed_basename=confirmed_basename,
         tracked_basenames=tracked_basenames,
+        owned_basenames=tuple(b for b in tracked_basenames if b in owned_by_expected),
+        owner_uuid=next(iter(expected_uuids)) if len(expected_uuids) == 1 else None,
     )
 
 
@@ -2851,6 +2957,8 @@ def _entry_live_state_with_freeze_info(
     prior_freeze_record_name: str | None = None,
     prior_freeze_record_basename: str | None = None,
     prior_tracked_freeze_basenames: Iterable[str] = (),
+    prior_tracked_freeze_owners: Mapping[str, str] | None = None,
+    owned_basenames_out: set[str] | None = None,
 ) -> tuple[str, bool, str | None, str | None, tuple[str, ...]]:
     is_frozen_entry = entry.get("frozen") is True
     raw_state = entry.get("state") or entry.get("status")
@@ -2868,7 +2976,10 @@ def _entry_live_state_with_freeze_info(
             prior_freeze_record_name=prior_freeze_record_name,
             prior_freeze_record_basename=prior_freeze_record_basename,
             prior_tracked_freeze_basenames=prior_tracked_freeze_basenames,
+            prior_tracked_freeze_owners=prior_tracked_freeze_owners,
         )
+        if owned_basenames_out is not None and check.owned_basenames:
+            owned_basenames_out.update(check.owned_basenames)
         if normalized == "cold":
             return (
                 "cold",
@@ -2971,6 +3082,7 @@ def _evaluate_all_stored_uuid_candidates(
                     entry_ids_c.extend(raw_uuids_by_norm.get(cand_uuid, ()))
                     entry_ids_c.append(cand_uuid)
                     entry_ids_c.extend(non_uuid_search_terms)
+                entry_owned_c: set[str] = set()
                 st_c, unv_c, _name_c, _base_c, tracked_c = _entry_live_state_with_freeze_info(
                     paths,
                     backend,
@@ -2980,14 +3092,17 @@ def _evaluate_all_stored_uuid_candidates(
                     prior_freeze_record_name=cand_prior_name,
                     prior_freeze_record_basename=cand_prior_basename,
                     prior_tracked_freeze_basenames=cand_prior_tracked,
+                    prior_tracked_freeze_owners=owners_map,
+                    owned_basenames_out=entry_owned_c,
                 )
                 if tracked_c:
                     tracked_groups.append(tracked_c)
                     if candidate_owners_out is not None:
                         for base_c in tracked_c:
+                            cand_owner = cand_uuid if base_c in entry_owned_c else None
                             if base_c not in candidate_owners_out:
-                                candidate_owners_out[base_c] = cand_uuid
-                            elif candidate_owners_out[base_c] != cand_uuid:
+                                candidate_owners_out[base_c] = cand_owner
+                            elif candidate_owners_out[base_c] != cand_owner:
                                 candidate_owners_out[base_c] = None
                 if unv_c:
                     any_unverified = True
@@ -3007,14 +3122,17 @@ def _evaluate_all_stored_uuid_candidates(
                 prior_freeze_record_name=cand_prior_name,
                 prior_freeze_record_basename=cand_prior_basename,
                 prior_tracked_freeze_basenames=cand_prior_tracked,
+                prior_tracked_freeze_owners=owners_map,
             )
             if absent_check.tracked_basenames:
                 tracked_groups.append(absent_check.tracked_basenames)
                 if candidate_owners_out is not None:
+                    absent_owned = set(absent_check.owned_basenames)
                     for base_a in absent_check.tracked_basenames:
+                        cand_owner = cand_uuid if base_a in absent_owned else None
                         if base_a not in candidate_owners_out:
-                            candidate_owners_out[base_a] = cand_uuid
-                        elif candidate_owners_out[base_a] != cand_uuid:
+                            candidate_owners_out[base_a] = cand_owner
+                        elif candidate_owners_out[base_a] != cand_owner:
                             candidate_owners_out[base_a] = None
             if absent_check.unverified:
                 any_unverified = True
@@ -3143,6 +3261,7 @@ def _check_x86sim_cached_grant_freeze(
         prior_freeze_record_name=scoped_name,
         prior_freeze_record_basename=scoped_basename,
         prior_tracked_freeze_basenames=scoped_tracked,
+        prior_tracked_freeze_owners=owners_map,
     )
 
 
@@ -3272,11 +3391,19 @@ def _probe_live_device(
                 prior_freeze_record_name=raw_prior_name,
                 prior_freeze_record_basename=raw_prior_basename,
                 prior_tracked_freeze_basenames=raw_prior_tracked,
+                prior_tracked_freeze_owners=raw_owners_map,
             )
             if backend is BackendKind.LINUX_X86SIM
             else _X86SimFreezeCheckResult(confirmed=False, unverified=False)
         )
-        raw_owners_out = _filter_tracked_owners(raw_owners_map.items(), raw_check.tracked_basenames)
+        raw_owners_updated: dict[str, str | None] = dict(raw_owners_map)
+        if len(primary_expected_uuids) == 1:
+            only_raw_uid = next(iter(primary_expected_uuids))
+            for owned_b in raw_check.owned_basenames:
+                raw_owners_updated[owned_b] = only_raw_uid
+        raw_owners_out = _merge_tracked_freeze_owners(
+            raw_check.tracked_basenames, raw_owners_updated
+        )
         frozen_state = "frozen" if raw_check.confirmed else "unknown"
         error_persistent = _merge_aliases(
             (device_name,),
@@ -3479,23 +3606,18 @@ def _probe_live_device(
                     prior_freeze_record_name=absent_prior_name,
                     prior_freeze_record_basename=absent_prior_basename,
                     prior_tracked_freeze_basenames=absent_prior_tracked,
+                    prior_tracked_freeze_owners=prior_owners_map,
                 )
                 if backend is BackendKind.LINUX_X86SIM
                 else _X86SimFreezeCheckResult(confirmed=False, unverified=False)
             )
             if len(primary_expected_uuids) == 1:
                 only_primary_uid = next(iter(primary_expected_uuids))
+                absent_owned = set(absent_primary_check.owned_basenames)
                 for base_p in absent_primary_check.tracked_basenames:
-                    if (
-                        base_p in prior_owners_map
-                        or absent_primary_check.confirmed
-                        or base_p in (absent_primary_check.confirmed_basename,)
-                    ):
-                        absent_primary_owners[base_p] = prior_owners_map.get(
-                            base_p, only_primary_uid
-                        )
-                    else:
-                        absent_primary_owners[base_p] = None
+                    absent_primary_owners[base_p] = (
+                        only_primary_uid if base_p in absent_owned else None
+                    )
         combined_absent_tracked, absent_tracked_overflow = _merge_tracked_freeze_basenames(
             absent_primary_check.tracked_basenames,
             candidate_tracked_basenames,
@@ -3655,6 +3777,7 @@ def _probe_live_device(
             )
             else None
         )
+        primary_owned_basenames: set[str] = set()
         (
             live_state,
             primary_unverified_freeze,
@@ -3670,18 +3793,15 @@ def _probe_live_device(
             prior_freeze_record_name=primary_prior_name,
             prior_freeze_record_basename=primary_prior_basename,
             prior_tracked_freeze_basenames=primary_prior_tracked,
+            prior_tracked_freeze_owners=prior_owners_map,
+            owned_basenames_out=primary_owned_basenames,
         )
         primary_owners: dict[str, str | None] = {}
         if canonical_uuid is not None:
             for base_p in tracked_record_basenames:
-                if (
-                    base_p in prior_owners_map
-                    or confirmed_record_basename is not None
-                    or base_p == confirmed_record_basename
-                ):
-                    primary_owners[base_p] = prior_owners_map.get(base_p, canonical_uuid)
-                else:
-                    primary_owners[base_p] = None
+                primary_owners[base_p] = (
+                    canonical_uuid if base_p in primary_owned_basenames else None
+                )
         combined_tracked_basenames, combined_tracked_overflow = _merge_tracked_freeze_basenames(
             tracked_record_basenames,
             candidate_tracked_basenames,
@@ -3754,6 +3874,29 @@ def _probe_live_device(
             if entry_allowed
             else prior_tracked_freeze_basenames
         )
+        entry_prior_name = (
+            prior_freeze_record_name
+            if (
+                prior_freeze_record_name is not None
+                and (
+                    not entry_allowed
+                    or prior_owners_map.get(f"{prior_freeze_record_name}.json") in (None, norm_uuid)
+                )
+            )
+            else None
+        )
+        entry_prior_basename = (
+            prior_freeze_record_basename
+            if (
+                prior_freeze_record_basename is not None
+                and (
+                    not entry_allowed
+                    or prior_owners_map.get(prior_freeze_record_basename) in (None, norm_uuid)
+                )
+            )
+            else None
+        )
+        entry_owned_m: set[str] = set()
         st_m, unv_m, _name_m, _base_m, tracked_m = _entry_live_state_with_freeze_info(
             paths,
             backend,
@@ -3762,20 +3905,17 @@ def _probe_live_device(
             if backend is BackendKind.LINUX_X86SIM
             else entry_ids,
             freeze_index=x86_freeze_index,
-            prior_freeze_record_name=prior_freeze_record_name,
-            prior_freeze_record_basename=prior_freeze_record_basename,
+            prior_freeze_record_name=entry_prior_name,
+            prior_freeze_record_basename=entry_prior_basename,
             prior_tracked_freeze_basenames=entry_prior_tracked,
+            prior_tracked_freeze_owners=prior_owners_map,
+            owned_basenames_out=entry_owned_m,
         )
         if tracked_m:
             ambig_tracked_groups.append(tracked_m)
             if norm_uuid is not None:
                 ambig_owner_maps.append(
-                    {
-                        b: prior_owners_map.get(b, norm_uuid)
-                        if (b in prior_owners_map or _base_m is not None)
-                        else None
-                        for b in tracked_m
-                    }
+                    {b: norm_uuid if b in entry_owned_m else None for b in tracked_m}
                 )
         if unv_m:
             ambig_unverified_freeze = True
@@ -5132,6 +5272,8 @@ def _execute_backend_cool(
                     {"dispatched": False, "missing_expected_serials": True},
                 )
             raw = stop_fn(device_name, expected_serials=expected_android_serials)
+        elif backend is BackendKind.LINUX_X86SIM:
+            raw = call_driver_stop_device(driver, device_name, allow_ambiguous_cli=False)
         else:
             raw = driver.stop_device(device_name)
         if backend is BackendKind.ANDROID:
@@ -5567,6 +5709,7 @@ def _check_x86sim_pre_warm_freeze_conflict(
                 prior_freeze_record_name=scoped_name,
                 prior_freeze_record_basename=scoped_basename,
                 prior_tracked_freeze_basenames=scoped_tracked,
+                prior_tracked_freeze_owners=base_owners,
             )
             next_name = (
                 slot_check.confirmed_name
@@ -5586,17 +5729,9 @@ def _check_x86sim_pre_warm_freeze_conflict(
                 slot_check.tracked_basenames,
                 other_tracked,
             )
+            slot_owned = set(slot_check.owned_basenames)
             target_owner_map: dict[str, str | None] = {
-                b: (
-                    base_owners.get(b, target_uuid)
-                    if (
-                        b in base_owners
-                        or slot_check.confirmed
-                        or b == slot_check.confirmed_basename
-                    )
-                    else None
-                )
-                for b in slot_check.tracked_basenames
+                b: (target_uuid if b in slot_owned else None) for b in slot_check.tracked_basenames
             }
             next_tracked_owners = _merge_tracked_freeze_owners(
                 next_tracked,
@@ -5773,18 +5908,85 @@ def _check_x86sim_post_warm_freeze_locked(
         prior_freeze_record_name=scoped_name,
         prior_freeze_record_basename=scoped_basename,
         prior_tracked_freeze_basenames=scoped_tracked,
+        prior_tracked_freeze_owners=owners_map,
     )
 
 
-def _grant_renewed_slot_locked(
+def _plan_cached_grant(
+    slot: WarmPoolSlot,
+    *,
+    renewing: bool,
+    owner: str | None,
+    lease_id: str,
+    preset: str | None,
+    aliases: tuple[str, ...],
+    android_confirmed: bool,
+    now: datetime,
+    ttl: int,
+) -> WarmPoolSlot:
+    """Start one generation and retire all retry and recovery state from the previous one."""
+    return WarmPoolSlot(
+        slot_id=slot.slot_id,
+        device_name=slot.device_name,
+        backend=slot.backend,
+        preset=slot.preset if renewing else (preset or slot.preset),
+        state="leased",
+        lease_owner=owner,
+        lease_id=lease_id,
+        lease_expires_at=_format_utc_iso(now + timedelta(seconds=ttl)),
+        updated_at=_format_utc_iso(now),
+        revision=slot.revision + 1,
+        lease_generation=slot.lease_generation + 1,
+        inventory_generation=slot.inventory_generation,
+        aliases=aliases,
+        identity_unresolved=renewing and not android_confirmed and slot.identity_unresolved,
+    )
+
+
+def _plan_blocked_grant(
+    slot: WarmPoolSlot,
+    check: _X86SimFreezeCheckResult,
+    *,
+    observed_state: str,
+    observed_at: str,
+    renewing: bool,
+    auto_warm: bool,
+) -> WarmPoolSlot:
+    """A blocked renewal preserves its lease. Auto-warm gets an uncommitted observation."""
+    tracked = check.tracked_basenames or slot.tracked_freeze_record_basenames
+    merged_owners = (
+        {
+            **dict(slot.tracked_freeze_record_owners),
+            **{b: check.owner_uuid for b in check.owned_basenames},
+        }.items()
+        if check.owner_uuid is not None and check.owned_basenames
+        else slot.tracked_freeze_record_owners
+    )
+    observed = replace(
+        slot,
+        state=slot.state if renewing and not auto_warm else observed_state,
+        freeze_record_name=check.confirmed_name if check.confirmed else slot.freeze_record_name,
+        freeze_record_basename=(
+            check.confirmed_basename if check.confirmed else slot.freeze_record_basename
+        ),
+        tracked_freeze_record_basenames=tracked,
+        tracked_freeze_record_owners=_filter_tracked_owners(merged_owners, tracked),
+    )
+    if auto_warm or (renewing and observed == slot):
+        return observed
+    return replace(observed, revision=slot.revision + 1, updated_at=observed_at)
+
+
+def _grant_cached_slot_locked(
     clean_paths: SimboxPaths,
     snapshot: WarmPoolSnapshot,
-    renew_slot: WarmPoolSlot,
+    slot: WarmPoolSlot,
     *,
+    renewing: bool,
     action: str,
     clean_name: str,
-    clean_backend: BackendKind,
     clean_owner: str | None,
+    clean_preset: str | None,
     clean_ttl: int,
     clean_auto_warm: bool,
     clean_dry_run: bool,
@@ -5793,308 +5995,105 @@ def _grant_renewed_slot_locked(
     effective_android_confirmed: bool,
     started: float,
 ) -> tuple[WarmPoolActionResult | None, WarmPoolSlot, tuple[str, ...], tuple[str, ...]]:
-    """Renew an active lease under ``warm_pool_lock`` (and ``.freeze.lock`` for x86sim)."""
-    with contextlib.ExitStack() as freeze_stack:
-        if clean_backend is BackendKind.LINUX_X86SIM:
-            freeze_lock_ok = freeze_stack.enter_context(_x86sim_freeze_lock(clean_paths))
-            freeze_check = _check_x86sim_cached_grant_freeze(
+    """Renew or grant under the same final freeze check and locked commit."""
+    with contextlib.ExitStack() as stack:
+        if slot.backend is BackendKind.LINUX_X86SIM:
+            lock_ok = stack.enter_context(_x86sim_freeze_lock(clean_paths))
+            check = _check_x86sim_cached_grant_freeze(
                 clean_paths,
-                renew_slot,
+                slot,
                 clean_name=clean_name,
                 merged_guard=merged_guard,
-                lock_acquired=freeze_lock_ok,
+                lock_acquired=lock_ok,
             )
-            if freeze_check.confirmed or freeze_check.unverified:
-                observed_state = "frozen" if freeze_check.confirmed else "cold"
-                next_freeze_name = (
-                    freeze_check.confirmed_name
-                    if freeze_check.confirmed
-                    else renew_slot.freeze_record_name
+            if check.confirmed or check.unverified:
+                observed_state = "frozen" if check.confirmed else "cold"
+                blocked = _plan_blocked_grant(
+                    slot,
+                    check,
+                    observed_state=observed_state,
+                    observed_at=utc_now_iso(),
+                    renewing=renewing,
+                    auto_warm=clean_auto_warm,
                 )
-                next_freeze_basename = (
-                    freeze_check.confirmed_basename
-                    if freeze_check.confirmed
-                    else renew_slot.freeze_record_basename
-                )
-                next_tracked = (
-                    freeze_check.tracked_basenames
-                    if freeze_check.tracked_basenames
-                    else renew_slot.tracked_freeze_record_basenames
-                )
-                next_tracked_owners = _filter_tracked_owners(
-                    renew_slot.tracked_freeze_record_owners,
-                    next_tracked,
-                )
-                if not clean_auto_warm:
-                    preserved_slot = renew_slot
-                    if (
-                        next_freeze_name != renew_slot.freeze_record_name
-                        or next_freeze_basename != renew_slot.freeze_record_basename
-                        or next_tracked != renew_slot.tracked_freeze_record_basenames
-                        or next_tracked_owners != renew_slot.tracked_freeze_record_owners
-                    ):
-                        preserved_slot = replace(
-                            renew_slot,
-                            freeze_record_name=next_freeze_name,
-                            freeze_record_basename=next_freeze_basename,
-                            tracked_freeze_record_basenames=next_tracked,
-                            tracked_freeze_record_owners=next_tracked_owners,
-                            revision=renew_slot.revision + 1,
-                            updated_at=utc_now_iso(),
-                        )
-                        if not clean_dry_run:
-                            _save_snapshot_locked(
-                                clean_paths, _upsert_slot(snapshot, preserved_slot)
-                            )
-                    return (
-                        WarmPoolActionResult(
-                            ok=False,
-                            action="acquire",
-                            slot_id=preserved_slot.slot_id,
-                            device_name=preserved_slot.device_name,
-                            backend=clean_backend,
-                            state=observed_state,
-                            previous_state=renew_slot.state,
-                            transition="not_warm",
-                            detail=(
-                                f"Active leased slot {preserved_slot.slot_id!r} "
-                                f"(lease_id={preserved_slot.lease_id!r}) is in state "
-                                f"{observed_state!r}, not 'warm'. Pass auto_warm=True "
-                                "to recover it while retaining the existing lease."
-                            ),
-                            slot=preserved_slot,
-                            duration_ms=_duration_ms(started),
-                            data={
-                                "auto_warm": False,
-                                "lease_id": preserved_slot.lease_id,
-                                "lease_owner": preserved_slot.lease_owner,
-                                "live_state": observed_state,
-                            },
-                        ),
-                        preserved_slot,
-                        merged_persistent,
-                        merged_guard,
+                if clean_auto_warm:
+                    return None, blocked, merged_persistent, merged_guard
+                if not clean_dry_run and blocked.revision != slot.revision:
+                    _save_snapshot_locked(clean_paths, _upsert_slot(snapshot, blocked))
+                data: dict[str, Any] = {"auto_warm": False, "live_state": observed_state}
+                if renewing:
+                    data.update(lease_id=slot.lease_id, lease_owner=slot.lease_owner)
+                    detail = (
+                        f"Active leased slot {slot.slot_id!r} (lease_id={slot.lease_id!r}) "
+                        f"is in state {observed_state!r}, not 'warm'. Pass auto_warm=True "
+                        "to recover it while retaining the existing lease."
                     )
-                observed_renew = replace(
-                    renew_slot,
-                    state=observed_state,
-                    freeze_record_name=next_freeze_name,
-                    freeze_record_basename=next_freeze_basename,
-                    tracked_freeze_record_basenames=next_tracked,
-                    tracked_freeze_record_owners=next_tracked_owners,
+                else:
+                    detail = (
+                        f"Slot {slot.slot_id!r} is in state {observed_state!r}, not 'warm'. "
+                        "Warm it first or pass auto_warm=True."
+                    )
+                return (
+                    WarmPoolActionResult(
+                        ok=False,
+                        action="acquire",
+                        slot_id=slot.slot_id,
+                        device_name=slot.device_name,
+                        backend=slot.backend,
+                        state=observed_state,
+                        previous_state=slot.state,
+                        transition="not_warm",
+                        detail=detail,
+                        slot=blocked,
+                        duration_ms=_duration_ms(started),
+                        data=data,
+                    ),
+                    blocked,
+                    merged_persistent,
+                    merged_guard,
                 )
-                return None, observed_renew, merged_persistent, merged_guard
-        # CodeRabbit 1829 + Astra P2 New #3: Read fresh clock AFTER final simlock check!
-        grant_now = datetime.now(UTC)
-        expires_at = _format_utc_iso(grant_now + timedelta(seconds=clean_ttl))
-        renewed = replace(
-            renew_slot,
-            state="leased",
-            lease_owner=clean_owner,
-            lease_id=renew_slot.lease_id or f"wpl-{secrets.token_hex(8)}",
-            lease_expires_at=expires_at,
-            pending_op=None,
-            pending_op_id=None,
-            pending_op_pid=None,
-            pending_op_host=None,
-            updated_at=_format_utc_iso(grant_now),
-            last_error=None,
-            revision=renew_slot.revision + 1,
-            lease_generation=renew_slot.lease_generation + 1,
+        # Sample time after the last simlock and freeze checks, never before lock contention.
+        now = datetime.now(UTC)
+        lease_id = slot.lease_id if renewing and slot.lease_id else f"wpl-{secrets.token_hex(8)}"
+        granted = _plan_cached_grant(
+            slot,
+            renewing=renewing,
+            owner=clean_owner,
+            lease_id=lease_id,
+            preset=clean_preset,
             aliases=merged_persistent,
-            identity_unresolved=(
-                False if effective_android_confirmed else renew_slot.identity_unresolved
-            ),
-            cooling_pending=False,
-            late_cool_eligible=False,
-            last_released_lease_id=None,
-            last_released_owner=None,
-            last_released_uuid=None,
-            last_released_selector=None,
-            freeze_record_name=None,
-            freeze_record_basename=None,
-            tracked_freeze_record_basenames=(),
-            tracked_freeze_record_owners=(),
+            android_confirmed=effective_android_confirmed,
+            now=now,
+            ttl=clean_ttl,
         )
         if not clean_dry_run:
-            _save_snapshot_locked(
-                clean_paths,
-                _upsert_lease_grant(snapshot, renewed, now=grant_now, now_iso=renewed.updated_at),
-            )
+            updated = _upsert_lease_grant(snapshot, granted, now=now, now_iso=granted.updated_at)
+            _save_snapshot_locked(clean_paths, updated)
+    detail = (
+        f"Renewed warm pool lease {lease_id} for {slot.device_name!r}"
+        if renewing
+        else f"Acquired warm slot {slot.slot_id!r} for {clean_owner!r} (lease_id={lease_id})"
+    )
     return (
         WarmPoolActionResult(
             ok=True,
             action=action,
-            slot_id=renewed.slot_id,
-            device_name=renewed.device_name,
-            backend=clean_backend,
+            slot_id=slot.slot_id,
+            device_name=slot.device_name,
+            backend=slot.backend,
             state="leased",
-            previous_state=renew_slot.state,
-            transition="dry_run" if clean_dry_run else "renewed",
-            detail=f"Renewed warm pool lease {renewed.lease_id} for {renewed.device_name!r}",
-            slot=renewed,
-            duration_ms=_duration_ms(started),
-            data={
-                "lease_id": renewed.lease_id,
-                "lease_expires_at": expires_at,
-                "lease_generation": renewed.lease_generation,
-            },
-        ),
-        renewed,
-        merged_persistent,
-        merged_guard,
-    )
-
-
-def _grant_warm_slot_locked(
-    clean_paths: SimboxPaths,
-    snapshot: WarmPoolSnapshot,
-    warm_slot: WarmPoolSlot,
-    *,
-    clean_name: str,
-    clean_backend: BackendKind,
-    clean_owner: str | None,
-    clean_preset: str | None,
-    clean_ttl: int,
-    clean_auto_warm: bool,
-    clean_dry_run: bool,
-    merged_persistent: tuple[str, ...],
-    merged_guard: tuple[str, ...],
-    started: float,
-) -> tuple[WarmPoolActionResult | None, WarmPoolSlot, tuple[str, ...], tuple[str, ...]]:
-    """Acquire an already-warm slot under ``warm_pool_lock`` (and ``.freeze.lock`` for x86sim)."""
-    with contextlib.ExitStack() as freeze_stack:
-        if clean_backend is BackendKind.LINUX_X86SIM:
-            freeze_lock_ok = freeze_stack.enter_context(_x86sim_freeze_lock(clean_paths))
-            freeze_check = _check_x86sim_cached_grant_freeze(
-                clean_paths,
-                warm_slot,
-                clean_name=clean_name,
-                merged_guard=merged_guard,
-                lock_acquired=freeze_lock_ok,
-            )
-            if freeze_check.confirmed or freeze_check.unverified:
-                observed_state = "frozen" if freeze_check.confirmed else "cold"
-                next_freeze_name = (
-                    freeze_check.confirmed_name
-                    if freeze_check.confirmed
-                    else warm_slot.freeze_record_name
-                )
-                next_freeze_basename = (
-                    freeze_check.confirmed_basename
-                    if freeze_check.confirmed
-                    else warm_slot.freeze_record_basename
-                )
-                next_tracked = (
-                    freeze_check.tracked_basenames
-                    if freeze_check.tracked_basenames
-                    else warm_slot.tracked_freeze_record_basenames
-                )
-                next_tracked_owners = _filter_tracked_owners(
-                    warm_slot.tracked_freeze_record_owners,
-                    next_tracked,
-                )
-                if not clean_auto_warm:
-                    updated_frozen = replace(
-                        warm_slot,
-                        state=observed_state,
-                        freeze_record_name=next_freeze_name,
-                        freeze_record_basename=next_freeze_basename,
-                        tracked_freeze_record_basenames=next_tracked,
-                        tracked_freeze_record_owners=next_tracked_owners,
-                        revision=warm_slot.revision + 1,
-                        updated_at=utc_now_iso(),
-                    )
-                    if not clean_dry_run:
-                        _save_snapshot_locked(clean_paths, _upsert_slot(snapshot, updated_frozen))
-                    return (
-                        WarmPoolActionResult(
-                            ok=False,
-                            action="acquire",
-                            slot_id=updated_frozen.slot_id,
-                            device_name=updated_frozen.device_name,
-                            backend=clean_backend,
-                            state=observed_state,
-                            previous_state=warm_slot.state,
-                            transition="not_warm",
-                            detail=(
-                                f"Slot {updated_frozen.slot_id!r} is in state "
-                                f"{observed_state!r}, not 'warm'. Warm it first or "
-                                "pass auto_warm=True."
-                            ),
-                            slot=updated_frozen,
-                            duration_ms=_duration_ms(started),
-                            data={"auto_warm": False, "live_state": observed_state},
-                        ),
-                        updated_frozen,
-                        merged_persistent,
-                        merged_guard,
-                    )
-                observed_slot = replace(
-                    warm_slot,
-                    state=observed_state,
-                    freeze_record_name=next_freeze_name,
-                    freeze_record_basename=next_freeze_basename,
-                    tracked_freeze_record_basenames=next_tracked,
-                    tracked_freeze_record_owners=next_tracked_owners,
-                )
-                return None, observed_slot, merged_persistent, merged_guard
-        # CodeRabbit 1902 + Astra P2 New #3: Read fresh clock AFTER final simlock check!
-        grant_now = datetime.now(UTC)
-        lease_id = f"wpl-{secrets.token_hex(8)}"
-        expires_at = _format_utc_iso(grant_now + timedelta(seconds=clean_ttl))
-        leased_slot = WarmPoolSlot(
-            slot_id=warm_slot.slot_id,
-            device_name=warm_slot.device_name,
-            backend=clean_backend,
-            preset=clean_preset or warm_slot.preset,
-            state="leased",
-            lease_owner=clean_owner,
-            lease_id=lease_id,
-            lease_expires_at=expires_at,
-            pending_op=None,
-            updated_at=_format_utc_iso(grant_now),
-            last_error=None,
-            revision=warm_slot.revision + 1,
-            lease_generation=warm_slot.lease_generation + 1,
-            inventory_generation=warm_slot.inventory_generation,
-            aliases=merged_persistent,
-            identity_unresolved=False,
-            freeze_record_name=None,
-            freeze_record_basename=None,
-            tracked_freeze_record_basenames=(),
-            tracked_freeze_record_owners=(),
-        )
-        if not clean_dry_run:
-            _save_snapshot_locked(
-                clean_paths,
-                _upsert_lease_grant(
-                    snapshot, leased_slot, now=grant_now, now_iso=leased_slot.updated_at
-                ),
-            )
-    return (
-        WarmPoolActionResult(
-            ok=True,
-            action="acquire",
-            slot_id=leased_slot.slot_id,
-            device_name=leased_slot.device_name,
-            backend=clean_backend,
-            state="leased",
-            previous_state=warm_slot.state,
-            transition="dry_run" if clean_dry_run else "acquired",
-            detail=(
-                f"Acquired warm slot {leased_slot.slot_id!r} for {clean_owner!r} "
-                f"(lease_id={lease_id})"
-            ),
-            slot=leased_slot,
+            previous_state=slot.state,
+            transition="dry_run" if clean_dry_run else ("renewed" if renewing else "acquired"),
+            detail=detail,
+            slot=granted,
             duration_ms=_duration_ms(started),
             data={
                 "lease_id": lease_id,
-                "lease_expires_at": expires_at,
-                "lease_generation": leased_slot.lease_generation,
+                "lease_expires_at": granted.lease_expires_at,
+                "lease_generation": granted.lease_generation,
             },
         ),
-        leased_slot,
+        granted,
         merged_persistent,
         merged_guard,
     )
@@ -6804,13 +6803,14 @@ def _evaluate_warm_or_acquire_locked(
             if renew_slot is not None:
                 if needs_inventory_before_grant:
                     return None, renew_slot, merged_persistent, merged_guard
-                return _grant_renewed_slot_locked(
+                return _grant_cached_slot_locked(
                     clean_paths,
                     snapshot,
                     renew_slot,
+                    renewing=True,
+                    clean_preset=None,
                     action=action,
                     clean_name=clean_name,
-                    clean_backend=clean_backend,
                     clean_owner=clean_owner,
                     clean_ttl=clean_ttl,
                     clean_auto_warm=clean_auto_warm,
@@ -6932,12 +6932,14 @@ def _evaluate_warm_or_acquire_locked(
                         merged_persistent,
                         merged_guard,
                     )
-                return _grant_warm_slot_locked(
+                return _grant_cached_slot_locked(
                     clean_paths,
                     snapshot,
                     warm_slot,
+                    renewing=False,
+                    action="acquire",
+                    effective_android_confirmed=False,
                     clean_name=clean_name,
-                    clean_backend=clean_backend,
                     clean_owner=clean_owner,
                     clean_preset=clean_preset,
                     clean_ttl=clean_ttl,
@@ -7727,8 +7729,21 @@ def _warm_or_acquire_slot(
                 or (None if cur_slot.identity_unresolved else probe.canonical_uuid)
                 or cur_slot.canonical_uuid()
             )
+            boot_identity_mismatch = (
+                ok
+                and clean_backend is BackendKind.LINUX_X86SIM
+                and not cur_slot.identity_unresolved
+                and boot_verified_uuid is not None
+                and (
+                    (
+                        probe.inventory_confirmed_uuid is not None
+                        and boot_verified_uuid != probe.inventory_confirmed_uuid
+                    )
+                    or (bool(cur_stored_uuids) and boot_verified_uuid not in cur_stored_uuids)
+                )
+            )
             alias_overflow_error: str | None = None
-            if cur_active_legacy_unanchored_sim:
+            if cur_active_legacy_unanchored_sim or boot_identity_mismatch:
                 merged_post_persistent = cur_slot.aliases
             else:
                 try:
@@ -7965,6 +7980,34 @@ def _warm_or_acquire_slot(
                 refusal_extra_data = {
                     "device_started": True,
                     "identity_unresolved": True,
+                    "warm_transition": warm_transition,
+                }
+            elif boot_identity_mismatch:
+                (
+                    committed_state,
+                    committed_owner,
+                    committed_lease_id,
+                    committed_expires,
+                    committed_lease_gen,
+                ) = _preserve_or_clear_lease(
+                    state_override=None if cur_has_active_lease else "cold"
+                )
+                result_ok = False
+                result_transition = "identity_mismatch"
+                result_detail = sanitize_detail(
+                    f"x86sim device {target_device_name!r} booted unexpected UUID "
+                    f"{boot_verified_uuid!r}; refusing to attribute it to the bound slot."
+                )
+                result_warnings = (
+                    sanitize_warning(
+                        f"Refused {warm_transition} commit for {target_slot_id!r} due to "
+                        f"booted UUID mismatch ({boot_verified_uuid!r})."
+                    ),
+                )
+                refusal_extra_data = {
+                    "device_started": True,
+                    "identity_mismatch": True,
+                    "boot_verified_uuid": boot_verified_uuid,
                     "warm_transition": warm_transition,
                 }
             elif post_already_running_frozen or post_already_running_unverified:
@@ -10293,45 +10336,12 @@ def _owner_matches_released_slot(
     )
 
 
-def _find_ambiguous_pending_retries(
-    matched_slots: Sequence[WarmPoolSlot],
-    *,
-    lease_id: str | None,
-    owner: str | None,
-    force: bool,
-    cool_after: bool,
-) -> list[WarmPoolSlot]:
-    """Return matching pending-cooldown rows when an ID-less retry is ambiguous (>1 row)."""
-    if not cool_after or lease_id is not None or not matched_slots:
-        return []
+@dataclass(frozen=True)
+class _ReleaseChoice:
+    """A retry must name exactly one target before it can reach the driver."""
 
-    def _holds_lease(slot: WarmPoolSlot) -> bool:
-        return slot.state == "leased" or slot.lease_owner is not None or slot.lease_id is not None
-
-    if owner is not None and any(_holds_lease(s) and s.lease_owner == owner for s in matched_slots):
-        return []
-    has_foreign_lease = any(_holds_lease(s) for s in matched_slots)
-    if has_foreign_lease:
-        if force or owner is None:
-            return []
-        candidates = [
-            s for s in matched_slots if s.cooling_pending and s.last_released_owner == owner
-        ]
-    else:
-        if owner is not None and not force:
-            owned_pending = [
-                s for s in matched_slots if s.cooling_pending and s.last_released_owner == owner
-            ]
-            if len(owned_pending) == 1:
-                return []
-            if len(owned_pending) > 1:
-                return owned_pending
-        candidates = [
-            s
-            for s in matched_slots
-            if s.cooling_pending and _owner_matches_released_slot(s, owner=owner, force=force)
-        ]
-    return candidates if len(candidates) > 1 else []
+    target: WarmPoolSlot | None = None
+    ambiguous: tuple[WarmPoolSlot, ...] = ()
 
 
 def _select_slot_for_release(
@@ -10339,49 +10349,60 @@ def _select_slot_for_release(
     *,
     lease_id: str | None,
     owner: str | None,
-    force: bool = False,
-    cool_after: bool = False,
-) -> WarmPoolSlot | None:
-    """Select the target slot among alias-matched rows using supplied credentials (R3 #8)."""
+    force: bool,
+    cool_after: bool,
+) -> _ReleaseChoice:
+    """Resolve current and historical claims together, before checking authorization."""
     if not matched_slots:
-        return None
+        return _ReleaseChoice()
 
-    def _holds_lease(slot: WarmPoolSlot) -> bool:
-        return slot.state == "leased" or slot.lease_owner is not None or slot.lease_id is not None
-
+    active: list[WarmPoolSlot] = []
+    idle: list[WarmPoolSlot] = []
+    for candidate in matched_slots:
+        if (
+            candidate.state == "leased"
+            or candidate.lease_owner is not None
+            or candidate.lease_id is not None
+        ):
+            active.append(candidate)
+        else:
+            idle.append(candidate)
     if lease_id is not None:
-        for slot in matched_slots:
+        for slot in active:
             if slot.lease_id == lease_id:
-                return slot
-        for slot in matched_slots:
-            if not _holds_lease(slot) and slot.last_released_lease_id == lease_id:
-                return slot
+                return _ReleaseChoice(slot)
+        for slot in idle:
+            if slot.last_released_lease_id == lease_id:
+                return _ReleaseChoice(slot)
     if owner is not None:
-        for slot in matched_slots:
-            if _holds_lease(slot) and slot.lease_owner == owner:
-                return slot
-    if cool_after and lease_id is None and owner is not None and not force:
-        owned_pending = [
-            slot
-            for slot in matched_slots
-            if not _holds_lease(slot) and slot.cooling_pending and slot.last_released_owner == owner
-        ]
-        if len(owned_pending) == 1:
-            return owned_pending[0]
-    for slot in matched_slots:
-        if _holds_lease(slot):
-            return slot
-    pending_matches = [
-        slot
-        for slot in matched_slots
-        if not _holds_lease(slot)
-        and slot.cooling_pending
-        and (lease_id is None or slot.last_released_lease_id == lease_id)
-        and _owner_matches_released_slot(slot, owner=owner, force=force)
-    ]
-    if len(pending_matches) == 1:
-        return pending_matches[0]
-    return matched_slots[0]
+        for slot in active:
+            if slot.lease_owner == owner:
+                return _ReleaseChoice(slot)
+
+    # An owner may finish their own pending cooldown even when the same alias now
+    # identifies a foreign lease. Force and explicit IDs have different precedence.
+    retry = cool_after and lease_id is None
+    if retry and owner is not None and not force:
+        owned = tuple(
+            s for s in matched_slots if s.cooling_pending and s.last_released_owner == owner
+        )
+        if len(owned) > 1:
+            return _ReleaseChoice(ambiguous=owned)
+        if owned and owned[0] in idle:
+            return _ReleaseChoice(owned[0])
+    if active:
+        return _ReleaseChoice(active[0])
+
+    pending = tuple(
+        s
+        for s in idle
+        if s.cooling_pending
+        and (lease_id is None or s.last_released_lease_id == lease_id)
+        and _owner_matches_released_slot(s, owner=owner, force=force)
+    )
+    if retry and len(pending) > 1:
+        return _ReleaseChoice(ambiguous=pending)
+    return _ReleaseChoice(pending[0] if len(pending) == 1 else matched_slots[0])
 
 
 def release_warm_slot(
@@ -10468,15 +10489,15 @@ def release_warm_slot(
                 and slot.last_released_selector == clean_name
                 and slot not in matched_slots
             )
-        ambiguous_pending = _find_ambiguous_pending_retries(
+        choice = _select_slot_for_release(
             matched_slots,
             lease_id=clean_lease_id,
             owner=clean_owner,
             force=clean_force,
             cool_after=clean_cool_after,
         )
-        if ambiguous_pending:
-            matching_ids = sorted(s.slot_id for s in ambiguous_pending)
+        if choice.ambiguous:
+            matching_ids = sorted(s.slot_id for s in choice.ambiguous)
             if clean_backend is BackendKind.MAC_NATIVE and not clean_allow_stop:
                 return WarmPoolActionResult(
                     ok=True,
@@ -10535,14 +10556,7 @@ def release_warm_slot(
                     "matching_slot_ids": matching_ids,
                 },
             )
-        existing: WarmPoolSlot | None = _select_slot_for_release(
-            matched_slots,
-            lease_id=clean_lease_id,
-            owner=clean_owner,
-            force=clean_force,
-            cool_after=clean_cool_after,
-        )
-
+        existing = choice.target
         if existing is None or (
             existing.state != "leased"
             and existing.lease_owner is None
