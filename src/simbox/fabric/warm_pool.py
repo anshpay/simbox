@@ -1362,20 +1362,63 @@ def _cool_covered_primary_slot(
 def _resolve_cool_committed_state(
     *,
     backend: BackendKind,
-    previous_state: str,
     final_state: str,
     backend_stop_ok: bool,
     cool_covered_primary: bool,
 ) -> str:
-    """Avoid committing a UUID-bound x86sim slot as cooled when its UUID was not confirmed."""
+    """Invalidate cached warm readiness when a UUID-bound x86sim cool is unconfirmed."""
     if (
         backend is BackendKind.LINUX_X86SIM
         and backend_stop_ok
         and final_state in _COOLED_STATES
         and not cool_covered_primary
     ):
-        return previous_state
+        return "cold"
     return final_state
+
+
+def _apply_unconfirmed_cool_outcome(
+    *,
+    backend: BackendKind,
+    target_device_name: str,
+    target_slot_id: str,
+    backend_stop_ok: bool,
+    final_state: str,
+    cool_covered_primary: bool,
+    guard_lost: bool,
+    backend_detail: str,
+    result_ok: bool,
+    result_transition: str,
+    result_detail: str,
+    result_warnings: list[str],
+    out_data: dict[str, Any],
+) -> tuple[bool, str, str]:
+    """Report an incomplete outcome when a UUID-bound x86sim cool did not confirm its target."""
+    if not (
+        backend is BackendKind.LINUX_X86SIM
+        and backend_stop_ok
+        and final_state in _COOLED_STATES
+        and not cool_covered_primary
+    ):
+        return result_ok, result_transition, result_detail
+    out_data["backend_cool_ok"] = True
+    out_data["identity_unconfirmed"] = True
+    if guard_lost:
+        return result_ok, result_transition, result_detail
+    result_warnings.append(
+        sanitize_warning(
+            f"Cooling for {target_slot_id!r} did not confirm the target UUID; "
+            "cooldown remains pending."
+        )
+    )
+    return (
+        False,
+        "identity_unresolved",
+        sanitize_detail(
+            f"Cooling action succeeded for {target_device_name!r}, but backend did not "
+            f"confirm target UUID ({backend_detail}); cooldown remains retryable."
+        ),
+    )
 
 
 def _retire_completed_cool_siblings(
@@ -7613,10 +7656,24 @@ def _cool_pool_device_impl(
             )
             committed_state = _resolve_cool_committed_state(
                 backend=clean_backend,
-                previous_state=previous_state,
                 final_state=final_state,
                 backend_stop_ok=ok,
                 cool_covered_primary=cool_covered_all_stored_candidates,
+            )
+            result_ok, result_transition, result_detail = _apply_unconfirmed_cool_outcome(
+                backend=clean_backend,
+                target_device_name=target_device_name,
+                target_slot_id=target_slot_id,
+                backend_stop_ok=ok,
+                final_state=final_state,
+                cool_covered_primary=cool_covered_all_stored_candidates,
+                guard_lost=guard_lost,
+                backend_detail=detail,
+                result_ok=result_ok,
+                result_transition=result_transition,
+                result_detail=result_detail,
+                result_warnings=result_warnings,
+                out_data=out_data,
             )
             out_data["cooling_completed"] = backend_cool_completed
             final_slot = WarmPoolSlot(
@@ -7938,26 +7995,32 @@ def release_warm_slot(
         if ambiguous_pending:
             matching_ids = sorted(s.slot_id for s in ambiguous_pending)
             if clean_backend is BackendKind.MAC_NATIVE and not clean_allow_stop:
+                matched_states = {s.state for s in ambiguous_pending}
+                sole_state = next(iter(matched_states)) if len(matched_states) == 1 else None
+                reported_state = (
+                    sole_state if sole_state is not None and sole_state != "warm" else "cold"
+                )
                 return WarmPoolActionResult(
                     ok=True,
                     action="release",
                     slot_id=slot_id,
                     device_name=clean_name,
                     backend=clean_backend,
-                    state="warm",
-                    previous_state="warm",
+                    state=reported_state,
+                    previous_state=None,
                     transition="noop",
                     detail=(
-                        f"No warm pool lease held for {clean_name!r}; keeping "
-                        f"{len(matching_ids)} matching mac-native simulator(s) warm "
+                        f"No warm pool lease held for {clean_name!r}; no stop requested for "
+                        f"{len(matching_ids)} matching mac-native simulator row(s) "
                         "(allow_stop=False)."
                     ),
                     slot=None,
                     duration_ms=_duration_ms(started),
                     data={
                         "released": False,
-                        "kept_warm": True,
+                        "kept_warm": False,
                         "dispatched": False,
+                        "no_stop_policy": True,
                         "ambiguous_pending": True,
                         "matching_slot_ids": matching_ids,
                     },
@@ -8023,7 +8086,6 @@ def release_warm_slot(
                 existing is not None
                 and not existing.cooling_pending
                 and existing.late_cool_eligible
-                and existing.state not in _COOLED_STATES
                 and owner_matches_release
                 and clean_lease_id is not None
                 and existing.last_released_lease_id == clean_lease_id
@@ -8187,7 +8249,11 @@ def release_warm_slot(
                 aliases=existing.aliases,
                 identity_unresolved=existing.identity_unresolved,
                 cooling_pending=is_cooling_requested,
-                late_cool_eligible=(not is_cooling_requested) and (existing.lease_id is not None),
+                late_cool_eligible=(
+                    (not is_cooling_requested)
+                    and (existing.lease_id is not None)
+                    and (next_state not in _COOLED_STATES)
+                ),
                 last_released_lease_id=existing.lease_id,
                 last_released_owner=existing.lease_owner,
                 last_released_uuid=released_unique_uuid,
@@ -8292,6 +8358,12 @@ def release_warm_slot(
             ),
         )
         cool_completed = bool(cool_res.data.get("cooling_completed"))
+        is_intentional_no_stop = (
+            cool_res.ok
+            and clean_backend is BackendKind.MAC_NATIVE
+            and not clean_allow_stop
+            and cool_res.transition == "noop"
+        )
         if cool_res.data.get("stale_release"):
             raw_detail = (
                 f"Released lease {prev_lease_id or 'none'} for {target_slot_id!r}, "
@@ -8299,15 +8371,14 @@ def release_warm_slot(
                 if released_now
                 else f"Skipped cooling for {target_slot_id!r}: {cool_res.detail}"
             )
-        elif cool_res.ok and not cool_completed and not cool_res.data.get("kept_warm"):
+        elif is_intentional_no_stop:
             raw_detail = (
                 f"Released lease {prev_lease_id or 'none'} for {target_slot_id!r}; "
-                f"cooling target identity was not confirmed ({cool_res.detail}); "
-                "cooldown remains retryable."
+                f"no stop requested: {cool_res.detail}"
                 if released_now
                 else (
-                    f"Lease already released for {target_slot_id!r}; cooling target "
-                    f"identity was not confirmed ({cool_res.detail}); cooldown remains retryable."
+                    f"Lease already released for {target_slot_id!r}; "
+                    f"no stop requested: {cool_res.detail}"
                 )
             )
         elif cool_res.ok:
@@ -8315,6 +8386,17 @@ def release_warm_slot(
                 f"Released lease {prev_lease_id or 'none'} and cooled: {cool_res.detail}"
                 if released_now
                 else f"Lease already released; cooled {target_slot_id!r}: {cool_res.detail}"
+            )
+        elif cool_res.data.get("identity_unconfirmed"):
+            raw_detail = (
+                f"Released lease {prev_lease_id or 'none'} for {target_slot_id!r}, "
+                f"but cooling target identity was not confirmed ({cool_res.detail}); "
+                "cooldown remains retryable."
+                if released_now
+                else (
+                    f"Lease already released for {target_slot_id!r}, but cooling target "
+                    f"identity was not confirmed ({cool_res.detail}); cooldown remains retryable."
+                )
             )
         elif cool_completed:
             raw_detail = (

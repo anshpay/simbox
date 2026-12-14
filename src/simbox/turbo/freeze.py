@@ -114,6 +114,9 @@ _VALID_DEV_NOSDK_COMMANDS: frozenset[str] = frozenset(
     }
 )
 _UDID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{3,63}\Z")
+_CANONICAL_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z"
+)
 _HOSTNAME_RE = re.compile(
     r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
     r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\.?\Z"
@@ -490,6 +493,7 @@ class FrozenDeviceRecord:
     pids: tuple[tuple[int, int], ...] = ()  # (pid, starttime_ticks)
     cgroup_dev: int | None = None
     cgroup_ino: int | None = None
+    device_uuid: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -502,6 +506,8 @@ class FrozenDeviceRecord:
         if self.cgroup_dev is not None and self.cgroup_ino is not None:
             payload["cgroup_dev"] = self.cgroup_dev
             payload["cgroup_ino"] = self.cgroup_ino
+        if self.device_uuid is not None:
+            payload["device_uuid"] = self.device_uuid
         return payload
 
     @classmethod
@@ -558,6 +564,10 @@ class FrozenDeviceRecord:
                     and 0 <= st <= _MAX_STARTTIME_TICKS
                 ):
                     parsed_pids.append((p, st))
+        raw_uuid = doc.get("device_uuid")
+        device_uuid: str | None = None
+        if isinstance(raw_uuid, str) and _CANONICAL_UUID_RE.match(raw_uuid):
+            device_uuid = raw_uuid.lower()
         return cls(
             device=device,
             method=method,
@@ -566,6 +576,7 @@ class FrozenDeviceRecord:
             pids=tuple(parsed_pids),
             cgroup_dev=cg_dev,
             cgroup_ino=cg_ino,
+            device_uuid=device_uuid,
         )
 
 

@@ -5,14 +5,17 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
+import re
 import signal
 import time
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from simbox.errors import HostCheckError, IphoneBridgeError, SimboxError
 from simbox.native import (
+    NativeSimulatorClient,
     validate_device_name,
     validate_model_name,
     validate_non_neg_int,
@@ -68,6 +71,56 @@ _validate_safe_name = validate_safe_name
 _validate_timeout = validate_timeout
 _wait_cgroup_frozen = wait_cgroup_frozen
 _write_cgroup_freeze_value = write_cgroup_freeze_value
+_CANONICAL_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z"
+)
+
+
+def _extract_canonical_uuids(
+    doc: Mapping[str, Any] | None,
+    *,
+    keys: tuple[str, ...] = ("udid", "uuid", "device_uuid"),
+) -> frozenset[str]:
+    """Return canonical lowercase UUIDs reported under explicit identity keys in ``doc``."""
+    if not isinstance(doc, Mapping):
+        return frozenset()
+    found: set[str] = set()
+    for key in keys:
+        raw = doc.get(key)
+        if isinstance(raw, str):
+            stripped = raw.strip()
+            if _CANONICAL_UUID_RE.match(stripped):
+                found.add(stripped.lower())
+    return frozenset(found)
+
+
+def _match_unique_inventory_uuid(devices: Sequence[Any], device_name: str) -> str | None:
+    """Return the unique canonical UUID matching ``device_name`` in ``devices``, or ``None``."""
+    target_key = device_name.strip().lower()
+    if not target_key:
+        return None
+    matched_entries: list[Mapping[str, Any]] = []
+    for item in devices:
+        entry: Mapping[str, Any] | None = None
+        if hasattr(item, "to_dict"):
+            raw = item.to_dict()
+            if isinstance(raw, Mapping):
+                entry = raw
+        elif isinstance(item, Mapping):
+            entry = item
+        if entry is None:
+            continue
+        for key in ("name", "device", "device_name", "udid", "uuid", "device_uuid", "id"):
+            val = entry.get(key)
+            if isinstance(val, str) and val.strip().lower() == target_key:
+                matched_entries.append(entry)
+                break
+    if len(matched_entries) != 1:
+        return None
+    uuids = _extract_canonical_uuids(matched_entries[0], keys=("udid", "uuid", "device_uuid", "id"))
+    if len(uuids) != 1:
+        return None
+    return next(iter(uuids))
 
 
 class TurboPoolMixin(TurboAutomationMixin):
@@ -238,6 +291,27 @@ class TurboPoolMixin(TurboAutomationMixin):
 
     # --- Tier 1: Paused Cgroup / SIGSTOP Freeze & Instant (<300ms) Thaw ---
 
+    def _probe_device_uuid(self, device_name: str, *, timeout: float) -> str | None:
+        """Query live x86sim inventory to resolve the unique canonical UUID for ``device_name``."""
+        try:
+            list_fn = getattr(self, "list_devices", None)
+            if callable(list_fn):
+                devices = list_fn()
+            elif self._list_devices_fn is not None:
+                devices = self._list_devices_fn()
+            else:
+                client = NativeSimulatorClient(
+                    binary_path=self._binary_override,
+                    paths=self._paths,
+                    env_overrides=self._env_overrides,
+                )
+                devices = client.list_devices(timeout=timeout)
+        except (SimboxError, OSError):
+            return None
+        if not isinstance(devices, Sequence) or isinstance(devices, (str, bytes)):
+            return None
+        return _match_unique_inventory_uuid(devices, device_name)
+
     def freeze_device(
         self,
         device: str,
@@ -265,9 +339,16 @@ class TurboPoolMixin(TurboAutomationMixin):
                     hint=f"Wake it first with 'simbox turbo thaw {clean_dev}'.",
                 )
 
+            # Bracket discovery, ps, and freeze with pre- and post-freeze live inventory probes
+            # under .freeze.lock so device_uuid is recorded ONLY when the same unique canonical
+            # UUID is verified before ps/discovery and immediately after freezing (CR R56 #1).
+            pre_freeze_uuid = self._probe_device_uuid(clean_dev, timeout=clean_timeout)
+
             ps_pids: list[int] = []
+            ps_uuids: frozenset[str] = frozenset()
             try:
                 ps_doc = self.ps(clean_dev, timeout=clean_timeout)
+                ps_uuids = _extract_canonical_uuids(ps_doc)
                 raw_procs = ps_doc.get("processes") or ps_doc.get("procs") or []
                 if isinstance(raw_procs, list):
                     for entry in raw_procs:
@@ -283,6 +364,13 @@ class TurboPoolMixin(TurboAutomationMixin):
                                 ps_pids.append(val)
             except SimboxError:
                 pass
+
+            if len(ps_uuids) > 1 or (
+                len(ps_uuids) == 1
+                and pre_freeze_uuid is not None
+                and next(iter(ps_uuids)) != pre_freeze_uuid
+            ):
+                pre_freeze_uuid = None
 
             pids = _discover_device_pids(clean_dev, ps_pids=ps_pids, proc_root=proc_root)
             if not pids:
@@ -335,6 +423,16 @@ class TurboPoolMixin(TurboAutomationMixin):
                     if exc.cause is not None and not isinstance(exc.cause, Exception):
                         raise exc.cause from exc
                     raise IphoneBridgeError(exc.message) from exc
+                post_freeze_uuid = (
+                    self._probe_device_uuid(clean_dev, timeout=clean_timeout)
+                    if pre_freeze_uuid is not None
+                    else None
+                )
+                verified_uuid = (
+                    post_freeze_uuid
+                    if pre_freeze_uuid is not None and post_freeze_uuid == pre_freeze_uuid
+                    else None
+                )
                 record = FrozenDeviceRecord(
                     device=clean_dev,
                     method="cgroup_v2",
@@ -343,6 +441,7 @@ class TurboPoolMixin(TurboAutomationMixin):
                     pids=tuple(pids),
                     cgroup_dev=cg_dev,
                     cgroup_ino=cg_ino,
+                    device_uuid=verified_uuid,
                 )
             else:
                 my_uid = os.geteuid()
@@ -384,12 +483,23 @@ class TurboPoolMixin(TurboAutomationMixin):
                     raise IphoneBridgeError(
                         f"All processes for native device {clean_dev!r} exited before freeze"
                     )
+                post_freeze_uuid = (
+                    self._probe_device_uuid(clean_dev, timeout=clean_timeout)
+                    if pre_freeze_uuid is not None
+                    else None
+                )
+                verified_uuid = (
+                    post_freeze_uuid
+                    if pre_freeze_uuid is not None and post_freeze_uuid == pre_freeze_uuid
+                    else None
+                )
                 record = FrozenDeviceRecord(
                     device=clean_dev,
                     method="sigstop",
                     frozen_at=now_iso,
                     cgroup_freeze_file=None,
                     pids=tuple(stopped),
+                    device_uuid=verified_uuid,
                 )
             try:
                 atomic_write_json(state_file, record.to_dict())

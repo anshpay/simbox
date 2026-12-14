@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -210,10 +210,12 @@ class TurboRuntimeBase:
         binary_path: Path | str | None = None,
         paths: SimboxPaths | None = None,
         env_overrides: Mapping[str, str] | None = None,
+        list_devices_fn: Callable[[], Sequence[Any]] | None = None,
     ) -> None:
         self._paths = paths or SimboxPaths()
         self._binary_override = binary_path
         self._env_overrides = dict(env_overrides) if env_overrides is not None else None
+        self._list_devices_fn = list_devices_fn
 
     @property
     def binary(self) -> Path:

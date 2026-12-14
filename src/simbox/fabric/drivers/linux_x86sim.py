@@ -409,6 +409,13 @@ class LinuxX86SimDriver:
     def _get_turbo_client(self) -> NativeTurboClient:
         if self._turbo_client_override is not None:
             return self._turbo_client_override
+        if self._client_override is not None:
+            return NativeTurboClient(
+                binary_path=self._binary_path,
+                paths=self.paths,
+                env_overrides=self._effective_env_overrides(),
+                list_devices_fn=self._client_override.list_devices,
+            )
         return NativeTurboClient(
             binary_path=self._binary_path,
             paths=self.paths,
