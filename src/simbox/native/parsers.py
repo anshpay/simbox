@@ -43,6 +43,7 @@ from simbox.native.models import (
     run_x86sim,
     validate_device_name,
     validate_timeout,
+    validate_x86sim_device_path,
 )
 from simbox.native.presets import infer_runtime_platform
 from simbox.native.xcode import x86sim_data_dir
@@ -699,7 +700,17 @@ def probe_x86sim_gpu_report(
     resolved = resolve_x86sim_binary(binary_path, paths=paths)
     args: list[str] = []
     if device is not None:
-        args.extend(["--phone", _validate_device_name(device)])
+        validated_device_path = (
+            validate_x86sim_device_path(device)
+            if isinstance(device, str) and device.startswith("/")
+            else None
+        )
+        phone_selector = (
+            str(validated_device_path)
+            if validated_device_path is not None
+            else _validate_device_name(device)
+        )
+        args.extend(["--phone", phone_selector])
     args.extend(["gpu", "--json"])
     proc = _run_x86sim(
         resolved,

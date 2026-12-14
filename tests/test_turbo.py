@@ -3497,5 +3497,127 @@ def test_round67_retained_thaw_guard_survives_name_reuse_and_digest_rename(
             assert rows == [(udid_b, False)]
         elif mode == "replacement":
             assert (udid_a, True) in rows and (udid_b, False) in rows
+        elif mode == "same":
+            assert (udid_a, True) in rows and (udid_a, False) in rows
         else:
             assert (udid_a, True) in rows
+
+
+@pytest.mark.parametrize(
+    "mode", ["fail_first", "no_resume", "probe_fail_no_resume", "resolver_conflict"]
+)
+def test_round68_turbo_resolver_conflict_and_rollback_preserves_older_generation_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """CR R68 #14 & #15: Turbo UUID probing preserves shared resolver conflict rejections without
+    restoring explicit IDs, and freeze rollback preserves surviving older-generation thaw guards
+    on both unsaved first-write failures and zero-resume cgroup rollback failures."""
+    import errno as _errno
+    from dataclasses import replace
+
+    from simbox.errors import IphoneBridgeError
+    from simbox.native.models import X86SimDevice
+    from simbox.turbo import pool as turbo_pool
+    from simbox.turbo.client import NativeTurboClient
+    from simbox.turbo.freeze import thaw_intent_paths
+
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+    paths = SimboxPaths(home=tmp_path / "home")
+    paths.native_freeze_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+    folder = tmp_path / "device-a64-alpha"
+    folder.mkdir()
+    (folder / "data").mkdir()
+    (folder / "sim.env").write_text(
+        f"SIMULATOR_UDID={udid_b if mode == 'resolver_conflict' else udid_a}\n",
+        encoding="utf-8",
+    )
+    dev_a = X86SimDevice(
+        id=udid_a,
+        name="phone",
+        model="iPhone 18 Pro",
+        os_version="27.2",
+        installed=True,
+        state="Running",
+        home=True,
+        responsive=True,
+        hung=False,
+        memory_mb=100.0,
+        gpu_memory_mb=10.0,
+        cpu_pct=1.0,
+        processes=5,
+        uptime_ms=1000,
+        path=str(folder),
+    )
+    live_inventory: list[X86SimDevice] = [dev_a]
+    client = NativeTurboClient(paths=paths, list_devices_fn=lambda: list(live_inventory))
+    monkeypatch.setenv("SIMBOX_CGROUP_FREEZE_EXCLUSIVE", "1")
+    monkeypatch.setattr(turbo_pool, "_discover_device_pids", lambda *_a, **_kw: [(4242, 123)])
+    cg_file = tmp_path / "cgroup.freeze"
+    cg_file.write_text("0\n", encoding="utf-8")
+    monkeypatch.setattr(
+        turbo_pool, "_find_dedicated_cgroup_freeze_file", lambda *_a, **_kw: cg_file
+    )
+    write_calls: list[str] = []
+
+    def _cg_write(path: Path, val: str, **_kw: object) -> tuple[int, int]:
+        write_calls.append(val)
+        if mode in {"no_resume", "probe_fail_no_resume"} and val == "0" and len(write_calls) > 2:
+            raise IphoneBridgeError("cgroup unfreeze failed")
+        return (10, 20)
+
+    monkeypatch.setattr(turbo_pool, "_write_cgroup_freeze_value", _cg_write)
+
+    if mode == "resolver_conflict":
+        monkeypatch.setattr(client, "ps", lambda *_a, **_kw: {"processes": [{"linux_pid": 4242}]})
+        frozen = client.freeze_device("phone")
+        assert frozen.device_uuid is None
+        return
+
+    ps_uid = [udid_a]
+    monkeypatch.setattr(
+        client,
+        "ps",
+        lambda *_a, **_kw: {"udid": ps_uid[0], "processes": [{"linux_pid": 4242}]},
+    )
+    client.freeze_device("phone")
+    state_file = paths.native_freeze_dir / "phone.json"
+    state_file.with_name("old.json").write_bytes(state_file.read_bytes())
+    client.thaw_device("phone")
+    marker = thaw_intent_paths(state_file.parent, "phone")[0]
+    assert marker.exists()
+
+    # Reuse name "phone" for simulator B and trigger rollback failure.
+    live_inventory[:] = [
+        replace(dev_a, id=udid_b, path="/nonexistent-mock"),
+        replace(dev_a, name="other"),
+    ]
+    ps_uid[0] = udid_b
+    orig_write = turbo_pool.atomic_write_json
+    if mode in {"fail_first", "no_resume"}:
+
+        def _fail_first(path: Path, *args: Any, **kwargs: Any) -> Any:
+            if path == state_file:
+                raise OSError(_errno.EIO, "disk fault")
+            return orig_write(path, *args, **kwargs)
+
+        monkeypatch.setattr(turbo_pool, "atomic_write_json", _fail_first)
+    else:
+        orig_probe = client._probe_device_uuid
+
+        def _fail_second_probe(*args: Any, **kwargs: Any) -> str | None:
+            if state_file.exists():
+                raise OSError(_errno.EIO, "probe failed")
+            return orig_probe(*args, **kwargs)
+
+        monkeypatch.setattr(client, "_probe_device_uuid", _fail_second_probe)
+
+    with pytest.raises(IphoneBridgeError):
+        client.freeze_device("phone")
+
+    assert marker.exists()
+    rows = [
+        (r.device_uuid, r.thaw_recovery_needed) for r in client.list_frozen_devices(strict=True)
+    ]
+    assert (udid_a, True) in rows

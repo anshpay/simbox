@@ -60,7 +60,7 @@ from simbox.fabric.protocol import (
     validate_driver_device_name,
     validate_driver_preset,
 )
-from simbox.native import resolve_x86sim_device_uuid
+from simbox.native import inspect_x86sim_device_udid_from_path, validate_x86sim_device_path
 from simbox.paths import SimboxPaths
 from simbox.turbo.client import NativeTurboClient
 from simbox.turbo.freeze import (
@@ -1046,6 +1046,7 @@ class _LiveDeviceProbe:
     name_reassigned_to_other_uuid: bool = False
     probe_error: str | None = None
     inventory_confirmed_uuid: str | None = None
+    identity_conflict: bool = False
     all_candidates_cooled: bool = False
     unverified_freeze_record: bool = False
     verified_freeze_record_name: str | None = None
@@ -2634,8 +2635,9 @@ def _x86sim_freeze_record_matches(
 
 def _merge_tracked_freeze_basenames(
     *groups: Iterable[str | None],
+    max_items: int | None = _MAX_TRACKED_FREEZE_BASENAMES,
 ) -> tuple[tuple[str, ...], bool]:
-    """Deduplicate and bound tracked freeze basenames, reporting whether capping overflowed."""
+    """Deduplicate and optionally bound tracked freeze basenames, reporting overflow."""
     ordered: list[str] = []
     seen: set[str] = set()
     overflowed = False
@@ -2644,7 +2646,7 @@ def _merge_tracked_freeze_basenames(
             valid = _valid_freeze_record_basename(raw)
             if valid is None or valid in seen:
                 continue
-            if len(ordered) >= _MAX_TRACKED_FREEZE_BASENAMES:
+            if max_items is not None and len(ordered) >= max_items:
                 overflowed = True
                 continue
             seen.add(valid)
@@ -2818,6 +2820,7 @@ def _check_x86sim_freeze_records(
             prior_freeze_record_basename,
         ),
         prior_tracked_freeze_basenames,
+        max_items=None,
     )
     if prior_overflow:
         has_unverified = True
@@ -3003,11 +3006,6 @@ def _extract_entry_identity(
                 raw_uuid = val.strip()
                 norm_uuid = raw_uuid.lower()
                 break
-        if raw_uuid is None and backend is BackendKind.LINUX_X86SIM:
-            resolved_uid = resolve_x86sim_device_uuid(entry)
-            if resolved_uid is not None:
-                raw_uuid = resolved_uid
-                norm_uuid = resolved_uid
 
     for key in _NAME_ENTRY_KEYS:
         val = entry.get(key)
@@ -3019,13 +3017,91 @@ def _extract_entry_identity(
         if backend is BackendKind.ANDROID and _is_android_transient_serial(cleaned):
             continue
         if backend is not BackendKind.ANDROID and _is_uuid(cleaned):
-            if raw_uuid is None:
+            if raw_uuid is None and backend is not BackendKind.LINUX_X86SIM:
                 raw_uuid = cleaned
                 norm_uuid = cleaned.lower()
             continue
         names.append(cleaned)
 
     return raw_uuid, norm_uuid, _merge_aliases(names, backend=backend, max_items=None)
+
+
+def _inspect_action_data_identity(
+    data: Mapping[str, Any],
+    *,
+    backend: BackendKind,
+    ambiguous_names: frozenset[str] = frozenset(),
+) -> tuple[tuple[str, ...], bool]:
+    """Extract safe persistent aliases from action ``data``, reporting any identity conflict.
+
+    For ``LINUX_X86SIM``, returns ``((), True)`` when any top-level or nested device/boot/
+    transition mapping reports contradictory UUIDs, malformed/conflicting ``sim.env`` evidence,
+    an unverified folder, or mismatched ``boot_op_id`` / ``boot_transition.op_id``.
+    """
+    collected: list[str] = []
+    if backend is not BackendKind.LINUX_X86SIM:
+
+        def _collect_simple(mapping: Mapping[str, Any]) -> None:
+            raw_uuid, _norm_uuid, names = _extract_entry_identity(mapping, backend=backend)
+            if raw_uuid is not None:
+                collected.append(raw_uuid)
+            for name in names:
+                if _normalize_alias_key(name, backend=backend) not in ambiguous_names:
+                    collected.append(name)
+
+        _collect_simple(data)
+        for nested_key in ("device", "vm", "simulator"):
+            nested = data.get(nested_key)
+            if isinstance(nested, Mapping):
+                _collect_simple(nested)
+        return _merge_aliases(collected, backend=backend, max_items=None), False
+
+    claimed_uuids: set[str] = set()
+    outer_op = data.get("boot_op_id")
+    raw_bt = data.get("boot_transition")
+    if isinstance(raw_bt, Mapping):
+        bt_op = raw_bt.get("op_id")
+        if (
+            isinstance(outer_op, str)
+            and outer_op.strip()
+            and isinstance(bt_op, str)
+            and bt_op.strip()
+            and outer_op.strip() != bt_op.strip()
+        ):
+            return (), True
+        for uuid_key in ("udid", "device_uuid", "uuid", "id", "device_id"):
+            val = raw_bt.get(uuid_key)
+            if isinstance(val, str) and (uid := _extract_uuid(val.strip())) is not None:
+                claimed_uuids.add(uid)
+    raw_boot = data.get("boot")
+    if isinstance(raw_boot, Mapping):
+        for uuid_key in ("device_uuid", "udid", "uuid", "id", "device_id"):
+            val = raw_boot.get(uuid_key)
+            if isinstance(val, str) and (uid := _extract_uuid(val.strip())) is not None:
+                claimed_uuids.add(uid)
+
+    mappings_to_check: list[Mapping[str, Any]] = [data]
+    for nested_key in ("device", "vm", "simulator"):
+        nested = data.get(nested_key)
+        if isinstance(nested, Mapping):
+            mappings_to_check.append(nested)
+
+    for mapping in mappings_to_check:
+        normalized = _inventory_entry(mapping, backend)
+        if isinstance(normalized, _InventoryConflict):
+            return (), True
+        raw_uuid, norm_uuid, names = _extract_entry_identity(normalized, backend=backend)
+        if norm_uuid is not None:
+            claimed_uuids.add(norm_uuid)
+        if raw_uuid is not None:
+            collected.append(raw_uuid)
+        for name in names:
+            if _normalize_alias_key(name, backend=backend) not in ambiguous_names:
+                collected.append(name)
+
+    if len(claimed_uuids) > 1:
+        return (), True
+    return _merge_aliases(collected, backend=backend, max_items=None), False
 
 
 def _extract_aliases_from_action_data(
@@ -3035,25 +3111,67 @@ def _extract_aliases_from_action_data(
     ambiguous_names: frozenset[str] = frozenset(),
 ) -> tuple[str, ...]:
     """Extract safe persistent aliases from a driver action's ``data`` dict."""
-    collected: list[str] = []
-
-    def _collect_from_mapping(mapping: Mapping[str, Any]) -> None:
-        raw_uuid, _norm_uuid, names = _extract_entry_identity(mapping, backend=backend)
-        if raw_uuid is not None:
-            collected.append(raw_uuid)
-        for name in names:
-            if _normalize_alias_key(name, backend=backend) not in ambiguous_names:
-                collected.append(name)
-
-    _collect_from_mapping(data)
-    for nested_key in ("device", "vm", "simulator"):
-        nested = data.get(nested_key)
-        if isinstance(nested, Mapping):
-            _collect_from_mapping(nested)
-    return _merge_aliases(collected, backend=backend, max_items=None)
+    aliases, _conflict = _inspect_action_data_identity(
+        data, backend=backend, ambiguous_names=ambiguous_names
+    )
+    return aliases
 
 
-def _inspect_live_device_entries(driver: Any) -> list[Mapping[str, Any]] | None:
+@dataclass(frozen=True)
+class _InventoryConflict:
+    """An inconsistent observation can block its claimants but cannot prove readiness."""
+
+    aliases: frozenset[str]
+
+
+type _InventoryEntry = Mapping[str, Any] | _InventoryConflict
+
+
+def _inventory_entry(item: Mapping[str, Any], backend: BackendKind) -> _InventoryEntry:
+    # Capture folder evidence once per inventory snapshot, before taking pool/freeze locks.
+    row = dict(item)
+    if backend is not BackendKind.LINUX_X86SIM:
+        return row
+    claims = {
+        uid
+        for key in ("udid", "device_uuid", "uuid", "id", "device_id")
+        if isinstance(value := row.get(key), str) and (uid := _extract_uuid(value.strip()))
+    }
+    raw_id = row.get("id")
+    env_status, folder_uid = inspect_x86sim_device_udid_from_path(
+        row.get("path"), expected_id=raw_id if isinstance(raw_id, str) else None
+    )
+    if env_status == "ok" and folder_uid is not None:
+        claims.add(folder_uid)
+    names = {
+        _normalize_alias_key(value.strip(), backend=backend)
+        for key in _NAME_ENTRY_KEYS
+        if isinstance(value := row.get(key), str) and value.strip()
+    }
+    is_schema1_folder = isinstance(raw_id, str) and raw_id.startswith("device-a64-")
+    validated_folder = (
+        validate_x86sim_device_path(row.get("path"), expected_id=raw_id)
+        if is_schema1_folder
+        else None
+    )
+    row_state_norm = _normalize_live_device_state(row.get("state"))
+    unverified_folder = is_schema1_folder and (
+        validated_folder is None
+        or (env_status != "ok" and (bool(claims) or row_state_norm != "cold"))
+    )
+    if (
+        env_status == "invalid"
+        or len(claims) > 1
+        or unverified_folder
+        or (not claims and any(_extract_uuid(n) for n in names))
+    ):
+        return _InventoryConflict(frozenset(claims | names))
+    if env_status == "ok" and folder_uid and not row.get("device_uuid"):
+        row["device_uuid"] = folder_uid
+    return row
+
+
+def _inspect_live_device_entries(driver: Any, backend: BackendKind) -> list[_InventoryEntry] | None:
     """Call ``driver.list_devices()`` and return normalized mapping entries."""
     list_fn = getattr(driver, "list_devices", None)
     if not callable(list_fn):
@@ -3061,14 +3179,14 @@ def _inspect_live_device_entries(driver: Any) -> list[Mapping[str, Any]] | None:
     raw_devices = list_fn()
     if not isinstance(raw_devices, Sequence) or isinstance(raw_devices, (str, bytes)):
         return None
-    entries: list[Mapping[str, Any]] = []
+    entries: list[_InventoryEntry] = []
     for item in raw_devices:
         if isinstance(item, Mapping):
-            entries.append(item)
+            entries.append(_inventory_entry(item, backend))
         elif hasattr(item, "to_dict") and callable(item.to_dict):
             converted = item.to_dict()
             if isinstance(converted, Mapping):
-                entries.append(converted)
+                entries.append(_inventory_entry(converted, backend))
     return entries
 
 
@@ -3143,6 +3261,13 @@ def _entry_live_state_with_freeze_info(
                 check.confirmed_basename,
                 check.tracked_basenames,
             )
+        # A live but unready process neither confirms a stopped device nor
+        # permits a cached grant. Legacy adapters may omit both readiness fields.
+        if normalized == "unknown" or (
+            normalized == "running"
+            and (entry.get("home", True) is not True or entry.get("hung", False) is not False)
+        ):
+            return "unready", check.unverified, None, None, check.tracked_basenames
         if check.unverified:
             return "unknown", True, None, None, check.tracked_basenames
     return normalized, False, None, None, ()
@@ -3419,7 +3544,7 @@ def _probe_live_device(
     device_name: str,
     driver: Any,
     *,
-    entries: Sequence[Mapping[str, Any]] | None = None,
+    entries: Sequence[_InventoryEntry] | None = None,
     match_aliases: Iterable[str] = (),
     evaluate_all_stored_uuids: bool = False,
     freeze_index: _X86SimFreezeIndex | None = None,
@@ -3465,7 +3590,7 @@ def _probe_live_device(
     raw_entries = entries
     if raw_entries is None and driver is not None:
         try:
-            raw_entries = _inspect_live_device_entries(driver)
+            raw_entries = _inspect_live_device_entries(driver, backend)
         except (SimboxError, OSError) as exc:
             error_persistent = _merge_aliases(
                 (device_name,),
@@ -3579,7 +3704,21 @@ def _probe_live_device(
 
     parsed_entries: list[tuple[Mapping[str, Any], str | None, str | None, tuple[str, ...]]] = []
     name_to_ids: dict[str, set[str]] = {}
+    search_keys = {_normalize_alias_key(t, backend=backend) for t in search_terms}
     for idx, entry in enumerate(raw_entries):
+        if isinstance(entry, _InventoryConflict):
+            if entry.aliases.isdisjoint(search_keys):
+                continue
+            return _LiveDeviceProbe(
+                live_state="unknown",
+                entry=None,
+                persistent_aliases=error_guard,
+                guard_aliases=search_terms,
+                canonical_uuid=None,
+                ambiguous_display_name=True,
+                identity_conflict=True,
+                probe_error="conflicting or unverified x86sim inventory identity",
+            )
         raw_uuid, norm_uuid, names = _extract_entry_identity(entry, backend=backend)
         parsed_entries.append((entry, raw_uuid, norm_uuid, names))
         distinct_id = norm_uuid or f"__entry_{idx}"
@@ -3589,7 +3728,6 @@ def _probe_live_device(
             )
 
     ambiguous_names = frozenset(k for k, ids in name_to_ids.items() if len(ids) > 1)
-    search_keys = {_normalize_alias_key(t, backend=backend) for t in search_terms}
 
     # CodeRabbit R3 #1, R10 #1, R23 #3 & R24 #2:
     # - When the caller explicitly requests a UUID (direct_uuid is not None, non-Android), ALWAYS
@@ -4112,7 +4250,9 @@ def _probe_live_device(
             and all(st in _COOLED_STATES for st in observed_states)
         )
     )
-    if "running" in observed_states:
+    if "unready" in observed_states:
+        agg_state = "unready"
+    elif "running" in observed_states:
         agg_state = "running"
     elif "unknown" in observed_states:
         agg_state = "unknown"
@@ -5627,11 +5767,12 @@ def _fail_closed_on_probe_error(
     clean_backend: BackendKind,
     owner: str | None,
     existing: WarmPoolSlot | None,
-    probe_error: str | None,
+    probe: _LiveDeviceProbe,
     now: datetime,
     started: float,
 ) -> WarmPoolActionResult | None:
-    """Fail closed when list_devices() failed while unresolved leases exist."""
+    """Reject conflicting identities, or inventory failures with unresolved leases."""
+    probe_error = probe.probe_error
     if probe_error is None:
         return None
     is_alias_backend = clean_backend in _ALIAS_CAPABLE_BACKENDS
@@ -5649,6 +5790,21 @@ def _fail_closed_on_probe_error(
     )
     target_dev = existing.device_name if existing is not None else clean_name
     prev_state = existing.state if existing is not None else "cold"
+
+    if probe.identity_conflict:
+        return WarmPoolActionResult(
+            ok=False,
+            action=action,
+            slot_id=target_id,
+            device_name=target_dev,
+            backend=clean_backend,
+            state=prev_state,
+            previous_state=prev_state,
+            transition="refused_identity",
+            detail=probe_error,
+            slot=existing,
+            duration_ms=_duration_ms(started),
+        )
 
     # Check if any active simlock lease (any owner on cool; foreign owner on acquire/warm)
     # exists on the host whose alias or live Android serial cannot be ruled out.
@@ -6702,6 +6858,15 @@ def _evaluate_warm_or_acquire_locked(
                     or priority_overflow
                     or slot_has_unresolved_identity
                     or needs_simulator_probe
+                    # Cache-only callers rely on explicit reconcile and the locked
+                    # freeze check. Automatic recovery must revalidate a bound identity.
+                    or (
+                        has_driver
+                        and clean_auto_warm
+                        and clean_backend is BackendKind.LINUX_X86SIM
+                        and primary_slot is not None
+                        and primary_slot.canonical_uuid() is not None
+                    )
                 ):
                     needs_inventory_before_grant = True
                     unverifiable_foreign_simlock = foreign_simlock
@@ -7438,7 +7603,7 @@ def _warm_or_acquire_slot(
                 clean_backend=clean_backend,
                 owner=clean_owner,
                 existing=matched_pre[0] if matched_pre else None,
-                probe_error=probe.probe_error,
+                probe=probe,
                 now=datetime.now(UTC),
                 started=started,
             )
@@ -7468,7 +7633,7 @@ def _warm_or_acquire_slot(
                     ambiguous_names=probe.ambiguous_names,
                     ambiguous_display_name=probe.ambiguous_display_name,
                     extra_live_aliases=probe.live_ephemeral_aliases,
-                    probed_live_state=probe.live_state,
+                    probed_live_state="cold" if probe.live_state == "unready" else probe.live_state,
                     inventory_confirmed_uuid=probe.inventory_confirmed_uuid,
                     android_identity_confirmed=_probe_uniquely_confirms_android_running(
                         clean_backend,
@@ -7754,14 +7919,15 @@ def _warm_or_acquire_slot(
             detail = sanitize_detail(str(exc)) or f"Failed to warm {clean_name!r}"
             extra_data = {"error_type": type(exc).__name__}
 
+        extracted_post_aliases, boot_action_identity_conflict = _inspect_action_data_identity(
+            extra_data,
+            backend=clean_backend,
+            ambiguous_names=probe.ambiguous_names,
+        )
         post_aliases = (
             ()
-            if probe.ambiguous_display_name
-            else _extract_aliases_from_action_data(
-                extra_data,
-                backend=clean_backend,
-                ambiguous_names=probe.ambiguous_names,
-            )
+            if (probe.ambiguous_display_name or boot_action_identity_conflict)
+            else extracted_post_aliases
         )
         post_live_ephemeral = (
             _extract_live_android_serials(extra_data)
@@ -7844,6 +8010,7 @@ def _warm_or_acquire_slot(
             and clean_owner is not None
             and clean_backend in _UUID_SIMULATOR_BACKENDS
             and not preserve_legacy_unanchored_sim
+            and not boot_action_identity_conflict
             and probe.inventory_confirmed_uuid is None
             and boot_verified_uuid is None
             and not probe.ambiguous_display_name
@@ -7929,14 +8096,22 @@ def _warm_or_acquire_slot(
             boot_identity_mismatch = (
                 ok
                 and clean_backend is BackendKind.LINUX_X86SIM
-                and not cur_slot.identity_unresolved
-                and boot_verified_uuid is not None
                 and (
-                    (
-                        probe.inventory_confirmed_uuid is not None
-                        and boot_verified_uuid != probe.inventory_confirmed_uuid
+                    boot_action_identity_conflict
+                    or (
+                        not cur_slot.identity_unresolved
+                        and boot_verified_uuid is not None
+                        and (
+                            (
+                                probe.inventory_confirmed_uuid is not None
+                                and boot_verified_uuid != probe.inventory_confirmed_uuid
+                            )
+                            or (
+                                bool(cur_stored_uuids)
+                                and boot_verified_uuid not in cur_stored_uuids
+                            )
+                        )
                     )
-                    or (bool(cur_stored_uuids) and boot_verified_uuid not in cur_stored_uuids)
                 )
             )
             alias_overflow_error: str | None = None
@@ -8189,8 +8364,13 @@ def _warm_or_acquire_slot(
                 result_ok = False
                 result_transition = "identity_mismatch"
                 result_detail = sanitize_detail(
-                    f"x86sim device {target_device_name!r} booted unexpected UUID "
-                    f"{boot_verified_uuid!r}; refusing to attribute it to the bound slot."
+                    f"x86sim device {target_device_name!r} booted with conflicting or unverified "
+                    "identity evidence; refusing to attribute it to the bound slot."
+                    if boot_action_identity_conflict
+                    else (
+                        f"x86sim device {target_device_name!r} booted unexpected UUID "
+                        f"{boot_verified_uuid!r}; refusing to attribute it to the bound slot."
+                    )
                 )
                 result_warnings = (
                     sanitize_warning(
@@ -8653,6 +8833,7 @@ def _warm_or_acquire_slot(
                         alias_overflow_error is not None
                         or post_already_running_frozen
                         or post_already_running_unverified
+                        or boot_identity_mismatch
                         or (ok and (post_android_not_running or android_ambiguity_unresolved))
                     )
                     else (None if ok else sanitize_detail(detail))
@@ -9035,6 +9216,8 @@ def _compute_cool_abort_fallback_state(
     #   cached 'warm' state.
     # - If the row changed after a 'running' probe or the display name is ambiguous, preserve the
     #   newer committed state instead of fabricating 'warm'.
+    if probe_live_state == "unready":
+        return "cold"
     if probe_live_state in {"cold", "frozen", "standby"}:
         return probe_live_state
     if slot_changed_since_probe or ambiguous_display_name:
@@ -9274,9 +9457,10 @@ def _cool_pool_device_impl(
             and row.last_released_lease_id == released_lease_id
             and (
                 clean_backend is not BackendKind.MAC_NATIVE
-                or row.last_released_uuid is None
                 or (
-                    _extract_uuid(row.last_released_uuid) == direct_uuid == row.canonical_uuid()
+                    direct_uuid is not None
+                    and row.last_released_uuid is not None
+                    and _extract_uuid(row.last_released_uuid) == direct_uuid == row.canonical_uuid()
                     and not _slot_aliases_have_multiple_uuids(clean_backend, row.all_aliases())
                 )
             )
@@ -9500,7 +9684,7 @@ def _cool_pool_device_impl(
                     clean_backend=clean_backend,
                     owner=None,
                     existing=primary_pre,
-                    probe_error=probe.probe_error,
+                    probe=probe,
                     now=datetime.now(UTC),
                     started=started,
                 )
@@ -10778,10 +10962,11 @@ def release_warm_slot(
                 ambig_detail = (
                     "Multiple slots claim this lease ID. Specify a unique device UUID."
                     if uuid_distinguishes
-                    else (
-                        "Multiple slots claim this lease ID for overlapping identities; "
-                        f"inspect and resolve the duplicate claims using matching_slot_ids "
-                        f"({', '.join(matching_ids)})."
+                    else sanitize_detail(
+                        f"Multiple slots ({len(matching_ids)}) claim this lease ID for "
+                        "overlapping identities; inspect and resolve the duplicate claims "
+                        f"using matching_slot_ids ({', '.join(matching_ids)}).",
+                        max_len=MAX_DETAIL_LENGTH,
                     )
                 )
                 return WarmPoolActionResult(
@@ -11090,11 +11275,19 @@ def release_warm_slot(
             stable_uuid = (
                 cool_target_slot.canonical_uuid() if cool_target_slot is not None else None
             )
+            released_uuid = (
+                _extract_uuid(cool_target_slot.last_released_uuid)
+                if cool_target_slot is not None and cool_target_slot.last_released_uuid is not None
+                else None
+            )
             has_ambiguous_uuids = (
                 cool_target_slot is not None
                 and _slot_aliases_have_multiple_uuids(clean_backend, cool_target_slot.all_aliases())
             )
-            if stable_uuid is None or has_ambiguous_uuids:
+            missing_or_mismatched_release_uuid = clean_backend is BackendKind.MAC_NATIVE and (
+                released_uuid is None or released_uuid != stable_uuid
+            )
+            if stable_uuid is None or has_ambiguous_uuids or missing_or_mismatched_release_uuid:
                 # CodeRabbit R18 #5: Require a unique canonical UUID from the released row before
                 # dispatching a simulator release-driven stop, preventing a reused display name
                 # from stopping a different simulator while preserving cooling_pending!
@@ -11347,7 +11540,7 @@ def get_warm_pool_status(
 def _probe_reconcile_slot(
     clean_paths: SimboxPaths,
     slot: WarmPoolSlot,
-    entries: Sequence[Mapping[str, Any]],
+    entries: Sequence[_InventoryEntry],
     *,
     freeze_index: _X86SimFreezeIndex | None,
     freeze_lock_ok: bool,
@@ -11462,9 +11655,9 @@ def _probe_backends_for_reconcile(
     driver_map: Mapping[BackendKind, Any],
     registry: DriverRegistry | None,
     accumulated_warnings: list[str],
-) -> tuple[dict[BackendKind, list[Mapping[str, Any]]], tuple[str, _FreezeDirSig | None]]:
+) -> tuple[dict[BackendKind, list[_InventoryEntry]], tuple[str, _FreezeDirSig | None]]:
     """Probe live driver inventories outside lock, capturing pre-probe x86sim freeze signature."""
-    live_entries_by_backend: dict[BackendKind, list[Mapping[str, Any]]] = {}
+    live_entries_by_backend: dict[BackendKind, list[_InventoryEntry]] = {}
     x86sim_pre_probe_sig: tuple[str, _FreezeDirSig | None] = ("no_stat", None)
     for bk in backends_to_probe:
         if bk is BackendKind.PHYSICAL_IOS:
@@ -11483,7 +11676,7 @@ def _probe_backends_for_reconcile(
         if bk is BackendKind.LINUX_X86SIM:
             x86sim_pre_probe_sig = _capture_x86sim_freeze_dir_signature(clean_paths)
         try:
-            entries = _inspect_live_device_entries(resolved_drv)
+            entries = _inspect_live_device_entries(resolved_drv, bk)
         except (SimboxError, OSError) as exc:
             accumulated_warnings.append(
                 sanitize_warning(
@@ -11639,6 +11832,22 @@ def reconcile_warm_pool(
                     freeze_index=effective_x86sim_freeze_index,
                     freeze_lock_ok=x86sim_freeze_lock_ok,
                 )
+                if probe.identity_conflict:
+                    accumulated_warnings.append(
+                        sanitize_warning(f"Cannot reconcile {slot.slot_id!r}: {probe.probe_error}")
+                    )
+                    # Invalidate cached readiness without retiring any generation,
+                    # holder, pending operation, or tracked recovery evidence.
+                    if slot.state in {"warm", "leased"}:
+                        slot = replace(
+                            slot,
+                            state="cold",
+                            revision=slot.revision + 1,
+                            updated_at=now.astimezone(UTC).isoformat(),
+                        )
+                        changed = True
+                    reconciled_slots.append(slot)
+                    continue
                 live_state = probe.live_state
 
                 has_active = slot.has_active_lease(now=now)
@@ -11698,7 +11907,7 @@ def reconcile_warm_pool(
                     # duplicate entry with ambiguous=True) MUST mark state='cold' and
                     # identity_unresolved=True even while preserving active lease fields!
                     target_state = "cold"
-                elif unanchored_sim_cool_pending:
+                elif unanchored_sim_cool_pending or live_state == "unready":
                     target_state = "cold"
                 elif live_state == "running":
                     if preserve_lease:

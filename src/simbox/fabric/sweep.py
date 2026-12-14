@@ -107,6 +107,21 @@ _A11Y_CHILD_KEYS: tuple[str, ...] = ("children", "elements", "subviews")
 
 VALID_SWEEP_AXES: frozenset[str] = frozenset({"posture", "appearance", "dynamic_type", "locale"})
 
+# Match topology's strict device backend pins without cross-module private imports.
+_STRICT_SWEEP_BACKENDS: frozenset[BackendKind] = frozenset(
+    {
+        BackendKind.PHYSICAL_IOS,
+        BackendKind.MAC_TART_VM,
+        BackendKind.ANDROID,
+    }
+)
+_UUID_ADDRESSED_CLEANUP_BACKENDS: frozenset[BackendKind] = frozenset(
+    {
+        BackendKind.LINUX_X86SIM,
+        BackendKind.MAC_NATIVE,
+    }
+)
+
 VALID_A11Y_VIOLATION_KINDS: frozenset[str] = frozenset(
     {
         "missing_label",
@@ -2259,6 +2274,15 @@ def _cleanup_booted_devices(
         else:
             driver, target_name = entry
             stop_by_uuid = is_uuid_identifier(target_name) and target_name != dev_name
+        driver_backend = getattr(driver, "backend", None)
+        if not stop_by_uuid and driver_backend in _UUID_ADDRESSED_CLEANUP_BACKENDS:
+            warnings.append(
+                sanitize_warning(
+                    f"Skipping cleanup stop for {dev_name!r} on {node_id}: boot did not "
+                    "confirm a verified simulator UUID; stop the device manually if still running."
+                )
+            )
+            continue
         try:
             stop_res = call_driver_stop_device(
                 driver, target_name, by_uuid=stop_by_uuid, allow_ambiguous_cli=False
@@ -2501,6 +2525,11 @@ def run_visual_sweep(
             platform=cell.platform,
             runtime=cell.runtime,
             preferred_backends=preferred,
+            required_backends=(
+                (cell.preferred_backend,)
+                if cell.preferred_backend in _STRICT_SWEEP_BACKENDS
+                else ()
+            ),
             required_labels=plan.required_labels,
         )
         try:

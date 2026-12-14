@@ -5605,6 +5605,29 @@ class TestAstraReviewFixes:
         assert down.ok, down.errors
         assert drv.stop_calls == [(udid, True, False, False)]
 
+        # Also exercise rollback directly: first UUID-named device boots, second device fails.
+        rb_paths = SimboxPaths(home=tmp_path / "simbox-rollback")
+        rb_drv = _FakeDriver(
+            BackendKind.LINUX_X86SIM,
+            HardwareProvenance.LINUX_EMULATED,
+            boot_data_by_device={udid: {"udid": udid, "lifecycle_transition": "started"}},
+            fail_boot_devices={"second"},
+        )
+        rb_reg = DriverRegistry()
+        rb_reg.register(rb_drv)
+        rb_spec = SimboxProjectSpec(
+            project_name="uuid-named-rollback",
+            devices=(
+                DeviceSpec(name=udid, platform="ios", preset="iphone-18-pro"),
+                DeviceSpec(name="second", platform="ios", preset="iphone-18-pro"),
+            ),
+        )
+        rb_up = apply_topology(
+            rb_spec, paths=rb_paths, registry=rb_reg, dry_run=False, record_provenance=False
+        )
+        assert rb_up.ok is False
+        assert rb_drv.stop_calls == [(udid, True, False, False)]
+
 
 @pytest.mark.parametrize("kind", ["legacy", "name", "uuid", "typo", False, None, []])
 def test_teardown_accepts_only_known_selector_kinds(tmp_path: Path, kind: object) -> None:
@@ -5642,3 +5665,105 @@ def test_teardown_accepts_only_known_selector_kinds(tmp_path: Path, kind: object
         with pytest.raises(FabricError, match="device_id_kind"):
             teardown_topology(spec, paths=paths, registry=registry, dry_run=False)
         assert not driver.stop_calls and state.read_bytes() == before
+
+
+def test_round68_provisional_rollback_uuid_provenance_exception_target_and_empty_udid_guard(
+    tmp_path: Path,
+) -> None:
+    """CR R68 #6, #7 & body c131a52cc004223e03084981: Provisional partial-boot rollback preserves
+    verified UUID provenance (including degraded records on failed rollback), exception tracker
+    derives target and kind from the same explicit IDs and rejects conflicts, and empty udid
+    cannot authorize UUID teardown."""
+    from types import SimpleNamespace
+
+    from simbox.fabric import topology as topo_mod
+
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+
+    # 1. Partial boot failure with verified UUID forwards by_uuid=True on rollback & persists uuid.
+    for fail_stop in (False, True):
+        paths = SimboxPaths(home=tmp_path / f"partial-{fail_stop}")
+        drv = _FakeDriver(
+            BackendKind.LINUX_X86SIM,
+            HardwareProvenance.LINUX_EMULATED,
+            boot_data_by_device={
+                "phone": {"partial_boot": True, "lifecycle_transition": "started", "udid": udid_a}
+            },
+            fail_boot_devices={"phone"},
+            fail_stop_devices={udid_a} if fail_stop else set(),
+        )
+        reg = DriverRegistry()
+        reg.register(drv)
+        spec = SimboxProjectSpec(
+            project_name="partial-proj",
+            devices=(DeviceSpec(name="phone", platform="ios", preset="iphone-18-pro"),),
+        )
+        up = apply_topology(spec, paths=paths, registry=reg, dry_run=False, record_provenance=False)
+        assert up.ok is False
+        assert drv.stop_calls == [(udid_a, True, False, False)]
+        persisted = load_topology_state(paths).get("projects", {})
+        if fail_stop:
+            dev_row = persisted["partial-proj"]["devices"][0]
+            assert dev_row["device_id"] == udid_a and dev_row["device_id_kind"] == "uuid"
+        else:
+            assert "partial-proj" not in persisted
+
+    # 2. Exception tracker resolves explicit IDs + provenance together and vetoes conflicts.
+    for mode in ("id", "shadow", "conflict", "agree", "name"):
+        name = udid_b if mode == "shadow" else "phone"
+        trans: dict[str, Any] = {"device": name, "did_transition": True, "prior_state": "stopped"}
+        if mode != "name":
+            trans["device_id"] = udid_a
+        if mode in {"conflict", "agree"}:
+            trans["udid"] = udid_b if mode == "conflict" else udid_a
+        fake_drv = SimpleNamespace(last_boot_transition=trans)
+        targets: list[tuple[str, str, BackendKind, str]] = []
+        active: dict[Any, dict[str, Any]] = {}
+        tracker = topo_mod._BootProvisionalTracker(
+            dev=DeviceSpec(name=name, platform="ios", preset="iphone-18-pro"),
+            act=SimpleNamespace(node_id="local-x86sim", backend=BackendKind.LINUX_X86SIM),  # type: ignore[arg-type]
+            route=None,
+            rollback_targets=targets,
+            active_devices_state=active,
+            executed_routes_by_device={},
+        )
+        tracker.reconcile_boot_exception(
+            driver=fake_drv,  # type: ignore[arg-type]
+            clear_if_unknown=False,
+            resolved_id=name,
+            other_owners_by_name={},
+            other_owners_by_id={},
+            prior_owned_devices={},
+        )
+        if mode == "conflict":
+            assert targets == [] and active == {}
+        else:
+            rows = [(r["device_id"], r["device_id_kind"]) for r in active.values()]
+            assert rows == [(name, "name") if mode == "name" else (udid_a, "uuid")]
+
+    # 3. Empty udid with device_id_kind="uuid" is rejected instead of falling back to device_name.
+    paths_e = SimboxPaths(home=tmp_path / "empty-udid")
+    drv_e = _FakeDriver(
+        BackendKind.LINUX_X86SIM,
+        HardwareProvenance.LINUX_EMULATED,
+        boot_data_by_device={udid_a: {"udid": udid_a, "lifecycle_transition": "started"}},
+    )
+    reg_e = DriverRegistry()
+    reg_e.register(drv_e)
+    spec_e = SimboxProjectSpec(
+        project_name="empty-udid-proj",
+        devices=(DeviceSpec(name=udid_a, platform="ios", preset="iphone-18-pro"),),
+    )
+    assert apply_topology(
+        spec_e, paths=paths_e, registry=reg_e, dry_run=False, record_provenance=False
+    ).ok
+    state_file = paths_e.home / "fabric" / TOPOLOGY_STATE_FILENAME
+    raw = json.loads(state_file.read_text(encoding="utf-8"))
+    item = raw["projects"]["empty-udid-proj"]["devices"][0]
+    item.pop("device_id")
+    item["udid"] = ""
+    state_file.write_text(json.dumps(raw), encoding="utf-8")
+    with pytest.raises(FabricError, match="device_id_kind"):
+        teardown_topology(spec_e, paths=paths_e, registry=reg_e, dry_run=False)
+    assert drv_e.stop_calls == []

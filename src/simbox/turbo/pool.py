@@ -250,6 +250,76 @@ def _clear_thaw_intent_if_unneeded(
     _clear_thaw_intent(freeze_dir, clean_dev, intent_path)
 
 
+def _restore_prior_thaw_intent_or_clear(
+    freeze_dir: Path,
+    clean_dev: str,
+    intent_path: Path | None = None,
+    *,
+    exclude_name: str,
+    drop_fp: str | None = None,
+    drop_sha256: str | None = None,
+) -> None:
+    """Drop an unused current-record intent while preserving any surviving prior guards."""
+    surviving_guards, had_err = _collect_surviving_intent_guards(
+        freeze_dir,
+        clean_dev,
+        exclude_name=exclude_name,
+    )
+    if had_err:
+        return
+    other_guards = [
+        item
+        for item in surviving_guards
+        if (item.get("record_fingerprint"), item.get("record_sha256")) != (drop_fp, drop_sha256)
+    ]
+    if not other_guards:
+        _clear_thaw_intent(freeze_dir, clean_dev, intent_path)
+        return
+    head_idx = next(
+        (
+            idx
+            for idx, item in enumerate(other_guards)
+            if isinstance(item.get("record_sha256"), str) and bool(item.get("record_sha256"))
+        ),
+        None,
+    )
+    if head_idx is None:
+        return
+    head = other_guards[head_idx]
+    rest = [item for idx, item in enumerate(other_guards) if idx != head_idx]
+    payload: dict[str, Any] = {
+        "device": clean_dev,
+        "device_uuid": head.get("device_uuid"),
+        "state_filename": f"{clean_dev}.json",
+        "record_sha256": head["record_sha256"],
+        "started_at": datetime.now(UTC).isoformat(),
+    }
+    if isinstance(head.get("record_fingerprint"), str) and head["record_fingerprint"]:
+        payload["record_fingerprint"] = head["record_fingerprint"]
+    if rest:
+        payload["retained_records"] = rest
+    primary, fallback = thaw_intent_paths(freeze_dir, clean_dev)
+    try:
+        written = _write_durable_marker_with_fallback(
+            primary,
+            fallback,
+            payload,
+            error_prefix=f"Cannot restore prior thaw intent for {clean_dev!r}",
+            hint=f"Inspect thaw-intent markers under {freeze_dir}.",
+        )
+    except IphoneBridgeError as exc:
+        logger.warning("%s; keeping existing thaw-intent guard on disk", exc)
+        return
+    for candidate in (primary, fallback):
+        if candidate != written:
+            try:
+                candidate.unlink(missing_ok=True)
+            except OSError:
+                continue
+            with contextlib.suppress(OSError):
+                fsync_dir(candidate.parent)
+
+
 def _write_thaw_intent(
     freeze_dir: Path,
     *,
@@ -365,8 +435,6 @@ def _clear_thaw_repair_marker(freeze_dir: Path, clean_dev: str) -> None:
             continue
         with contextlib.suppress(OSError):
             fsync_dir(path.parent)
-    with contextlib.suppress(OSError):
-        (freeze_dir / f".{clean_dev}.fallback-refused").unlink(missing_ok=True)
 
 
 def _read_thaw_intent_for_listing(path: Path) -> tuple[dict[str, Any] | None, bool]:
@@ -722,24 +790,15 @@ def _match_unique_inventory_uuid(devices: Sequence[Any], device_name: str) -> st
                 matched = True
                 break
         if not matched:
-            resolved_uid = resolve_x86sim_device_uuid(item)
+            resolved_uid = resolve_x86sim_device_uuid(entry)
             if resolved_uid is not None and resolved_uid == target_key:
                 matched = True
         if matched:
             matched_entries.append((item, entry))
     if len(matched_entries) != 1:
         return None
-    matched_item, matched_entry = matched_entries[0]
-    uuids = _extract_canonical_uuids(matched_entry, keys=("udid", "uuid", "device_uuid", "id"))
-    if len(uuids) > 1:
-        return None
-    resolved_uid = resolve_x86sim_device_uuid(matched_item)
-    if len(uuids) == 1:
-        explicit_uid = next(iter(uuids))
-        if resolved_uid is not None and resolved_uid != explicit_uid:
-            return None
-        return explicit_uid
-    return resolved_uid
+    _matched_item, matched_entry = matched_entries[0]
+    return resolve_x86sim_device_uuid(matched_entry)
 
 
 class TurboPoolMixin(TurboAutomationMixin):
@@ -1126,6 +1185,9 @@ class TurboPoolMixin(TurboAutomationMixin):
                         f"Failed to save freeze metadata for {clean_dev!r}: {exc}"
                     ) from exc
                 raise
+            with contextlib.suppress(OSError):
+                (state_file.parent / f".{clean_dev}.fallback-refused").unlink(missing_ok=True)
+                fsync_dir(state_file.parent)
         return record
 
     def _rollback_freeze(
@@ -1139,6 +1201,7 @@ class TurboPoolMixin(TurboAutomationMixin):
     ) -> None:
         """Keep recovery metadata under the freeze lock unless rollback is confirmed."""
         intent_path: Path | None = None
+        raw_state: bytes | None = None
         file_may_exist = saved
         if not file_may_exist:
             try:
@@ -1280,11 +1343,29 @@ class TurboPoolMixin(TurboAutomationMixin):
                                 else None
                             ),
                         )
-            else:
-                _clear_thaw_intent(state_file.parent, record.device, intent_path)
+            elif intent_path is not None:
+                _clear_thaw_intent_if_unneeded(
+                    state_file.parent,
+                    record.device,
+                    intent_path,
+                    exclude_name="",
+                    record_fp=freeze_record_fingerprint(record),
+                    record_sha256=(
+                        hash_freeze_record_bytes(raw_state) if raw_state is not None else None
+                    ),
+                )
             return
-        if not resumed_pids:
-            _clear_thaw_intent(state_file.parent, record.device, intent_path)
+        if not resumed_pids and intent_path is not None:
+            _restore_prior_thaw_intent_or_clear(
+                state_file.parent,
+                record.device,
+                intent_path,
+                exclude_name=state_file.name,
+                drop_fp=freeze_record_fingerprint(record),
+                drop_sha256=(
+                    hash_freeze_record_bytes(raw_state) if raw_state is not None else None
+                ),
+            )
         if not saved:
             # Retry the initial write if storage failed and the device is still paused.
             try:
@@ -1490,8 +1571,13 @@ class TurboPoolMixin(TurboAutomationMixin):
             if record.method == "cgroup_v2":
                 if not record.cgroup_freeze_file:
                     if not prior_intent_active:
-                        _clear_thaw_intent_if_unneeded(
-                            freeze_dir, clean_dev, intent_path, exclude_name=state_file.name
+                        _restore_prior_thaw_intent_or_clear(
+                            freeze_dir,
+                            clean_dev,
+                            intent_path,
+                            exclude_name=state_file.name,
+                            drop_fp=record_fp,
+                            drop_sha256=record_sha256,
                         )
                     raise IphoneBridgeError(
                         f"Corrupted cgroup freeze state for {clean_dev!r}: missing cgroup path"
@@ -1517,8 +1603,13 @@ class TurboPoolMixin(TurboAutomationMixin):
                     stale_record_retired = True
                 except (SimboxError, OSError):
                     if not self.last_thaw_left_running and not prior_intent_active:
-                        _clear_thaw_intent_if_unneeded(
-                            freeze_dir, clean_dev, intent_path, exclude_name=state_file.name
+                        _restore_prior_thaw_intent_or_clear(
+                            freeze_dir,
+                            clean_dev,
+                            intent_path,
+                            exclude_name=state_file.name,
+                            drop_fp=record_fp,
+                            drop_sha256=record_sha256,
                         )
                     raise
             else:
@@ -1559,12 +1650,22 @@ class TurboPoolMixin(TurboAutomationMixin):
                         )
                         self.last_thaw_left_running = not all_refrozen
                         if all_refrozen and not prior_intent_active:
-                            _clear_thaw_intent_if_unneeded(
-                                freeze_dir, clean_dev, intent_path, exclude_name=state_file.name
+                            _restore_prior_thaw_intent_or_clear(
+                                freeze_dir,
+                                clean_dev,
+                                intent_path,
+                                exclude_name=state_file.name,
+                                drop_fp=record_fp,
+                                drop_sha256=record_sha256,
                             )
                     elif isinstance(exc, (SimboxError, OSError)) and not prior_intent_active:
-                        _clear_thaw_intent_if_unneeded(
-                            freeze_dir, clean_dev, intent_path, exclude_name=state_file.name
+                        _restore_prior_thaw_intent_or_clear(
+                            freeze_dir,
+                            clean_dev,
+                            intent_path,
+                            exclude_name=state_file.name,
+                            drop_fp=record_fp,
+                            drop_sha256=record_sha256,
                         )
                     raise
                 resumed = len(resumed_pids)
@@ -1626,8 +1727,13 @@ class TurboPoolMixin(TurboAutomationMixin):
                     if refrozen:
                         self.last_thaw_left_running = False
                 if refrozen and not prior_intent_active:
-                    _clear_thaw_intent_if_unneeded(
-                        freeze_dir, clean_dev, intent_path, exclude_name=state_file.name
+                    _restore_prior_thaw_intent_or_clear(
+                        freeze_dir,
+                        clean_dev,
+                        intent_path,
+                        exclude_name=state_file.name,
+                        drop_fp=record_fp,
+                        drop_sha256=record_sha256,
                     )
                 status_note = (
                     "device was re-frozen to match the retained record"

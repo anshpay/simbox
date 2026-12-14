@@ -2659,6 +2659,13 @@ def test_start_device_bounded_settle_fail_closed_and_slow_restart_readiness(
     exe.chmod(0o700)
     paths = SimboxPaths(home=tmp_path / "home")
 
+    folder = tmp_path / "device-a64-iphone18"
+    folder.mkdir()
+    (folder / "data").mkdir()
+    (folder / "sim.env").write_text(
+        "SIMULATOR_UDID=11111111-aaaa-4bbb-8ccc-111111111111\n", encoding="utf-8"
+    )
+
     def _run_driver_case(
         steps: list[str],
         *,
@@ -2672,7 +2679,12 @@ def test_start_device_bounded_settle_fail_closed_and_slow_restart_readiness(
 
         monkeypatch.setattr("simbox.native.client.time.monotonic", lambda: clock[0])
         monkeypatch.setattr("simbox.native.client.time.sleep", _advance)
-        seq = iter(steps if home_timeout != 180.0 else ["off", *steps])
+        target = "iphone18" if home_timeout != 180.0 else str(folder)
+        # The driver independently verifies the final inventory after native settle.
+        sequence = ["off", *steps] if home_timeout == 180.0 else list(steps)
+        if steps[-1] == "ready":
+            sequence.append("ready")
+        seq = iter(sequence)
         polls: list[tuple[str, float]] = []
 
         def _fake_run_bounded(
@@ -2693,7 +2705,8 @@ def test_start_device_bounded_settle_fail_closed_and_slow_restart_readiness(
                     rows = [
                         {
                             "name": "iphone18",
-                            "id": "1",
+                            "id": folder.name,
+                            "path": str(folder),
                             "installed": True,
                             "state": "running",
                             "home": True,
@@ -2704,7 +2717,8 @@ def test_start_device_bounded_settle_fail_closed_and_slow_restart_readiness(
                     rows = [
                         {
                             "name": "iphone18",
-                            "id": "1",
+                            "id": folder.name,
+                            "path": str(folder),
                             "installed": True,
                             "state": "running",
                             "home": False,
@@ -2715,7 +2729,8 @@ def test_start_device_bounded_settle_fail_closed_and_slow_restart_readiness(
                     rows = [
                         {
                             "name": "iphone18",
-                            "id": "1",
+                            "id": folder.name,
+                            "path": str(folder),
                             "installed": True,
                             "state": "running",
                             "home": True,
@@ -2726,7 +2741,8 @@ def test_start_device_bounded_settle_fail_closed_and_slow_restart_readiness(
                     rows = [
                         {
                             "name": "iphone18",
-                            "id": "1",
+                            "id": folder.name,
+                            "path": str(folder),
                             "installed": True,
                             "state": step,
                             "home": False,
@@ -2736,10 +2752,10 @@ def test_start_device_bounded_settle_fail_closed_and_slow_restart_readiness(
                 return subprocess.CompletedProcess(
                     argv, 0, json.dumps({"schema": 1, "phones": rows}), ""
                 )
-            if args[:4] == ["--phone", "iphone18", "wait", "home"]:
+            if args[:4] == ["--phone", target, "wait", "home"]:
                 _advance(wait_elapsed)
                 return subprocess.CompletedProcess(argv, 0, "ok\n", "")
-            if args == ["start", "iphone18"]:
+            if args == ["start", target]:
                 return subprocess.CompletedProcess(argv, 0, "ok\n", "")
             raise AssertionError(f"Unexpected argv: {argv}")
 
@@ -2754,12 +2770,12 @@ def test_start_device_bounded_settle_fail_closed_and_slow_restart_readiness(
     assert slow_res.ok is True
     assert slow_res.data["boot"]["state"] == "running"
     assert slow_res.data["boot"]["reached_home"] is True
-    assert [s for s, _t in slow_polls] == ["off", *(["starting"] * 10), "ready"]
+    assert [s for s, _t in slow_polls] == ["off", *(["starting"] * 10), "ready", "ready"]
 
     # 2. Positive transition from running/home=False -> running/home=True.
     no_home_then_ready, nh_polls = _run_driver_case(["running_no_home", "ready"])
     assert no_home_then_ready.ok is True
-    assert [s for s, _t in nh_polls] == ["off", "running_no_home", "ready"]
+    assert [s for s, _t in nh_polls] == ["off", "running_no_home", "ready", "ready"]
 
     # 3. Fail-closed cases: none may report ok=True or fabricate state="running"!
     for fail_steps, expected_state in (
@@ -2953,3 +2969,154 @@ def test_x86sim_device_path_validation_and_sim_env_udid_resolution(
     assert boot.device_path == str(alpha)
     assert called[0] == ["start", str(alpha)]
     assert called[1][:4] == ["--phone", str(alpha), "wait", "home"]
+
+
+@pytest.mark.parametrize(
+    "mode", ["bound", "name", "no_path", "empty", "no_env", "other", "flip", "stable"]
+)
+def test_round68_native_sim_env_nonblock_bound_gpu_and_accepted_uuid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """CR R68 #11/#12/#13 & body findings: inspect_x86sim_device_udid_from_path uses O_NONBLOCK
+    and distinguishes absent vs conflicting/malformed sim.env; UUID-bound start_device verifies
+    target before GPU/start, binds GPU commands to the validated path, and returns the accepted
+    readiness UUID without re-reading sim.env."""
+    from dataclasses import replace
+    from typing import Any
+
+    import simbox.native.client as native_client_mod
+    from simbox.native import (
+        inspect_x86sim_device_udid_from_path,
+        parsers,
+        resolve_x86sim_device_uuid,
+    )
+
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+    exe = tmp_path / "x86sim"
+    exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    exe.chmod(0o700)
+
+    folder = tmp_path / "device-a64-alpha"
+    folder.mkdir()
+    (folder / "data").mkdir()
+    if mode == "no_env":
+        pass
+    elif mode == "other":
+        (folder / "sim.env").write_text(f"SIMULATOR_UDID={udid_b}\n", encoding="utf-8")
+    else:
+        (folder / "sim.env").write_text(f"SIMULATOR_UDID={udid_a}\n", encoding="utf-8")
+
+    # Verify O_NONBLOCK open flag & conflicting sim.env rejection on models helper.
+    if mode == "bound":
+        open_flags: list[int] = []
+        orig_open = os.open
+
+        def _capture_open(target: Any, flag: int, *args: Any, **kwargs: Any) -> int:
+            if target == "sim.env":
+                open_flags.append(flag)
+            return orig_open(target, flag, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", _capture_open)
+        assert inspect_x86sim_device_udid_from_path(folder) == ("ok", udid_a)
+        assert open_flags and all(fl & os.O_NONBLOCK for fl in open_flags)
+        monkeypatch.setattr(os, "open", orig_open)
+
+        conflict_dir = tmp_path / "device-a64-conflict"
+        conflict_dir.mkdir()
+        (conflict_dir / "data").mkdir()
+        (conflict_dir / "sim.env").write_text(
+            f"SIMULATOR_UDID={udid_a}\nSIMULATOR_UDID={udid_b}\n", encoding="utf-8"
+        )
+        assert inspect_x86sim_device_udid_from_path(conflict_dir) == ("invalid", None)
+        assert resolve_x86sim_device_uuid({"id": udid_a, "path": str(conflict_dir)}) is None
+
+    dev = X86SimDevice(
+        id=folder.name,
+        name="phone",
+        model="iPhone 18 Pro",
+        os_version="27.2",
+        installed=True,
+        state="running",
+        home=True,
+        responsive=True,
+        hung=False,
+        memory_mb=100.0,
+        gpu_memory_mb=10.0,
+        cpu_pct=1.0,
+        processes=10,
+        uptime_ms=1000,
+        path=str(folder),
+    )
+    client = NativeSimulatorClient(binary_path=exe, paths=SimboxPaths(home=tmp_path / "home"))
+    calls: list[list[str]] = []
+
+    def _fake_run(args: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        calls.append(list(args))
+        out = (
+            json.dumps(
+                {
+                    "schema": 1,
+                    "phone": "list",
+                    "gpu": "cpu",
+                    "gpu_label": "CPU",
+                    "renders_on": "AMD",
+                    "running": True,
+                    "changed": False,
+                    "needs_restart": False,
+                    "gpus": [{"index": 0, "type": "cpu", "name": "llvmpipe", "auto": False}],
+                }
+            )
+            if "gpu" in args and "set" not in args
+            else ""
+        )
+        return subprocess.CompletedProcess(args, 0, out, "")
+
+    monkeypatch.setattr(client, "_run", _fake_run)
+    monkeypatch.setattr(
+        client,
+        "list_gpus",
+        lambda device, **_kw: parsers.parse_x86sim_gpu_json(
+            _fake_run(["--phone", device, "gpu", "list"]).stdout
+        ),
+    )
+    monkeypatch.setattr(
+        client,
+        "list_devices",
+        lambda **_kw: (
+            [] if mode == "empty" else [replace(dev, path="")] if mode == "no_path" else [dev]
+        ),
+    )
+    reads: list[str | None] = []
+    orig_resolve = native_client_mod.resolve_x86sim_device_uuid
+
+    def _resolve_flip(x: Any) -> str | None:
+        res = orig_resolve(x)
+        reads.append(res)
+        if mode == "flip" and len(reads) == 2:
+            (folder / "sim.env").write_text(f"SIMULATOR_UDID={udid_b}\n", encoding="utf-8")
+        return res
+
+    monkeypatch.setattr(native_client_mod, "resolve_x86sim_device_uuid", _resolve_flip)
+    boot_result: NativeBootResult | None = None
+    try:
+        boot_result = client.start_device(
+            "phone",
+            device_path=None if mode in {"name", "no_path", "empty"} else folder,
+            expected_uuid=None if mode == "name" else udid_a,
+            wait_home=mode in {"flip", "stable"},
+            gpu="cpu",
+        )
+    except IphoneBridgeError:
+        boot_result = None
+
+    if mode in {"no_path", "empty", "no_env", "other"}:
+        assert calls == [] and boot_result is None
+    elif mode in {"stable", "flip"}:
+        assert boot_result is not None
+        assert boot_result.reached_home is True
+        assert boot_result.device_uuid == udid_a
+    else:
+        assert boot_result is not None
+        expected_sel = "phone" if mode == "name" else str(folder)
+        assert len(calls) == 3 and all(call[1] == expected_sel for call in calls)

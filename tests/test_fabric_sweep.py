@@ -74,6 +74,7 @@ class _FakeSweepDriver:
         stop_ok: bool = True,
         stop_detail: str = "",
         supported_runtimes: tuple[str, ...] = (),
+        boot_udid: str | None = "11111111-aaaa-4bbb-8ccc-111111111111",
     ) -> None:
         self.node_id = node_id
         self.already_booted = already_booted
@@ -84,6 +85,7 @@ class _FakeSweepDriver:
         self.stop_ok = stop_ok
         self.stop_detail = stop_detail
         self.supported_runtimes = supported_runtimes
+        self.boot_udid = boot_udid
         self.a11y_elements = (
             a11y_elements
             if a11y_elements is not None
@@ -146,16 +148,19 @@ class _FakeSweepDriver:
             "attempted": not self.already_booted,
             "cleanup_succeeded": None,
         }
+        data: dict[str, Any] = {
+            "lifecycle_transition": "already_running" if self.already_booted else "started",
+            "prior_state": "running" if self.already_booted else "stopped",
+        }
+        if self.boot_udid is not None:
+            data["udid"] = self.boot_udid
         return DriverActionResult(
             ok=True,
             action="boot_device",
             node_id=self.node_id,
             backend=self.backend,
             device=name,
-            data={
-                "lifecycle_transition": "already_running" if self.already_booted else "started",
-                "prior_state": "running" if self.already_booted else "stopped",
-            },
+            data=data,
         )
 
     def terminate_app(
@@ -2262,3 +2267,61 @@ def test_round67_sweep_cleanup_forwards_uuid_and_disables_ambiguous_cli(tmp_path
     out = run_visual_sweep(paths, plan, executors={manifest.node_id: (manifest, drv)})
     assert out.ok is True
     assert drv.stop_calls == [(udid, True, False)]
+
+
+@pytest.mark.parametrize(
+    "pin",
+    [
+        None,
+        BackendKind.PHYSICAL_IOS,
+        BackendKind.MAC_TART_VM,
+        BackendKind.ANDROID,
+        BackendKind.LINUX_X86SIM,
+    ],
+)
+def test_round68_strict_sweep_backend_pins_and_unverified_cleanup_skip(
+    tmp_path: Path, pin: BackendKind | None
+) -> None:
+    """CR R68 outside-diff & body c2f75fe4a0e8ed5d30bc21da: Strict backend pins (physical-ios,
+    mac-tart-vm, android) are required during sweep routing rather than falling back to a Linux
+    simulator, and cleanup skips name-only simulator stops when boot returned no verified UUID."""
+    from simbox.errors import FabricError
+    from simbox.fabric.models import DeviceSpec, SimboxProjectSpec
+    from simbox.fabric.sweep import _cleanup_booted_devices
+
+    paths = SimboxPaths(home=tmp_path / "simbox")
+    drv = _FakeSweepDriver()
+    manifest = drv.probe_capabilities()
+    spec = SimboxProjectSpec(
+        project_name="sweep-pin",
+        devices=(DeviceSpec(name="phone", platform="ios", preset="iphone-18-pro", backend=pin),),
+    )
+    plan = SweepPlan(
+        name="pin-route",
+        bundle_id="com.ex.app",
+        devices=("phone",),
+        appearances=("light",),
+        baselines_dir=tmp_path / "baselines",
+        a11y_baselines_dir=tmp_path / "a11y",
+        update_baselines=True,
+        audit_accessibility=False,
+    )
+    if pin in {BackendKind.PHYSICAL_IOS, BackendKind.MAC_TART_VM, BackendKind.ANDROID}:
+        with pytest.raises(FabricError, match="requires one of"):
+            run_visual_sweep(paths, plan, spec=spec, executors={manifest.node_id: (manifest, drv)})
+        assert not any(call[0] == "boot" for call in drv.calls)
+    else:
+        report = run_visual_sweep(
+            paths, plan, spec=spec, executors={manifest.node_id: (manifest, drv)}
+        )
+        assert report.ok is True
+        assert any(call[0] == "boot" for call in drv.calls)
+
+    # Unverified name-only cleanup on UUID-addressed simulator backend skips stop and warns.
+    if pin is None:
+        unverified_drv = _FakeSweepDriver(boot_udid=None)
+        warnings = _cleanup_booted_devices(
+            {(unverified_drv.node_id, "phone"): (unverified_drv, "phone", False)}
+        )
+        assert unverified_drv.stop_calls == []
+        assert any("verified simulator UUID" in w for w in warnings)

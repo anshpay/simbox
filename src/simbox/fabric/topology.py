@@ -1235,21 +1235,38 @@ def _validate_device_state_entry(
     device_name = validate_fabric_slug(raw_device_name, f"{field_prefix}.device_name")
 
     raw_device_id = raw_entry.get("device_id")
-    had_explicit_id = raw_device_id is not None or raw_entry.get("udid") is not None
-    if raw_device_id is None:
-        raw_device_id = raw_entry.get("udid") or device_name
-    device_id = _validate_required_state_token(raw_device_id, f"{field_prefix}.device_id")
+    raw_udid = raw_entry.get("udid")
+    if raw_device_id is not None:
+        explicit_id_source: object = raw_device_id
+        had_nonempty_explicit_id = isinstance(raw_device_id, str) and bool(raw_device_id.strip())
+    elif raw_udid is not None and not isinstance(raw_udid, str):
+        explicit_id_source = raw_udid
+        had_nonempty_explicit_id = False
+    elif isinstance(raw_udid, str) and raw_udid.strip():
+        explicit_id_source = raw_udid
+        had_nonempty_explicit_id = True
+    else:
+        explicit_id_source = device_name
+        had_nonempty_explicit_id = False
+    device_id = _validate_required_state_token(explicit_id_source, f"{field_prefix}.device_id")
     if "device_id_kind" not in raw_entry:
         # Only legacy rows lack provenance. Never infer a UUID from a damaged tag.
         device_id_kind = (
-            "uuid" if device_id != device_name and is_uuid_identifier(device_id) else "name"
+            "uuid"
+            if had_nonempty_explicit_id
+            and device_id != device_name
+            and is_uuid_identifier(device_id)
+            else "name"
         )
     else:
         raw_kind = raw_entry["device_id_kind"]
         if (
             not isinstance(raw_kind, str)
             or raw_kind not in ("name", "uuid")
-            or (raw_kind == "uuid" and (not had_explicit_id or not is_uuid_identifier(device_id)))
+            or (
+                raw_kind == "uuid"
+                and (not had_nonempty_explicit_id or not is_uuid_identifier(device_id))
+            )
         ):
             raise FabricError(f"Invalid {field_prefix}.device_id_kind for recorded device ID")
         device_id_kind = raw_kind
@@ -1641,20 +1658,41 @@ def _prior_records_for_name(
     return [rec for rec in prior_owned_devices.values() if rec["device_name"] == dev_name]
 
 
-def _resolve_transition_device_id(transition: Mapping[str, Any], fallback_id: str) -> str:
-    """Resolve a concrete physical device ID from a driver's ``last_boot_transition`` dict."""
-    for key in ("udid", "device"):
-        raw = transition.get(key)
-        if isinstance(raw, str):
-            cleaned = raw.strip()
-            if (
-                cleaned
-                and "\x00" not in cleaned
-                and not has_control_chars(cleaned)
-                and not has_surrogates(cleaned)
-            ):
-                return cleaned
-    return fallback_id
+def _clean_transition_token(raw: object) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned or "\x00" in cleaned or has_control_chars(cleaned) or has_surrogates(cleaned):
+        return None
+    return cleaned
+
+
+def _resolve_transition_device_target(
+    transition: Mapping[str, Any],
+    fallback_id: str,
+    *,
+    fallback_is_verified_uuid: bool = False,
+) -> tuple[str, bool] | None:
+    """Resolve ``(target_id, is_verified_uuid)`` from transition metadata, or ``None``."""
+    explicit_ids: list[str] = []
+    for key in ("udid", "device_id", "device_uuid"):
+        cleaned = _clean_transition_token(transition.get(key))
+        if cleaned is not None:
+            explicit_ids.append(cleaned)
+    if explicit_ids:
+        norm_ids = {_normalize_physical_id(tok) for tok in explicit_ids}
+        if len(norm_ids) > 1:
+            return None
+        chosen = explicit_ids[0]
+        return chosen, is_uuid_identifier(chosen)
+    dev_tok = _clean_transition_token(transition.get("device"))
+    if dev_tok is not None:
+        return dev_tok, bool(
+            fallback_is_verified_uuid
+            and _normalize_physical_id(dev_tok) == _normalize_physical_id(fallback_id)
+            and is_uuid_identifier(dev_tok)
+        )
+    return fallback_id, bool(fallback_is_verified_uuid and is_uuid_identifier(fallback_id))
 
 
 def _extract_result_udid(res: DriverActionResult | None) -> str | None:
@@ -2093,7 +2131,9 @@ def _rollback_and_persist_apply_state(
                     continue
                 try:
                     rb_driver, _ = bound_local_drivers[(node_id, backend)]
-                    active_rb_rec = active_devices_state.get(target_key)
+                    active_rb_rec = active_devices_state.get(target_key) or prior_owned_devices.get(
+                        target_key
+                    )
                     if isinstance(active_rb_rec, Mapping) and "device_id_kind" in active_rb_rec:
                         rb_by_uuid = active_rb_rec.get(
                             "device_id_kind"
@@ -2347,6 +2387,7 @@ class _BootProvisionalTracker:
         *,
         driver: SimboxDriver,
         resolved_id: str,
+        resolved_is_verified_uuid: bool = False,
         other_owners_by_name: Mapping[tuple[str, str, str], str],
         other_owners_by_id: Mapping[tuple[str, str, str], str],
         prior_owned_devices: dict[_DeviceRecordKey, dict[str, Any]],
@@ -2376,7 +2417,16 @@ class _BootProvisionalTracker:
                     self.remove_active()
                     return
             if did_transition is True:
-                trans_id = _resolve_transition_device_id(transition, resolved_id)
+                resolved_target = _resolve_transition_device_target(
+                    transition,
+                    resolved_id,
+                    fallback_is_verified_uuid=resolved_is_verified_uuid,
+                )
+                if resolved_target is None:
+                    self.remove_rollback()
+                    self.remove_active()
+                    return
+                trans_id, trans_verified = resolved_target
                 if transition.get("cleanup_succeeded") is True:
                     self.remove_rollback()
                     self.remove_active()
@@ -2407,16 +2457,6 @@ class _BootProvisionalTracker:
                 )
                 if trans_other_owner is None and trans_alias is None:
                     self.set_rollback(trans_id)
-                    trans_verified = bool(
-                        (
-                            isinstance(transition.get("udid"), str)
-                            and bool(str(transition.get("udid")).strip())
-                        )
-                        or (
-                            isinstance(transition.get("device_id"), str)
-                            and bool(str(transition.get("device_id")).strip())
-                        )
-                    ) and is_uuid_identifier(trans_id)
                     self.set_active(trans_id, state="degraded", verified_uuid=trans_verified)
                 else:
                     self.remove_rollback()
@@ -2431,6 +2471,7 @@ class _BootProvisionalTracker:
         *,
         boot_res: DriverActionResult,
         resolved_id: str,
+        resolved_is_verified_uuid: bool = False,
         other_owners_by_name: Mapping[tuple[str, str, str], str],
         other_owners_by_id: Mapping[tuple[str, str, str], str],
         prior_owned_devices: Mapping[_DeviceRecordKey, Mapping[str, Any]],
@@ -2455,6 +2496,9 @@ class _BootProvisionalTracker:
             return
 
         target_id = boot_udid if boot_udid is not None else resolved_id
+        target_verified = bool(
+            (boot_udid is not None or resolved_is_verified_uuid) and is_uuid_identifier(target_id)
+        )
         target_key = _make_device_record_key(
             self._dev.name, self._act.node_id, self._act.backend.value, target_id
         )
@@ -2491,7 +2535,7 @@ class _BootProvisionalTracker:
 
         self.set_rollback(target_id)
         provisional_state = "partial_boot" if _is_partial_boot_result(boot_res) else "degraded"
-        self.set_active(target_id, state=provisional_state)
+        self.set_active(target_id, state=provisional_state, verified_uuid=target_verified)
 
 
 def _execute_apply_boot_step(
@@ -2557,6 +2601,7 @@ def _execute_apply_boot_step(
         errors.append(_sanitize_error_message(str(exc)))
         return False
     resolved_id = ensure_udid if ensure_udid is not None else dev.name
+    resolved_is_verified_uuid = bool(ensure_udid is not None and is_uuid_identifier(resolved_id))
     _validate_resolved_device_ownership(
         project_name=clean_spec.project_name,
         dev_name=dev.name,
@@ -2597,12 +2642,15 @@ def _execute_apply_boot_step(
             if not _is_ensure_already_running(ensure_res):
                 provisional.set_rollback(resolved_id)
                 if can_write_provisional_active:
-                    provisional.set_active(resolved_id, state="degraded")
+                    provisional.set_active(
+                        resolved_id, state="degraded", verified_uuid=resolved_is_verified_uuid
+                    )
             boot_res = driver.boot_device(resolved_id, preset=dev.preset, dry_run=False)
         except (SimboxError, OSError) as exc:
             provisional.reconcile_boot_exception(
                 driver=driver,
                 resolved_id=resolved_id,
+                resolved_is_verified_uuid=resolved_is_verified_uuid,
                 other_owners_by_name=other_owners_by_name,
                 other_owners_by_id=other_owners_by_id,
                 prior_owned_devices=prior_owned_devices,
@@ -2630,6 +2678,7 @@ def _execute_apply_boot_step(
             provisional.reconcile_boot_exception(
                 driver=driver,
                 resolved_id=resolved_id,
+                resolved_is_verified_uuid=resolved_is_verified_uuid,
                 other_owners_by_name=other_owners_by_name,
                 other_owners_by_id=other_owners_by_id,
                 prior_owned_devices=prior_owned_devices,
@@ -2767,7 +2816,11 @@ def _execute_apply_boot_step(
                     provisional_state = (
                         "partial_boot" if _is_partial_boot_result(boot_res) else "degraded"
                     )
-                    provisional.set_active(device_id, state=provisional_state)
+                    provisional.set_active(
+                        device_id,
+                        state=provisional_state,
+                        verified_uuid=device_id_is_verified_uuid,
+                    )
                 post_boot_finalized = True
                 raise FabricError(
                     f"Cannot reapply project {clean_spec.project_name!r}: device {dev.name!r} "
@@ -2811,7 +2864,11 @@ def _execute_apply_boot_step(
                     provisional_state = (
                         "partial_boot" if _is_partial_boot_result(boot_res) else "degraded"
                     )
-                    provisional.set_active(boot_udid, state=provisional_state)
+                    provisional.set_active(
+                        boot_udid,
+                        state=provisional_state,
+                        verified_uuid=is_uuid_identifier(boot_udid),
+                    )
                     resolved_device_ids[dev.name] = boot_udid
             errors.append(udid_mismatch)
             post_boot_finalized = True
@@ -2823,7 +2880,11 @@ def _execute_apply_boot_step(
                 provisional_state = (
                     "partial_boot" if _is_partial_boot_result(boot_res) else "degraded"
                 )
-                provisional.set_active(device_id, state=provisional_state)
+                provisional.set_active(
+                    device_id,
+                    state=provisional_state,
+                    verified_uuid=device_id_is_verified_uuid,
+                )
                 resolved_device_ids[dev.name] = device_id
                 errors.append(
                     _sanitize_error_message(
@@ -2866,6 +2927,7 @@ def _execute_apply_boot_step(
             provisional.reconcile_post_boot_interrupt(
                 boot_res=boot_res,
                 resolved_id=resolved_id,
+                resolved_is_verified_uuid=resolved_is_verified_uuid,
                 other_owners_by_name=other_owners_by_name,
                 other_owners_by_id=other_owners_by_id,
                 prior_owned_devices=prior_owned_devices,

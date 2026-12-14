@@ -283,7 +283,11 @@ def test_pending_release_stays_bound_to_original_uuid(
     )
     if rebound:
         assert not result.ok and not driver.stops and state.read_bytes() == before
-        assert result.data["cool_result"]["data"]["dispatched"] is False
+        cool_res = result.data.get("cool_result")
+        if isinstance(cool_res, dict):
+            assert cool_res["data"]["dispatched"] is False
+        else:
+            assert result.data.get("dispatched") is False
     else:
         assert result.ok and driver.stops == [FIRST]
 

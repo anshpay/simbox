@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import logging
 import math
 import os
@@ -13,7 +14,7 @@ import subprocess
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from simbox.core.subproc import run_bounded
 from simbox.core.validate import (
@@ -220,38 +221,39 @@ def extract_x86sim_uuid(raw: object) -> str | None:
     return cleaned.lower()
 
 
-def _open_x86sim_device_dir_fd(
+def _open_x86sim_device_dir_fd_with_status(
     raw_path: object,
     *,
     expected_id: str | None = None,
-) -> tuple[Path, int] | None:
-    """Validate an x86sim device path and return ``(path, dir_fd)`` anchored via O_NOFOLLOW."""
+) -> tuple[Literal["ok", "absent", "invalid"], Path | None, int | None]:
+    """Validate an x86sim device path and return ``(status, path, dir_fd)`` via ``O_NOFOLLOW``."""
+    if raw_path is None:
+        return "absent", None, None
     if isinstance(raw_path, Path):
         raw_str = str(raw_path)
     elif isinstance(raw_path, str):
         raw_str = raw_path
     else:
-        return None
-    if (
-        not raw_str
-        or raw_str != raw_str.strip()
-        or raw_str.startswith("-")
-        or _has_control_chars(raw_str)
-    ):
-        return None
+        return "invalid", None, None
+    if not raw_str:
+        return "absent", None, None
+    if raw_str != raw_str.strip() or raw_str.startswith("-") or _has_control_chars(raw_str):
+        return "invalid", None, None
     candidate = Path(raw_str)
     if not candidate.is_absolute() or ".." in candidate.parts or candidate == candidate.parent:
-        return None
+        return "invalid", None, None
     if isinstance(expected_id, str):
         clean_id = expected_id.strip()
         if clean_id and extract_x86sim_uuid(clean_id) is None and candidate.name != clean_id:
-            return None
+            return "invalid", None, None
     try:
         st_path = os.lstat(candidate)
-    except OSError:
-        return None
+    except OSError as exc:
+        if exc.errno in {errno.ENOENT, errno.ENOTDIR}:
+            return "absent", None, None
+        return "invalid", None, None
     if not stat.S_ISDIR(st_path.st_mode):
-        return None
+        return "invalid", None, None
     flags = (
         os.O_RDONLY
         | getattr(os, "O_DIRECTORY", 0)
@@ -260,13 +262,15 @@ def _open_x86sim_device_dir_fd(
     )
     try:
         dir_fd = os.open(candidate, flags)
-    except OSError:
-        return None
+    except OSError as exc:
+        if exc.errno in {errno.ENOENT, errno.ENOTDIR}:
+            return "absent", None, None
+        return "invalid", None, None
     try:
         st_dir = os.fstat(dir_fd)
         if not stat.S_ISDIR(st_dir.st_mode):
             os.close(dir_fd)
-            return None
+            return "invalid", None, None
         has_marker = False
         for marker_name, expect_dir in (
             ("data", True),
@@ -280,23 +284,37 @@ def _open_x86sim_device_dir_fd(
                 continue
             except OSError:
                 os.close(dir_fd)
-                return None
+                return "invalid", None, None
             if expect_dir:
                 if not stat.S_ISDIR(m_st.st_mode):
                     os.close(dir_fd)
-                    return None
+                    return "invalid", None, None
                 has_marker = True
             else:
                 if not stat.S_ISREG(m_st.st_mode):
                     os.close(dir_fd)
-                    return None
+                    return "invalid", None, None
                 has_marker = True
         if not has_marker:
             os.close(dir_fd)
-            return None
+            return "invalid", None, None
     except BaseException:
         os.close(dir_fd)
         raise
+    return "ok", candidate, dir_fd
+
+
+def _open_x86sim_device_dir_fd(
+    raw_path: object,
+    *,
+    expected_id: str | None = None,
+) -> tuple[Path, int] | None:
+    """Validate an x86sim device path and return ``(path, dir_fd)`` anchored via O_NOFOLLOW."""
+    status, candidate, dir_fd = _open_x86sim_device_dir_fd_with_status(
+        raw_path, expected_id=expected_id
+    )
+    if status != "ok" or candidate is None or dir_fd is None:
+        return None
     return candidate, dir_fd
 
 
@@ -314,42 +332,57 @@ def validate_x86sim_device_path(
     return candidate
 
 
-def read_x86sim_device_udid_from_path(
+def inspect_x86sim_device_udid_from_path(
     raw_path: object,
     *,
     expected_id: str | None = None,
-) -> str | None:
-    """Read ``SIMULATOR_UDID`` safely from ``<device_path>/sim.env`` via anchored ``dir_fd``."""
-    opened = _open_x86sim_device_dir_fd(raw_path, expected_id=expected_id)
-    if opened is None:
-        return None
-    _candidate, dir_fd = opened
+) -> tuple[Literal["ok", "absent", "invalid"], str | None]:
+    """Inspect ``<device_path>/sim.env`` via anchored ``dir_fd`` with fail-closed status.
+
+    Returns:
+    - ``("ok", uuid)`` when the folder validates and ``sim.env`` defines one valid UUID.
+    - ``("absent", None)`` when no path/folder exists or ``sim.env`` is genuinely absent.
+    - ``("invalid", None)`` when path/ID/marker validation fails or ``sim.env`` exists but is
+      unreadable, non-regular, empty, malformed, oversized, or declares conflicting UUIDs.
+    """
+    dir_status, _candidate, dir_fd = _open_x86sim_device_dir_fd_with_status(
+        raw_path, expected_id=expected_id
+    )
+    if dir_status != "ok" or dir_fd is None:
+        return dir_status, None
     fd: int | None = None
     try:
-        file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        file_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
         try:
             fd = os.open("sim.env", file_flags, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return "absent", None
         except OSError:
-            return None
+            return "invalid", None
         try:
             st = os.fstat(fd)
         except OSError:
-            return None
+            return "invalid", None
         if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_SIM_ENV_BYTES:
-            return None
+            return "invalid", None
         chunks: list[bytes] = []
         total = 0
         while True:
             try:
                 chunk = os.read(fd, _MAX_SIM_ENV_BYTES + 1 - total)
             except OSError:
-                return None
+                return "invalid", None
             if not chunk:
                 break
             chunks.append(chunk)
             total += len(chunk)
             if total > _MAX_SIM_ENV_BYTES:
-                return None
+                return "invalid", None
     finally:
         if fd is not None:
             os.close(fd)
@@ -371,33 +404,44 @@ def read_x86sim_device_udid_from_path(
             cleaned_val = cleaned_val[1:-1].strip()
         uid = extract_x86sim_uuid(cleaned_val)
         if uid is None:
-            return None
+            return "invalid", None
         found_uuids.add(uid)
     if len(found_uuids) != 1:
-        return None
-    return next(iter(found_uuids))
+        return "invalid", None
+    return "ok", next(iter(found_uuids))
+
+
+def read_x86sim_device_udid_from_path(
+    raw_path: object,
+    *,
+    expected_id: str | None = None,
+) -> str | None:
+    """Read ``SIMULATOR_UDID`` safely from ``<device_path>/sim.env`` via anchored ``dir_fd``."""
+    status, uid = inspect_x86sim_device_udid_from_path(raw_path, expected_id=expected_id)
+    return uid if status == "ok" else None
 
 
 def resolve_x86sim_device_uuid(dev: Any) -> str | None:
     """Resolve a canonical lowercase simulator UUID from an x86sim device or mapping.
 
-    Supports both explicit UUID fields (``udid``, ``uuid``, ``device_uuid``, ``id``) and
-    x86sim v0.12.6 schema-1 folder IDs (``device-a64-<slug>``) whose canonical
-    ``SIMULATOR_UDID`` lives in ``<device.path>/sim.env``. Returns ``None`` on ambiguity
-    or disagreement between explicit fields and ``sim.env``.
+    Supports both explicit UUID fields (``udid``, ``uuid``, ``device_uuid``, ``id``, ``device_id``)
+    and x86sim v0.12.6 schema-1 folder IDs (``device-a64-<slug>``) whose canonical
+    ``SIMULATOR_UDID`` lives in ``<device.path>/sim.env``. Returns ``None`` on ambiguity,
+    invalid/conflicting ``sim.env`` or path evidence, or disagreement between explicit fields
+    and ``sim.env``.
     """
     if dev is None:
         return None
     explicit_uuids: set[str] = set()
     if isinstance(dev, Mapping):
-        for key in ("udid", "uuid", "device_uuid", "id"):
+        for key in ("udid", "uuid", "device_uuid", "id", "device_id"):
             uid = extract_x86sim_uuid(dev.get(key))
             if uid is not None:
                 explicit_uuids.add(uid)
         raw_path = dev.get("path")
         raw_id = dev.get("id")
     else:
-        for attr in ("udid", "uuid", "device_uuid", "id"):
+        for attr in ("udid", "uuid", "device_uuid", "id", "device_id"):
             uid = extract_x86sim_uuid(getattr(dev, attr, None))
             if uid is not None:
                 explicit_uuids.add(uid)
@@ -406,13 +450,15 @@ def resolve_x86sim_device_uuid(dev: Any) -> str | None:
     if len(explicit_uuids) > 1:
         return None
     expected_id = raw_id if isinstance(raw_id, str) else None
-    env_uid = read_x86sim_device_udid_from_path(raw_path, expected_id=expected_id)
+    env_status, env_uid = inspect_x86sim_device_udid_from_path(raw_path, expected_id=expected_id)
+    if env_status == "invalid":
+        return None
     if explicit_uuids:
         explicit_uid = next(iter(explicit_uuids))
-        if env_uid is not None and env_uid != explicit_uid:
+        if env_status == "ok" and env_uid != explicit_uid:
             return None
         return explicit_uid
-    return env_uid
+    return env_uid if env_status == "ok" else None
 
 
 def _validate_timeout(

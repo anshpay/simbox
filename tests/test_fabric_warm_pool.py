@@ -10991,6 +10991,7 @@ class TestWarmPoolRound17Regressions:
                     aliases=("alpha", uuid_f),
                     cooling_pending=True,
                     last_released_lease_id="wpl-f001",
+                    last_released_uuid=uuid_f,
                     updated_at=now_iso,
                 ),
             ),
@@ -15448,6 +15449,7 @@ class TestWarmPoolRound27Regressions:
                         aliases=(uuid_other, "beta"),
                         cooling_pending=True,
                         last_released_lease_id=other_id,
+                        last_released_uuid=uuid_other,
                         updated_at=now,
                     )
                 )
@@ -16545,6 +16547,7 @@ class TestWarmPoolRound27Regressions:
             ),
             aliases=(name,),
             cooling_pending=is_pending,
+            last_released_uuid=name if (is_pending and platform == "mac") else None,
             updated_at=utc_now_iso(),
         )
         payload = WarmPoolSnapshot(slots=(seed_slot,), updated_at=utc_now_iso()).to_dict()
@@ -17105,6 +17108,7 @@ class TestWarmPoolRound27Regressions:
             cooling_pending=True,
             last_released_lease_id="wpl-r51-force",
             last_released_owner="alice",
+            last_released_uuid=udid_a,
             updated_at=utc_now_iso(),
         )
         rows = (uuid_row, name_row) if reverse else (name_row, uuid_row)
@@ -17386,6 +17390,7 @@ class TestWarmPoolRound27Regressions:
             cooling_pending=True,
             last_released_lease_id="wpl-alice-pend",
             last_released_owner=pending_owner,
+            last_released_uuid=udid_a,
             updated_at=utc_now_iso(),
         )
         state_path = warm_pool_state_path(paths)
@@ -17594,6 +17599,7 @@ class TestWarmPoolRound27Regressions:
             cooling_pending=True,
             last_released_lease_id="wpl-r53-pend-a",
             last_released_owner=rec_owner,
+            last_released_uuid=udid_a,
             updated_at=utc_now_iso(),
         )
         row_b = WarmPoolSlot(
@@ -17605,6 +17611,7 @@ class TestWarmPoolRound27Regressions:
             cooling_pending=True,
             last_released_lease_id="wpl-r53-pend-b",
             last_released_owner=rec_owner,
+            last_released_uuid=udid_b,
             updated_at=utc_now_iso(),
         )
         rows: list[WarmPoolSlot] = [row_b, row_a] if reverse else [row_a, row_b]
@@ -17917,6 +17924,7 @@ class TestWarmPoolRound27Regressions:
             cooling_pending=True,
             last_released_lease_id="wpl-r54-owned",
             last_released_owner="alice",
+            last_released_uuid=udid_a,
             updated_at=utc_now_iso(),
         )
         legacy_row = WarmPoolSlot(
@@ -17928,6 +17936,7 @@ class TestWarmPoolRound27Regressions:
             cooling_pending=True,
             last_released_lease_id=None,
             last_released_owner=None,
+            last_released_uuid=udid_b,
             updated_at=utc_now_iso(),
         )
         rows = (legacy_row, owned_row) if reverse else (owned_row, legacy_row)
@@ -22888,7 +22897,8 @@ class TestWarmPoolRound27Regressions:
 
         effects: list[tuple[str, str]] = []
 
-        def _start(name: str) -> NativeBootResult:
+        def _start(name: str, *, expected_uuid: str) -> NativeBootResult:
+            assert expected_uuid == udid_a
             swapped = mode in {"settling", "lost", "concurrent"}
             target = udid_b if swapped else udid_a
             effects.append(("start", target))
@@ -22898,7 +22908,9 @@ class TestWarmPoolRound27Regressions:
             native.list_devices.return_value = inventory
             return NativeBootResult(name, 1.0, True, "Running")
 
-        native.start_device = MagicMock(side_effect=_start)
+        from unittest.mock import create_autospec
+
+        native.start_device = create_autospec(_start, side_effect=_start)
         native.start_device_by_uuid = MagicMock(
             side_effect=AssertionError("start_device_by_uuid must not be called")
         )
@@ -23344,7 +23356,8 @@ class TestWarmPoolRound27Regressions:
                 ]
             return orig_boot(name, *args, **kwargs)
 
-        def _start(name: str) -> NativeBootResult:
+        def _start(name: str, *, expected_uuid: str) -> NativeBootResult:
+            assert expected_uuid == (udid_b if swap else udid_a)
             native.list_devices.return_value = [
                 replace(x, state="Running", home=True) if x.name == name else x
                 for x in native.list_devices.return_value
@@ -23352,7 +23365,7 @@ class TestWarmPoolRound27Regressions:
             return NativeBootResult(name, 1.0, True, "Running")
 
         monkeypatch.setattr(driver, "boot_device", _boot)
-        native.start_device = MagicMock(side_effect=_start)
+        native.start_device = _start
 
         res = acquire_warm_slot(
             paths,
@@ -23559,7 +23572,7 @@ class TestWarmPoolRound27Regressions:
         assert reads == []
         cached_acq = acquire_warm_slot(
             paths,
-            device_name="phone",
+            device_name=name,
             backend=backend,
             owner="alice",
             driver=drv,
@@ -23972,14 +23985,15 @@ class TestWarmPoolRound27Regressions:
                 (m_paths.native_freeze_dir / "old.json").write_text("{", encoding="utf-8")
                 return out
 
-            def _start_b(name: str) -> NativeBootResult:
+            def _start_b(name: str, *, expected_uuid: str) -> NativeBootResult:
+                assert expected_uuid == udid_b
                 native.list_devices.return_value = [
                     replace(x, state="Running", home=True) if x.name == name else x
                     for x in native.list_devices.return_value
                 ]
                 return NativeBootResult(name, 1.0, True, "Running")
 
-            native.start_device = MagicMock(side_effect=_start_b)
+            native.start_device = _start_b
             monkeypatch.setattr(real_drv, "boot_device", _swap_and_damage)
             res = acquire_warm_slot(
                 m_paths,
@@ -23994,7 +24008,7 @@ class TestWarmPoolRound27Regressions:
             cur_m = get_warm_pool_status(m_paths).get_slot(backend, "phone")
             assert cur_m is not None
             assert dict(cur_m.tracked_freeze_record_owners).get("old.json") == udid_a
-            release_warm_slot(
+            rel = release_warm_slot(
                 m_paths,
                 backend=backend,
                 device_name="phone",
@@ -24003,6 +24017,10 @@ class TestWarmPoolRound27Regressions:
                 lease_id="wpl-current",
                 cool_after=False,
             )
+            assert rel is not None and rel.ok is True
+            after_rel = get_warm_pool_status(m_paths).get_slot(backend, "phone")
+            assert after_rel is not None and after_rel.lease_id is None
+            assert after_rel.lease_owner is None
             native.list_devices.return_value = [replace(dev_a, state="Running", home=True)]
             reconcile_warm_pool(m_paths, drivers={backend: real_drv})
             bob = acquire_warm_slot(
@@ -24014,3 +24032,172 @@ class TestWarmPoolRound27Regressions:
                 auto_warm=False,
             )
             assert bob.ok is False
+
+    def test_round68_cap_inspects_all_stored_refs_mac_release_uuid_and_bounded_dup_detail(
+        self, tmp_path: Path
+    ) -> None:
+        """CR R68 #8, #10 & body 70d69c7db148acf77dc14182: Inspect all stored freeze references
+        before applying the output cap, require release-time UUID agreement before stopping a
+        mac-native simulator (including after concurrent warming), and bound duplicate-claim
+        refusal details while preserving all claimant IDs in structured data."""
+        from simbox.core.fs import atomic_write_json
+        from simbox.turbo.freeze import FrozenDeviceRecord
+
+        udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+        udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+
+        # 1. Inspect all 32 damaged stored references plus confirmed copy.json before capping.
+        paths_cap = SimboxPaths(home=tmp_path / "cap32")
+        paths_cap.native_freeze_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        refs = tuple(f"old{i}.json" for i in range(32))
+        for fname in refs:
+            (paths_cap.native_freeze_dir / fname).write_text("{", encoding="utf-8")
+        copy_rec = FrozenDeviceRecord(
+            device="copy",
+            method="sigstop",
+            frozen_at="2026-12-14T00:00:00Z",
+            pids=((4242, 123),),
+            device_uuid=udid_a,
+        )
+        (paths_cap.native_freeze_dir / "copy.json").write_text(
+            json.dumps(copy_rec.to_dict()), encoding="utf-8"
+        )
+        slot_cap = WarmPoolSlot(
+            slot_id=canonical_slot_id(BackendKind.LINUX_X86SIM, "phone"),
+            device_name="phone",
+            backend=BackendKind.LINUX_X86SIM,
+            state="cold",
+            aliases=("phone", udid_a),
+            freeze_record_name="copy",
+            freeze_record_basename="copy.json",
+            tracked_freeze_record_basenames=refs,
+            tracked_freeze_record_owners=tuple((r, udid_a) for r in refs),
+            updated_at=utc_now_iso(),
+        )
+        cap_state = warm_pool_state_path(paths_cap)
+        cap_state.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        atomic_write_json(cap_state, WarmPoolSnapshot(slots=(slot_cap,)).to_dict(), mode=0o600)
+        drv_cap = _FakeDriver(
+            BackendKind.LINUX_X86SIM,
+            provenance=HardwareProvenance.LINUX_EMULATED,
+            devices={udid_a: {"name": "phone", "udid": udid_a, "state": "Running"}},
+        )
+        reconcile_warm_pool(paths_cap, drivers={BackendKind.LINUX_X86SIM: drv_cap})
+        for fname in (*refs[:-1], "copy.json"):
+            (paths_cap.native_freeze_dir / fname).unlink()
+        after_cap = reconcile_warm_pool(paths_cap, drivers={BackendKind.LINUX_X86SIM: drv_cap})
+        slot_after = after_cap.get_slot(BackendKind.LINUX_X86SIM, "phone")
+        assert slot_after is not None and slot_after.state == "cold"
+        assert refs[-1] in slot_after.tracked_freeze_record_basenames
+        assert (
+            acquire_warm_slot(
+                paths_cap,
+                device_name=udid_a,
+                owner="bob",
+                driver=drv_cap,
+                backend=BackendKind.LINUX_X86SIM,
+                auto_warm=False,
+            ).ok
+            is False
+        )
+
+        # 2. MAC_NATIVE pending release without release-time UUID refuses even after warming adds B.
+        paths_mac = SimboxPaths(home=tmp_path / "mac-unbound")
+        unbound = WarmPoolSlot(
+            slot_id=canonical_slot_id(BackendKind.MAC_NATIVE, "phone"),
+            device_name="phone",
+            backend=BackendKind.MAC_NATIVE,
+            state="leased",
+            lease_owner="alice",
+            lease_id="wpl-unbound",
+            lease_expires_at="2099-01-01T00:00:00Z",
+            aliases=("phone",),
+            updated_at=utc_now_iso(),
+        )
+        mac_state = warm_pool_state_path(paths_mac)
+        mac_state.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        atomic_write_json(mac_state, WarmPoolSnapshot(slots=(unbound,)).to_dict(), mode=0o600)
+        drv_mac = _FakeDriver(
+            BackendKind.MAC_NATIVE,
+            provenance=HardwareProvenance.APPLE_HARDWARE,
+            devices={udid_b: {"name": "phone", "udid": udid_b, "state": "Shutdown"}},
+        )
+        seen_boot: list[str] = []
+
+        def _boot_during_release(name: str, **_kw: Any) -> DriverActionResult:
+            seen_boot.append(name)
+            release_warm_slot(
+                paths_mac,
+                device_name="phone",
+                backend=BackendKind.MAC_NATIVE,
+                driver=drv_mac,
+                owner="alice",
+                lease_id="wpl-unbound",
+                cool_after=True,
+                allow_stop=True,
+            )
+            drv_mac.devices = {udid_b: {"name": "phone", "udid": udid_b, "state": "Booted"}}
+            return DriverActionResult(
+                ok=True,
+                action="boot-device",
+                node_id=drv_mac.node_id,
+                backend=BackendKind.MAC_NATIVE,
+                device=name,
+                data={"udid": udid_b, "lifecycle_transition": "started"},
+            )
+
+        drv_mac.boot_device = _boot_during_release  # type: ignore[method-assign]
+        warm_pool_device(
+            paths_mac, device_name="phone", backend=BackendKind.MAC_NATIVE, driver=drv_mac
+        )
+        retry_mac = release_warm_slot(
+            paths_mac,
+            device_name="phone",
+            backend=BackendKind.MAC_NATIVE,
+            driver=drv_mac,
+            owner="alice",
+            lease_id="wpl-unbound",
+            cool_after=True,
+            allow_stop=True,
+        )
+        assert seen_boot and retry_mac.ok is False
+        assert not [c for c in drv_mac.calls if c[0] == "stop_device"]
+
+        # 3. 160 overlapping duplicate lease claims return bounded detail + full matching_slot_ids.
+        paths_dup = SimboxPaths(home=tmp_path / "dup160")
+        dup_rows = tuple(
+            WarmPoolSlot(
+                slot_id=canonical_slot_id(BackendKind.MAC_NATIVE, f"{'n' * 100}{idx}"),
+                device_name=f"{'n' * 100}{idx}",
+                backend=BackendKind.MAC_NATIVE,
+                state="warm",
+                aliases=(f"{'n' * 100}{idx}", "phone", udid_a),
+                cooling_pending=True,
+                last_released_lease_id="wpl-dup-160",
+                last_released_owner="alice",
+                last_released_uuid=udid_a,
+                updated_at=utc_now_iso(),
+            )
+            for idx in range(160)
+        )
+        dup_state = warm_pool_state_path(paths_dup)
+        dup_state.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        atomic_write_json(dup_state, WarmPoolSnapshot(slots=dup_rows).to_dict(), mode=0o600)
+        drv_dup = _FakeDriver(
+            BackendKind.MAC_NATIVE,
+            provenance=HardwareProvenance.APPLE_HARDWARE,
+            devices={udid_a: {"name": "phone", "udid": udid_a, "state": "Booted"}},
+        )
+        dup_res = release_warm_slot(
+            paths_dup,
+            device_name="phone",
+            backend=BackendKind.MAC_NATIVE,
+            driver=drv_dup,
+            owner="alice",
+            lease_id="wpl-dup-160",
+            cool_after=True,
+            allow_stop=True,
+        )
+        assert dup_res.ok is False and dup_res.transition == "identity_unresolved"
+        assert len(dup_res.data["matching_slot_ids"]) == 160
+        assert not [c for c in drv_dup.calls if c[0] == "stop_device"]
