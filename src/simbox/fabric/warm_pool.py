@@ -3229,6 +3229,7 @@ def _evaluate_warm_or_acquire_locked(
     probed_live_state: str | None = None,
     inventory_confirmed_uuid: str | None = None,
     android_identity_confirmed: bool = False,
+    pre_probe_revisions: Mapping[str, int] | None = None,
 ) -> tuple[WarmPoolActionResult | None, WarmPoolSlot | None, tuple[str, ...], tuple[str, ...]]:
     """Evaluate admission/fast-path under lock.
 
@@ -3584,19 +3585,29 @@ def _evaluate_warm_or_acquire_locked(
                 merged_guard,
             )
 
-        # CodeRabbit R5 #4, R6 #1, R8 #5, R9 #7, R14 #4 & R21 #4:
+        # CodeRabbit R5 #4, R6 #1, R8 #5, R9 #7, R14 #4, R21 #4 & R22 #1:
         # - Apply the live-state check to BOTH reentrant renewals AND new warm-slot grants.
+        # - Never grant a no-boot Android renewal/acquire or clear identity_unresolved from an
+        #   earlier android_identity_confirmed probe if ANY matched slot's revision changed while
+        #   unlocked (e.g. concurrent reconcile_warm_pool committed duplicate-instance ambiguity!).
         # - Never grant a cached lease on a row whose identity is unresolved unless live inventory
-        #   ITSELF confirmed a unique canonical UUID (or, for Android, a single running AVD with
-        #   one live serial). When Android live inventory affirmatively confirms the emulator is
-        #   stopped (not ambiguous), let Step 4 report not_warm (auto_warm=False) or recover it!
+        #   ITSELF confirmed a unique canonical UUID (or, for Android, a fresh single running AVD
+        #   with one live serial). When Android live inventory affirmatively confirms the emulator
+        #   is stopped (not ambiguous), let Step 4 report not_warm (auto_warm=False) or recover it!
+        matched_revisions_fresh = pre_probe_revisions is None or (
+            bool(matched_slots)
+            and all(pre_probe_revisions.get(s.slot_id) == s.revision for s in matched_slots)
+        )
+        effective_android_confirmed = android_identity_confirmed and matched_revisions_fresh
         live_confirms_not_warm = probed_live_state in {"cold", "frozen", "standby"}
         android_stopped_allows_step4 = (
             clean_backend is BackendKind.ANDROID
             and live_confirms_not_warm
             and not ambiguous_display_name
         )
-        live_identity_confirmed = inventory_confirmed_uuid is not None or android_identity_confirmed
+        live_identity_confirmed = (
+            inventory_confirmed_uuid is not None or effective_android_confirmed
+        )
         if (
             slot_has_unresolved_identity
             and not android_stopped_allows_step4
@@ -3661,7 +3672,7 @@ def _evaluate_warm_or_acquire_locked(
                     merged_guard=merged_guard,
                     inventory_confirmed_uuid=inventory_confirmed_uuid,
                     ambiguous_display_name=ambiguous_display_name,
-                    android_identity_confirmed=android_identity_confirmed,
+                    android_identity_confirmed=effective_android_confirmed,
                     is_renewal=True,
                 )
                 # CodeRabbit R15 #9 & R16 #7:
@@ -3674,7 +3685,7 @@ def _evaluate_warm_or_acquire_locked(
                 unresolved_blocks_renewal = rslot.identity_unresolved and (
                     clean_backend is not BackendKind.ANDROID
                     or (
-                        not android_identity_confirmed
+                        not effective_android_confirmed
                         and not android_stopped_allows_step4
                         and (allow_fast_grant or not has_driver)
                     )
@@ -3726,9 +3737,11 @@ def _evaluate_warm_or_acquire_locked(
                     )
 
         # 4. Same-owner reentrant renewal (only AFTER all matching slots & simlocks passed!).
-        # CodeRabbit R21 #4: For an active Android lease parked in 'cold' (e.g. after duplicate
-        # detection), defer not_warm on Pass 1 when a driver is available, and on Pass 2 renew
-        # the exact same lease_id without booting once live inventory confirms 1 running instance!
+        # CodeRabbit R21 #4 & R22 #1/#2: For an active Android lease parked in 'cold' (e.g. after
+        # duplicate detection) or carrying an abandoned reservation, defer not_warm on Pass 1 when
+        # a driver is available, and on Pass 2 renew the exact same lease_id without booting ONLY
+        # when live inventory confirms 1 running instance AND slot revision did not change during
+        # the unlocked probe; clear any abandoned pending_op metadata upon renewal!
         if action == "acquire" and clean_reentrant and renewable_slots and clean_ttl is not None:
             renew_slot = (
                 None
@@ -3738,7 +3751,7 @@ def _evaluate_warm_or_acquire_locked(
                         s
                         for s in renewable_slots
                         if s.state in {"leased", "warm"}
-                        or (clean_backend is BackendKind.ANDROID and android_identity_confirmed)
+                        or (clean_backend is BackendKind.ANDROID and effective_android_confirmed)
                     ),
                     None,
                 )
@@ -3755,13 +3768,17 @@ def _evaluate_warm_or_acquire_locked(
                     lease_owner=clean_owner,
                     lease_id=renew_slot.lease_id or f"wpl-{secrets.token_hex(8)}",
                     lease_expires_at=expires_at,
+                    pending_op=None,
+                    pending_op_id=None,
+                    pending_op_pid=None,
+                    pending_op_host=None,
                     updated_at=_format_utc_iso(grant_now),
                     last_error=None,
                     revision=renew_slot.revision + 1,
                     lease_generation=renew_slot.lease_generation + 1,
                     aliases=merged_persistent,
                     identity_unresolved=(
-                        False if android_identity_confirmed else renew_slot.identity_unresolved
+                        False if effective_android_confirmed else renew_slot.identity_unresolved
                     ),
                     cooling_pending=False,
                     last_released_lease_id=None,
@@ -3865,7 +3882,7 @@ def _evaluate_warm_or_acquire_locked(
                     merged_guard=merged_guard,
                     inventory_confirmed_uuid=inventory_confirmed_uuid,
                     ambiguous_display_name=ambiguous_display_name,
-                    android_identity_confirmed=android_identity_confirmed,
+                    android_identity_confirmed=effective_android_confirmed,
                     is_renewal=False,
                 )
                 # CodeRabbit R13 #1: Defer to live inventory when a driver can still disambiguate,
@@ -4089,6 +4106,9 @@ def _warm_or_acquire_slot(
     # renew with zero driver calls; defers incomplete-identity slots to live inventory lookup.
     with warm_pool_lock(clean_paths):
         initial_snap = _load_snapshot_locked(clean_paths)
+        pre_probe_revisions: dict[str, int] = {
+            s.slot_id: s.revision for s in initial_snap.slots if s.backend is clean_backend
+        }
         fast_result, fast_slot, _known_persistent, known_guard = _evaluate_warm_or_acquire_locked(
             clean_paths,
             initial_snap,
@@ -4258,6 +4278,7 @@ def _warm_or_acquire_slot(
                         live_state=probe.live_state,
                         live_ephemeral_aliases=probe.live_ephemeral_aliases,
                     ),
+                    pre_probe_revisions=pre_probe_revisions,
                 )
             )
             if check_result is not None:
@@ -4519,7 +4540,11 @@ def _warm_or_acquire_slot(
         post_android_confirmed = post_android_status == "confirmed_running"
         post_android_not_running = post_android_status == "confirmed_not_running"
         post_android_ambiguous = post_android_status == "confirmed_ambiguous"
-        if post_android_not_running or post_android_ambiguous or boot_reported_android_ambiguity:
+        if (
+            post_android_not_running
+            or post_android_ambiguous
+            or (boot_reported_android_ambiguity and (not ok or not post_android_confirmed))
+        ):
             final_state = "cold"
         merged_post_live_ephemeral = tuple(
             dict.fromkeys(
@@ -5273,6 +5298,28 @@ def _evaluate_cool_guards_locked(
         clean_name=clean_name,
         preferred_slot_id=preferred_slot_id,
     )
+    # CodeRabbit R21 #2 & R22 #4: Before invoking strict _merge_aliases, check whether the primary
+    # UUID-capable simulator slot has cooling_pending active; disable strict priority overflow and
+    # preferred_uuid narrowing so a 32-UUID cooling-pending row with inventory_confirmed_uuid=None
+    # never raises FabricError and never drops any stored UUID candidate!
+    primary_stored_uuids = (
+        {u for a in primary_slot.all_aliases() if (u := _extract_uuid(a)) is not None}
+        if (primary_slot is not None and clean_backend in _UUID_SIMULATOR_BACKENDS)
+        else set()
+    )
+    primary_has_pending_or_interrupted_cool = primary_slot is not None and (
+        primary_slot.cooling_pending
+        or primary_slot.pending_op == "cooling"
+        or (
+            primary_slot.last_error is not None
+            and primary_slot.last_error.startswith(_INTERRUPTED_COOLING_ERROR_PREFIX)
+        )
+    )
+    preserve_primary_stored_aliases = (
+        primary_slot is not None
+        and clean_backend in _UUID_SIMULATOR_BACKENDS
+        and primary_has_pending_or_interrupted_cool
+    )
     merged_persistent = _merge_aliases(
         persistent_aliases,
         *(
@@ -5284,24 +5331,17 @@ def _evaluate_cool_guards_locked(
         backend=clean_backend,
         preserve_primary=primary_slot.device_name if primary_slot is not None else clean_name,
         exclude_keys=ambiguous_names,
-        preferred_uuid=inventory_confirmed_uuid,
-        strict_priority_limit=strict_priority_limit,
+        preferred_uuid=None if preserve_primary_stored_aliases else inventory_confirmed_uuid,
+        strict_priority_limit=strict_priority_limit and not preserve_primary_stored_aliases,
     )
-    # CodeRabbit R21 #2: While cooling_pending is active or multiple UUID candidates are stored
-    # on a UUID-capable simulator slot, NEVER allow the 32-alias storage cap or preferred_uuid
-    # narrowing to evict any stored UUID candidate!
-    if primary_slot is not None and clean_backend in _UUID_SIMULATOR_BACKENDS:
-        primary_stored_uuids = {
-            u for a in primary_slot.all_aliases() if (u := _extract_uuid(a)) is not None
+    if preserve_primary_stored_aliases and primary_slot is not None:
+        merged_stored_uuids = {
+            u
+            for a in (primary_slot.device_name, *merged_persistent)
+            if (u := _extract_uuid(a)) is not None
         }
-        if primary_slot.cooling_pending or len(primary_stored_uuids) > 1:
-            merged_stored_uuids = {
-                u
-                for a in (primary_slot.device_name, *merged_persistent)
-                if (u := _extract_uuid(a)) is not None
-            }
-            if not primary_stored_uuids or not primary_stored_uuids.issubset(merged_stored_uuids):
-                merged_persistent = primary_slot.aliases
+        if not primary_stored_uuids or not primary_stored_uuids.issubset(merged_stored_uuids):
+            merged_persistent = primary_slot.aliases
     merged_guard = _merge_aliases(
         guard_aliases,
         merged_persistent,
@@ -7241,6 +7281,9 @@ def reconcile_warm_pool(
                 slot.last_error is not None
                 and slot.last_error.startswith(_INTERRUPTED_COOLING_ERROR_PREFIX)
             )
+            has_pending_or_interrupted_cool = (
+                slot.cooling_pending or slot.pending_op == "cooling" or has_interrupted_cool_error
+            )
             partial_multi_uuid_probe = (
                 slot.backend in _UUID_SIMULATOR_BACKENDS
                 and len(slot_stored_uuids) > 1
@@ -7256,11 +7299,7 @@ def reconcile_warm_pool(
             )
             unanchored_sim_cool_pending = (
                 not preserve_lease
-                and (
-                    slot.cooling_pending
-                    or slot.pending_op == "cooling"
-                    or has_interrupted_cool_error
-                )
+                and has_pending_or_interrupted_cool
                 and slot.backend in _UUID_SIMULATOR_BACKENDS
                 and (not slot_stored_uuids or partial_multi_uuid_probe)
             )
@@ -7351,20 +7390,21 @@ def reconcile_warm_pool(
             elif (
                 target_state in {"warm", "frozen", "standby", "leased"}
                 and slot.state != target_state
+                and not (slot.cooling_pending or has_interrupted_cool_error)
             ):
                 next_error = None
 
-            # CodeRabbit R7 #5, R8 #7, R15 #8, R16 #10 & R17 #4: Preserve stored aliases whenever:
+            # CodeRabbit R7 #5, R8 #7, R15 #8, R16 #10, R17 #4, R21 #2 & R22 #5: Preserve stored
+            # aliases whenever:
             # 1. Live inventory matches multiple candidate devices (ambiguous_display_name),
-            # 2. This is an ACTIVE ambiguous lease with >1 stored UUID (keep all stored UUIDs
-            #    protected until the lease ends or authoritative evidence resolves it),
-            # 3. This is an ACTIVE legacy UUID-less simulator lease (mutable display names cannot
-            #    identify or rebind the original leased simulator),
-            # 4. This is an unanchored UUID-less simulator row with pending/interrupted cooling
-            #    (never bind a reused display name's UUID onto it!),
-            # 5. An overflow row has no resolved canonical UUID.
+            # 2. This is an ACTIVE ambiguous lease with >1 stored UUID,
+            # 3. This is an ACTIVE legacy UUID-less simulator lease,
+            # 4. This is an unanchored/partial-probe simulator row with pending/interrupted cooling,
+            # 5. This is a multi-UUID simulator row with pending OR direct interrupted cooling whose
+            #    candidates are not all confirmed cooled,
+            # 6. An overflow row has no resolved canonical UUID.
             pending_multi_uuid_incomplete = (
-                slot.cooling_pending
+                has_pending_or_interrupted_cool
                 and not probe.all_candidates_cooled
                 and slot.backend in _UUID_SIMULATOR_BACKENDS
                 and len(slot_stored_uuids) > 1
