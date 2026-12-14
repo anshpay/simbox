@@ -5401,3 +5401,259 @@ def test_simlock_round36_hardlink_retirement_strict_dirsync_and_release_order(
         paths_bar, bar_uuid, owner="other-owner", ttl_seconds=60, prefer_builtin=True
     )
     assert granted_after.active is True and granted_after.owner == "other-owner"
+
+    # 7. CR R38 #1: Cooling barrier filename preserves slug case (`.inflight-cool-<slug>.lock`):
+    #    - On case-sensitive volumes, `Pixel9` and `pixel9` remain independent barriers.
+    #    - When `Pixel9` and `pixel9` resolve to the same lease entry (simulated case-insensitive
+    #      reclaim), `pixel9` is refused while `Pixel9`'s barrier is held even after expiry, and
+    #      succeeds once `Pixel9`'s barrier is released!
+    clock[0] = datetime(2026, 6, 1, 22, 0, 0, tzinfo=UTC)
+    paths_ci = SimboxPaths(home=tmp_path / "r38-case-barrier")
+    ci_dir = paths_ci.home / "interop" / "leases"
+    assert interop_mod._cooling_barrier_path(ci_dir, "Pixel9").name == ".inflight-cool-Pixel9.lock"
+    assert interop_mod._cooling_barrier_path(ci_dir, "pixel9").name == ".inflight-cool-pixel9.lock"
+    ci_guard = acquire_simlock_lease(
+        paths_ci,
+        "Pixel9",
+        owner="simbox-cool-ci",
+        ttl_seconds=60,
+        reentrant=True,
+        process_scoped=True,
+        prefer_builtin=True,
+    )
+    ci_barrier = interop_mod.acquire_simlock_cooling_barrier(
+        paths_ci,
+        ("Pixel9",),
+        op_id="wpop-ci",
+        lease_ids={"Pixel9": ci_guard.lease_id},
+        expected_owner="simbox-cool-ci",
+    )
+    try:
+        # Case-sensitive independence control: distinct `pixel9` succeeds while `Pixel9` is barred
+        # when the two paths do NOT alias the same lease file!
+        if not interop_mod._is_same_directory_entry_spelling(
+            ci_dir / "Pixel9.json", ci_dir / "pixel9.json"
+        ):
+            indep = acquire_simlock_lease(
+                paths_ci, "pixel9", owner="indep-owner", ttl_seconds=60, prefer_builtin=True
+            )
+            assert indep.active is True
+            release_simlock_lease(
+                paths_ci,
+                "pixel9",
+                lease_id=indep.lease_id,
+                owner="indep-owner",
+                prefer_builtin=True,
+            )
+        # Simulated case-insensitive volume: `pixel9.json` aliases expired `Pixel9.json`!
+        clock[0] = clock[0] + timedelta(seconds=120)
+        pixel_upper = ci_dir / "Pixel9.json"
+        pixel_lower = ci_dir / "pixel9.json"
+        real_same_spelling = interop_mod._is_same_directory_entry_spelling
+        real_read_status = interop_mod._read_lease_file_status
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                interop_mod,
+                "_read_lease_file_status",
+                lambda p, now: (
+                    real_read_status(pixel_upper, now)
+                    if p == pixel_lower
+                    else real_read_status(p, now)
+                ),
+            )
+            mp.setattr(
+                interop_mod,
+                "_is_same_directory_entry_spelling",
+                lambda a, b: (
+                    True if {a, b} == {pixel_upper, pixel_lower} else real_same_spelling(a, b)
+                ),
+            )
+            with pytest.raises(FabricError, match="in-flight cooling stop"):
+                acquire_simlock_lease(
+                    paths_ci, "pixel9", owner="reclaim-owner", ttl_seconds=60, prefer_builtin=True
+                )
+    finally:
+        ci_barrier.release()
+    # After barrier release, lowercase `pixel9` is allowed!
+    reclaimed_ok = acquire_simlock_lease(
+        paths_ci, "pixel9", owner="reclaim-owner", ttl_seconds=60, prefer_builtin=True
+    )
+    assert reclaimed_ok.active is True and reclaimed_ok.owner == "reclaim-owner"
+
+    # 8. CR R38 #2: Retry after an earlier alternate-unlink + dir-sync failure MUST still sync
+    #    `leases_dir` before renaming the replacement lease into place!
+    clock[0] = datetime(2026, 6, 1, 22, 0, 0, tzinfo=UTC)
+    paths_pub = SimboxPaths(home=tmp_path / "r38-publish-retry-sync")
+    pub_init = acquire_simlock_lease(
+        paths_pub, "emulator-5570", owner="old-pub", ttl_seconds=60, prefer_builtin=True
+    )
+    pub_dir = paths_pub.home / "interop" / "leases"
+    pub_canon = pub_dir / "emulator-5570.json"
+    pub_alt = pub_dir / "legacy-pub-copy.json"
+    pub_canon.rename(pub_alt)
+    # Also write an expired canonical record with the same old ID so attempt 2 still replaces it.
+    pub_canon.write_text(pub_alt.read_text(encoding="utf-8"), encoding="utf-8")
+    os.chmod(pub_canon, 0o600)
+    clock[0] = clock[0] + timedelta(seconds=120)
+    writes_seen = [0]
+
+    def _count_pub_writes(path: Path, payload: Any, *, mode: int = 0o600) -> None:
+        if path == pub_canon:
+            writes_seen[0] += 1
+        real_atomic_write_json(path, payload, mode=mode)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(interop_mod, "atomic_write_json", _count_pub_writes)
+        mp.setattr(
+            interop_mod,
+            "_fsync_dir_strict",
+            lambda d: (_ for _ in ()).throw(OSError(errno.EIO, "publish dir sync eio")),
+        )
+        # Attempt 1: unlinks `pub_alt`, fails dir-sync (and tombstone dir-sync) -> aborts pre-write!
+        with pytest.raises(FabricError, match="Failed to retire superseded simlock lease"):
+            acquire_simlock_lease(
+                paths_pub, "emulator-5570", owner="new-pub", ttl_seconds=60, prefer_builtin=True
+            )
+        assert not pub_alt.exists()
+        assert writes_seen[0] == 0
+        # Attempt 2: scans ONLY `pub_canon` (no alt unlinked), MUST still run `_fsync_dir_strict`
+        # and raise FabricError BEFORE `atomic_write_json`!
+        with pytest.raises(FabricError, match="Failed to sync simlock leases directory"):
+            acquire_simlock_lease(
+                paths_pub, "emulator-5570", owner="new-pub", ttl_seconds=60, prefer_builtin=True
+            )
+        assert writes_seen[0] == 0
+    # Attempt 3: once dir-sync recovers, publish succeeds!
+    pub_new = acquire_simlock_lease(
+        paths_pub, "emulator-5570", owner="new-pub", ttl_seconds=60, prefer_builtin=True
+    )
+    assert pub_new.lease_id != pub_init.lease_id and pub_new.active is True
+
+    # 9. CR R38 #3: Verified fallback release under unrelated-file EIO honors `force=True` on
+    #    successful retirement (breaking the cooling barrier), while keeping the barrier held on
+    #    non-force fallback and on failed retirement!
+    clock[0] = datetime(2026, 6, 1, 22, 0, 0, tzinfo=UTC)
+    paths_fb = SimboxPaths(home=tmp_path / "r38-fallback-force-barrier")
+    fb_uuid = "33333333-aaaa-4bbb-8ccc-333333333333"
+    fb_dir = paths_fb.home / "interop" / "leases"
+    fb_unrel = fb_dir / "unrelated-fb-eio.json"
+
+    # (9a) Non-force fallback release retires guard but keeps cooling barrier held.
+    fb_g1 = acquire_simlock_lease(
+        paths_fb,
+        fb_uuid,
+        owner="simbox-cool-fb1",
+        ttl_seconds=300,
+        reentrant=True,
+        process_scoped=True,
+        prefer_builtin=True,
+    )
+    fb_unrel.write_text('{"lease_id":"lease-other"}', encoding="utf-8")
+    os.chmod(fb_unrel, 0o600)
+    fb_b1 = interop_mod.acquire_simlock_cooling_barrier(
+        paths_fb,
+        (fb_uuid,),
+        op_id="wpop-fb1",
+        lease_ids={fb_uuid: fb_g1.lease_id},
+        expected_owner="simbox-cool-fb1",
+    )
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                interop_mod,
+                "read_bounded_regular_bytes",
+                lambda p, m: (
+                    (_ for _ in ()).throw(OSError(errno.EIO, "fb unrel eio"))
+                    if p == fb_unrel
+                    else real_read_bytes(p, m)
+                ),
+            )
+            rel_nf = release_simlock_lease(
+                paths_fb,
+                fb_uuid,
+                lease_id=fb_g1.lease_id,
+                owner="simbox-cool-fb1",
+                force=False,
+                prefer_builtin=True,
+            )
+        assert rel_nf["released"] is True
+        assert interop_mod.is_simlock_cooling_barrier_held(paths_fb, fb_uuid) is True
+    finally:
+        fb_b1.release()
+    fb_unrel.unlink(missing_ok=True)
+
+    # (9b) Force fallback release: keeps barrier held on retirement failure, breaks barrier on
+    #      successful retirement so direct acquire succeeds once reads recover!
+    fb_g2 = acquire_simlock_lease(
+        paths_fb,
+        fb_uuid,
+        owner="simbox-cool-fb2",
+        ttl_seconds=300,
+        reentrant=True,
+        process_scoped=True,
+        prefer_builtin=True,
+    )
+    fb_b2 = interop_mod.acquire_simlock_cooling_barrier(
+        paths_fb,
+        (fb_uuid,),
+        op_id="wpop-fb2",
+        lease_ids={fb_uuid: fb_g2.lease_id},
+        expected_owner="simbox-cool-fb2",
+    )
+    fb_unrel.write_text('{"lease_id":"lease-other"}', encoding="utf-8")
+    os.chmod(fb_unrel, 0o600)
+    try:
+        # Failed retirement (dir-sync EIO) -> barrier remains held!
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                interop_mod,
+                "read_bounded_regular_bytes",
+                lambda p, m: (
+                    (_ for _ in ()).throw(OSError(errno.EIO, "fb unrel eio"))
+                    if p == fb_unrel
+                    else real_read_bytes(p, m)
+                ),
+            )
+            mp.setattr(
+                interop_mod,
+                "_fsync_dir_strict",
+                lambda d: (_ for _ in ()).throw(OSError(errno.EIO, "fb sync eio")),
+            )
+            with pytest.raises(FabricError, match="Indeterminate fallback release"):
+                release_simlock_lease(
+                    paths_fb,
+                    fb_uuid,
+                    lease_id=fb_g2.lease_id,
+                    owner="simbox-cool-fb2",
+                    force=True,
+                    prefer_builtin=True,
+                )
+        assert interop_mod.is_simlock_cooling_barrier_held(paths_fb, fb_uuid) is True
+        # Successful forced fallback retirement -> breaks cooling barrier!
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                interop_mod,
+                "read_bounded_regular_bytes",
+                lambda p, m: (
+                    (_ for _ in ()).throw(OSError(errno.EIO, "fb unrel eio"))
+                    if p == fb_unrel
+                    else real_read_bytes(p, m)
+                ),
+            )
+            rel_f = release_simlock_lease(
+                paths_fb,
+                fb_uuid,
+                lease_id=fb_g2.lease_id,
+                owner="simbox-cool-fb2",
+                force=True,
+                prefer_builtin=True,
+            )
+        assert rel_f["released"] is True
+        fb_unrel.unlink(missing_ok=True)
+        assert interop_mod.is_simlock_cooling_barrier_held(paths_fb, fb_uuid) is False
+        takeover = acquire_simlock_lease(
+            paths_fb, fb_uuid, owner="racer-after-force", ttl_seconds=60, prefer_builtin=True
+        )
+        assert takeover.active is True and takeover.owner == "racer-after-force"
+    finally:
+        fb_b2.release()

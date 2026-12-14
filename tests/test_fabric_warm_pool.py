@@ -15734,7 +15734,7 @@ class TestWarmPoolRound27Regressions:
         from simbox.fabric import interop as interop_mod
         from simbox.fabric import warm_pool as wp_mod
 
-        clock = [datetime(2026, 6, 1, 21, 0, 0, tzinfo=UTC)]
+        clock = [datetime(2020, 6, 1, 21, 0, 0, tzinfo=UTC)]
 
         class _ClockDatetime(datetime):
             @classmethod
@@ -15799,6 +15799,17 @@ class TestWarmPoolRound27Regressions:
         during_same_backend_acq: list[WarmPoolActionResult] = []
         during_cross_backend_acq: list[WarmPoolActionResult] = []
         during_simlock_err: list[BaseException] = []
+        during_subproc: list[subprocess.CompletedProcess[str]] = []
+        src_dir = str(Path(__file__).resolve().parents[1] / "src")
+        subproc_env = {**os.environ, "PYTHONPATH": src_dir}
+        subproc_code = (
+            "import sys; from pathlib import Path; "
+            "from simbox.paths import SimboxPaths; "
+            "from simbox.fabric.interop import acquire_simlock_lease; "
+            "le = acquire_simlock_lease(SimboxPaths(home=Path(sys.argv[1])), sys.argv[2], "
+            "owner='other-proc', ttl_seconds=60, prefer_builtin=True); "
+            "print(f'GRANTED:{le.owner}:{le.lease_id}')"
+        )
         x86_drv = _FakeDriver(
             BackendKind.LINUX_X86SIM,
             provenance=HardwareProvenance.LINUX_EMULATED,
@@ -15814,8 +15825,9 @@ class TestWarmPoolRound27Regressions:
                     "Expected cooling heartbeat to attempt strict renewal after guard expiry"
                 )
                 # CR R37 #5: While the cooling stop is still in flight after guard expiry,
-                # same-backend acquire, cross-backend acquire, AND direct simlock acquisition
-                # for the same UUID MUST all be refused!
+                # same-backend acquire, cross-backend acquire, direct simlock acquisition,
+                # AND a separate OS process (testing the disk-backed flock barrier without
+                # `_ACTIVE_COOL_BARRIERS`!) MUST all be refused!
                 during_same_backend_acq.append(
                     acquire_warm_slot(
                         paths,
@@ -15844,6 +15856,16 @@ class TestWarmPoolRound27Regressions:
                     )
                 except FabricError as exc:
                     during_simlock_err.append(exc)
+                during_subproc.append(
+                    subprocess.run(
+                        [sys.executable, "-c", subproc_code, str(paths.home), uuid_a],
+                        env=subproc_env,
+                        capture_output=True,
+                        text=True,
+                        timeout=15.0,
+                        check=False,
+                    )
+                )
                 return super().stop_device(device_name, dry_run=dry_run)
 
         drv = _ExpireGuardOnStopDriver(
@@ -15869,11 +15891,26 @@ class TestWarmPoolRound27Regressions:
         assert during_cross_backend_acq[0].transition == "cooling_in_progress"
         assert len(during_simlock_err) == 1
         assert "in-flight cooling stop" in str(during_simlock_err[0])
+        assert len(during_subproc) == 1
+        assert during_subproc[0].returncode != 0
+        assert "in-flight cooling stop" in (during_subproc[0].stderr + during_subproc[0].stdout)
         assert res.ok is False
         assert res.data["guard_exclusivity_lost"] is True
         # No orphan guard G2 was minted by heartbeat or final verification, and barrier is freed!
         assert list_simlock_leases(paths) == ()
         assert interop_mod.is_simlock_cooling_barrier_held(paths, uuid_a) is False
+        # Separate process control: after cleanup, another process CAN acquire the same UUID!
+        after_subproc = subprocess.run(
+            [sys.executable, "-c", subproc_code, str(paths.home), uuid_a],
+            env=subproc_env,
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+            check=False,
+        )
+        assert after_subproc.returncode == 0, after_subproc.stderr
+        assert "GRANTED:other-proc:" in after_subproc.stdout
+        release_simlock_lease(paths, uuid_a, owner="other-proc", prefer_builtin=True)
         # A subsequent owner can immediately acquire without being blocked!
         acq = acquire_warm_slot(
             paths,
@@ -15885,3 +15922,133 @@ class TestWarmPoolRound27Regressions:
         assert acq.ok is True
         assert acq.slot is not None
         assert acq.slot.lease_owner == "owner-after-expiry"
+
+    def test_round38_cross_backend_pool_lease_blocks_cool_and_barrier_verifies_guard(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """CR R38 #4 & #5:
+        1. Cooling a UUID on mac-native refuses while linux-x86sim holds an active pool lease
+           (even with no simlock record), and succeeds once linux-x86sim releases its lease.
+        2. Installing the cooling barrier atomically validates guard ownership under the simlock
+           registry lock and aborts BEFORE dispatch if a direct simlock caller replaced the guard
+           without --force between pre-dispatch verification and barrier installation.
+        """
+        from simbox.fabric import warm_pool as wp_mod
+
+        # 1. Cross-backend pool lease protection (linux-x86sim lease -> mac-native cool refused).
+        uuid_u = "44444444-aaaa-4bbb-8ccc-444444444444"
+        paths_xb = SimboxPaths(home=tmp_path / "r38-cross-backend-lease")
+        x86_drv = _FakeDriver(
+            BackendKind.LINUX_X86SIM,
+            provenance=HardwareProvenance.LINUX_EMULATED,
+            devices={uuid_u: {"name": "sim-u", "udid": uuid_u, "state": "Booted"}},
+        )
+        mac_drv = _FakeDriver(
+            BackendKind.MAC_NATIVE,
+            provenance=HardwareProvenance.APPLE_HARDWARE,
+            devices={uuid_u: {"name": "sim-u", "udid": uuid_u, "state": "Booted"}},
+        )
+        x86_acq = acquire_warm_slot(
+            paths_xb,
+            device_name=uuid_u,
+            backend=BackendKind.LINUX_X86SIM,
+            owner="x86-owner",
+            driver=x86_drv,
+        )
+        assert x86_acq.ok is True and x86_acq.slot is not None
+        assert list_simlock_leases(paths_xb) == ()
+        # Cross-backend acquire on mac-native MUST also be refused!
+        mac_acq_blocked = acquire_warm_slot(
+            paths_xb,
+            device_name=uuid_u,
+            backend=BackendKind.MAC_NATIVE,
+            owner="mac-owner",
+            driver=mac_drv,
+        )
+        assert mac_acq_blocked.ok is False
+        assert mac_acq_blocked.transition == "refused_leased"
+        # Cooling UUID on mac-native MUST be refused without dispatching stop_device!
+        mac_cool_blocked = cool_pool_device(
+            paths_xb,
+            device_name=uuid_u,
+            backend=BackendKind.MAC_NATIVE,
+            driver=mac_drv,
+            allow_stop=True,
+        )
+        assert mac_cool_blocked.ok is False
+        assert mac_cool_blocked.transition == "refused_leased"
+        assert [c for c in mac_drv.calls if c[0] == "stop_device"] == []
+        # After linux-x86sim releases its lease, mac-native cooling succeeds!
+        rel = release_warm_slot(
+            paths_xb,
+            device_name=uuid_u,
+            backend=BackendKind.LINUX_X86SIM,
+            owner="x86-owner",
+            lease_id=x86_acq.slot.lease_id,
+        )
+        assert rel.ok is True
+        mac_cool_ok = cool_pool_device(
+            paths_xb,
+            device_name=uuid_u,
+            backend=BackendKind.MAC_NATIVE,
+            driver=mac_drv,
+            allow_stop=True,
+        )
+        assert mac_cool_ok.ok is True
+        assert [c[1][0] for c in mac_drv.calls if c[0] == "stop_device"] == [uuid_u]
+
+        # 2. Guard replaced WITHOUT --force between `_verify_cool_guard_exclusivity` and
+        #    `acquire_simlock_cooling_barrier` -> barrier install aborts BEFORE stop dispatch!
+        uuid_r = "55555555-aaaa-4bbb-8ccc-555555555555"
+        paths_race = SimboxPaths(home=tmp_path / "r38-barrier-guard-verify")
+        race_drv = _FakeDriver(
+            BackendKind.MAC_NATIVE,
+            provenance=HardwareProvenance.APPLE_HARDWARE,
+            devices={uuid_r: {"name": "sim-r", "udid": uuid_r, "state": "Booted"}},
+        )
+        assert warm_pool_device(
+            paths_race, device_name=uuid_r, backend=BackendKind.MAC_NATIVE, driver=race_drv
+        ).ok
+        real_acquire_barrier = wp_mod.acquire_simlock_cooling_barrier
+        replaced_before_barrier = [False]
+
+        def _replace_guard_then_install_barrier(*args: Any, **kwargs: Any) -> Any:
+            if not replaced_before_barrier[0]:
+                replaced_before_barrier[0] = True
+                guard_owner = kwargs["expected_owner"]
+                guard_lid = kwargs["lease_ids"][uuid_r]
+                # Direct simlock release WITHOUT force, then foreign owner acquires UUID!
+                release_simlock_lease(
+                    paths_race,
+                    uuid_r,
+                    lease_id=guard_lid,
+                    owner=guard_owner,
+                    force=False,
+                    prefer_builtin=True,
+                )
+                acquire_simlock_lease(
+                    paths_race,
+                    uuid_r,
+                    owner="foreign-direct",
+                    ttl_seconds=300,
+                    prefer_builtin=True,
+                )
+            return real_acquire_barrier(*args, **kwargs)
+
+        monkeypatch.setattr(
+            wp_mod, "acquire_simlock_cooling_barrier", _replace_guard_then_install_barrier
+        )
+        race_res = cool_pool_device(
+            paths_race,
+            device_name=uuid_r,
+            backend=BackendKind.MAC_NATIVE,
+            driver=race_drv,
+            allow_stop=True,
+        )
+        assert replaced_before_barrier[0] is True
+        assert race_res.ok is False
+        assert race_res.transition == "guard_lost"
+        assert race_res.data["dispatched"] is False
+        assert [c for c in race_drv.calls if c[0] == "stop_device"] == []
+        remaining = list_simlock_leases(paths_race)
+        assert len(remaining) == 1 and remaining[0].owner == "foreign-direct"

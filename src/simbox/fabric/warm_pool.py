@@ -926,6 +926,29 @@ def _is_pending_op_owner_alive(slot: WarmPoolSlot) -> bool:
     return True
 
 
+def _find_cross_backend_uuid_slots(
+    snapshot: WarmPoolSnapshot,
+    *,
+    exclude_backend: BackendKind,
+    aliases: Iterable[str],
+    target_uuid: str | None = None,
+) -> list[WarmPoolSlot]:
+    """Return slots on OTHER backends sharing any canonical UUID in ``aliases``/``target_uuid``."""
+    uuids = {u for a in aliases if (u := _extract_uuid(a)) is not None}
+    if target_uuid is not None:
+        uuids.add(target_uuid)
+    if not uuids:
+        return []
+    return [
+        slot
+        for slot in snapshot.slots
+        if slot.backend is not exclude_backend
+        and any(
+            (slot_u := _extract_uuid(a)) is not None and slot_u in uuids for a in slot.all_aliases()
+        )
+    ]
+
+
 def _find_matching_slots(
     snapshot: WarmPoolSnapshot,
     backend: BackendKind,
@@ -3677,28 +3700,62 @@ def _evaluate_warm_or_acquire_locked(
                 merged_guard,
             )
 
-    # 1b. CodeRabbit R37 #5: Also reject if ANY cross-backend slot currently has a live in-flight
-    # cooling stop targeting the same canonical UUID (even after cooling simlock guard TTL lapse).
-    candidate_uuids = {u for a in merged_guard if (u := _extract_uuid(a)) is not None}
-    if target_uuid is not None:
-        candidate_uuids.add(target_uuid)
-    if candidate_uuids:
-        for slot in snapshot.slots:
-            if (
-                slot.backend is not clean_backend
-                and slot.pending_op == "cooling"
-                and _is_pending_op_owner_alive(slot)
-                and any(
-                    (slot_u := _extract_uuid(a)) is not None and slot_u in candidate_uuids
-                    for a in slot.all_aliases()
-                )
-            ):
-                return (
-                    _busy_pending_refusal(action=action, slot=slot, started=started),
-                    slot,
-                    merged_persistent,
-                    merged_guard,
-                )
+    # 1b. CodeRabbit R37 #5 & R38 #4: Also reject if ANY cross-backend slot sharing a canonical
+    # UUID currently has a live in-flight operation OR an active pool lease!
+    for slot in _find_cross_backend_uuid_slots(
+        snapshot,
+        exclude_backend=clean_backend,
+        aliases=merged_guard,
+        target_uuid=target_uuid,
+    ):
+        if slot.pending_op is not None and _is_pending_op_owner_alive(slot):
+            return (
+                _busy_pending_refusal(action=action, slot=slot, started=started),
+                slot,
+                merged_persistent,
+                merged_guard,
+            )
+        if clean_owner is not None and slot.is_actively_leased(now=check_now):
+            warn = sanitize_warning(
+                f"Cross-backend slot {slot.slot_id!r} is actively leased by "
+                f"{slot.lease_owner or 'unknown'!r}."
+            )
+            cb_slot_id = (
+                primary_slot.slot_id
+                if primary_slot is not None
+                else canonical_slot_id(clean_backend, clean_name)
+            )
+            cb_device = primary_slot.device_name if primary_slot is not None else clean_name
+            return (
+                WarmPoolActionResult(
+                    ok=False,
+                    action=action,
+                    slot_id=cb_slot_id,
+                    device_name=cb_device,
+                    backend=clean_backend,
+                    state="leased",
+                    previous_state=primary_slot.state if primary_slot is not None else "cold",
+                    transition="refused_leased",
+                    detail=sanitize_detail(
+                        f"UUID is already actively leased on {slot.backend.value} slot "
+                        f"{slot.slot_id!r} by {slot.lease_owner!r} "
+                        f"(lease_id={slot.lease_id!r}, expires_at={slot.lease_expires_at!r})."
+                    ),
+                    slot=slot,
+                    duration_ms=_duration_ms(started),
+                    warnings=(warn,),
+                    data={
+                        "lease_owner": slot.lease_owner,
+                        "lease_id": slot.lease_id,
+                        "lease_expires_at": slot.lease_expires_at,
+                        "conflicting_slot": slot.slot_id,
+                        "conflicting_backend": slot.backend.value,
+                    },
+                ),
+                slot,
+                merged_persistent,
+                merged_guard,
+            )
     if clean_owner is None:
         barrier_err, barrier_res = _check_cooling_barrier_conflict(
             clean_paths,
@@ -5402,11 +5459,19 @@ def _warm_or_acquire_slot(
                     # post-boot guard aliases / boot-verified UUID under warm_pool_lock!
                     other_matching_slots = [
                         s
-                        for s in _find_matching_slots(
-                            current_snapshot,
-                            clean_backend,
-                            merged_post_guard,
-                            target_uuid=resolved_post_uuid,
+                        for s in (
+                            *_find_matching_slots(
+                                current_snapshot,
+                                clean_backend,
+                                merged_post_guard,
+                                target_uuid=resolved_post_uuid,
+                            ),
+                            *_find_cross_backend_uuid_slots(
+                                current_snapshot,
+                                exclude_backend=clean_backend,
+                                aliases=merged_post_guard,
+                                target_uuid=resolved_post_uuid,
+                            ),
                         )
                         if s.slot_id != cur_slot.slot_id
                     ]
@@ -5885,8 +5950,15 @@ def _evaluate_cool_guards_locked(
         max_items=None,
     )
 
-    # Guard 1: Never cool a device that is leased on ANY matching slot/alias (or an active
-    # UUID-less simulator lease that could refer to target_uuid after a rename — R15 #8).
+    # Guard 1: Never cool a device that is leased on ANY matching slot/alias (including any
+    # cross-backend slot matching the same canonical UUID — R38 #4 — or an active UUID-less
+    # simulator lease that could refer to target_uuid after a rename — R15 #8).
+    cross_backend_uuid_slots = _find_cross_backend_uuid_slots(
+        snapshot,
+        exclude_backend=clean_backend,
+        aliases=merged_guard,
+        target_uuid=target_uuid,
+    )
     unanchored_cool_conflict = (
         _find_unanchored_simulator_lease_conflict(
             snapshot,
@@ -5900,9 +5972,9 @@ def _evaluate_cool_guards_locked(
         else None
     )
     cool_conflict_slots = (
-        (*matched_slots, unanchored_cool_conflict)
+        (*matched_slots, *cross_backend_uuid_slots, unanchored_cool_conflict)
         if unanchored_cool_conflict is not None
-        else matched_slots
+        else (*matched_slots, *cross_backend_uuid_slots)
     )
     for slot in cool_conflict_slots:
         if slot.is_protected_from_cooling(now=now):
@@ -5911,12 +5983,34 @@ def _evaluate_cool_guards_locked(
                 f"(owner={slot.lease_owner or 'unknown'}, "
                 f"lease_id={slot.lease_id or 'none'})."
             )
+            res_slot_id = (
+                slot.slot_id
+                if slot.backend is clean_backend
+                else (
+                    primary_slot.slot_id
+                    if primary_slot is not None
+                    else canonical_slot_id(clean_backend, clean_name)
+                )
+            )
+            res_device = (
+                slot.device_name
+                if slot.backend is clean_backend
+                else (primary_slot.device_name if primary_slot is not None else clean_name)
+            )
+            res_data: dict[str, Any] = {
+                "lease_owner": slot.lease_owner,
+                "lease_id": slot.lease_id,
+                "lease_expires_at": slot.lease_expires_at,
+            }
+            if slot.backend is not clean_backend:
+                res_data["conflicting_slot"] = slot.slot_id
+                res_data["conflicting_backend"] = slot.backend.value
             return (
                 WarmPoolActionResult(
                     ok=False,
                     action="cool",
-                    slot_id=slot.slot_id,
-                    device_name=slot.device_name,
+                    slot_id=res_slot_id,
+                    device_name=res_device,
                     backend=clean_backend,
                     state="leased",
                     previous_state=slot.state,
@@ -5930,19 +6024,16 @@ def _evaluate_cool_guards_locked(
                     slot=slot,
                     duration_ms=_duration_ms(started),
                     warnings=(warn,),
-                    data={
-                        "lease_owner": slot.lease_owner,
-                        "lease_id": slot.lease_id,
-                        "lease_expires_at": slot.lease_expires_at,
-                    },
+                    data=res_data,
                 ),
                 slot,
                 merged_persistent,
                 merged_guard,
             )
 
-    # Guard 2: Reject if another live operation currently owns any matching slot.
-    for slot in matched_slots:
+    # Guard 2: Reject if another live operation currently owns any matching or cross-backend UUID
+    # slot.
+    for slot in (*matched_slots, *cross_backend_uuid_slots):
         if slot.pending_op is not None and _is_pending_op_owner_alive(slot):
             return (
                 _busy_pending_refusal(action="cool", slot=slot, started=started),
@@ -7043,6 +7134,7 @@ def _cool_pool_device_impl(
                             guard_lease.resource: guard_lease.lease_id
                             for guard_lease in acquired_guard_leases
                         },
+                        expected_owner=guard_owner,
                     )
                 except (SimboxError, OSError) as barrier_exc:
                     return _abort_pre_dispatch_locked(

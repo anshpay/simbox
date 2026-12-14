@@ -650,12 +650,13 @@ def _assert_canonical_lease_file_not_foreign_locked(
     canonical_file: Path,
     resource: str,
     now: datetime,
-) -> None:
+) -> str | None:
     """Refuse to overwrite ``canonical_file`` if it is unreadable or occupied by another resource.
 
     Allows reclaiming an expired ordinary-slug record only when its stored resource's canonical
     path resolves to the exact same directory entry as ``canonical_file`` (e.g., expired
-    ``Pixel9`` when acquiring ``pixel9`` on a case-insensitive volume such as APFS).
+    ``Pixel9`` when acquiring ``pixel9`` on a case-insensitive volume such as APFS). Returns
+    the reclaimed alternate-spelling slug when one was detected, else ``None``.
     """
     status, dest_lease, io_err = _read_lease_file_status(canonical_file, now)
     if status == "io_error":
@@ -664,11 +665,11 @@ def _assert_canonical_lease_file_not_foreign_locked(
             hint="Verify storage health/permissions and retry.",
         )
     if status != "ok" or dest_lease is None:
-        return
+        return None
     canonical_key = canonical_simlock_resource_key(resource)
     dest_key = canonical_simlock_resource_key(dest_lease.resource)
     if dest_key == canonical_key:
-        return
+        return None
     if (
         not dest_lease.active
         and not is_case_insensitive_simlock_key(resource)
@@ -682,7 +683,7 @@ def _assert_canonical_lease_file_not_foreign_locked(
             canonical_file.parent / f"{safe_dest_slug}.json",
             canonical_file,
         ):
-            return
+            return safe_dest_slug
     raise FabricError(
         f"Refusing to overwrite simlock lease file {canonical_file.name!r}: "
         f"occupied by a lease record for resource {dest_lease.resource!r} "
@@ -695,24 +696,25 @@ def _assert_canonical_lease_file_not_foreign_locked(
 
 
 _ACTIVE_COOL_BARRIERS_LOCK = threading.Lock()
-_ACTIVE_COOL_BARRIERS: dict[tuple[str, str], tuple[str, str]] = {}
+_ACTIVE_COOL_BARRIERS: dict[tuple[int, int], tuple[str, str]] = {}
 
 
 def _cooling_barrier_path(leases_dir: Path, canonical_key: str) -> Path:
-    digest = hashlib.sha256(canonical_key.encode("utf-8")).hexdigest()[:32]
-    return leases_dir / f".inflight-cool-{digest}.lock"
+    """Return the per-resource lockfile path preserving slug case for volume semantics.
+
+    ``canonical_key`` is already a validated fabric slug (ASCII alphanumeric/dot/underscore/hyphen,
+    max 64 chars, no path separators or ``..``). Keeping ``canonical_key`` unhashed ensures
+    case-variant spellings such as ``Pixel9`` and ``pixel9`` share the exact same lockfile inode on
+    case-insensitive volumes (matching ``Pixel9.json`` / ``pixel9.json``) while staying independent
+    on case-sensitive volumes.
+    """
+    safe_key = validate_fabric_slug(canonical_key, "resource")
+    return leases_dir / f".inflight-cool-{safe_key}.lock"
 
 
 def _cooling_barrier_broken_path(leases_dir: Path, lease_id: str) -> Path:
     digest = hashlib.sha256(lease_id.encode("utf-8")).hexdigest()[:24]
     return leases_dir / f".cool-barrier-broken-{digest}"
-
-
-def _resolve_barrier_dir_key(leases_dir: Path) -> str:
-    try:
-        return str(leases_dir.resolve())
-    except OSError:
-        return str(leases_dir)
 
 
 def _is_barrier_force_broken(leases_dir: Path, lease_id: str) -> bool:
@@ -745,23 +747,30 @@ def _write_cooling_barrier_broken_locked(leases_dir: Path, lease_id: str) -> Non
 
 def _mark_cooling_barrier_force_broken_locked(
     leases_dir: Path,
-    clean_resource: str,
+    resources: Sequence[str],
     released_lease_ids: set[str],
 ) -> None:
     """Allow an explicit operator ``--force`` release to break a matching cooling barrier."""
     if not released_lease_ids:
         return
-    canon_key = canonical_simlock_resource_key(clean_resource)
-    try:
-        info = _get_held_cooling_barrier_info_locked(leases_dir, canon_key)
-    except FabricError:
-        return
-    if info is None:
-        return
-    _op_id, barrier_lease_id = info
-    if barrier_lease_id and barrier_lease_id in released_lease_ids:
-        with contextlib.suppress(OSError):
-            _write_cooling_barrier_broken_locked(leases_dir, barrier_lease_id)
+    checked_keys: set[str] = set()
+    for res in resources:
+        if not res:
+            continue
+        canon_key = canonical_simlock_resource_key(res)
+        if canon_key in checked_keys:
+            continue
+        checked_keys.add(canon_key)
+        try:
+            info = _get_held_cooling_barrier_info_locked(leases_dir, canon_key)
+        except FabricError:
+            continue
+        if info is None:
+            continue
+        _op_id, barrier_lease_id = info
+        if barrier_lease_id and barrier_lease_id in released_lease_ids:
+            with contextlib.suppress(OSError):
+                _write_cooling_barrier_broken_locked(leases_dir, barrier_lease_id)
 
 
 class SimlockCoolingBarrier:
@@ -772,8 +781,8 @@ class SimlockCoolingBarrier:
     on :meth:`release` or OS process termination (via kernel ``flock`` cleanup).
     """
 
-    def __init__(self, handles: Sequence[tuple[int, str, str, Path, str, str]]) -> None:
-        self._handles: list[tuple[int, str, str, Path, str, str]] = list(handles)
+    def __init__(self, handles: Sequence[tuple[int, tuple[int, int], Path, str, str]]) -> None:
+        self._handles: list[tuple[int, tuple[int, int], Path, str, str]] = list(handles)
         self._lock = threading.Lock()
 
     def release(self) -> None:
@@ -781,13 +790,13 @@ class SimlockCoolingBarrier:
         with self._lock:
             handles = self._handles
             self._handles = []
-        for fd, dir_key, canon_key, leases_dir, _op_id, lease_id in reversed(handles):
+        for fd, ino_key, leases_dir, _op_id, lease_id in reversed(handles):
             with contextlib.suppress(OSError):
                 fcntl.flock(fd, fcntl.LOCK_UN)
             with contextlib.suppress(OSError):
                 os.close(fd)
             with _ACTIVE_COOL_BARRIERS_LOCK:
-                _ACTIVE_COOL_BARRIERS.pop((dir_key, canon_key), None)
+                _ACTIVE_COOL_BARRIERS.pop(ino_key, None)
             if lease_id:
                 with contextlib.suppress(OSError):
                     _cooling_barrier_broken_path(leases_dir, lease_id).unlink(missing_ok=True)
@@ -807,14 +816,6 @@ def _get_held_cooling_barrier_info_locked(
     Must be called while holding ``_simlock_dir_lock(leases_dir)``. Fails closed (raises
     :class:`FabricError`) on unexpected I/O or non-regular lock file errors.
     """
-    dir_key = _resolve_barrier_dir_key(leases_dir)
-    with _ACTIVE_COOL_BARRIERS_LOCK:
-        mem_info = _ACTIVE_COOL_BARRIERS.get((dir_key, canonical_key))
-    if mem_info is not None:
-        mem_op_id, mem_lease_id = mem_info
-        if _is_barrier_force_broken(leases_dir, mem_lease_id):
-            return None
-        return (mem_op_id, mem_lease_id)
     barrier_path = _cooling_barrier_path(leases_dir, canonical_key)
     try:
         st = os.lstat(barrier_path)
@@ -830,6 +831,14 @@ def _get_held_cooling_barrier_info_locked(
             f"Refusing non-regular cooling barrier file at {barrier_path}",
             hint="Remove the unexpected non-regular entry in the simlock leases directory.",
         )
+    ino_key = (st.st_dev, st.st_ino)
+    with _ACTIVE_COOL_BARRIERS_LOCK:
+        mem_info = _ACTIVE_COOL_BARRIERS.get(ino_key)
+    if mem_info is not None:
+        mem_op_id, mem_lease_id = mem_info
+        if _is_barrier_force_broken(leases_dir, mem_lease_id):
+            return None
+        return (mem_op_id, mem_lease_id)
     open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
         fd = os.open(barrier_path, open_flags)
@@ -853,7 +862,15 @@ def _get_held_cooling_barrier_info_locked(
                 op_id = ""
                 lease_id = ""
                 try:
-                    raw = os.read(fd, 4096)
+                    chunks: list[bytes] = []
+                    remaining = 4096
+                    while remaining > 0:
+                        chunk = os.read(fd, remaining)
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                        remaining -= len(chunk)
+                    raw = b"".join(chunks)
                     parsed = strict_json_loads(raw.decode("utf-8"))
                     if isinstance(parsed, Mapping):
                         raw_op = parsed.get("op_id")
@@ -884,15 +901,66 @@ def _is_cooling_barrier_held_locked(leases_dir: Path, canonical_key: str) -> boo
     return _get_held_cooling_barrier_info_locked(leases_dir, canonical_key) is not None
 
 
-def _assert_cooling_barrier_free_locked(leases_dir: Path, clean_resource: str) -> None:
-    """Raise :class:`FabricError` if ``clean_resource`` currently has an in-flight cooling stop."""
-    canon_key = canonical_simlock_resource_key(clean_resource)
-    if _is_cooling_barrier_held_locked(leases_dir, canon_key):
-        raise FabricError(
-            f"Resource {clean_resource!r} has an in-flight cooling stop; "
-            "retry after stop completes.",
-            hint="Wait for the active cool operation to finish before acquiring this resource.",
+def _assert_cooling_barrier_free_locked(
+    leases_dir: Path,
+    clean_resource: str,
+    *,
+    extra_resources: Sequence[str] = (),
+) -> None:
+    """Raise :class:`FabricError` if ``clean_resource`` or an alias spelling has an active stop."""
+    checked_keys: set[str] = set()
+    for res in (clean_resource, *extra_resources):
+        if not res:
+            continue
+        try:
+            canon_key = canonical_simlock_resource_key(res)
+            validate_fabric_slug(canon_key, "resource")
+        except FabricError:
+            continue
+        if canon_key in checked_keys:
+            continue
+        checked_keys.add(canon_key)
+        if _is_cooling_barrier_held_locked(leases_dir, canon_key):
+            raise FabricError(
+                f"Resource {clean_resource!r} has an in-flight cooling stop; "
+                "retry after stop completes.",
+                hint="Wait for the active cool operation to finish before acquiring this resource.",
+            )
+
+
+def _verify_expected_cooling_guards_locked(
+    leases_dir: Path,
+    canon_entries: Sequence[tuple[str, str]],
+    *,
+    expected_owner: str,
+    canon_lease_ids: Mapping[str, str],
+) -> None:
+    """Verify every expected cooling guard is still active and exclusively owned under lock."""
+    clean_expected_owner = validate_fabric_slug(expected_owner, "expected_owner")
+    verify_now = datetime.now(UTC)
+    for orig_res, key in canon_entries:
+        expected_lid = canon_lease_ids.get(key, "")
+        if not expected_lid:
+            raise FabricError(
+                f"Missing expected cooling guard lease_id for {orig_res!r}; refusing to install "
+                "cooling barrier.",
+                hint="Pass lease_ids for every guarded resource when verifying guard ownership.",
+            )
+        _canon_file, cur_matches = _find_matching_simlock_lease_files_locked(
+            leases_dir, orig_res, verify_now
         )
+        active_cur = [ml for _mp, ml in cur_matches if ml is not None and ml.active]
+        if not active_cur or any(
+            ml.backend_mode != "builtin"
+            or ml.lease_id != expected_lid
+            or ml.owner != clean_expected_owner
+            for ml in active_cur
+        ):
+            raise FabricError(
+                f"Cooling guard {expected_lid!r} for {orig_res!r} is missing, expired, or "
+                "replaced; refusing to install cooling barrier.",
+                hint="Retry cooling once the conflicting owner releases the device.",
+            )
 
 
 def acquire_simlock_cooling_barrier(
@@ -901,9 +969,16 @@ def acquire_simlock_cooling_barrier(
     *,
     op_id: str | None = None,
     lease_ids: Mapping[str, str] | None = None,
+    expected_owner: str | None = None,
     timeout_seconds: float = 10.0,
 ) -> SimlockCoolingBarrier:
-    """Acquire non-blocking exclusive in-flight cooling barriers for ``resources``."""
+    """Acquire non-blocking exclusive in-flight cooling barriers for ``resources``.
+
+    When ``expected_owner`` is provided, validates that every resource still has an active
+    built-in simlock lease matching ``(expected_owner, lease_ids[resource])`` while holding the
+    same simlock registry lock used to install the barriers, aborting before any barrier is
+    installed if any guard is missing, expired, or replaced.
+    """
     clean_timeout = validate_mesh_timeout(timeout_seconds, field_name="timeout_seconds")
     clean_op_id = op_id if isinstance(op_id, str) else ""
     canon_lease_ids: dict[str, str] = {}
@@ -911,7 +986,7 @@ def acquire_simlock_cooling_barrier(
         for raw_res, raw_lid in lease_ids.items():
             if isinstance(raw_res, str) and isinstance(raw_lid, str):
                 canon_lease_ids[canonical_simlock_resource_key(raw_res)] = raw_lid
-    canon_keys: list[str] = []
+    canon_entries: list[tuple[str, str]] = []
     seen: set[str] = set()
     for res in resources:
         clean_res, is_slug = _validate_simlock_resource(res)
@@ -922,25 +997,26 @@ def acquire_simlock_cooling_barrier(
         key = canonical_simlock_resource_key(clean_res)
         if key not in seen:
             seen.add(key)
-            canon_keys.append(key)
-    canon_keys.sort()
-    if not canon_keys:
+            canon_entries.append((clean_res, key))
+    canon_entries.sort(key=lambda item: item[1])
+    if not canon_entries:
         return SimlockCoolingBarrier(())
 
     leases_dir = _simlock_leases_dir(paths)
-    dir_key = _resolve_barrier_dir_key(leases_dir)
-    acquired: list[tuple[int, str, str, Path, str, str]] = []
+    acquired: list[tuple[int, tuple[int, int], Path, str, str]] = []
+    acquired_inos: set[tuple[int, int]] = set()
     open_flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
         with _simlock_dir_lock(leases_dir, timeout_seconds=clean_timeout):
-            for key in canon_keys:
+            if expected_owner is not None:
+                _verify_expected_cooling_guards_locked(
+                    leases_dir,
+                    canon_entries,
+                    expected_owner=expected_owner,
+                    canon_lease_ids=canon_lease_ids,
+                )
+            for _orig_res, key in canon_entries:
                 lid = canon_lease_ids.get(key, "")
-                with _ACTIVE_COOL_BARRIERS_LOCK:
-                    if (dir_key, key) in _ACTIVE_COOL_BARRIERS:
-                        raise FabricError(
-                            f"Resource {key!r} already has an in-flight cooling stop.",
-                            hint="Wait for the active cool operation to finish.",
-                        )
                 barrier_path = _cooling_barrier_path(leases_dir, key)
                 try:
                     fd = os.open(barrier_path, open_flags, 0o600)
@@ -950,10 +1026,21 @@ def acquire_simlock_cooling_barrier(
                         hint="Verify storage health/permissions and retry.",
                     ) from exc
                 try:
-                    if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode):
                         raise FabricError(
                             f"Refusing non-regular cooling barrier file at {barrier_path}"
                         )
+                    ino_key = (st.st_dev, st.st_ino)
+                    if ino_key in acquired_inos:
+                        os.close(fd)
+                        continue
+                    with _ACTIVE_COOL_BARRIERS_LOCK:
+                        if ino_key in _ACTIVE_COOL_BARRIERS:
+                            raise FabricError(
+                                f"Resource {key!r} already has an in-flight cooling stop.",
+                                hint="Wait for the active cool operation to finish.",
+                            )
                     os.fchmod(fd, 0o600)
                     try:
                         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -981,8 +1068,9 @@ def acquire_simlock_cooling_barrier(
                         os.close(fd)
                     raise
                 with _ACTIVE_COOL_BARRIERS_LOCK:
-                    _ACTIVE_COOL_BARRIERS[(dir_key, key)] = (clean_op_id, lid)
-                acquired.append((fd, dir_key, key, leases_dir, clean_op_id, lid))
+                    _ACTIVE_COOL_BARRIERS[ino_key] = (clean_op_id, lid)
+                acquired_inos.add(ino_key)
+                acquired.append((fd, ino_key, leases_dir, clean_op_id, lid))
     except BaseException:
         SimlockCoolingBarrier(acquired).release()
         raise
@@ -1013,15 +1101,8 @@ def find_held_simlock_cooling_barriers(
     if not pairs:
         return {}
     leases_dir = paths.home / "interop" / "leases"
-    dir_key = _resolve_barrier_dir_key(leases_dir)
     if not leases_dir.exists() and not leases_dir.is_symlink():
-        held_mem: dict[str, str] = {}
-        with _ACTIVE_COOL_BARRIERS_LOCK:
-            for orig, key in pairs:
-                mem_info = _ACTIVE_COOL_BARRIERS.get((dir_key, key))
-                if mem_info is not None:
-                    held_mem[orig] = mem_info[0]
-        return held_mem
+        return {}
     leases_dir = _simlock_leases_dir(paths)
     held: dict[str, str] = {}
     with _simlock_dir_lock(leases_dir, timeout_seconds=clean_timeout):
@@ -1167,7 +1248,6 @@ def _retire_superseded_alternates_before_publish_locked(
     while keeping the prior canonical record untouched. Same-ID renewals skip pre-write retirement
     because ``canonical_file`` remains authoritative for that lease ID.
     """
-    removed_alt = False
     tombstoned_ids: set[str] = set()
     unlinked_ids: set[str] = set()
     for alt_path, alt_lease in matches:
@@ -1178,7 +1258,6 @@ def _retire_superseded_alternates_before_publish_locked(
         if _is_distinct_lstat_file(alt_path, canonical_file):
             try:
                 alt_path.unlink(missing_ok=True)
-                removed_alt = True
                 unlinked_ids.add(alt_lease.lease_id)
                 continue
             except OSError:
@@ -1194,20 +1273,26 @@ def _retire_superseded_alternates_before_publish_locked(
                 f"publishing {published_lease_id!r}: {exc}",
                 hint="Verify storage health/permissions and retry.",
             ) from exc
-    if removed_alt:
-        try:
-            _fsync_dir_strict(leases_dir)
-        except OSError as sync_exc:
-            for old_id in sorted(unlinked_ids - tombstoned_ids):
-                try:
-                    _write_released_tombstone_locked(leases_dir, old_id)
-                    tombstoned_ids.add(old_id)
-                except OSError as tomb_exc:
-                    raise FabricError(
-                        f"Failed to retire superseded simlock lease {old_id!r} after directory "
-                        f"sync error ({sync_exc}): {tomb_exc}",
-                        hint="Verify storage health/permissions and retry.",
-                    ) from tomb_exc
+    try:
+        _fsync_dir_strict(leases_dir)
+    except OSError as sync_exc:
+        pending_ids = sorted(unlinked_ids - tombstoned_ids)
+        if not pending_ids:
+            raise FabricError(
+                f"Failed to sync simlock leases directory before publishing "
+                f"{published_lease_id!r}: {sync_exc}",
+                hint="Verify storage health/permissions and retry.",
+            ) from sync_exc
+        for old_id in pending_ids:
+            try:
+                _write_released_tombstone_locked(leases_dir, old_id)
+                tombstoned_ids.add(old_id)
+            except OSError as tomb_exc:
+                raise FabricError(
+                    f"Failed to retire superseded simlock lease {old_id!r} after directory "
+                    f"sync error ({sync_exc}): {tomb_exc}",
+                    hint="Verify storage health/permissions and retry.",
+                ) from tomb_exc
     return tombstoned_ids
 
 
@@ -2002,10 +2087,14 @@ def acquire_simlock_lease(
                                 f"--lease-id {existing.lease_id}'."
                             ),
                         )
-                    _assert_canonical_lease_file_not_foreign_locked(
+                    reclaimed_pre = _assert_canonical_lease_file_not_foreign_locked(
                         coord_file, clean_resource, pre_now
                     )
-                    _assert_cooling_barrier_free_locked(coord_dir, clean_resource)
+                    _assert_cooling_barrier_free_locked(
+                        coord_dir,
+                        clean_resource,
+                        extra_resources=(reclaimed_pre,) if reclaimed_pre is not None else (),
+                    )
 
             cmd = [simlock_bin, "lease", "--platform", cs_platform, "--device", cs_device]
             if ext_probe.supports_ttl:
@@ -2120,10 +2209,16 @@ def acquire_simlock_lease(
                                 f"{existing_after.owner!r} (lease_id={existing_after.lease_id})",
                                 hint="Retry after the conflicting lease is released or expires.",
                             )
-                        _assert_canonical_lease_file_not_foreign_locked(
+                        reclaimed_commit = _assert_canonical_lease_file_not_foreign_locked(
                             coord_file, clean_resource, commit_now
                         )
-                        _assert_cooling_barrier_free_locked(coord_dir, clean_resource)
+                        _assert_cooling_barrier_free_locked(
+                            coord_dir,
+                            clean_resource,
+                            extra_resources=(
+                                (reclaimed_commit,) if reclaimed_commit is not None else ()
+                            ),
+                        )
                         commit_exp = _parse_iso_utc(ext_lease.expires_at)
                         publish_now = max(commit_now, datetime.now(UTC))
                         if commit_exp is None or publish_now >= commit_exp:
@@ -2262,8 +2357,6 @@ def acquire_simlock_lease(
                     "is no longer held",
                     hint="Acquire a fresh lease instead of renewing a superseded lease ID.",
                 )
-            if clean_expected_lease_id is None:
-                _assert_cooling_barrier_free_locked(leases_dir, clean_resource)
             lease_id = existing.lease_id
             if process_scoped is None and clean_owner_pid is None:
                 effective_process_scoped = existing.process_scoped
@@ -2284,7 +2377,6 @@ def acquire_simlock_lease(
                     f"{clean_resource!r}: expected active lease is no longer held",
                     hint="Acquire a fresh lease instead of renewing an expired or released ID.",
                 )
-            _assert_cooling_barrier_free_locked(leases_dir, clean_resource)
             lease_id = f"lease-{secrets.token_hex(8)}"
             if process_scoped is True or clean_owner_pid is not None:
                 effective_process_scoped = True
@@ -2297,7 +2389,15 @@ def acquire_simlock_lease(
 
         # CodeRabbit R29 #4: Start built-in TTL after the registry scan so an uncontended grant
         # or renewal always receives its full requested clean_ttl.
-        _assert_canonical_lease_file_not_foreign_locked(lease_file, clean_resource, now)
+        reclaimed_builtin = _assert_canonical_lease_file_not_foreign_locked(
+            lease_file, clean_resource, now
+        )
+        if clean_expected_lease_id is None:
+            _assert_cooling_barrier_free_locked(
+                leases_dir,
+                clean_resource,
+                extra_resources=(reclaimed_builtin,) if reclaimed_builtin is not None else (),
+            )
         grant_now = max(now, datetime.now(UTC))
         acquired_iso = grant_now.isoformat().replace("+00:00", "Z")
         expires_iso = (grant_now + timedelta(seconds=clean_ttl)).isoformat().replace("+00:00", "Z")
@@ -2349,6 +2449,7 @@ def _try_verified_builtin_release_fallback_locked(
     clean_lease_id: str | None,
     clean_owner: str | None,
     now: datetime,
+    force: bool = False,
 ) -> dict[str, Any] | None:
     """Narrowly scoped release fallback for a positively identified built-in guard under EIO.
 
@@ -2402,6 +2503,12 @@ def _try_verified_builtin_release_fallback_locked(
         canon_file.unlink(missing_ok=True)
     with contextlib.suppress(OSError):
         fsync_dir(coord_leases_dir)
+    if force:
+        _mark_cooling_barrier_force_broken_locked(
+            coord_leases_dir,
+            (clean_resource, c_lease.resource),
+            {c_lease.lease_id},
+        )
     return {
         "ok": True,
         "released": True,
@@ -2458,6 +2565,7 @@ def release_simlock_lease(
                         clean_lease_id=clean_lease_id,
                         clean_owner=clean_owner,
                         now=now,
+                        force=force,
                     )
                     if fallback_result is not None:
                         return fallback_result
@@ -2538,7 +2646,7 @@ def release_simlock_lease(
                         if force:
                             _mark_cooling_barrier_force_broken_locked(
                                 coord_leases_dir,
-                                clean_resource,
+                                (clean_resource, *(ml.resource for _mp, ml in id_matches)),
                                 {ml.lease_id for _mp, ml in id_matches},
                             )
                         rep = id_matches[0][1]
@@ -2621,7 +2729,7 @@ def release_simlock_lease(
                     if force:
                         _mark_cooling_barrier_force_broken_locked(
                             coord_leases_dir,
-                            clean_resource,
+                            (clean_resource, *(ml.resource for _mp, ml in parsed_matches)),
                             {ml.lease_id for _mp, ml in parsed_matches},
                         )
                     rep = next(
