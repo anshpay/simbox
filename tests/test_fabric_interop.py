@@ -3909,8 +3909,16 @@ def test_simlock_round31_stem_mismatch_isolation_and_foreign_destination_refusal
     paths = SimboxPaths(home=tmp_path / "r31-stem-mismatch")
     leases_dir = paths.home / "interop" / "leases"
     leases_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    now_iso = datetime.now(UTC).isoformat().replace("+00:00", "Z")
-    future_iso = (datetime.now(UTC) + timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
+    fixed_now = datetime(2026, 6, 1, 17, 0, 0, tzinfo=UTC)
+
+    class _FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:
+            return fixed_now
+
+    monkeypatch.setattr("simbox.fabric.interop.datetime", _FixedDatetime)
+    now_iso = fixed_now.isoformat().replace("+00:00", "Z")
+    future_iso = (fixed_now + timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
 
     # 1. `EMULATOR-5556.json` stores a valid active lease for `emulator-5558`.
     #    Releasing `emulator-5556` MUST NOT unlink it; releasing `emulator-5558` DOES release it!
@@ -4084,3 +4092,168 @@ def test_simlock_round31_stem_mismatch_isolation_and_foreign_destination_refusal
     assert json.loads((leases_dir / "iphone18.json").read_text(encoding="utf-8"))["resource"] == (
         "iphone19"
     )
+
+
+def test_simlock_round32_io_error_preservation_and_expired_case_variant_reclaim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR R32 #1 & #2: I/O read errors never delete or overwrite unreadable matching lease files,
+    and an expired ordinary-slug case variant sharing the same directory entry is reclaimed while
+    active or distinct-entry foreign records stay protected."""
+    import errno
+
+    from simbox.fabric import interop as interop_mod
+
+    fixed_now = datetime(2026, 6, 1, 18, 0, 0, tzinfo=UTC)
+
+    class _FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:
+            return fixed_now
+
+    monkeypatch.setattr("simbox.fabric.interop.datetime", _FixedDatetime)
+    now_iso = fixed_now.isoformat().replace("+00:00", "Z")
+    future_iso = (fixed_now + timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
+    past_iso = (fixed_now - timedelta(minutes=5)).isoformat().replace("+00:00", "Z")
+
+    # 1. Transient EIO reading `EMULATOR-5556.json` (which actually holds `emulator-5558`) MUST
+    #    NOT unlink it on release of `emulator-5556` and MUST fail closed with a retryable error;
+    #    unreadable canonical destination MUST NOT be overwritten either.
+    paths_io = SimboxPaths(home=tmp_path / "r32-io-err")
+    io_dir = paths_io.home / "interop" / "leases"
+    io_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    alt_file = io_dir / "EMULATOR-5556.json"
+    alt_file.write_text(
+        json.dumps(
+            {
+                "lease_id": "lease-5558-eio",
+                "resource": "emulator-5558",
+                "owner": "owner-5558",
+                "acquired_at": now_iso,
+                "expires_at": future_iso,
+                "ttl_seconds": 600,
+                "backend_mode": "builtin",
+                "pid": None,
+                "hostname": "host-a",
+                "process_scoped": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.chmod(alt_file, 0o600)
+
+    real_read_bytes = interop_mod.read_bounded_regular_bytes
+    eio_targets: set[Path] = {alt_file}
+
+    def _flaky_read_bytes(path: Path, max_bytes: int) -> bytes:
+        if path in eio_targets:
+            raise OSError(errno.EIO, "simulated disk EIO")
+        return real_read_bytes(path, max_bytes)
+
+    monkeypatch.setattr(interop_mod, "read_bounded_regular_bytes", _flaky_read_bytes)
+
+    with pytest.raises(FabricError, match="Failed to read simlock lease file"):
+        release_simlock_lease(paths_io, "emulator-5556", force=True, prefer_builtin=True)
+    assert alt_file.is_file()
+
+    # Unreadable canonical destination `iphone18.json` is not overwritten on acquire either.
+    canon_eio = io_dir / "iphone18.json"
+    canon_eio.write_text('{"lease_id":"lease-canon-eio"}', encoding="utf-8")
+    os.chmod(canon_eio, 0o600)
+    eio_targets.add(canon_eio)
+    with pytest.raises(FabricError, match="Failed to read simlock lease file"):
+        acquire_simlock_lease(
+            paths_io, "iphone18", owner="owner-a", ttl_seconds=60, prefer_builtin=True
+        )
+    assert canon_eio.read_text(encoding="utf-8") == '{"lease_id":"lease-canon-eio"}'
+    # Direct destination guard also refuses unreadable files.
+    with pytest.raises(FabricError, match="Failed to read existing simlock lease file"):
+        interop_mod._assert_canonical_lease_file_not_foreign_locked(
+            canon_eio, "iphone18", fixed_now
+        )
+    monkeypatch.setattr(interop_mod, "read_bounded_regular_bytes", real_read_bytes)
+
+    # 2. Case-insensitive volume simulation (hard-linked `Pixel9.json` <-> `pixel9.json`):
+    #    - Active `Pixel9` refuses `pixel9`.
+    #    - Expired `Pixel9` IS reclaimed by `pixel9`.
+    #    - Expired `iphone19` inside `iphone18.json` (different directory entry) STILL refuses!
+    paths_ci = SimboxPaths(home=tmp_path / "r32-case-variant")
+    ci_dir = paths_ci.home / "interop" / "leases"
+    ci_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    upper_file = ci_dir / "Pixel9.json"
+    lower_file = ci_dir / "pixel9.json"
+    upper_file.write_text(
+        json.dumps(
+            {
+                "lease_id": "lease-pixel9-upper",
+                "resource": "Pixel9",
+                "owner": "owner-upper",
+                "acquired_at": now_iso,
+                "expires_at": future_iso,
+                "ttl_seconds": 600,
+                "backend_mode": "builtin",
+                "pid": None,
+                "hostname": "host-a",
+                "process_scoped": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.chmod(upper_file, 0o600)
+    os.link(upper_file, lower_file)
+
+    with pytest.raises(FabricError, match="Refusing to overwrite simlock lease file"):
+        acquire_simlock_lease(
+            paths_ci, "pixel9", owner="owner-lower", ttl_seconds=60, prefer_builtin=True
+        )
+
+    # Now expire `Pixel9` while keeping the same shared directory entry -> `pixel9` reclaims it!
+    upper_file.write_text(
+        json.dumps(
+            {
+                "lease_id": "lease-pixel9-upper",
+                "resource": "Pixel9",
+                "owner": "owner-upper",
+                "acquired_at": past_iso,
+                "expires_at": past_iso,
+                "ttl_seconds": 60,
+                "backend_mode": "builtin",
+                "pid": None,
+                "hostname": "host-a",
+                "process_scoped": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    reclaimed = acquire_simlock_lease(
+        paths_ci, "pixel9", owner="owner-lower", ttl_seconds=60, prefer_builtin=True
+    )
+    assert reclaimed.active is True
+    assert reclaimed.resource == "pixel9"
+
+    # Expired foreign record whose stored resource does NOT resolve to `iphone18.json` still
+    # refuses overwrite!
+    foreign_expired = ci_dir / "iphone18.json"
+    foreign_expired.write_text(
+        json.dumps(
+            {
+                "lease_id": "lease-iphone19-exp",
+                "resource": "iphone19",
+                "owner": "owner-19",
+                "acquired_at": past_iso,
+                "expires_at": past_iso,
+                "ttl_seconds": 60,
+                "backend_mode": "builtin",
+                "pid": None,
+                "hostname": "host-a",
+                "process_scoped": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.chmod(foreign_expired, 0o600)
+    with pytest.raises(FabricError, match="Refusing to overwrite simlock lease file"):
+        acquire_simlock_lease(
+            paths_ci, "iphone18", owner="owner-18", ttl_seconds=60, prefer_builtin=True
+        )

@@ -292,28 +292,64 @@ _VALID_RESERVATION_PRIOR_STATES = frozenset({"stopped", "suspended", "running", 
 _MAX_HOME_SYNC_FILE_BYTES = 16 * 1024
 _MAX_PENDING_RELEASE_MARKER_BYTES = 16 * 1024
 _MAX_SUSPEND_PENDING_BYTES = 16 * 1024
-_SUSPEND_MARKER_INVOKING_STATE_RE = re.compile(rb'("state"\s*:\s*)"invoking"')
+_SUSPEND_MARKER_MUTABLE_STATE_RE = re.compile(rb'("state"\s*:\s*)"(dispatch|invoking)"')
 _PROCESS_PENDING_RELEASE_LOCK = threading.Lock()
 _PROCESS_PENDING_RELEASE_TOKENS: dict[tuple[str, str], None] = {}
 _PROCESS_PENDING_CLEANUP_LOCK = threading.Lock()
 _PROCESS_PENDING_FAILED_CLEANUPS: dict[tuple[str, str], dict[str, Any]] = {}
 _PROCESS_ACCEPTED_SUSPEND_LOCK = threading.Lock()
-_PROCESS_ACCEPTED_SUSPEND_UNPERSISTED: set[Path] = set()
+_PROCESS_ACCEPTED_SUSPEND_UNPERSISTED: dict[Path, str] = {}
+
+_StoreObservationKey = tuple[str, tuple[int, int] | str]
+_StoreObservationMap = dict[_StoreObservationKey, tuple[list[dict[str, Any]] | None, set[str]]]
 
 
-def _mark_suspend_accepted_unpersisted(marker_path: Path) -> None:
+def _store_observation_key(
+    tart_home: Path,
+    store_fs_id: tuple[int, int] | None,
+) -> _StoreObservationKey:
+    """Identify a store by verified filesystem ID when available, else exact path string."""
+    if store_fs_id is not None:
+        return ("fs_id", store_fs_id)
+    return ("path", str(tart_home))
+
+
+def _mark_suspend_accepted_unpersisted(marker_path: Path, attempt_id: str) -> None:
     with _PROCESS_ACCEPTED_SUSPEND_LOCK:
-        _PROCESS_ACCEPTED_SUSPEND_UNPERSISTED.add(marker_path)
+        _PROCESS_ACCEPTED_SUSPEND_UNPERSISTED[marker_path] = attempt_id
 
 
-def _clear_suspend_accepted_unpersisted(marker_path: Path) -> None:
+def _clear_suspend_accepted_unpersisted(
+    marker_path: Path,
+    *,
+    expected_attempt_id: str | None = None,
+) -> None:
     with _PROCESS_ACCEPTED_SUSPEND_LOCK:
-        _PROCESS_ACCEPTED_SUSPEND_UNPERSISTED.discard(marker_path)
+        if (
+            expected_attempt_id is None
+            or _PROCESS_ACCEPTED_SUSPEND_UNPERSISTED.get(marker_path) == expected_attempt_id
+        ):
+            _PROCESS_ACCEPTED_SUSPEND_UNPERSISTED.pop(marker_path, None)
 
 
-def _is_suspend_accepted_unpersisted(marker_path: Path) -> bool:
+def _match_suspend_accepted_unpersisted(
+    marker_path: Path,
+    disk_state: Literal["absent", "dispatch", "invoking", "accepted", "error"],
+    disk_attempt_id: str | None,
+) -> str | None:
+    """Return matching unpersisted ``attempt_id`` iff the on-disk record belongs to that request.
+
+    Discards any stale process-local entry if the on-disk marker disappeared (e.g., cleared by
+    another process after the VM suspended and resumed) or belongs to a different suspend request.
+    """
     with _PROCESS_ACCEPTED_SUSPEND_LOCK:
-        return marker_path in _PROCESS_ACCEPTED_SUSPEND_UNPERSISTED
+        expected = _PROCESS_ACCEPTED_SUSPEND_UNPERSISTED.get(marker_path)
+        if expected is None:
+            return None
+        if disk_state == "absent" or disk_attempt_id != expected:
+            _PROCESS_ACCEPTED_SUSPEND_UNPERSISTED.pop(marker_path, None)
+            return None
+        return expected
 
 
 def _is_stdout_truncated(proc: subprocess.CompletedProcess[str]) -> bool:
@@ -2293,22 +2329,23 @@ class MacTartVmDriver:
         vm_name: str,
         *,
         allow_invoking: bool,
-    ) -> Literal["absent", "invoking", "accepted", "error"]:
+        allow_dispatch: bool,
+    ) -> tuple[Literal["absent", "dispatch", "invoking", "accepted", "error"], str | None]:
         """Read and validate a single suspend marker/sidecar file without following symlinks."""
         try:
             st = os.lstat(path)
         except FileNotFoundError:
-            return "absent"
+            return ("absent", None)
         except OSError:
-            return "error"
+            return ("error", None)
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-            return "error"
+            return ("error", None)
         try:
             raw = read_bounded_regular_bytes(path, _MAX_SUSPEND_PENDING_BYTES)
         except FileNotFoundError:
-            return "absent"
+            return ("absent", None)
         except OSError:
-            return "error"
+            return ("error", None)
         try:
             doc = strict_json_loads(raw.decode("utf-8"))
         except (
@@ -2318,18 +2355,24 @@ class MacTartVmDriver:
             TypeError,
             RecursionError,
         ):
-            return "error"
+            return ("error", None)
         if not isinstance(doc, Mapping):
-            return "error"
+            return ("error", None)
         schema_version = doc.get("schema_version")
         if isinstance(schema_version, bool) or schema_version != 1 or doc.get("vm_name") != vm_name:
-            return "error"
+            return ("error", None)
+        raw_attempt = doc.get("attempt_id")
+        if raw_attempt is not None and (not isinstance(raw_attempt, str) or not raw_attempt):
+            return ("error", None)
+        attempt_id: str | None = raw_attempt
         state = doc.get("state")
         if state == "accepted":
-            return "accepted"
+            return ("accepted", attempt_id)
+        if allow_dispatch and state == "dispatch":
+            return ("dispatch", attempt_id)
         if allow_invoking and state == "invoking":
-            return "invoking"
-        return "error"
+            return ("invoking", attempt_id)
+        return ("error", None)
 
     def _has_vm_suspend_pending(
         self,
@@ -2356,7 +2399,37 @@ class MacTartVmDriver:
             found_regular = True
         if found_regular:
             return True
-        return _is_suspend_accepted_unpersisted(marker_path)
+        # Both on-disk files are gone -> discard any stale process-local retry entry.
+        _clear_suspend_accepted_unpersisted(marker_path)
+        return False
+
+    def _read_vm_suspend_pending_info(
+        self,
+        tart_home: Path | None,
+        vm_name: str,
+        *,
+        store_fs_id: _StoreFsIdArg = _UNSET_STORE_FS_ID,
+    ) -> tuple[Literal["absent", "dispatch", "invoking", "accepted", "error"], str | None]:
+        """Read and validate per-VM pending-suspend marker state and optional ``attempt_id``.
+
+        Honors a validated ``.accepted.json`` sidecar even if the primary marker's in-place token
+        update was interrupted mid-write; fails closed as ``"error"`` when neither file provides
+        usable evidence.
+        """
+        marker_path = self._vm_suspend_pending_path(tart_home, vm_name, store_fs_id=store_fs_id)
+        sidecar_path = self._vm_suspend_accepted_sidecar_path(
+            tart_home, vm_name, store_fs_id=store_fs_id
+        )
+        sidecar_state, sidecar_attempt_id = self._read_single_suspend_marker_file(
+            sidecar_path, vm_name, allow_invoking=False, allow_dispatch=False
+        )
+        if sidecar_state == "accepted":
+            return ("accepted", sidecar_attempt_id)
+        if sidecar_state == "error":
+            return ("error", None)
+        return self._read_single_suspend_marker_file(
+            marker_path, vm_name, allow_invoking=True, allow_dispatch=True
+        )
 
     def _read_vm_suspend_pending_state(
         self,
@@ -2364,25 +2437,12 @@ class MacTartVmDriver:
         vm_name: str,
         *,
         store_fs_id: _StoreFsIdArg = _UNSET_STORE_FS_ID,
-    ) -> Literal["absent", "invoking", "accepted", "error"]:
+    ) -> Literal["absent", "dispatch", "invoking", "accepted", "error"]:
         """Read and validate per-VM pending-suspend marker state without following symlinks."""
-        marker_path = self._vm_suspend_pending_path(tart_home, vm_name, store_fs_id=store_fs_id)
-        sidecar_path = self._vm_suspend_accepted_sidecar_path(
+        state, _attempt_id = self._read_vm_suspend_pending_info(
             tart_home, vm_name, store_fs_id=store_fs_id
         )
-        sidecar_state = self._read_single_suspend_marker_file(
-            sidecar_path, vm_name, allow_invoking=False
-        )
-        if sidecar_state == "error":
-            return "error"
-        marker_state = self._read_single_suspend_marker_file(
-            marker_path, vm_name, allow_invoking=True
-        )
-        if marker_state == "error":
-            return "error"
-        if sidecar_state == "accepted":
-            return "accepted"
-        return marker_state
+        return state
 
     def _write_vm_suspend_pending(
         self,
@@ -2390,7 +2450,8 @@ class MacTartVmDriver:
         vm_name: str,
         *,
         store_fs_id: _StoreFsIdArg = _UNSET_STORE_FS_ID,
-        state: Literal["invoking", "accepted"],
+        state: Literal["dispatch", "invoking", "accepted"],
+        attempt_id: str | None = None,
     ) -> Path:
         """Durably write per-VM pending-suspend marker via atomic temp+replace + strict dir sync."""
         marker_path = self._vm_suspend_pending_path(tart_home, vm_name, store_fs_id=store_fs_id)
@@ -2412,14 +2473,17 @@ class MacTartVmDriver:
                     hint="Remove the unexpected suspend marker path and retry.",
                 )
         resolved = self._resolved_tart_home() if tart_home is None else tart_home
+        doc: dict[str, Any] = {
+            "schema_version": 1,
+            "vm_name": vm_name,
+            "tart_home": str(resolved),
+            "state": state,
+            "updated_at": time.time(),
+        }
+        if attempt_id is not None:
+            doc["attempt_id"] = attempt_id
         payload = _serialize_bounded_json(
-            {
-                "schema_version": 1,
-                "vm_name": vm_name,
-                "tart_home": str(resolved),
-                "state": state,
-                "updated_at": time.time(),
-            },
+            doc,
             max_bytes=_MAX_SUSPEND_PENDING_BYTES,
             label=f"Tart suspend marker {marker_path}",
         )
@@ -2446,12 +2510,14 @@ class MacTartVmDriver:
         self,
         marker_path: Path,
         vm_name: str,
+        *,
+        target_state: Literal["accepted", "invoking"] = "accepted",
     ) -> None:
-        """Upgrade an existing ``invoking`` marker to ``accepted`` via exact-length 8-byte write.
+        """Update an existing 8-byte marker state in place without allocating blocks or inodes.
 
-        Requires zero new inodes, zero new blocks, and zero directory mutations, so it succeeds
-        even when ``atomic_write_bytes`` fails due to ``ENOSPC``/temp-file exhaustion or a
-        read-only parent directory.
+        Supports ``"dispatch"`` / ``"invoking"`` -> ``"accepted"`` and ``"dispatch"`` ->
+        ``"invoking"`` via exact 8-byte writes + ``fsync`` so updates succeed even when
+        ``atomic_write_bytes`` fails due to ``ENOSPC`` or a read-only parent directory.
         """
         flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
         fd = -1
@@ -2484,39 +2550,47 @@ class MacTartVmDriver:
                 or doc.get("vm_name") != vm_name
             ):
                 raise FabricError(f"Invalid Tart suspend marker {marker_path}")
-            if doc.get("state") == "accepted":
+            current_state = doc.get("state")
+            if current_state == target_state:
                 os.fsync(fd)
                 _fsync_dir_strict(marker_path.parent)
                 return
-            if doc.get("state") != "invoking":
+            allowed_sources = (
+                ("dispatch", "invoking") if target_state == "accepted" else ("dispatch",)
+            )
+            if not isinstance(current_state, str) or current_state not in allowed_sources:
                 raise FabricError(f"Unexpected Tart suspend marker state in {marker_path}")
-            matches = list(_SUSPEND_MARKER_INVOKING_STATE_RE.finditer(raw))
+            matches = list(_SUSPEND_MARKER_MUTABLE_STATE_RE.finditer(raw))
             if len(matches) != 1:
-                raise FabricError(
-                    f"Unable to locate unique 'invoking' state field in {marker_path}"
-                )
+                raise FabricError(f"Unable to locate unique mutable state field in {marker_path}")
             value_start = matches[0].end(1) + 1
-            if raw[value_start : value_start + 8] != b"invoking":
-                raise FabricError(f"Unexpected 'invoking' token layout in {marker_path}")
-            updated = raw[:value_start] + b"accepted" + raw[value_start + 8 :]
+            expected_old = current_state.encode("ascii")
+            replacement = target_state.encode("ascii")
+            if len(expected_old) != 8 or len(replacement) != 8:
+                raise FabricError(f"Non-fixed-width state transition for {marker_path}")
+            if raw[value_start : value_start + 8] != expected_old:
+                raise FabricError(f"Unexpected state token layout in {marker_path}")
+            updated = raw[:value_start] + replacement + raw[value_start + 8 :]
             try:
                 updated_doc = strict_json_loads(updated.decode("utf-8"))
             except (UnicodeDecodeError, ValueError, TypeError, RecursionError) as exc:
                 raise FabricError(f"Failed verifying in-place upgrade: {exc}") from exc
-            if not isinstance(updated_doc, Mapping) or updated_doc != {**doc, "state": "accepted"}:
+            if not isinstance(updated_doc, Mapping) or updated_doc != {
+                **doc,
+                "state": target_state,
+            }:
                 raise FabricError(f"In-place upgrade verification mismatch for {marker_path}")
             os.lseek(fd, value_start, os.SEEK_SET)
-            replacement = b"accepted"
             written = 0
             while written < len(replacement):
                 n = os.write(fd, replacement[written:])
                 if n <= 0:
-                    raise OSError("Short write upgrading Tart suspend marker in place")
+                    raise OSError("Short write updating Tart suspend marker in place")
                 written += n
             os.fsync(fd)
         except OSError as exc:
             raise FabricError(
-                f"Failed in-place upgrade of Tart suspend marker {marker_path}: {exc}"
+                f"Failed in-place update of Tart suspend marker {marker_path}: {exc}"
             ) from exc
         finally:
             if fd >= 0:
@@ -2529,6 +2603,7 @@ class MacTartVmDriver:
         vm_name: str,
         *,
         store_fs_id: _StoreFsIdArg = _UNSET_STORE_FS_ID,
+        attempt_id: str | None = None,
     ) -> Path:
         """Write durable fallback ``.accepted.json`` sidecar when marker update/replace fails."""
         sidecar_path = self._vm_suspend_accepted_sidecar_path(
@@ -2551,14 +2626,17 @@ class MacTartVmDriver:
                     f"Refusing non-regular or symlinked Tart accepted sidecar {sidecar_path}"
                 )
         resolved = self._resolved_tart_home() if tart_home is None else tart_home
+        doc: dict[str, Any] = {
+            "schema_version": 1,
+            "vm_name": vm_name,
+            "tart_home": str(resolved),
+            "state": "accepted",
+            "updated_at": time.time(),
+        }
+        if attempt_id is not None:
+            doc["attempt_id"] = attempt_id
         payload = _serialize_bounded_json(
-            {
-                "schema_version": 1,
-                "vm_name": vm_name,
-                "tart_home": str(resolved),
-                "state": "accepted",
-                "updated_at": time.time(),
-            },
+            doc,
             max_bytes=_MAX_SUSPEND_PENDING_BYTES,
             label=f"Tart accepted sidecar {sidecar_path}",
         )
@@ -2577,11 +2655,14 @@ class MacTartVmDriver:
         vm_name: str,
         *,
         store_fs_id: _StoreFsIdArg = _UNSET_STORE_FS_ID,
+        attempt_id: str,
     ) -> str | None:
         """Durably persist ``accepted`` across processes (replace -> in-place -> sidecar).
 
         Returns ``None`` if any durable cross-process persistence mechanism succeeded, or the error
-        string (recording in-process fallback) if all durable disk writes failed.
+        string (recording a request-scoped in-process fallback) if all durable disk writes failed.
+        Because ``"dispatch"`` was already durably written before running ``tart suspend``, even a
+        total post-exit persistence failure fails closed across separate processes.
         """
         marker_path = self._vm_suspend_pending_path(tart_home, vm_name, store_fs_id=store_fs_id)
         try:
@@ -2590,13 +2671,14 @@ class MacTartVmDriver:
                 vm_name,
                 store_fs_id=store_fs_id,
                 state="accepted",
+                attempt_id=attempt_id,
             )
             return None
         except (FabricError, OSError) as primary_exc:
             first_err = str(primary_exc)
 
         try:
-            self._upgrade_vm_suspend_marker_in_place(marker_path, vm_name)
+            self._upgrade_vm_suspend_marker_in_place(marker_path, vm_name, target_state="accepted")
             _clear_suspend_accepted_unpersisted(marker_path)
             return None
         except (FabricError, OSError):
@@ -2607,14 +2689,46 @@ class MacTartVmDriver:
                 tart_home,
                 vm_name,
                 store_fs_id=store_fs_id,
+                attempt_id=attempt_id,
             )
             _clear_suspend_accepted_unpersisted(marker_path)
             return None
         except (FabricError, OSError):
             pass
 
-        _mark_suspend_accepted_unpersisted(marker_path)
+        _mark_suspend_accepted_unpersisted(marker_path, attempt_id)
         return first_err
+
+    def _downgrade_vm_suspend_to_invoking(
+        self,
+        tart_home: Path | None,
+        vm_name: str,
+        *,
+        store_fs_id: _StoreFsIdArg = _UNSET_STORE_FS_ID,
+        attempt_id: str | None = None,
+    ) -> bool:
+        """Downgrade a ``dispatch`` marker to ``invoking`` after confirmed non-zero/error exit.
+
+        Returns True if ``invoking`` was durably persisted; False if disk writes failed (leaving
+        the fail-closed ``dispatch`` marker intact on disk).
+        """
+        marker_path = self._vm_suspend_pending_path(tart_home, vm_name, store_fs_id=store_fs_id)
+        try:
+            self._write_vm_suspend_pending(
+                tart_home,
+                vm_name,
+                store_fs_id=store_fs_id,
+                state="invoking",
+                attempt_id=attempt_id,
+            )
+            return True
+        except (FabricError, OSError):
+            pass
+        try:
+            self._upgrade_vm_suspend_marker_in_place(marker_path, vm_name, target_state="invoking")
+            return True
+        except (FabricError, OSError):
+            return False
 
     def _clear_vm_suspend_pending(
         self,
@@ -5565,8 +5679,7 @@ class MacTartVmDriver:
         deadline: float | None,
         max_step_timeout: float,
         past_startup_expiry: bool = False,
-        observed_store_vms_out: dict[tuple[str, tuple[int, int] | None], list[dict[str, Any]]]
-        | None = None,
+        observed_store_vms_out: _StoreObservationMap | None = None,
     ) -> bool:
         """Stop/reap a confirmed-owned failed boot under an already-held rollback fence.
 
@@ -5619,13 +5732,20 @@ class MacTartVmDriver:
             pre_timeout = self._remaining_step_timeout(deadline, max_step_timeout)
             if pre_timeout is None:
                 return False
+            obs_key = _store_observation_key(tart_home, store_fs_id)
             try:
                 pre_vms = self._list_local_vms(tart_bin, timeout=pre_timeout, tart_home=tart_home)
                 self._verify_admitted_store_available(tart_home, store_fs_id)
             except (_TartBootFailure, FabricError, OSError):
                 return False
             if observed_store_vms_out is not None:
-                observed_store_vms_out[(str(tart_home), store_fs_id)] = pre_vms
+                prev_inv = (
+                    set(observed_store_vms_out[obs_key][1])
+                    if obs_key in observed_store_vms_out
+                    else set()
+                )
+                prev_inv.discard(vm_name)
+                observed_store_vms_out[obs_key] = (pre_vms, prev_inv)
             live_vm = next((entry for entry in pre_vms if entry["name"] == vm_name), None)
 
             # If VM is absent or already not running (stopped or suspended): clear any stale
@@ -5672,6 +5792,10 @@ class MacTartVmDriver:
                         return True
                     proc_reaped = True
                 else:
+                    if observed_store_vms_out is not None:
+                        prev_vms, prev_inv = observed_store_vms_out.get(obs_key, (None, set()))
+                        prev_inv.add(vm_name)
+                        observed_store_vms_out[obs_key] = (prev_vms, prev_inv)
                     proc_reaped = self._terminate_spawned_proc(proc, deadline=deadline)
             else:
                 if child_pid is None:
@@ -5685,6 +5809,10 @@ class MacTartVmDriver:
                 )
                 if child_status == "already_gone" and past_startup_expiry:
                     return True
+                if child_status != "already_gone" and observed_store_vms_out is not None:
+                    prev_vms, prev_inv = observed_store_vms_out.get(obs_key, (None, set()))
+                    prev_inv.add(vm_name)
+                    observed_store_vms_out[obs_key] = (prev_vms, prev_inv)
                 proc_reaped = child_status in ("already_gone", "terminated")
             if not proc_reaped:
                 return False
@@ -5698,7 +5826,13 @@ class MacTartVmDriver:
                 vms = self._list_local_vms(tart_bin, timeout=confirm_timeout, tart_home=tart_home)
                 self._verify_admitted_store_available(tart_home, store_fs_id)
                 if observed_store_vms_out is not None:
-                    observed_store_vms_out[(str(tart_home), store_fs_id)] = vms
+                    prev_inv = (
+                        set(observed_store_vms_out[obs_key][1])
+                        if obs_key in observed_store_vms_out
+                        else set()
+                    )
+                    prev_inv.discard(vm_name)
+                    observed_store_vms_out[obs_key] = (vms, prev_inv)
                 vm = next((entry for entry in vms if entry["name"] == vm_name), None)
                 return vm is None or vm["running"] is False
             except (_TartBootFailure, FabricError, OSError):
@@ -5715,8 +5849,7 @@ class MacTartVmDriver:
         tart_bin: str | None = None,
         deadline: float | None = None,
         now: float | None = None,
-        observed_store_vms_out: dict[tuple[str, tuple[int, int] | None], list[dict[str, Any]]]
-        | None = None,
+        observed_store_vms_out: _StoreObservationMap | None = None,
     ) -> bool:
         """Complete fenced cleanup for failed boots whose ownership read failed transiently.
 
@@ -6280,8 +6413,7 @@ class MacTartVmDriver:
         *,
         tart_bin: str | None = None,
         deadline: float | None = None,
-        observed_store_vms_out: dict[tuple[str, tuple[int, int] | None], list[dict[str, Any]]]
-        | None = None,
+        observed_store_vms_out: _StoreObservationMap | None = None,
     ) -> None:
         """Prune dead-PID, expired, pending handoff, or deferred failed-cleanup reservations."""
         if _lstat_presence(self._sla_ledger_path) is False:
@@ -6633,11 +6765,8 @@ class MacTartVmDriver:
         sidecar_path = self._vm_suspend_accepted_sidecar_path(
             tart_home, vm_name, store_fs_id=store_fs_id
         )
-        if (
-            _lstat_presence(marker_path) is False
-            and _lstat_presence(sidecar_path) is False
-            and not _is_suspend_accepted_unpersisted(marker_path)
-        ):
+        if _lstat_presence(marker_path) is False and _lstat_presence(sidecar_path) is False:
+            _clear_suspend_accepted_unpersisted(marker_path)
             return
         rem_lock = deadline - time.monotonic()
         if rem_lock <= 0.0:
@@ -6704,11 +6833,8 @@ class MacTartVmDriver:
         sidecar_path = self._vm_suspend_accepted_sidecar_path(
             tart_home, vm_name, store_fs_id=store_fs_id
         )
-        if (
-            _lstat_presence(marker_path) is False
-            and _lstat_presence(sidecar_path) is False
-            and not _is_suspend_accepted_unpersisted(marker_path)
-        ):
+        if _lstat_presence(marker_path) is False and _lstat_presence(sidecar_path) is False:
+            _clear_suspend_accepted_unpersisted(marker_path)
             return (None, False, None)
         deadline = time.monotonic() + max(0.0, timeout)
         try:
@@ -9409,7 +9535,8 @@ class MacTartVmDriver:
         tart_bin: str,
         clean_name: str,
         prior_state: str,
-        marker_state: Literal["invoking", "accepted"],
+        marker_state: Literal["dispatch", "invoking", "accepted"],
+        accepted_attempt_id: str | None = None,
         accepted_persist_error: str | None = None,
         started: float,
         deadline: float,
@@ -9419,7 +9546,7 @@ class MacTartVmDriver:
         bool,
         str,
         bool,
-        Literal["absent", "invoking", "accepted"],
+        Literal["absent", "dispatch", "invoking", "accepted"],
         str | None,
         DriverActionResult | None,
     ]:
@@ -9443,11 +9570,16 @@ class MacTartVmDriver:
                 break
             try:
                 self._verify_admitted_store_available(pinned_tart_home, pinned_fs_id)
-                if marker_state == "accepted" and persist_err is not None:
+                if (
+                    marker_state == "accepted"
+                    and persist_err is not None
+                    and accepted_attempt_id is not None
+                ):
                     persist_err = self._persist_vm_suspend_accepted(
                         pinned_tart_home,
                         clean_name,
                         store_fs_id=pinned_fs_id,
+                        attempt_id=accepted_attempt_id,
                     )
                 rem = deadline - time.monotonic()
                 if rem <= 0.0:
@@ -9482,7 +9614,9 @@ class MacTartVmDriver:
                 last_state = str(matched["state"])
                 last_running = bool(matched["running"])
                 if last_running is False and last_state.lower() == "suspended":
-                    final_state: Literal["absent", "invoking", "accepted"] = marker_state
+                    final_state: Literal["absent", "dispatch", "invoking", "accepted"] = (
+                        marker_state
+                    )
                     try:
                         self._clear_vm_suspend_pending(
                             pinned_tart_home, clean_name, store_fs_id=pinned_fs_id
@@ -9676,29 +9810,40 @@ class MacTartVmDriver:
         clean_name: str,
         prior_state: str,
         marker_state: Literal["absent", "invoking"],
+        prior_attempt_id: str | None = None,
         clean_timeout: float,
         started: float,
         deadline: float,
         pinned_tart_home: Path,
         pinned_fs_id: tuple[int, int] | None,
-    ) -> tuple[Literal["invoking", "accepted"], str | None, DriverActionResult | None]:
-        """Persist ``invoking`` marker, verify store, invoke ``tart suspend``, upgrade marker.
+    ) -> tuple[
+        Literal["dispatch", "invoking", "accepted"],
+        str | None,
+        str | None,
+        DriverActionResult | None,
+    ]:
+        """Persist fail-closed ``dispatch`` marker, invoke ``tart suspend``, finalize marker.
 
-        Returns ``(effective_marker_state, persist_error, early_failure_result)``.
-        - Confirmed pre-launch errors (``_TartCommandLaunchError``) clear ``invoking`` and re-raise.
-        - Post-launch / unknown-launch errors (timeout, ``EIO``, ``KeyboardInterrupt``) preserve
-          ``invoking``.
-        - Negative returncodes (signal termination) preserve ``invoking`` and return failure.
-        - Positive returncodes clear ``invoking`` and return failure.
-        - Exit 0 ALWAYS records acceptance (``"accepted"``) separate from marker persistence: if
-          writing the ``accepted`` marker fails, tracks the unpersisted acceptance in-process and
-          returns ``("accepted", str(exc), None)`` so callers retry persistence under the lock
-          without ever resending or offering ``allow_resend_unconfirmed=True``.
+        Returns ``(effective_marker_state, attempt_id, persist_error, early_failure_result)``.
+        - Writes fail-closed ``dispatch`` (with a unique ``attempt_id``) BEFORE running
+          ``tart suspend`` so even a total post-exit disk failure or ``SIGKILL`` never leaves
+          a resendable ``invoking`` marker on disk across processes.
+        - Confirmed pre-launch errors (``_TartCommandLaunchError``) restore prior state (clear if
+          ``absent`` or restore ``invoking``) and re-raise.
+        - Confirmed non-zero failures (timeout, post-launch ``EIO``, ``KeyboardInterrupt``, signal
+          termination) downgrade ``dispatch`` -> ``invoking`` so operator-authorized
+          ``allow_resend_unconfirmed=True`` recovery remains available (staying fail-closed as
+          ``dispatch`` if the downgrade cannot be written).
+        - Positive returncodes clear the marker and return failure.
+        - Exit 0 upgrades ``dispatch`` -> ``accepted`` via atomic replace -> 8-byte in-place ->
+          ``.accepted.json`` sidecar, surfacing any total persistence failure without offering
+          resend.
         """
         rem_cmd = deadline - time.monotonic()
         if rem_cmd <= 0.0:
             return (
                 "invoking",
+                prior_attempt_id,
                 None,
                 DriverActionResult(
                     ok=False,
@@ -9723,31 +9868,45 @@ class MacTartVmDriver:
             )
 
         wrote_fresh = marker_state == "absent"
-        if wrote_fresh:
-            try:
-                self._write_vm_suspend_pending(
-                    pinned_tart_home,
-                    clean_name,
-                    store_fs_id=pinned_fs_id,
-                    state="invoking",
-                )
-            except BaseException:
-                with contextlib.suppress(FabricError, OSError):
-                    self._clear_vm_suspend_pending(
-                        pinned_tart_home, clean_name, store_fs_id=pinned_fs_id
-                    )
-                raise
+        attempt_id = secrets.token_hex(16)
 
-        try:
-            self._verify_admitted_store_available(pinned_tart_home, pinned_fs_id)
-        except _TartBootFailure as exc:
+        def _rollback_pre_launch_marker() -> None:
             if wrote_fresh:
                 with contextlib.suppress(FabricError, OSError):
                     self._clear_vm_suspend_pending(
                         pinned_tart_home, clean_name, store_fs_id=pinned_fs_id
                     )
+            else:
+                self._downgrade_vm_suspend_to_invoking(
+                    pinned_tart_home,
+                    clean_name,
+                    store_fs_id=pinned_fs_id,
+                    attempt_id=prior_attempt_id,
+                )
+
+        try:
+            self._write_vm_suspend_pending(
+                pinned_tart_home,
+                clean_name,
+                store_fs_id=pinned_fs_id,
+                state="dispatch",
+                attempt_id=attempt_id,
+            )
+        except BaseException:
+            if wrote_fresh:
+                with contextlib.suppress(FabricError, OSError):
+                    self._clear_vm_suspend_pending(
+                        pinned_tart_home, clean_name, store_fs_id=pinned_fs_id
+                    )
+            raise
+
+        try:
+            self._verify_admitted_store_available(pinned_tart_home, pinned_fs_id)
+        except _TartBootFailure as exc:
+            _rollback_pre_launch_marker()
             return (
                 "invoking",
+                prior_attempt_id,
                 None,
                 self._suspend_store_changed_result(
                     clean_name,
@@ -9760,13 +9919,10 @@ class MacTartVmDriver:
 
         rem_cmd = deadline - time.monotonic()
         if rem_cmd <= 0.0:
-            if wrote_fresh:
-                with contextlib.suppress(FabricError, OSError):
-                    self._clear_vm_suspend_pending(
-                        pinned_tart_home, clean_name, store_fs_id=pinned_fs_id
-                    )
+            _rollback_pre_launch_marker()
             return (
                 "invoking",
+                prior_attempt_id,
                 None,
                 DriverActionResult(
                     ok=False,
@@ -9791,9 +9947,10 @@ class MacTartVmDriver:
             )
 
         # Confirmed pre-launch errors (`_TartCommandLaunchError`) prove `tart suspend` never
-        # launched -> clear `invoking` before re-raising so retries are unblocked. All other
-        # exceptions (timeout, post-launch pipe `EIO`, `KeyboardInterrupt`) preserve `invoking`
-        # because Tart may already have received SIGUSR1 asynchronously.
+        # launched -> restore prior marker state. All other exceptions (timeout, post-launch
+        # `EIO`/`ValueError`/`EACCES`, `KeyboardInterrupt`) positively prove `tart suspend` did
+        # NOT exit 0 -> downgrade `dispatch` -> `invoking` (or stay fail-closed as `dispatch`
+        # if the disk is unwritable).
         try:
             proc = self._run_tool(
                 [tart_bin, "suspend", clean_name],
@@ -9802,16 +9959,30 @@ class MacTartVmDriver:
                 tart_home=pinned_tart_home,
             )
         except _TartCommandLaunchError:
-            if wrote_fresh:
-                with contextlib.suppress(FabricError, OSError):
-                    self._clear_vm_suspend_pending(
-                        pinned_tart_home, clean_name, store_fs_id=pinned_fs_id
-                    )
+            _rollback_pre_launch_marker()
+            raise
+        except BaseException:
+            self._downgrade_vm_suspend_to_invoking(
+                pinned_tart_home,
+                clean_name,
+                store_fs_id=pinned_fs_id,
+                attempt_id=attempt_id,
+            )
             raise
 
         if proc.returncode < 0:
             # Signal termination (`-SIGTERM`, `-SIGKILL`, etc.): `tart suspend` may already have
-            # delivered SIGUSR1 before dying -> PRESERVE `invoking` marker on disk!
+            # delivered SIGUSR1 before dying, but did NOT exit 0 -> downgrade `dispatch` ->
+            # `invoking` (or preserve fail-closed `dispatch` if downgrade fails).
+            downgraded = self._downgrade_vm_suspend_to_invoking(
+                pinned_tart_home,
+                clean_name,
+                store_fs_id=pinned_fs_id,
+                attempt_id=attempt_id,
+            )
+            sig_marker_state: Literal["dispatch", "invoking"] = (
+                "invoking" if downgraded else "dispatch"
+            )
             marker_path = self._vm_suspend_pending_path(
                 pinned_tart_home, clean_name, store_fs_id=pinned_fs_id
             )
@@ -9823,7 +9994,8 @@ class MacTartVmDriver:
             if detail:
                 msg = f"{msg}: {detail}"
             return (
-                "invoking",
+                sig_marker_state,
+                attempt_id,
                 None,
                 DriverActionResult(
                     ok=False,
@@ -9838,7 +10010,7 @@ class MacTartVmDriver:
                         "prior_state": prior_state,
                         "returncode": proc.returncode,
                         "signal_terminated": True,
-                        "marker_state": "invoking",
+                        "marker_state": sig_marker_state,
                         "suspend_marker_path": str(marker_path),
                         "lifecycle_transition": "unknown",
                     },
@@ -9856,6 +10028,7 @@ class MacTartVmDriver:
                 msg = f"{msg}: {detail}"
             return (
                 "invoking",
+                attempt_id,
                 None,
                 DriverActionResult(
                     ok=False,
@@ -9874,16 +10047,16 @@ class MacTartVmDriver:
                 ),
             )
 
-        # Tart exited 0: command acceptance is confirmed even if atomic replacement fails.
-        # Persist `accepted` durably across processes (atomic replace -> 8-byte in-place upgrade
-        # -> `.accepted.json` sidecar) and only fall back to in-process tracking if all disk
-        # persistence mechanisms fail.
+        # Tart exited 0: command acceptance is confirmed. Persist `accepted` durably across
+        # processes (atomic replace -> 8-byte in-place upgrade -> `.accepted.json` sidecar);
+        # even if all three fail, `dispatch` is already on disk so separate processes fail closed.
         persist_err = self._persist_vm_suspend_accepted(
             pinned_tart_home,
             clean_name,
             store_fs_id=pinned_fs_id,
+            attempt_id=attempt_id,
         )
-        return ("accepted", persist_err, None)
+        return ("accepted", attempt_id, persist_err, None)
 
     def suspend_device(
         self,
@@ -9942,7 +10115,8 @@ class MacTartVmDriver:
         prior_state = "unknown"
         last_state = "unknown"
         last_running = True
-        marker_state: Literal["absent", "invoking", "accepted", "error"] = "absent"
+        marker_state: Literal["absent", "dispatch", "invoking", "accepted", "error"] = "absent"
+        accepted_attempt_id: str | None = None
         accepted_persist_error: str | None = None
         marker_path = self._vm_suspend_pending_path(
             pinned_tart_home, clean_name, store_fs_id=pinned_fs_id
@@ -10077,7 +10251,7 @@ class MacTartVmDriver:
                         },
                     )
 
-                marker_state = self._read_vm_suspend_pending_state(
+                marker_state, marker_attempt_id = self._read_vm_suspend_pending_info(
                     pinned_tart_home,
                     clean_name,
                     store_fs_id=pinned_fs_id,
@@ -10091,23 +10265,40 @@ class MacTartVmDriver:
                         ),
                     )
 
+                matched_unpersisted = _match_suspend_accepted_unpersisted(
+                    marker_path, marker_state, marker_attempt_id
+                )
                 if marker_state == "accepted":
-                    _clear_suspend_accepted_unpersisted(marker_path)
-                elif _is_suspend_accepted_unpersisted(marker_path):
-                    # Tart already accepted a suspend for this exact (store, VM), even though
-                    # persisting `accepted` failed previously: NEVER resend (even when
+                    if matched_unpersisted is not None:
+                        # Primary marker may have been replaced before parent dir sync succeeded:
+                        # confirm strict dir sync before clearing the unpersisted retry record.
+                        try:
+                            _fsync_dir_strict(marker_path.parent)
+                        except OSError as sync_exc:
+                            accepted_attempt_id = matched_unpersisted
+                            accepted_persist_error = str(sync_exc)
+                        else:
+                            _clear_suspend_accepted_unpersisted(
+                                marker_path, expected_attempt_id=matched_unpersisted
+                            )
+                elif matched_unpersisted is not None:
+                    # Tart already accepted THIS exact suspend request, even though persisting
+                    # `accepted` failed previously: NEVER resend (even with
                     # `allow_resend_unconfirmed=True`); retry persisting `accepted` under lock.
                     marker_state = "accepted"
+                    accepted_attempt_id = matched_unpersisted
                     accepted_persist_error = self._persist_vm_suspend_accepted(
                         pinned_tart_home,
                         clean_name,
                         store_fs_id=pinned_fs_id,
+                        attempt_id=matched_unpersisted,
                     )
                 elif marker_state == "absent" or (
                     marker_state == "invoking" and allow_resend_unconfirmed
                 ):
                     (
                         marker_state,
+                        accepted_attempt_id,
                         accepted_persist_error,
                         dispatch_failure,
                     ) = self._dispatch_suspend_command_under_lock(
@@ -10115,6 +10306,7 @@ class MacTartVmDriver:
                         clean_name=clean_name,
                         prior_state=prior_state,
                         marker_state=marker_state,
+                        prior_attempt_id=marker_attempt_id,
                         clean_timeout=clean_timeout,
                         started=started,
                         deadline=deadline,
@@ -10124,9 +10316,13 @@ class MacTartVmDriver:
                     if dispatch_failure is not None:
                         return dispatch_failure
 
-                poll_marker_state: Literal["invoking", "accepted"] = (
-                    "accepted" if marker_state == "accepted" else "invoking"
-                )
+                poll_marker_state: Literal["dispatch", "invoking", "accepted"]
+                if marker_state == "accepted":
+                    poll_marker_state = "accepted"
+                elif marker_state == "dispatch":
+                    poll_marker_state = "dispatch"
+                else:
+                    poll_marker_state = "invoking"
                 (
                     confirmed_suspended,
                     last_state,
@@ -10139,6 +10335,7 @@ class MacTartVmDriver:
                     clean_name=clean_name,
                     prior_state=prior_state,
                     marker_state=poll_marker_state,
+                    accepted_attempt_id=accepted_attempt_id,
                     accepted_persist_error=accepted_persist_error,
                     started=started,
                     deadline=deadline,
@@ -10203,6 +10400,15 @@ class MacTartVmDriver:
                 f"suspended within {clean_timeout:g}s "
                 f"(last_state={last_state!r}, running={last_running!r}); retry suspend_device() "
                 f"to persist the marker and continue polling, or call stop_device()"
+            )
+        elif marker_state == "dispatch" and last_running is True:
+            timeout_data["marker_state"] = "dispatch"
+            timeout_data["suspend_marker_path"] = str(marker_path)
+            timeout_detail = (
+                f"Timed out after {clean_timeout:g}s waiting for an in-flight or unpersisted "
+                f"suspend of Tart VM {clean_name!r} to confirm suspended state "
+                f"(last_state={last_state!r}, running={last_running!r}); retry suspend_device() "
+                f"to continue polling, or call stop_device()"
             )
         elif marker_state == "invoking" and last_running is True:
             timeout_data["marker_state"] = "invoking"
@@ -10291,7 +10497,7 @@ class MacTartVmDriver:
             )
         # Prune only dead/expired entries; NEVER remove another live boot's active SLA token.
         reconcile_dl = time.monotonic() + housekeeping_timeout
-        reconcile_observed: dict[tuple[str, tuple[int, int] | None], list[dict[str, Any]]] = {}
+        reconcile_observed: _StoreObservationMap = {}
         with contextlib.suppress(FabricError, OSError):
             self._reconcile_stale_sla_reservations(
                 tart_bin=tart_bin,
@@ -10312,13 +10518,41 @@ class MacTartVmDriver:
                 False,
                 None,
             )
-        store_key = (str(pinned_tart_home), pinned_fs_id)
+        store_key = _store_observation_key(pinned_tart_home, pinned_fs_id)
         if store_key in reconcile_observed:
-            queried_inv = True
-            fresh_vm = next(
-                (entry for entry in reconcile_observed[store_key] if entry["name"] == clean_name),
-                None,
-            )
+            latest_vms, invalidated_vms = reconcile_observed[store_key]
+            if clean_name in invalidated_vms:
+                return (
+                    DriverActionResult(
+                        ok=False,
+                        backend=self.backend,
+                        node_id=self._node_id,
+                        action="stop-device",
+                        device=clean_name,
+                        detail=(
+                            f"Tart VM {clean_name!r} stop state could not be re-confirmed after "
+                            "SLA recovery acted on the VM"
+                        ),
+                        duration_ms=self._duration_ms(started),
+                        data={
+                            "device_id": clean_name,
+                            "prior_state": prior_state,
+                            "state": "unknown",
+                            "running": False,
+                            "already_stopped": False,
+                            "cleared_suspended_state": False,
+                            "lifecycle_transition": "unknown",
+                        },
+                    ),
+                    False,
+                    None,
+                )
+            if latest_vms is not None:
+                queried_inv = True
+                fresh_vm = next(
+                    (entry for entry in latest_vms if entry["name"] == clean_name),
+                    None,
+                )
         return (None, queried_inv, fresh_vm)
 
     def stop_device(self, device_name: str, *, dry_run: bool = False) -> DriverActionResult:

@@ -13,13 +13,14 @@ import re
 import secrets
 import shutil
 import socket
+import stat
 import tempfile
 import time
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from simbox.core.fs import (
     atomic_write_json,
@@ -535,31 +536,48 @@ def _find_matching_simlock_lease_files_locked(
       once.
     - On case-sensitive volumes (Linux), ``iterdir()`` yields every distinct directory entry
       (including hard-linked alternate-case entries) so renewal and release clean up all of them.
+    - Distinguishes confirmed corrupt content (eligible for stem cleanup) from I/O errors (fails
+      closed with a retryable ``FabricError`` without deleting the unreadable file).
     """
     canonical_key = canonical_simlock_resource_key(resource)
     canonical_file = leases_dir / f"{canonical_key}.json"
     if not is_case_insensitive_simlock_key(resource):
-        if canonical_file.is_file() and not canonical_file.is_symlink():
-            lease = _read_lease_file(canonical_file, now)
-            if lease is None or canonical_simlock_resource_key(lease.resource) == canonical_key:
-                return canonical_file, [(canonical_file, lease)]
+        status, lease, io_err = _read_lease_file_status(canonical_file, now)
+        if status == "io_error":
+            raise FabricError(
+                f"Failed to read simlock lease file {canonical_file.name!r}: {io_err}",
+                hint="Verify storage health/permissions and retry.",
+            )
+        if status == "corrupt":
+            return canonical_file, [(canonical_file, None)]
+        if (
+            status == "ok"
+            and lease is not None
+            and canonical_simlock_resource_key(lease.resource) == canonical_key
+        ):
+            return canonical_file, [(canonical_file, lease)]
         return canonical_file, []
 
     matches: list[tuple[Path, SimlockLease | None]] = []
     for entry in sorted(leases_dir.iterdir(), key=lambda p: p.name):
         if not entry.name.endswith(".json"):
             continue
-        if not entry.is_file() or entry.is_symlink():
-            continue
         stem = entry.name[:-5]
         stem_matches = canonical_simlock_resource_key(stem) == canonical_key
-        lease = _read_lease_file(entry, now)
-        if lease is not None:
+        status, lease, io_err = _read_lease_file_status(entry, now)
+        if status == "io_error":
+            if stem_matches:
+                raise FabricError(
+                    f"Failed to read simlock lease file {entry.name!r}: {io_err}",
+                    hint="Verify storage health/permissions and retry.",
+                )
+            continue
+        if status == "ok" and lease is not None:
             # Select parsed records strictly by stored resource so a file whose stem differs from
             # its stored resource never collides with or gets unlinked by another resource.
             if canonical_simlock_resource_key(lease.resource) == canonical_key:
                 matches.append((entry, lease))
-        elif stem_matches:
+        elif status == "corrupt" and stem_matches:
             matches.append((entry, None))
     matches.sort(key=lambda item: (item[0].name != canonical_file.name, item[0].name))
     return canonical_file, matches
@@ -570,23 +588,47 @@ def _assert_canonical_lease_file_not_foreign_locked(
     resource: str,
     now: datetime,
 ) -> None:
-    """Refuse to overwrite ``canonical_file`` if it holds a parsed record for another resource."""
-    if not canonical_file.is_file() or canonical_file.is_symlink():
-        return
-    dest_lease = _read_lease_file(canonical_file, now)
-    if dest_lease is None:
+    """Refuse to overwrite ``canonical_file`` if it is unreadable or occupied by another resource.
+
+    Allows reclaiming an expired ordinary-slug record only when its stored resource's canonical
+    path resolves to the exact same directory entry as ``canonical_file`` (e.g., expired
+    ``Pixel9`` when acquiring ``pixel9`` on a case-insensitive volume such as APFS).
+    """
+    status, dest_lease, io_err = _read_lease_file_status(canonical_file, now)
+    if status == "io_error":
+        raise FabricError(
+            f"Failed to read existing simlock lease file {canonical_file.name!r}: {io_err}",
+            hint="Verify storage health/permissions and retry.",
+        )
+    if status != "ok" or dest_lease is None:
         return
     canonical_key = canonical_simlock_resource_key(resource)
-    if canonical_simlock_resource_key(dest_lease.resource) != canonical_key:
-        raise FabricError(
-            f"Refusing to overwrite simlock lease file {canonical_file.name!r}: "
-            f"occupied by a lease record for resource {dest_lease.resource!r} "
-            f"(lease_id={dest_lease.lease_id})",
-            hint=(
-                f"Release or move the conflicting lease record for {dest_lease.resource!r} "
-                "before acquiring this resource."
-            ),
-        )
+    dest_key = canonical_simlock_resource_key(dest_lease.resource)
+    if dest_key == canonical_key:
+        return
+    if (
+        not dest_lease.active
+        and not is_case_insensitive_simlock_key(resource)
+        and not is_case_insensitive_simlock_key(dest_lease.resource)
+    ):
+        try:
+            safe_dest_slug = validate_fabric_slug(dest_key, "resource")
+        except SimboxError:
+            safe_dest_slug = None
+        if safe_dest_slug is not None and _same_lstat_file(
+            canonical_file.parent / f"{safe_dest_slug}.json",
+            canonical_file,
+        ):
+            return
+    raise FabricError(
+        f"Refusing to overwrite simlock lease file {canonical_file.name!r}: "
+        f"occupied by a lease record for resource {dest_lease.resource!r} "
+        f"(lease_id={dest_lease.lease_id})",
+        hint=(
+            f"Release or move the conflicting lease record for {dest_lease.resource!r} "
+            "before acquiring this resource."
+        ),
+    )
 
 
 def _released_tombstone_path(leases_dir: Path, lease_id: str) -> Path:
@@ -630,16 +672,34 @@ def _any_other_lease_file_has_id(leases_dir: Path, lease_id: str, *, exclude: Pa
     return False
 
 
-def _read_lease_file(lease_path: Path, now: datetime) -> SimlockLease | None:
-    if not lease_path.is_file() or lease_path.is_symlink():
-        return None
+def _read_lease_file_status(
+    lease_path: Path, now: datetime
+) -> tuple[Literal["ok", "absent", "corrupt", "io_error"], SimlockLease | None, str | None]:
+    """Read a simlock lease file, distinguishing absent, confirmed corrupt, and I/O errors."""
+    try:
+        st = os.lstat(lease_path)
+    except FileNotFoundError:
+        return ("absent", None, None)
+    except OSError as exc:
+        return ("io_error", None, str(exc))
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return ("absent", None, None)
     try:
         raw = read_bounded_regular_bytes(lease_path, MAX_SIMLOCK_LEASE_BYTES)
+    except FileNotFoundError:
+        return ("absent", None, None)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EINVAL, errno.EFBIG):
+            return ("corrupt", None, None)
+        return ("io_error", None, str(exc))
+    except SimboxError:
+        return ("corrupt", None, None)
+    try:
         data = strict_json_loads(raw.decode("utf-8"))
-    except (SimboxError, OSError, UnicodeDecodeError, ValueError, OverflowError, RecursionError):
-        return None
+    except (UnicodeDecodeError, ValueError, OverflowError, RecursionError):
+        return ("corrupt", None, None)
     if not isinstance(data, Mapping):
-        return None
+        return ("corrupt", None, None)
     resource = data.get("resource")
     lease_id = data.get("lease_id")
     owner = data.get("owner")
@@ -649,9 +709,9 @@ def _read_lease_file(lease_path: Path, now: datetime) -> SimlockLease | None:
     if not all(
         isinstance(x, str) and x for x in (resource, lease_id, owner, acquired_at, expires_at)
     ):
-        return None
+        return ("corrupt", None, None)
     if not isinstance(lease_id, str) or not _LEASE_ID_RE.match(lease_id):
-        return None
+        return ("corrupt", None, None)
     tomb = _released_tombstone_path(lease_path.parent, lease_id)
     if tomb.is_file() and not tomb.is_symlink():
         removed_lease = False
@@ -665,19 +725,19 @@ def _read_lease_file(lease_path: Path, now: datetime) -> SimlockLease | None:
         ):
             with contextlib.suppress(OSError):
                 tomb.unlink(missing_ok=True)
-        return None
+        return ("absent", None, None)
     if isinstance(ttl, bool) or not isinstance(ttl, int) or ttl < 1:
-        return None
+        return ("corrupt", None, None)
     exp_dt = _parse_iso_utc(str(expires_at))
     if exp_dt is None:
-        return None
+        return ("corrupt", None, None)
     pid_raw = data.get("pid")
     pid = pid_raw if isinstance(pid_raw, int) and not isinstance(pid_raw, bool) else None
     host_raw = data.get("hostname")
     hostname = host_raw if isinstance(host_raw, str) else None
     process_scoped = data.get("process_scoped") is True
     is_expired = exp_dt <= now or (process_scoped and _is_local_pid_dead(pid, hostname))
-    return SimlockLease(
+    lease = SimlockLease(
         lease_id=str(lease_id),
         resource=str(resource),
         owner=str(owner),
@@ -692,6 +752,12 @@ def _read_lease_file(lease_path: Path, now: datetime) -> SimlockLease | None:
         expired=is_expired,
         detail="Expired or stale lease." if is_expired else "Active lease.",
     )
+    return ("ok", lease, None)
+
+
+def _read_lease_file(lease_path: Path, now: datetime) -> SimlockLease | None:
+    _status, lease, _err = _read_lease_file_status(lease_path, now)
+    return lease
 
 
 @dataclass(frozen=True)
