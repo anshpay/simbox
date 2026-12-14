@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import json
 import logging
 import os
 import re
@@ -80,6 +81,108 @@ _write_cgroup_freeze_value = write_cgroup_freeze_value
 _CANONICAL_UUID_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z"
 )
+
+
+def _invalidate_freeze_state_file_in_place(state_file: Path, clean_dev: str) -> bool:
+    """Overwrite an un-unlinkable freeze state file in place with a non-frozen tombstone.
+
+    Returns ``True`` when the file is either already absent (``ENOENT``) or has been
+    truncated, overwritten with a thawed marker, and fsynced so it can no longer certify
+    a freeze record. Raises ``OSError`` if opening, validating, writing, or fsyncing fails.
+    """
+    open_flags = (
+        os.O_WRONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = -1
+    try:
+        try:
+            fd = os.open(state_file, open_flags)
+        except OSError as exc:
+            if exc.errno == errno.ENOENT:
+                return True
+            raise
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, f"Freeze state file is not a regular file: {state_file}")
+        os.ftruncate(fd, 0)
+        payload = (
+            json.dumps(
+                {
+                    "device": clean_dev,
+                    "thawed": True,
+                    "thawed_at": datetime.now(UTC).isoformat(),
+                },
+                indent=2,
+                sort_keys=True,
+            )
+            + "\n"
+        ).encode("utf-8")
+        try:
+            view = memoryview(payload)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError(errno.EIO, f"Short write invalidating {state_file}")
+                view = view[written:]
+            os.fsync(fd)
+        except OSError as write_exc:
+            # Original record was already truncated to 0 bytes; keep it empty so it cannot
+            # certify cooling and report invalidation succeeded rather than re-freezing onto it.
+            with contextlib.suppress(OSError):
+                os.ftruncate(fd, 0)
+                os.fsync(fd)
+            logger.warning(
+                "Truncated freeze state file %s after write error (%s); marker left empty",
+                state_file,
+                write_exc,
+            )
+        return True
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+def _refreeze_resumed_pids_best_effort(
+    resumed_pids: Sequence[tuple[int, int]],
+    *,
+    clean_dev: str,
+    my_uid: int,
+    proc_root: Path | None,
+) -> bool:
+    """Re-send SIGSTOP to resumed PIDs; return True only if every PID was re-paused or exited."""
+    all_refrozen = True
+    for r_pid, r_start in resumed_pids:
+        r_pidfd: int | None = None
+        try:
+            r_pidfd = _open_verified_pidfd(r_pid, my_uid, r_start, proc_root=proc_root)
+            if r_pidfd is None:
+                all_refrozen = False
+                logger.warning(
+                    "Could not verify PID %d for %r during thaw rollback",
+                    r_pid,
+                    clean_dev,
+                )
+                continue
+            signal.pidfd_send_signal(r_pidfd, signal.SIGSTOP)
+        except ProcessLookupError:
+            continue
+        except OSError as stop_exc:
+            all_refrozen = False
+            logger.warning(
+                "Failed to re-freeze PID %d for %r after thaw error: %s",
+                r_pid,
+                clean_dev,
+                stop_exc,
+            )
+        finally:
+            if r_pidfd is not None and r_pidfd >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(r_pidfd)
+    return all_refrozen
 
 
 def _extract_canonical_uuids(
@@ -532,6 +635,8 @@ class TurboPoolMixin(TurboAutomationMixin):
                     fsync_dir(state_file.parent)
                 except OSError as exc:
                     logger.warning("Failed to remove freeze state file %s: %s", state_file, exc)
+                    with contextlib.suppress(OSError):
+                        _invalidate_freeze_state_file_in_place(state_file, record.device)
             return
         if not saved:
             # Retry the initial write if storage failed and the device is still paused.
@@ -646,10 +751,18 @@ class TurboPoolMixin(TurboAutomationMixin):
         cgroup_unfrozen: bool | None = None
         stale_record_retired = False
         resumed: int | None = None
+        resumed_pids: list[tuple[int, int]] = []
+        my_uid = os.geteuid()
         with _dir_advisory_lock(self._paths.native_freeze_dir, ".freeze.lock"):
             doc = _read_bounded_json_file(state_file, max_bytes=_MAX_FREEZE_STATE_BYTES)
             record = FrozenDeviceRecord.from_dict(doc)
             if record is None or record.device != clean_dev:
+                if doc.get("thawed") is True and doc.get("device") == clean_dev:
+                    raise IphoneBridgeError(
+                        f"Native device {clean_dev!r} was already thawed, but stale freeze state "
+                        f"file {state_file} could not be removed",
+                        hint=f"Remove stale freeze state file {state_file} manually.",
+                    )
                 raise IphoneBridgeError(
                     f"Native device {clean_dev!r} is not recorded as frozen",
                     hint="Run 'simbox turbo frozen' to list currently frozen devices.",
@@ -711,8 +824,6 @@ class TurboPoolMixin(TurboAutomationMixin):
                     cgroup_unfrozen = False
                     stale_record_retired = True
             else:
-                resumed_pids: list[tuple[int, int]] = []
-                my_uid = os.geteuid()
                 try:
                     for pid, starttime in record.pids:
                         pidfd: int | None = None
@@ -742,43 +853,75 @@ class TurboPoolMixin(TurboAutomationMixin):
                                     os.close(pidfd)
                 except BaseException:
                     if resumed_pids:
-                        all_refrozen = True
-                        for r_pid, r_start in resumed_pids:
-                            r_pidfd: int | None = None
-                            try:
-                                r_pidfd = _open_verified_pidfd(
-                                    r_pid, my_uid, r_start, proc_root=proc_root
-                                )
-                                if r_pidfd is None:
-                                    all_refrozen = False
-                                    logger.warning(
-                                        "Could not verify PID %d for %r during thaw rollback",
-                                        r_pid,
-                                        clean_dev,
-                                    )
-                                    continue
-                                signal.pidfd_send_signal(r_pidfd, signal.SIGSTOP)
-                            except ProcessLookupError:
-                                continue
-                            except OSError as stop_exc:
-                                all_refrozen = False
-                                logger.warning(
-                                    "Failed to re-freeze PID %d for %r after thaw error: %s",
-                                    r_pid,
-                                    clean_dev,
-                                    stop_exc,
-                                )
-                            finally:
-                                if r_pidfd is not None and r_pidfd >= 0:
-                                    with contextlib.suppress(OSError):
-                                        os.close(r_pidfd)
+                        all_refrozen = _refreeze_resumed_pids_best_effort(
+                            resumed_pids,
+                            clean_dev=clean_dev,
+                            my_uid=my_uid,
+                            proc_root=proc_root,
+                        )
                         self.last_thaw_left_running = not all_refrozen
                     raise
                 resumed = len(resumed_pids)
             try:
                 state_file.unlink(missing_ok=True)
-            except OSError as exc:
-                logger.warning("Failed to remove freeze state file %s: %s", state_file, exc)
+            except OSError as unlink_exc:
+                logger.warning("Failed to remove freeze state file %s: %s", state_file, unlink_exc)
+                invalidated = False
+                invalidate_exc: OSError | None = None
+                try:
+                    invalidated = _invalidate_freeze_state_file_in_place(state_file, clean_dev)
+                except OSError as exc:
+                    invalidate_exc = exc
+                if invalidated:
+                    raise IphoneBridgeError(
+                        f"Thawed native device {clean_dev!r} and invalidated freeze state "
+                        f"file {state_file} in place, but could not unlink it: {unlink_exc}",
+                        hint=f"Remove stale freeze state file {state_file} once permissions allow.",
+                    ) from unlink_exc
+                refrozen = False
+                if cgroup_unfrozen and record.cgroup_freeze_file:
+                    expected_id = (
+                        (record.cgroup_dev, record.cgroup_ino)
+                        if record.cgroup_dev is not None and record.cgroup_ino is not None
+                        else None
+                    )
+                    try:
+                        _write_cgroup_freeze_value(
+                            Path(record.cgroup_freeze_file),
+                            "1",
+                            device_name=clean_dev,
+                            cgroup_root=cgroup_root,
+                            expected_identity=expected_id,
+                        )
+                        refrozen = True
+                        self.last_thaw_left_running = False
+                    except (SimboxError, OSError) as refreeze_exc:
+                        logger.warning(
+                            "Failed to re-freeze cgroup for %r after unlink error: %s",
+                            clean_dev,
+                            refreeze_exc,
+                        )
+                elif record.method == "sigstop" and resumed_pids:
+                    refrozen = _refreeze_resumed_pids_best_effort(
+                        resumed_pids,
+                        clean_dev=clean_dev,
+                        my_uid=my_uid,
+                        proc_root=proc_root,
+                    )
+                    if refrozen:
+                        self.last_thaw_left_running = False
+                status_note = (
+                    "device was re-frozen to match the retained record"
+                    if refrozen
+                    else "device may still be running with a stale freeze record on disk"
+                )
+                raise IphoneBridgeError(
+                    f"Failed to remove freeze state file {state_file} after thaw ({unlink_exc}) "
+                    f"and in-place invalidation failed ({invalidate_exc}); {status_note}",
+                    hint=f"Fix permissions on {state_file} and inspect 'simbox turbo frozen'.",
+                ) from unlink_exc
+            with contextlib.suppress(OSError):
+                fsync_dir(state_file.parent)
         elapsed_ms = (time.monotonic() - t0) * 1000.0
         result: dict[str, Any] = {
             "device": clean_dev,

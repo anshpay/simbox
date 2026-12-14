@@ -2203,3 +2203,269 @@ def test_thaw_device_reject_duplicate_for_uuid_blocks_in_lock_before_effects(
         assert res["cgroup_unfrozen"] is True
         assert len(writes) == 1
         assert not phone_file.exists() and old_file.exists()
+
+
+def test_round63_strict_freeze_reader_translates_deep_json_recursion_error(tmp_path: Path) -> None:
+    """CR R63 Inline #2: Deeply nested JSON translates RecursionError into IphoneBridgeError
+    naming the record file, while preserving vanished-file None and valid-record dict returns."""
+    from simbox.turbo.freeze import read_strict_freeze_json_file
+
+    paths = SimboxPaths(home=tmp_path / "home")
+    paths.native_freeze_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    deep_file = paths.native_freeze_dir / "old.json"
+    deep_file.write_text('{"x":' + "[" * 18000 + "0" + "]" * 18000 + "}", encoding="utf-8")
+
+    with pytest.raises(IphoneBridgeError, match=r"old\.json"):
+        read_strict_freeze_json_file(deep_file, max_bytes=65536)
+
+    client = NativeTurboClient(paths=paths)
+    with pytest.raises(IphoneBridgeError, match=r"old\.json"):
+        client.list_frozen_devices(strict=True)
+
+    # Positive controls: vanished returns None, valid object returns dict.
+    gone_file = paths.native_freeze_dir / "gone.json"
+    assert read_strict_freeze_json_file(gone_file, max_bytes=65536) is None
+    valid_file = paths.native_freeze_dir / "valid.json"
+    valid_file.write_text('{"device": "phone"}', encoding="utf-8")
+    assert read_strict_freeze_json_file(valid_file, max_bytes=65536) == {"device": "phone"}
+
+
+@pytest.mark.parametrize(
+    ("raw_uuid", "should_accept"),
+    [
+        (" 11111111-aaaa-4bbb-8ccc-111111111111 ", False),
+        ("not-a-uuid", False),
+        ("", False),
+        ("   ", False),
+        (12345, False),
+        (None, True),
+        ("11111111-AAAA-4BBB-8CCC-111111111111", True),
+    ],
+)
+def test_round63_malformed_device_uuid_rejected_in_strict_listing_and_sibling_scan(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    raw_uuid: object,
+    should_accept: bool,
+) -> None:
+    """CR R63 Inline #3: Reject malformed/padded device_uuid claims instead of treating them as
+    unbound legacy records in both strict listing and in-lock duplicate sibling checks."""
+    from simbox.turbo import FrozenDeviceRecord
+    from simbox.turbo import pool as turbo_pool
+
+    paths = SimboxPaths(home=tmp_path / "home")
+    paths.native_freeze_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+    rec_phone = FrozenDeviceRecord(
+        device="phone",
+        method="cgroup_v2",
+        frozen_at="2026-12-14T00:00:00Z",
+        cgroup_freeze_file=str(tmp_path / "cg-phone" / "cgroup.freeze"),
+        cgroup_dev=10,
+        cgroup_ino=20,
+        pids=(),
+        device_uuid=udid_b,
+    )
+    old_doc: dict[str, object] = {
+        "device": "old",
+        "method": "cgroup_v2",
+        "frozen_at": "2026-12-14T00:00:00Z",
+        "cgroup_freeze_file": str(tmp_path / "cg-old" / "cgroup.freeze"),
+        "cgroup_dev": 10,
+        "cgroup_ino": 21,
+        "pids": [],
+    }
+    if raw_uuid is not None:
+        old_doc["device_uuid"] = raw_uuid
+    phone_file = paths.native_freeze_dir / "phone.json"
+    old_file = paths.native_freeze_dir / "old.json"
+    phone_file.write_text(json.dumps(rec_phone.to_dict()), encoding="utf-8")
+    old_file.write_text(json.dumps(old_doc), encoding="utf-8")
+
+    writes: list[str] = []
+    monkeypatch.setattr(
+        turbo_pool,
+        "_write_cgroup_freeze_value",
+        lambda path, val, **_kw: writes.append(f"{path}:{val}") or (10, 20),
+    )
+    client = NativeTurboClient(paths=paths)
+    if should_accept:
+        listed = client.list_frozen_devices(strict=True)
+        assert len(listed) == 2
+        old_rec = next(r for r in listed if r.device == "old")
+        assert old_rec.device_uuid == (None if raw_uuid is None else udid_a)
+        res = client.thaw_device(
+            "phone",
+            expected_uuid=udid_b,
+            expected_record=rec_phone,
+            reject_duplicate_for_uuid=udid_b,
+        )
+        assert res["cgroup_unfrozen"] is True and len(writes) == 1
+    else:
+        with pytest.raises(IphoneBridgeError, match=r"old\.json"):
+            client.list_frozen_devices(strict=True)
+        with pytest.raises(IphoneBridgeError, match=r"old\.json"):
+            client.thaw_device(
+                "phone",
+                expected_uuid=udid_b,
+                expected_record=rec_phone,
+                reject_duplicate_for_uuid=udid_b,
+            )
+        assert writes == [] and phone_file.exists() and old_file.exists()
+
+
+@pytest.mark.parametrize(
+    ("bad_entry", "should_accept"),
+    [
+        ({"pid": 11, "starttime": "2"}, False),
+        ({"pid": True, "starttime": 2}, False),
+        (None, False),
+        ({"pid": 11, "starttime": 2}, True),
+    ],
+)
+def test_round63_sigstop_partially_invalid_pids_rejected_before_thaw(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    bad_entry: object,
+    should_accept: bool,
+) -> None:
+    """CR R63 Inline #4: Any invalid PID entry in a SIGSTOP record fails strict validation
+    before signals or file deletion, while valid multi-PID records remain thawable."""
+    from simbox.turbo import pool as turbo_pool
+
+    paths = SimboxPaths(home=tmp_path / "home")
+    paths.native_freeze_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    doc = {
+        "device": "phone",
+        "method": "sigstop",
+        "frozen_at": "2026-12-14T00:00:00Z",
+        "cgroup_freeze_file": None,
+        "pids": [{"pid": 4242, "starttime": 9876}, bad_entry],
+        "device_uuid": "11111111-aaaa-4bbb-8ccc-111111111111",
+    }
+    state_file = paths.native_freeze_dir / "phone.json"
+    raw = json.dumps(doc)
+    state_file.write_text(raw, encoding="utf-8")
+
+    signals_sent: list[int] = []
+    monkeypatch.setattr(
+        turbo_pool,
+        "_open_verified_pidfd",
+        lambda *_a, **_kw: os.open(os.devnull, os.O_RDONLY),
+    )
+    monkeypatch.setattr(
+        signal,
+        "pidfd_send_signal",
+        lambda _fd, sig: signals_sent.append(int(sig)),
+        raising=False,
+    )
+    client = NativeTurboClient(paths=paths)
+    if should_accept:
+        listed = client.list_frozen_devices(strict=True)
+        assert len(listed) == 1 and len(listed[0].pids) == 2
+        res = client.thaw_device("phone")
+        assert res["resumed_processes"] == 2
+        assert signals_sent == [int(signal.SIGCONT), int(signal.SIGCONT)]
+        assert not state_file.exists()
+    else:
+        with pytest.raises(IphoneBridgeError, match=r"phone\.json"):
+            client.list_frozen_devices(strict=True)
+        with pytest.raises(IphoneBridgeError):
+            client.thaw_device("phone")
+        assert signals_sent == [] and state_file.read_text(encoding="utf-8") == raw
+
+
+@pytest.mark.parametrize("method", ["cgroup_v2", "sigstop"])
+@pytest.mark.parametrize("writable", [True, False])
+def test_round63_thaw_unlink_failure_invalidates_record_or_refreezes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+    writable: bool,
+) -> None:
+    """CR R62 reply 4916754849: When state_file.unlink() fails after thaw, invalidate the record
+    in place so it can never certify cooling, or re-freeze if the file is also unwritable."""
+    import errno
+
+    from simbox.turbo import FrozenDeviceRecord
+    from simbox.turbo import pool as turbo_pool
+
+    paths = SimboxPaths(home=tmp_path / "home")
+    paths.native_freeze_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    rec = (
+        FrozenDeviceRecord(
+            device="phone",
+            method="cgroup_v2",
+            frozen_at="2026-12-14T00:00:00Z",
+            cgroup_freeze_file=str(tmp_path / "cg" / "cgroup.freeze"),
+            cgroup_dev=10,
+            cgroup_ino=20,
+            pids=(),
+            device_uuid=udid_a,
+        )
+        if method == "cgroup_v2"
+        else FrozenDeviceRecord(
+            device="phone",
+            method="sigstop",
+            frozen_at="2026-12-14T00:00:00Z",
+            pids=((4242, 9876),),
+            device_uuid=udid_a,
+        )
+    )
+    state_file = paths.native_freeze_dir / "phone.json"
+    state_file.write_text(json.dumps(rec.to_dict()), encoding="utf-8")
+
+    effects: list[str] = []
+    monkeypatch.setattr(
+        turbo_pool,
+        "_write_cgroup_freeze_value",
+        lambda _p, val, **_kw: effects.append(val) or (10, 20),
+    )
+    monkeypatch.setattr(
+        turbo_pool,
+        "_open_verified_pidfd",
+        lambda *_a, **_kw: os.open(os.devnull, os.O_RDONLY),
+    )
+    monkeypatch.setattr(
+        signal,
+        "pidfd_send_signal",
+        lambda _fd, sig: effects.append("0" if sig == signal.SIGCONT else "1"),
+        raising=False,
+    )
+    orig_unlink = Path.unlink
+
+    def _deny_unlink(self_path: Path, *args: object, **kwargs: object) -> None:
+        if self_path == state_file:
+            raise PermissionError(errno.EACCES, "simulated unlink failure")
+        orig_unlink(self_path, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "unlink", _deny_unlink)
+    if not writable:
+        monkeypatch.setattr(
+            turbo_pool,
+            "_invalidate_freeze_state_file_in_place",
+            lambda *_a, **_kw: (_ for _ in ()).throw(
+                PermissionError(errno.EACCES, "simulated unwritable file")
+            ),
+        )
+
+    client = NativeTurboClient(paths=paths)
+    with pytest.raises(IphoneBridgeError):
+        client.thaw_device("phone")
+
+    if writable:
+        assert effects == ["0"]
+        assert client.last_thaw_left_running is True
+        on_disk = json.loads(state_file.read_text(encoding="utf-8"))
+        assert on_disk.get("thawed") is True
+        assert FrozenDeviceRecord.from_dict(on_disk) is None
+        assert client.list_frozen_devices(strict=False) == []
+        with pytest.raises(IphoneBridgeError, match=r"phone\.json"):
+            client.list_frozen_devices(strict=True)
+    else:
+        assert effects == ["0", "1"]
+        assert client.last_thaw_left_running is False
+        reloaded = FrozenDeviceRecord.from_dict(json.loads(state_file.read_text(encoding="utf-8")))
+        assert reloaded == rec

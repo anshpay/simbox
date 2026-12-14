@@ -2542,19 +2542,12 @@ def _entry_live_state_with_freeze_info(
                     check.confirmed_basename,
                     check.tracked_basenames,
                 )
-            if entry_uuid is not None:
-                # CR R62 Inline #5: Do not certify a UUID-anchored x86sim device as cooled/frozen
-                # from a pre-lock inventory report once its freeze record is absent or unverified.
-                return (
-                    "unknown",
-                    check.unverified,
-                    None,
-                    None,
-                    check.tracked_basenames,
-                )
+            # CR R63 Outside #1: Driver-reported Frozen rules out a cached warm lease.
+            # For a UUID-bound device without a matching local Turbo record, mark as
+            # unverified so cooldowns cannot retire and reconciliation saves a non-cacheable state.
             return (
                 "frozen",
-                check.unverified,
+                entry_uuid is not None or check.unverified,
                 None,
                 None,
                 check.tracked_basenames,
@@ -2585,8 +2578,8 @@ def _evaluate_all_stored_uuid_candidates(
     prior_freeze_record_name: str | None = None,
     prior_freeze_record_basename: str | None = None,
     prior_tracked_freeze_basenames: Iterable[str] = (),
-) -> tuple[bool, bool]:
-    """Return ``(all_stored_uuids_cooled, any_unverified_freeze)`` across every stored UUID."""
+) -> tuple[bool, bool, tuple[str, ...]]:
+    """Return ``(all_stored_uuids_cooled, any_unverified_freeze, tracked_basenames)``."""
     uuid_to_entries: dict[
         str, list[tuple[Mapping[str, Any], str | None, str | None, tuple[str, ...]]]
     ] = {}
@@ -2601,7 +2594,8 @@ def _evaluate_all_stored_uuid_candidates(
 
     all_cooled = has_stable_cool_identity
     any_unverified = False
-    for cand_uuid in all_candidate_uuids:
+    tracked_groups: list[tuple[str, ...]] = []
+    for cand_uuid in sorted(all_candidate_uuids):
         cand_entries = uuid_to_entries.get(cand_uuid, ())
         if cand_entries:
             for entry_c, raw_u_c, _norm_u_c, names_c in cand_entries:
@@ -2610,7 +2604,7 @@ def _evaluate_all_stored_uuid_candidates(
                     entry_ids_c.extend(raw_uuids_by_norm.get(cand_uuid, ()))
                     entry_ids_c.append(cand_uuid)
                     entry_ids_c.extend(non_uuid_search_terms)
-                st_c, unv_c, _name_c, _base_c, _tracked_c = _entry_live_state_with_freeze_info(
+                st_c, unv_c, _name_c, _base_c, tracked_c = _entry_live_state_with_freeze_info(
                     paths,
                     backend,
                     entry_c,
@@ -2620,6 +2614,8 @@ def _evaluate_all_stored_uuid_candidates(
                     prior_freeze_record_basename=prior_freeze_record_basename,
                     prior_tracked_freeze_basenames=prior_tracked_freeze_basenames,
                 )
+                if tracked_c:
+                    tracked_groups.append(tracked_c)
                 if unv_c:
                     any_unverified = True
                 if st_c not in _COOLED_STATES:
@@ -2639,10 +2635,16 @@ def _evaluate_all_stored_uuid_candidates(
                 prior_freeze_record_basename=prior_freeze_record_basename,
                 prior_tracked_freeze_basenames=prior_tracked_freeze_basenames,
             )
+            if absent_check.tracked_basenames:
+                tracked_groups.append(absent_check.tracked_basenames)
             if absent_check.unverified:
                 any_unverified = True
                 all_cooled = False
-    return all_cooled and not any_unverified, any_unverified
+    merged_tracked, tracked_overflow = _merge_tracked_freeze_basenames(*tracked_groups)
+    if tracked_overflow:
+        any_unverified = True
+        all_cooled = False
+    return all_cooled and not any_unverified, any_unverified, merged_tracked
 
 
 def _entry_live_state(
@@ -2942,21 +2944,24 @@ def _probe_live_device(
     has_complete_cool_coverage = has_stable_cool_identity and not probe_missed_stored_uuids
     all_stored_uuids_cooled: bool | None = None
     any_candidate_unverified_freeze = False
+    candidate_tracked_basenames: tuple[str, ...] = ()
     if eval_all_uuids:
-        all_stored_uuids_cooled, any_candidate_unverified_freeze = (
-            _evaluate_all_stored_uuid_candidates(
-                paths,
-                backend,
-                all_candidate_uuids=all_candidate_uuids,
-                raw_search_uuids=raw_search_uuids,
-                non_uuid_search_terms=non_uuid_search_terms,
-                parsed_entries=parsed_entries,
-                has_stable_cool_identity=has_stable_cool_identity,
-                freeze_index=x86_freeze_index,
-                prior_freeze_record_name=prior_freeze_record_name,
-                prior_freeze_record_basename=prior_freeze_record_basename,
-                prior_tracked_freeze_basenames=prior_tracked_freeze_basenames,
-            )
+        (
+            all_stored_uuids_cooled,
+            any_candidate_unverified_freeze,
+            candidate_tracked_basenames,
+        ) = _evaluate_all_stored_uuid_candidates(
+            paths,
+            backend,
+            all_candidate_uuids=all_candidate_uuids,
+            raw_search_uuids=raw_search_uuids,
+            non_uuid_search_terms=non_uuid_search_terms,
+            parsed_entries=parsed_entries,
+            has_stable_cool_identity=has_stable_cool_identity,
+            freeze_index=x86_freeze_index,
+            prior_freeze_record_name=prior_freeze_record_name,
+            prior_freeze_record_basename=prior_freeze_record_basename,
+            prior_tracked_freeze_basenames=prior_tracked_freeze_basenames,
         )
 
     if not matched:
@@ -2993,7 +2998,15 @@ def _probe_live_device(
                 if backend is BackendKind.LINUX_X86SIM
                 else _X86SimFreezeCheckResult(confirmed=False, unverified=False)
             )
-        unverified_freeze = absent_primary_check.unverified or any_candidate_unverified_freeze
+        combined_absent_tracked, absent_tracked_overflow = _merge_tracked_freeze_basenames(
+            absent_primary_check.tracked_basenames,
+            candidate_tracked_basenames,
+        )
+        unverified_freeze = (
+            absent_primary_check.unverified
+            or any_candidate_unverified_freeze
+            or absent_tracked_overflow
+        )
         frozen_state = "frozen" if absent_primary_check.confirmed else "cold"
         preserved_uuids = raw_search_uuids if backend is not BackendKind.ANDROID else []
         fallback_persistent = _merge_aliases(
@@ -3053,7 +3066,7 @@ def _probe_live_device(
             unverified_freeze_record=unverified_freeze,
             verified_freeze_record_name=absent_primary_check.confirmed_name,
             verified_freeze_record_basename=absent_primary_check.confirmed_basename,
-            tracked_freeze_record_basenames=absent_primary_check.tracked_basenames,
+            tracked_freeze_record_basenames=combined_absent_tracked,
         )
 
     if len(matched) == 1:
@@ -3123,7 +3136,15 @@ def _probe_live_device(
             prior_freeze_record_basename=prior_freeze_record_basename,
             prior_tracked_freeze_basenames=prior_tracked_freeze_basenames,
         )
-        unverified_freeze = primary_unverified_freeze or any_candidate_unverified_freeze
+        combined_tracked_basenames, combined_tracked_overflow = _merge_tracked_freeze_basenames(
+            tracked_record_basenames,
+            candidate_tracked_basenames,
+        )
+        unverified_freeze = (
+            primary_unverified_freeze
+            or any_candidate_unverified_freeze
+            or combined_tracked_overflow
+        )
         return _LiveDeviceProbe(
             live_state=live_state,
             entry=entry,
@@ -3151,7 +3172,7 @@ def _probe_live_device(
             unverified_freeze_record=unverified_freeze,
             verified_freeze_record_name=confirmed_record_name,
             verified_freeze_record_basename=confirmed_record_basename,
-            tracked_freeze_record_basenames=tracked_record_basenames,
+            tracked_freeze_record_basenames=combined_tracked_basenames,
         )
 
     # Ambiguous display name matching multiple distinct devices: NEVER merge their UUIDs into
@@ -3162,6 +3183,9 @@ def _probe_live_device(
     observed_states: list[str] = []
     any_row_marked_ambiguous = False
     ambig_unverified_freeze = any_candidate_unverified_freeze
+    ambig_tracked_groups: list[tuple[str, ...]] = (
+        [candidate_tracked_basenames] if candidate_tracked_basenames else []
+    )
     for entry, raw_uuid, _norm_uuid, names in matched:
         entry_ids = [*([] if raw_uuid is None else [raw_uuid]), *names]
         all_guard.extend(entry_ids)
@@ -3169,7 +3193,7 @@ def _probe_live_device(
             if entry.get("ambiguous") is True:
                 any_row_marked_ambiguous = True
             all_ephemeral.extend(_extract_live_android_serials(entry))
-        st_m, unv_m, _name_m, _base_m, _tracked_m = _entry_live_state_with_freeze_info(
+        st_m, unv_m, _name_m, _base_m, tracked_m = _entry_live_state_with_freeze_info(
             paths,
             backend,
             entry,
@@ -3181,10 +3205,17 @@ def _probe_live_device(
             prior_freeze_record_basename=prior_freeze_record_basename,
             prior_tracked_freeze_basenames=prior_tracked_freeze_basenames,
         )
+        if tracked_m:
+            ambig_tracked_groups.append(tracked_m)
         if unv_m:
             ambig_unverified_freeze = True
         observed_states.append(st_m)
 
+    ambig_tracked_basenames, ambig_tracked_overflow = _merge_tracked_freeze_basenames(
+        *ambig_tracked_groups
+    )
+    if ambig_tracked_overflow:
+        ambig_unverified_freeze = True
     all_cooled = not ambig_unverified_freeze and (
         all_stored_uuids_cooled
         if (
@@ -3226,6 +3257,7 @@ def _probe_live_device(
         live_ephemeral_aliases=tuple(dict.fromkeys(all_ephemeral)),
         all_candidates_cooled=all_cooled,
         unverified_freeze_record=ambig_unverified_freeze,
+        tracked_freeze_record_basenames=ambig_tracked_basenames,
     )
 
 
@@ -4917,10 +4949,6 @@ def _check_x86sim_pre_warm_freeze_conflict(
         disp_uuid = disp_entry[2] if disp_entry is not None else None
         target_is_frozen = target_uuid in idx.verified_uuids
         verified_name = _valid_freeze_record_name(idx.verified_uuid_names.get(target_uuid))
-        verified_basename = _valid_freeze_record_basename(
-            idx.verified_uuid_basenames.get(target_uuid)
-        )
-        verified_all_basenames = idx.verified_uuid_all_basenames.get(target_uuid, ())
 
         def _persist_observed_freeze() -> WarmPoolSlot | None:
             if existing_slot is None:
@@ -4928,19 +4956,34 @@ def _check_x86sim_pre_warm_freeze_conflict(
             disk_slot = snapshot.get_slot(backend, existing_slot.device_name)
             base_slot = disk_slot if disk_slot is not None else existing_slot
             is_active = base_slot.is_actively_leased(now=now)
-            next_name = verified_name if target_is_frozen else base_slot.freeze_record_name
+            slot_check = _check_x86sim_freeze_records(
+                paths,
+                (),
+                frozenset({target_uuid}),
+                freeze_index=idx,
+                prior_freeze_record_name=base_slot.freeze_record_name,
+                prior_freeze_record_basename=base_slot.freeze_record_basename,
+                prior_tracked_freeze_basenames=base_slot.tracked_freeze_record_basenames,
+            )
+            next_name = (
+                slot_check.confirmed_name
+                if slot_check.confirmed_name is not None
+                else (
+                    None
+                    if slot_check.confirmed_basename is not None
+                    else (base_slot.freeze_record_name if slot_check.unverified else None)
+                )
+            )
             next_basename = (
-                verified_basename if target_is_frozen else base_slot.freeze_record_basename
+                slot_check.confirmed_basename
+                if slot_check.confirmed_basename is not None
+                else (base_slot.freeze_record_basename if slot_check.unverified else None)
             )
-            next_tracked, _overflow = _merge_tracked_freeze_basenames(
-                base_slot.tracked_freeze_record_basenames,
-                (next_basename,),
-                verified_all_basenames if target_is_frozen else (),
-            )
+            next_tracked = slot_check.tracked_basenames
             next_state = (
                 base_slot.state
                 if is_active
-                else ("frozen" if target_is_frozen else base_slot.state)
+                else ("frozen" if slot_check.confirmed else base_slot.state)
             )
             if (
                 next_name == base_slot.freeze_record_name
@@ -5040,7 +5083,15 @@ def _check_x86sim_post_warm_freeze_locked(
 ) -> _X86SimFreezeCheckResult:
     """Check freeze evidence under an already-held ``.freeze.lock`` before committing warm/lease."""
     if not lock_acquired:
-        prior_tracked, _overflow = _merge_tracked_freeze_basenames(prior_tracked_freeze_basenames)
+        prior_tracked, _overflow = _merge_tracked_freeze_basenames(
+            prior_tracked_freeze_basenames,
+            (
+                f"{prior_freeze_record_name}.json"
+                if prior_freeze_record_name is not None
+                else None,
+                prior_freeze_record_basename,
+            ),
+        )
         return _X86SimFreezeCheckResult(
             confirmed=False,
             unverified=True,
@@ -9397,7 +9448,13 @@ def _cool_pool_device_impl(
                 tracked_freeze_record_basenames=(
                     _merge_tracked_freeze_basenames(
                         cur_slot.tracked_freeze_record_basenames,
-                        (_valid_freeze_record_basename(f"{dispatch_device_name}.json"),),
+                        (
+                            f"{cur_slot.freeze_record_name}.json"
+                            if cur_slot.freeze_record_name is not None
+                            else None,
+                            cur_slot.freeze_record_basename,
+                            _valid_freeze_record_basename(f"{dispatch_device_name}.json"),
+                        ),
                     )[0]
                     if (
                         clean_backend is BackendKind.LINUX_X86SIM
@@ -10576,14 +10633,22 @@ def reconcile_warm_pool(
                     else:
                         target_state = "warm"
                 elif live_state in {"frozen", "standby", "cold"}:
-                    target_state = live_state
+                    if (
+                        live_state == "frozen"
+                        and slot.backend is BackendKind.LINUX_X86SIM
+                        and probe.unverified_freeze_record
+                        and probe.verified_freeze_record_basename is None
+                    ):
+                        target_state = "cold"
+                    else:
+                        target_state = live_state
                 else:
                     target_state = (
                         "cold"
                         if (
                             slot.state in {"warming", "cooling"}
                             or (probe.ambiguous_display_name and not preserve_lease)
-                            or (probe.unverified_freeze_record and not preserve_lease)
+                            or probe.unverified_freeze_record
                         )
                         else slot.state
                     )

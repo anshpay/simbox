@@ -448,7 +448,7 @@ def _read_bounded_json_file(
         if raise_on_io_error and exc.errno not in {errno.ENOENT, errno.ENOTDIR}:
             raise
         return {}
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
         return {}
     finally:
         if fd >= 0:
@@ -499,7 +499,7 @@ def _read_strict_freeze_json_file(path: Path, *, max_bytes: int) -> dict[str, An
         if exc.errno in {errno.ENOENT, errno.ENOTDIR}:
             return None
         raise IphoneBridgeError(f"Cannot read freeze record {path.name!r}: {exc}") from exc
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
         raise IphoneBridgeError(f"Invalid freeze record {path.name!r}: {exc}") from exc
     finally:
         if fd >= 0:
@@ -610,13 +610,15 @@ class FrozenDeviceRecord:
             cg_ino = raw_ino
         parsed_pids: list[tuple[int, int]] = []
         raw_pids = doc.get("pids")
-        if isinstance(raw_pids, list):
+        if method == "sigstop":
+            if not isinstance(raw_pids, list) or not raw_pids:
+                return None
             for entry in raw_pids:
                 if not isinstance(entry, dict):
-                    continue
+                    return None
                 p = entry.get("pid")
                 st = entry.get("starttime")
-                if (
+                if not (
                     isinstance(p, int)
                     and not isinstance(p, bool)
                     and 1 < p <= _MAX_LINUX_PID
@@ -624,15 +626,34 @@ class FrozenDeviceRecord:
                     and not isinstance(st, bool)
                     and 0 <= st <= _MAX_STARTTIME_TICKS
                 ):
-                    parsed_pids.append((p, st))
-        if method == "sigstop":
-            if not parsed_pids:
+                    return None
+                parsed_pids.append((p, st))
+        else:
+            if cg_file is None or cg_dev is None or cg_ino is None:
                 return None
-        elif cg_file is None or cg_dev is None or cg_ino is None:
-            return None
+            if raw_pids is not None:
+                if not isinstance(raw_pids, list):
+                    return None
+                for entry in raw_pids:
+                    if not isinstance(entry, dict):
+                        return None
+                    p = entry.get("pid")
+                    st = entry.get("starttime")
+                    if not (
+                        isinstance(p, int)
+                        and not isinstance(p, bool)
+                        and 1 < p <= _MAX_LINUX_PID
+                        and isinstance(st, int)
+                        and not isinstance(st, bool)
+                        and 0 <= st <= _MAX_STARTTIME_TICKS
+                    ):
+                        return None
+                    parsed_pids.append((p, st))
         raw_uuid = doc.get("device_uuid")
         device_uuid: str | None = None
-        if isinstance(raw_uuid, str) and _CANONICAL_UUID_RE.match(raw_uuid):
+        if raw_uuid is not None:
+            if not isinstance(raw_uuid, str) or not _CANONICAL_UUID_RE.match(raw_uuid):
+                return None
             device_uuid = raw_uuid.lower()
         return cls(
             device=device,
