@@ -3546,18 +3546,40 @@ def test_simlock_round29_deadline_recursion_pid_ttl_and_duplicate_tombstone(
     (rec_dir / "phone.json").write_text(nested_blob, encoding="utf-8")
     os.chmod(rec_dir / "phone.json", 0o600)
     over_nested_obj = '{"lease":' + "[" * 10_000 + "]" * 10_000 + "}"
-    with pytest.raises(RecursionError):
-        interop_mod.strict_json_loads(over_nested_obj)
+    # CPython 3.12/3.13 `_json` hits RecursionError on 10,000 nested arrays while CPython 3.14+
+    # decodes nested arrays iteratively; exercise the real payload on all versions and also inject
+    # RecursionError deterministically so both handlers are verified on Python 3.12, 3.13, and 3.14.
+    if sys.version_info < (3, 14):
+        with pytest.raises(RecursionError):
+            interop_mod.strict_json_loads(over_nested_obj)
     assert interop_mod._parse_external_simlock_lease_output(over_nested_obj) is None
 
-    rec_lease = acquire_simlock_lease(
-        paths_rec, "emulator-5556", owner="owner-a", ttl_seconds=60, prefer_builtin=True
-    )
-    assert rec_lease.active is True
-    rec_rel = release_simlock_lease(
-        paths_rec, "emulator-5556", owner="owner-a", prefer_builtin=True
-    )
-    assert rec_rel["released"] is True
+    real_strict_json_loads = interop_mod.strict_json_loads
+    recursion_triggers = 0
+
+    def _strict_loads_with_recursion(raw_text: str) -> Any:
+        nonlocal recursion_triggers
+        if raw_text in (nested_blob, over_nested_obj):
+            recursion_triggers += 1
+            raise RecursionError("maximum recursion depth exceeded while decoding JSON")
+        return real_strict_json_loads(raw_text)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(interop_mod, "strict_json_loads", _strict_loads_with_recursion)
+        assert interop_mod._parse_external_simlock_lease_output(over_nested_obj) is None
+        assert recursion_triggers == 1
+
+        rec_lease = acquire_simlock_lease(
+            paths_rec, "emulator-5556", owner="owner-a", ttl_seconds=60, prefer_builtin=True
+        )
+        assert rec_lease.active is True
+        assert recursion_triggers >= 2
+        before_release_triggers = recursion_triggers
+        rec_rel = release_simlock_lease(
+            paths_rec, "emulator-5556", owner="owner-a", prefer_builtin=True
+        )
+        assert rec_rel["released"] is True
+        assert recursion_triggers > before_release_triggers
 
     # 3. Reject owner_pid > 2147483647; pre-existing out-of-range PID on disk does not crash or
     #    treat the lease as dead (#3).
