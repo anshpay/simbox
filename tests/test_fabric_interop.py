@@ -7520,7 +7520,13 @@ def test_simlock_round45_case_variant_and_external_override_reporting(
         assert "external daemon refused" in msg_p3a
         assert interop_mod.is_simlock_cooling_barrier_held(paths_p3a, res_serial) is False
 
-    # (3b) External CLI `run_argv` raises FabricError (e.g. spawn/timeout error).
+    # (3b) External CLI times out through the real `run_argv` (raising `SubprocessError` from
+    #      `subprocess.TimeoutExpired`): MUST report both the completed override for A and the
+    #      unknown timeout outcome for Z (while preserving raw `SubprocessError` when no override
+    #      completed).
+    import simbox.core.subproc as subproc_mod
+    from simbox.errors import SubprocessError
+
     paths_p3b, dir_p3b = _setup_retired_guard_a_with_external_z(
         tmp_path / "r45-ext-run-err", z_active=False
     )
@@ -7541,8 +7547,11 @@ def test_simlock_round45_case_variant_and_external_override_reporting(
             with pytest.raises(OSError, match="sync eio p3b"):
                 release_simlock_lease(paths_p3b, res_serial, force=True, prefer_builtin=False)
 
-        def _raise_cli_timeout(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
-            raise FabricError(f"command timed out: {argv[0]}", hint="Retry with a larger timeout.")
+        seen_timeout_cmds: list[list[str]] = []
+
+        def _timeout_subprocess_run(argv: Sequence[str], **kw: Any) -> Any:
+            seen_timeout_cmds.append(list(argv))
+            raise subprocess.TimeoutExpired(cmd=list(argv), timeout=float(kw.get("timeout", 10.0)))
 
         with monkeypatch.context() as mp:
             mp.setattr(
@@ -7559,15 +7568,40 @@ def test_simlock_round45_case_variant_and_external_override_reporting(
                     binary_path=str(binary),
                 ),
             )
-            mp.setattr(interop_mod, "run_argv", _raise_cli_timeout)
-            with pytest.raises(FabricError) as exc_p3b:
+            mp.setattr(subproc_mod.subprocess, "run", _timeout_subprocess_run)
+            with pytest.raises(SubprocessError) as exc_p3b:
                 release_simlock_lease(paths_p3b, res_serial, force=True, prefer_builtin=False)
         msg_p3b = str(exc_p3b.value)
+        assert seen_timeout_cmds == [["/fake/simlock", "release", "lease-externalz00045"]]
         assert "Cooling barrier override completed" in msg_p3b
         assert "lease-builtina000045" in msg_p3b
         assert "lease-externalz00045" in msg_p3b
-        assert "command timed out" in msg_p3b
+        assert "timed out" in msg_p3b
+        assert "outcome is unknown" in msg_p3b
         assert interop_mod.is_simlock_cooling_barrier_held(paths_p3b, res_serial) is False
+
+        # Control: once A's override intent is gone, a timeout on Z preserves the original
+        # SubprocessError unchanged (without claiming a barrier override occurred).
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                interop_mod.shutil,
+                "which",
+                lambda name: "/fake/simlock" if name == "simlock" else None,
+            )
+            mp.setattr(
+                interop_mod,
+                "_probe_external_simlock_cli",
+                lambda binary, **_kw: interop_mod._ExternalSimlockProbe(
+                    supported=True,
+                    adapter="callstack-simlock",
+                    binary_path=str(binary),
+                ),
+            )
+            mp.setattr(subproc_mod.subprocess, "run", _timeout_subprocess_run)
+            with pytest.raises(SubprocessError) as exc_p3b_ctrl:
+                release_simlock_lease(paths_p3b, res_serial, force=True, prefer_builtin=False)
+        assert "Cooling barrier override completed" not in str(exc_p3b_ctrl.value)
+        assert "Command timed out" in str(exc_p3b_ctrl.value)
 
     # (3c) External CLI unavailable on PATH while remaining external record Z is active.
     paths_p3c, dir_p3c = _setup_retired_guard_a_with_external_z(
@@ -7617,3 +7651,95 @@ def test_simlock_round45_case_variant_and_external_override_reporting(
         assert "cannot release active external simlock lease" in msg_p3c
         assert "lease-externalz00045" in msg_p3c
         assert interop_mod.is_simlock_cooling_barrier_held(paths_p3c, res_serial) is False
+
+    # (3d) CR R46 #2: Local cleanup (`prefer_builtin=True`) overrides A, unlinks Z, and then fails
+    #      on the final barrier probe. MUST report A's completed override alongside the inner
+    #      post-retirement barrier verification error WITHOUT claiming releasing Z failed!
+    paths_p3d, dir_p3d = _setup_retired_guard_a_with_external_z(
+        tmp_path / "r46-local-post-unlink-probe", z_active=False
+    )
+    with interop_mod.acquire_simlock_cooling_barrier(
+        paths_p3d,
+        (res_serial,),
+        op_id="op-r46-p3d",
+        lease_ids={res_serial: "lease-builtina000045"},
+    ):
+
+        def _fail_sync_p3d(directory: Path) -> None:
+            if not (dir_p3d / "legacy-builtin-a.json").exists():
+                raise OSError(errno.EIO, "sync eio p3d")
+            real_strict(directory)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(interop_mod, "_fsync_dir_strict", _fail_sync_p3d)
+            with pytest.raises(OSError, match="sync eio p3d"):
+                release_simlock_lease(paths_p3d, res_serial, force=True, prefer_builtin=True)
+        assert not (dir_p3d / "legacy-builtin-a.json").exists()
+        assert (dir_p3d / f"{res_serial}.json").exists()
+
+        def _fail_final_barrier_probe(
+            ld: Path, key: str, *, include_broken: bool = False
+        ) -> interop_mod._HeldCoolingBarrierInfo | None:
+            if ld == dir_p3d and not (dir_p3d / f"{res_serial}.json").exists():
+                raise FabricError("post-unlink barrier probe EIO")
+            return real_barrier_info(ld, key, include_broken=include_broken)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                interop_mod, "_get_held_cooling_barrier_info_locked", _fail_final_barrier_probe
+            )
+            with pytest.raises(FabricError) as exc_p3d:
+                release_simlock_lease(paths_p3d, res_serial, force=True, prefer_builtin=True)
+        msg_p3d = str(exc_p3d.value)
+        assert not (dir_p3d / f"{res_serial}.json").exists()
+        assert "Cooling barrier override completed" in msg_p3d
+        assert "lease-builtina000045" in msg_p3d
+        assert "Released simlock lease(s) (lease-externalz00045)" in msg_p3d
+        assert "post-unlink barrier probe EIO" in msg_p3d
+        assert "retiring remaining local simlock lease" not in msg_p3d
+        assert "releasing remaining local simlock lease" not in msg_p3d
+        assert interop_mod.is_simlock_cooling_barrier_held(paths_p3d, res_serial) is False
+
+    # (3e) Control for CR R46 #2: When unlinking Z ITSELF fails after overriding A (Z stays on
+    #      disk), the error accurately reports A's completed override and that retiring Z failed.
+    paths_p3e, dir_p3e = _setup_retired_guard_a_with_external_z(
+        tmp_path / "r46-local-unlink-fail", z_active=False
+    )
+    with interop_mod.acquire_simlock_cooling_barrier(
+        paths_p3e,
+        (res_serial,),
+        op_id="op-r46-p3e",
+        lease_ids={res_serial: "lease-builtina000045"},
+    ):
+
+        def _fail_sync_p3e_first(directory: Path) -> None:
+            if not (dir_p3e / "legacy-builtin-a.json").exists():
+                raise OSError(errno.EIO, "sync eio p3e first")
+            real_strict(directory)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(interop_mod, "_fsync_dir_strict", _fail_sync_p3e_first)
+            with pytest.raises(OSError, match="sync eio p3e first"):
+                release_simlock_lease(paths_p3e, res_serial, force=True, prefer_builtin=True)
+
+        def _fail_sync_p3e_retry(directory: Path) -> None:
+            if (
+                directory == dir_p3e
+                and not interop_mod._pending_barrier_override_path(
+                    dir_p3e, "lease-builtina000045"
+                ).exists()
+            ):
+                raise OSError(errno.EIO, "sync eio before unlinking Z")
+            real_strict(directory)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(interop_mod, "_fsync_dir_strict", _fail_sync_p3e_retry)
+            with pytest.raises(FabricError) as exc_p3e:
+                release_simlock_lease(paths_p3e, res_serial, force=True, prefer_builtin=True)
+        msg_p3e = str(exc_p3e.value)
+        assert (dir_p3e / f"{res_serial}.json").exists()
+        assert "Cooling barrier override completed" in msg_p3e
+        assert "lease-builtina000045" in msg_p3e
+        assert "retiring remaining local simlock lease 'lease-externalz00045'" in msg_p3e
+        assert "sync eio before unlinking Z" in msg_p3e
+        assert interop_mod.is_simlock_cooling_barrier_held(paths_p3e, res_serial) is False

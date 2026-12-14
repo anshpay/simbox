@@ -3403,18 +3403,25 @@ def _retire_builtin_matches_and_override_locked(
     force: bool,
     now: datetime,
     stale_unparsed: Sequence[Path] = (),
-    already_overridden: bool = False,
+    resumed_pending_override: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Persist any matching barrier override intent, unlink leases, then apply barrier override."""
     resources = (clean_resource, *(ml.resource for _mp, ml in matched_entries))
     lease_ids = {ml.lease_id for _mp, ml in matched_entries}
-    prepared_intents = (
-        _prepare_forced_barrier_override_intents_locked(
-            coord_leases_dir, clean_resource, resources, lease_ids
+    override_clause = _format_resumed_override_clause(resumed_pending_override)
+    override_prefix = _format_resumed_override_prefix(resumed_pending_override)
+    try:
+        prepared_intents = (
+            _prepare_forced_barrier_override_intents_locked(
+                coord_leases_dir, clean_resource, resources, lease_ids
+            )
+            if force
+            else []
         )
-        if force
-        else []
-    )
+    except FabricError as prep_exc:
+        if override_clause:
+            raise FabricError(f"{override_clause}{prep_exc}", hint=prep_exc.hint) from prep_exc
+        raise
     try:
         _unlink_released_lease_files_locked(
             coord_leases_dir,
@@ -3422,26 +3429,41 @@ def _retire_builtin_matches_and_override_locked(
             matched_entries,
             stale_unparsed=stale_unparsed,
         )
-    except BaseException:
+    except BaseException as unlink_exc:
         _cleanup_unretired_barrier_override_intents_locked(
             coord_leases_dir, prepared_intents, matched_entries, now
         )
+        if override_prefix and isinstance(unlink_exc, (FabricError, OSError)):
+            raise FabricError(
+                f"{override_prefix}retiring remaining local simlock lease {rep.lease_id!r} "
+                f"on {clean_resource!r} failed: {unlink_exc}",
+                hint=(
+                    unlink_exc.hint
+                    if isinstance(unlink_exc, FabricError)
+                    else "Verify storage health/permissions and retry."
+                ),
+            ) from unlink_exc
         raise
-    barrier_overridden = (
-        _mark_cooling_barrier_force_broken_locked(
-            coord_leases_dir,
-            clean_resource,
-            resources,
-            lease_ids,
-            prepared_intents=prepared_intents,
+    try:
+        barrier_overridden = (
+            _mark_cooling_barrier_force_broken_locked(
+                coord_leases_dir,
+                clean_resource,
+                resources,
+                lease_ids,
+                prepared_intents=prepared_intents,
+            )
+            if force
+            else False
         )
-        if force
-        else False
-    )
+    except FabricError as mark_exc:
+        if override_clause:
+            raise FabricError(f"{override_clause}{mark_exc}", hint=mark_exc.hint) from mark_exc
+        raise
     return _build_local_release_result(
         clean_resource,
         rep,
-        barrier_overridden=barrier_overridden or already_overridden,
+        barrier_overridden=barrier_overridden or (resumed_pending_override is not None),
     )
 
 
@@ -3477,6 +3499,18 @@ def _enforce_release_guardrails(
                 f"{match_lease.owner!r}, not {clean_owner!r}",
                 hint="Pass the matching --owner or use --force.",
             )
+
+
+def _format_resumed_override_clause(
+    resumed_pending_override: Mapping[str, Any] | None,
+) -> str:
+    """Return a standalone sentence when a pending barrier override already completed."""
+    if resumed_pending_override is None:
+        return ""
+    overridden_id = resumed_pending_override.get("lease_id")
+    if isinstance(overridden_id, str) and overridden_id:
+        return f"Cooling barrier override completed for retired simlock lease {overridden_id!r}. "
+    return "Cooling barrier override completed. "
 
 
 def _format_resumed_override_prefix(
@@ -3517,6 +3551,30 @@ def _release_via_external_simlock_cli(
     cmd = [simlock_bin, "release", clean_lease_id]
     try:
         proc = run_argv(cmd, timeout=clean_timeout, c_locale=True, error_cls=FabricError)
+    except SubprocessError as run_exc:
+        if override_prefix:
+            outcome_note = (
+                "timed out (release outcome is unknown)"
+                if run_exc.returncode is None
+                else f"failed (exit {run_exc.returncode})"
+            )
+            raise SubprocessError(
+                f"{override_prefix}external simlock release for lease {clean_lease_id!r} on "
+                f"{clean_resource!r} {outcome_note}: {run_exc}",
+                cmd=run_exc.cmd,
+                returncode=run_exc.returncode,
+                stdout=run_exc.stdout,
+                stderr=run_exc.stderr,
+                hint=(
+                    run_exc.hint
+                    or (
+                        "The cooling barrier override has already been applied; verify lease "
+                        f"status and retry releasing external lease {clean_lease_id!r} if still "
+                        "active."
+                    )
+                ),
+            ) from run_exc
+        raise
     except FabricError as run_exc:
         if override_prefix:
             raise FabricError(
@@ -3769,31 +3827,17 @@ def release_simlock_lease(
                         (ml for _mp, ml in parsed_matches if ml.active),
                         parsed_matches[0][1],
                     )
-                    try:
-                        return _retire_builtin_matches_and_override_locked(
-                            coord_leases_dir,
-                            canonical_file,
-                            clean_resource,
-                            parsed_matches,
-                            rep=rep,
-                            force=force,
-                            now=now,
-                            stale_unparsed=stale_unparsed,
-                            already_overridden=resumed_pending_override is not None,
-                        )
-                    except (FabricError, OSError) as local_exc:
-                        override_prefix = _format_resumed_override_prefix(resumed_pending_override)
-                        if override_prefix:
-                            raise FabricError(
-                                f"{override_prefix}releasing remaining local simlock lease "
-                                f"{rep.lease_id!r} on {clean_resource!r} failed: {local_exc}",
-                                hint=(
-                                    local_exc.hint
-                                    if isinstance(local_exc, FabricError)
-                                    else "Verify storage health/permissions and retry."
-                                ),
-                            ) from local_exc
-                        raise
+                    return _retire_builtin_matches_and_override_locked(
+                        coord_leases_dir,
+                        canonical_file,
+                        clean_resource,
+                        parsed_matches,
+                        rep=rep,
+                        force=force,
+                        now=now,
+                        stale_unparsed=stale_unparsed,
+                        resumed_pending_override=resumed_pending_override,
+                    )
             else:
                 if stale_unparsed:
                     for stale_path in stale_unparsed:
