@@ -7047,3 +7047,184 @@ def test_simlock_round41_intent_prepersist_hint_unsynced_marker_and_payload_limi
         assert no_intent["released"] is False
         assert not no_intent.get("cooling_barrier_overridden")
         assert interop_mod.is_simlock_cooling_barrier_held(paths_r43, res_uuid) is True
+
+    # 9. CR R44 #1, #2, #3:
+    #    (9a) Deeply nested corrupt retry file (triggering RecursionError) MUST NOT prevent
+    #         SimlockCoolingBarrier.release() from removing active entry, unlocking, and closing.
+    paths_r44 = SimboxPaths(home=tmp_path / "r44-corrupt-retry-and-ext")
+    g_r44 = acquire_simlock_lease(
+        paths_r44, res_uuid, owner="alice", ttl_seconds=300, prefer_builtin=True
+    )
+    r44_dir = paths_r44.home / "interop" / "leases"
+    b_r44 = interop_mod.acquire_simlock_cooling_barrier(
+        paths_r44,
+        (res_uuid,),
+        op_id="op-r44-rec",
+        lease_ids={res_uuid: g_r44.lease_id},
+        expected_owner="alice",
+    )
+    nested_retry = interop_mod._pending_barrier_override_path(r44_dir, g_r44.lease_id)
+    nested_retry.write_text("[" * 2000 + "]" * 2000, encoding="utf-8")
+    os.chmod(nested_retry, 0o600)
+    b_r44.release()
+    assert interop_mod.is_simlock_cooling_barrier_held(paths_r44, res_uuid) is False
+    assert not nested_retry.exists()
+    # A new barrier can be acquired immediately without hanging or hitting stale active entries!
+    with interop_mod.acquire_simlock_cooling_barrier(
+        paths_r44,
+        (res_uuid,),
+        op_id="op-r44-after-rec",
+        lease_ids={res_uuid: g_r44.lease_id},
+        expected_owner="alice",
+    ):
+        assert interop_mod.is_simlock_cooling_barrier_held(paths_r44, res_uuid) is True
+
+    #    (9b) Resource-wide forced release with NO lease files when another process holds a barrier
+    #         with unreadable metadata MUST raise retryable FabricError (never released=False),
+    #         while an unlocked barrier remains a no-op!
+    paths_r44_unr = SimboxPaths(home=tmp_path / "r44-unreadable-rw")
+    unr_dir = paths_r44_unr.home / "interop" / "leases"
+    unr_dir.mkdir(parents=True, exist_ok=True)
+    unr_b = interop_mod._cooling_barrier_path(
+        unr_dir, interop_mod.canonical_simlock_resource_key(res_uuid)
+    )
+    unr_b.write_bytes(b"corrupt-metadata")
+    # Unlocked barrier -> no-op (released=False):
+    unlocked_res = release_simlock_lease(paths_r44_unr, res_uuid, force=True, prefer_builtin=True)
+    assert unlocked_res["released"] is False
+    # Held unreadable barrier -> retryable FabricError stating barrier is still held:
+    with unr_b.open("rb") as unr_stream:
+        fcntl.flock(unr_stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            with pytest.raises(
+                FabricError,
+                match=r"Cooling barrier.*still held and its lease identity cannot be verified",
+            ):
+                release_simlock_lease(paths_r44_unr, res_uuid, force=True, prefer_builtin=True)
+        finally:
+            fcntl.flock(unr_stream, fcntl.LOCK_UN)
+
+    #    (9c) Pending built-in barrier override MUST still resume on a repeated resource-wide
+    #         `--force` release when the only remaining record is an expired external record (so
+    #         backend routing takes the external branch!), while a rejected `--builtin` call on an
+    #         active external lease MUST NOT touch barrier state!
+    paths_r44_ext = SimboxPaths(home=tmp_path / "r44-ext-remaining")
+    ext_dir = paths_r44_ext.home / "interop" / "leases"
+    ext_dir.mkdir(parents=True, exist_ok=True)
+    (ext_dir / "legacy-builtin-a.json").write_text(
+        json.dumps(
+            {
+                "lease_id": "lease-builtina000001",
+                "resource": res_serial,
+                "owner": "alice",
+                "acquired_at": now_iso,
+                "expires_at": exp_iso,
+                "ttl_seconds": 300,
+                "backend_mode": "builtin",
+                "active": True,
+                "expired": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.chmod(ext_dir / "legacy-builtin-a.json", 0o600)
+    (ext_dir / f"{res_serial}.json").write_text(
+        json.dumps(
+            {
+                "lease_id": "lease-externalz00002",
+                "resource": res_serial,
+                "owner": "ext-owner",
+                "acquired_at": past_iso,
+                "expires_at": past_iso,
+                "ttl_seconds": 60,
+                "backend_mode": "external",
+                "active": False,
+                "expired": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.chmod(ext_dir / f"{res_serial}.json", 0o600)
+    fake_simlock_bin = tmp_path / "fake-simlock-r44.sh"
+    fake_simlock_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    os.chmod(fake_simlock_bin, 0o700)
+    with interop_mod.acquire_simlock_cooling_barrier(
+        paths_r44_ext,
+        (res_serial,),
+        op_id="op-r44-ext",
+        lease_ids={res_serial: "lease-builtina000001"},
+    ):
+
+        def _fail_sync_after_builtin_unlinked(directory: Path) -> None:
+            if not (ext_dir / "legacy-builtin-a.json").exists():
+                raise OSError(errno.EIO, "sync eio before external Z")
+            real_strict(directory)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(interop_mod, "_fsync_dir_strict", _fail_sync_after_builtin_unlinked)
+            with pytest.raises(OSError, match="sync eio before external Z"):
+                release_simlock_lease(paths_r44_ext, res_serial, force=True, prefer_builtin=False)
+        assert not (ext_dir / "legacy-builtin-a.json").exists()
+        assert interop_mod._pending_barrier_override_path(ext_dir, "lease-builtina000001").exists()
+        # Control: if canonical holds an ACTIVE external lease, `--builtin` MUST reject BEFORE
+        # touching barrier state!
+        (ext_dir / f"{res_serial}.json").write_text(
+            json.dumps(
+                {
+                    "lease_id": "lease-externalz00002",
+                    "resource": res_serial,
+                    "owner": "ext-owner",
+                    "acquired_at": now_iso,
+                    "expires_at": exp_iso,
+                    "ttl_seconds": 300,
+                    "backend_mode": "external",
+                    "active": True,
+                    "expired": False,
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.chmod(ext_dir / f"{res_serial}.json", 0o600)
+        with pytest.raises(FabricError, match="cannot release with --builtin"):
+            release_simlock_lease(paths_r44_ext, res_serial, force=True, prefer_builtin=True)
+        assert interop_mod.is_simlock_cooling_barrier_held(paths_r44_ext, res_serial) is True
+        # Restore expired external Z and retry with `prefer_builtin=False` (external routing!):
+        (ext_dir / f"{res_serial}.json").write_text(
+            json.dumps(
+                {
+                    "lease_id": "lease-externalz00002",
+                    "resource": res_serial,
+                    "owner": "ext-owner",
+                    "acquired_at": past_iso,
+                    "expires_at": past_iso,
+                    "ttl_seconds": 60,
+                    "backend_mode": "external",
+                    "active": False,
+                    "expired": True,
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.chmod(ext_dir / f"{res_serial}.json", 0o600)
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                interop_mod.shutil,
+                "which",
+                lambda name: str(fake_simlock_bin) if name == "simlock" else None,
+            )
+            mp.setattr(
+                interop_mod,
+                "_probe_external_simlock_cli",
+                lambda binary, **_kw: interop_mod._ExternalSimlockProbe(
+                    supported=True,
+                    adapter="callstack-simlock",
+                    binary_path=str(binary),
+                ),
+            )
+            ext_resumed = release_simlock_lease(
+                paths_r44_ext, res_serial, force=True, prefer_builtin=False
+            )
+        assert ext_resumed["released"] is True
+        assert ext_resumed["backend_mode"] == "external"
+        assert ext_resumed.get("cooling_barrier_overridden") is True
+        assert interop_mod.is_simlock_cooling_barrier_held(paths_r44_ext, res_serial) is False

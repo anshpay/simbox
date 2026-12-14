@@ -964,7 +964,7 @@ def _clear_pending_barrier_override(
         except OSError as exc:
             if exc.errno not in (errno.ELOOP, errno.EINVAL, errno.EFBIG):
                 return
-        except (SimboxError, UnicodeDecodeError, ValueError):
+        except (SimboxError, UnicodeDecodeError, ValueError, OverflowError, RecursionError):
             pass
     with contextlib.suppress(OSError):
         retry_path.unlink(missing_ok=True)
@@ -1322,13 +1322,15 @@ def _try_retry_resource_forced_barrier_override_locked(
     clean_resource: str,
     resources: Sequence[str],
     *,
+    present_lease_ids: set[str] | frozenset[str] = frozenset(),
     clean_owner: str | None = None,
 ) -> dict[str, Any] | None:
     """Resume any verified pending forced barrier override on a resource-wide forced release.
 
-    Called only after a full directory scan confirmed no remaining lease files for the held
-    barrier's lease ID, so a previously recorded override intent can complete even when the
-    operator repeats the resource-wide ``--force`` command without knowing the retired lease ID.
+    Called after a successful full directory scan under ``_simlock_dir_lock``; resumes recovery
+    only when a held barrier's lease ID is absent from ``present_lease_ids`` (proven retired).
+    Unlocked barriers remain a no-op, while a held barrier whose lease identity cannot be read
+    raises a retryable :class:`FabricError` instead of falling through as a successful no-op.
     """
     checked_keys: set[str] = set()
     resumed_result: dict[str, Any] | None = None
@@ -1340,7 +1342,19 @@ def _try_retry_resource_forced_barrier_override_locked(
             continue
         checked_keys.add(canon_key)
         info = _get_held_cooling_barrier_info_locked(leases_dir, canon_key, include_broken=True)
-        if info is None or info.lease_id is None:
+        if info is None:
+            continue
+        if info.lease_id is None:
+            raise FabricError(
+                f"Cooling barrier for {clean_resource!r} is still held and its lease identity "
+                "cannot be verified (indeterminate): held cooling barrier metadata is unreadable "
+                "or missing lease_id",
+                hint=(
+                    "Re-check barrier/lease state and wait for the in-flight cooling stop to "
+                    "complete or restore barrier metadata before retrying."
+                ),
+            )
+        if info.lease_id in present_lease_ids:
             continue
         retry_res = _try_retry_forced_barrier_override_locked(
             leases_dir,
@@ -1371,21 +1385,23 @@ class SimlockCoolingBarrier:
             handles = self._handles
             self._handles = []
         for fd, ino_key, leases_dir, _op_id, lease_id, barrier_token in reversed(handles):
-            # CodeRabbit R43 #2: Clean up this barrier's override marker, token-matched pending
-            # intent, and in-memory active entry BEFORE releasing flock so a stale release can
-            # never unlink a replacement barrier's override marker or shadow its on-disk metadata.
-            if lease_id:
+            # CodeRabbit R43 #2 & R44 #1: Clean up this barrier's override marker and token-matched
+            # pending intent BEFORE releasing flock, and always remove the active entry, unlock,
+            # and close in a finally block so corrupt metadata can never leave a cooling lock held.
+            try:
+                if lease_id:
+                    with contextlib.suppress(OSError):
+                        _cooling_barrier_broken_path(leases_dir, lease_id).unlink(missing_ok=True)
+                    _clear_pending_barrier_override(leases_dir, lease_id, only_token=barrier_token)
+            finally:
+                with _ACTIVE_COOL_BARRIERS_LOCK:
+                    cur_entry = _ACTIVE_COOL_BARRIERS.get(ino_key)
+                    if cur_entry is not None and cur_entry[2] == barrier_token:
+                        _ACTIVE_COOL_BARRIERS.pop(ino_key, None)
                 with contextlib.suppress(OSError):
-                    _cooling_barrier_broken_path(leases_dir, lease_id).unlink(missing_ok=True)
-                _clear_pending_barrier_override(leases_dir, lease_id, only_token=barrier_token)
-            with _ACTIVE_COOL_BARRIERS_LOCK:
-                cur_entry = _ACTIVE_COOL_BARRIERS.get(ino_key)
-                if cur_entry is not None and cur_entry[2] == barrier_token:
-                    _ACTIVE_COOL_BARRIERS.pop(ino_key, None)
-            with contextlib.suppress(OSError):
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            with contextlib.suppress(OSError):
-                os.close(fd)
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                with contextlib.suppress(OSError):
+                    os.close(fd)
 
     def __enter__(self) -> SimlockCoolingBarrier:
         return self
@@ -3372,7 +3388,7 @@ def _retire_builtin_matches_and_override_locked(
     force: bool,
     now: datetime,
     stale_unparsed: Sequence[Path] = (),
-    resume_pending_resource_overrides: bool = False,
+    already_overridden: bool = False,
 ) -> dict[str, Any]:
     """Persist any matching barrier override intent, unlink leases, then apply barrier override."""
     resources = (clean_resource, *(ml.resource for _mp, ml in matched_entries))
@@ -3407,20 +3423,45 @@ def _retire_builtin_matches_and_override_locked(
         if force
         else False
     )
-    if force and resume_pending_resource_overrides and not barrier_overridden:
-        resumed = _try_retry_resource_forced_barrier_override_locked(
-            coord_leases_dir,
-            clean_resource,
-            resources,
-            clean_owner=rep.owner,
-        )
-        if resumed is not None:
-            barrier_overridden = True
     return _build_local_release_result(
         clean_resource,
         rep,
-        barrier_overridden=barrier_overridden,
+        barrier_overridden=barrier_overridden or already_overridden,
     )
+
+
+def _enforce_release_guardrails(
+    clean_resource: str,
+    matched_entries: Sequence[tuple[Path, SimlockLease]],
+    *,
+    prefer_builtin: bool,
+    force: bool,
+    clean_owner: str | None,
+) -> None:
+    """Reject ``--builtin`` on active external leases and non-force owner mismatches."""
+    if prefer_builtin:
+        for _match_path, match_lease in matched_entries:
+            if match_lease.backend_mode == "external" and match_lease.active:
+                raise FabricError(
+                    f"Resource {clean_resource!r} is held by an active external "
+                    f"simlock lease {match_lease.lease_id!r}; cannot release with "
+                    "--builtin",
+                    hint=(
+                        "Omit --builtin to release the external lease via the external simlock CLI."
+                    ),
+                )
+    for _match_path, match_lease in matched_entries:
+        if (
+            not force
+            and match_lease.active
+            and clean_owner is not None
+            and match_lease.owner != clean_owner
+        ):
+            raise FabricError(
+                f"Lease owner mismatch for {clean_resource!r}: held by "
+                f"{match_lease.owner!r}, not {clean_owner!r}",
+                hint="Pass the matching --owner or use --force.",
+            )
 
 
 def release_simlock_lease(
@@ -3451,6 +3492,7 @@ def release_simlock_lease(
     local_mismatch: SimlockLease | None = None
     tracked_external_lease: SimlockLease | None = None
     tracked_external_paths: list[Path] = []
+    resumed_pending_override: dict[str, Any] | None = None
     coord_leases_dir: Path | None = None
     if is_slug:
         coord_leases_dir = _simlock_leases_dir(paths)
@@ -3519,30 +3561,13 @@ def release_simlock_lease(
                 else:
                     # Enforce prefer_builtin external protection & owner check across ALL matched
                     # records BEFORE unlinking any file!
-                    if prefer_builtin:
-                        for _match_path, match_lease in id_matches:
-                            if match_lease.backend_mode == "external" and match_lease.active:
-                                raise FabricError(
-                                    f"Resource {clean_resource!r} is held by an active external "
-                                    f"simlock lease {match_lease.lease_id!r}; cannot release with "
-                                    "--builtin",
-                                    hint=(
-                                        "Omit --builtin to release the external lease via the "
-                                        "external simlock CLI."
-                                    ),
-                                )
-                    for _match_path, match_lease in id_matches:
-                        if (
-                            not force
-                            and match_lease.active
-                            and clean_owner is not None
-                            and match_lease.owner != clean_owner
-                        ):
-                            raise FabricError(
-                                f"Lease owner mismatch for {clean_resource!r}: held by "
-                                f"{match_lease.owner!r}, not {clean_owner!r}",
-                                hint="Pass the matching --owner or use --force.",
-                            )
+                    _enforce_release_guardrails(
+                        clean_resource,
+                        id_matches,
+                        prefer_builtin=prefer_builtin,
+                        force=force,
+                        clean_owner=clean_owner,
+                    )
                     ext_id_matches = [
                         (mp, ml) for mp, ml in id_matches if ml.backend_mode == "external"
                     ]
@@ -3562,30 +3587,25 @@ def release_simlock_lease(
             elif parsed_matches:
                 # Enforce prefer_builtin external protection & owner check across ALL matching
                 # active files BEFORE unlinking anything!
-                if prefer_builtin:
-                    for _match_path, match_lease in parsed_matches:
-                        if match_lease.backend_mode == "external" and match_lease.active:
-                            raise FabricError(
-                                f"Resource {clean_resource!r} is held by an active external "
-                                f"simlock lease {match_lease.lease_id!r}; cannot release with "
-                                "--builtin",
-                                hint=(
-                                    "Omit --builtin to release the external lease via the "
-                                    "external simlock CLI."
-                                ),
-                            )
-                for _match_path, match_lease in parsed_matches:
-                    if (
-                        not force
-                        and match_lease.active
-                        and clean_owner is not None
-                        and match_lease.owner != clean_owner
-                    ):
-                        raise FabricError(
-                            f"Lease owner mismatch for {clean_resource!r}: held by "
-                            f"{match_lease.owner!r}, not {clean_owner!r}",
-                            hint="Pass the matching --owner or use --force.",
-                        )
+                _enforce_release_guardrails(
+                    clean_resource,
+                    parsed_matches,
+                    prefer_builtin=prefer_builtin,
+                    force=force,
+                    clean_owner=clean_owner,
+                )
+
+                # CodeRabbit R44 #3: Run pending resource-override recovery AFTER external
+                # protection and owner checks, BEFORE backend routing, so retired built-in guards'
+                # barriers are resumed even when the only remaining record routes externally.
+                if force:
+                    resumed_pending_override = _try_retry_resource_forced_barrier_override_locked(
+                        coord_leases_dir,
+                        clean_resource,
+                        (clean_resource, *(ml.resource for _mp, ml in parsed_matches)),
+                        present_lease_ids={ml.lease_id for _mp, ml in parsed_matches},
+                        clean_owner=clean_owner,
+                    )
 
                 ext_matches = [
                     (mp, ml) for mp, ml in parsed_matches if ml.backend_mode == "external"
@@ -3617,7 +3637,7 @@ def release_simlock_lease(
                         force=force,
                         now=now,
                         stale_unparsed=stale_unparsed,
-                        resume_pending_resource_overrides=True,
+                        already_overridden=resumed_pending_override is not None,
                     )
             else:
                 if stale_unparsed:
@@ -3702,7 +3722,7 @@ def release_simlock_lease(
                             f"External simlock lease {clean_lease_id} was released, but local "
                             f"registry cleanup failed: {tomb_exc}"
                         ) from tomb_exc
-            return {
+            ext_out: dict[str, Any] = {
                 "ok": True,
                 "released": True,
                 "resource": clean_resource,
@@ -3710,6 +3730,9 @@ def release_simlock_lease(
                 "backend_mode": "external",
                 "detail": f"Released external simlock lease {clean_lease_id} for {clean_resource}.",
             }
+            if resumed_pending_override is not None:
+                ext_out["cooling_barrier_overridden"] = True
+            return ext_out
         fallback_note = ext_probe.warning
         if fallback_note:
             logger.warning("%s", fallback_note)
@@ -3733,6 +3756,9 @@ def release_simlock_lease(
                 "with --force to remove it locally."
             ),
         )
+
+    if resumed_pending_override is not None:
+        return resumed_pending_override
 
     detail = f"No active lease held for {clean_resource}."
     if fallback_note:
