@@ -54,6 +54,7 @@ import math
 import os
 import re
 import secrets
+import shlex
 import shutil
 import signal
 import stat
@@ -348,6 +349,146 @@ def _is_pid_alive(pid: int) -> bool:
             return True
         return True
     return True
+
+
+_MAX_PROC_FP_STR_BYTES = 1024
+_MAX_PROC_STAT_BYTES = 8192
+
+
+def _probe_os_process_identity(
+    pid: int,
+    *,
+    timeout: float = 2.0,
+) -> tuple[Literal["alive", "dead", "error"], dict[str, str] | None]:
+    """Inspect OS process start token and command line for ``pid`` without ``shell=True``.
+
+    Returns ``("alive", {"start": ..., "command": ...})``, ``("dead", None)``, or
+    ``("error", None)``. Uses ``/proc`` on Linux and ``LC_ALL=C ps -o lstart=,args=`` on
+    Darwin/BSD POSIX hosts.
+    """
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return "dead", None
+    if sys.platform.startswith("linux"):
+        proc_dir = Path("/proc") / str(pid)
+        try:
+            stat_text = read_bounded_regular_bytes(proc_dir / "stat", _MAX_PROC_STAT_BYTES).decode(
+                "utf-8", errors="replace"
+            )
+            cmd_bytes = read_bounded_regular_bytes(proc_dir / "cmdline", _MAX_PROC_STAT_BYTES)
+        except (FileNotFoundError, ProcessLookupError):
+            return "dead", None
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ESRCH):
+                return "dead", None
+            return "error", None
+        rparen = stat_text.rfind(")")
+        if rparen < 0:
+            return "error", None
+        fields = stat_text[rparen + 1 :].split()
+        if len(fields) <= 19:
+            return "error", None
+        if fields[0] in ("Z", "X", "x"):
+            return "dead", None
+        start_ticks = fields[19]
+        if not start_ticks.isdigit():
+            return "error", None
+        parts = [p.decode("utf-8", errors="replace") for p in cmd_bytes.split(b"\x00") if p]
+        cmd_str = shlex.join(parts).strip() if parts else ""
+        if has_control_chars(cmd_str) or has_surrogates(cmd_str):
+            # Alive process with non-printable command line cannot be `tart run`; surface as
+            # alive with empty command so fingerprint verification classifies PID reuse as
+            # "mismatch" rather than "inconclusive".
+            cmd_str = ""
+        return "alive", {
+            "start": f"linux:{start_ticks}"[:_MAX_PROC_FP_STR_BYTES],
+            "command": cmd_str[:_MAX_PROC_FP_STR_BYTES],
+        }
+
+    ps_bin = shutil.which("ps")
+    if not ps_bin:
+        return ("dead", None) if not _is_pid_alive(pid) else ("error", None)
+    try:
+        proc = subprocess.run(
+            [ps_bin, "-o", "stat=,lstart=,args=", "-p", str(pid)],
+            env=c_locale_env(),
+            capture_output=True,
+            text=True,
+            timeout=max(0.1, timeout),
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return "error", None
+    if proc.returncode != 0:
+        return ("dead", None) if not _is_pid_alive(pid) else ("error", None)
+    lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+    if not lines:
+        return ("dead", None) if not _is_pid_alive(pid) else ("error", None)
+    tokens = lines[0].split(None, 6)
+    if tokens and tokens[0].startswith(("Z", "X")):
+        return "dead", None
+    if len(tokens) < 7:
+        return "error", None
+    start_str = f"ps:{' '.join(tokens[1:6])}"
+    cmd_str = tokens[6].strip()
+    if has_control_chars(start_str) or has_surrogates(start_str):
+        return "error", None
+    if has_control_chars(cmd_str) or has_surrogates(cmd_str):
+        cmd_str = ""
+    return "alive", {
+        "start": start_str[:_MAX_PROC_FP_STR_BYTES],
+        "command": cmd_str[:_MAX_PROC_FP_STR_BYTES],
+    }
+
+
+def _command_matches_tart_run_vm(command: str, vm_name: str) -> bool:
+    """Return True iff ``command`` represents a ``tart run [--flags...] <vm_name>`` invocation."""
+    if not command or not vm_name:
+        return False
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        tokens = command.split()
+    if len(tokens) < 3:
+        return False
+    exe_name = Path(tokens[0]).name
+    if exe_name != "tart" or tokens[1] != "run":
+        return False
+    return all(tok.startswith("-") for tok in tokens[2:-1]) and tokens[-1] == vm_name
+
+
+def _verify_process_fingerprint(
+    pid: int,
+    expected_fp: Mapping[str, Any] | None,
+    *,
+    vm_name: str,
+    timeout: float = 2.0,
+) -> Literal["match", "mismatch", "dead", "inconclusive"]:
+    """Verify ``pid`` still refers to the exact ``tart run ... <vm_name>`` child incarnation."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return "dead"
+    if not isinstance(expected_fp, Mapping):
+        return "dead" if not _is_pid_alive(pid) else "inconclusive"
+    exp_start = expected_fp.get("start")
+    exp_cmd = expected_fp.get("command")
+    if (
+        not isinstance(exp_start, str)
+        or not exp_start
+        or not isinstance(exp_cmd, str)
+        or not exp_cmd
+    ):
+        return "dead" if not _is_pid_alive(pid) else "inconclusive"
+    state, actual_fp = _probe_os_process_identity(pid, timeout=timeout)
+    if state == "dead":
+        return "dead"
+    if state != "alive" or actual_fp is None:
+        return "inconclusive"
+    if (
+        actual_fp["start"] == exp_start
+        and actual_fp["command"] == exp_cmd
+        and _command_matches_tart_run_vm(actual_fp["command"], vm_name)
+    ):
+        return "match"
+    return "mismatch"
 
 
 def parse_tart_version(stdout: str) -> str | None:
@@ -1935,8 +2076,8 @@ class MacTartVmDriver:
         entry: Mapping[str, Any],
         key: str,
         ledger_path: Path,
-    ) -> tuple[bool, str | None]:
-        """Validate optional ``cleanup_retry_needed`` and ``prior_state`` ledger fields."""
+    ) -> tuple[bool, str | None, dict[str, str] | None]:
+        """Validate optional cleanup_retry_needed, prior_state, and child_fingerprint."""
         raw_retry = entry.get("cleanup_retry_needed")
         if raw_retry is None:
             retry_needed = False
@@ -1959,7 +2100,36 @@ class MacTartVmDriver:
                 f"reservation {key!r}",
                 hint=f"Inspect or remove {ledger_path} when no Tart VM boots are in flight.",
             )
-        return retry_needed, prior_state
+        raw_fp = entry.get("child_fingerprint")
+        if raw_fp is None:
+            child_fp: dict[str, str] | None = None
+        elif isinstance(raw_fp, Mapping):
+            fp_start = raw_fp.get("start")
+            fp_cmd = raw_fp.get("command")
+            if (
+                isinstance(fp_start, str)
+                and 0 < len(fp_start) <= _MAX_PROC_FP_STR_BYTES
+                and not has_control_chars(fp_start)
+                and not has_surrogates(fp_start)
+                and isinstance(fp_cmd, str)
+                and 0 < len(fp_cmd) <= _MAX_PROC_FP_STR_BYTES
+                and not has_control_chars(fp_cmd)
+                and not has_surrogates(fp_cmd)
+            ):
+                child_fp = {"start": fp_start, "command": fp_cmd}
+            else:
+                raise FabricError(
+                    f"Corrupt Tart SLA ledger {ledger_path}: invalid 'child_fingerprint' in "
+                    f"reservation {key!r}",
+                    hint=f"Inspect or remove {ledger_path} when no Tart VM boots are in flight.",
+                )
+        else:
+            raise FabricError(
+                f"Corrupt Tart SLA ledger {ledger_path}: invalid 'child_fingerprint' in "
+                f"reservation {key!r}",
+                hint=f"Inspect or remove {ledger_path} when no Tart VM boots are in flight.",
+            )
+        return retry_needed, prior_state, child_fp
 
     def _load_and_reconcile_sla_ledger(
         self,
@@ -2099,8 +2269,8 @@ class MacTartVmDriver:
                     f"reservation {key!r}",
                     hint=f"Inspect or remove {ledger_path} when no Tart VM boots are in flight.",
                 )
-            entry_cleanup_retry_needed, entry_prior_state = self._parse_reservation_recovery_fields(
-                entry, key, ledger_path
+            entry_cleanup_retry_needed, entry_prior_state, entry_child_fp = (
+                self._parse_reservation_recovery_fields(entry, key, ledger_path)
             )
             raw_pid = entry.get("pid")
             raw_expires = entry.get("expires_at")
@@ -2141,6 +2311,11 @@ class MacTartVmDriver:
                 mutated = True
                 continue
             if rollback_fence_held:
+                keep_alive = True
+            elif entry_cleanup_retry_needed:
+                # Persisted fenced-cleanup retry MUST be handed to
+                # `_recover_pending_failed_cleanups()` (never silently dropped on PID exit
+                # before live `tart list` confirms the failed boot is not still running).
                 keep_alive = True
             elif entry_cleanup_interrupted:
                 # Interrupted/uncertain rollback: retain ONLY while the detached child is alive
@@ -2183,6 +2358,8 @@ class MacTartVmDriver:
                     norm_entry["store_ino"] = entry_fs_id[1]
                 if entry_child_pid is not None:
                     norm_entry["child_pid"] = entry_child_pid
+                if entry_child_fp is not None:
+                    norm_entry["child_fingerprint"] = entry_child_fp
                 if entry_cleanup_interrupted:
                     norm_entry["cleanup_interrupted"] = True
                 if entry_cleanup_retry_needed:
@@ -2204,6 +2381,8 @@ class MacTartVmDriver:
                 }
                 if entry_child_pid is not None:
                     legacy_norm["child_pid"] = entry_child_pid
+                if entry_child_fp is not None:
+                    legacy_norm["child_fingerprint"] = entry_child_fp
                 if entry_cleanup_interrupted:
                     legacy_norm["cleanup_interrupted"] = True
                 if entry_cleanup_retry_needed:
@@ -4099,6 +4278,7 @@ class MacTartVmDriver:
         tart_home: Path,
         store_fs_id: tuple[int, int] | None,
         child_pid: int | None = None,
+        child_fingerprint: Mapping[str, str] | None = None,
         cleanup_interrupted: bool | None = None,
         cleanup_retry_needed: bool | None = None,
         rolling_back: bool | None = None,
@@ -4125,6 +4305,12 @@ class MacTartVmDriver:
                 entry = active[matched_key]
                 if isinstance(child_pid, int) and not isinstance(child_pid, bool) and child_pid > 0:
                     entry["child_pid"] = child_pid
+                    mutated = True
+                if child_fingerprint is not None:
+                    entry["child_fingerprint"] = {
+                        "start": str(child_fingerprint["start"]),
+                        "command": str(child_fingerprint["command"]),
+                    }
                     mutated = True
                 if cleanup_interrupted is not None:
                     if cleanup_interrupted:
@@ -4157,8 +4343,8 @@ class MacTartVmDriver:
         tart_home: Path,
         store_fs_id: tuple[int, int] | None,
         deadline: float,
-    ) -> None:
-        """Best-effort record detached ``tart run`` child PID on our reservation."""
+    ) -> dict[str, str] | None:
+        """Best-effort record detached ``tart run`` child PID and OS fingerprint on reservation."""
         raw_child_pid = getattr(proc, "pid", None)
         rem_for_pid = deadline - time.monotonic()
         if (
@@ -4169,7 +4355,21 @@ class MacTartVmDriver:
             or raw_child_pid <= 0
             or rem_for_pid <= 0.0
         ):
-            return
+            return None
+        fp_state, child_fp = _probe_os_process_identity(
+            raw_child_pid,
+            timeout=min(2.0, rem_for_pid),
+        )
+        verified_fp = (
+            child_fp
+            if fp_state == "alive"
+            and child_fp is not None
+            and _command_matches_tart_run_vm(child_fp["command"], vm_name)
+            else None
+        )
+        rem_after_fp = deadline - time.monotonic()
+        if rem_after_fp <= 0.0:
+            return verified_fp
         with contextlib.suppress(FabricError, OSError):
             self._update_sla_reservation_state(
                 vm_name,
@@ -4177,8 +4377,10 @@ class MacTartVmDriver:
                 tart_home=tart_home,
                 store_fs_id=store_fs_id,
                 child_pid=raw_child_pid,
-                lock_timeout=min(self._sla_lock_timeout, rem_for_pid),
+                child_fingerprint=verified_fp,
+                lock_timeout=min(self._sla_lock_timeout, rem_after_fp),
             )
+        return verified_fp
 
     def _pending_release_ledger_key(self) -> str:
         try:
@@ -4316,6 +4518,123 @@ class MacTartVmDriver:
                 if lk == ledger_key
             }
 
+    @staticmethod
+    def _remaining_step_timeout(deadline: float | None, max_step_timeout: float) -> float | None:
+        """Return bounded remaining timeout ``<= max_step_timeout``, or None if deadline elapsed."""
+        if deadline is None:
+            return max_step_timeout
+        rem = deadline - time.monotonic()
+        if rem <= 0.0:
+            return None
+        return min(max_step_timeout, rem)
+
+    def _terminate_verified_child_pid(
+        self,
+        *,
+        child_pid: int | None,
+        child_fingerprint: Mapping[str, str] | None,
+        vm_name: str,
+        deadline: float | None,
+        max_step_timeout: float,
+    ) -> bool:
+        """Terminate ``child_pid`` across processes ONLY after positive fingerprint verification.
+
+        Never signals an unverified or reused PID:
+        - ``"dead"`` or ``"mismatch"`` (PID exited/reused): returns True without signaling.
+        - ``"inconclusive"`` (missing fingerprint or inspection error): returns False without
+          signaling.
+        - ``"match"``: sends SIGTERM (and SIGKILL only after re-verifying ``"match"``), polling
+          strictly within ``deadline``.
+        """
+        if child_pid is None:
+            return True
+        if child_pid == os.getpid():
+            return False
+        step_timeout = self._remaining_step_timeout(deadline, max_step_timeout)
+        if step_timeout is None:
+            return False
+        verdict = _verify_process_fingerprint(
+            child_pid,
+            child_fingerprint,
+            vm_name=vm_name,
+            timeout=min(2.0, step_timeout),
+        )
+        if verdict in ("dead", "mismatch"):
+            return True
+        if verdict != "match":
+            return False
+        try:
+            os.kill(child_pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            return False
+
+        term_deadline = time.monotonic() + min(2.0, step_timeout)
+        if deadline is not None:
+            term_deadline = min(term_deadline, deadline)
+        while True:
+            rem_probe = self._remaining_step_timeout(deadline, min(2.0, max_step_timeout))
+            if rem_probe is None:
+                return False
+            verdict = _verify_process_fingerprint(
+                child_pid,
+                child_fingerprint,
+                vm_name=vm_name,
+                timeout=rem_probe,
+            )
+            if verdict in ("dead", "mismatch"):
+                return True
+            if verdict != "match":
+                return False
+            rem_wait = term_deadline - time.monotonic()
+            if rem_wait <= 0.0:
+                break
+            time.sleep(min(self._poll_interval, rem_wait))
+
+        # Re-verify exact fingerprint immediately before SIGKILL (zero PID-reuse TOCTOU!).
+        kill_probe = self._remaining_step_timeout(deadline, min(2.0, max_step_timeout))
+        if kill_probe is None:
+            return False
+        verdict = _verify_process_fingerprint(
+            child_pid,
+            child_fingerprint,
+            vm_name=vm_name,
+            timeout=kill_probe,
+        )
+        if verdict in ("dead", "mismatch"):
+            return True
+        if verdict != "match":
+            return False
+        try:
+            os.kill(child_pid, signal.SIGKILL)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            return False
+
+        kill_deadline = time.monotonic() + min(2.0, kill_probe)
+        if deadline is not None:
+            kill_deadline = min(kill_deadline, deadline)
+        while True:
+            rem_probe = self._remaining_step_timeout(deadline, min(2.0, max_step_timeout))
+            if rem_probe is None:
+                return False
+            verdict = _verify_process_fingerprint(
+                child_pid,
+                child_fingerprint,
+                vm_name=vm_name,
+                timeout=rem_probe,
+            )
+            if verdict in ("dead", "mismatch"):
+                return True
+            if verdict != "match":
+                return False
+            rem_wait = kill_deadline - time.monotonic()
+            if rem_wait <= 0.0:
+                return False
+            time.sleep(min(self._poll_interval, rem_wait))
+
     def _execute_fenced_recovery_cleanup(
         self,
         *,
@@ -4326,58 +4645,102 @@ class MacTartVmDriver:
         prior_state: str,
         proc: subprocess.Popen[bytes] | None,
         child_pid: int | None,
-        timeout: float,
+        child_fingerprint: Mapping[str, str] | None,
+        deadline: float | None,
+        max_step_timeout: float,
     ) -> bool:
-        """Stop/reap a confirmed-owned failed boot under an already-held rollback fence."""
+        """Stop/reap a confirmed-owned failed boot under an already-held rollback fence.
+
+        - Recomputes remaining budget from ``deadline`` BEFORE EVERY command/wait step.
+        - Queries live ``tart list`` BEFORE ever calling ``tart stop`` so a VM that is currently
+          ``suspended`` or already stopped NEVER loses its saved session even if cached
+          ``prior_state == "stopped"``.
+        - For suspended/non-stopped VMs across processes (``proc is None``), terminates ONLY a
+          fingerprint-verified ``tart run ... <vm_name>`` child PID without calling ``tart stop``.
+        """
         try:
             self._verify_admitted_store_available(tart_home, store_fs_id)
         except _TartBootFailure:
             if proc is not None:
-                return self._terminate_spawned_proc(proc)
+                return self._terminate_spawned_proc(proc, deadline=deadline)
             return False
 
-        if prior_state != "stopped":
-            # Never call `tart stop` on a suspended (or unknown-state) VM, since `tart stop`
-            # discards saved sessions, and never signal an unverified PID from another process.
+        if not tart_bin:
+            return False
+
+        pre_timeout = self._remaining_step_timeout(deadline, max_step_timeout)
+        if pre_timeout is None:
+            return False
+        try:
+            pre_vms = self._list_local_vms(tart_bin, timeout=pre_timeout, tart_home=tart_home)
+        except (FabricError, OSError):
+            return False
+        live_vm = next((entry for entry in pre_vms if entry["name"] == vm_name), None)
+
+        # If VM is absent or already not running (stopped or suspended): NEVER invoke `tart stop`!
+        if live_vm is None or live_vm["running"] is False:
             if proc is not None:
-                proc_reaped = self._terminate_spawned_proc(proc)
+                return self._terminate_spawned_proc(proc, deadline=deadline)
+            return self._terminate_verified_child_pid(
+                child_pid=child_pid,
+                child_fingerprint=child_fingerprint,
+                vm_name=vm_name,
+                deadline=deadline,
+                max_step_timeout=max_step_timeout,
+            )
+
+        # VM is currently running. If prior_state was suspended/unknown OR live state reports
+        # suspended, NEVER call `tart stop` (discards saved state): terminate ONLY owned/verified
+        # child and re-confirm `Running: false`.
+        if prior_state != "stopped" or str(live_vm.get("state", "")).lower() == "suspended":
+            if proc is not None:
+                proc_reaped = self._terminate_spawned_proc(proc, deadline=deadline)
             else:
-                proc_reaped = child_pid is None or not _is_pid_alive(child_pid)
-            if not proc_reaped or not tart_bin:
+                proc_reaped = self._terminate_verified_child_pid(
+                    child_pid=child_pid,
+                    child_fingerprint=child_fingerprint,
+                    vm_name=vm_name,
+                    deadline=deadline,
+                    max_step_timeout=max_step_timeout,
+                )
+            if not proc_reaped:
+                return False
+            confirm_timeout = self._remaining_step_timeout(deadline, max_step_timeout)
+            if confirm_timeout is None:
                 return False
             try:
-                vms = self._list_local_vms(tart_bin, timeout=timeout, tart_home=tart_home)
+                vms = self._list_local_vms(tart_bin, timeout=confirm_timeout, tart_home=tart_home)
                 vm = next((entry for entry in vms if entry["name"] == vm_name), None)
                 return vm is None or vm["running"] is False
             except (FabricError, OSError):
                 return False
 
-        stop_ok = False
-        if tart_bin:
-            try:
-                stop_proc = self._run_tool(
-                    [tart_bin, "stop", vm_name],
-                    timeout=timeout,
-                    max_bytes=_MAX_TOOL_OUTPUT_BYTES,
-                    tart_home=tart_home,
-                )
-                stop_ok = stop_proc.returncode == 0
-            except (FabricError, OSError):
-                stop_ok = False
+        # Confirmed `prior_state == "stopped"` AND live `running is True` (not suspended):
+        stop_timeout = self._remaining_step_timeout(deadline, max_step_timeout)
+        if stop_timeout is None:
+            return False
+        with contextlib.suppress(FabricError, OSError):
+            self._run_tool(
+                [tart_bin, "stop", vm_name],
+                timeout=stop_timeout,
+                max_bytes=_MAX_TOOL_OUTPUT_BYTES,
+                tart_home=tart_home,
+            )
 
-        proc_reaped = self._terminate_spawned_proc(proc) if proc is not None else True
-        if proc is not None and stop_ok and proc_reaped:
-            return True
-        if not tart_bin:
+        proc_reaped = (
+            self._terminate_spawned_proc(proc, deadline=deadline) if proc is not None else True
+        )
+        if not proc_reaped:
+            return False
+        confirm_timeout = self._remaining_step_timeout(deadline, max_step_timeout)
+        if confirm_timeout is None:
             return False
         try:
-            vms = self._list_local_vms(tart_bin, timeout=timeout, tart_home=tart_home)
+            vms = self._list_local_vms(tart_bin, timeout=confirm_timeout, tart_home=tart_home)
             vm = next((entry for entry in vms if entry["name"] == vm_name), None)
-            if vm is None or vm["running"] is False:
-                return proc_reaped
+            return vm is None or vm["running"] is False
         except (FabricError, OSError):
-            pass
-        return False
+            return False
 
     def _recover_pending_failed_cleanups(
         self,
@@ -4413,6 +4776,7 @@ class MacTartVmDriver:
             self._discard_pending_failed_cleanup(stale_tok)
             in_proc.pop(stale_tok, None)
 
+        max_step_timeout = min(self._tart_timeout, _DEFAULT_STOP_CONFIRM_TIMEOUT)
         recovered_tokens: list[str] = []
         for res_key, entry in list(active_reservations.items()):
             tok = entry.get("token")
@@ -4430,7 +4794,7 @@ class MacTartVmDriver:
             if marker_presence is None:
                 # Transient error inspecting marker: defer without touching VM or discarding token.
                 continue
-            if deadline is not None and deadline - time.monotonic() <= 0.0:
+            if self._remaining_step_timeout(deadline, max_step_timeout) is None:
                 break
 
             cand_vm_name = str(tracked["vm_name"]) if tracked is not None else str(entry["vm_name"])
@@ -4474,18 +4838,16 @@ class MacTartVmDriver:
             if fence_fd is None:
                 continue
             try:
-                cleanup_budget = min(self._tart_timeout, _DEFAULT_STOP_CONFIRM_TIMEOUT)
-                if deadline is not None:
-                    rem = deadline - time.monotonic()
-                    if rem <= 0.0:
-                        break
-                    cleanup_budget = min(cleanup_budget, rem)
+                if self._remaining_step_timeout(deadline, max_step_timeout) is None:
+                    break
                 raw_cpid = entry.get("child_pid")
                 cand_child_pid = (
                     raw_cpid
                     if isinstance(raw_cpid, int) and not isinstance(raw_cpid, bool) and raw_cpid > 0
                     else None
                 )
+                raw_fp = entry.get("child_fingerprint")
+                cand_child_fp = raw_fp if isinstance(raw_fp, Mapping) else None
                 cleaned = self._execute_fenced_recovery_cleanup(
                     tart_bin=cand_tart_bin,
                     vm_name=cand_vm_name,
@@ -4494,7 +4856,9 @@ class MacTartVmDriver:
                     prior_state=cand_prior_state,
                     proc=cand_proc,
                     child_pid=cand_child_pid,
-                    timeout=cleanup_budget,
+                    child_fingerprint=cand_child_fp,
+                    deadline=deadline,
+                    max_step_timeout=max_step_timeout,
                 )
                 if cleaned:
                     active_reservations.pop(res_key, None)
@@ -4642,7 +5006,7 @@ class MacTartVmDriver:
             cleanup_attempted=False,
             cleanup_succeeded=None,
             preserve_saved_state=False,
-            published_live=True,
+            published_live=False,
             release_outcome="published",
         )
         result_data: dict[str, Any] = {
@@ -4662,7 +5026,7 @@ class MacTartVmDriver:
             "did_transition": True,
             "partial_boot": False,
             "preserve_saved_state": False,
-            "published_live": True,
+            "published_live": False,
             "release_outcome": "published",
             "suspendable": suspendable,
             "pid": proc.pid,
@@ -4758,7 +5122,9 @@ class MacTartVmDriver:
         admitted_tart_home: Path,
         admitted_store_fs_id: tuple[int, int] | None,
         prior_state: str = "stopped",
+        child_fingerprint: Mapping[str, str] | None = None,
         cleanup_ownership_unverified: bool = False,
+        cleanup_retry_eligible: bool = False,
         rollback_fence_holder: list[int] | None = None,
     ) -> None:
         """Interruption-safe finalization of our SLA reservation after failed/interrupted boot.
@@ -4766,19 +5132,16 @@ class MacTartVmDriver:
         - If ``tart run`` was never spawned OR cleanup positively succeeded: releases ONLY
           ``reservation_token`` for ``admitted_tart_home``.
         - If ``cleanup_ownership_unverified`` is True (transient ownership-read ``OSError``
-          during cleanup): re-attempts fenced cleanup ONCE if ledger I/O already recovered;
-          if ledger I/O is still failing, records a pending failed-cleanup entry (and marks
-          ``cleanup_retry_needed=True`` when writable) so the next boot or reconciliation
-          completes fenced cleanup once I/O returns.
-        - If ``tart run`` was spawned and cleanup failed or was interrupted (e.g. by a second
-          ``KeyboardInterrupt``):
-          - If child exit is confirmed (``proc.poll() is not None``) AND live inventory on
-            ``admitted_tart_home`` confirms the VM is not running, releases ONLY
-            ``reservation_token``.
-          - Otherwise retains the reservation marked ``cleanup_interrupted=True`` with
-            ``child_pid`` so no replacement can violate the 2-VM SLA while the child may still
-            be running, yet a long-lived caller recovers automatically as soon as ``child_pid``
-            exits.
+          or marker-inspection ``EIO`` during cleanup): re-attempts fenced cleanup ONCE if
+          ledger I/O already recovered; if still unable to finish, records a pending
+          failed-cleanup entry (and marks ``cleanup_retry_needed=True`` when writable) so the
+          next boot or reconciliation completes fenced cleanup once I/O returns.
+        - If ``cleanup_retry_eligible`` is True (e.g., ``KeyboardInterrupt`` interrupted real
+          fenced cleanup mid-``tart stop`` or ``tart stop`` transiently failed while owning
+          the token): schedules deferred fenced cleanup (``cleanup_retry_needed=True`` +
+          in-process tracking) without synchronously re-running ``tart stop`` on Ctrl-C.
+        - Otherwise retains the reservation marked ``cleanup_interrupted=True`` with
+          ``child_pid`` until ``child_pid`` exits.
         """
         if not spawned or cleanup_ok is True:
             self._discard_pending_failed_cleanup(reservation_token)
@@ -4851,6 +5214,17 @@ class MacTartVmDriver:
                 proc=proc,
                 tart_bin=tart_bin,
             )
+        elif cleanup_retry_eligible:
+            retry_needed = True
+            self._record_pending_failed_cleanup(
+                reservation_token,
+                vm_name=vm_name,
+                tart_home=admitted_tart_home,
+                store_fs_id=admitted_store_fs_id,
+                prior_state=prior_state,
+                proc=proc,
+                tart_bin=tart_bin,
+            )
 
         child_exited = proc is not None and proc.poll() is not None
         vm_confirmed_not_running = False
@@ -4894,6 +5268,7 @@ class MacTartVmDriver:
             tart_home=admitted_tart_home,
             store_fs_id=admitted_store_fs_id,
             child_pid=child_pid,
+            child_fingerprint=child_fingerprint,
             cleanup_interrupted=True,
             cleanup_retry_needed=True if retry_needed else None,
             rolling_back=False,
@@ -4913,11 +5288,22 @@ class MacTartVmDriver:
                     continue
             self._unreaped_procs = remaining
 
-    def _reconcile_stale_sla_reservations(self) -> None:
+    def _reconcile_stale_sla_reservations(
+        self,
+        *,
+        tart_bin: str | None = None,
+        deadline: float | None = None,
+    ) -> None:
         """Prune dead-PID, expired, pending handoff, or deferred failed-cleanup reservations."""
         if _lstat_presence(self._sla_ledger_path) is False:
             return
-        with self._sla_lock():
+        lock_timeout: float | None = None
+        if deadline is not None:
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                return
+            lock_timeout = min(self._sla_lock_timeout, rem)
+        with self._sla_lock(timeout=lock_timeout):
             now = time.time()
             active, known_stores, mutated = self._load_and_reconcile_sla_ledger(now=now)
             mutated = self._finish_pending_release_tokens(
@@ -4929,6 +5315,8 @@ class MacTartVmDriver:
                 active,
                 known_stores=known_stores,
                 mutated=mutated,
+                tart_bin=tart_bin,
+                deadline=deadline,
             )
             if mutated:
                 self._save_sla_ledger(active, known_stores=known_stores)
@@ -4968,7 +5356,12 @@ class MacTartVmDriver:
                     os.close(fd)
             raise
 
-    def _terminate_spawned_proc(self, proc: subprocess.Popen[bytes]) -> bool:
+    def _terminate_spawned_proc(
+        self,
+        proc: subprocess.Popen[bytes],
+        *,
+        deadline: float | None = None,
+    ) -> bool:
         """Terminate/kill a detached ``tart run`` process group and reap ``proc``."""
         if proc.poll() is not None:
             return True
@@ -4988,16 +5381,20 @@ class MacTartVmDriver:
                 os.killpg(pid, signal.SIGTERM)
         with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
             proc.terminate()
-        with contextlib.suppress(subprocess.TimeoutExpired):
-            proc.wait(timeout=2.0)
+        term_wait = self._remaining_step_timeout(deadline, 2.0)
+        if term_wait is not None:
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=term_wait)
         if proc.poll() is None:
             if can_signal_pg and isinstance(pid, int):
                 with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
                     os.killpg(pid, signal.SIGKILL)
             with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
                 proc.kill()
-            with contextlib.suppress(subprocess.TimeoutExpired, OSError):
-                proc.wait(timeout=2.0)
+            kill_wait = self._remaining_step_timeout(deadline, 2.0)
+            if kill_wait is not None:
+                with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                    proc.wait(timeout=kill_wait)
         return proc.poll() is not None
 
     def _cleanup_failed_boot(
@@ -5016,6 +5413,7 @@ class MacTartVmDriver:
         boot_op_id: str | None = None,
         stop_veto_out: list[bool] | None = None,
         ownership_read_failed_out: list[bool] | None = None,
+        cleanup_retry_eligible_out: list[bool] | None = None,
     ) -> bool:
         """Clean up a failed/interrupted boot with kernel-fenced ownership verification.
 
@@ -5029,17 +5427,16 @@ class MacTartVmDriver:
           ``rolling_back=True`` in ``tart-sla.json``), so an unbounded host sleep or stall
           between confirmation and ``proc.terminate()`` can NEVER let a sibling boot adopt
           the VM as ``already_running`` while rollback is still pending.
-        - The caller persists a tentative fail-safe stop veto (``published_live=True``) on
-          ``boot_op_id`` BEFORE invoking cleanup; this method clears ``published_live=False``
-          on ``boot_op_id`` ONLY AFTER BOTH reservation ownership/rollback fence AND
-          ``_verify_admitted_store_available`` succeed (so an interrupt at ANY earlier point
-          leaves topology safely vetoed from calling name-based ``stop_device()``).
+        - NEVER clears ``published_live=True`` on ``boot_op_id`` while fenced cleanup is
+          unfinished: because ``finally:`` releases the per-VM rollback fence before returning
+          control to callers, an interrupted or failed cleanup must NEVER authorize an external
+          unfenced ``stop_device(vm_name)`` call by topology/verify. Unfinished fenced cleanup
+          is retried ONLY through token-verified, rollback-fenced recovery.
         - Whenever ownership of the reservation cannot be proven (lost/expired token, durable
-          handoff marker present, fence contention, missing store path, or ledger inspection
-          error), keeps ``published_live=True`` via ``stop_veto_out`` and ``boot_op_id``. If
-          another boot holds a distinct replacement startup reservation, ONLY our own stale
-          child handle is terminated; if NO reservation exists or ownership is unverified, a
-          live child is NOT terminated.
+          handoff marker present, fence contention, missing store path, or ledger/marker
+          inspection error), keeps ``published_live=True`` via ``stop_veto_out`` and
+          ``boot_op_id``. Distinguishes transient marker/ledger inspection errors
+          (``ownership_read_failed_out``) from confirmed handoff markers or lost ownership.
         - When ``prior_state == "suspended"``, NEVER invoke name-based ``tart stop`` even
           if Tart briefly reported ``Running: true`` after taking the VM lock (Tart 2.24.0
           acquires the lock before saved-state restoration completes, and ``tart stop``
@@ -5056,10 +5453,14 @@ class MacTartVmDriver:
             if boot_op_id is not None:
                 self._update_boot_transition(boot_op_id, published_live=True)
 
+        def _mark_retry_eligible() -> None:
+            if cleanup_retry_eligible_out is not None and not cleanup_retry_eligible_out:
+                cleanup_retry_eligible_out.append(True)
+
         pinned_tart_home: Path | None = tart_home
         pinned_fs_id: tuple[int, int] | None = store_fs_id
         owns_reservation = ownership_confirmed and pinned_tart_home is not None
-        store_verified = False
+        ownership_positively_lost = False
         has_replacement_reservation = False
         local_fence_fd: int | None = None
         try:
@@ -5088,7 +5489,17 @@ class MacTartVmDriver:
                             marker_present = (
                                 _lstat_presence(marker_path) if marker_path is not None else False
                             )
-                            if marker_present is False:
+                            if marker_present is None:
+                                # Transient error inspecting marker: keep stop veto AND schedule
+                                # fenced cleanup retry once marker inspection recovers!
+                                if (
+                                    ownership_read_failed_out is not None
+                                    and not ownership_read_failed_out
+                                ):
+                                    ownership_read_failed_out.append(True)
+                            elif marker_present is True:
+                                ownership_positively_lost = True
+                            else:
                                 acquired_fd = self._try_acquire_vm_rollback_fence(
                                     pinned_tart_home,
                                     vm_name,
@@ -5114,7 +5525,14 @@ class MacTartVmDriver:
                                         local_fence_fd = acquired_fd
                                     acquired_fd = None
                                     owns_reservation = True
+                                else:
+                                    # Rollback fence is currently contended while our exact token
+                                    # is still active without a handoff marker: schedule deferred
+                                    # fenced recovery in case the fence holder exits without
+                                    # retiring our token.
+                                    _mark_retry_eligible()
                         else:
+                            ownership_positively_lost = True
                             has_replacement_reservation = (
                                 self._find_sla_reservation_key(
                                     active_reservations,
@@ -5149,17 +5567,11 @@ class MacTartVmDriver:
             try:
                 self._verify_admitted_store_available(pinned_tart_home, pinned_fs_id)
             except _TartBootFailure:
+                ownership_positively_lost = True
                 _mark_stop_veto()
                 if proc is not None:
                     return self._terminate_spawned_proc(proc)
                 return False
-
-            # BOTH reservation ownership/rollback fence AND admitted store identity are now
-            # positively confirmed: clear the tentative fail-safe stop veto on `boot_op_id`
-            # (leaving `preserve_saved_state=True` intact for suspended resumes!).
-            store_verified = True
-            if boot_op_id is not None:
-                self._update_boot_transition(boot_op_id, published_live=False)
 
             if prior_state == "suspended":
                 # Preserve saved session on failed resume: terminate and reap ONLY our owned
@@ -5178,7 +5590,10 @@ class MacTartVmDriver:
                     confirmed_not_running = vm is None or vm["running"] is False
                 except (FabricError, OSError):
                     confirmed_not_running = False
-                return proc_reaped and confirmed_not_running
+                if proc_reaped and confirmed_not_running:
+                    return True
+                _mark_retry_eligible()
+                return False
 
             stop_ok = False
             try:
@@ -5205,14 +5620,19 @@ class MacTartVmDriver:
                     tart_home=pinned_tart_home,
                 )
                 vm = next((entry for entry in vms if entry["name"] == vm_name), None)
-                if vm is None or vm["running"] is False:
-                    return proc_reaped
+                if (vm is None or vm["running"] is False) and proc_reaped:
+                    return True
             except (FabricError, OSError):
                 pass
+            _mark_retry_eligible()
             return False
         except BaseException:
-            if not (owns_reservation and store_verified):
-                _mark_stop_veto()
+            # Always preserve stop veto when fenced cleanup is interrupted (the rollback fence
+            # will be dropped by `finally:` before control returns to callers!), and schedule
+            # token-verified fenced recovery unless ownership was positively confirmed lost.
+            _mark_stop_veto()
+            if not ownership_positively_lost:
+                _mark_retry_eligible()
             raise
         finally:
             if local_fence_fd is not None:
@@ -5237,13 +5657,15 @@ class MacTartVmDriver:
         preserve_saved_state: bool,
         published_live: bool,
         release_outcome: _ReleaseOutcome | None,
+        cleanup_retry_eligible_out: list[bool] | None = None,
     ) -> tuple[bool, bool, bool | None, bool, bool]:
-        """Record fail-safe veto, run fenced cleanup, and propagate confirmed veto/read-error."""
+        """Record fail-safe veto, run fenced cleanup, and preserve veto if cleanup unfinished."""
         do_cleanup = spawned and not published_live
         partial_boot = do_cleanup or (spawned and proc is not None and proc.poll() is not None)
         # Fail-safe stop veto BEFORE invoking `_cleanup_failed_boot`: `published_live=True`
-        # stays persisted on `boot_op_id` until `_cleanup_failed_boot` positively proves BOTH
-        # reservation ownership/rollback fence AND admitted store identity!
+        # stays persisted on `boot_op_id` throughout cleanup so ANY unfinished or interrupted
+        # cleanup (whose rollback fence will be dropped by `finally:`) NEVER authorizes an
+        # external unfenced `stop_device(vm_name)` call!
         self._update_boot_transition(
             boot_op_id,
             prior_state=prior_state,
@@ -5274,8 +5696,9 @@ class MacTartVmDriver:
                 boot_op_id=boot_op_id,
                 stop_veto_out=cleanup_stop_veto,
                 ownership_read_failed_out=cleanup_read_failed,
+                cleanup_retry_eligible_out=cleanup_retry_eligible_out,
             )
-            if cleanup_stop_veto:
+            if cleanup_stop_veto or cleanup_ok is not True:
                 published_live = True
                 if not cleanup_ok and proc is not None and proc.poll() is None:
                     partial_boot = False
@@ -6987,19 +7410,40 @@ class MacTartVmDriver:
                         self._save_sla_ledger(active_reservations, known_stores=known_stores)
                     dup_entry = active_reservations[dup_res_key]
                     owner_pid = dup_entry["pid"]
+                    dup_child_pid = dup_entry.get("child_pid")
                     dup_suffix = (
-                        f" (cleanup interrupted, child_pid={dup_entry.get('child_pid')})"
+                        f" (cleanup interrupted, child_pid={dup_child_pid})"
                         if dup_entry.get("cleanup_interrupted")
                         else ""
                     )
+                    if dup_entry.get("cleanup_interrupted") and (
+                        dup_entry.get("prior_state") == "suspended"
+                        or (
+                            dup_entry.get("cleanup_retry_needed")
+                            and dup_entry.get("prior_state") != "stopped"
+                        )
+                    ):
+                        pid_desc = (
+                            f"child PID {dup_child_pid}"
+                            if dup_child_pid is not None
+                            else f"owner PID {owner_pid}"
+                        )
+                        dup_hint = (
+                            f"Saved suspended session detected: inspect {pid_desc} "
+                            "(e.g. 'ps -o pid,lstart,args -p <pid>') and terminate ONLY the "
+                            "stalled 'tart run' process (avoid 'tart stop', which discards "
+                            "the saved suspended session) before retrying."
+                        )
+                    else:
+                        dup_hint = (
+                            "Wait for the in-flight startup to finish or stop the VM "
+                            "before retrying."
+                        )
                     raise FabricError(
                         f"Tart VM {clean_name!r} already has an active startup reservation "
                         f"(pid={owner_pid}){dup_suffix}; concurrent boot of the same VM is not "
                         "permitted",
-                        hint=(
-                            "Wait for the in-flight startup to finish or stop the VM "
-                            "before retrying."
-                        ),
+                        hint=dup_hint,
                     )
 
                 if existing["running"] is True:
@@ -7185,6 +7629,7 @@ class MacTartVmDriver:
         run_argv.append(clean_name)
 
         proc: subprocess.Popen[bytes] | None = None
+        boot_child_fingerprint: dict[str, str] | None = None
         spawned = False
         running_confirmed = False
         release_attempted = False
@@ -7193,6 +7638,7 @@ class MacTartVmDriver:
         log_path: Path | None = None
         cleanup_ok: bool | None = None
         cleanup_ownership_unverified = False
+        cleanup_retry_eligible: list[bool] = []
         rollback_fence: list[int] = []
 
         try:
@@ -7227,7 +7673,7 @@ class MacTartVmDriver:
 
                 # Best-effort record detached `tart run` child PID on our reservation so a
                 # crashed Simbox owner cannot drop the reservation while its child is alive.
-                self._record_boot_child_pid(
+                boot_child_fingerprint = self._record_boot_child_pid(
                     vm_name=clean_name,
                     proc=proc,
                     reservation_held=reservation_held,
@@ -7442,6 +7888,7 @@ class MacTartVmDriver:
                     preserve_saved_state=preserve_saved_state,
                     published_live=published_live,
                     release_outcome=release_outcome,
+                    cleanup_retry_eligible_out=cleanup_retry_eligible,
                 )
                 return self._build_boot_failure_result(
                     boot_op_id=boot_op_id,
@@ -7502,6 +7949,7 @@ class MacTartVmDriver:
                     preserve_saved_state=preserve_saved_state,
                     published_live=published_live,
                     release_outcome=release_outcome,
+                    cleanup_retry_eligible_out=cleanup_retry_eligible,
                 )
                 self._update_boot_transition(
                     boot_op_id,
@@ -7531,7 +7979,9 @@ class MacTartVmDriver:
                             admitted_tart_home=admitted_tart_home,
                             admitted_store_fs_id=admitted_store_fs_id,
                             prior_state=prior_state,
+                            child_fingerprint=boot_child_fingerprint,
                             cleanup_ownership_unverified=cleanup_ownership_unverified,
+                            cleanup_retry_eligible=bool(cleanup_retry_eligible),
                             rollback_fence_holder=rollback_fence,
                         )
                         reservation_held = False
@@ -7689,21 +8139,103 @@ class MacTartVmDriver:
                 last_running = bool(matched["running"])
                 if last_running is False and last_state.lower() == "suspended":
                     with contextlib.suppress(FabricError, OSError):
-                        self._reconcile_stale_sla_reservations()
+                        self._reconcile_stale_sla_reservations(
+                            tart_bin=tart_bin,
+                            deadline=deadline,
+                        )
+                    # Re-verify live state AFTER reconciliation so `suspend_device()` NEVER
+                    # falsely reports `ok=True, state="suspended"` if reconciliation (or any
+                    # concurrent action) changed the VM's state away from `suspended`!
+                    rem_post = deadline - time.monotonic()
+                    if rem_post <= 0.0:
+                        return DriverActionResult(
+                            ok=False,
+                            backend=self.backend,
+                            node_id=self._node_id,
+                            action="suspend-device",
+                            device=clean_name,
+                            detail=(
+                                f"Timed out after {clean_timeout:g}s re-confirming suspended "
+                                f"state for Tart VM {clean_name!r} after SLA reconciliation"
+                            ),
+                            duration_ms=self._duration_ms(started),
+                            data={
+                                "device_id": clean_name,
+                                "prior_state": prior_state,
+                                "state": "unknown",
+                                "running": False,
+                                "timed_out": True,
+                                "lifecycle_transition": "unknown",
+                            },
+                        )
+                    try:
+                        post_vms = self._list_local_vms(
+                            tart_bin,
+                            timeout=min(self._tart_timeout, rem_post),
+                            tart_home=pinned_tart_home,
+                        )
+                    except (FabricError, OSError) as exc:
+                        return DriverActionResult(
+                            ok=False,
+                            backend=self.backend,
+                            node_id=self._node_id,
+                            action="suspend-device",
+                            device=clean_name,
+                            detail=(
+                                f"Failed to re-confirm suspended state for Tart VM "
+                                f"{clean_name!r} after SLA reconciliation: "
+                                f"{sanitize_detail(str(exc))}"
+                            ),
+                            duration_ms=self._duration_ms(started),
+                            data={
+                                "device_id": clean_name,
+                                "prior_state": prior_state,
+                                "state": "unknown",
+                                "running": False,
+                                "lifecycle_transition": "unknown",
+                            },
+                        )
+                    post_matched = next((vm for vm in post_vms if vm["name"] == clean_name), None)
+                    post_state = (
+                        str(post_matched["state"]) if post_matched is not None else "absent"
+                    )
+                    post_running = (
+                        bool(post_matched["running"]) if post_matched is not None else False
+                    )
+                    if post_running is False and post_state.lower() == "suspended":
+                        return DriverActionResult(
+                            ok=True,
+                            backend=self.backend,
+                            node_id=self._node_id,
+                            action="suspend-device",
+                            device=clean_name,
+                            detail=f"Suspended Tart VM {clean_name!r}",
+                            duration_ms=self._duration_ms(started),
+                            data={
+                                "device_id": clean_name,
+                                "prior_state": prior_state,
+                                "state": "suspended",
+                                "running": False,
+                                "lifecycle_transition": "suspended",
+                            },
+                        )
                     return DriverActionResult(
-                        ok=True,
+                        ok=False,
                         backend=self.backend,
                         node_id=self._node_id,
                         action="suspend-device",
                         device=clean_name,
-                        detail=f"Suspended Tart VM {clean_name!r}",
+                        detail=(
+                            f"Tart VM {clean_name!r} did not remain suspended after SLA "
+                            f"reconciliation (state={post_state!r}, running={post_running!r})"
+                        ),
                         duration_ms=self._duration_ms(started),
                         data={
                             "device_id": clean_name,
                             "prior_state": prior_state,
-                            "state": "suspended",
-                            "running": False,
-                            "lifecycle_transition": "suspended",
+                            "state": post_state,
+                            "running": post_running,
+                            "lifecycle_transition": "unknown",
                         },
                     )
             rem_after = deadline - time.monotonic()
@@ -7772,8 +8304,9 @@ class MacTartVmDriver:
         )
         existing = next((vm for vm in vms if vm["name"] == clean_name), None)
         if existing is None:
+            reconcile_dl = time.monotonic() + min(self._tart_timeout, _DEFAULT_STOP_CONFIRM_TIMEOUT)
             with contextlib.suppress(FabricError, OSError):
-                self._reconcile_stale_sla_reservations()
+                self._reconcile_stale_sla_reservations(tart_bin=tart_bin, deadline=reconcile_dl)
             return DriverActionResult(
                 ok=False,
                 backend=self.backend,
@@ -7793,8 +8326,9 @@ class MacTartVmDriver:
 
         prior_state = str(existing["state"])
         if existing["running"] is False and prior_state == "stopped":
+            reconcile_dl = time.monotonic() + min(self._tart_timeout, _DEFAULT_STOP_CONFIRM_TIMEOUT)
             with contextlib.suppress(FabricError, OSError):
-                self._reconcile_stale_sla_reservations()
+                self._reconcile_stale_sla_reservations(tart_bin=tart_bin, deadline=reconcile_dl)
             return DriverActionResult(
                 ok=True,
                 backend=self.backend,
@@ -7902,8 +8436,9 @@ class MacTartVmDriver:
             )
 
         # Prune only dead/expired entries; NEVER remove another live boot's active SLA token.
+        reconcile_dl = time.monotonic() + min(self._tart_timeout, _DEFAULT_STOP_CONFIRM_TIMEOUT)
         with contextlib.suppress(FabricError, OSError):
-            self._reconcile_stale_sla_reservations()
+            self._reconcile_stale_sla_reservations(tart_bin=tart_bin, deadline=reconcile_dl)
         cleared_suspended = prior_state == "suspended" and post_state.lower() != "suspended"
         stop_detail = (
             f"Stopped Tart VM {clean_name!r} and cleared suspended state"
