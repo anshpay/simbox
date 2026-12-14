@@ -16052,3 +16052,170 @@ class TestWarmPoolRound27Regressions:
         assert [c for c in race_drv.calls if c[0] == "stop_device"] == []
         remaining = list_simlock_leases(paths_race)
         assert len(remaining) == 1 and remaining[0].owner == "foreign-direct"
+
+    def test_round39_android_uuid_avd_isolated_and_explicit_uuid_ignores_sibling_candidate(
+        self, tmp_path: Path
+    ) -> None:
+        """CR R39 #3 & #4:
+        1. An Android AVD with a UUID-shaped name MUST NOT collide with a mac-native simulator
+           holding the same UUID string (in either direction).
+        2. An explicit request for UUID A matching a mac-native display-name row with stored
+           candidates (A, B) MUST NOT be blocked when linux-x86sim holds a lease on B (across
+           acquire, warm with lease_owner, and cool), while unresolved display-name requests
+           still fail closed against B.
+        """
+        # 1. Android AVD with UUID-shaped name vs mac-native simulator UUID (both directions).
+        uuid_shared = "77777777-aaaa-4bbb-8ccc-777777777777"
+        paths_and = SimboxPaths(home=tmp_path / "r39-android-uuid-avd")
+        mac_drv = _FakeDriver(
+            BackendKind.MAC_NATIVE,
+            provenance=HardwareProvenance.APPLE_HARDWARE,
+            devices={uuid_shared: {"name": "sim-7", "udid": uuid_shared, "state": "Booted"}},
+        )
+        and_drv = _FakeDriver(
+            BackendKind.ANDROID,
+            provenance=HardwareProvenance.ANDROID_HOST,
+        )
+        mac_acq = acquire_warm_slot(
+            paths_and,
+            device_name=uuid_shared,
+            backend=BackendKind.MAC_NATIVE,
+            owner="mac-owner",
+            driver=mac_drv,
+        )
+        assert mac_acq.ok is True and mac_acq.slot is not None
+        # Android acquire for an AVD named `uuid_shared` MUST NOT be blocked by mac-native!
+        and_acq = acquire_warm_slot(
+            paths_and,
+            device_name=uuid_shared,
+            backend=BackendKind.ANDROID,
+            owner="android-owner",
+            driver=and_drv,
+        )
+        assert and_acq.ok is True and and_acq.slot is not None
+        # Releasing mac-native lease and cooling mac-native MUST NOT be blocked by Android lease!
+        assert release_warm_slot(
+            paths_and,
+            device_name=uuid_shared,
+            backend=BackendKind.MAC_NATIVE,
+            owner="mac-owner",
+            lease_id=mac_acq.slot.lease_id,
+        ).ok
+        mac_cool = cool_pool_device(
+            paths_and,
+            device_name=uuid_shared,
+            backend=BackendKind.MAC_NATIVE,
+            driver=mac_drv,
+            allow_stop=True,
+        )
+        assert mac_cool.ok is True
+
+        # 2. Explicit UUID A with stored (A, B) candidates on mac-native while x86sim leases B.
+        uuid_a = "88888888-aaaa-4bbb-8ccc-888888888888"
+        uuid_b = "99999999-aaaa-4bbb-8ccc-999999999999"
+        for op in ("acquire", "warm", "cool"):
+            paths_cand = SimboxPaths(home=tmp_path / f"r39-cand-{op}")
+            now_iso = utc_now_iso()
+            sf = warm_pool_state_path(paths_cand)
+            sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            sf.write_text(
+                json.dumps(
+                    WarmPoolSnapshot(
+                        slots=(
+                            WarmPoolSlot(
+                                slot_id=canonical_slot_id(BackendKind.MAC_NATIVE, "phone"),
+                                device_name="phone",
+                                backend=BackendKind.MAC_NATIVE,
+                                state="warm",
+                                aliases=("phone", uuid_a, uuid_b),
+                                identity_unresolved=True,
+                                updated_at=now_iso,
+                            ),
+                            WarmPoolSlot(
+                                slot_id=canonical_slot_id(BackendKind.LINUX_X86SIM, uuid_b),
+                                device_name=uuid_b,
+                                backend=BackendKind.LINUX_X86SIM,
+                                state="leased",
+                                aliases=(uuid_b,),
+                                lease_owner="x86-holder",
+                                lease_id="wpl-x86-b",
+                                lease_expires_at=(
+                                    datetime.now(UTC) + timedelta(minutes=10)
+                                ).isoformat(),
+                                updated_at=now_iso,
+                            ),
+                        ),
+                        updated_at=now_iso,
+                    ).to_dict()
+                ),
+                encoding="utf-8",
+            )
+            os.chmod(sf, 0o600)
+            cand_drv = _FakeDriver(
+                BackendKind.MAC_NATIVE,
+                provenance=HardwareProvenance.APPLE_HARDWARE,
+                devices={
+                    uuid_b: {"name": "phone", "udid": uuid_b, "state": "Booted"},
+                    uuid_a: {"name": "phone", "udid": uuid_a, "state": "Booted"},
+                },
+            )
+            # Unresolved "phone" MUST still fail closed because B is leased on x86sim!
+            if op == "acquire":
+                ambig = acquire_warm_slot(
+                    paths_cand,
+                    device_name="phone",
+                    backend=BackendKind.MAC_NATIVE,
+                    owner="owner-two",
+                    driver=cand_drv,
+                )
+            elif op == "warm":
+                ambig = warm_pool_device(
+                    paths_cand,
+                    device_name="phone",
+                    backend=BackendKind.MAC_NATIVE,
+                    lease_owner="owner-two",
+                    lease_ttl_seconds=300,
+                    driver=cand_drv,
+                )
+            else:
+                ambig = cool_pool_device(
+                    paths_cand,
+                    device_name="phone",
+                    backend=BackendKind.MAC_NATIVE,
+                    driver=cand_drv,
+                    allow_stop=True,
+                )
+            assert ambig.ok is False
+
+            # Explicit UUID A MUST succeed (not blocked by x86sim lease on B)!
+            if op == "acquire":
+                explicit = acquire_warm_slot(
+                    paths_cand,
+                    device_name=uuid_a,
+                    backend=BackendKind.MAC_NATIVE,
+                    owner="owner-two",
+                    driver=cand_drv,
+                )
+                assert explicit.ok is True and explicit.slot is not None
+                assert explicit.slot.canonical_uuid() == uuid_a
+            elif op == "warm":
+                explicit = warm_pool_device(
+                    paths_cand,
+                    device_name=uuid_a,
+                    backend=BackendKind.MAC_NATIVE,
+                    lease_owner="owner-two",
+                    lease_ttl_seconds=300,
+                    driver=cand_drv,
+                )
+                assert explicit.ok is True and explicit.slot is not None
+                assert explicit.slot.canonical_uuid() == uuid_a
+            else:
+                explicit = cool_pool_device(
+                    paths_cand,
+                    device_name=uuid_a,
+                    backend=BackendKind.MAC_NATIVE,
+                    driver=cand_drv,
+                    allow_stop=True,
+                )
+                assert explicit.ok is True
+                assert [c[1][0] for c in cand_drv.calls if c[0] == "stop_device"] == [uuid_a]

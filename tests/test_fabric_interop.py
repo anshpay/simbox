@@ -5472,13 +5472,15 @@ def test_simlock_round36_hardlink_retirement_strict_dirsync_and_release_order(
                 acquire_simlock_lease(
                     paths_ci, "pixel9", owner="reclaim-owner", ttl_seconds=60, prefer_builtin=True
                 )
+            # CR R39 #5: Release the barrier while the case-insensitive lookup simulation is STILL
+            # active so the retry proves it reclaims the expired `Pixel9` record once unlocked!
+            ci_barrier.release()
+            reclaimed_ok = acquire_simlock_lease(
+                paths_ci, "pixel9", owner="reclaim-owner", ttl_seconds=60, prefer_builtin=True
+            )
+            assert reclaimed_ok.active is True and reclaimed_ok.owner == "reclaim-owner"
     finally:
         ci_barrier.release()
-    # After barrier release, lowercase `pixel9` is allowed!
-    reclaimed_ok = acquire_simlock_lease(
-        paths_ci, "pixel9", owner="reclaim-owner", ttl_seconds=60, prefer_builtin=True
-    )
-    assert reclaimed_ok.active is True and reclaimed_ok.owner == "reclaim-owner"
 
     # 8. CR R38 #2: Retry after an earlier alternate-unlink + dir-sync failure MUST still sync
     #    `leases_dir` before renaming the replacement lease into place!
@@ -5649,6 +5651,7 @@ def test_simlock_round36_hardlink_retirement_strict_dirsync_and_release_order(
                 prefer_builtin=True,
             )
         assert rel_f["released"] is True
+        assert rel_f.get("cooling_barrier_overridden") is True
         fb_unrel.unlink(missing_ok=True)
         assert interop_mod.is_simlock_cooling_barrier_held(paths_fb, fb_uuid) is False
         takeover = acquire_simlock_lease(
@@ -5657,3 +5660,204 @@ def test_simlock_round36_hardlink_retirement_strict_dirsync_and_release_order(
         assert takeover.active is True and takeover.owner == "racer-after-force"
     finally:
         fb_b2.release()
+
+    # 10. CR R39 #1: Forced release (both normal and verified-fallback) MUST raise a clear
+    #     FabricError reporting lease release + barrier override failure if writing the override
+    #     marker fails, while keeping the barrier blocking acquisition!
+    clock[0] = datetime(2026, 6, 1, 22, 0, 0, tzinfo=UTC)
+    paths_ov = SimboxPaths(home=tmp_path / "r39-force-override-fail")
+    ov_uuid = "66666666-aaaa-4bbb-8ccc-666666666666"
+    ov_g = acquire_simlock_lease(
+        paths_ov,
+        ov_uuid,
+        owner="simbox-cool-ov",
+        ttl_seconds=300,
+        reentrant=True,
+        process_scoped=True,
+        prefer_builtin=True,
+    )
+    ov_b = interop_mod.acquire_simlock_cooling_barrier(
+        paths_ov,
+        (ov_uuid,),
+        op_id="wpop-ov",
+        lease_ids={ov_uuid: ov_g.lease_id},
+        expected_owner="simbox-cool-ov",
+    )
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                interop_mod,
+                "_write_cooling_barrier_broken_locked",
+                lambda d, lid: (_ for _ in ()).throw(OSError(errno.EIO, "marker write eio")),
+            )
+            with pytest.raises(
+                FabricError,
+                match=r"Released simlock lease.*failed to override active cooling barrier",
+            ):
+                release_simlock_lease(
+                    paths_ov,
+                    ov_uuid,
+                    lease_id=ov_g.lease_id,
+                    owner="simbox-cool-ov",
+                    force=True,
+                    prefer_builtin=True,
+                )
+        # Lease was released, but barrier STILL blocks acquisition!
+        assert list_simlock_leases(paths_ov) == ()
+        assert interop_mod.is_simlock_cooling_barrier_held(paths_ov, ov_uuid) is True
+        with pytest.raises(FabricError, match="in-flight cooling stop"):
+            acquire_simlock_lease(
+                paths_ov, ov_uuid, owner="blocked-racer", ttl_seconds=60, prefer_builtin=True
+            )
+    finally:
+        ov_b.release()
+
+    # (10b) Post-creation `os.fsync` EIO on the force-override marker MUST roll back the newly
+    #       created marker so the barrier remains active (confirmed), AND persistent dir-sync EIO
+    #       during rollback MUST report an indeterminate override outcome!
+    ov2_uuid = "66666666-bbbb-4bbb-8ccc-666666666666"
+    ov2_g = acquire_simlock_lease(
+        paths_ov,
+        ov2_uuid,
+        owner="simbox-cool-ov2",
+        ttl_seconds=300,
+        reentrant=True,
+        process_scoped=True,
+        prefer_builtin=True,
+    )
+    ov2_marker = interop_mod._cooling_barrier_broken_path(
+        paths_ov.home / "interop" / "leases", ov2_g.lease_id
+    )
+    real_os_fsync = interop_mod.os.fsync
+
+    def _fail_marker_fsync(fd: int) -> None:
+        if ov2_marker.exists() and os.path.samestat(ov2_marker.stat(), os.fstat(fd)):
+            raise OSError(errno.EIO, "sync marker eio")
+        real_os_fsync(fd)
+
+    ov2_b = interop_mod.acquire_simlock_cooling_barrier(
+        paths_ov,
+        (ov2_uuid,),
+        op_id="wpop-ov2",
+        lease_ids={ov2_uuid: ov2_g.lease_id},
+        expected_owner="simbox-cool-ov2",
+    )
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(interop_mod.os, "fsync", _fail_marker_fsync)
+            with pytest.raises(
+                FabricError,
+                match=r"Released simlock lease.*failed to override active cooling barrier",
+            ):
+                release_simlock_lease(
+                    paths_ov,
+                    ov2_uuid,
+                    lease_id=ov2_g.lease_id,
+                    owner="simbox-cool-ov2",
+                    force=True,
+                    prefer_builtin=True,
+                )
+        assert not ov2_marker.exists()
+        assert interop_mod.is_simlock_cooling_barrier_held(paths_ov, ov2_uuid) is True
+        with pytest.raises(FabricError, match="in-flight cooling stop"):
+            acquire_simlock_lease(
+                paths_ov,
+                ov2_uuid,
+                owner="blocked-after-fsync-eio",
+                ttl_seconds=60,
+                prefer_builtin=True,
+            )
+    finally:
+        ov2_b.release()
+
+    # (10c) Persistent dir-sync EIO during marker create + rollback reports indeterminate outcome!
+    ov3_uuid = "66666666-cccc-4bbb-8ccc-666666666666"
+    ov3_g = acquire_simlock_lease(
+        paths_ov,
+        ov3_uuid,
+        owner="simbox-cool-ov3",
+        ttl_seconds=300,
+        reentrant=True,
+        process_scoped=True,
+        prefer_builtin=True,
+    )
+    ov3_marker = interop_mod._cooling_barrier_broken_path(
+        paths_ov.home / "interop" / "leases", ov3_g.lease_id
+    )
+    ov3_b = interop_mod.acquire_simlock_cooling_barrier(
+        paths_ov,
+        (ov3_uuid,),
+        op_id="wpop-ov3",
+        lease_ids={ov3_uuid: ov3_g.lease_id},
+        expected_owner="simbox-cool-ov3",
+    )
+    try:
+        real_strict = interop_mod._fsync_dir_strict
+        fail_after_first = [0]
+
+        def _fail_marker_dir_sync(directory: Path) -> None:
+            fail_after_first[0] += 1
+            if fail_after_first[0] >= 2:
+                raise OSError(errno.EIO, "persistent marker dir sync eio")
+            real_strict(directory)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(interop_mod, "_fsync_dir_strict", _fail_marker_dir_sync)
+            with pytest.raises(
+                FabricError,
+                match=r"Released simlock lease.*cooling barrier override outcome is indeterminate",
+            ):
+                release_simlock_lease(
+                    paths_ov,
+                    ov3_uuid,
+                    lease_id=ov3_g.lease_id,
+                    owner="simbox-cool-ov3",
+                    force=True,
+                    prefer_builtin=True,
+                )
+        assert not ov3_marker.exists()
+        assert interop_mod.is_simlock_cooling_barrier_held(paths_ov, ov3_uuid) is True
+    finally:
+        ov3_b.release()
+
+    # 11. CR R39 #2: Built-in TTL starts AFTER retirement + strict dir sync, and a lease that
+    #     expires during write/cleanup is never returned as active!
+    clock[0] = datetime(2026, 6, 1, 22, 0, 0, tzinfo=UTC)
+    paths_ttl = SimboxPaths(home=tmp_path / "r39-builtin-ttl-pub")
+    ttl_res = "emulator-5572"
+    # (11a) Slow pre-publish `_fsync_dir_strict` advancing clock by 6s on a 5s TTL MUST still grant
+    #       a full 5s lease starting AFTER the sync completes!
+    real_fsync_strict_ttl = interop_mod._fsync_dir_strict
+    advanced_sync = [False]
+
+    def _slow_prepublish_sync(directory: Path) -> None:
+        real_fsync_strict_ttl(directory)
+        if not advanced_sync[0]:
+            advanced_sync[0] = True
+            clock[0] = clock[0] + timedelta(seconds=6)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(interop_mod, "_fsync_dir_strict", _slow_prepublish_sync)
+        ttl_ok = acquire_simlock_lease(
+            paths_ttl, ttl_res, owner="ttl-owner", ttl_seconds=5, prefer_builtin=True
+        )
+    assert advanced_sync[0] is True
+    assert ttl_ok.active is True
+    assert [le.lease_id for le in list_simlock_leases(paths_ttl)] == [ttl_ok.lease_id]
+    release_simlock_lease(
+        paths_ttl, ttl_res, lease_id=ttl_ok.lease_id, owner="ttl-owner", prefer_builtin=True
+    )
+
+    # (11b) If write/cleanup takes longer than TTL (clock advances past deadline during write),
+    #       `acquire_simlock_lease` MUST refuse to return an already-expired lease!
+    def _slow_write_past_ttl(path: Path, payload: Any, *, mode: int = 0o600) -> None:
+        real_atomic_write_json(path, payload, mode=mode)
+        clock[0] = clock[0] + timedelta(seconds=10)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(interop_mod, "atomic_write_json", _slow_write_past_ttl)
+        with pytest.raises(FabricError, match="expired before publication completed"):
+            acquire_simlock_lease(
+                paths_ttl, ttl_res, owner="ttl-owner-slow", ttl_seconds=5, prefer_builtin=True
+            )
+    assert list_simlock_leases(paths_ttl) == ()

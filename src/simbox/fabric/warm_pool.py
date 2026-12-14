@@ -933,16 +933,26 @@ def _find_cross_backend_uuid_slots(
     aliases: Iterable[str],
     target_uuid: str | None = None,
 ) -> list[WarmPoolSlot]:
-    """Return slots on OTHER backends sharing any canonical UUID in ``aliases``/``target_uuid``."""
-    uuids = {u for a in aliases if (u := _extract_uuid(a)) is not None}
+    """Return UUID-capable slots on OTHER backends matching the target UUID(s).
+
+    Only considers backends in ``_ALIAS_CAPABLE_BACKENDS`` (excluding Android AVD names/aliases on
+    both sides so a UUID-shaped AVD name never collides with simulator UUIDs). When an explicit
+    ``target_uuid`` is known, matches strictly against ``{target_uuid}`` rather than unrelated
+    historical candidate UUIDs stored on a shared display-name row.
+    """
+    if exclude_backend not in _ALIAS_CAPABLE_BACKENDS:
+        return []
     if target_uuid is not None:
-        uuids.add(target_uuid)
+        uuids: set[str] = {target_uuid}
+    else:
+        uuids = {u for a in aliases if (u := _extract_uuid(a)) is not None}
     if not uuids:
         return []
     return [
         slot
         for slot in snapshot.slots
         if slot.backend is not exclude_backend
+        and slot.backend in _ALIAS_CAPABLE_BACKENDS
         and any(
             (slot_u := _extract_uuid(a)) is not None and slot_u in uuids for a in slot.all_aliases()
         )
@@ -1456,8 +1466,8 @@ def _extract_entry_identity(
             continue
         if backend is BackendKind.ANDROID and _is_android_transient_serial(cleaned):
             continue
-        if _is_uuid(cleaned):
-            if raw_uuid is None and backend is not BackendKind.ANDROID:
+        if backend is not BackendKind.ANDROID and _is_uuid(cleaned):
+            if raw_uuid is None:
                 raw_uuid = cleaned
                 norm_uuid = cleaned.lower()
             continue

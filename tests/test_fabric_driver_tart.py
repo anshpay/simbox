@@ -13758,6 +13758,9 @@ class TestTartLifecycleAndRollback:
             lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
         )
 
+        now_mono = [1000.0]
+        suspend_dispatched = [False]
+
         def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
             if argv[1] == "list":
                 return _completed(
@@ -13774,12 +13777,19 @@ class TestTartLifecycleAndRollback:
                     ),
                 )
             if argv[1] == "suspend":
+                suspend_dispatched[0] = True
                 return _completed(argv, returncode=0)
             raise AssertionError(f"Unexpected cmd: {argv}")
 
+        def _fake_sleep(delay: float) -> None:
+            now_mono[0] += max(delay, 0.005)
+
         monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
+        monkeypatch.setattr(mac_tart_vm.time, "monotonic", lambda: now_mono[0])
+        monkeypatch.setattr(mac_tart_vm.time, "sleep", _fake_sleep)
         driver = MacTartVmDriver(paths=paths, poll_interval=0.005)
         res = driver.suspend_device("vm-stuck", timeout=0.03)
+        assert suspend_dispatched[0] is True
         assert res.ok is False
         assert res.data["timed_out"] is True
         assert res.data["running"] is True
