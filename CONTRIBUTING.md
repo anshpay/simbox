@@ -16,16 +16,33 @@ pip install -e ".[dev]"
 
 ## Running Checks
 
-Before opening a pull request, run linting, formatting, type checking, guest shell verification, and the full test suite:
+Install ShellCheck and GNU coreutils (for `timeout`) alongside the Python
+development dependencies. The runner uses the active virtual environment or
+the checkout's `.venv`.
+
+Run a focused check while editing. The `quick` preset covers fabric interop
+and the warm pool. For other changes, pass one or more test files instead.
 
 ```bash
-ruff check .
-ruff format --check .
-mypy src/simbox
-shellcheck src/simbox/guest/*.sh
-for f in src/simbox/guest/*.sh; do bash -O compat32 -n "$f" || exit 1; done
-pytest -n auto
+./scripts/check-local.sh quick
+./scripts/check-local.sh tests/test_cli.py tests/test_cli_ux.py
 ```
+
+Before pushing, run the full suite with coverage. This is also the default
+when no arguments are given.
+
+```bash
+./scripts/check-local.sh full
+```
+
+Both modes run Ruff lint and format checks, mypy, ShellCheck and Bash
+syntax checks. Pytest shares the work across up to eight workers. Focused
+runs skip coverage.
+
+GitHub Actions still checks Python 3.12 through 3.14, packaging and cloud
+compatibility. Let CodeRabbit review the same push while Actions runs.
+If automatic review is disabled for a stacked PR's base branch, request one
+incremental review with `@coderabbitai review` after pushing the batch.
 
 ## Cloud compatibility
 

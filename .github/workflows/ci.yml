@@ -39,7 +39,7 @@ jobs:
         run: mypy src/simbox
 
       - name: Pytest with coverage
-        run: pytest -n auto --cov=simbox --cov-report=term-missing
+        run: pytest -n auto --maxprocesses=8 --dist=worksteal --cov=simbox --cov-report=term-missing
 
   shell-lint:
     runs-on: ubuntu-latest
@@ -52,8 +52,10 @@ jobs:
             bash -O compat32 -n "$f" || exit 1
           done
 
-      - name: ShellCheck guest scripts
-        run: shellcheck src/simbox/guest/*.sh
+      - name: Check local runner and guest scripts
+        run: |
+          bash -n scripts/check-local.sh
+          shellcheck scripts/check-local.sh src/simbox/guest/*.sh
 
   wheel-smoke:
     runs-on: ubuntu-latest
