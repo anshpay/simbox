@@ -1,6 +1,6 @@
 # Architecture
 
-`simbox` is a pure-stdlib Python 3.12+ orchestrator with two complementary backends—zero-VM Linux-native Apple 27.2 Simulators (`x86sim` + rootless Darling) and instant-on macOS 26/27 VMs (`reims-vgpu` + QEMU/KVM/TCG)—unified under a single CLI and strict one-way dependency DAG.
+`simbox` is a pure-stdlib Python 3.12+ execution fabric and orchestration control plane uniting zero-VM Linux-native Apple 27.2 Simulators (`x86sim` + rootless Darling), instant-on macOS 26/27 VMs (`reims-vgpu` + QEMU/KVM/TCG), and team-owned Macs (`mac-native`) under a declarative `simbox.toml` spec, policy/provenance router, single CLI, and strict one-way dependency DAG.
 
 ## Layered Dependency DAG
 
@@ -15,6 +15,7 @@ flowchart TD
     CLI --> DOCTOR["simbox.doctor"]
     CLI --> DEPLOY["simbox.deploy"]
     CLI --> SMOKE["simbox.smoke"]
+    CLI --> FABRIC["simbox.fabric (spec · router · drivers)"]
     CLI --> TURBO["simbox.turbo"]
     CLI --> VM["simbox.vm"]
     CLI --> OPT["simbox.optimize"]
@@ -33,6 +34,12 @@ flowchart TD
     DOCTOR --> PROFILES["simbox.profiles"]
     DEPLOY --> TURBO
     DEPLOY --> NATIVE
+    FABRIC --> TURBO
+    FABRIC --> VM
+    FABRIC --> IPHONE
+    FABRIC --> NATIVE
+    FABRIC --> PROFILES
+    FABRIC --> PATHS["simbox.paths"]
     TURBO --> NATIVE
     VM --> OPT
     VM --> SSH
@@ -50,7 +57,7 @@ flowchart TD
     NATIVE --> PNG
     DRIVERS --> GUEST
 
-    SSH --> PATHS["simbox.paths"]
+    SSH --> PATHS
     QMP --> PATHS
     CONFIG --> PATHS
     PATHS --> CORE["simbox.core"]
@@ -95,6 +102,15 @@ flowchart TD
 - `simbox/vm.py` — `VmManager` lifecycle, `state.json` persistence, snapshots, EACS recovery, QMP standby/wake, and standby benchmarking.
 - `simbox/turbo/` — Zero-CPU freeze/thaw (`freeze.py`), Mach-O AOT fingerprinting (`macho.py`), host hardware tuning (`host_tune.py`), and modular `NativeTurboClient` (`pool.py`, `dev.py`, `automation.py`, `runtime.py`, `client.py`).
 
+### Layer 4.5 — Execution Fabric (`simbox/fabric/`)
+- `models.py` — Typed capability descriptors, provenance classes (`apple-hardware` vs. `non-apple-linux`), declarative target specs, routing plans, and execution receipts.
+- `spec.py` — Declarative `simbox.toml` parser and schema validator using stdlib `tomllib` with strict type validation and zero silent coercion.
+- `artifacts.py` — SHA-256 content-addressed artifact graph and atomic local store anchored under `SIMBOX_HOME`.
+- `protocol.py` — `SimboxDriver` structural protocol defining uniform backend lifecycle operations (`probe`, `prepare`, `boot`, `install`, `run`, `screenshot`, `teardown`).
+- `topology.py` — Local and declared host/backend topology discovery and capability aggregation.
+- `router.py` — Policy & capability router matching target requirements and Apple-hardware provenance rules against available drivers with fail-closed diagnostics.
+- `drivers/` — Pluggable driver adapters (`linux_x86sim.py`, `linux_kvm_vm.py`, `mac_native.py`) bridging Layer 4 execution backends (`simbox.native`, `simbox.turbo`, `simbox.vm`, `simbox.iphone`) and native macOS `xcrun simctl`/`xcodebuild` into `SimboxDriver`.
+
 ### Layer 5 — Diagnostics, Verification & Workflows
 - `simbox/doctor.py` — Multi-backend host readiness checks (kernel, `/dev/kvm`, `/dev/udmabuf`, Vulkan, disk, libs, engine, MGLRU, KVM tuning, VM storage, ARM64 TCG, native iOS).
 - `simbox/deploy/` — Clean-room cloud deployment gateway (`models.py`, `probe.py`, `onboarding.py`, `ui.py`, `server.py`) powering `simbox serve` (capability probing, fail-closed Bearer/HttpOnly session auth, SSRF-hardened BYO onboarding, loopback simulator proxy).
@@ -109,4 +125,4 @@ flowchart TD
 - `common.py` — Shared parent parsers (`--json`, `-v`/`--verbose`, `--debug`, `-q`/`--quiet`, SSH options, path/int validators).
 - `formatting.py` — Human-readable report formatters across all domains.
 - `completion.py` — Zero-dependency `bash`/`zsh`/`fish` completion script generator introspecting the `argparse` parser tree.
-- Per-namespace command modules: `vm.py`, `iphone.py`, `native.py`, `turbo.py`, `dev.py`, `engine.py`, `doctor.py`, `drivers.py`, `profiles.py`, `serve.py`.
+- Per-namespace command modules: `fabric.py` (`simbox fabric`, `simbox up`), `vm.py`, `iphone.py`, `native.py`, `turbo.py`, `dev.py`, `engine.py`, `doctor.py`, `drivers.py`, `profiles.py`, `serve.py`.

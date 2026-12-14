@@ -1,0 +1,300 @@
+"""Documentation contract tests verifying published specs, CLI commands, and enums."""
+
+from __future__ import annotations
+
+import argparse
+import re
+import shlex
+from pathlib import Path
+
+import pytest
+
+from simbox.cli import build_parser
+from simbox.fabric.models import (
+    DEFAULT_APPLE_HARDWARE_STEPS,
+    BackendKind,
+    HardwareProvenance,
+)
+from simbox.fabric.spec import parse_project_spec_toml, validate_project_spec
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+README_PATH = REPO_ROOT / "README.md"
+ROADMAP_PATH = REPO_ROOT / "ROADMAP.md"
+PARITY_PATH = REPO_ROOT / "docs" / "PARITY.md"
+
+_DOC_PATHS: tuple[Path, ...] = (README_PATH, PARITY_PATH, ROADMAP_PATH)
+
+_FENCED_BLOCK_RE = re.compile(
+    r"^```(?P<lang>[A-Za-z0-9_-]*)[ \t]*\n(?P<body>.*?)^```[ \t]*$",
+    re.MULTILINE | re.DOTALL,
+)
+_INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
+_SIMBOX_TOML_MARKERS: tuple[str, ...] = (
+    "simbox.toml",
+    "schema_version",
+    "[devices.",
+    "[policy]",
+    "[nodes.",
+    "[sweeps.",
+    "[workflows.",
+    "[targets.",
+    "version =",
+)
+
+
+def _extract_fenced_blocks(markdown: str, languages: frozenset[str]) -> list[str]:
+    blocks: list[str] = []
+    for match in _FENCED_BLOCK_RE.finditer(markdown):
+        lang = match.group("lang").strip().lower()
+        if lang in languages:
+            blocks.append(match.group("body"))
+    return blocks
+
+
+def _subparser_choices(parser: argparse.ArgumentParser) -> dict[str, argparse.ArgumentParser]:
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            return dict(action.choices)
+    return {}
+
+
+def _is_simbox_toml_block(body: str) -> bool:
+    return any(marker in body for marker in _SIMBOX_TOML_MARKERS)
+
+
+def _extract_shell_fabric_commands(markdown: str) -> list[str]:
+    commands: list[str] = []
+    for block in _extract_fenced_blocks(markdown, frozenset({"bash", "sh", "shell"})):
+        for raw_line in block.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if (
+                line.startswith("simbox fabric")
+                or line == "simbox up"
+                or line.startswith("simbox up ")
+                or line == "simbox down"
+                or line.startswith("simbox down ")
+            ):
+                commands.append(line)
+    return commands
+
+
+def _extract_inline_fabric_commands(markdown: str) -> list[str]:
+    # Strip fenced code blocks first so inline backticks inside code blocks are not double-scanned.
+    without_fences = _FENCED_BLOCK_RE.sub("", markdown)
+    commands: list[str] = []
+    for match in _INLINE_CODE_RE.finditer(without_fences):
+        snippet = match.group(1).strip()
+        if (
+            snippet == "simbox fabric"
+            or snippet.startswith("simbox fabric ")
+            or snippet == "simbox up"
+            or snippet.startswith("simbox up ")
+            or snippet == "simbox down"
+            or snippet.startswith("simbox down ")
+        ):
+            commands.append(snippet)
+    return commands
+
+
+def _parse_backend_status_table(parity_md: str) -> list[tuple[str, str]]:
+    """Extract ``(backend_id, provenance)`` pairs from the Backend Status Overview table."""
+    section_match = re.search(
+        r"^## Backend Status Overview\s*\n(?P<section>.*?)(?:^---\s*$|^## )",
+        parity_md,
+        re.MULTILINE | re.DOTALL,
+    )
+    assert section_match is not None, (
+        "Missing '## Backend Status Overview' section in docs/PARITY.md"
+    )
+    rows: list[tuple[str, str]] = []
+    for raw_line in section_match.group("section").splitlines():
+        line = raw_line.strip()
+        if not line.startswith("|"):
+            continue
+        cells = [cell.strip() for cell in line.strip("|").split("|")]
+        if len(cells) < 4:
+            continue
+        first_cell = cells[0]
+        if first_cell.startswith("Backend ID") or set(first_cell) <= {"-", " ", ":"}:
+            continue
+        backend_codes = _INLINE_CODE_RE.findall(first_cell)
+        prov_codes = _INLINE_CODE_RE.findall(cells[3])
+        assert len(backend_codes) == 1, f"Expected single backtick backend ID in row: {line!r}"
+        assert len(prov_codes) == 1, f"Expected single backtick provenance class in row: {line!r}"
+        rows.append((backend_codes[0], prov_codes[0]))
+    return rows
+
+
+class TestDocsContracts:
+    def test_published_simbox_toml_blocks_parse_and_validate(self) -> None:
+        readme_text = README_PATH.read_text(encoding="utf-8")
+        readme_toml_blocks = [
+            block
+            for block in _extract_fenced_blocks(readme_text, frozenset({"toml"}))
+            if _is_simbox_toml_block(block)
+        ]
+        assert len(readme_toml_blocks) >= 1, "README.md must include at least one simbox.toml block"
+
+        for doc_path in _DOC_PATHS:
+            text = doc_path.read_text(encoding="utf-8")
+            for idx, block in enumerate(_extract_fenced_blocks(text, frozenset({"toml"}))):
+                if not _is_simbox_toml_block(block):
+                    continue
+                spec = parse_project_spec_toml(block, source_path=f"{doc_path.name}#toml-{idx}")
+                warnings = validate_project_spec(spec)
+                assert spec.schema_version == 1
+                assert len(spec.devices) >= 1, (
+                    f"{doc_path.name} simbox.toml block #{idx} should define at least one device"
+                )
+                if doc_path == README_PATH:
+                    assert warnings == [], (
+                        f"README.md simbox.toml block #{idx} emitted warnings: {warnings}"
+                    )
+
+    def test_shell_fabric_up_down_commands_parse_with_build_parser(self) -> None:
+        parser = build_parser()
+        top_choices = _subparser_choices(parser)
+        assert {"fabric", "up", "down"} <= set(top_choices)
+        fabric_choices = _subparser_choices(top_choices["fabric"])
+        artifact_choices = _subparser_choices(fabric_choices["artifact"])
+
+        checked_commands: list[str] = []
+        for doc_path in _DOC_PATHS:
+            text = doc_path.read_text(encoding="utf-8")
+            for cmd in _extract_shell_fabric_commands(text):
+                argv = shlex.split(cmd)
+                assert argv[0] == "simbox"
+                if argv[1] == "fabric":
+                    assert len(argv) >= 3, f"Incomplete fabric command in {doc_path.name}: {cmd!r}"
+                    assert argv[2] in fabric_choices, (
+                        f"Unknown fabric subcommand {argv[2]!r} in {doc_path.name}: {cmd!r}. "
+                        f"Registered choices: {sorted(fabric_choices)}"
+                    )
+                    if argv[2] == "artifact":
+                        assert len(argv) >= 4 and argv[3] in artifact_choices, (
+                            f"Unknown fabric artifact subcommand in {doc_path.name}: {cmd!r}. "
+                            f"Registered choices: {sorted(artifact_choices)}"
+                        )
+                try:
+                    parsed = parser.parse_args(argv[1:])
+                except SystemExit as exc:
+                    pytest.fail(
+                        f"CLI command in {doc_path.name} failed build_parser(): {cmd!r} "
+                        f"(exit={exc.code})"
+                    )
+                assert parsed.command in {"fabric", "up", "down"}
+                checked_commands.append(cmd)
+
+        assert len(checked_commands) >= 8, (
+            f"Expected fabric/up/down quickstart commands in docs, found {checked_commands!r}"
+        )
+        assert any(cmd.startswith("simbox fabric init") for cmd in checked_commands)
+        assert any(cmd.startswith("simbox fabric validate") for cmd in checked_commands)
+        assert any(cmd.startswith("simbox fabric nodes") for cmd in checked_commands)
+        assert any(cmd.startswith("simbox fabric route") for cmd in checked_commands)
+        assert any(cmd.startswith("simbox fabric status") for cmd in checked_commands)
+        assert any(cmd.startswith("simbox up --dry-run") for cmd in checked_commands)
+        assert any(cmd == "simbox up" for cmd in checked_commands)
+        assert any(cmd == "simbox down" for cmd in checked_commands)
+
+    def test_inline_fabric_up_down_commands_match_argparse_choices(self) -> None:
+        parser = build_parser()
+        top_choices = _subparser_choices(parser)
+        fabric_choices = _subparser_choices(top_choices["fabric"])
+        artifact_choices = _subparser_choices(fabric_choices["artifact"])
+
+        bare_positional_defaults: dict[tuple[str, ...], list[str]] = {
+            ("fabric", "route"): ["dev-run"],
+            ("fabric", "artifact", "hash"): ["./MyApp.app"],
+            ("fabric", "artifact", "verify"): ["0" * 64],
+        }
+
+        for doc_path in _DOC_PATHS:
+            text = doc_path.read_text(encoding="utf-8")
+            assert "simbox fabric plan" not in text, (
+                f"Removed nonexistent command 'simbox fabric plan' still present in {doc_path.name}"
+            )
+            assert "simbox fabric inspect" not in text, (
+                f"Removed nonexistent command 'simbox fabric inspect' still in {doc_path.name}"
+            )
+
+            for snippet in _extract_inline_fabric_commands(text):
+                argv = shlex.split(snippet)
+                assert argv[0] == "simbox"
+                args = argv[1:]
+                if args == ["fabric"]:
+                    assert "fabric" in top_choices
+                    continue
+                if args[0] == "fabric":
+                    assert args[1] in fabric_choices, (
+                        f"Unknown inline fabric subcommand {args[1]!r} in {doc_path.name}: "
+                        f"{snippet!r}; registered: {sorted(fabric_choices)}"
+                    )
+                    if args[1] == "artifact" and len(args) >= 3:
+                        assert args[2] in artifact_choices, (
+                            f"Unknown inline fabric artifact subcommand {args[2]!r} in "
+                            f"{doc_path.name}: {snippet!r}; registered: {sorted(artifact_choices)}"
+                        )
+                parse_argv = list(args)
+                extra = bare_positional_defaults.get(tuple(parse_argv))
+                if extra is not None:
+                    parse_argv.extend(extra)
+                try:
+                    parser.parse_args(parse_argv)
+                except SystemExit as exc:
+                    pytest.fail(
+                        f"Inline command in {doc_path.name} failed build_parser(): {snippet!r} "
+                        f"(exit={exc.code})"
+                    )
+
+    def test_parity_doc_enums_match_fabric_models(self) -> None:
+        parity_text = PARITY_PATH.read_text(encoding="utf-8")
+        roadmap_text = ROADMAP_PATH.read_text(encoding="utf-8")
+
+        assert "non-apple-linux" not in parity_text, (
+            "Stale provenance label 'non-apple-linux' must not appear in docs/PARITY.md"
+        )
+        assert "non-apple-linux" not in roadmap_text, (
+            "Stale provenance label 'non-apple-linux' must not appear in ROADMAP.md"
+        )
+
+        rows = _parse_backend_status_table(parity_text)
+        documented_backends = [backend for backend, _ in rows]
+        documented_provenances = {prov for _, prov in rows}
+
+        expected_backends = {member.value for member in BackendKind}
+        expected_provenances = {member.value for member in HardwareProvenance}
+
+        assert len(documented_backends) == len(set(documented_backends)), (
+            f"Duplicate BackendKind rows in docs/PARITY.md: {documented_backends}"
+        )
+        assert set(documented_backends) == expected_backends, (
+            f"BackendKind mismatch in docs/PARITY.md: "
+            f"missing={sorted(expected_backends - set(documented_backends))}, "
+            f"extra={sorted(set(documented_backends) - expected_backends)}"
+        )
+        assert documented_provenances == expected_provenances, (
+            f"HardwareProvenance mismatch in docs/PARITY.md: "
+            f"missing={sorted(expected_provenances - documented_provenances)}, "
+            f"extra={sorted(documented_provenances - expected_provenances)}"
+        )
+
+        for backend in BackendKind:
+            assert f"`{backend.value}`" in parity_text
+            assert f"`{backend.value}`" in roadmap_text
+        for provenance in HardwareProvenance:
+            assert f"`{provenance.value}`" in parity_text
+            assert f"`{provenance.value}`" in roadmap_text
+        for step in DEFAULT_APPLE_HARDWARE_STEPS:
+            assert f"`{step.value}`" in parity_text
+            assert f"`{step.value}`" in roadmap_text
+
+    def test_readme_legal_and_deploy_invariants_preserved(self) -> None:
+        readme_text = README_PATH.read_text(encoding="utf-8")
+        assert "MIT" in readme_text
+        assert "TRADEMARK.md" in readme_text
+        assert "NOTICE.md#apple-licensing-risks" in readme_text
+        assert "Before you download simbox" in readme_text
+        assert "https://railway.com/new/template/p0lBDz" in readme_text

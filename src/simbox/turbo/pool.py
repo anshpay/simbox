@@ -73,6 +73,8 @@ _write_cgroup_freeze_value = write_cgroup_freeze_value
 class TurboPoolMixin(TurboAutomationMixin):
     """Warm simulator pool, zero-CPU freeze/thaw, and saved snapshot methods."""
 
+    last_thaw_left_running: bool = False
+
     def pool_status(self, *, pool: str = "pool", timeout: float = 30.0) -> dict[str, Any]:
         clean_pool = _validate_safe_name(pool, "pool name")
         return self._run_json(
@@ -449,6 +451,7 @@ class TurboPoolMixin(TurboAutomationMixin):
         cgroup_root: Path | None = None,
     ) -> dict[str, Any]:
         """Instantaneously wake a frozen native device (<300ms)."""
+        self.last_thaw_left_running = False
         clean_dev = _validate_device_name(device)
         t0 = time.monotonic()
         state_file = self._paths.native_freeze_dir / f"{clean_dev}.json"
@@ -474,6 +477,9 @@ class TurboPoolMixin(TurboAutomationMixin):
                     else None
                 )
                 try:
+                    # Interrupted writes may have taken effect. Only definite
+                    # failure or a verified re-freeze can revoke this evidence.
+                    self.last_thaw_left_running = True
                     _write_cgroup_freeze_value(
                         Path(record.cgroup_freeze_file),
                         "0",
@@ -483,36 +489,82 @@ class TurboPoolMixin(TurboAutomationMixin):
                     )
                     cgroup_unfrozen = True
                 except _CgroupGoneError:
+                    self.last_thaw_left_running = False
                     # Confirmed gone (host rebooted or empty frozen cgroup removed): retire record.
                     cgroup_unfrozen = False
                     stale_record_retired = True
+                except (SimboxError, OSError):
+                    self.last_thaw_left_running = False
+                    raise
             else:
-                resumed_count = 0
+                resumed_pids: list[tuple[int, int]] = []
                 my_uid = os.geteuid()
-                for pid, starttime in record.pids:
-                    pidfd: int | None = None
-                    try:
-                        pidfd = _open_verified_pidfd(pid, my_uid, starttime, proc_root=proc_root)
-                        if pidfd is None:
-                            continue
+                try:
+                    for pid, starttime in record.pids:
+                        pidfd: int | None = None
                         try:
-                            signal.pidfd_send_signal(pidfd, signal.SIGCONT)
-                            resumed_count += 1
-                        except ProcessLookupError:
-                            continue
+                            pidfd = _open_verified_pidfd(
+                                pid, my_uid, starttime, proc_root=proc_root
+                            )
+                            if pidfd is None:
+                                continue
+                            # Journal before the syscall. Cancellation between
+                            # SIGCONT and its return must also re-freeze this PID.
+                            resumed_pids.append((pid, starttime))
+                            self.last_thaw_left_running = True
+                            try:
+                                signal.pidfd_send_signal(pidfd, signal.SIGCONT)
+                            except OSError as exc:
+                                resumed_pids.pop()
+                                self.last_thaw_left_running = bool(resumed_pids)
+                                if isinstance(exc, ProcessLookupError):
+                                    continue
+                                raise IphoneBridgeError(
+                                    f"Failed to resume PID {pid} for {clean_dev!r}: {exc}"
+                                ) from exc
                         except OSError as exc:
                             raise IphoneBridgeError(
-                                f"Failed to resume PID {pid} for {clean_dev!r}: {exc}"
+                                f"Failed to open handle for PID {pid} ({clean_dev!r}): {exc}"
                             ) from exc
-                    except OSError as exc:
-                        raise IphoneBridgeError(
-                            f"Failed to open handle for PID {pid} ({clean_dev!r}): {exc}"
-                        ) from exc
-                    finally:
-                        if pidfd is not None and pidfd >= 0:
-                            with contextlib.suppress(OSError):
-                                os.close(pidfd)
-                resumed = resumed_count
+                        finally:
+                            if pidfd is not None and pidfd >= 0:
+                                with contextlib.suppress(OSError):
+                                    os.close(pidfd)
+                except BaseException:
+                    if resumed_pids:
+                        all_refrozen = True
+                        for r_pid, r_start in resumed_pids:
+                            r_pidfd: int | None = None
+                            try:
+                                r_pidfd = _open_verified_pidfd(
+                                    r_pid, my_uid, r_start, proc_root=proc_root
+                                )
+                                if r_pidfd is None:
+                                    all_refrozen = False
+                                    logger.warning(
+                                        "Could not verify PID %d for %r during thaw rollback",
+                                        r_pid,
+                                        clean_dev,
+                                    )
+                                    continue
+                                signal.pidfd_send_signal(r_pidfd, signal.SIGSTOP)
+                            except ProcessLookupError:
+                                continue
+                            except OSError as stop_exc:
+                                all_refrozen = False
+                                logger.warning(
+                                    "Failed to re-freeze PID %d for %r after thaw error: %s",
+                                    r_pid,
+                                    clean_dev,
+                                    stop_exc,
+                                )
+                            finally:
+                                if r_pidfd is not None and r_pidfd >= 0:
+                                    with contextlib.suppress(OSError):
+                                        os.close(r_pidfd)
+                        self.last_thaw_left_running = not all_refrozen
+                    raise
+                resumed = len(resumed_pids)
             try:
                 state_file.unlink(missing_ok=True)
             except OSError as exc:

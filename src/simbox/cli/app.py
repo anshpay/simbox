@@ -15,6 +15,12 @@ from simbox.cli.dev import handle_dev_command, register_dev_parsers
 from simbox.cli.doctor import handle_doctor_command, register_doctor_parser
 from simbox.cli.drivers import handle_drivers_command, register_drivers_parsers
 from simbox.cli.engine import handle_engine_command, register_engine_parsers
+from simbox.cli.fabric import (
+    handle_fabric_command,
+    handle_topology_command,
+    register_fabric_parsers,
+    register_topology_parsers,
+)
 from simbox.cli.iphone import handle_iphone_command, register_iphone_parsers
 from simbox.cli.native import handle_native_command, register_native_parsers
 from simbox.cli.profiles import handle_profiles_command, register_profiles_parsers
@@ -112,6 +118,8 @@ def build_parser() -> argparse.ArgumentParser:
     register_dev_parsers(subparsers, json_parent)
     register_drivers_parsers(subparsers, json_parent)
     register_serve_parsers(subparsers, json_parent)
+    register_fabric_parsers(subparsers, json_parent)
+    register_topology_parsers(subparsers, json_parent)
 
     return parser
 
@@ -154,6 +162,12 @@ def _handle_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
 
     if args.command == "serve":
         return handle_serve_command(paths, args, config=config)
+
+    if args.command == "fabric":
+        return handle_fabric_command(paths, args, config=config)
+
+    if args.command in {"up", "down"}:
+        return handle_topology_command(paths, args, config=config)
 
     if args.command == "doctor":
         rc = handle_doctor_command(paths, args, config=config)

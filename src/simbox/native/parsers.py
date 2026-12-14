@@ -44,6 +44,7 @@ from simbox.native.models import (
     validate_device_name,
     validate_timeout,
 )
+from simbox.native.presets import infer_runtime_platform
 from simbox.native.xcode import x86sim_data_dir
 from simbox.paths import SimboxPaths
 
@@ -368,13 +369,17 @@ def parse_x86sim_runtimes_json(raw_json: str) -> list[X86SimRuntime]:
             or size_gb <= 0.0
         ):
             continue
+        raw_platform = row.get("platform")
+        platform_str = raw_platform.strip() if isinstance(raw_platform, str) else ""
+        if not platform_str:
+            platform_str = infer_runtime_platform(build) or ""
         runtimes.append(
             X86SimRuntime(
                 build=build,
                 name=name.strip(),
                 size_gb=size_gb,
                 version=str(row.get("version") or ""),
-                platform=str(row.get("platform") or "ios"),
+                platform=platform_str,
                 beta=bool(row.get("beta")) if isinstance(row.get("beta"), bool) else False,
                 alt_of=str(row.get("alt_of") or ""),
                 downloaded=(

@@ -1665,3 +1665,50 @@ def test_dev_extended_wrappers_and_validation(
         with pytest.raises(SubprocessError) as exc_info:
             app_client.dev_device_deploy(deploy_dir, lldb=True, interactive=True)
         assert exc_info.value.returncode == interrupted_rc
+
+
+@pytest.mark.parametrize("method", ["sigstop", "cgroup_v2"])
+def test_interrupt_after_resume_retains_recovery_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method: str
+) -> None:
+    from simbox.turbo import FrozenDeviceRecord
+    from simbox.turbo import pool as turbo_pool
+
+    paths = SimboxPaths(home=tmp_path / "home")
+    paths.native_freeze_dir.mkdir(parents=True, mode=0o700)
+    rec = FrozenDeviceRecord(
+        device="phone",
+        method=method,
+        frozen_at="2026-12-14T00:00:00Z",
+        cgroup_freeze_file=str(tmp_path / "cg" / "cgroup.freeze")
+        if method == "cgroup_v2"
+        else None,
+        cgroup_dev=10 if method == "cgroup_v2" else None,
+        cgroup_ino=20 if method == "cgroup_v2" else None,
+        pids=((31415, 42),) if method == "sigstop" else (),
+    )
+    state = paths.native_freeze_dir / "phone.json"
+    state.write_text(json.dumps(rec.to_dict()))
+    effects: list[str] = []
+
+    def write(_path: Path, value: str, **kwargs: object) -> None:
+        effects.append(value)
+        raise KeyboardInterrupt
+
+    def send(_fd: int, sig: int) -> None:
+        effects.append(signal.Signals(sig).name)
+        if sig == signal.SIGCONT:
+            raise KeyboardInterrupt
+        raise OSError("cannot refreeze")
+
+    monkeypatch.setattr(turbo_pool, "_write_cgroup_freeze_value", write)
+    monkeypatch.setattr(
+        turbo_pool, "_open_verified_pidfd", lambda *a, **kw: os.open(state, os.O_RDONLY)
+    )
+    monkeypatch.setattr(signal, "pidfd_send_signal", send, raising=False)
+    client = NativeTurboClient(paths=paths)
+    with pytest.raises(KeyboardInterrupt):
+        client.thaw_device("phone")
+    assert client.last_thaw_left_running
+    assert state.exists()
+    assert effects == (["0"] if method == "cgroup_v2" else ["SIGCONT", "SIGSTOP"])
