@@ -61,7 +61,7 @@ from simbox.fabric.protocol import (
 )
 from simbox.paths import SimboxPaths
 from simbox.turbo.client import NativeTurboClient
-from simbox.turbo.freeze import FrozenDeviceRecord
+from simbox.turbo.freeze import FrozenDeviceRecord, dir_advisory_lock
 from simbox.vm import VmManager
 
 WARM_POOL_SCHEMA_VERSION = 1
@@ -488,6 +488,7 @@ class WarmPoolSlot:
     last_released_uuid: str | None = None
     # A historical release selector is not a live device alias.
     last_released_selector: str | None = None
+    freeze_record_name: str | None = None
 
     def __post_init__(self) -> None:
         _validate_backend(self.backend)
@@ -553,6 +554,8 @@ class WarmPoolSlot:
             validate_driver_device_name(self.last_released_selector)
             if self.last_released_lease_id is None:
                 raise FabricError("A release selector requires a released lease ID")
+        if self.freeze_record_name is not None:
+            validate_driver_device_name(self.freeze_record_name)
 
     def is_lease_expired(self, *, now: datetime | None = None) -> bool:
         """Return True if ``lease_expires_at`` is set and at or before ``now``."""
@@ -634,6 +637,8 @@ class WarmPoolSlot:
             payload["last_released_uuid"] = self.last_released_uuid
         if self.last_released_selector is not None:
             payload["last_released_selector"] = self.last_released_selector
+        if self.freeze_record_name is not None:
+            payload["freeze_record_name"] = self.freeze_record_name
         return payload
 
     @classmethod
@@ -706,6 +711,7 @@ class WarmPoolSlot:
             last_released_owner=raw_last_released_owner,
             last_released_uuid=raw_last_released_uuid,
             last_released_selector=data.get("last_released_selector"),
+            freeze_record_name=data.get("freeze_record_name"),
         )
 
 
@@ -933,6 +939,7 @@ class _LiveDeviceProbe:
     inventory_confirmed_uuid: str | None = None
     all_candidates_cooled: bool = False
     unverified_freeze_record: bool = False
+    verified_freeze_record_name: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -1463,6 +1470,81 @@ def _apply_unconfirmed_cool_outcome(
     return False, "identity_unresolved", sanitize_detail(detail_text)
 
 
+def _apply_unrelated_freeze_conflict(
+    paths: SimboxPaths,
+    *,
+    backend: BackendKind,
+    selected_op: str,
+    target_slot_id: str,
+    dispatch_device_name: str,
+    cur_slot: WarmPoolSlot,
+    backend_stop_ok: bool,
+    guard_lost: bool,
+    result_detail: str,
+    result_warnings: list[str],
+    out_data: dict[str, Any],
+) -> str:
+    """Clarify detail when an x86sim freeze fails due to a valid freeze record for another UUID."""
+    if backend_stop_ok:
+        return result_detail
+    blocking_uuid = _detect_unrelated_x86sim_freeze_conflict(
+        paths,
+        backend=backend,
+        selected_op=selected_op,
+        detail=result_detail,
+        target_slot=cur_slot,
+        dispatch_name=dispatch_device_name,
+    )
+    if blocking_uuid is None:
+        return result_detail
+    out_data["unrelated_freeze_record"] = True
+    out_data["blocking_freeze_uuid"] = blocking_uuid
+    if guard_lost:
+        return result_detail
+    warn_text = (
+        f"Cooling for {target_slot_id!r} is blocked by an unrelated freeze record for "
+        f"UUID {blocking_uuid}; an operator must inspect and resolve that record first."
+    )
+    detail_text = (
+        f"Native device {dispatch_device_name!r} is already recorded as frozen for another "
+        f"UUID ({blocking_uuid}); unrelated freeze record blocks cooling for {target_slot_id!r} "
+        "— an operator must inspect and resolve that record first."
+    )
+    result_warnings.append(sanitize_warning(warn_text))
+    return sanitize_detail(detail_text)
+
+
+def _detect_unrelated_x86sim_freeze_conflict(
+    paths: SimboxPaths,
+    *,
+    backend: BackendKind,
+    selected_op: object,
+    detail: str,
+    target_slot: WarmPoolSlot | None,
+    dispatch_name: str,
+) -> str | None:
+    """Return the blocking UUID if a freeze failed due to a valid record for a different UUID."""
+    if (
+        backend is not BackendKind.LINUX_X86SIM
+        or selected_op not in {"freeze", "turbo_freeze"}
+        or "already recorded as frozen" not in detail.lower()
+    ):
+        return None
+    target_slot_uuids = (
+        frozenset(u for a in target_slot.all_aliases() if (u := _extract_uuid(a)) is not None)
+        if target_slot is not None
+        else frozenset()
+    )
+    if not target_slot_uuids:
+        return None
+    rec_exists, rec_valid, rec_uuid, _read_error = _inspect_x86sim_freeze_file(
+        paths.native_freeze_dir / f"{dispatch_name}.json"
+    )
+    if rec_exists and rec_valid and rec_uuid is not None and rec_uuid not in target_slot_uuids:
+        return rec_uuid
+    return None
+
+
 def _resolve_release_manual_recovery(
     paths: SimboxPaths,
     *,
@@ -1475,6 +1557,7 @@ def _resolve_release_manual_recovery(
     """Return True only when release-driven x86sim cooling requires manual thaw recovery."""
     if (
         bool(cool_res.data.get("stale_release"))
+        or bool(cool_res.data.get("unrelated_freeze_record"))
         or cool_res.ok
         or cool_completed
         or backend is not BackendKind.LINUX_X86SIM
@@ -1766,15 +1849,40 @@ def _callable_declares_kwarg(fn: Any, kwarg_name: str) -> bool:
 
 _MAX_X86SIM_FREEZE_RECORD_BYTES = 64 * 1024
 _MAX_X86SIM_FREEZE_DIR_SCAN = 256
+_X86SIM_FREEZE_LOCK_NAME = ".freeze.lock"
+
+_FreezeDirSig = frozenset[tuple[str, int, int, int, int, int]]
 
 
 @dataclass(frozen=True)
 class _X86SimFreezeIndex:
     """Single-pass snapshot of ``native_freeze_dir`` for O(N+M) reconciliation and probing."""
 
-    by_name: Mapping[str, tuple[bool, bool, str | None]]
+    by_name: Mapping[str, tuple[bool, bool, str | None, bool]]
     verified_uuids: frozenset[str]
+    verified_uuid_names: Mapping[str, str]
     scan_incomplete: bool
+    dir_signature: _FreezeDirSig | None = None
+
+
+@contextlib.contextmanager
+def _x86sim_freeze_lock(paths: SimboxPaths) -> Iterator[bool]:
+    """Acquire Turbo's ``.freeze.lock``; yields True if acquired, False if unavailable.
+
+    Callers holding ``warm_pool_lock`` MUST acquire ``.freeze.lock`` strictly after
+    ``warm_pool_lock`` to keep lock ordering acyclic.
+    """
+    lock_cm = dir_advisory_lock(paths.native_freeze_dir, _X86SIM_FREEZE_LOCK_NAME)
+    try:
+        lock_cm.__enter__()
+    except (SimboxError, OSError):
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        with contextlib.suppress(SimboxError, OSError):
+            lock_cm.__exit__(None, None, None)
 
 
 def _inspect_x86sim_freeze_file(freeze_path: Path) -> tuple[bool, bool, str | None, bool]:
@@ -1835,15 +1943,68 @@ def _inspect_x86sim_freeze_record(paths: SimboxPaths, device_name: str) -> tuple
     return exists, rec_uuid
 
 
-def _build_x86sim_freeze_index(paths: SimboxPaths) -> _X86SimFreezeIndex:
-    """Scan ``native_freeze_dir`` once, preserving exhaustive-miss vs incomplete-scan status."""
-    by_name: dict[str, tuple[bool, bool, str | None]] = {}
-    verified_uuids: set[str] = set()
-    scan_incomplete = False
+def _capture_x86sim_freeze_dir_signature(paths: SimboxPaths) -> tuple[str, _FreezeDirSig | None]:
+    """Capture a zero-open stat signature of ``native_freeze_dir`` excluding ``.freeze.lock``."""
+    sig_items: list[tuple[str, int, int, int, int, int]] = []
     try:
         with os.scandir(paths.native_freeze_dir) as entries:
             scanned = 0
             for entry in entries:
+                scanned += 1
+                if scanned > _MAX_X86SIM_FREEZE_DIR_SCAN:
+                    return "incomplete", None
+                if entry.name == _X86SIM_FREEZE_LOCK_NAME:
+                    continue
+                stat_fn = getattr(entry, "stat", None)
+                if not callable(stat_fn):
+                    return "no_stat", None
+                st = stat_fn(follow_symlinks=False)
+                sig_items.append(
+                    (entry.name, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+                )
+    except OSError as exc:
+        if exc.errno in {errno.ENOENT, errno.ENOTDIR}:
+            return "ok", frozenset()
+        return "incomplete", None
+    return "ok", frozenset(sig_items)
+
+
+def _build_x86sim_freeze_index(paths: SimboxPaths) -> _X86SimFreezeIndex:
+    """Scan ``native_freeze_dir`` once, preserving exhaustive-miss vs incomplete-scan status."""
+    by_name: dict[str, tuple[bool, bool, str | None, bool]] = {}
+    verified_uuids: set[str] = set()
+    verified_uuid_names: dict[str, str] = {}
+    scan_incomplete = False
+    sig_items: list[tuple[str, int, int, int, int, int]] = []
+    sig_valid = True
+    try:
+        with os.scandir(paths.native_freeze_dir) as entries:
+            scanned = 0
+            for entry in entries:
+                scanned += 1
+                if scanned > _MAX_X86SIM_FREEZE_DIR_SCAN:
+                    scan_incomplete = True
+                    sig_valid = False
+                    break
+                if sig_valid and entry.name != _X86SIM_FREEZE_LOCK_NAME:
+                    stat_fn = getattr(entry, "stat", None)
+                    if callable(stat_fn):
+                        try:
+                            st = stat_fn(follow_symlinks=False)
+                            sig_items.append(
+                                (
+                                    entry.name,
+                                    st.st_dev,
+                                    st.st_ino,
+                                    st.st_size,
+                                    st.st_mtime_ns,
+                                    st.st_ctime_ns,
+                                )
+                            )
+                        except OSError:
+                            sig_valid = False
+                    else:
+                        sig_valid = False
                 if not entry.name.endswith(".json"):
                     continue
                 try:
@@ -1852,40 +2013,68 @@ def _build_x86sim_freeze_index(paths: SimboxPaths) -> _X86SimFreezeIndex:
                 except OSError:
                     scan_incomplete = True
                     continue
-                scanned += 1
-                if scanned > _MAX_X86SIM_FREEZE_DIR_SCAN:
-                    scan_incomplete = True
-                    break
                 exists, valid, rec_uuid, read_error = _inspect_x86sim_freeze_file(Path(entry.path))
                 if read_error:
                     scan_incomplete = True
-                if exists:
-                    by_name[entry.name[:-5]] = (True, valid, rec_uuid)
-                    if valid and rec_uuid is not None:
+                if exists or read_error:
+                    stem = entry.name[:-5]
+                    by_name[stem] = (exists, valid, rec_uuid, read_error)
+                    if exists and valid and rec_uuid is not None:
                         verified_uuids.add(rec_uuid)
+                        verified_uuid_names.setdefault(rec_uuid, stem)
     except OSError as exc:
         if exc.errno not in {errno.ENOENT, errno.ENOTDIR}:
             scan_incomplete = True
+            sig_valid = False
     return _X86SimFreezeIndex(
         by_name=by_name,
         verified_uuids=frozenset(verified_uuids),
+        verified_uuid_names=verified_uuid_names,
         scan_incomplete=scan_incomplete,
+        dir_signature=frozenset(sig_items) if sig_valid else None,
     )
+
+
+def _revalidate_x86sim_freeze_index(
+    paths: SimboxPaths,
+    freeze_index: _X86SimFreezeIndex | None,
+) -> _X86SimFreezeIndex:
+    """Revalidate ``freeze_index`` under ``.freeze.lock``; reuse if unchanged, rebuild if stale."""
+    status, current_sig = _capture_x86sim_freeze_dir_signature(paths)
+    if (
+        status == "ok"
+        and freeze_index is not None
+        and freeze_index.dir_signature is not None
+        and current_sig == freeze_index.dir_signature
+    ):
+        return freeze_index
+    if status == "incomplete":
+        return _X86SimFreezeIndex(
+            by_name={},
+            verified_uuids=frozenset(),
+            verified_uuid_names={},
+            scan_incomplete=True,
+            dir_signature=None,
+        )
+    return _build_x86sim_freeze_index(paths)
 
 
 def _lookup_x86sim_freeze_record(
     paths: SimboxPaths,
     device_name: str,
     freeze_index: _X86SimFreezeIndex | None = None,
-) -> tuple[bool, str | None]:
-    """Look up ``(exists, rec_uuid)`` from a per-pass freeze index or directly from disk."""
+) -> tuple[bool, str | None, bool]:
+    """Look up ``(exists, rec_uuid, read_error)`` from a per-pass freeze index or disk."""
     if freeze_index is not None:
         cached = freeze_index.by_name.get(device_name)
         if cached is not None:
-            return cached[0], cached[2]
+            return cached[0], cached[2], cached[3]
         if not freeze_index.scan_incomplete:
-            return False, None
-    return _inspect_x86sim_freeze_record(paths, device_name)
+            return False, None, False
+    exists, _valid, rec_uuid, read_error = _inspect_x86sim_freeze_file(
+        paths.native_freeze_dir / f"{device_name}.json"
+    )
+    return exists, rec_uuid, read_error
 
 
 def _x86sim_freeze_record_matches(
@@ -1896,7 +2085,11 @@ def _x86sim_freeze_record_matches(
     freeze_index: _X86SimFreezeIndex | None = None,
 ) -> tuple[bool, bool]:
     """Return ``(confirmed_frozen, unverified_record_present)`` for an x86sim freeze file."""
-    exists, rec_uuid = _lookup_x86sim_freeze_record(paths, device_name, freeze_index=freeze_index)
+    exists, rec_uuid, read_error = _lookup_x86sim_freeze_record(
+        paths, device_name, freeze_index=freeze_index
+    )
+    if read_error:
+        return False, True
     if not exists:
         return False, False
     if not expected_uuids:
@@ -1916,7 +2109,8 @@ def _check_x86sim_freeze_records(
     expected_uuids: frozenset[str],
     *,
     freeze_index: _X86SimFreezeIndex | None = None,
-) -> tuple[bool, bool]:
+    prior_freeze_record_name: str | None = None,
+) -> tuple[bool, bool, str | None]:
     """Check candidate freeze filenames and verified UUID records in ``native_freeze_dir``."""
     has_unverified = False
     checked_names: set[str] = set()
@@ -1928,17 +2122,29 @@ def _check_x86sim_freeze_records(
             paths, name, expected_uuids, freeze_index=freeze_index
         )
         if confirmed:
-            return True, False
+            return True, False, name
+        if unverified:
+            has_unverified = True
+    idx = freeze_index if freeze_index is not None else _build_x86sim_freeze_index(paths)
+    if (
+        prior_freeze_record_name is not None
+        and prior_freeze_record_name not in checked_names
+        and prior_freeze_record_name in idx.by_name
+    ):
+        confirmed, unverified = _x86sim_freeze_record_matches(
+            paths, prior_freeze_record_name, expected_uuids, freeze_index=idx
+        )
+        if confirmed:
+            return True, False, prior_freeze_record_name
         if unverified:
             has_unverified = True
     if len(expected_uuids) == 1:
         expected_uuid = next(iter(expected_uuids))
-        idx = freeze_index if freeze_index is not None else _build_x86sim_freeze_index(paths)
         if expected_uuid in idx.verified_uuids:
-            return True, False
+            return True, False, idx.verified_uuid_names.get(expected_uuid)
         if idx.scan_incomplete:
             has_unverified = True
-    return False, has_unverified
+    return False, has_unverified, None
 
 
 def _has_x86sim_freeze_record(paths: SimboxPaths, device_name: str) -> bool:
@@ -2051,7 +2257,8 @@ def _entry_live_state_with_freeze_info(
     check_names: Iterable[str],
     *,
     freeze_index: _X86SimFreezeIndex | None = None,
-) -> tuple[str, bool]:
+    prior_freeze_record_name: str | None = None,
+) -> tuple[str, bool, str | None]:
     is_frozen_entry = entry.get("frozen") is True
     raw_state = entry.get("state") or entry.get("status")
     if raw_state is None and isinstance(entry.get("running"), bool):
@@ -2060,14 +2267,18 @@ def _entry_live_state_with_freeze_info(
     if backend is BackendKind.LINUX_X86SIM and normalized not in {"cold", "frozen"}:
         entry_uuid = _extract_entry_identity(entry, backend=backend)[1]
         expected_uuids = frozenset({entry_uuid}) if entry_uuid is not None else frozenset()
-        confirmed, unverified = _check_x86sim_freeze_records(
-            paths, check_names, expected_uuids, freeze_index=freeze_index
+        confirmed, unverified, confirmed_name = _check_x86sim_freeze_records(
+            paths,
+            check_names,
+            expected_uuids,
+            freeze_index=freeze_index,
+            prior_freeze_record_name=prior_freeze_record_name,
         )
         if confirmed:
-            return "frozen", False
+            return "frozen", False, confirmed_name
         if unverified:
-            return "unknown", True
-    return normalized, False
+            return "unknown", True, None
+    return normalized, False, None
 
 
 def _evaluate_all_stored_uuid_candidates(
@@ -2080,6 +2291,7 @@ def _evaluate_all_stored_uuid_candidates(
     parsed_entries: Sequence[tuple[Mapping[str, Any], str | None, str | None, tuple[str, ...]]],
     has_stable_cool_identity: bool,
     freeze_index: _X86SimFreezeIndex | None = None,
+    prior_freeze_record_name: str | None = None,
 ) -> tuple[bool, bool]:
     """Return ``(all_stored_uuids_cooled, any_unverified_freeze)`` across every stored UUID."""
     uuid_to_entries: dict[
@@ -2105,8 +2317,13 @@ def _evaluate_all_stored_uuid_candidates(
                     entry_ids_c.extend(raw_uuids_by_norm.get(cand_uuid, ()))
                     entry_ids_c.append(cand_uuid)
                     entry_ids_c.extend(non_uuid_search_terms)
-                st_c, unv_c = _entry_live_state_with_freeze_info(
-                    paths, backend, entry_c, entry_ids_c, freeze_index=freeze_index
+                st_c, unv_c, _name_c = _entry_live_state_with_freeze_info(
+                    paths,
+                    backend,
+                    entry_c,
+                    entry_ids_c,
+                    freeze_index=freeze_index,
+                    prior_freeze_record_name=prior_freeze_record_name,
                 )
                 if unv_c:
                     any_unverified = True
@@ -2118,8 +2335,12 @@ def _evaluate_all_stored_uuid_candidates(
                 cand_uuid,
                 *non_uuid_search_terms,
             ]
-            _confirmed, unv_absent = _check_x86sim_freeze_records(
-                paths, absent_names, frozenset({cand_uuid}), freeze_index=freeze_index
+            _confirmed, unv_absent, _name_a = _check_x86sim_freeze_records(
+                paths,
+                absent_names,
+                frozenset({cand_uuid}),
+                freeze_index=freeze_index,
+                prior_freeze_record_name=prior_freeze_record_name,
             )
             if unv_absent:
                 any_unverified = True
@@ -2177,6 +2398,35 @@ def _simlock_resource_is_android_serial(resource: str) -> bool:
     return _is_android_transient_serial(suffix)
 
 
+def _check_x86sim_cached_grant_freeze(
+    paths: SimboxPaths,
+    slot: WarmPoolSlot,
+    *,
+    clean_name: str,
+    merged_guard: Sequence[str],
+    lock_acquired: bool,
+) -> tuple[bool, bool, str | None]:
+    """Check x86sim freeze evidence under ``.freeze.lock`` before granting a cached lease."""
+    if not lock_acquired:
+        return False, True, None
+    idx = _build_x86sim_freeze_index(paths)
+    check_names = _merge_aliases(
+        (clean_name,),
+        slot.all_aliases(),
+        merged_guard,
+        backend=BackendKind.LINUX_X86SIM,
+        max_items=None,
+    )
+    expected_uuids = frozenset(u for a in check_names if (u := _extract_uuid(a)) is not None)
+    return _check_x86sim_freeze_records(
+        paths,
+        check_names,
+        expected_uuids,
+        freeze_index=idx,
+        prior_freeze_record_name=slot.freeze_record_name,
+    )
+
+
 def _probe_live_device(
     paths: SimboxPaths,
     backend: BackendKind,
@@ -2187,6 +2437,7 @@ def _probe_live_device(
     match_aliases: Iterable[str] = (),
     evaluate_all_stored_uuids: bool = False,
     freeze_index: _X86SimFreezeIndex | None = None,
+    prior_freeze_record_name: str | None = None,
 ) -> _LiveDeviceProbe:
     """Probe live driver inventory with disambiguated display-name and Android-serial handling."""
     direct_uuid = _extract_uuid(device_name) if backend is not BackendKind.ANDROID else None
@@ -2258,15 +2509,16 @@ def _probe_live_device(
             if direct_uuid is not None
             else frozenset(u for u in search_uuids if u is not None)
         )
-        confirmed_frozen, unverified_freeze = (
+        confirmed_frozen, unverified_freeze, confirmed_record_name = (
             _check_x86sim_freeze_records(
                 paths,
                 (device_name, *non_uuid_search_terms),
                 primary_expected_uuids,
                 freeze_index=x86_freeze_index,
+                prior_freeze_record_name=prior_freeze_record_name,
             )
             if backend is BackendKind.LINUX_X86SIM
-            else (False, False)
+            else (False, False, None)
         )
         frozen_state = "frozen" if confirmed_frozen else "unknown"
         error_persistent = _merge_aliases(
@@ -2289,6 +2541,7 @@ def _probe_live_device(
             ambiguous_display_name=False,
             raw_canonical_uuid=stored_raw_unique_uuid,
             unverified_freeze_record=unverified_freeze,
+            verified_freeze_record_name=confirmed_record_name,
             probe_error="inventory unavailable (driver does not expose a usable list_devices())",
         )
 
@@ -2391,6 +2644,7 @@ def _probe_live_device(
                 parsed_entries=parsed_entries,
                 has_stable_cool_identity=has_stable_cool_identity,
                 freeze_index=x86_freeze_index,
+                prior_freeze_record_name=prior_freeze_record_name,
             )
         )
 
@@ -2399,7 +2653,7 @@ def _probe_live_device(
             # Every stored candidate UUID and display alias was already evaluated per-UUID in
             # _evaluate_all_stored_uuid_candidates; do not treat one candidate's verified freeze
             # file as unverified against the combined multi-UUID set.
-            confirmed_frozen, primary_unverified_freeze = False, False
+            confirmed_frozen, primary_unverified_freeze, confirmed_record_name = False, False, None
         else:
             primary_expected_uuids = (
                 frozenset({direct_uuid})
@@ -2415,15 +2669,16 @@ def _probe_live_device(
             else:
                 absent_primary_names.extend(raw_search_uuids)
             absent_primary_names.extend(non_uuid_search_terms)
-            confirmed_frozen, primary_unverified_freeze = (
+            confirmed_frozen, primary_unverified_freeze, confirmed_record_name = (
                 _check_x86sim_freeze_records(
                     paths,
                     absent_primary_names,
                     primary_expected_uuids,
                     freeze_index=x86_freeze_index,
+                    prior_freeze_record_name=prior_freeze_record_name,
                 )
                 if backend is BackendKind.LINUX_X86SIM
-                else (False, False)
+                else (False, False, None)
             )
         unverified_freeze = primary_unverified_freeze or any_candidate_unverified_freeze
         frozen_state = "frozen" if confirmed_frozen else "cold"
@@ -2483,6 +2738,7 @@ def _probe_live_device(
                 )
             ),
             unverified_freeze_record=unverified_freeze,
+            verified_freeze_record_name=confirmed_record_name,
         )
 
     if len(matched) == 1:
@@ -2536,8 +2792,15 @@ def _probe_live_device(
             if backend is BackendKind.LINUX_X86SIM
             else guard_aliases
         )
-        live_state, primary_unverified_freeze = _entry_live_state_with_freeze_info(
-            paths, backend, entry, freeze_check_names, freeze_index=x86_freeze_index
+        live_state, primary_unverified_freeze, confirmed_record_name = (
+            _entry_live_state_with_freeze_info(
+                paths,
+                backend,
+                entry,
+                freeze_check_names,
+                freeze_index=x86_freeze_index,
+                prior_freeze_record_name=prior_freeze_record_name,
+            )
         )
         unverified_freeze = primary_unverified_freeze or any_candidate_unverified_freeze
         return _LiveDeviceProbe(
@@ -2565,6 +2828,7 @@ def _probe_live_device(
                 )
             ),
             unverified_freeze_record=unverified_freeze,
+            verified_freeze_record_name=confirmed_record_name,
         )
 
     # Ambiguous display name matching multiple distinct devices: NEVER merge their UUIDs into
@@ -2582,7 +2846,7 @@ def _probe_live_device(
             if entry.get("ambiguous") is True:
                 any_row_marked_ambiguous = True
             all_ephemeral.extend(_extract_live_android_serials(entry))
-        st_m, unv_m = _entry_live_state_with_freeze_info(
+        st_m, unv_m, _name_m = _entry_live_state_with_freeze_info(
             paths,
             backend,
             entry,
@@ -2590,6 +2854,7 @@ def _probe_live_device(
             if backend is BackendKind.LINUX_X86SIM
             else entry_ids,
             freeze_index=x86_freeze_index,
+            prior_freeze_record_name=prior_freeze_record_name,
         )
         if unv_m:
             ambig_unverified_freeze = True
@@ -4273,6 +4538,260 @@ def _fail_closed_on_probe_error(
     return None
 
 
+def _grant_renewed_slot_locked(
+    clean_paths: SimboxPaths,
+    snapshot: WarmPoolSnapshot,
+    renew_slot: WarmPoolSlot,
+    *,
+    action: str,
+    clean_name: str,
+    clean_backend: BackendKind,
+    clean_owner: str | None,
+    clean_ttl: int,
+    clean_auto_warm: bool,
+    clean_dry_run: bool,
+    merged_persistent: tuple[str, ...],
+    merged_guard: tuple[str, ...],
+    effective_android_confirmed: bool,
+    started: float,
+) -> tuple[WarmPoolActionResult | None, WarmPoolSlot, tuple[str, ...], tuple[str, ...]]:
+    """Renew an active lease under ``warm_pool_lock`` (and ``.freeze.lock`` for x86sim)."""
+    with contextlib.ExitStack() as freeze_stack:
+        if clean_backend is BackendKind.LINUX_X86SIM:
+            freeze_lock_ok = freeze_stack.enter_context(_x86sim_freeze_lock(clean_paths))
+            is_frozen, is_unverified, freeze_name = _check_x86sim_cached_grant_freeze(
+                clean_paths,
+                renew_slot,
+                clean_name=clean_name,
+                merged_guard=merged_guard,
+                lock_acquired=freeze_lock_ok,
+            )
+            if is_frozen or is_unverified:
+                observed_state = "frozen" if is_frozen else "cold"
+                if not clean_auto_warm:
+                    return (
+                        WarmPoolActionResult(
+                            ok=False,
+                            action="acquire",
+                            slot_id=renew_slot.slot_id,
+                            device_name=renew_slot.device_name,
+                            backend=clean_backend,
+                            state=observed_state,
+                            previous_state=renew_slot.state,
+                            transition="not_warm",
+                            detail=(
+                                f"Active leased slot {renew_slot.slot_id!r} "
+                                f"(lease_id={renew_slot.lease_id!r}) is in state "
+                                f"{observed_state!r}, not 'warm'. Pass auto_warm=True "
+                                "to recover it while retaining the existing lease."
+                            ),
+                            slot=renew_slot,
+                            duration_ms=_duration_ms(started),
+                            data={
+                                "auto_warm": False,
+                                "lease_id": renew_slot.lease_id,
+                                "lease_owner": renew_slot.lease_owner,
+                                "live_state": observed_state,
+                            },
+                        ),
+                        renew_slot,
+                        merged_persistent,
+                        merged_guard,
+                    )
+                observed_renew = replace(
+                    renew_slot,
+                    state=observed_state,
+                    freeze_record_name=(
+                        freeze_name if is_frozen else renew_slot.freeze_record_name
+                    ),
+                )
+                return None, observed_renew, merged_persistent, merged_guard
+        # CodeRabbit 1829 + Astra P2 New #3: Read fresh clock AFTER final simlock check!
+        grant_now = datetime.now(UTC)
+        expires_at = _format_utc_iso(grant_now + timedelta(seconds=clean_ttl))
+        renewed = replace(
+            renew_slot,
+            state="leased",
+            lease_owner=clean_owner,
+            lease_id=renew_slot.lease_id or f"wpl-{secrets.token_hex(8)}",
+            lease_expires_at=expires_at,
+            pending_op=None,
+            pending_op_id=None,
+            pending_op_pid=None,
+            pending_op_host=None,
+            updated_at=_format_utc_iso(grant_now),
+            last_error=None,
+            revision=renew_slot.revision + 1,
+            lease_generation=renew_slot.lease_generation + 1,
+            aliases=merged_persistent,
+            identity_unresolved=(
+                False if effective_android_confirmed else renew_slot.identity_unresolved
+            ),
+            cooling_pending=False,
+            late_cool_eligible=False,
+            last_released_lease_id=None,
+            last_released_owner=None,
+            last_released_uuid=None,
+            last_released_selector=None,
+            freeze_record_name=None,
+        )
+        if not clean_dry_run:
+            _save_snapshot_locked(
+                clean_paths,
+                _upsert_lease_grant(snapshot, renewed, now=grant_now, now_iso=renewed.updated_at),
+            )
+    return (
+        WarmPoolActionResult(
+            ok=True,
+            action=action,
+            slot_id=renewed.slot_id,
+            device_name=renewed.device_name,
+            backend=clean_backend,
+            state="leased",
+            previous_state=renew_slot.state,
+            transition="dry_run" if clean_dry_run else "renewed",
+            detail=f"Renewed warm pool lease {renewed.lease_id} for {renewed.device_name!r}",
+            slot=renewed,
+            duration_ms=_duration_ms(started),
+            data={
+                "lease_id": renewed.lease_id,
+                "lease_expires_at": expires_at,
+                "lease_generation": renewed.lease_generation,
+            },
+        ),
+        renewed,
+        merged_persistent,
+        merged_guard,
+    )
+
+
+def _grant_warm_slot_locked(
+    clean_paths: SimboxPaths,
+    snapshot: WarmPoolSnapshot,
+    warm_slot: WarmPoolSlot,
+    *,
+    clean_name: str,
+    clean_backend: BackendKind,
+    clean_owner: str | None,
+    clean_preset: str | None,
+    clean_ttl: int,
+    clean_auto_warm: bool,
+    clean_dry_run: bool,
+    merged_persistent: tuple[str, ...],
+    merged_guard: tuple[str, ...],
+    started: float,
+) -> tuple[WarmPoolActionResult | None, WarmPoolSlot, tuple[str, ...], tuple[str, ...]]:
+    """Acquire an already-warm slot under ``warm_pool_lock`` (and ``.freeze.lock`` for x86sim)."""
+    with contextlib.ExitStack() as freeze_stack:
+        if clean_backend is BackendKind.LINUX_X86SIM:
+            freeze_lock_ok = freeze_stack.enter_context(_x86sim_freeze_lock(clean_paths))
+            is_frozen, is_unverified, freeze_name = _check_x86sim_cached_grant_freeze(
+                clean_paths,
+                warm_slot,
+                clean_name=clean_name,
+                merged_guard=merged_guard,
+                lock_acquired=freeze_lock_ok,
+            )
+            if is_frozen or is_unverified:
+                observed_state = "frozen" if is_frozen else "cold"
+                next_freeze_name = freeze_name if is_frozen else warm_slot.freeze_record_name
+                if not clean_auto_warm:
+                    updated_frozen = replace(
+                        warm_slot,
+                        state=observed_state,
+                        freeze_record_name=next_freeze_name,
+                        revision=warm_slot.revision + 1,
+                        updated_at=utc_now_iso(),
+                    )
+                    if not clean_dry_run:
+                        _save_snapshot_locked(clean_paths, _upsert_slot(snapshot, updated_frozen))
+                    return (
+                        WarmPoolActionResult(
+                            ok=False,
+                            action="acquire",
+                            slot_id=updated_frozen.slot_id,
+                            device_name=updated_frozen.device_name,
+                            backend=clean_backend,
+                            state=observed_state,
+                            previous_state=warm_slot.state,
+                            transition="not_warm",
+                            detail=(
+                                f"Slot {updated_frozen.slot_id!r} is in state "
+                                f"{observed_state!r}, not 'warm'. Warm it first or "
+                                "pass auto_warm=True."
+                            ),
+                            slot=updated_frozen,
+                            duration_ms=_duration_ms(started),
+                            data={"auto_warm": False, "live_state": observed_state},
+                        ),
+                        updated_frozen,
+                        merged_persistent,
+                        merged_guard,
+                    )
+                observed_slot = replace(
+                    warm_slot,
+                    state=observed_state,
+                    freeze_record_name=next_freeze_name,
+                )
+                return None, observed_slot, merged_persistent, merged_guard
+        # CodeRabbit 1902 + Astra P2 New #3: Read fresh clock AFTER final simlock check!
+        grant_now = datetime.now(UTC)
+        lease_id = f"wpl-{secrets.token_hex(8)}"
+        expires_at = _format_utc_iso(grant_now + timedelta(seconds=clean_ttl))
+        leased_slot = WarmPoolSlot(
+            slot_id=warm_slot.slot_id,
+            device_name=warm_slot.device_name,
+            backend=clean_backend,
+            preset=clean_preset or warm_slot.preset,
+            state="leased",
+            lease_owner=clean_owner,
+            lease_id=lease_id,
+            lease_expires_at=expires_at,
+            pending_op=None,
+            updated_at=_format_utc_iso(grant_now),
+            last_error=None,
+            revision=warm_slot.revision + 1,
+            lease_generation=warm_slot.lease_generation + 1,
+            inventory_generation=warm_slot.inventory_generation,
+            aliases=merged_persistent,
+            identity_unresolved=False,
+            freeze_record_name=None,
+        )
+        if not clean_dry_run:
+            _save_snapshot_locked(
+                clean_paths,
+                _upsert_lease_grant(
+                    snapshot, leased_slot, now=grant_now, now_iso=leased_slot.updated_at
+                ),
+            )
+    return (
+        WarmPoolActionResult(
+            ok=True,
+            action="acquire",
+            slot_id=leased_slot.slot_id,
+            device_name=leased_slot.device_name,
+            backend=clean_backend,
+            state="leased",
+            previous_state=warm_slot.state,
+            transition="dry_run" if clean_dry_run else "acquired",
+            detail=(
+                f"Acquired warm slot {leased_slot.slot_id!r} for {clean_owner!r} "
+                f"(lease_id={lease_id})"
+            ),
+            slot=leased_slot,
+            duration_ms=_duration_ms(started),
+            data={
+                "lease_id": lease_id,
+                "lease_expires_at": expires_at,
+                "lease_generation": leased_slot.lease_generation,
+            },
+        ),
+        leased_slot,
+        merged_persistent,
+        merged_guard,
+    )
+
+
 def _evaluate_warm_or_acquire_locked(
     clean_paths: SimboxPaths,
     snapshot: WarmPoolSnapshot,
@@ -4977,66 +5496,21 @@ def _evaluate_warm_or_acquire_locked(
             if renew_slot is not None:
                 if needs_inventory_before_grant:
                     return None, renew_slot, merged_persistent, merged_guard
-                # CodeRabbit 1829 + Astra P2 New #3: Read fresh clock AFTER final simlock check!
-                grant_now = datetime.now(UTC)
-                expires_at = _format_utc_iso(grant_now + timedelta(seconds=clean_ttl))
-                renewed = replace(
+                return _grant_renewed_slot_locked(
+                    clean_paths,
+                    snapshot,
                     renew_slot,
-                    state="leased",
-                    lease_owner=clean_owner,
-                    lease_id=renew_slot.lease_id or f"wpl-{secrets.token_hex(8)}",
-                    lease_expires_at=expires_at,
-                    pending_op=None,
-                    pending_op_id=None,
-                    pending_op_pid=None,
-                    pending_op_host=None,
-                    updated_at=_format_utc_iso(grant_now),
-                    last_error=None,
-                    revision=renew_slot.revision + 1,
-                    lease_generation=renew_slot.lease_generation + 1,
-                    aliases=merged_persistent,
-                    identity_unresolved=(
-                        False if effective_android_confirmed else renew_slot.identity_unresolved
-                    ),
-                    cooling_pending=False,
-                    late_cool_eligible=False,
-                    last_released_lease_id=None,
-                    last_released_owner=None,
-                    last_released_uuid=None,
-                    last_released_selector=None,
-                )
-                if not clean_dry_run:
-                    _save_snapshot_locked(
-                        clean_paths,
-                        _upsert_lease_grant(
-                            snapshot, renewed, now=grant_now, now_iso=renewed.updated_at
-                        ),
-                    )
-                return (
-                    WarmPoolActionResult(
-                        ok=True,
-                        action=action,
-                        slot_id=renewed.slot_id,
-                        device_name=renewed.device_name,
-                        backend=clean_backend,
-                        state="leased",
-                        previous_state=renew_slot.state,
-                        transition="dry_run" if clean_dry_run else "renewed",
-                        detail=(
-                            f"Renewed warm pool lease {renewed.lease_id} for "
-                            f"{renewed.device_name!r}"
-                        ),
-                        slot=renewed,
-                        duration_ms=_duration_ms(started),
-                        data={
-                            "lease_id": renewed.lease_id,
-                            "lease_expires_at": expires_at,
-                            "lease_generation": renewed.lease_generation,
-                        },
-                    ),
-                    renewed,
-                    merged_persistent,
-                    merged_guard,
+                    action=action,
+                    clean_name=clean_name,
+                    clean_backend=clean_backend,
+                    clean_owner=clean_owner,
+                    clean_ttl=clean_ttl,
+                    clean_auto_warm=clean_auto_warm,
+                    clean_dry_run=clean_dry_run,
+                    merged_persistent=merged_persistent,
+                    merged_guard=merged_guard,
+                    effective_android_confirmed=effective_android_confirmed,
+                    started=started,
                 )
 
             # CodeRabbit R5 #3 & R6 #1: An alias-matched row ALREADY holds an active lease for
@@ -5150,60 +5624,20 @@ def _evaluate_warm_or_acquire_locked(
                         merged_persistent,
                         merged_guard,
                     )
-                # CodeRabbit 1902 + Astra P2 New #3: Read fresh clock AFTER final simlock check!
-                grant_now = datetime.now(UTC)
-                lease_id = f"wpl-{secrets.token_hex(8)}"
-                expires_at = _format_utc_iso(grant_now + timedelta(seconds=clean_ttl))
-                leased_slot = WarmPoolSlot(
-                    slot_id=warm_slot.slot_id,
-                    device_name=warm_slot.device_name,
-                    backend=clean_backend,
-                    preset=clean_preset or warm_slot.preset,
-                    state="leased",
-                    lease_owner=clean_owner,
-                    lease_id=lease_id,
-                    lease_expires_at=expires_at,
-                    pending_op=None,
-                    updated_at=_format_utc_iso(grant_now),
-                    last_error=None,
-                    revision=warm_slot.revision + 1,
-                    lease_generation=warm_slot.lease_generation + 1,
-                    inventory_generation=warm_slot.inventory_generation,
-                    aliases=merged_persistent,
-                    identity_unresolved=False,
-                )
-                if not clean_dry_run:
-                    _save_snapshot_locked(
-                        clean_paths,
-                        _upsert_lease_grant(
-                            snapshot, leased_slot, now=grant_now, now_iso=leased_slot.updated_at
-                        ),
-                    )
-                return (
-                    WarmPoolActionResult(
-                        ok=True,
-                        action="acquire",
-                        slot_id=leased_slot.slot_id,
-                        device_name=leased_slot.device_name,
-                        backend=clean_backend,
-                        state="leased",
-                        previous_state=warm_slot.state,
-                        transition="dry_run" if clean_dry_run else "acquired",
-                        detail=(
-                            f"Acquired warm slot {leased_slot.slot_id!r} for {clean_owner!r} "
-                            f"(lease_id={lease_id})"
-                        ),
-                        slot=leased_slot,
-                        duration_ms=_duration_ms(started),
-                        data={
-                            "lease_id": lease_id,
-                            "lease_expires_at": expires_at,
-                            "lease_generation": leased_slot.lease_generation,
-                        },
-                    ),
-                    leased_slot,
-                    merged_persistent,
-                    merged_guard,
+                return _grant_warm_slot_locked(
+                    clean_paths,
+                    snapshot,
+                    warm_slot,
+                    clean_name=clean_name,
+                    clean_backend=clean_backend,
+                    clean_owner=clean_owner,
+                    clean_preset=clean_preset,
+                    clean_ttl=clean_ttl,
+                    clean_auto_warm=clean_auto_warm,
+                    clean_dry_run=clean_dry_run,
+                    merged_persistent=merged_persistent,
+                    merged_guard=merged_guard,
+                    started=started,
                 )
             if not clean_auto_warm:
                 # CodeRabbit R3 #9 & R4 #5: Defer not_warm on the pre-probe fast path whenever
@@ -5429,6 +5863,11 @@ def _warm_or_acquire_slot(
         clean_name,
         resolved_driver,
         match_aliases=known_guard,
+        prior_freeze_record_name=(
+            fast_slot.freeze_record_name
+            if fast_slot is not None and clean_backend is BackendKind.LINUX_X86SIM
+            else None
+        ),
     )
     combined_persistent = _merge_aliases(
         probe.persistent_aliases,
@@ -5724,6 +6163,9 @@ def _warm_or_acquire_slot(
                 ),
                 updated_at=utc_now_iso(),
                 last_error=None,
+                freeze_record_name=(
+                    existing_slot.freeze_record_name if existing_slot is not None else None
+                ),
             )
             _register_local_op(my_op_id)
             reserved = True
@@ -5731,6 +6173,19 @@ def _warm_or_acquire_slot(
 
         # Phase 2: Execute driver I/O outside lock. Unexpected crashes unregister local op
         # in `finally:` while leaving pending_op on disk for reconcile_warm_pool().
+        effective_pre_probed_live_state = (
+            "frozen"
+            if (clean_backend is BackendKind.LINUX_X86SIM and previous_state == "frozen")
+            else (
+                None
+                if (
+                    clean_backend is BackendKind.LINUX_X86SIM
+                    and previous_state == "cold"
+                    and probe.live_state == "warm"
+                )
+                else probe.live_state
+            )
+        )
         try:
             ok, final_state, warm_transition, detail, extra_data = _execute_backend_warm(
                 clean_paths,
@@ -5739,7 +6194,7 @@ def _warm_or_acquire_slot(
                 preset=effective_preset,
                 driver=resolved_driver,
                 is_default_builtin=is_default_builtin,
-                pre_probed_live_state=probe.live_state,
+                pre_probed_live_state=effective_pre_probed_live_state,
             )
         except (SimboxError, OSError) as exc:
             ok = False
@@ -6450,6 +6905,7 @@ def _warm_or_acquire_slot(
                 inventory_generation=cur_slot.inventory_generation,
                 aliases=merged_post_persistent,
                 identity_unresolved=next_identity_unresolved,
+                freeze_record_name=(None if ok else cur_slot.freeze_record_name),
                 updated_at=commit_updated_at,
                 last_error=(
                     result_detail
@@ -7188,6 +7644,11 @@ def _cool_pool_device_impl(
                 clean_name,
                 resolved_driver,
                 match_aliases=known_guard,
+                prior_freeze_record_name=(
+                    initial_slot.freeze_record_name
+                    if initial_slot is not None and clean_backend is BackendKind.LINUX_X86SIM
+                    else None
+                ),
             )
             combined_persistent = _merge_aliases(
                 probe.persistent_aliases,
@@ -7727,6 +8188,9 @@ def _cool_pool_device_impl(
                     last_released_selector=(
                         existing_slot.last_released_selector if existing_slot is not None else None
                     ),
+                    freeze_record_name=(
+                        existing_slot.freeze_record_name if existing_slot is not None else None
+                    ),
                 )
                 _register_local_op(my_op_id)
                 reserved = True
@@ -8122,6 +8586,19 @@ def _cool_pool_device_impl(
                 result_warnings=result_warnings,
                 out_data=out_data,
             )
+            result_detail = _apply_unrelated_freeze_conflict(
+                clean_paths,
+                backend=clean_backend,
+                selected_op=selected_op,
+                target_slot_id=target_slot_id,
+                dispatch_device_name=dispatch_device_name,
+                cur_slot=cur_slot,
+                backend_stop_ok=ok,
+                guard_lost=guard_lost,
+                result_detail=result_detail,
+                result_warnings=result_warnings,
+                out_data=out_data,
+            )
             out_data["cooling_completed"] = backend_cool_completed
             final_slot = WarmPoolSlot(
                 slot_id=target_slot_id,
@@ -8154,6 +8631,22 @@ def _cool_pool_device_impl(
                 last_released_owner=cur_slot.last_released_owner,
                 last_released_uuid=cur_slot.last_released_uuid,
                 last_released_selector=cur_slot.last_released_selector,
+                freeze_record_name=(
+                    dispatch_device_name
+                    if (
+                        clean_backend is BackendKind.LINUX_X86SIM
+                        and backend_cool_completed
+                        and final_state == "frozen"
+                        and selected_op in {"freeze", "turbo_freeze"}
+                    )
+                    else (
+                        cur_slot.freeze_record_name
+                        if (
+                            clean_backend is BackendKind.LINUX_X86SIM and not backend_cool_completed
+                        )
+                        else None
+                    )
+                ),
                 updated_at=utc_now_iso(),
                 last_error=None if result_ok else result_detail,
             )
@@ -8888,6 +9381,18 @@ def release_warm_slot(
                     f"before running 'simbox turbo thaw {cool_dispatch_name}')."
                 )
             )
+        elif cool_res.data.get("unrelated_freeze_record"):
+            raw_detail = (
+                f"Released lease {prev_lease_id or 'none'} for {target_slot_id!r}, "
+                f"but cooling is blocked by an unrelated freeze record ({cool_res.detail}); "
+                "an operator must resolve the conflicting record before cooling can proceed."
+                if released_now
+                else (
+                    f"Lease already released for {target_slot_id!r}, but cooling is blocked "
+                    f"by an unrelated freeze record ({cool_res.detail}); an operator must "
+                    "resolve the conflicting record before cooling can proceed."
+                )
+            )
         elif released_now:
             raw_detail = (
                 f"Released lease {prev_lease_id or 'none'} for {target_slot_id!r}, "
@@ -8910,6 +9415,10 @@ def release_warm_slot(
         }
         if manual_recovery_required:
             rel_data["manual_recovery_required"] = True
+        if cool_res.data.get("unrelated_freeze_record"):
+            rel_data["unrelated_freeze_record"] = True
+            if cool_res.data.get("blocking_freeze_uuid") is not None:
+                rel_data["blocking_freeze_uuid"] = cool_res.data["blocking_freeze_uuid"]
         return WarmPoolActionResult(
             ok=cool_res.ok,
             action="release",
@@ -9082,7 +9591,21 @@ def reconcile_warm_pool(
 
         # Phase 3: Re-acquire lock and commit ONLY unchanged slots with no live pending_op owner.
         gen_conflicted_keys: set[tuple[BackendKind, str]] = set()
-        with warm_pool_lock(clean_paths):
+        with warm_pool_lock(clean_paths), contextlib.ExitStack() as freeze_stack:
+            effective_x86sim_freeze_index: _X86SimFreezeIndex | None = None
+            if BackendKind.LINUX_X86SIM in live_entries_by_backend:
+                freeze_lock_ok = freeze_stack.enter_context(_x86sim_freeze_lock(clean_paths))
+                effective_x86sim_freeze_index = (
+                    _revalidate_x86sim_freeze_index(clean_paths, x86sim_freeze_index)
+                    if freeze_lock_ok
+                    else _X86SimFreezeIndex(
+                        by_name={},
+                        verified_uuids=frozenset(),
+                        verified_uuid_names={},
+                        scan_incomplete=True,
+                        dir_signature=None,
+                    )
+                )
             now = datetime.now(UTC)
             current = _load_snapshot_locked(clean_paths)
             reconciled_slots: list[WarmPoolSlot] = []
@@ -9125,7 +9648,14 @@ def reconcile_warm_pool(
                     match_aliases=slot.all_aliases(),
                     evaluate_all_stored_uuids=True,
                     freeze_index=(
-                        x86sim_freeze_index if slot.backend is BackendKind.LINUX_X86SIM else None
+                        effective_x86sim_freeze_index
+                        if slot.backend is BackendKind.LINUX_X86SIM
+                        else None
+                    ),
+                    prior_freeze_record_name=(
+                        slot.freeze_record_name
+                        if slot.backend is BackendKind.LINUX_X86SIM
+                        else None
                     ),
                 )
                 live_state = probe.live_state
@@ -9381,6 +9911,18 @@ def reconcile_warm_pool(
                 #   None), ALWAYS advance inventory_generation and persist the snapshot even when
                 #   no semantic field changed, because ephemeral live serial(s) are not persisted
                 #   on the row and a concurrent unlocked acquire may hold a superseded serial!
+                next_freeze_record_name = (
+                    probe.verified_freeze_record_name
+                    if probe.verified_freeze_record_name is not None
+                    else (
+                        slot.freeze_record_name
+                        if (
+                            slot.backend is BackendKind.LINUX_X86SIM
+                            and probe.unverified_freeze_record
+                        )
+                        else None
+                    )
+                )
                 slot_mutated = (
                     slot.pending_op is not None
                     or slot.state != target_state
@@ -9392,6 +9934,7 @@ def reconcile_warm_pool(
                     or slot.identity_unresolved != next_identity_unresolved
                     or slot.cooling_pending != next_cooling_pending
                     or slot.late_cool_eligible != next_late_cool_eligible
+                    or slot.freeze_record_name != next_freeze_record_name
                     or android_confirmed_ambiguous
                 )
                 android_inventory_observed = (
@@ -9426,6 +9969,7 @@ def reconcile_warm_pool(
                     last_released_owner=slot.last_released_owner,
                     last_released_uuid=slot.last_released_uuid,
                     last_released_selector=slot.last_released_selector,
+                    freeze_record_name=next_freeze_record_name,
                     updated_at=utc_now_iso() if slot_mutated else slot.updated_at,
                     last_error=next_error,
                 )
