@@ -2635,4 +2635,167 @@ def test_start_device_settles_transient_starting_state_after_wait_home(
     boot_preserved = client.start_device("iphone18", wait_home=True, home_timeout=5.0)
     assert boot_preserved.state == "starting"
     assert len(observed_timeouts) == 2
-    assert all(0.0 < t <= 2.5 for t in observed_timeouts)
+    assert all(0.0 < t <= 5.0 for t in observed_timeouts)
+
+
+def test_start_device_bounded_settle_fail_closed_and_slow_restart_readiness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Stage 2 #66-2 + settle fail-closed regressions:
+    1. Slow real-host x86sim back-to-back restart where ``wait home`` returns early while
+       ``device list --json`` (~2.1s/poll) reports ``starting/home=False`` for +21s settles cleanly
+       to ``running/home=True`` within the bounded post-wait budget.
+    2. Initial timeout, missing target, ``starting -> missing``, ``starting -> timeout``,
+       ``running/home=False``, ``running/hung=True``, and terminal ``off`` NEVER fabricate
+       ``running`` / ready in ``NativeSimulatorClient`` or ``LinuxX86SimDriver.boot_device()``.
+    3. ``wait_home=False`` still returns immediately without calling ``list_devices``.
+    """
+    from typing import Any
+
+    from simbox.fabric.drivers.linux_x86sim import LinuxX86SimDriver
+
+    exe = tmp_path / "x86sim"
+    exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    exe.chmod(0o700)
+    paths = SimboxPaths(home=tmp_path / "home")
+
+    def _run_driver_case(
+        steps: list[str],
+        *,
+        wait_elapsed: float = 0.0,
+        home_timeout: float = 180.0,
+    ) -> tuple[Any, list[tuple[str, float]]]:
+        clock = [100.0]
+
+        def _advance(sec: float) -> None:
+            clock[0] += max(0.0, float(sec))
+
+        monkeypatch.setattr("simbox.native.client.time.monotonic", lambda: clock[0])
+        monkeypatch.setattr("simbox.native.client.time.sleep", _advance)
+        seq = iter(steps if home_timeout != 180.0 else ["off", *steps])
+        polls: list[tuple[str, float]] = []
+
+        def _fake_run_bounded(
+            argv: list[str], *, timeout: float = 30.0, **_kw: object
+        ) -> subprocess.CompletedProcess[str]:
+            args = list(argv[1:])
+            if args == ["device", "list", "--json"]:
+                step = next(seq, "missing")
+                polls.append((step, round(timeout, 2)))
+                if step == "timeout":
+                    _advance(timeout)
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                if step in {"starting", "running_no_home", "running_hung"}:
+                    _advance(min(2.1, timeout))
+                if step == "missing":
+                    rows: list[dict[str, object]] = []
+                elif step == "ready":
+                    rows = [
+                        {
+                            "name": "iphone18",
+                            "id": "1",
+                            "installed": True,
+                            "state": "running",
+                            "home": True,
+                            "hung": False,
+                        }
+                    ]
+                elif step == "running_no_home":
+                    rows = [
+                        {
+                            "name": "iphone18",
+                            "id": "1",
+                            "installed": True,
+                            "state": "running",
+                            "home": False,
+                            "hung": False,
+                        }
+                    ]
+                elif step == "running_hung":
+                    rows = [
+                        {
+                            "name": "iphone18",
+                            "id": "1",
+                            "installed": True,
+                            "state": "running",
+                            "home": True,
+                            "hung": True,
+                        }
+                    ]
+                else:
+                    rows = [
+                        {
+                            "name": "iphone18",
+                            "id": "1",
+                            "installed": True,
+                            "state": step,
+                            "home": False,
+                            "hung": False,
+                        }
+                    ]
+                return subprocess.CompletedProcess(
+                    argv, 0, json.dumps({"schema": 1, "phones": rows}), ""
+                )
+            if args[:4] == ["--phone", "iphone18", "wait", "home"]:
+                _advance(wait_elapsed)
+                return subprocess.CompletedProcess(argv, 0, "ok\n", "")
+            if args == ["start", "iphone18"]:
+                return subprocess.CompletedProcess(argv, 0, "ok\n", "")
+            raise AssertionError(f"Unexpected argv: {argv}")
+
+        monkeypatch.setattr("simbox.native.models.run_bounded", _fake_run_bounded)
+        native = NativeSimulatorClient(binary_path=exe, paths=paths)
+        if home_timeout != 180.0:
+            return native.start_device("iphone18", wait_home=True, home_timeout=home_timeout), polls
+        return LinuxX86SimDriver(paths=paths, client=native).boot_device("iphone18"), polls
+
+    # 1. Slow real-host restart (+21s of starting/home=False across 10 x 2.1s polls -> ready).
+    slow_res, slow_polls = _run_driver_case(["starting"] * 10 + ["ready"], wait_elapsed=13.5)
+    assert slow_res.ok is True
+    assert slow_res.data["boot"]["state"] == "running"
+    assert slow_res.data["boot"]["reached_home"] is True
+    assert [s for s, _t in slow_polls] == ["off", *(["starting"] * 10), "ready"]
+
+    # 2. Positive transition from running/home=False -> running/home=True.
+    no_home_then_ready, nh_polls = _run_driver_case(["running_no_home", "ready"])
+    assert no_home_then_ready.ok is True
+    assert [s for s, _t in nh_polls] == ["off", "running_no_home", "ready"]
+
+    # 3. Fail-closed cases: none may report ok=True or fabricate state="running"!
+    for fail_steps, expected_state in (
+        (["timeout"], "unknown"),
+        (["missing"], "unknown"),
+        (["starting", "timeout"], "starting"),
+        (["starting", "missing"], "starting"),
+        (["off"], "off"),
+        (["running_no_home", "timeout"], "running"),
+        (["running_hung", "timeout"], "running"),
+    ):
+        res, seen_polls = _run_driver_case(fail_steps)
+        assert res.ok is False, (fail_steps, res.detail, res.data)
+        assert res.data["boot"]["state"] == expected_state, (fail_steps, res.data)
+        if expected_state == "running":
+            assert res.data["boot"]["reached_home"] is False
+        assert [s for s, _t in seen_polls] == ["off", *fail_steps]
+
+    # 4. Huge home_timeout still caps post-wait settle strictly at 60s and query_timeout at 30s.
+    capped_boot, capped_polls = _run_driver_case(["starting"] * 40, home_timeout=86_400.0)
+    assert capped_boot.state == "starting"
+    assert capped_boot.reached_home is False
+    assert all(0.0 < t <= 30.0 for _s, t in capped_polls)
+    assert len(capped_polls) < 35
+
+    # 5. wait_home=False keeps existing immediate return with zero list_devices calls.
+    no_wait_calls: list[list[str]] = []
+    monkeypatch.setattr(
+        "simbox.native.models.run_bounded",
+        lambda argv, **_kw: (
+            no_wait_calls.append(list(argv[1:])) or subprocess.CompletedProcess(argv, 0, "ok\n", "")
+        ),
+    )
+    nw_boot = NativeSimulatorClient(binary_path=exe, paths=paths).start_device(
+        "iphone18", wait_home=False
+    )
+    assert nw_boot.reached_home is False
+    assert nw_boot.state == "running"
+    assert no_wait_calls == [["start", "iphone18"]]

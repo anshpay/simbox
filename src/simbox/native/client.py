@@ -133,6 +133,11 @@ _strict_json_loads = strict_json_loads
 _coerce_finite_float = coerce_finite_float
 _build_x86sim_env = build_x86sim_env
 _open_dir_fd_no_follow = open_dir_fd_no_follow
+_POST_WAIT_HOME_SETTLE_CAP_SECONDS = 60.0
+_POST_WAIT_HOME_READY_STATES = frozenset({"running", "booted"})
+_POST_WAIT_HOME_SETTLING_STATES = frozenset(
+    {"starting", "booting", "booting...", "running", "booted"}
+)
 _MAX_TIMEOUT_SECONDS = MAX_TIMEOUT_SECONDS
 _VALID_RUNTIME_PLATFORMS = VALID_RUNTIME_PLATFORMS
 _RUNTIME_PLATFORM_CLI_MAP = RUNTIME_PLATFORM_CLI_MAP
@@ -631,6 +636,7 @@ class NativeSimulatorClient:
         start_proc = self._run(start_args, timeout=max(60.0, float(clean_wait_slot) + 60.0))
 
         reached_home = False
+        wait_started = time.monotonic()
         if wait_home:
             wait_secs = max(1, math.ceil(clean_home_timeout))
             self._run(
@@ -639,8 +645,8 @@ class NativeSimulatorClient:
             )
             reached_home = True
 
-        elapsed = time.monotonic() - t0
         if not wait_home:
+            elapsed = time.monotonic() - t0
             return NativeBootResult(
                 device=clean_name,
                 elapsed_seconds=elapsed,
@@ -651,7 +657,13 @@ class NativeSimulatorClient:
                 output=start_proc.stdout.strip(),
             )
         dev_info: X86SimDevice | None = None
-        settle_budget = min(2.5, max(0.5, clean_home_timeout))
+        wait_elapsed = max(0.0, time.monotonic() - wait_started)
+        remaining_home_budget = max(0.0, clean_home_timeout - wait_elapsed)
+        min_settle = min(clean_home_timeout, 5.0)
+        settle_budget = min(
+            _POST_WAIT_HOME_SETTLE_CAP_SECONDS,
+            max(0.5, min_settle, remaining_home_budget),
+        )
         settle_deadline = time.monotonic() + settle_budget
         try:
             list_sig = inspect.signature(self.list_devices)
@@ -678,23 +690,30 @@ class NativeSimulatorClient:
             except SimboxError:
                 # Preserve the last successful observation instead of clearing dev_info.
                 break
-            dev_info = next((d for d in devices if d.name == clean_name), None)
-            if dev_info is None:
+            found = next((d for d in devices if d.name == clean_name), None)
+            if found is None:
+                # Preserve any prior observation; never fabricate "running" on absence.
                 break
+            dev_info = found
             state_norm = dev_info.state.strip().lower()
-            if state_norm not in {"starting", "booting", "booting..."}:
+            if state_norm in _POST_WAIT_HOME_READY_STATES and dev_info.home and not dev_info.hung:
+                break
+            if state_norm not in _POST_WAIT_HOME_SETTLING_STATES:
                 break
             rem_sleep = settle_deadline - time.monotonic()
             if rem_sleep <= 0.0:
                 break
-            time.sleep(min(0.2, rem_sleep))
+            time.sleep(min(0.25, rem_sleep))
+        elapsed = time.monotonic() - t0
         return NativeBootResult(
             device=clean_name,
             elapsed_seconds=elapsed,
-            reached_home=reached_home or (dev_info.home if dev_info else False),
-            state=dev_info.state if dev_info else "running",
-            memory_mb=dev_info.memory_mb if dev_info else None,
-            gpu_name=dev_info.gpu_name if dev_info else None,
+            reached_home=(
+                bool(dev_info.home and not dev_info.hung) if dev_info is not None else reached_home
+            ),
+            state=dev_info.state if dev_info is not None else "unknown",
+            memory_mb=dev_info.memory_mb if dev_info is not None else None,
+            gpu_name=dev_info.gpu_name if dev_info is not None else None,
             output=start_proc.stdout.strip(),
         )
 

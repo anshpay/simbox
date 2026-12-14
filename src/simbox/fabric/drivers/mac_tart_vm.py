@@ -7410,18 +7410,9 @@ class MacTartVmDriver:
                     "preserved provenance and recovery records for retry.",
                     hint=f"Check filesystem health/permissions on {dest_dir} and retry.",
                 )
-            if live_identity is None:
-                # Cannot verify VM instance identity; fall back to unverified-VM path.
-                recorded = None
-            elif not _vm_identities_match(live_identity, recorded["instance_identity"]):
-                # VM or guest disk was replaced outside simbox; discard stale record.
-                self._remove_vm_meta_record(clean_name, tart_home=tart_home_resolved)
-                recorded = None
 
-        # Reconcile any unretired publication journal for `clean_name` left behind by an
-        # earlier post-publish sync or transient inspection failure: verify required files,
-        # strictly sync `vms_dir` (+ holding root), and retire the journal ONLY once
-        # durability and completeness are confirmed.
+        # A pending publication requires positive identity evidence, even if the VM name
+        # suggests the requested runtime. Keep the records so the original disk can be restored.
         pending_pub_journals = [
             rec
             for rec in self._find_vm_staging_records(clean_name, tart_home=tart_home_resolved)
@@ -7429,55 +7420,70 @@ class MacTartVmDriver:
             and rec["staged_identity"] is not None
             and rec["commit_slot"] is not None
         ]
+        verified = recorded is not None and _vm_identities_match(
+            live_identity, recorded["instance_identity"]
+        )
+        if pending_pub_journals and (
+            not verified
+            or any(
+                not _vm_identities_match(live_identity, rec["staged_identity"])
+                for rec in pending_pub_journals
+            )
+        ):
+            raise FabricError(
+                f"Cannot verify the pending publication of Tart VM {clean_name!r}.",
+                hint=f"Check the VM and guest disk at {dest_dir} before retrying.",
+            )
+
+        if recorded is not None and not verified:
+            if live_identity is not None:
+                self._remove_vm_meta_record(clean_name, tart_home=tart_home_resolved)
+            recorded = None
+
         for pending_rec in pending_pub_journals:
-            if (
-                recorded is not None
-                and live_identity is not None
-                and _vm_identities_match(live_identity, pending_rec["staged_identity"])
-            ):
-                req_status, req_detail = _check_tart_vm_required_files(dest_dir)
-                if req_status == "inspection_error":
-                    raise FabricError(
-                        f"Unable to inspect published Tart VM {clean_name!r} "
-                        f"({req_detail}); preserved provenance and staging journal for retry.",
-                        hint=f"Check filesystem health/permissions on {dest_dir} and retry.",
-                    )
-                if req_status == "missing":
-                    self._remove_vm_meta_record(clean_name, tart_home=tart_home_resolved)
-                    self._remove_vm_staging_record(
-                        clean_name,
-                        str(pending_rec["staging_name"]),
-                        tart_home=tart_home_resolved,
-                    )
-                    raise FabricError(
-                        f"Published Tart VM {clean_name!r} is incomplete "
-                        f"({req_detail}); removed destination provenance record.",
-                        hint=f"Inspect or remove {dest_dir} and retry ensure_device().",
-                    )
-                try:
-                    _fsync_dir_strict(vms_dir)
-                    holding_path, holding_unsafe = self._resolve_commit_slot_path(
-                        tart_home_resolved,
-                        vms_dir,
-                        pending_rec["commit_scope"],
-                        pending_rec["commit_slot"],
-                    )
-                    if not holding_unsafe and holding_path is not None:
-                        holding_root = holding_path.parent
-                        if _lstat_presence(holding_root) is True:
-                            _fsync_dir_strict(holding_root)
-                            with contextlib.suppress(OSError):
-                                holding_root.rmdir()
-                except OSError as exc:
-                    raise FabricError(
-                        f"Failed to sync Tart VM storage directory for {clean_name!r}: "
-                        f"{exc}; preserved provenance and staging journal for retry."
-                    ) from exc
+            req_status, req_detail = _check_tart_vm_required_files(dest_dir)
+            if req_status == "inspection_error":
+                raise FabricError(
+                    f"Unable to inspect published Tart VM {clean_name!r} "
+                    f"({req_detail}); preserved provenance and staging journal for retry.",
+                    hint=f"Check filesystem health/permissions on {dest_dir} and retry.",
+                )
+            if req_status == "missing":
+                self._remove_vm_meta_record(clean_name, tart_home=tart_home_resolved)
                 self._remove_vm_staging_record(
                     clean_name,
                     str(pending_rec["staging_name"]),
                     tart_home=tart_home_resolved,
                 )
+                raise FabricError(
+                    f"Published Tart VM {clean_name!r} is incomplete "
+                    f"({req_detail}); removed destination provenance record.",
+                    hint=f"Inspect or remove {dest_dir} and retry ensure_device().",
+                )
+            try:
+                _fsync_dir_strict(vms_dir)
+                holding_path, holding_unsafe = self._resolve_commit_slot_path(
+                    tart_home_resolved,
+                    vms_dir,
+                    pending_rec["commit_scope"],
+                    pending_rec["commit_slot"],
+                )
+                if not holding_unsafe and holding_path is not None:
+                    holding_root = holding_path.parent
+                    if _lstat_presence(holding_root) is True:
+                        _fsync_dir_strict(holding_root)
+                        with contextlib.suppress(OSError):
+                            holding_root.rmdir()
+            except OSError as exc:
+                raise FabricError(
+                    f"Failed to sync Tart VM storage directory for {clean_name!r}: "
+                    f"{exc}; preserved provenance and staging journal for retry."
+                ) from exc
+            self._remove_vm_staging_record(
+                clean_name,
+                str(pending_rec["staging_name"]),
+                tart_home=tart_home_resolved,
+            )
 
         recorded_runtimes: tuple[str, ...] | None = (
             tuple(recorded["verified_runtimes"]) if recorded is not None else None

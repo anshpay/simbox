@@ -3430,8 +3430,24 @@ class TestListAndEnsureDevice:
         assert eio_journal.is_file()
         assert eio_meta.is_file()
 
-        # Once EIO clears, retry revalidates `ci-eio`, retires journal, and reuses it (0 re-clone)!
+        # A replaced disk cannot satisfy a pending publication, even without a runtime.
         inject_eio = False
+        without_runtime = DeviceSpec(
+            name=spec_eio.name,
+            platform="macos",
+            preset=spec_eio.preset,
+            backend=BackendKind.MAC_TART_VM,
+        )
+        disk = eio_nvram.with_name("disk.img")
+        original = disk.rename(tmp_path / "original-disk")
+        disk.write_bytes(b"replacement")
+        with pytest.raises(FabricError, match="pending publication"):
+            MacTartVmDriver(paths=paths).ensure_device(without_runtime)
+        assert disk.read_bytes() == b"replacement"
+        assert eio_journal.is_file() and eio_meta.is_file()
+        original.replace(disk)
+
+        # After restoring the original disk, the retry can finish without another clone.
         clones_before_retry = len([c for c in seen_cmds if c[1] == "clone"])
         reused = MacTartVmDriver(paths=paths).ensure_device(spec_eio)
         assert reused.ok is True

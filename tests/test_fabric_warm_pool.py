@@ -10366,8 +10366,9 @@ class TestWarmPoolRound16Regressions:
         assert res_unver.ok is True
         assert res_unver.state == "leased"
 
+    @pytest.mark.parametrize("renamed", [False, True])
     def test_release_cool_after_retry_binds_to_exact_released_uuid_row(
-        self, tmp_path: Path
+        self, tmp_path: Path, renamed: bool
     ) -> None:
         """CodeRabbit R16 #9: release(cool_after=True) retry targets exact released UUID row."""
         uuid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
@@ -10433,6 +10434,26 @@ class TestWarmPoolRound16Regressions:
             provenance=HardwareProvenance.APPLE_HARDWARE,
             devices={uuid_a: {"name": "phone", "udid": uuid_a, "state": "Booted"}},
         )
+        if renamed:
+            # Another simulator took the name while cooling was pending.
+            uuid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+            drv.devices[uuid_a]["name"] = "renamed"
+            drv.devices[uuid_b] = {"name": "phone", "udid": uuid_b, "state": "Booted"}
+            reconcile_warm_pool(paths, drivers={BackendKind.MAC_NATIVE: drv})
+            original = get_warm_pool_status(paths).get_slot(BackendKind.MAC_NATIVE, uuid_a)
+            assert original is not None and "phone" not in original.all_aliases()
+            drv.calls.clear()
+            for name, lease in (("phone", "wrong-lease"), ("unrelated", "wpl-uuid01")):
+                release_warm_slot(
+                    paths,
+                    device_name=name,
+                    backend=BackendKind.MAC_NATIVE,
+                    lease_id=lease,
+                    cool_after=True,
+                    allow_stop=True,
+                    driver=drv,
+                )
+            assert not any(call[0] == "stop_device" for call in drv.calls)
         rel_retry = release_warm_slot(
             paths,
             device_name="phone",
@@ -10445,7 +10466,7 @@ class TestWarmPoolRound16Regressions:
         )
         assert rel_retry.ok is True
         assert rel_retry.transition == "stopped"
-        assert any(c[0] == "stop_device" and c[1] == (uuid_a,) for c in drv.calls)
+        assert [c[1] for c in drv.calls if c[0] == "stop_device"] == [(uuid_a,)]
         row_uuid_cooled = get_warm_pool_status(paths).get_slot(BackendKind.MAC_NATIVE, uuid_a)
         assert row_uuid_cooled is not None
         assert row_uuid_cooled.state == "cold"
@@ -10481,7 +10502,7 @@ class TestWarmPoolRound16Regressions:
         assert acq_new.slot.last_released_lease_id is None
         stale = release_warm_slot(
             paths,
-            device_name="phone",
+            device_name=uuid_a if renamed else "phone",
             backend=BackendKind.MAC_NATIVE,
             lease_id="wpl-uuid01",
             owner="owner-a",

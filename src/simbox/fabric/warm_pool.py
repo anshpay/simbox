@@ -481,6 +481,8 @@ class WarmPoolSlot:
     identity_unresolved: bool = False
     cooling_pending: bool = False
     last_released_lease_id: str | None = None
+    # A historical release selector is not a live device alias.
+    last_released_selector: str | None = None
 
     def __post_init__(self) -> None:
         _validate_backend(self.backend)
@@ -532,6 +534,10 @@ class WarmPoolSlot:
         _validate_bool(self.cooling_pending, "cooling_pending")
         if self.last_released_lease_id is not None:
             validate_fabric_slug(self.last_released_lease_id, "last_released_lease_id")
+        if self.last_released_selector is not None:
+            validate_driver_device_name(self.last_released_selector)
+            if self.last_released_lease_id is None:
+                raise FabricError("A release selector requires a released lease ID")
 
     def is_lease_expired(self, *, now: datetime | None = None) -> bool:
         """Return True if ``lease_expires_at`` is set and at or before ``now``."""
@@ -605,6 +611,8 @@ class WarmPoolSlot:
             payload["cooling_pending"] = True
         if self.last_released_lease_id is not None:
             payload["last_released_lease_id"] = self.last_released_lease_id
+        if self.last_released_selector is not None:
+            payload["last_released_selector"] = self.last_released_selector
         return payload
 
     @classmethod
@@ -664,6 +672,7 @@ class WarmPoolSlot:
                 "cooling_pending",
             ),
             last_released_lease_id=raw_last_released,
+            last_released_selector=data.get("last_released_selector"),
         )
 
 
@@ -1290,6 +1299,7 @@ def _upsert_lease_grant(
                     lease_expires_at=None,
                     cooling_pending=False,
                     last_released_lease_id=None,
+                    last_released_selector=None,
                     revision=slot.revision + 1,
                     updated_at=now_iso,
                 )
@@ -4314,6 +4324,7 @@ def _evaluate_warm_or_acquire_locked(
                     ),
                     cooling_pending=False,
                     last_released_lease_id=None,
+                    last_released_selector=None,
                 )
                 if not clean_dry_run:
                     _save_snapshot_locked(
@@ -6988,6 +6999,9 @@ def _cool_pool_device_impl(
                     last_released_lease_id=(
                         existing_slot.last_released_lease_id if existing_slot is not None else None
                     ),
+                    last_released_selector=(
+                        existing_slot.last_released_selector if existing_slot is not None else None
+                    ),
                 )
                 _register_local_op(my_op_id)
                 reserved = True
@@ -7050,6 +7064,7 @@ def _cool_pool_device_impl(
                     identity_unresolved=abort_slot.identity_unresolved,
                     cooling_pending=abort_slot.cooling_pending,
                     last_released_lease_id=abort_slot.last_released_lease_id,
+                    last_released_selector=abort_slot.last_released_selector,
                     updated_at=utc_now_iso(),
                     last_error=pre_detail,
                 )
@@ -7374,6 +7389,7 @@ def _cool_pool_device_impl(
                     else cur_slot.cooling_pending
                 ),
                 last_released_lease_id=cur_slot.last_released_lease_id,
+                last_released_selector=cur_slot.last_released_selector,
                 updated_at=utc_now_iso(),
                 last_error=None if result_ok else result_detail,
             )
@@ -7550,9 +7566,23 @@ def release_warm_slot(
                     (clean_name, *expanded_uuids),
                     target_uuid=expanded_target_uuid,
                 )
-        # CodeRabbit R16 #9: Bind retries strictly within alias-matched rows using exact
-        # lease_id / last_released_lease_id so retries never reroute to an unrelated row or
-        # cross-release another device.
+        # A rename can remove the original selector from live inventory. Only
+        # the same selector AND lease ID may identify a previous release here.
+        if (
+            clean_cool_after
+            and clean_lease_id is not None
+            and clean_backend in _UUID_SIMULATOR_BACKENDS
+            and direct_uuid is None
+        ):
+            matched_slots.extend(
+                slot
+                for slot in snapshot.slots
+                if slot.backend is clean_backend
+                and slot.last_released_lease_id == clean_lease_id
+                and slot.cooling_pending
+                and slot.last_released_selector == clean_name
+                and slot not in matched_slots
+            )
         existing: WarmPoolSlot | None = _select_slot_for_release(
             matched_slots,
             lease_id=clean_lease_id,
@@ -7661,6 +7691,16 @@ def release_warm_slot(
                 identity_unresolved=existing.identity_unresolved,
                 cooling_pending=clean_cool_after and not is_mac_keep_warm_noop,
                 last_released_lease_id=existing.lease_id,
+                last_released_selector=(
+                    clean_name
+                    if clean_cool_after
+                    and not is_mac_keep_warm_noop
+                    and clean_backend in _UUID_SIMULATOR_BACKENDS
+                    and existing.lease_id is not None
+                    and direct_uuid is None
+                    and clean_name != existing.device_name
+                    else None
+                ),
                 updated_at=utc_now_iso(),
                 last_error=existing.last_error,
             )
@@ -8261,6 +8301,7 @@ def reconcile_warm_pool(
                     identity_unresolved=next_identity_unresolved,
                     cooling_pending=next_cooling_pending,
                     last_released_lease_id=slot.last_released_lease_id,
+                    last_released_selector=slot.last_released_selector,
                     updated_at=utc_now_iso() if slot_mutated else slot.updated_at,
                     last_error=next_error,
                 )
