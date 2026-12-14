@@ -66,6 +66,7 @@ from simbox.native import (
 )
 from simbox.paths import SimboxPaths
 from simbox.turbo.client import NativeTurboClient
+from simbox.turbo.freeze import FrozenDeviceRecord
 
 LINUX_X86SIM_SUPPORTED_PLATFORMS: tuple[str, ...] = (
     "ios",
@@ -307,6 +308,30 @@ def _verified_runtime_build_from_evidence(
         extracted = _extract_runtime_build(token)
         if extracted is not None:
             return extracted
+    return None
+
+
+_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+
+
+def _extract_x86sim_uuid(raw: object) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not _UUID_RE.fullmatch(cleaned):
+        return None
+    return cleaned.lower()
+
+
+def _device_uuid(dev: Any) -> str | None:
+    if dev is None:
+        return None
+    for attr in ("id", "udid", "uuid", "device_uuid"):
+        uid = _extract_x86sim_uuid(getattr(dev, attr, None))
+        if uid is not None:
+            return uid
     return None
 
 
@@ -1075,6 +1100,169 @@ class LinuxX86SimDriver:
         except OSError:
             return False
 
+    def _list_frozen_records_for_boot(self) -> tuple[FrozenDeviceRecord, ...]:
+        turbo_client = (
+            self._turbo_client_override
+            if self._turbo_client_override is not None
+            else self._get_turbo_client()
+        )
+        try:
+            return tuple(turbo_client.list_frozen_devices())
+        except (SimboxError, OSError):
+            return ()
+
+    def _check_freeze_before_boot_thaw(
+        self,
+        *,
+        clean_name: str,
+        by_name_rec: FrozenDeviceRecord,
+        frozen_records: tuple[FrozenDeviceRecord, ...],
+        client: Any,
+        started: float,
+        boot_transition: dict[str, Any],
+    ) -> tuple[list[Any] | None, DriverActionResult | None]:
+        """Verify freeze-record UUID agreement before calling ``thaw_device()``."""
+        rec_uuid = _extract_x86sim_uuid(by_name_rec.device_uuid)
+        if rec_uuid is None and not any(
+            _extract_x86sim_uuid(rec.device_uuid) is not None for rec in frozen_records
+        ):
+            return None, None
+        cached_devices = list(client.list_devices())
+        clean_uuid = _extract_x86sim_uuid(clean_name)
+        live_target = next((d for d in cached_devices if d.name == clean_name), None)
+        if live_target is None and clean_uuid is not None:
+            live_target = next(
+                (d for d in cached_devices if _device_uuid(d) == clean_uuid),
+                None,
+            )
+        target_uuid = _device_uuid(live_target) if live_target is not None else clean_uuid
+        if target_uuid is None:
+            return cached_devices, None
+        other_target_rec = next(
+            (
+                rec
+                for rec in frozen_records
+                if rec is not by_name_rec and _extract_x86sim_uuid(rec.device_uuid) == target_uuid
+            ),
+            None,
+        )
+        if rec_uuid is not None and rec_uuid != target_uuid:
+            prior = (
+                "frozen"
+                if other_target_rec is not None
+                else (
+                    _normalize_x86sim_state(live_target.state)
+                    if live_target is not None
+                    else "unknown"
+                )
+            )
+            boot_transition["prior_state"] = prior
+            boot_transition["did_transition"] = False
+            return (
+                cached_devices,
+                DriverActionResult(
+                    ok=False,
+                    backend=self.backend,
+                    node_id=self._node_id,
+                    action="boot-device",
+                    device=clean_name,
+                    detail=(
+                        f"Refusing to thaw x86sim device {clean_name!r}: freeze record "
+                        f"{clean_name!r} belongs to UUID {rec_uuid}, not target UUID "
+                        f"{target_uuid}."
+                    ),
+                    duration_ms=self._duration_ms(started),
+                    data={
+                        "action": "freeze_conflict",
+                        "lifecycle_transition": "noop",
+                        "prior_state": prior,
+                        "partial_boot": False,
+                        "blocking_freeze_uuid": rec_uuid,
+                        "device_uuid": target_uuid,
+                        **(
+                            {"freeze_record": other_target_rec.device}
+                            if other_target_rec is not None
+                            else {}
+                        ),
+                    },
+                ),
+            )
+        if rec_uuid is None and other_target_rec is not None:
+            boot_transition["prior_state"] = "frozen"
+            boot_transition["did_transition"] = False
+            return (
+                cached_devices,
+                DriverActionResult(
+                    ok=False,
+                    backend=self.backend,
+                    node_id=self._node_id,
+                    action="boot-device",
+                    device=clean_name,
+                    detail=(
+                        f"Refusing to thaw unbound freeze record {clean_name!r}: target UUID "
+                        f"{target_uuid} is recorded as frozen under {other_target_rec.device!r}."
+                    ),
+                    duration_ms=self._duration_ms(started),
+                    data={
+                        "action": "frozen_under_other_name",
+                        "lifecycle_transition": "noop",
+                        "prior_state": "frozen",
+                        "partial_boot": False,
+                        "freeze_record": other_target_rec.device,
+                        "device_uuid": target_uuid,
+                    },
+                ),
+            )
+        return cached_devices, None
+
+    def _check_frozen_under_other_name(
+        self,
+        *,
+        clean_name: str,
+        existing: Any,
+        remaining_frozen: tuple[FrozenDeviceRecord, ...],
+        started: float,
+        boot_transition: dict[str, Any],
+    ) -> DriverActionResult | None:
+        """Refuse boot/already_running if target UUID is still frozen under another record."""
+        existing_uuid = (
+            _device_uuid(existing) if existing is not None else _extract_x86sim_uuid(clean_name)
+        )
+        if existing_uuid is None:
+            return None
+        other_rec = next(
+            (
+                rec
+                for rec in remaining_frozen
+                if _extract_x86sim_uuid(rec.device_uuid) == existing_uuid
+            ),
+            None,
+        )
+        if other_rec is None:
+            return None
+        boot_transition["prior_state"] = "frozen"
+        boot_transition["did_transition"] = False
+        return DriverActionResult(
+            ok=False,
+            backend=self.backend,
+            node_id=self._node_id,
+            action="boot-device",
+            device=clean_name,
+            detail=(
+                f"x86sim device {clean_name!r} (UUID {existing_uuid}) is still recorded as "
+                f"frozen under {other_rec.device!r}; verify and thaw that freeze record first."
+            ),
+            duration_ms=self._duration_ms(started),
+            data={
+                "action": "frozen_under_other_name",
+                "lifecycle_transition": "noop",
+                "prior_state": "frozen",
+                "partial_boot": False,
+                "freeze_record": other_rec.device,
+                "device_uuid": existing_uuid,
+            },
+        )
+
     def boot_device(
         self, device_name: str, *, preset: str | None = None, dry_run: bool = False
     ) -> DriverActionResult:
@@ -1118,8 +1306,26 @@ class LinuxX86SimDriver:
         try:
             client = self._get_client()
             cached_devices: list[Any] | None = None
+            frozen_records = self._list_frozen_records_for_boot()
+            by_name_rec = next((rec for rec in frozen_records if rec.device == clean_name), None)
+            has_name_freeze = by_name_rec is not None or (
+                self._turbo_client_override is None and self._is_device_frozen(clean_name)
+            )
+            attempted_name_thaw = False
 
-            if self._is_device_frozen(clean_name):
+            if has_name_freeze:
+                if by_name_rec is not None:
+                    cached_devices, conflict_res = self._check_freeze_before_boot_thaw(
+                        clean_name=clean_name,
+                        by_name_rec=by_name_rec,
+                        frozen_records=frozen_records,
+                        client=client,
+                        started=started,
+                        boot_transition=boot_transition,
+                    )
+                    if conflict_res is not None:
+                        return conflict_res
+                attempted_name_thaw = True
                 prior_state = "frozen"
                 boot_transition["prior_state"] = "frozen"
                 turbo_client = self._get_turbo_client()
@@ -1200,6 +1406,20 @@ class LinuxX86SimDriver:
 
             devices = cached_devices if cached_devices is not None else list(client.list_devices())
             existing = next((d for d in devices if d.name == clean_name), None)
+            remaining_frozen = (
+                tuple(rec for rec in frozen_records if rec is not by_name_rec)
+                if attempted_name_thaw
+                else frozen_records
+            )
+            other_frozen_res = self._check_frozen_under_other_name(
+                clean_name=clean_name,
+                existing=existing,
+                remaining_frozen=remaining_frozen,
+                started=started,
+                boot_transition=boot_transition,
+            )
+            if other_frozen_res is not None:
+                return other_frozen_res
             prior_state = (
                 _normalize_x86sim_state(existing.state) if existing is not None else "absent"
             )

@@ -1897,6 +1897,79 @@ class TestLinuxX86SimDriver:
             "cleanup_succeeded": None,
         }
 
+    def test_boot_device_refuses_uuid_conflicting_or_renamed_freeze_records(
+        self, tmp_path: Path
+    ) -> None:
+        """boot_device verifies freeze-record UUID agreement before thawing and refuses
+        already_running when the target UUID is still frozen under a previous display name."""
+        from dataclasses import replace
+
+        udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+        udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+        rec_a = FrozenDeviceRecord(
+            device="phone",
+            method="cgroup_v2",
+            frozen_at="2026-01-01T00:00:00+00:00",
+            cgroup_freeze_file="/sys/fs/cgroup/simbox/phone/cgroup.freeze",
+            pids=((1234, 99),),
+            device_uuid=udid_a,
+        )
+        rec_b = FrozenDeviceRecord(
+            device="new",
+            method="cgroup_v2",
+            frozen_at="2026-01-01T00:00:00+00:00",
+            cgroup_freeze_file="/sys/fs/cgroup/simbox/new/cgroup.freeze",
+            pids=((5678, 88),),
+            device_uuid=udid_b,
+        )
+
+        # 1. Conflicting UUID on new.json (B) while live "new" is UUID A -> refuses BEFORE thaw.
+        mock_client = MagicMock()
+        mock_client.list_devices.return_value = [
+            replace(_make_x86sim_device("new", state="running"), id=udid_a)
+        ]
+        mock_turbo = MagicMock()
+        mock_turbo.list_frozen_devices.return_value = [rec_a, rec_b]
+        driver = LinuxX86SimDriver(
+            paths=_make_paths(tmp_path), client=mock_client, turbo_client=mock_turbo
+        )
+        res_conflict = driver.boot_device("new")
+        assert res_conflict.ok is False
+        assert res_conflict.data["action"] == "freeze_conflict"
+        assert res_conflict.data["blocking_freeze_uuid"] == udid_b
+        assert res_conflict.data["prior_state"] == "frozen"
+        mock_turbo.thaw_device.assert_not_called()
+        mock_client.start_device.assert_not_called()
+        assert driver.last_boot_transition is not None
+        assert driver.last_boot_transition["did_transition"] is False
+
+        # 2. Renamed device (only phone.json for A exists, live "new" is Running) -> refuses.
+        mock_turbo.list_frozen_devices.return_value = [rec_a]
+        res_renamed = driver.boot_device("new")
+        assert res_renamed.ok is False
+        assert res_renamed.data["action"] == "frozen_under_other_name"
+        assert res_renamed.data["freeze_record"] == "phone"
+        assert res_renamed.data["prior_state"] == "frozen"
+        mock_turbo.thaw_device.assert_not_called()
+        mock_client.start_device.assert_not_called()
+
+        # 3. Matching name + UUID ("phone" == A) -> thaws cleanly.
+        mock_client.list_devices.return_value = [
+            replace(_make_x86sim_device("phone", state="running"), id=udid_a)
+        ]
+        mock_turbo.thaw_device.return_value = {
+            "device": "phone",
+            "method": "cgroup_v2",
+            "recorded_pids": 1,
+            "resumed_processes": None,
+            "cgroup_unfrozen": True,
+            "wake_ms": 4.0,
+        }
+        res_ok = driver.boot_device("phone")
+        assert res_ok.ok is True
+        assert res_ok.data["lifecycle_transition"] == "thawed"
+        mock_turbo.thaw_device.assert_called_once_with("phone")
+
 
 # ---------------------------------------------------------------------------
 # LinuxKvmVmDriver

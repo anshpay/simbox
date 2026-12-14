@@ -1969,6 +1969,16 @@ def _capture_x86sim_freeze_dir_signature(paths: SimboxPaths) -> tuple[str, _Free
     return "ok", frozenset(sig_items)
 
 
+def _valid_freeze_record_name(raw: object) -> str | None:
+    """Return ``raw`` if it is a valid warm-pool device name, else None."""
+    if not isinstance(raw, str):
+        return None
+    try:
+        return validate_driver_device_name(raw)
+    except FabricError:
+        return None
+
+
 def _build_x86sim_freeze_index(paths: SimboxPaths) -> _X86SimFreezeIndex:
     """Scan ``native_freeze_dir`` once, preserving exhaustive-miss vs incomplete-scan status."""
     by_name: dict[str, tuple[bool, bool, str | None, bool]] = {}
@@ -2021,7 +2031,11 @@ def _build_x86sim_freeze_index(paths: SimboxPaths) -> _X86SimFreezeIndex:
                     by_name[stem] = (exists, valid, rec_uuid, read_error)
                     if exists and valid and rec_uuid is not None:
                         verified_uuids.add(rec_uuid)
-                        verified_uuid_names.setdefault(rec_uuid, stem)
+                        # A copied record can still identify the UUID even when its
+                        # filename cannot be stored as a warm-pool device name.
+                        valid_stem = _valid_freeze_record_name(stem)
+                        if valid_stem is not None:
+                            verified_uuid_names.setdefault(rec_uuid, valid_stem)
     except OSError as exc:
         if exc.errno not in {errno.ENOENT, errno.ENOTDIR}:
             scan_incomplete = True
@@ -2122,7 +2136,7 @@ def _check_x86sim_freeze_records(
             paths, name, expected_uuids, freeze_index=freeze_index
         )
         if confirmed:
-            return True, False, name
+            return True, False, _valid_freeze_record_name(name)
         if unverified:
             has_unverified = True
     idx = freeze_index if freeze_index is not None else _build_x86sim_freeze_index(paths)
@@ -2135,13 +2149,17 @@ def _check_x86sim_freeze_records(
             paths, prior_freeze_record_name, expected_uuids, freeze_index=idx
         )
         if confirmed:
-            return True, False, prior_freeze_record_name
+            return True, False, _valid_freeze_record_name(prior_freeze_record_name)
         if unverified:
             has_unverified = True
     if len(expected_uuids) == 1:
         expected_uuid = next(iter(expected_uuids))
         if expected_uuid in idx.verified_uuids:
-            return True, False, idx.verified_uuid_names.get(expected_uuid)
+            return (
+                True,
+                False,
+                _valid_freeze_record_name(idx.verified_uuid_names.get(expected_uuid)),
+            )
         if idx.scan_incomplete:
             has_unverified = True
     return False, has_unverified, None
@@ -4538,6 +4556,198 @@ def _fail_closed_on_probe_error(
     return None
 
 
+def _check_x86sim_pre_warm_freeze_conflict(
+    paths: SimboxPaths,
+    snapshot: WarmPoolSnapshot,
+    *,
+    action: str,
+    backend: BackendKind,
+    target_slot_id: str,
+    target_device_name: str,
+    dispatch_device_name: str,
+    existing_slot: WarmPoolSlot | None,
+    probe: _LiveDeviceProbe,
+    resolved_driver: Any,
+    now: datetime,
+    started: float,
+) -> WarmPoolActionResult | None:
+    """Refuse x86sim warm/acquire before driver dispatch when freeze metadata conflicts or
+    cannot be safely thawed under ``dispatch_device_name``."""
+    if backend is not BackendKind.LINUX_X86SIM:
+        return None
+    target_uuid = probe.canonical_uuid or (
+        existing_slot.canonical_uuid() if existing_slot is not None else None
+    )
+    if target_uuid is None:
+        return None
+    with _x86sim_freeze_lock(paths) as lock_ok:
+        if not lock_ok:
+            if not paths.native_freeze_dir.exists():
+                return None
+            detail_text = sanitize_detail(
+                f"Refusing to {action} x86sim device {target_device_name!r}: could not acquire "
+                "Turbo freeze lock to verify freeze state."
+            )
+            return WarmPoolActionResult(
+                ok=False,
+                action=action,
+                slot_id=target_slot_id,
+                device_name=target_device_name,
+                backend=backend,
+                state="cold",
+                previous_state=existing_slot.state if existing_slot is not None else "cold",
+                transition="not_warm",
+                detail=detail_text,
+                slot=existing_slot,
+                duration_ms=_duration_ms(started),
+                warnings=(sanitize_warning(detail_text),),
+                data={"device_uuid": target_uuid, "freeze_lock_unavailable": True},
+            )
+        idx = _build_x86sim_freeze_index(paths)
+        disp_entry = idx.by_name.get(dispatch_device_name)
+        disp_exists = disp_entry is not None and disp_entry[0]
+        disp_valid = disp_entry is not None and disp_entry[1]
+        disp_uuid = disp_entry[2] if disp_entry is not None else None
+        target_is_frozen = target_uuid in idx.verified_uuids
+        verified_name = _valid_freeze_record_name(idx.verified_uuid_names.get(target_uuid))
+
+        def _persist_observed_freeze() -> WarmPoolSlot | None:
+            if existing_slot is None:
+                return None
+            disk_slot = snapshot.get_slot(backend, existing_slot.device_name)
+            base_slot = disk_slot if disk_slot is not None else existing_slot
+            is_active = base_slot.is_actively_leased(now=now)
+            next_name = verified_name if target_is_frozen else base_slot.freeze_record_name
+            next_state = (
+                base_slot.state
+                if is_active
+                else ("frozen" if target_is_frozen else base_slot.state)
+            )
+            if next_name == base_slot.freeze_record_name and next_state == base_slot.state:
+                return base_slot
+            updated = replace(
+                base_slot,
+                state=next_state,
+                freeze_record_name=next_name,
+                revision=base_slot.revision + 1,
+                updated_at=utc_now_iso(),
+            )
+            _save_snapshot_locked(paths, _upsert_slot(snapshot, updated))
+            return updated
+
+        if disp_exists and disp_valid and disp_uuid is not None and disp_uuid != target_uuid:
+            persisted = _persist_observed_freeze()
+            reported_state = (
+                "frozen"
+                if target_is_frozen
+                else (existing_slot.state if existing_slot is not None else "cold")
+            )
+            detail_text = sanitize_detail(
+                f"Refusing to {action} x86sim device {target_device_name!r} (UUID {target_uuid}): "
+                f"freeze record {dispatch_device_name!r} belongs to another UUID ({disp_uuid}); "
+                "resolve the conflicting freeze record first."
+            )
+            return WarmPoolActionResult(
+                ok=False,
+                action=action,
+                slot_id=target_slot_id,
+                device_name=target_device_name,
+                backend=backend,
+                state=reported_state,
+                previous_state=existing_slot.state if existing_slot is not None else "cold",
+                transition="freeze_conflict",
+                detail=detail_text,
+                slot=persisted,
+                duration_ms=_duration_ms(started),
+                warnings=(sanitize_warning(detail_text),),
+                data={
+                    "blocking_freeze_uuid": disp_uuid,
+                    "device_uuid": target_uuid,
+                    **({"freeze_record_name": verified_name} if verified_name is not None else {}),
+                },
+            )
+
+        disp_matches_target = disp_exists and disp_valid and disp_uuid == target_uuid
+        driver_uses_boot_thaw = isinstance(resolved_driver, LinuxX86SimDriver) or not callable(
+            getattr(resolved_driver, "thaw_device", None)
+        )
+        if target_is_frozen and not disp_matches_target and driver_uses_boot_thaw:
+            persisted = _persist_observed_freeze()
+            rec_desc = f"{verified_name!r}" if verified_name is not None else "another filename"
+            detail_text = sanitize_detail(
+                f"Refusing to {action} x86sim device {target_device_name!r} (UUID {target_uuid}): "
+                f"device is verified frozen under {rec_desc}, not {dispatch_device_name!r}; "
+                "verify and thaw that freeze record first."
+            )
+            return WarmPoolActionResult(
+                ok=False,
+                action=action,
+                slot_id=target_slot_id,
+                device_name=target_device_name,
+                backend=backend,
+                state="frozen",
+                previous_state=existing_slot.state if existing_slot is not None else "frozen",
+                transition="freeze_conflict",
+                detail=detail_text,
+                slot=persisted,
+                duration_ms=_duration_ms(started),
+                warnings=(sanitize_warning(detail_text),),
+                data={
+                    "device_uuid": target_uuid,
+                    **({"freeze_record_name": verified_name} if verified_name is not None else {}),
+                },
+            )
+    return None
+
+
+def _check_x86sim_post_already_running_freeze(
+    paths: SimboxPaths,
+    *,
+    backend: BackendKind,
+    ok: bool,
+    warm_transition: str,
+    extra_data: Mapping[str, Any],
+    target_device_name: str,
+    dispatch_device_name: str,
+    merged_post_guard: Sequence[str],
+    resolved_post_uuid: str | None,
+    prior_freeze_record_name: str | None,
+) -> tuple[bool, bool, str | None]:
+    """Check freeze evidence under ``.freeze.lock`` before trusting ``already_running``."""
+    if backend is not BackendKind.LINUX_X86SIM or not ok:
+        return False, False, None
+    lifecycle = str(extra_data.get("lifecycle_transition", "")).lower()
+    action_val = str(extra_data.get("action", "")).lower()
+    if (
+        warm_transition != "already_running"
+        and lifecycle != "already_running"
+        and action_val != "already_running"
+    ):
+        return False, False, None
+    with _x86sim_freeze_lock(paths) as lock_ok:
+        if not lock_ok:
+            return False, True, None
+        idx = _build_x86sim_freeze_index(paths)
+        check_names = _merge_aliases(
+            (target_device_name, dispatch_device_name),
+            merged_post_guard,
+            backend=BackendKind.LINUX_X86SIM,
+            max_items=None,
+        )
+        expected_uuids = (
+            frozenset({resolved_post_uuid})
+            if resolved_post_uuid is not None
+            else frozenset(u for a in check_names if (u := _extract_uuid(a)) is not None)
+        )
+        return _check_x86sim_freeze_records(
+            paths,
+            check_names,
+            expected_uuids,
+            freeze_index=idx,
+            prior_freeze_record_name=prior_freeze_record_name,
+        )
+
+
 def _grant_renewed_slot_locked(
     clean_paths: SimboxPaths,
     snapshot: WarmPoolSnapshot,
@@ -4568,42 +4778,53 @@ def _grant_renewed_slot_locked(
             )
             if is_frozen or is_unverified:
                 observed_state = "frozen" if is_frozen else "cold"
+                next_freeze_name = freeze_name if is_frozen else renew_slot.freeze_record_name
                 if not clean_auto_warm:
+                    preserved_slot = renew_slot
+                    if next_freeze_name != renew_slot.freeze_record_name:
+                        preserved_slot = replace(
+                            renew_slot,
+                            freeze_record_name=next_freeze_name,
+                            revision=renew_slot.revision + 1,
+                            updated_at=utc_now_iso(),
+                        )
+                        if not clean_dry_run:
+                            _save_snapshot_locked(
+                                clean_paths, _upsert_slot(snapshot, preserved_slot)
+                            )
                     return (
                         WarmPoolActionResult(
                             ok=False,
                             action="acquire",
-                            slot_id=renew_slot.slot_id,
-                            device_name=renew_slot.device_name,
+                            slot_id=preserved_slot.slot_id,
+                            device_name=preserved_slot.device_name,
                             backend=clean_backend,
                             state=observed_state,
                             previous_state=renew_slot.state,
                             transition="not_warm",
                             detail=(
-                                f"Active leased slot {renew_slot.slot_id!r} "
-                                f"(lease_id={renew_slot.lease_id!r}) is in state "
+                                f"Active leased slot {preserved_slot.slot_id!r} "
+                                f"(lease_id={preserved_slot.lease_id!r}) is in state "
                                 f"{observed_state!r}, not 'warm'. Pass auto_warm=True "
                                 "to recover it while retaining the existing lease."
                             ),
-                            slot=renew_slot,
+                            slot=preserved_slot,
                             duration_ms=_duration_ms(started),
                             data={
                                 "auto_warm": False,
-                                "lease_id": renew_slot.lease_id,
-                                "lease_owner": renew_slot.lease_owner,
+                                "lease_id": preserved_slot.lease_id,
+                                "lease_owner": preserved_slot.lease_owner,
                                 "live_state": observed_state,
                             },
                         ),
-                        renew_slot,
+                        preserved_slot,
                         merged_persistent,
                         merged_guard,
                     )
                 observed_renew = replace(
                     renew_slot,
                     state=observed_state,
-                    freeze_record_name=(
-                        freeze_name if is_frozen else renew_slot.freeze_record_name
-                    ),
+                    freeze_record_name=next_freeze_name,
                 )
                 return None, observed_renew, merged_persistent, merged_guard
         # CodeRabbit 1829 + Astra P2 New #3: Read fresh clock AFTER final simlock check!
@@ -6062,6 +6283,22 @@ def _warm_or_acquire_slot(
                 )
 
             now = datetime.now(UTC)
+            pre_warm_freeze_refusal = _check_x86sim_pre_warm_freeze_conflict(
+                clean_paths,
+                snapshot,
+                action=action,
+                backend=clean_backend,
+                target_slot_id=target_slot_id,
+                target_device_name=target_device_name,
+                dispatch_device_name=dispatch_device_name,
+                existing_slot=existing_slot,
+                probe=probe,
+                resolved_driver=resolved_driver,
+                now=now,
+                started=started,
+            )
+            if pre_warm_freeze_refusal is not None:
+                return pre_warm_freeze_refusal
             previous_state = existing_slot.state if existing_slot is not None else "cold"
             effective_preset = clean_preset or (
                 existing_slot.preset if existing_slot is not None else None
@@ -6482,6 +6719,21 @@ def _warm_or_acquire_slot(
                     cur_slot.lease_generation,
                 )
 
+            post_already_running_frozen, post_already_running_unverified, post_freeze_name = (
+                _check_x86sim_post_already_running_freeze(
+                    clean_paths,
+                    backend=clean_backend,
+                    ok=ok,
+                    warm_transition=warm_transition,
+                    extra_data=extra_data,
+                    target_device_name=target_device_name,
+                    dispatch_device_name=dispatch_device_name,
+                    merged_post_guard=merged_post_guard,
+                    resolved_post_uuid=resolved_post_uuid,
+                    prior_freeze_record_name=cur_slot.freeze_record_name,
+                )
+            )
+            committed_freeze_record_name: str | None = None if ok else cur_slot.freeze_record_name
             if alias_overflow_error is not None:
                 (
                     committed_state,
@@ -6579,6 +6831,41 @@ def _warm_or_acquire_slot(
                 refusal_extra_data = {
                     "device_started": True,
                     "identity_unresolved": True,
+                    "warm_transition": warm_transition,
+                }
+            elif post_already_running_frozen or post_already_running_unverified:
+                observed_post_state = "frozen" if post_already_running_frozen else "cold"
+                (
+                    committed_state,
+                    committed_owner,
+                    committed_lease_id,
+                    committed_expires,
+                    committed_lease_gen,
+                ) = _preserve_or_clear_lease(
+                    state_override=None if cur_has_active_lease else observed_post_state
+                )
+                committed_freeze_record_name = (
+                    post_freeze_name
+                    if post_already_running_frozen and post_freeze_name is not None
+                    else cur_slot.freeze_record_name
+                )
+                result_ok = False
+                result_transition = "not_warm"
+                result_detail = sanitize_detail(
+                    f"x86sim device {target_device_name!r} reported already_running, but freeze "
+                    f"evidence indicates state {observed_post_state!r}; refusing to mark warm "
+                    "or grant a lease."
+                )
+                result_warnings = (
+                    sanitize_warning(
+                        f"Refused already_running transition for {target_slot_id!r} while freeze "
+                        f"evidence reports {observed_post_state!r}."
+                    ),
+                )
+                refusal_extra_data = {
+                    "device_started": False,
+                    "live_state": observed_post_state,
+                    "already_running_refused": True,
                     "warm_transition": warm_transition,
                 }
             elif ok and clean_owner is not None and clean_ttl is not None:
@@ -6905,12 +7192,14 @@ def _warm_or_acquire_slot(
                 inventory_generation=cur_slot.inventory_generation,
                 aliases=merged_post_persistent,
                 identity_unresolved=next_identity_unresolved,
-                freeze_record_name=(None if ok else cur_slot.freeze_record_name),
+                freeze_record_name=(None if result_ok else committed_freeze_record_name),
                 updated_at=commit_updated_at,
                 last_error=(
                     result_detail
                     if (
                         alias_overflow_error is not None
+                        or post_already_running_frozen
+                        or post_already_running_unverified
                         or (ok and (post_android_not_running or android_ambiguity_unresolved))
                     )
                     else (None if ok else sanitize_detail(detail))
