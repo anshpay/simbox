@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import os
 import platform
 import re
@@ -333,6 +334,22 @@ def _device_uuid(dev: Any) -> str | None:
         if uid is not None:
             return uid
     return None
+
+
+def _callable_accepts_kwarg(fn: Any, kwarg: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind is inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == kwarg and param.kind in {
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        }:
+            return True
+    return False
 
 
 def _thaw_result_indicates_live_resume(thaw_res: object) -> bool:
@@ -1106,10 +1123,9 @@ class LinuxX86SimDriver:
             if self._turbo_client_override is not None
             else self._get_turbo_client()
         )
-        try:
-            return tuple(turbo_client.list_frozen_devices())
-        except (SimboxError, OSError):
-            return ()
+        if _callable_accepts_kwarg(turbo_client.list_frozen_devices, "strict"):
+            return tuple(turbo_client.list_frozen_devices(strict=True))
+        return tuple(turbo_client.list_frozen_devices())
 
     def _check_freeze_before_boot_thaw(
         self,
@@ -1120,13 +1136,13 @@ class LinuxX86SimDriver:
         client: Any,
         started: float,
         boot_transition: dict[str, Any],
-    ) -> tuple[list[Any] | None, DriverActionResult | None]:
+    ) -> tuple[list[Any] | None, str | None, DriverActionResult | None]:
         """Verify freeze-record UUID agreement before calling ``thaw_device()``."""
         rec_uuid = _extract_x86sim_uuid(by_name_rec.device_uuid)
         if rec_uuid is None and not any(
             _extract_x86sim_uuid(rec.device_uuid) is not None for rec in frozen_records
         ):
-            return None, None
+            return None, None, None
         cached_devices = list(client.list_devices())
         clean_uuid = _extract_x86sim_uuid(clean_name)
         live_target = next((d for d in cached_devices if d.name == clean_name), None)
@@ -1137,7 +1153,7 @@ class LinuxX86SimDriver:
             )
         target_uuid = _device_uuid(live_target) if live_target is not None else clean_uuid
         if target_uuid is None:
-            return cached_devices, None
+            return cached_devices, rec_uuid, None
         other_target_rec = next(
             (
                 rec
@@ -1160,6 +1176,7 @@ class LinuxX86SimDriver:
             boot_transition["did_transition"] = False
             return (
                 cached_devices,
+                None,
                 DriverActionResult(
                     ok=False,
                     backend=self.backend,
@@ -1187,21 +1204,29 @@ class LinuxX86SimDriver:
                     },
                 ),
             )
-        if rec_uuid is None and other_target_rec is not None:
+        if other_target_rec is not None:
             boot_transition["prior_state"] = "frozen"
             boot_transition["did_transition"] = False
+            detail_msg = (
+                f"Refusing to thaw unbound freeze record {clean_name!r}: target UUID "
+                f"{target_uuid} is recorded as frozen under {other_target_rec.device!r}."
+                if rec_uuid is None
+                else (
+                    f"Refusing to thaw x86sim device {clean_name!r}: target UUID {target_uuid} "
+                    f"also has another freeze record {other_target_rec.device!r}; resolve "
+                    "duplicate freeze records first."
+                )
+            )
             return (
                 cached_devices,
+                None,
                 DriverActionResult(
                     ok=False,
                     backend=self.backend,
                     node_id=self._node_id,
                     action="boot-device",
                     device=clean_name,
-                    detail=(
-                        f"Refusing to thaw unbound freeze record {clean_name!r}: target UUID "
-                        f"{target_uuid} is recorded as frozen under {other_target_rec.device!r}."
-                    ),
+                    detail=detail_msg,
                     duration_ms=self._duration_ms(started),
                     data={
                         "action": "frozen_under_other_name",
@@ -1213,7 +1238,7 @@ class LinuxX86SimDriver:
                     },
                 ),
             )
-        return cached_devices, None
+        return cached_devices, rec_uuid, None
 
     def _check_frozen_under_other_name(
         self,
@@ -1314,14 +1339,17 @@ class LinuxX86SimDriver:
             attempted_name_thaw = False
 
             if has_name_freeze:
+                expected_thaw_uuid: str | None = None
                 if by_name_rec is not None:
-                    cached_devices, conflict_res = self._check_freeze_before_boot_thaw(
-                        clean_name=clean_name,
-                        by_name_rec=by_name_rec,
-                        frozen_records=frozen_records,
-                        client=client,
-                        started=started,
-                        boot_transition=boot_transition,
+                    cached_devices, expected_thaw_uuid, conflict_res = (
+                        self._check_freeze_before_boot_thaw(
+                            clean_name=clean_name,
+                            by_name_rec=by_name_rec,
+                            frozen_records=frozen_records,
+                            client=client,
+                            started=started,
+                            boot_transition=boot_transition,
+                        )
                     )
                     if conflict_res is not None:
                         return conflict_res
@@ -1330,7 +1358,14 @@ class LinuxX86SimDriver:
                 boot_transition["prior_state"] = "frozen"
                 turbo_client = self._get_turbo_client()
                 try:
-                    thaw_res = turbo_client.thaw_device(clean_name)
+                    if expected_thaw_uuid is not None and _callable_accepts_kwarg(
+                        turbo_client.thaw_device, "expected_uuid"
+                    ):
+                        thaw_res = turbo_client.thaw_device(
+                            clean_name, expected_uuid=expected_thaw_uuid
+                        )
+                    else:
+                        thaw_res = turbo_client.thaw_device(clean_name)
                 except BaseException:
                     raw_left_running = getattr(turbo_client, "last_thaw_left_running", None)
                     left_running = raw_left_running if isinstance(raw_left_running, bool) else None
@@ -1348,12 +1383,79 @@ class LinuxX86SimDriver:
                         if post_dev is not None
                         else "absent"
                     )
+                    if expected_thaw_uuid is not None and post_dev is not None:
+                        post_uuid = _device_uuid(post_dev)
+                        if post_uuid != expected_thaw_uuid:
+                            return DriverActionResult(
+                                ok=False,
+                                backend=self.backend,
+                                node_id=self._node_id,
+                                action="boot-device",
+                                device=clean_name,
+                                detail=(
+                                    f"Thawed x86sim device {clean_name!r} resolved to unexpected "
+                                    f"UUID {post_uuid!r} (expected {expected_thaw_uuid!r})"
+                                ),
+                                duration_ms=self._duration_ms(started),
+                                data={
+                                    "action": "thawed",
+                                    "lifecycle_transition": "partial_boot",
+                                    "prior_state": "frozen",
+                                    "partial_boot": True,
+                                    "expected_uuid": expected_thaw_uuid,
+                                    "actual_uuid": post_uuid,
+                                    "thaw": sanitize_json_data(thaw_res),
+                                    "device": sanitize_json_data(post_dev.to_dict()),
+                                },
+                            )
                     if (
                         post_dev is not None
                         and post_state == "running"
                         and not post_dev.hung
                         and post_dev.home
                     ):
+                        post_uuid = _device_uuid(post_dev) or expected_thaw_uuid
+                        post_remaining = (
+                            self._list_frozen_records_for_boot()
+                            if isinstance(turbo_client, NativeTurboClient)
+                            else tuple(rec for rec in frozen_records if rec is not by_name_rec)
+                        )
+                        still_frozen = (
+                            next(
+                                (
+                                    rec
+                                    for rec in post_remaining
+                                    if _extract_x86sim_uuid(rec.device_uuid) == post_uuid
+                                ),
+                                None,
+                            )
+                            if post_uuid is not None
+                            else None
+                        )
+                        if still_frozen is not None:
+                            return DriverActionResult(
+                                ok=False,
+                                backend=self.backend,
+                                node_id=self._node_id,
+                                action="boot-device",
+                                device=clean_name,
+                                detail=(
+                                    f"Thawed x86sim device {clean_name!r}, but freeze record "
+                                    f"{still_frozen.device!r} still claims UUID {post_uuid}; "
+                                    "resolve remaining freeze records first."
+                                ),
+                                duration_ms=self._duration_ms(started),
+                                data={
+                                    "action": "thawed",
+                                    "lifecycle_transition": "partial_boot",
+                                    "prior_state": "frozen",
+                                    "partial_boot": True,
+                                    "freeze_record": still_frozen.device,
+                                    "device_uuid": post_uuid,
+                                    "thaw": sanitize_json_data(thaw_res),
+                                    "device": sanitize_json_data(post_dev.to_dict()),
+                                },
+                            )
                         return DriverActionResult(
                             ok=True,
                             backend=self.backend,

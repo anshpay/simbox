@@ -1873,3 +1873,104 @@ def test_frozen_device_record_rejects_missing_method_target(
 
     rec = FrozenDeviceRecord.from_dict(doc)
     assert (rec is not None) is expect_valid
+
+
+@pytest.mark.parametrize("record_uuid_mode", ["foreign", "unbound", "match"])
+def test_thaw_device_expected_uuid_rejects_mismatched_or_unbound_record_before_effects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, record_uuid_mode: str
+) -> None:
+    """NativeTurboClient.thaw_device(..., expected_uuid=...) verifies record.device_uuid
+    inside .freeze.lock before performing any cgroup write or removing the freeze file."""
+    from simbox.turbo import FrozenDeviceRecord
+    from simbox.turbo import pool as turbo_pool
+
+    paths = SimboxPaths(home=tmp_path / "home")
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+    rec_uuid = (
+        udid_b
+        if record_uuid_mode == "foreign"
+        else (None if record_uuid_mode == "unbound" else udid_a)
+    )
+    paths.native_freeze_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    rec = FrozenDeviceRecord(
+        device="phone",
+        method="cgroup_v2",
+        frozen_at="2026-12-14T00:00:00Z",
+        cgroup_freeze_file=str(tmp_path / "cg" / "cgroup.freeze"),
+        cgroup_dev=10,
+        cgroup_ino=20,
+        pids=(),
+        device_uuid=rec_uuid,
+    )
+    state_file = paths.native_freeze_dir / "phone.json"
+    state_file.write_text(json.dumps(rec.to_dict()), encoding="utf-8")
+
+    writes: list[str] = []
+    monkeypatch.setattr(
+        turbo_pool,
+        "_write_cgroup_freeze_value",
+        lambda path, val, **_kw: writes.append(f"{path}:{val}") or (10, 20),
+    )
+    client = NativeTurboClient(paths=paths)
+
+    if record_uuid_mode == "match":
+        res = client.thaw_device("phone", expected_uuid=udid_a)
+        assert res["cgroup_unfrozen"] is True
+        assert len(writes) == 1
+        assert not state_file.exists()
+    else:
+        with pytest.raises(IphoneBridgeError, match="refusing thaw"):
+            client.thaw_device("phone", expected_uuid=udid_a)
+        assert writes == []
+        assert state_file.exists()
+        assert client.last_thaw_left_running is False
+
+
+@pytest.mark.parametrize("fault", ["empty", "scan_eacces", "read_eacces"])
+def test_list_frozen_devices_strict_distinguishes_absent_dir_from_io_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    """list_frozen_devices(strict=True) returns [] when native_freeze_dir is absent, but raises
+    IphoneBridgeError on scandir or record-open I/O failures so boot cannot mask active freezes."""
+    import errno as errno_mod
+
+    from simbox.turbo import FrozenDeviceRecord
+
+    paths = SimboxPaths(home=tmp_path / "home")
+    client = NativeTurboClient(paths=paths)
+    if fault == "empty":
+        assert client.list_frozen_devices(strict=True) == []
+        return
+
+    paths.native_freeze_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    rec = FrozenDeviceRecord(
+        device="old",
+        method="sigstop",
+        frozen_at="2026-12-14T00:00:00Z",
+        pids=((42424, 98765),),
+        device_uuid="11111111-aaaa-4bbb-8ccc-111111111111",
+    )
+    rec_path = paths.native_freeze_dir / "old.json"
+    rec_path.write_text(json.dumps(rec.to_dict()), encoding="utf-8")
+
+    real_scandir = os.scandir
+    real_open = os.open
+
+    def _deny_scan(target: Any) -> Any:
+        if not isinstance(target, int) and Path(target) == paths.native_freeze_dir:
+            raise PermissionError(errno_mod.EACCES, "simulated scandir denied")
+        return real_scandir(target)
+
+    def _deny_open(target: Any, *args: Any, **kwargs: Any) -> Any:
+        if not isinstance(target, int) and Path(target) == rec_path:
+            raise PermissionError(errno_mod.EACCES, "simulated read denied")
+        return real_open(target, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        if fault == "scan_eacces":
+            mp.setattr(os, "scandir", _deny_scan)
+        else:
+            mp.setattr(os, "open", _deny_open)
+        with pytest.raises(IphoneBridgeError):
+            client.list_frozen_devices(strict=True)

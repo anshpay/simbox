@@ -413,7 +413,9 @@ def _read_bounded_sysfs_text(path: Path, *, max_bytes: int = 16384) -> str | Non
                 os.close(fd)
 
 
-def _read_bounded_json_file(path: Path, *, max_bytes: int) -> dict[str, Any]:
+def _read_bounded_json_file(
+    path: Path, *, max_bytes: int, raise_on_io_error: bool = False
+) -> dict[str, Any]:
     open_flags = (
         os.O_RDONLY
         | getattr(os, "O_NOFOLLOW", 0)
@@ -424,7 +426,11 @@ def _read_bounded_json_file(path: Path, *, max_bytes: int) -> dict[str, Any]:
     try:
         fd = os.open(path, open_flags)
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+        if not stat.S_ISREG(st.st_mode):
+            if raise_on_io_error:
+                raise IphoneBridgeError(f"Freeze record {path.name!r} is not a regular file")
+            return {}
+        if st.st_size > max_bytes:
             return {}
         chunks: list[bytes] = []
         total = 0
@@ -438,7 +444,11 @@ def _read_bounded_json_file(path: Path, *, max_bytes: int) -> dict[str, Any]:
             chunks.append(chunk)
         parsed = _strict_json_loads(b"".join(chunks).decode("utf-8"))
         return parsed if isinstance(parsed, dict) else {}
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
+    except OSError as exc:
+        if raise_on_io_error and exc.errno not in {errno.ENOENT, errno.ENOTDIR}:
+            raise
+        return {}
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
         return {}
     finally:
         if fd >= 0:

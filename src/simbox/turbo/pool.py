@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import logging
 import os
 import re
 import signal
+import stat
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
@@ -595,10 +597,20 @@ class TurboPoolMixin(TurboAutomationMixin):
         *,
         proc_root: Path | None = None,
         cgroup_root: Path | None = None,
+        expected_uuid: str | None = None,
     ) -> dict[str, Any]:
         """Instantaneously wake a frozen native device (<300ms)."""
         self.last_thaw_left_running = False
         clean_dev = _validate_device_name(device)
+        clean_expected_uuid: str | None = None
+        if expected_uuid is not None:
+            if not isinstance(expected_uuid, str) or not _CANONICAL_UUID_RE.match(
+                expected_uuid.strip()
+            ):
+                raise IphoneBridgeError(
+                    f"Invalid expected_uuid {expected_uuid!r}; expected canonical UUID"
+                )
+            clean_expected_uuid = expected_uuid.strip().lower()
         t0 = time.monotonic()
         state_file = self._paths.native_freeze_dir / f"{clean_dev}.json"
         cgroup_unfrozen: bool | None = None
@@ -612,6 +624,18 @@ class TurboPoolMixin(TurboAutomationMixin):
                     f"Native device {clean_dev!r} is not recorded as frozen",
                     hint="Run 'simbox turbo frozen' to list currently frozen devices.",
                 )
+            if clean_expected_uuid is not None:
+                actual_uuid = (
+                    record.device_uuid.strip().lower()
+                    if isinstance(record.device_uuid, str) and record.device_uuid.strip()
+                    else None
+                )
+                if actual_uuid != clean_expected_uuid:
+                    raise IphoneBridgeError(
+                        f"Freeze record for {clean_dev!r} belongs to UUID {actual_uuid!r}, "
+                        f"not expected UUID {clean_expected_uuid!r}; refusing thaw",
+                        hint="Inspect 'simbox turbo frozen' before thawing manually.",
+                    )
             if record.method == "cgroup_v2":
                 if not record.cgroup_freeze_file:
                     raise IphoneBridgeError(
@@ -718,12 +742,54 @@ class TurboPoolMixin(TurboAutomationMixin):
             result["stale_record_retired"] = stale_record_retired
         return result
 
-    def list_frozen_devices(self) -> list[FrozenDeviceRecord]:
-        """List all currently recorded frozen native simulator devices."""
+    def list_frozen_devices(self, *, strict: bool = False) -> list[FrozenDeviceRecord]:
+        """List all currently recorded frozen native simulator devices.
+
+        When ``strict=True``, distinguish a genuinely absent freeze directory from
+        directory/file I/O errors so callers fail closed instead of masking an active freeze.
+        """
         freeze_dir = self._paths.native_freeze_dir
+        if strict:
+            try:
+                dir_st = os.lstat(freeze_dir)
+            except OSError as exc:
+                if exc.errno == errno.ENOENT:
+                    return []
+                raise IphoneBridgeError(
+                    f"Cannot inspect freeze directory {freeze_dir}: {exc}"
+                ) from exc
+            if not stat.S_ISDIR(dir_st.st_mode):
+                raise IphoneBridgeError(f"Freeze directory {freeze_dir} is not a directory")
+            records: list[FrozenDeviceRecord] = []
+            with _dir_advisory_lock(freeze_dir, ".freeze.lock"):
+                try:
+                    with os.scandir(freeze_dir) as entries:
+                        json_names = sorted(
+                            entry.name for entry in entries if entry.name.endswith(".json")
+                        )
+                except OSError as exc:
+                    raise IphoneBridgeError(
+                        f"Cannot scan freeze directory {freeze_dir}: {exc}"
+                    ) from exc
+                for name in json_names:
+                    try:
+                        doc = _read_bounded_json_file(
+                            freeze_dir / name,
+                            max_bytes=_MAX_FREEZE_STATE_BYTES,
+                            raise_on_io_error=True,
+                        )
+                    except OSError as exc:
+                        raise IphoneBridgeError(
+                            f"Cannot read freeze record {name!r}: {exc}"
+                        ) from exc
+                    rec = FrozenDeviceRecord.from_dict(doc)
+                    if rec is not None:
+                        records.append(rec)
+            return records
+
         if not freeze_dir.is_dir():
             return []
-        records: list[FrozenDeviceRecord] = []
+        records = []
         with _dir_advisory_lock(freeze_dir, ".freeze.lock"):
             try:
                 candidates = sorted(freeze_dir.glob("*.json"))
