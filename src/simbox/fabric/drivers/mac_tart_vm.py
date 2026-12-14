@@ -241,7 +241,10 @@ class _TartInconclusiveReleaseError(_TartBootFailure):
 _ReleaseOutcome = Literal["published", "confirmed_not_published", "inconclusive"]
 _HOME_SYNC_SENTINEL_FILE = ".tart-home-synced"
 _PENDING_ANCESTORS_FILE = ".tart-pending-ancestors.json"
+_PENDING_RELEASES_DIR_NAME = "tart-pending-releases"
+_PENDING_RELEASE_TOKEN_RE = re.compile(r"^[0-9a-f]{16,64}$")
 _MAX_HOME_SYNC_FILE_BYTES = 16 * 1024
+_MAX_PENDING_RELEASE_MARKER_BYTES = 16 * 1024
 _PROCESS_PENDING_RELEASE_LOCK = threading.Lock()
 _PROCESS_PENDING_RELEASE_TOKENS: dict[tuple[str, str], None] = {}
 
@@ -1486,8 +1489,11 @@ class MacTartVmDriver:
                     break
                 try:
                     anc_st = os.stat(ancestor)
-                except OSError:
-                    break
+                except OSError as exc:
+                    raise FabricError(
+                        f"Failed to inspect SIMBOX_HOME ancestor directory {ancestor}: {exc}",
+                        hint=f"Verify filesystem health and permissions on {ancestor} and retry.",
+                    ) from exc
                 if anc_st.st_dev != home_st.st_dev:
                     break
                 if anc_st.st_uid == euid:
@@ -3242,6 +3248,146 @@ class MacTartVmDriver:
             return vm_name
         return None
 
+    @property
+    def _pending_releases_dir(self) -> Path:
+        return self.paths.home / "fabric" / _PENDING_RELEASES_DIR_NAME
+
+    def _pending_release_marker_path(self, token: str) -> Path | None:
+        if not isinstance(token, str) or _PENDING_RELEASE_TOKEN_RE.fullmatch(token) is None:
+            return None
+        return self._pending_releases_dir / f"{token}.json"
+
+    def _write_pending_release_marker(
+        self,
+        token: str,
+        *,
+        vm_name: str,
+        tart_home: str,
+        store_fs_id: tuple[int, int] | None,
+    ) -> Path:
+        """Durably write token-scoped handoff marker under ``_sla_lock`` before ledger commit."""
+        marker_path = self._pending_release_marker_path(token)
+        if marker_path is None:
+            raise FabricError(f"Refusing invalid Tart release marker token {token!r}")
+        fabric_dir = self.paths.home / "fabric"
+        marker_dir = self._pending_releases_dir
+        _ensure_private_directory(fabric_dir)
+        _ensure_private_directory(marker_dir)
+        if os.path.lexists(marker_path) and marker_path.is_symlink():
+            raise FabricError(f"Refusing symlinked Tart pending-release marker: {marker_path}")
+        payload_doc: dict[str, Any] = {
+            "schema_version": 1,
+            "token": token,
+            "vm_name": vm_name,
+            "tart_home": tart_home,
+            "committed_at": utc_now_iso(),
+        }
+        if store_fs_id is not None:
+            payload_doc["store_dev"] = store_fs_id[0]
+            payload_doc["store_ino"] = store_fs_id[1]
+        encoded = _serialize_bounded_json(
+            payload_doc,
+            max_bytes=_MAX_PENDING_RELEASE_MARKER_BYTES,
+            label=f"Tart pending-release marker {marker_path}",
+        )
+        try:
+            atomic_write_bytes(marker_path, encoded, mode=0o600)
+            _fsync_dir_chain_strict((marker_dir, fabric_dir))
+        except OSError as exc:
+            raise FabricError(
+                f"Failed to persist Tart pending-release marker {marker_path}: {exc}"
+            ) from exc
+        return marker_path
+
+    def _remove_pending_release_marker(self, token: str | None, *, strict: bool = False) -> bool:
+        """Remove ``<token>.json`` marker without following symlinks; return True iff absent."""
+        if not token:
+            return True
+        marker_path = self._pending_release_marker_path(token)
+        if marker_path is None:
+            return True
+        presence = _lstat_presence(marker_path)
+        if presence is False:
+            return True
+        if presence is None:
+            return False
+        if marker_path.is_symlink():
+            return False
+        try:
+            marker_path.unlink(missing_ok=True)
+            if strict:
+                _fsync_dir_strict(marker_path.parent)
+            else:
+                fsync_dir(marker_path.parent)
+        except (FabricError, OSError):
+            if strict:
+                return False
+            return _lstat_presence(marker_path) is False
+        return _lstat_presence(marker_path) is False
+
+    def _load_durable_pending_release_markers(self) -> set[str]:
+        """Load all durable cross-process pending-release tokens under ``_sla_lock``."""
+        marker_dir = self._pending_releases_dir
+        presence = _lstat_presence(marker_dir)
+        if presence is False:
+            return set()
+        if presence is None:
+            raise FabricError(
+                f"Failed to inspect Tart pending-releases directory {marker_dir}",
+                hint=f"Check filesystem health and permissions on {marker_dir} and retry.",
+            )
+        if marker_dir.is_symlink() or not marker_dir.is_dir():
+            raise FabricError(
+                f"Refusing symlinked or non-directory Tart pending-releases path: {marker_dir}"
+            )
+        try:
+            entries = sorted(marker_dir.iterdir(), key=lambda p: p.name)
+        except OSError as exc:
+            raise FabricError(
+                f"Failed to list Tart pending-releases directory {marker_dir}: {exc}"
+            ) from exc
+        tokens: set[str] = set()
+        for entry in entries:
+            if entry.suffix != ".json":
+                continue
+            if entry.is_symlink():
+                raise FabricError(f"Refusing symlinked Tart pending-release marker: {entry}")
+            stem = entry.stem
+            if _PENDING_RELEASE_TOKEN_RE.fullmatch(stem) is None:
+                continue
+            try:
+                raw = read_bounded_regular_bytes(entry, _MAX_PENDING_RELEASE_MARKER_BYTES)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise FabricError(
+                    f"Failed to read Tart pending-release marker {entry}: {exc}"
+                ) from exc
+            try:
+                doc = strict_json_loads(raw.decode("utf-8"))
+            except (
+                UnicodeDecodeError,
+                json.JSONDecodeError,
+                ValueError,
+                TypeError,
+                RecursionError,
+            ) as exc:
+                raise FabricError(
+                    f"Corrupt Tart pending-release marker {entry}: {exc}",
+                    hint=f"Inspect or remove {entry} when no Tart VM boots are in flight.",
+                ) from exc
+            if (
+                not isinstance(doc, Mapping)
+                or doc.get("schema_version") != 1
+                or doc.get("token") != stem
+            ):
+                raise FabricError(
+                    f"Corrupt Tart pending-release marker {entry}: invalid schema or token",
+                    hint=f"Inspect or remove {entry} when no Tart VM boots are in flight.",
+                )
+            tokens.add(stem)
+        return tokens
+
     def _release_sla_reservation(
         self,
         vm_name: str,
@@ -3256,12 +3402,14 @@ class MacTartVmDriver:
         """Remove ONLY the reservation for ``(admitted_store, vm_name)`` matching token.
 
         When ``commit_deadline`` / ``proc`` are supplied (startup publication handoff):
-        - Any deadline expiry or child exit detected BEFORE removing the reservation from
-          ``tart-sla.json`` raises :class:`_TartBootFailure` while the token stays on disk
-          so concurrent callers remain blocked from adopting ``already_running``.
-        - Once ``atomic_write_bytes`` publishes removal on disk, publication is irrevocable:
-          if a subsequent post-replace directory sync fails, returns the warning string
-          instead of raising so the caller never terminates an already-adoptable live VM.
+        - Any deadline expiry or child exit detected BEFORE Step A (durable handoff marker)
+          raises :class:`_TartBootFailure` while the token stays on disk and NO marker exists,
+          keeping adoption/drain blocked for safe rollback.
+        - Step A persists ``<SIMBOX_HOME>/fabric/tart-pending-releases/<token>.json`` before
+          touching ``tart-sla.json`` so even if Step B fails with an inconclusive readback,
+          a genuinely fresh CLI process can drain ``expected_token`` once I/O recovers.
+        - Once removal is published on disk (or outcome is inconclusive), live children are
+          NEVER terminated.
         """
         if not expected_token:
             raise FabricError("expected_token must be non-empty when releasing an SLA reservation")
@@ -3285,8 +3433,7 @@ class MacTartVmDriver:
             now = time.time()
             active, known_stores, mutated = self._load_and_reconcile_sla_ledger(now=now)
             # Recheck deadline and child liveness AFTER ledger reconciliation and IMMEDIATELY
-            # BEFORE starting the commit write so a slow ledger load/reconcile cannot publish
-            # after `boot_timeout` has already elapsed.
+            # BEFORE Step A so a slow ledger load/reconcile cannot enter commit past deadline.
             if commit_deadline is not None and commit_deadline - time.monotonic() <= 0.0:
                 raise _TartBootFailure(
                     f"Timed out before releasing SLA reservation for Tart VM {vm_name!r}"
@@ -3305,6 +3452,45 @@ class MacTartVmDriver:
                 store_fs_id=pinned_fs_id,
                 expected_token=expected_token,
             )
+            if matched_key is None and commit_deadline is not None:
+                # Token is already absent from `tart-sla.json` (already published/drained).
+                self._remove_pending_release_marker(expected_token)
+                self._discard_pending_release_token(expected_token)
+                return None
+
+            # Step A (startup publication handoff only): persist durable cross-process handoff
+            # marker BEFORE touching `tart-sla.json`, and register in-memory pending token ONLY
+            # at this irrevocable commit boundary (never before lock wait / deadline checks).
+            step_a_warning: str | None = None
+            wrote_marker = False
+            if commit_deadline is not None and matched_key is not None:
+                marker_path = self._pending_release_marker_path(expected_token)
+                try:
+                    self._write_pending_release_marker(
+                        expected_token,
+                        vm_name=vm_name,
+                        tart_home=pinned_store,
+                        store_fs_id=pinned_fs_id,
+                    )
+                    wrote_marker = True
+                except (FabricError, OSError) as marker_exc:
+                    marker_present = (
+                        _lstat_presence(marker_path) if marker_path is not None else False
+                    )
+                    if marker_present is False:
+                        # Confirmed pre-replace failure: marker never published, ledger untouched.
+                        raise
+                    self._add_pending_release_token(expected_token)
+                    if marker_present is None:
+                        raise _TartInconclusiveReleaseError(
+                            f"Pending-release marker persistence failed ({marker_exc}) and "
+                            "marker absence could not be confirmed"
+                        ) from marker_exc
+                    # Marker file was already replaced before dir fsync failed: proceed to Step B.
+                    wrote_marker = True
+                    step_a_warning = str(marker_exc)
+                self._add_pending_release_token(expected_token)
+
             if matched_key is not None:
                 active.pop(matched_key, None)
                 mutated = True
@@ -3326,17 +3512,31 @@ class MacTartVmDriver:
                                 is not None
                             )
                         except (FabricError, OSError) as read_exc:
-                            # Readback failed: we CANNOT prove our token is still present on
-                            # disk, so publication remains possible and live children MUST NOT
-                            # be terminated!
+                            # Readback failed: leave `<token>.json` durably on disk so a fresh
+                            # CLI process can finish the handoff once I/O recovers!
                             raise _TartInconclusiveReleaseError(
                                 f"Release ledger persistence failed ({exc}) and readback could "
                                 f"not confirm reservation retention ({read_exc})"
                             ) from exc
                         if not still_present:
+                            if wrote_marker:
+                                self._remove_pending_release_marker(expected_token)
+                            self._discard_pending_release_token(expected_token)
                             return str(exc)
+                        # Readback confirmed token is STILL in `tart-sla.json` while we still
+                        # hold `_sla_lock`: cleanly undo Step A's marker before allowing rollback.
+                        if wrote_marker:
+                            if not self._remove_pending_release_marker(expected_token, strict=True):
+                                raise _TartInconclusiveReleaseError(
+                                    f"Release ledger write failed ({exc}) and durable handoff "
+                                    f"marker for {vm_name!r} could not be removed"
+                                ) from exc
+                            self._discard_pending_release_token(expected_token)
                     raise
-        return None
+            if wrote_marker:
+                self._remove_pending_release_marker(expected_token)
+                self._discard_pending_release_token(expected_token)
+        return step_a_warning
 
     def _inspect_sla_reservation_state(
         self,
@@ -3345,32 +3545,52 @@ class MacTartVmDriver:
         expected_token: str,
         tart_home: Path,
         store_fs_id: tuple[int, int] | None,
+        extend_lease_for_cleanup: bool = False,
     ) -> _ReleaseOutcome:
-        """Classify ``expected_token`` presence in ``tart-sla.json`` as tri-state outcome.
+        """Classify ``expected_token`` presence in ``tart-sla.json`` and handoff marker.
 
-        - ``"confirmed_not_published"``: readback positively found ``expected_token`` still held.
-        - ``"published"``: readback positively confirmed ``expected_token`` is absent.
-        - ``"inconclusive"``: lock or readback failed; publication remains possible, so live
-          children MUST NOT be rolled back or terminated.
+        - ``"published"``: readback positively confirmed ``expected_token`` is absent from
+          ``tart-sla.json`` (pruning any orphaned marker file).
+        - ``"confirmed_not_published"``: readback positively found ``expected_token`` still held
+          in ``tart-sla.json`` AND confirmed no durable ``<token>.json`` handoff marker exists
+          (optionally extending the lease under the same lock for safe rollback cleanup).
+        - ``"inconclusive"``: lock/readback failed OR a durable ``<token>.json`` marker exists
+          (or could not be confirmed absent), so another process may drain/adopt the VM and
+          live children MUST NOT be terminated.
         """
         pinned_store = str(tart_home)
         pinned_fs_id = (
             store_fs_id if store_fs_id is not None else _stat_store_fs_identity(tart_home)
         )
+        cleanup_timeout = min(self._tart_timeout, _DEFAULT_STOP_CONFIRM_TIMEOUT)
+        lock_timeout = (
+            cleanup_timeout if extend_lease_for_cleanup else min(self._sla_lock_timeout, 5.0)
+        )
         try:
-            with self._sla_lock(timeout=min(self._sla_lock_timeout, 5.0)):
-                active, _, _ = self._load_and_reconcile_sla_ledger(now=time.time())
-                still_held = (
-                    self._find_sla_reservation_key(
-                        active,
-                        store=pinned_store,
-                        vm_name=vm_name,
-                        store_fs_id=pinned_fs_id,
-                        expected_token=expected_token,
-                    )
-                    is not None
+            with self._sla_lock(timeout=lock_timeout):
+                now = time.time()
+                active, known_stores, _ = self._load_and_reconcile_sla_ledger(now=now)
+                matched_key = self._find_sla_reservation_key(
+                    active,
+                    store=pinned_store,
+                    vm_name=vm_name,
+                    store_fs_id=pinned_fs_id,
+                    expected_token=expected_token,
                 )
-                return "confirmed_not_published" if still_held else "published"
+                if matched_key is None:
+                    self._remove_pending_release_marker(expected_token)
+                    return "published"
+                marker_path = self._pending_release_marker_path(expected_token)
+                marker_present = _lstat_presence(marker_path) if marker_path is not None else False
+                if marker_present is not False:
+                    return "inconclusive"
+                if extend_lease_for_cleanup:
+                    existing_res = active[matched_key]
+                    min_cleanup_expiry = now + cleanup_timeout + 30.0
+                    if float(existing_res["expires_at"]) < min_cleanup_expiry:
+                        existing_res["expires_at"] = min_cleanup_expiry
+                        self._save_sla_ledger(active, known_stores=known_stores)
+                return "confirmed_not_published"
         except (FabricError, OSError):
             return "inconclusive"
 
@@ -3487,15 +3707,17 @@ class MacTartVmDriver:
         known_stores: Sequence[str],
         mutated: bool,
     ) -> bool:
-        """Complete handoff for any inconclusive-release tokens still on disk under ``_sla_lock``.
+        """Complete handoff for durable & in-memory pending-release tokens under ``_sla_lock``.
 
-        Removes ONLY reservations matching a token previously recorded as entering an
-        inconclusive release handoff for this ledger, persisting ``tart-sla.json`` before
-        clearing the pending token. Never authorizes terminating a live child.
+        Scans ``<SIMBOX_HOME>/fabric/tart-pending-releases/*.json`` PLUS any in-memory pending
+        tokens so even a genuinely fresh CLI process can drain an inconclusive handoff once I/O
+        recovers. Persists ``tart-sla.json`` BEFORE unlinking marker files or clearing tokens.
+        Never authorizes terminating a live child.
         """
+        durable_tokens = self._load_durable_pending_release_markers()
         ledger_key = self._pending_release_ledger_key()
         with self._state_lock:
-            pending_tokens = set(self._pending_release_tokens)
+            pending_tokens = set(self._pending_release_tokens) | durable_tokens
         with _PROCESS_PENDING_RELEASE_LOCK:
             for lk, tok in _PROCESS_PENDING_RELEASE_TOKENS:
                 if lk == ledger_key:
@@ -3511,6 +3733,8 @@ class MacTartVmDriver:
                 matched_tokens.add(entry_tok)
         absent_tokens = pending_tokens - matched_tokens
         for tok in absent_tokens:
+            if tok in durable_tokens:
+                self._remove_pending_release_marker(tok)
             self._discard_pending_release_token(tok)
         if not matched_keys:
             return mutated
@@ -3518,32 +3742,50 @@ class MacTartVmDriver:
             active_reservations.pop(key, None)
         self._save_sla_ledger(active_reservations, known_stores=known_stores)
         for tok in matched_tokens:
+            if tok in durable_tokens:
+                self._remove_pending_release_marker(tok)
             self._discard_pending_release_token(tok)
         return False
 
     def _classify_boot_error_release_state(
         self,
         *,
+        vm_name: str,
         exc: Exception,
         release_attempted: bool,
         reservation_held: bool,
         reservation_token: str | None,
-    ) -> tuple[bool, bool, bool, _ReleaseOutcome | None]:
-        """Return ``(still_held, allow_finally, stop_veto, release_outcome)`` for boot error."""
+        tart_home: Path,
+        store_fs_id: tuple[int, int] | None,
+    ) -> tuple[bool, bool, bool, _ReleaseOutcome | None, bool]:
+        """Return ``(still_held, allow_finally, stop_veto, outcome, ownership_confirmed)``.
+
+        Never trusts local ``reservation_held`` alone once release was attempted: always verifies
+        under ``_sla_lock`` that ``reservation_token`` is still in ``tart-sla.json`` and no
+        durable handoff marker exists before permitting rollback or child termination.
+        """
         if not release_attempted:
-            return reservation_held, True, False, None
+            return reservation_held, True, False, None, False
         if isinstance(exc, _TartInconclusiveReleaseError):
-            # Token stays in `_pending_release_tokens` for recovery on retry once I/O recovers;
-            # stop veto stays True independently of original child liveness.
-            return False, False, True, "inconclusive"
+            return False, False, True, "inconclusive", False
         if not reservation_held:
-            # Release already published on disk (e.g. post-release child exit): stop veto MUST
-            # stay True independently of child liveness because Boot B may start the same VM.
             self._discard_pending_release_token(reservation_token)
-            return False, False, True, "published"
-        # Confirmed pre-write abort / lock timeout / pre-replace error (token confirmed held).
-        self._discard_pending_release_token(reservation_token)
-        return True, True, False, "confirmed_not_published"
+            return False, False, True, "published", False
+        if reservation_token is None:
+            return False, False, True, "inconclusive", False
+        outcome = self._inspect_sla_reservation_state(
+            vm_name,
+            expected_token=reservation_token,
+            tart_home=tart_home,
+            store_fs_id=store_fs_id,
+            extend_lease_for_cleanup=True,
+        )
+        if outcome == "confirmed_not_published":
+            self._discard_pending_release_token(reservation_token)
+            return True, True, False, outcome, True
+        if outcome == "published":
+            self._discard_pending_release_token(reservation_token)
+        return False, False, True, outcome, False
 
     def _resolve_interrupted_release_state(
         self,
@@ -3554,16 +3796,16 @@ class MacTartVmDriver:
         reservation_token: str | None,
         tart_home: Path,
         store_fs_id: tuple[int, int] | None,
-    ) -> tuple[bool, bool, bool, _ReleaseOutcome | None]:
-        """Return ``(still_held, allow_finally, stop_veto, release_outcome)`` after BaseException.
+    ) -> tuple[bool, bool, bool, _ReleaseOutcome | None, bool]:
+        """Return ``(still_held, allow_finally, stop_veto, outcome, ownership_confirmed)``.
 
         The rollback stop veto (``published_live=True``) is independent of original child
-        liveness: once our reservation is removed or readback is inconclusive, another boot
-        may adopt or start the same VM name, so ordinary rollback is permitted ONLY on
-        ``"confirmed_not_published"``.
+        liveness: once our reservation is removed, a handoff marker exists, or readback is
+        inconclusive, another boot may adopt or start the same VM name, so ordinary rollback
+        is permitted ONLY on ``"confirmed_not_published"``.
         """
         if not release_attempted:
-            return reservation_held, True, False, None
+            return reservation_held, True, False, None, False
         outcome: _ReleaseOutcome
         if not reservation_held:
             outcome = "published"
@@ -3575,16 +3817,14 @@ class MacTartVmDriver:
                 expected_token=reservation_token,
                 tart_home=tart_home,
                 store_fs_id=store_fs_id,
+                extend_lease_for_cleanup=True,
             )
         if outcome == "confirmed_not_published":
             self._discard_pending_release_token(reservation_token)
-            return reservation_held, True, False, outcome
+            return reservation_held, True, False, outcome, True
         if outcome == "published":
             self._discard_pending_release_token(reservation_token)
-        # Both "published" and "inconclusive" enforce the rollback stop veto independently of
-        # whether our original child is still alive; for "inconclusive", the token remains in
-        # `_pending_release_tokens` so retry can finish the handoff once I/O recovers.
-        return False, False, True, outcome
+        return False, False, True, outcome, False
 
     def _build_boot_success_result(
         self,
@@ -3900,6 +4140,7 @@ class MacTartVmDriver:
         reservation_token: str | None,
         tart_home: Path | None = None,
         store_fs_id: tuple[int, int] | None = None,
+        ownership_confirmed: bool = False,
     ) -> bool:
         """Clean up a failed/interrupted boot with token-fenced ownership verification.
 
@@ -3924,8 +4165,8 @@ class MacTartVmDriver:
 
         pinned_tart_home: Path | None = tart_home
         pinned_fs_id: tuple[int, int] | None = store_fs_id
-        owns_reservation = False
-        if reservation_token:
+        owns_reservation = ownership_confirmed and pinned_tart_home is not None
+        if reservation_token and not owns_reservation:
             try:
                 if pinned_tart_home is None:
                     pinned_tart_home = self._resolved_tart_home()
@@ -6066,12 +6307,12 @@ class MacTartVmDriver:
                             f"Timed out after {clean_timeout:g}s before releasing SLA reservation "
                             f"for Tart VM {clean_name!r}"
                         )
-                    # Persist the stop veto & pending-release recovery token BEFORE any
-                    # interruptible release/readback call so even a double KeyboardInterrupt
-                    # leaves `boot_transition` protecting the VM from name-based `stop_device`.
+                    # Persist the stop veto BEFORE any interruptible release/readback call so
+                    # even a double KeyboardInterrupt leaves `boot_transition` protecting the
+                    # VM from name-based `stop_device`. Do NOT register the token as drainable
+                    # until Step A inside `_sla_lock` passes all deadline/liveness checks!
                     release_attempted = True
                     allow_finally_finalize = False
-                    self._add_pending_release_token(reservation_token)
                     self._update_boot_transition(
                         boot_op_id,
                         published_live=True,
@@ -6117,13 +6358,20 @@ class MacTartVmDriver:
                 )
             except (_TartBootFailure, SimboxError, OSError) as exc:
                 preserve_saved_state = prior_state == "suspended"
-                reservation_held, allow_finally_finalize, published_live, release_outcome = (
-                    self._classify_boot_error_release_state(
-                        exc=exc,
-                        release_attempted=release_attempted,
-                        reservation_held=reservation_held,
-                        reservation_token=reservation_token,
-                    )
+                (
+                    reservation_held,
+                    allow_finally_finalize,
+                    published_live,
+                    release_outcome,
+                    ownership_confirmed,
+                ) = self._classify_boot_error_release_state(
+                    vm_name=clean_name,
+                    exc=exc,
+                    release_attempted=release_attempted,
+                    reservation_held=reservation_held,
+                    reservation_token=reservation_token,
+                    tart_home=admitted_tart_home,
+                    store_fs_id=admitted_store_fs_id,
                 )
                 do_cleanup = spawned and not published_live
                 partial_boot = do_cleanup or (
@@ -6151,6 +6399,7 @@ class MacTartVmDriver:
                         reservation_token=reservation_token if reservation_held else None,
                         tart_home=admitted_tart_home,
                         store_fs_id=admitted_store_fs_id,
+                        ownership_confirmed=ownership_confirmed,
                     )
                 return self._build_boot_failure_result(
                     boot_op_id=boot_op_id,
@@ -6173,15 +6422,19 @@ class MacTartVmDriver:
                 # KeyboardInterrupt inside `_resolve_interrupted_release_state` leaves the veto
                 # set and propagates cleanly without permitting topology `stop_device`.
                 preserve_saved_state = prior_state == "suspended"
-                reservation_held, allow_finally_finalize, published_live, release_outcome = (
-                    self._resolve_interrupted_release_state(
-                        vm_name=clean_name,
-                        release_attempted=release_attempted,
-                        reservation_held=reservation_held,
-                        reservation_token=reservation_token,
-                        tart_home=admitted_tart_home,
-                        store_fs_id=admitted_store_fs_id,
-                    )
+                (
+                    reservation_held,
+                    allow_finally_finalize,
+                    published_live,
+                    release_outcome,
+                    ownership_confirmed,
+                ) = self._resolve_interrupted_release_state(
+                    vm_name=clean_name,
+                    release_attempted=release_attempted,
+                    reservation_held=reservation_held,
+                    reservation_token=reservation_token,
+                    tart_home=admitted_tart_home,
+                    store_fs_id=admitted_store_fs_id,
                 )
                 do_cleanup = spawned and not published_live
                 partial_boot = do_cleanup or (
@@ -6209,6 +6462,7 @@ class MacTartVmDriver:
                         reservation_token=reservation_token if reservation_held else None,
                         tart_home=admitted_tart_home,
                         store_fs_id=admitted_store_fs_id,
+                        ownership_confirmed=ownership_confirmed,
                     )
                 self._update_boot_transition(
                     boot_op_id,

@@ -11,6 +11,7 @@ import secrets
 import shutil
 import stat
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Iterator
@@ -4786,6 +4787,80 @@ class TestListAndEnsureDevice:
         assert len(clone_calls) == 1
         assert (paths.home / "fabric" / ".tart-home-synced").is_file()
 
+    def test_ancestor_stat_error_propagates_without_setting_sentinel_or_cloning(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """CR R18 #2: `os.stat` OSError on an ancestor propagates without setting sentinel or
+        starting `tart clone`; once `os.stat` recovers, retry syncs all ancestors before clone."""
+        tart_home = (tmp_path / "tart-home-r18-2").resolve()
+        (tart_home / "vms").mkdir(parents=True)
+        work_dir = (tmp_path / "stat-work").resolve()
+        team_dir = work_dir / "stat-team"
+        paths = SimboxPaths(home=team_dir / "home")
+        # Pre-create hierarchy (no pending journal, no sentinel) to isolate the ancestor walk.
+        (paths.home / "fabric").mkdir(mode=0o700, parents=True)
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+
+        real_os_stat = os.stat
+        real_fsync_strict = mac_tart_vm._fsync_dir_strict
+        fail_work_stat = True
+        synced_dirs: list[Path] = []
+        clone_calls: list[list[str]] = []
+
+        def _flaky_stat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+            if fail_work_stat and Path(path) == work_dir:
+                raise OSError(errno.EIO, f"simulated EIO statting ancestor {work_dir}")
+            return real_os_stat(path, *args, **kwargs)
+
+        def _spy_fsync(directory: Path) -> None:
+            synced_dirs.append(directory.resolve())
+            real_fsync_strict(directory)
+
+        def _fake_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            env = kwargs.get("env") or {}
+            child_store = Path(str(env["TART_HOME"]))
+            if argv[1] == "list":
+                return _completed(argv, stdout=_tart_list_payload(_list_fake_tart_vms(child_store)))
+            if argv[1] == "clone":
+                assert team_dir in synced_dirs
+                assert work_dir in synced_dirs
+                clone_calls.append(list(argv))
+                _write_fake_tart_vm_config(child_store, argv[3])
+                return _completed(argv, returncode=0)
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm.os, "stat", _flaky_stat)
+        monkeypatch.setattr(mac_tart_vm, "_fsync_dir_strict", _spy_fsync)
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
+
+        spec = DeviceSpec(
+            name="r18-2-vm",
+            platform="macos",
+            preset="macos-26-base",
+            runtime="macos-26",
+        )
+
+        # Attempt 1: `os.stat(work_dir)` raises EIO -> MUST fail closed, leave sentinel unset,
+        # and NOT run `tart clone`!
+        with pytest.raises(FabricError, match="Failed to inspect SIMBOX_HOME ancestor directory"):
+            MacTartVmDriver(paths=paths, tart_home=tart_home).ensure_device(spec)
+        assert clone_calls == []
+        assert not (paths.home / "fabric" / ".tart-home-synced").exists()
+
+        # Attempt 2: Once `os.stat` recovers, retry walks & syncs BOTH `stat-team` and
+        # `stat-work` BEFORE starting `tart clone`, writes sentinel, and succeeds!
+        fail_work_stat = False
+        synced_dirs.clear()
+        res = MacTartVmDriver(paths=paths, tart_home=tart_home).ensure_device(spec)
+        assert res.ok is True
+        assert res.data["action"] == "cloned"
+        assert len(clone_calls) == 1
+        assert (paths.home / "fabric" / ".tart-home-synced").is_file()
+
     def test_ensure_device_dry_run_rejects_incomplete_destination_missing_nvram(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -7570,19 +7645,270 @@ class TestTartLifecycleAndRollback:
         assert res_inc.data["release_outcome"] == "inconclusive"
         assert live_proc.terminated is False
         assert all(cmd[1] != "stop" for cmd in seen_cmds)
-        # Startup token is STILL on disk in `tart-sla.json`!
+        # Startup token is STILL on disk in `tart-sla.json` AND durable marker exists on disk!
         res_key = driver._sla_reservation_key("vm-inc-retry")
-        assert res_key in _read_sla_ledger(paths)["reservations"]
+        ledger_res = _read_sla_ledger(paths)["reservations"]
+        assert res_key in ledger_res
+        stuck_token = str(ledger_res[res_key]["token"])
+        marker_path = paths.home / "fabric" / "tart-pending-releases" / f"{stuck_token}.json"
+        assert marker_path.is_file()
+        assert stat.S_IMODE(os.stat(marker_path).st_mode) == 0o600
+        marker_doc = json.loads(marker_path.read_text(encoding="utf-8"))
+        assert marker_doc["schema_version"] == 1
+        assert marker_doc["token"] == stuck_token
 
-        # Once I/O recovers, retrying (even on a fresh driver instance in the same process!)
-        # completes the handoff for that exact token and returns `already_running`!
+        # CR R18 #1: Verify a GENUINELY FRESH CLI PROCESS (zero in-memory state!) drains the
+        # durable `<token>.json` marker once I/O recovers and observes `already_running`!
         monkeypatch.setattr(mac_tart_vm, "atomic_write_bytes", real_atomic_write)
         monkeypatch.setattr(driver, "_load_and_reconcile_sla_ledger", real_load_ledger)
-        fresh_driver = MacTartVmDriver(paths=paths, tart_home=store, poll_interval=0.005)
-        res_retry = fresh_driver.boot_device("vm-inc-retry", boot_timeout=10.0)
-        assert res_retry.ok is True
-        assert res_retry.data["lifecycle_transition"] == "already_running"
+        with mac_tart_vm._PROCESS_PENDING_RELEASE_LOCK:
+            mac_tart_vm._PROCESS_PENDING_RELEASE_TOKENS.clear()
+
+        fake_bin = tmp_path / "fake-tart-bin"
+        fake_bin.mkdir()
+        fake_tart = fake_bin / "tart"
+        fake_list_json = json.dumps(
+            [
+                {
+                    "Source": "local",
+                    "Name": "vm-inc-retry",
+                    "State": "running",
+                    "Running": True,
+                }
+            ]
+        )
+        fake_tart.write_text(
+            "#!/bin/sh\n"
+            'if [ "$1" = "list" ]; then\n'
+            f"  printf '%s\\n' '{fake_list_json}'\n"
+            "  exit 0\n"
+            "fi\n"
+            "exit 1\n",
+            encoding="utf-8",
+        )
+        fake_tart.chmod(0o755)
+        src_root = str(Path(mac_tart_vm.__file__).resolve().parents[3])
+        child_env = dict(os.environ)
+        child_env["PATH"] = f"{fake_bin}:{child_env.get('PATH', '')}"
+        child_env["PYTHONPATH"] = (
+            f"{src_root}:{child_env['PYTHONPATH']}" if child_env.get("PYTHONPATH") else src_root
+        )
+        fresh_proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import json, sys\n"
+                    "from pathlib import Path\n"
+                    "from simbox.paths import SimboxPaths\n"
+                    "from simbox.fabric.drivers.mac_tart_vm import MacTartVmDriver\n"
+                    "drv = MacTartVmDriver(\n"
+                    "    paths=SimboxPaths(home=Path(sys.argv[1])),\n"
+                    "    tart_home=Path(sys.argv[2]),\n"
+                    "    poll_interval=0.005,\n"
+                    ")\n"
+                    "res = drv.boot_device('vm-inc-retry', boot_timeout=10.0)\n"
+                    "out = {'ok': res.ok, 'lt': res.data.get('lifecycle_transition')}\n"
+                    "print(json.dumps(out))\n"
+                ),
+                str(paths.home),
+                str(store),
+            ],
+            env=child_env,
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+            check=False,
+        )
+        assert fresh_proc.returncode == 0, fresh_proc.stderr
+        child_out = json.loads(fresh_proc.stdout.strip())
+        assert child_out == {"ok": True, "lt": "already_running"}
         assert live_proc.terminated is False
+        assert _read_sla_ledger(paths)["reservations"] == {}
+        assert not marker_path.exists()
+
+        # Inverse control (CR R18 #1): a boot that fails BEFORE Step A (lock timeout while still
+        # eligible to roll back) MUST NOT write a durable marker or become drainable!
+        paths_rb = SimboxPaths(home=tmp_path / "home-rb-no-marker")
+        store_rb = (tmp_path / "store-rb-no-marker").resolve()
+        store_rb.mkdir()
+        vm_rb_running = False
+
+        def _fake_run_rb(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            nonlocal vm_rb_running
+            if argv[1] == "list":
+                return _completed(
+                    argv,
+                    stdout=_tart_list_payload(
+                        [
+                            {
+                                "Source": "local",
+                                "Name": "vm-rb-pre",
+                                "State": "running" if vm_rb_running else "stopped",
+                                "Running": vm_rb_running,
+                            }
+                        ]
+                    ),
+                )
+            if argv[1] == "ip":
+                return _completed(argv, stdout="192.168.64.96\n")
+            if argv[1] == "stop":
+                vm_rb_running = False
+                return _completed(argv, returncode=0)
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run_rb)
+        drv_rb = MacTartVmDriver(paths=paths_rb, tart_home=store_rb, poll_interval=0.005)
+        rb_proc = _FakePopen(["tart", "run", "vm-rb-pre"])
+
+        def _spawn_rb(argv: list[str], **_kw: Any) -> _FakePopen:
+            nonlocal vm_rb_running
+            vm_rb_running = True
+            return rb_proc
+
+        monkeypatch.setattr(drv_rb, "_spawn_tart_run", _spawn_rb)
+        real_rb_lock = drv_rb._sla_lock
+        rb_lock_idx = 0
+
+        @contextlib.contextmanager
+        def _fail_release_lock_wait(*, timeout: float | None = None) -> Iterator[None]:
+            nonlocal rb_lock_idx
+            rb_lock_idx += 1
+            if rb_lock_idx == 3:
+                # While Boot A is blocked waiting for lock BEFORE Step A: NO durable marker AND
+                # NO in-memory pending-release token may exist!
+                marker_dir = paths_rb.home / "fabric" / "tart-pending-releases"
+                assert not marker_dir.exists() or list(marker_dir.iterdir()) == []
+                assert drv_rb._pending_release_tokens == {}
+                raise FabricError("Timed out waiting for SLA lock before Step A")
+            with real_rb_lock(timeout=timeout):
+                yield
+
+        monkeypatch.setattr(drv_rb, "_sla_lock", _fail_release_lock_wait)
+        res_rb = drv_rb.boot_device("vm-rb-pre", boot_timeout=10.0)
+        assert res_rb.ok is False
+        assert res_rb.data["published_live"] is False
+        assert res_rb.data["release_outcome"] == "confirmed_not_published"
+        assert rb_proc.terminated is True
+        assert _read_sla_ledger(paths_rb)["reservations"] == {}
+
+    def test_release_error_checks_ledger_and_never_kills_child_if_token_was_drained(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """CR R18 #3: release error path MUST verify in `tart-sla.json` that our token is still
+        held before allowing rollback/child termination; if drained, set stop veto & skip kill."""
+        paths = SimboxPaths(home=tmp_path / "home")
+        store = (tmp_path / "store-r18-3").resolve()
+        store.mkdir()
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+
+        vm_running = False
+        seen_cmds: list[list[str]] = []
+
+        def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            nonlocal vm_running
+            seen_cmds.append(list(argv))
+            if argv[1] == "list":
+                return _completed(
+                    argv,
+                    stdout=_tart_list_payload(
+                        [
+                            {
+                                "Source": "local",
+                                "Name": "vm-drain-race",
+                                "State": "running" if vm_running else "stopped",
+                                "Running": vm_running,
+                            }
+                        ]
+                    ),
+                )
+            if argv[1] == "ip":
+                return _completed(argv, stdout="192.168.64.97\n")
+            if argv[1] == "stop":
+                vm_running = False
+                return _completed(argv, returncode=0)
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
+        driver = MacTartVmDriver(paths=paths, tart_home=store, poll_interval=0.005)
+
+        # Part A: Token is drained from `tart-sla.json` while Boot A's release lock wait times
+        # out -> classifier checks the ledger, sees token is GONE, sets `published_live=True`,
+        # does NOT kill `live_proc`, and does NOT call `tart stop`!
+        live_proc = _FakePopen(["tart", "run", "vm-drain-race"])
+
+        def _fake_spawn(argv: list[str], **_kw: Any) -> _FakePopen:
+            nonlocal vm_running
+            vm_running = True
+            return live_proc
+
+        monkeypatch.setattr(driver, "_spawn_tart_run", _fake_spawn)
+        real_sla_lock = driver._sla_lock
+        lock_calls = 0
+
+        @contextlib.contextmanager
+        def _drain_then_timeout_on_release(*, timeout: float | None = None) -> Iterator[None]:
+            nonlocal lock_calls
+            lock_calls += 1
+            if lock_calls == 3:
+                # Simulate Boot B draining Boot A's token from `tart-sla.json` right as Boot A's
+                # release lock acquisition times out!
+                with real_sla_lock(timeout=timeout):
+                    driver._save_sla_ledger({}, known_stores=[str(store)])
+                raise FabricError("Timed out waiting for SLA lock during release")
+            with real_sla_lock(timeout=timeout):
+                yield
+
+        monkeypatch.setattr(driver, "_sla_lock", _drain_then_timeout_on_release)
+        res_drained = driver.boot_device("vm-drain-race", boot_timeout=10.0)
+        assert res_drained.ok is False
+        assert res_drained.data["published_live"] is True
+        assert res_drained.data["release_outcome"] == "published"
+        assert res_drained.data["cleanup_attempted"] is False
+        assert res_drained.data["boot_transition"]["published_live"] is True
+        assert live_proc.terminated is False
+        assert ["/opt/homebrew/bin/tart", "stop", "vm-drain-race"] not in seen_cmds
+        assert reconcile_boot_ownership(
+            driver,
+            boot_res=res_drained,
+            boot_exc=None,
+            created_by_ensure=False,
+        ) == (False, False, False, False)
+
+        # Part B (Inverse control): Boot A's token IS still confirmed in `tart-sla.json` and NO
+        # handoff marker exists when release lock times out -> rollback DOES terminate & stop!
+        vm_running = False
+        seen_cmds.clear()
+        lock_calls = 0
+        ctrl_proc = _FakePopen(["tart", "run", "vm-drain-race"])
+
+        def _spawn_ctrl(argv: list[str], **_kw: Any) -> _FakePopen:
+            nonlocal vm_running
+            vm_running = True
+            return ctrl_proc
+
+        @contextlib.contextmanager
+        def _timeout_without_drain(*, timeout: float | None = None) -> Iterator[None]:
+            nonlocal lock_calls
+            lock_calls += 1
+            if lock_calls == 3:
+                raise FabricError("Timed out waiting for SLA lock during release")
+            with real_sla_lock(timeout=timeout):
+                yield
+
+        monkeypatch.setattr(driver, "_spawn_tart_run", _spawn_ctrl)
+        monkeypatch.setattr(driver, "_sla_lock", _timeout_without_drain)
+        res_ctrl = driver.boot_device("vm-drain-race", boot_timeout=10.0)
+        assert res_ctrl.ok is False
+        assert res_ctrl.data["published_live"] is False
+        assert res_ctrl.data["release_outcome"] == "confirmed_not_published"
+        assert res_ctrl.data["partial_boot"] is True
+        assert ctrl_proc.terminated is True
+        assert ["/opt/homebrew/bin/tart", "stop", "vm-drain-race"] in seen_cmds
         assert _read_sla_ledger(paths)["reservations"] == {}
 
     def test_second_keyboard_interrupt_during_release_readback_preserves_stop_veto_in_topology(
