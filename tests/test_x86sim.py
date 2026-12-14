@@ -2774,8 +2774,7 @@ def test_start_device_bounded_settle_fail_closed_and_slow_restart_readiness(
         res, seen_polls = _run_driver_case(fail_steps)
         assert res.ok is False, (fail_steps, res.detail, res.data)
         assert res.data["boot"]["state"] == expected_state, (fail_steps, res.data)
-        if expected_state == "running":
-            assert res.data["boot"]["reached_home"] is False
+        assert res.data["boot"]["reached_home"] is False
         assert [s for s, _t in seen_polls] == ["off", *fail_steps]
 
     # 4. Huge home_timeout still caps post-wait settle strictly at 60s and query_timeout at 30s.
@@ -2783,7 +2782,7 @@ def test_start_device_bounded_settle_fail_closed_and_slow_restart_readiness(
     assert capped_boot.state == "starting"
     assert capped_boot.reached_home is False
     assert all(0.0 < t <= 30.0 for _s, t in capped_polls)
-    assert len(capped_polls) < 35
+    assert capped_boot.elapsed_seconds == pytest.approx(60.0, abs=0.001)
 
     # 5. wait_home=False keeps existing immediate return with zero list_devices calls.
     no_wait_calls: list[list[str]] = []
@@ -2799,3 +2798,39 @@ def test_start_device_bounded_settle_fail_closed_and_slow_restart_readiness(
     assert nw_boot.reached_home is False
     assert nw_boot.state == "running"
     assert no_wait_calls == [["start", "iphone18"]]
+
+
+@pytest.mark.parametrize(
+    ("state", "home", "no_wait", "ok"),
+    [
+        ("unknown", False, False, False),
+        ("off", True, False, False),
+        ("starting", True, False, False),
+        ("running", False, False, False),
+        ("running", True, False, True),
+        ("Booted", True, False, True),
+        ("running", False, True, True),
+    ],
+)
+def test_native_boot_reports_readiness(
+    state: str, home: bool, no_wait: bool, ok: bool, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from unittest.mock import patch
+
+    from simbox.cli import main
+
+    result = NativeBootResult("phone", 2.0, home, state)
+    args = ["native", "boot", "phone", "--json"]
+    if no_wait:
+        args.append("--no-wait-home")
+    with patch.object(NativeSimulatorClient, "start_device", return_value=result):
+        code = main(args)
+    payload = json.loads(capsys.readouterr().out)
+    assert (code == 0) is ok
+    assert payload["ok"] is ok
+    if ok:
+        assert payload["state"] == state and payload["reached_home"] is home
+    else:
+        assert payload["type"] == "IphoneBridgeError"
+        assert state in payload["error"]
+        assert "simbox native devices" in payload["hint"]

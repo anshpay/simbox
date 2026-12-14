@@ -1135,6 +1135,7 @@ class OnboardingManager:
                 )
                 created = True
             boot_res = client.start_device(clean_name, gpu=clean_gpu)
+            boot_res.require_ready()
             upstream_started = False
             if start_proxy:
                 with contextlib.suppress(SimboxError):

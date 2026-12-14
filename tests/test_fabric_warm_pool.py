@@ -16240,3 +16240,164 @@ class TestWarmPoolRound27Regressions:
                 )
                 assert explicit.ok is True
                 assert [c[1][0] for c in cand_drv.calls if c[0] == "stop_device"] == [uuid_a]
+
+    @pytest.mark.parametrize("window", ["before", "probe", "control"])
+    @pytest.mark.parametrize("retry", [False, True], ids=["first", "retry"])
+    @pytest.mark.parametrize("by_id", [False, True], ids=["owner_only", "by_id"])
+    def test_round49_stale_release_cooling_blocked_across_both_unlocked_windows(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        window: str,
+        retry: bool,
+        by_id: bool,
+    ) -> None:
+        """CR R49 #1: Replacement acquire+release without cooling in either unlocked window
+        (before ``_cool_pool_device_impl`` OR during ``_probe_live_device``) blocks stale
+        release-driven cooling across fresh releases, retries, and owner-only releases."""
+        import simbox.fabric.warm_pool as pool_mod
+
+        paths = SimboxPaths(home=tmp_path / "home")
+        drv = _FakeDriver(BackendKind.ANDROID, provenance=HardwareProvenance.ANDROID_HOST)
+
+        def _acq(owner: str) -> str:
+            res = acquire_warm_slot(
+                paths,
+                device_name="pixel9",
+                backend=BackendKind.ANDROID,
+                owner=owner,
+                driver=drv,
+            )
+            assert res.ok and res.slot is not None and res.slot.lease_id is not None
+            return res.slot.lease_id
+
+        def _rel(owner: str, lid: str, cool: bool) -> WarmPoolActionResult:
+            return release_warm_slot(
+                paths,
+                device_name="pixel9",
+                backend=BackendKind.ANDROID,
+                lease_id=lid if by_id else None,
+                owner=owner,
+                cool_after=cool,
+                driver=drv,
+            )
+
+        first = _acq("first")
+        if retry:
+            drv.fail_cool = True
+            assert _rel("first", first, True).ok is False
+            drv.fail_cool = False
+
+        interleaved_state: list[bytes] = []
+
+        def _interleave() -> None:
+            second = _acq("second")
+            assert second != first
+            assert _rel("second", second, False).ok is True
+            interleaved_state.append(warm_pool_state_path(paths).read_bytes())
+            drv.calls.clear()
+
+        hook_name = "_probe_live_device" if window == "probe" else "_cool_pool_device_impl"
+        orig_fn = getattr(pool_mod, hook_name)
+
+        def _intercept(*args: Any, **kwargs: Any) -> Any:
+            monkeypatch.setattr(pool_mod, hook_name, orig_fn)
+            _interleave()
+            return orig_fn(*args, **kwargs)
+
+        if window != "control":
+            monkeypatch.setattr(pool_mod, hook_name, _intercept)
+        drv.calls.clear()
+        res = _rel("first", first, True)
+        stops = [c[1][0] for c in drv.calls if c[0] == "stop_device"]
+        if window == "control":
+            assert res.ok is True and stops == ["pixel9"]
+        else:
+            assert len(interleaved_state) == 1
+            assert res.ok is False and not stops
+            assert res.data.get("cool_result", {}).get("data", {}).get("stale_release") is True
+            assert "cool_pool_device()" not in res.detail
+            assert warm_pool_state_path(paths).read_bytes() == interleaved_state[0]
+
+    @pytest.mark.parametrize("platform", ["android", "mac"])
+    @pytest.mark.parametrize("retry", [False, True], ids=["first", "retry"])
+    @pytest.mark.parametrize("gap", ["current", "B-held", "B-warm", "B-pending", "A-finished"])
+    def test_round49_release_cooling_gap_inverse_controls(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        platform: str,
+        retry: bool,
+        gap: str,
+    ) -> None:
+        """CR R49 #1 inverse controls: require BOTH matching released lease ID and active
+        ``cooling_pending`` before dispatching release-driven stop, with zero stale writes."""
+        import simbox.fabric.warm_pool as pool_mod
+
+        paths = SimboxPaths(home=tmp_path / "home")
+        if platform == "mac":
+            name = "11111111-aaaa-4bbb-8ccc-111111111111"
+            backend = BackendKind.MAC_NATIVE
+            drv = _FakeDriver(
+                backend,
+                provenance=HardwareProvenance.APPLE_HARDWARE,
+                devices={name: {"name": "phone", "udid": name, "state": "Booted"}},
+            )
+        else:
+            name = "pixel9"
+            backend = BackendKind.ANDROID
+            drv = _FakeDriver(backend, provenance=HardwareProvenance.ANDROID_HOST)
+
+        def _acq(owner: str) -> str:
+            r = acquire_warm_slot(paths, device_name=name, backend=backend, driver=drv, owner=owner)
+            assert r.ok and r.slot is not None and r.slot.lease_id is not None
+            return r.slot.lease_id
+
+        def _rel(lid: str, *, cool: bool = True, missing: bool = False) -> WarmPoolActionResult:
+            r = release_warm_slot(
+                paths,
+                device_name=name,
+                backend=backend,
+                driver=None if missing else drv,
+                registry=DriverRegistry() if missing else None,
+                lease_id=lid,
+                cool_after=cool,
+                allow_stop=True,
+            )
+            if missing:
+                assert not r.ok and r.transition == "unsupported" and r.data["released"]
+            return r
+
+        lease_a = _acq("alice")
+        if retry:
+            _rel(lease_a, missing=True)
+
+        before_bytes: list[bytes] = []
+        orig_cool = pool_mod._cool_pool_device_impl
+
+        def _intervene(*args: Any, **kwargs: Any) -> Any:
+            monkeypatch.setattr(pool_mod, "_cool_pool_device_impl", orig_cool)
+            if gap.startswith("B-"):
+                lease_b = _acq("bob")
+                assert lease_b != lease_a
+                if gap == "B-warm":
+                    assert _rel(lease_b, cool=False).ok is True
+                elif gap == "B-pending":
+                    _rel(lease_b, missing=True)
+            elif gap == "A-finished":
+                assert _rel(lease_a).ok is True
+                assert any(c[0] == "stop_device" for c in drv.calls)
+            drv.calls.clear()
+            before_bytes.append(warm_pool_state_path(paths).read_bytes())
+            return orig_cool(*args, **kwargs)
+
+        monkeypatch.setattr(pool_mod, "_cool_pool_device_impl", _intervene)
+        res = _rel(lease_a)
+        assert len(before_bytes) == 1
+        stops = [c[1][0] for c in drv.calls if c[0] == "stop_device"]
+        unchanged = warm_pool_state_path(paths).read_bytes() == before_bytes[0]
+        if gap == "current":
+            assert res.ok is True and stops == [name]
+        else:
+            assert res.ok is False and not stops and unchanged
+            assert "cool_pool_device()" not in res.detail

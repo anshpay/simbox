@@ -867,7 +867,8 @@ Connected Ports:
             pytest.fail(f"Stalled grandchild PID {leaf_pid} still present after 5s")
 
         # Multi-level grandchild `sh -c "sh -c 'sleep 8; echo leaked'"` is recursively killed
-        # in ~1-3s (NOT 8s!) and never leaks output or holds stdout/stderr FDs open.
+        # in ~1-3s (NOT 8s!) and never leaks output or holds stdout/stderr FDs open — even if
+        # the watchdog or cleanup handler is descheduled after sending SIGTERM!
         nested_cmd = "sh -c \"sh -c 'sleep 8; echo leaked'\""
         wrapped_nested = _wrap_guest_timeout(nested_cmd, 1.0)
         t1 = time.monotonic()
@@ -882,6 +883,131 @@ Connected Ports:
         assert proc_nested.returncode == 124
         assert "leaked" not in proc_nested.stdout
         assert elapsed_nested < 5.0, f"nested grandchild hung for {elapsed_nested:.2f}s"
+
+        # Deterministic scheduler-yield regression: simulate 50ms descheduling after every
+        # successful `kill -TERM` under BOTH timeout (exit 124) and cancellation (SIGTERM -> 143).
+        hook_file = tmp_path / "term_yield_hook.bash"
+        hook_file.write_text(
+            "kill() {\n"
+            '  builtin kill "$@"\n'
+            "  local rc=$?\n"
+            '  if [[ "$1" == -TERM && $rc == 0 ]]; then\n'
+            "    printf 'term\\n' >> \"$TMPDIR/term_observed\"\n"
+            "    sleep 0.05\n"
+            "  fi\n"
+            '  return "$rc"\n'
+            "}\n",
+            encoding="utf-8",
+        )
+        env_yield = dict(os.environ, TMPDIR=str(tmp_path), BASH_ENV=str(hook_file))
+        t_to = time.monotonic()
+        proc_yield_to = subprocess.run(
+            _bash_compat32_argv("-c", wrapped_nested),
+            env=env_yield,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        elapsed_yield_to = time.monotonic() - t_to
+        assert (tmp_path / "term_observed").exists()
+        assert proc_yield_to.returncode == 124
+        assert "timed out after 1s" in proc_yield_to.stderr
+        assert "leaked" not in proc_yield_to.stdout
+        assert elapsed_yield_to < 5.0
+
+        # Cancellation path (SIGTERM to outer wrapper while nested child is sleeping).
+        (tmp_path / "term_observed").unlink(missing_ok=True)
+        ready_marker = tmp_path / "cancel_ready"
+        inner_cancel = 'printf ready > "$TMPDIR/cancel_ready"; sleep 8; echo leaked'
+        cancel_cmd = f"sh -c {shlex.quote(f'sh -c {shlex.quote(inner_cancel)}')}"
+        wrapped_cancel = _wrap_guest_timeout(cancel_cmd, 10.0)
+        cancel_proc = subprocess.Popen(
+            _bash_compat32_argv("-c", wrapped_cancel),
+            env=env_yield,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            wait_dl = time.monotonic() + 5.0
+            while not ready_marker.exists() and time.monotonic() < wait_dl:
+                time.sleep(0.02)
+            assert ready_marker.exists(), "nested child never started before cancel"
+            t_cancel = time.monotonic()
+            cancel_proc.terminate()
+            c_out, _c_err = cancel_proc.communicate(timeout=10)
+            elapsed_cancel = time.monotonic() - t_cancel
+        finally:
+            if cancel_proc.poll() is None:
+                cancel_proc.kill()
+                cancel_proc.wait(timeout=5)
+        assert (tmp_path / "term_observed").exists()
+        assert cancel_proc.returncode == 143
+        assert "leaked" not in c_out
+        assert elapsed_cancel < 5.0
+
+        # Fallback path regression: without `pgrep` (both `ps`-only and `pkill`-only PATH),
+        # normal and TERM-ignoring children are cleanly killed (never left stopped in state T
+        # or leaking output).
+        import contextlib
+        import shutil
+
+        for fb_mode in ("ps_only", "pkill_only"):
+            fb_bins = tmp_path / f"fb_bins_{fb_mode}"
+            fb_bins.mkdir()
+            req_bins = ["bash", "sh", "sleep", "rm", "mktemp"]
+            if fb_mode == "ps_only":
+                req_bins.append("ps")
+            else:
+                req_bins.append("pkill")
+            resolved_bins = {b: shutil.which(b) for b in req_bins}
+            if not all(resolved_bins.values()):
+                continue
+            for b, target in resolved_bins.items():
+                assert target is not None
+                (fb_bins / b).symlink_to(target)
+            fb_env = {"LC_ALL": "C", "TMPDIR": str(tmp_path), "PATH": str(fb_bins)}
+            for ignore_term in (False, True):
+                leaf_file = tmp_path / f"leaf_{fb_mode}_{ignore_term}"
+                child_script = (
+                    ("trap '' TERM; " if ignore_term else "")
+                    + 'printf "%s\\n" "$$" > "$TMPDIR/'
+                    + leaf_file.name
+                    + '"; exec sleep 15'
+                )
+                fb_cmd = f"sh -c {shlex.quote(child_script)}; echo leaked"
+                fb_proc = subprocess.Popen(
+                    _bash_compat32_argv("-c", _wrap_guest_timeout(fb_cmd, 1.0)),
+                    env=fb_env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    start_new_session=True,
+                )
+                try:
+                    fb_out, fb_err = fb_proc.communicate(timeout=8)
+                finally:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(fb_proc.pid, signal.SIGKILL)
+                    if fb_proc.poll() is None:
+                        fb_proc.wait(timeout=3)
+                assert fb_proc.returncode == 124
+                assert "leaked" not in fb_out
+                assert "timed out" in fb_err
+                assert leaf_file.exists()
+                fb_leaf_pid = int(leaf_file.read_text(encoding="utf-8").strip())
+                fb_dl = time.monotonic() + 2.0
+                while time.monotonic() < fb_dl:
+                    try:
+                        os.kill(fb_leaf_pid, 0)
+                    except ProcessLookupError:
+                        break
+                    time.sleep(0.02)
+                else:
+                    pytest.fail(
+                        f"Fallback ({fb_mode}, ignore={ignore_term}) left PID {fb_leaf_pid} alive"
+                    )
 
         # Bad TMPDIR falls back to /tmp and still returns exit 124 on timeout.
         env_bad_tmp = dict(os.environ)

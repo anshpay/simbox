@@ -635,16 +635,6 @@ class NativeSimulatorClient:
             start_args.extend(["--wait", str(clean_wait_slot)])
         start_proc = self._run(start_args, timeout=max(60.0, float(clean_wait_slot) + 60.0))
 
-        reached_home = False
-        wait_started = time.monotonic()
-        if wait_home:
-            wait_secs = max(1, math.ceil(clean_home_timeout))
-            self._run(
-                ["--phone", clean_name, "wait", "home", str(wait_secs)],
-                timeout=min(_MAX_TIMEOUT_SECONDS, clean_home_timeout + 30.0),
-            )
-            reached_home = True
-
         if not wait_home:
             elapsed = time.monotonic() - t0
             return NativeBootResult(
@@ -656,6 +646,14 @@ class NativeSimulatorClient:
                 gpu_name=None,
                 output=start_proc.stdout.strip(),
             )
+        # x86sim may report success before the home screen is actually ready.
+        wait_started = time.monotonic()
+        wait_secs = max(1, math.ceil(clean_home_timeout))
+        self._run(
+            ["--phone", clean_name, "wait", "home", str(wait_secs)],
+            timeout=min(_MAX_TIMEOUT_SECONDS, clean_home_timeout + 30.0),
+        )
+        reached_home = False
         dev_info: X86SimDevice | None = None
         wait_elapsed = max(0.0, time.monotonic() - wait_started)
         remaining_home_budget = max(0.0, clean_home_timeout - wait_elapsed)
@@ -697,6 +695,7 @@ class NativeSimulatorClient:
             dev_info = found
             state_norm = dev_info.state.strip().lower()
             if state_norm in _POST_WAIT_HOME_READY_STATES and dev_info.home and not dev_info.hung:
+                reached_home = True
                 break
             if state_norm not in _POST_WAIT_HOME_SETTLING_STATES:
                 break
@@ -708,9 +707,7 @@ class NativeSimulatorClient:
         return NativeBootResult(
             device=clean_name,
             elapsed_seconds=elapsed,
-            reached_home=(
-                bool(dev_info.home and not dev_info.hung) if dev_info is not None else reached_home
-            ),
+            reached_home=reached_home,
             state=dev_info.state if dev_info is not None else "unknown",
             memory_mb=dev_info.memory_mb if dev_info is not None else None,
             gpu_name=dev_info.gpu_name if dev_info is not None else None,

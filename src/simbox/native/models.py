@@ -972,6 +972,15 @@ class NativeBootResult:
     gpu_name: str | None = None
     output: str = ""
 
+    def require_ready(self) -> None:
+        """Require a confirmed home screen before reporting a completed boot."""
+        if not self.reached_home or self.state.strip().lower() not in {"running", "booted"}:
+            raise IphoneBridgeError(
+                f"Could not confirm home screen readiness for {self.device!r} "
+                f"(state={self.state!r}, elapsed={self.elapsed_seconds:.2f}s).",
+                hint="Check 'simbox native devices' before retrying the boot.",
+            )
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "device": self.device,

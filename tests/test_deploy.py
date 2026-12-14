@@ -1861,6 +1861,38 @@ class TestDeployHttpServer:
             server.server_close()
             thread.join(timeout=5.0)
 
+    @pytest.mark.parametrize("ready", [True, False])
+    def test_boot_job_checks_readiness_before_starting_proxy(
+        self, tmp_path: Path, ready: bool
+    ) -> None:
+        from simbox.native import NativeBootResult
+
+        mgr = OnboardingManager(
+            SimboxPaths(home=tmp_path / "simbox"),
+            DeployConfig(host="127.0.0.1", port=8080),
+            capabilities=_make_fake_caps(),
+        )
+        with (
+            patch("simbox.deploy.onboarding.NativeSimulatorClient") as client,
+            patch.object(mgr, "_ensure_upstream_serve", return_value=True) as proxy,
+            patch.object(mgr, "_probe_native_state", return_value={"engine_installed": False}),
+        ):
+            client.return_value.list_devices.return_value = []
+            client.return_value.start_device.return_value = NativeBootResult(
+                "iphone18", 2.0, ready, "running"
+            )
+            mgr.trigger_boot_device(name="iphone18", preset="iphone-18-pro")
+            mgr.wait_for_shutdown()
+            job = mgr.snapshot_state()["last_job"]
+        if ready:
+            assert job["status"] == "succeeded"
+            proxy.assert_called_once_with()
+        else:
+            assert job["status"] == "failed"
+            assert "iphone18" in job["error"]
+            assert "simbox native devices" in job["hint"]
+            proxy.assert_not_called()
+
     def test_dev_only_mode_blocks_local_boot_cleanly(self, tmp_path: Path) -> None:
         paths = SimboxPaths(home=tmp_path / "simbox")
         cfg = DeployConfig(host="127.0.0.1", port=8080)

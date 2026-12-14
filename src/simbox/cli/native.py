@@ -970,6 +970,8 @@ def handle_native_command(
             home_timeout=args.timeout,
             gpu=eff_gpu,
         )
+        if not args.no_wait_home:
+            boot_res.require_ready()
         if args.json:
             _print_json({"ok": True, **boot_res.to_dict()})
         else:

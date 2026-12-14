@@ -6311,6 +6311,7 @@ def _cool_pool_device_impl(
     allow_stop: bool = False,
     dry_run: bool = False,
     preferred_slot_id: str | None = None,
+    released_lease_id: str | None = None,
 ) -> WarmPoolActionResult:
     """Internal implementation of ``cool_pool_device`` supporting pinned release-retry slot IDs."""
     started = time.monotonic()
@@ -6340,10 +6341,38 @@ def _cool_pool_device_impl(
         device_name=clean_name,
     )
 
+    def stale_release(snapshot: WarmPoolSnapshot) -> WarmPoolActionResult | None:
+        if preferred_slot_id is None or selected_op == "keep_warm":
+            return None
+        row = next((s for s in snapshot.slots if s.slot_id == preferred_slot_id), None)
+        if (
+            row
+            and released_lease_id is not None
+            and row.cooling_pending
+            and row.last_released_lease_id == released_lease_id
+        ):
+            return None
+        return WarmPoolActionResult(
+            ok=False,
+            action="cool",
+            slot_id=preferred_slot_id,
+            device_name=clean_name if row is None else row.device_name,
+            backend=clean_backend,
+            state="cold" if row is None else row.state,
+            previous_state="cold" if row is None else row.state,
+            transition="slot_changed",
+            detail="This release no longer owns the pending cooling request.",
+            slot=row,
+            duration_ms=_duration_ms(started),
+            data={"stale_release": True, "dispatched": False},
+        )
+
     # Fast-path guard check under lock (zero driver calls if already refused, policy-rejected,
     # or tracked mac-native allow_stop=False no-op!).
     with warm_pool_lock(clean_paths):
         initial_snap = _load_snapshot_locked(clean_paths)
+        if stale := stale_release(initial_snap):
+            return stale
         baseline_revisions: dict[str, int] = {
             s.slot_id: s.revision for s in initial_snap.slots if s.backend is clean_backend
         }
@@ -6496,6 +6525,8 @@ def _cool_pool_device_impl(
 
             with warm_pool_lock(clean_paths):
                 snapshot = _load_snapshot_locked(clean_paths)
+                if stale := stale_release(snapshot):
+                    return stale
                 matched_pre = _find_matching_slots(
                     snapshot,
                     clean_backend,
@@ -7787,8 +7818,16 @@ def release_warm_slot(
             registry=registry,
             allow_stop=clean_allow_stop,
             preferred_slot_id=target_slot_id,
+            released_lease_id=cool_target_slot.last_released_lease_id if cool_target_slot else None,
         )
-        if released_now:
+        if cool_res.data.get("stale_release"):
+            raw_detail = (
+                f"Released lease {prev_lease_id or 'none'} for {target_slot_id!r}, "
+                f"and skipped cooling: {cool_res.detail}"
+                if released_now
+                else f"Skipped cooling for {target_slot_id!r}: {cool_res.detail}"
+            )
+        elif released_now:
             raw_detail = (
                 f"Released lease {prev_lease_id or 'none'} and cooled: {cool_res.detail}"
                 if cool_res.ok

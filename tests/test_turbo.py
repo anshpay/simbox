@@ -926,13 +926,23 @@ def test_adversarial_security_and_correctness_regressions(
 
     # P1 #11: start_device(home_timeout=86400.0) clamps wait-home timeout cleanly.
     sim_client = NativeSimulatorClient(binary_path=exe)
-    monkeypatch.setattr(
-        "simbox.native.models.run_bounded",
-        lambda cmd, **_kw: subprocess.CompletedProcess(
-            cmd, 0, '{"schema":1,"phones":[]}\n' if "list" in cmd else "ok\n", ""
-        ),
-    )
+
+    wait_timeouts: list[float] = []
+
+    def fake_boot(
+        cmd: list[str], *, timeout: float, **_kw: object
+    ) -> subprocess.CompletedProcess[str]:
+        if cmd[1:5] == ["--phone", "iphone18", "wait", "home"]:
+            wait_timeouts.append(timeout)
+        output = "ok"
+        if "list" in cmd:
+            phone = {"name": "iphone18", "id": "1", "state": "running", "home": True}
+            output = json.dumps({"schema": 1, "phones": [phone]})
+        return subprocess.CompletedProcess(cmd, 0, output, "")
+
+    monkeypatch.setattr("simbox.native.models.run_bounded", fake_boot)
     boot_max = sim_client.start_device("iphone18", home_timeout=86_400.0)
+    assert wait_timeouts == [86_400.0]
     assert boot_max.reached_home is True
 
     # P2 #12: Shadowed rootfs mount overridden by later btrfs mount; NVK uses Mesa shader cache.
