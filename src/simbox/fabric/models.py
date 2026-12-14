@@ -36,6 +36,11 @@ _TART_OCI_REF_RE = re.compile(
 _FABRIC_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:=/-]{0,127}\Z")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}\Z")
 _SSH_HOST_RE = re.compile(r"^[A-Za-z0-9._:\[\]-]{1,253}\Z")
+_UUID_RE = re.compile(
+    r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\Z",
+    re.ASCII,
+)
+_ANDROID_TRANSIENT_SERIAL_RE = re.compile(r"^emulator-[0-9]+\Z", re.ASCII | re.IGNORECASE)
 
 VALID_ARTIFACT_KINDS: frozenset[str] = frozenset(
     {
@@ -174,6 +179,33 @@ def validate_fabric_slug(value: object, field_name: str) -> str:
             f"and contain only ASCII letters, digits, '.', '_', '-'"
         )
     return value
+
+
+def is_uuid_identifier(value: str) -> bool:
+    """Return True if ``value`` is a canonical 36-character ASCII UUID string."""
+    return isinstance(value, str) and _UUID_RE.match(value) is not None
+
+
+def is_android_transient_serial(value: str) -> bool:
+    """Return True if ``value`` is an Android emulator port serial (``emulator-<digits>``)."""
+    return isinstance(value, str) and _ANDROID_TRANSIENT_SERIAL_RE.match(value) is not None
+
+
+def is_case_insensitive_simlock_key(resource: str) -> bool:
+    """Return True for bare simlock keys that fold case (UUIDs and Android port serials)."""
+    return is_uuid_identifier(resource) or is_android_transient_serial(resource)
+
+
+def canonical_simlock_resource_key(resource: str) -> str:
+    """Return the canonical bare built-in simlock key for ``resource``.
+
+    UUIDs and Android ``emulator-<digits>`` serials fold to lowercase so alternate spellings
+    (e.g. ``emulator-5556`` vs ``EMULATOR-5556`` or mixed-case UUIDs) share one canonical
+    storage key. Ordinary slugs (``Pixel9`` vs ``pixel9``) stay exact case-sensitive.
+    """
+    if is_case_insensitive_simlock_key(resource):
+        return resource.lower()
+    return resource
 
 
 def _has_disallowed_multiline_control_chars(value: str) -> bool:
@@ -2247,7 +2279,11 @@ __all__ = [
     "TopologyApplyResult",
     "TopologyPlan",
     "WorkflowStepSpec",
+    "canonical_simlock_resource_key",
+    "is_android_transient_serial",
     "is_apple_hardware_provenance",
+    "is_case_insensitive_simlock_key",
+    "is_uuid_identifier",
     "validate_bundle_identifier",
     "validate_fabric_slug",
     "validate_tart_oci_ref",

@@ -15257,6 +15257,519 @@ class TestTartLifecycleAndRollback:
         assert not marker.exists()
         assert _read_sla_ledger(paths)["reservations"] == {}
 
+    def test_boot_device_rechecks_deadline_after_opening_vm_log_closes_fd_without_spawning(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """CR R29 #1: if `boot_timeout` expires during `_open_vm_log_fd()`, `boot_device()` closes
+        `log_fd`, fails before spawning `tart run`, and releases its SLA reservation cleanly."""
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+        paths = SimboxPaths(home=tmp_path / "home-r29-1")
+        store = (tmp_path / "store-r29-1").resolve()
+        store.mkdir()
+        vm_name = "vm-r29-log-tmo"
+        drv = MacTartVmDriver(paths=paths, tart_home=store, poll_interval=0.005)
+
+        clock = {"now": 8000.0}
+        monkeypatch.setattr(mac_tart_vm.time, "monotonic", lambda: clock["now"])
+        monkeypatch.setattr(
+            mac_tart_vm.time, "sleep", lambda s: clock.__setitem__("now", clock["now"] + s)
+        )
+
+        def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            if argv[1] == "list":
+                return _completed(
+                    argv,
+                    stdout=_tart_list_payload(
+                        [
+                            {
+                                "Source": "local",
+                                "Name": vm_name,
+                                "State": "stopped",
+                                "Running": False,
+                            }
+                        ]
+                    ),
+                )
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        real_open_log = drv._open_vm_log_fd
+        opened_fds: list[int] = []
+        spawn_calls = 0
+
+        def _slow_open_log(name: str) -> tuple[int, Path]:
+            fd, path = real_open_log(name)
+            opened_fds.append(fd)
+            clock["now"] += 10.0  # Opening VM log crosses the 5.0s boot deadline!
+            return fd, path
+
+        def _forbid_spawn(argv: list[str], **_kw: Any) -> _FakePopen:
+            nonlocal spawn_calls
+            spawn_calls += 1
+            raise AssertionError("Must not spawn tart run after _open_vm_log_fd crossed deadline!")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
+        monkeypatch.setattr(drv, "_open_vm_log_fd", _slow_open_log)
+        monkeypatch.setattr(drv, "_spawn_tart_run", _forbid_spawn)
+
+        res = drv.boot_device(vm_name, boot_timeout=5.0)
+        assert res.ok is False
+        assert "Timed out after 5s before spawning 'tart run'" in res.detail
+        assert spawn_calls == 0
+        assert len(opened_fds) == 1
+        with pytest.raises(OSError, match=f"Errno {errno.EBADF}") as fd_exc:
+            os.fstat(opened_fds[0])
+        assert fd_exc.value.errno == errno.EBADF
+        assert _read_sla_ledger(paths)["reservations"] == {}
+
+    def test_suspend_device_requires_verified_store_identity_and_rejects_materialized_store(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """CR R29 #2: initial `EIO` on `lstat(store)` aborts `suspend_device()` with FabricError
+        BEFORE acquiring `tart-suspend.lock`, explicit `store_fs_id=None` never re-stats a later
+        materialized Store B, and `stop_device()` skips clearing markers on store inspection EIO."""
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+
+        # (a) Initial `lstat` EIO aborts with FabricError BEFORE acquiring `tart-suspend.lock`.
+        paths_a = SimboxPaths(home=tmp_path / "home-r29-2a")
+        store_a = (tmp_path / "store-r29-2a").resolve()
+        store_a.mkdir()
+        drv_a = MacTartVmDriver(paths=paths_a, tart_home=store_a, poll_interval=0.005)
+        real_lstat = mac_tart_vm.os.lstat
+        lock_entered_a = False
+
+        @contextlib.contextmanager
+        def _forbid_lock_a(*_a: Any, **_kw: Any) -> Iterator[bool]:
+            nonlocal lock_entered_a
+            lock_entered_a = True
+            raise AssertionError("Must not acquire tart-suspend.lock when store lstat fails!")
+            yield False
+
+        def _eio_lstat_a(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+            if Path(path) == store_a:
+                raise OSError(errno.EIO, "simulated store lstat EIO")
+            return real_lstat(path, *args, **kwargs)
+
+        monkeypatch.setattr(drv_a, "_vm_suspend_lock", _forbid_lock_a)
+        monkeypatch.setattr(mac_tart_vm.os, "lstat", _eio_lstat_a)
+        monkeypatch.setattr(
+            mac_tart_vm,
+            "run_bounded",
+            lambda argv, **_kw: (_ for _ in ()).throw(AssertionError(f"Should not run {argv}")),
+        )
+        with pytest.raises(FabricError, match="Invalid Tart store TART_HOME"):
+            drv_a.suspend_device("vm-r29-eio", timeout=5.0)
+        assert lock_entered_a is False
+        monkeypatch.setattr(mac_tart_vm.os, "lstat", real_lstat)
+
+        # (b) Absent store (`pinned_fs_id=None`) followed by Store B materializing at the same
+        #     path: explicit `store_fs_id=None` keeps `path:` key (never switching to Store B's
+        #     inode!) AND `_verify_admitted_store_available` rejects the materialized Store B!
+        paths_b = SimboxPaths(home=tmp_path / "home-r29-2b")
+        store_b = tmp_path / "store-r29-2b-missing"
+        drv_b = MacTartVmDriver(paths=paths_b, tart_home=store_b, poll_interval=0.005)
+        stem_before = drv_b._vm_lock_stem(store_b, "vm-r29-mat", store_fs_id=None)
+        real_lock_b = drv_b._vm_suspend_lock
+
+        @contextlib.contextmanager
+        def _materialize_store_b(*args: Any, **kwargs: Any) -> Iterator[bool]:
+            with real_lock_b(*args, **kwargs) as waited:
+                store_b.mkdir(exist_ok=True)
+                yield waited
+
+        monkeypatch.setattr(drv_b, "_vm_suspend_lock", _materialize_store_b)
+        monkeypatch.setattr(
+            mac_tart_vm,
+            "run_bounded",
+            lambda argv, **_kw: (_ for _ in ()).throw(AssertionError(f"Should not run {argv}")),
+        )
+        res_b = drv_b.suspend_device("vm-r29-mat", timeout=5.0)
+        assert res_b.ok is False
+        assert "materialized after capture" in res_b.detail
+        # Explicit `store_fs_id=None` MUST remain path-keyed even after `store_b` exists on disk,
+        # distinct from the newly materialized inode key!
+        assert drv_b._vm_lock_stem(store_b, "vm-r29-mat", store_fs_id=None) == stem_before
+        assert drv_b._vm_lock_stem(store_b, "vm-r29-mat") != stem_before
+
+        # (c) `stop_device()` skips clearing suspend marker if store identity inspection fails.
+        paths_c = SimboxPaths(home=tmp_path / "home-r29-2c")
+        store_c = (tmp_path / "store-r29-2c").resolve()
+        store_c.mkdir()
+        drv_c = MacTartVmDriver(paths=paths_c, tart_home=store_c, poll_interval=0.005)
+        fs_c = mac_tart_vm._stat_store_fs_identity(store_c)
+        marker_c = drv_c._write_vm_suspend_pending(
+            store_c, "vm-r29-stop-eio", store_fs_id=fs_c, state="accepted"
+        )
+        monkeypatch.setattr(
+            drv_c,
+            "_inspect_admitted_store_fs_identity",
+            lambda _home: (_ for _ in ()).throw(FabricError("simulated store EIO")),
+        )
+        monkeypatch.setattr(
+            mac_tart_vm,
+            "run_bounded",
+            lambda argv, **_kw: _completed(
+                argv,
+                stdout=_tart_list_payload(
+                    [
+                        {
+                            "Source": "local",
+                            "Name": "vm-r29-stop-eio",
+                            "State": "stopped",
+                            "Running": False,
+                        }
+                    ]
+                ),
+            ),
+        )
+        res_c = drv_c.stop_device("vm-r29-stop-eio")
+        assert res_c.ok is True
+        assert marker_c.is_file()
+
+    def test_suspend_device_launch_error_clears_invoking_and_resend_unconfirmed_recovers(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """CR R29 #3: confirmed pre-launch errors (`FileNotFoundError`/`PermissionError(EACCES)`)
+        clear the fresh `invoking` marker so retry succeeds; post-launch timeout/pipe `EIO` retains
+        `invoking`, default retry reports recovery metadata without resending, explicit
+        `allow_resend_unconfirmed=True` recovers `invoking`, and `accepted` NEVER resends."""
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+
+        # (a) Confirmed pre-launch failures (`FileNotFoundError` & `PermissionError(EACCES)`)
+        #     clear `invoking` so restoring Tart immediately unblocks a normal retry!
+        for label, launch_exc in (
+            ("enoent", FileNotFoundError(errno.ENOENT, "No such file or directory", "tart")),
+            ("eacces", PermissionError(errno.EACCES, "Permission denied", "tart")),
+        ):
+            paths_a = SimboxPaths(home=tmp_path / f"home-r29-3a-{label}")
+            store_a = (tmp_path / f"store-r29-3a-{label}").resolve()
+            store_a.mkdir()
+            vm_a = f"vm-r29-launch-{label}"
+            drv_a = MacTartVmDriver(paths=paths_a, tart_home=store_a, poll_interval=0.005)
+            marker_a = drv_a._vm_suspend_pending_path(store_a, vm_a)
+            fail_launch = True
+            suspended_a = False
+            suspend_calls_a = 0
+
+            def _make_run_a(
+                target_vm: str,
+                exc_to_raise: BaseException,
+                state_box: dict[str, Any],
+            ) -> Callable[..., subprocess.CompletedProcess[str]]:
+                def _run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+                    if argv[1] == "list":
+                        is_susp = state_box["suspended"]
+                        return _completed(
+                            argv,
+                            stdout=_tart_list_payload(
+                                [
+                                    {
+                                        "Source": "local",
+                                        "Name": target_vm,
+                                        "State": "suspended" if is_susp else "running",
+                                        "Running": not is_susp,
+                                    }
+                                ]
+                            ),
+                        )
+                    if argv[1] == "suspend":
+                        state_box["suspend_calls"] += 1
+                        if state_box["fail_launch"]:
+                            raise exc_to_raise
+                        state_box["suspended"] = True
+                        return _completed(argv, returncode=0)
+                    raise AssertionError(f"Unexpected cmd: {argv}")
+
+                return _run
+
+            box_a: dict[str, Any] = {
+                "fail_launch": fail_launch,
+                "suspended": suspended_a,
+                "suspend_calls": suspend_calls_a,
+            }
+            monkeypatch.setattr(mac_tart_vm, "run_bounded", _make_run_a(vm_a, launch_exc, box_a))
+            with pytest.raises(FabricError, match="Failed to execute"):
+                drv_a.suspend_device(vm_a, timeout=5.0)
+            assert not marker_a.exists()
+
+            box_a["fail_launch"] = False
+            ok_a = drv_a.suspend_device(vm_a, timeout=5.0)
+            assert ok_a.ok is True
+            assert ok_a.data["state"] == "suspended"
+            assert box_a["suspend_calls"] == 2
+            assert not marker_a.exists()
+
+        # (b) Post-launch timeout & pipe `EIO` preserve `invoking`; default retry does NOT resend
+        #     and surfaces `marker_state`, `suspend_marker_path`, and recovery guidance; explicit
+        #     `allow_resend_unconfirmed=True` resends and succeeds; `accepted` NEVER resends!
+        for label, post_exc in (
+            ("timeout", subprocess.TimeoutExpired(["tart", "suspend", "vm"], 1.0)),
+            ("pipe-eio", OSError(errno.EIO, "pipe I/O error")),
+        ):
+            paths_b = SimboxPaths(home=tmp_path / f"home-r29-3b-{label}")
+            store_b = (tmp_path / f"store-r29-3b-{label}").resolve()
+            store_b.mkdir()
+            vm_b = f"vm-r29-post-{label}"
+            drv_b = MacTartVmDriver(paths=paths_b, tart_home=store_b, poll_interval=0.005)
+            marker_b = drv_b._vm_suspend_pending_path(store_b, vm_b)
+
+            clock_b = {"now": 9000.0}
+            monkeypatch.setattr(mac_tart_vm.time, "monotonic", lambda c=clock_b: c["now"])
+            monkeypatch.setattr(
+                mac_tart_vm.time,
+                "sleep",
+                lambda s, c=clock_b: c.__setitem__("now", c["now"] + s),
+            )
+
+            box_b: dict[str, Any] = {
+                "mode": "post_err",
+                "suspend_calls": 0,
+                "list_calls": 0,
+                "suspended": False,
+            }
+
+            def _make_run_b(
+                target_vm: str,
+                exc_to_raise: BaseException,
+                state_box: dict[str, Any],
+                clk: dict[str, float],
+            ) -> Callable[..., subprocess.CompletedProcess[str]]:
+                def _run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+                    if argv[1] == "list":
+                        state_box["list_calls"] += 1
+                        if state_box["mode"] == "tmo_poll" and state_box["list_calls"] >= 2:
+                            clk["now"] += 10.0
+                        is_susp = state_box["suspended"]
+                        return _completed(
+                            argv,
+                            stdout=_tart_list_payload(
+                                [
+                                    {
+                                        "Source": "local",
+                                        "Name": target_vm,
+                                        "State": "suspended" if is_susp else "running",
+                                        "Running": not is_susp,
+                                    }
+                                ]
+                            ),
+                        )
+                    if argv[1] == "suspend":
+                        state_box["suspend_calls"] += 1
+                        if state_box["mode"] == "post_err":
+                            raise exc_to_raise
+                        if state_box["mode"] == "forbid_resend":
+                            raise AssertionError("Must NEVER resend on accepted marker!")
+                        state_box["suspended"] = True
+                        return _completed(argv, returncode=0)
+                    raise AssertionError(f"Unexpected cmd: {argv}")
+
+                return _run
+
+            monkeypatch.setattr(
+                mac_tart_vm, "run_bounded", _make_run_b(vm_b, post_exc, box_b, clock_b)
+            )
+
+            # Initial call hits post-launch error -> preserves `invoking` marker!
+            with pytest.raises(FabricError):
+                drv_b.suspend_device(vm_b, timeout=5.0)
+            assert marker_b.is_file()
+            assert json.loads(marker_b.read_text(encoding="utf-8"))["state"] == "invoking"
+            assert box_b["suspend_calls"] == 1
+
+            # Default retry (`allow_resend_unconfirmed=False`) does NOT resend and exposes recovery!
+            box_b["mode"] = "tmo_poll"
+            box_b["list_calls"] = 0
+            tmo_b = drv_b.suspend_device(vm_b, timeout=5.0)
+            assert tmo_b.ok is False
+            assert tmo_b.data["timed_out"] is True
+            assert tmo_b.data["marker_state"] == "invoking"
+            assert tmo_b.data["suspend_marker_path"] == str(marker_b)
+            assert "allow_resend_unconfirmed=True" in tmo_b.detail
+            assert "stop_device()" in tmo_b.detail
+            assert box_b["suspend_calls"] == 1
+            assert marker_b.is_file()
+
+            # Operator-authorized `allow_resend_unconfirmed=True` recovers `invoking` and succeeds!
+            box_b["mode"] = "succeed"
+            box_b["list_calls"] = 0
+            ok_b = drv_b.suspend_device(vm_b, timeout=5.0, allow_resend_unconfirmed=True)
+            assert ok_b.ok is True
+            assert ok_b.data["state"] == "suspended"
+            assert box_b["suspend_calls"] == 2
+            assert not marker_b.exists()
+
+            # Safety boundary: `allow_resend_unconfirmed=True` MUST NEVER resend on `accepted`!
+            drv_b._write_vm_suspend_pending(store_b, vm_b, state="accepted")
+            box_b["mode"] = "forbid_resend"
+            box_b["list_calls"] = 0
+            box_b["suspended"] = False
+
+            def _finish_accepted_poll(
+                argv: list[str],
+                *,
+                target_vm: str = vm_b,
+                state_box: dict[str, Any] = box_b,
+                **_kw: Any,
+            ) -> subprocess.CompletedProcess[str]:
+                if argv[1] == "list":
+                    state_box["list_calls"] += 1
+                    is_susp = state_box["list_calls"] >= 2
+                    return _completed(
+                        argv,
+                        stdout=_tart_list_payload(
+                            [
+                                {
+                                    "Source": "local",
+                                    "Name": target_vm,
+                                    "State": "suspended" if is_susp else "running",
+                                    "Running": not is_susp,
+                                }
+                            ]
+                        ),
+                    )
+                raise AssertionError(f"Must NEVER invoke {argv} on accepted marker!")
+
+            monkeypatch.setattr(mac_tart_vm, "run_bounded", _finish_accepted_poll)
+            acc_ok = drv_b.suspend_device(vm_b, timeout=5.0, allow_resend_unconfirmed=True)
+            assert acc_ok.ok is True
+            assert acc_ok.data["state"] == "suspended"
+            assert not marker_b.exists()
+
+            with pytest.raises(FabricError, match="allow_resend_unconfirmed must be a bool"):
+                drv_b.suspend_device(vm_b, allow_resend_unconfirmed="yes")  # type: ignore[arg-type]
+
+    def test_suspend_device_signal_terminated_cli_preserves_invoking_while_positive_exit_clears(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """CR R29 #4: negative returncode (`-15`/`-9`) preserves `invoking` marker so default retry
+        polls the active save without a second SIGUSR1, whereas positive returncode (`1`) clears
+        the fresh `invoking` marker so retry dispatches cleanly."""
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+
+        # (a) Signal-terminated `tart suspend` (-15 and -9) preserves `invoking`; retry polls
+        #     without resending `tart suspend` and succeeds once the async save completes!
+        for sig_rc in (-15, -9):
+            paths_a = SimboxPaths(home=tmp_path / f"home-r29-4a-{abs(sig_rc)}")
+            store_a = (tmp_path / f"store-r29-4a-{abs(sig_rc)}").resolve()
+            store_a.mkdir()
+            vm_a = f"vm-r29-sig-{abs(sig_rc)}"
+            drv_a = MacTartVmDriver(paths=paths_a, tart_home=store_a, poll_interval=0.005)
+            marker_a = drv_a._vm_suspend_pending_path(store_a, vm_a)
+            box_a: dict[str, Any] = {"suspend_calls": 0, "retry_phase": False, "retry_lists": 0}
+
+            def _make_run_sig(
+                target_vm: str,
+                rc: int,
+                state_box: dict[str, Any],
+            ) -> Callable[..., subprocess.CompletedProcess[str]]:
+                def _run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+                    if argv[1] == "list":
+                        is_susp = False
+                        if state_box["retry_phase"]:
+                            state_box["retry_lists"] += 1
+                            is_susp = state_box["retry_lists"] >= 2
+                        return _completed(
+                            argv,
+                            stdout=_tart_list_payload(
+                                [
+                                    {
+                                        "Source": "local",
+                                        "Name": target_vm,
+                                        "State": "suspended" if is_susp else "running",
+                                        "Running": not is_susp,
+                                    }
+                                ]
+                            ),
+                        )
+                    if argv[1] == "suspend":
+                        state_box["suspend_calls"] += 1
+                        if state_box["retry_phase"]:
+                            raise AssertionError("Default retry must NOT resend after signal kill!")
+                        return _completed(argv, returncode=rc, stderr="killed")
+                    raise AssertionError(f"Unexpected cmd: {argv}")
+
+                return _run
+
+            monkeypatch.setattr(mac_tart_vm, "run_bounded", _make_run_sig(vm_a, sig_rc, box_a))
+            sig_res = drv_a.suspend_device(vm_a, timeout=5.0)
+            assert sig_res.ok is False
+            assert sig_res.data["returncode"] == sig_rc
+            assert sig_res.data["signal_terminated"] is True
+            assert sig_res.data["marker_state"] == "invoking"
+            assert sig_res.data["suspend_marker_path"] == str(marker_a)
+            assert marker_a.is_file()
+            assert json.loads(marker_a.read_text(encoding="utf-8"))["state"] == "invoking"
+
+            # Default retry polls active save WITHOUT calling `tart suspend` again and succeeds!
+            box_a["retry_phase"] = True
+            retry_ok = drv_a.suspend_device(vm_a, timeout=5.0)
+            assert retry_ok.ok is True
+            assert retry_ok.data["state"] == "suspended"
+            assert box_a["suspend_calls"] == 1
+            assert not marker_a.exists()
+
+        # (b) Normal positive non-zero exit (`rc=1`) clears fresh `invoking` so retry dispatches!
+        paths_b = SimboxPaths(home=tmp_path / "home-r29-4b")
+        store_b = (tmp_path / "store-r29-4b").resolve()
+        store_b.mkdir()
+        vm_b = "vm-r29-pos-exit"
+        drv_b = MacTartVmDriver(paths=paths_b, tart_home=store_b, poll_interval=0.005)
+        marker_b = drv_b._vm_suspend_pending_path(store_b, vm_b)
+        suspend_calls_b = 0
+        suspended_b = False
+
+        def _fake_run_b(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            nonlocal suspend_calls_b, suspended_b
+            if argv[1] == "list":
+                return _completed(
+                    argv,
+                    stdout=_tart_list_payload(
+                        [
+                            {
+                                "Source": "local",
+                                "Name": vm_b,
+                                "State": "suspended" if suspended_b else "running",
+                                "Running": not suspended_b,
+                            }
+                        ]
+                    ),
+                )
+            if argv[1] == "suspend":
+                suspend_calls_b += 1
+                if suspend_calls_b == 1:
+                    return _completed(argv, returncode=1, stderr="transient CLI error")
+                suspended_b = True
+                return _completed(argv, returncode=0)
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run_b)
+        fail_b = drv_b.suspend_device(vm_b, timeout=5.0)
+        assert fail_b.ok is False
+        assert fail_b.data["returncode"] == 1
+        assert "signal_terminated" not in fail_b.data
+        assert not marker_b.exists()
+
+        ok_b = drv_b.suspend_device(vm_b, timeout=5.0)
+        assert ok_b.ok is True
+        assert ok_b.data["state"] == "suspended"
+        assert suspend_calls_b == 2
+        assert not marker_b.exists()
+
 
 # ---------------------------------------------------------------------------
 # Fail-closed host isolation for guest operations

@@ -47,6 +47,9 @@ from simbox.fabric.models import (
     RouteRequirements,
     SimboxProjectSpec,
     StepKind,
+    canonical_simlock_resource_key,
+    is_case_insensitive_simlock_key,
+    is_uuid_identifier,
     validate_fabric_slug,
 )
 from simbox.fabric.protocol import (
@@ -88,6 +91,7 @@ MAX_SIMLOCK_LEASE_BYTES = 64 * 1024  # 64 KiB
 MIN_SIMLOCK_TTL_SECONDS = 5
 MAX_SIMLOCK_TTL_SECONDS = 86_400
 DEFAULT_SIMLOCK_TTL_SECONDS = 300
+_MAX_PID_T = (1 << 31) - 1  # signed 32-bit C pid_t max for os.kill()
 _EXTERNAL_SIMLOCK_SUBPROCESS_GRACE_SECONDS = 15.0
 MAX_EXTRA_ARGS = 32
 _MAX_A11Y_TREE_NODES = 10_000
@@ -180,11 +184,6 @@ _SEMVER_RE = re.compile(r"\b(?:v)?(\d+)\.(\d+)(?:\.(\d+))?\b")
 _YAML_KEY_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_.-]*)\s*:\s*(.*)$")
 _SWIFT_PKG_NAME_STRICT_RE = re.compile(r'name\s*:\s*"([^"\r\n]{1,128})"')
 _LEASE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{3,63}\Z")
-_UUID_RE = re.compile(
-    r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\Z",
-    re.ASCII,
-)
-_ANDROID_TRANSIENT_SERIAL_RE = re.compile(r"^emulator-[0-9]+\Z", re.ASCII | re.IGNORECASE)
 _SIMLOCK_SUBCMD_LEASE_RE = re.compile(r"(?m)^[ \t]*(?:simlock[ \t]+)?lease(?=[ \t]|$)")
 _SIMLOCK_SUBCMD_RELEASE_RE = re.compile(r"(?m)^[ \t]*(?:simlock[ \t]+)?release(?=[ \t]|$)")
 _SIMLOCK_TEXT_LEASE_ID_RE = re.compile(
@@ -483,13 +482,13 @@ def _simlock_dir_lock(leases_dir: Path, *, timeout_seconds: float = 10.0) -> Ite
 
 
 def _is_local_pid_dead(pid: int | None, hostname: str | None) -> bool:
-    if pid is None or pid <= 0 or hostname != socket.gethostname():
+    if pid is None or pid <= 0 or pid > _MAX_PID_T or hostname != socket.gethostname():
         return False
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return True
-    except PermissionError:
+    except (PermissionError, OverflowError):
         return False
     except OSError as exc:
         return exc.errno == errno.ESRCH
@@ -507,27 +506,6 @@ def _parse_iso_utc(raw: str) -> datetime | None:
         return dt.astimezone(UTC)
     except (OverflowError, ValueError):
         return None
-
-
-def _is_case_insensitive_simlock_key(resource: str) -> bool:
-    """Return True for UUIDs and Android ``emulator-<digits>`` serials."""
-    return (
-        _UUID_RE.match(resource) is not None
-        or _ANDROID_TRANSIENT_SERIAL_RE.match(resource) is not None
-    )
-
-
-def _canonical_simlock_lease_key(resource: str) -> str:
-    """Return the canonical storage key for a slug simlock resource (CodeRabbit R27 #1).
-
-    UUIDs and Android ``emulator-<digits>`` serials fold to lowercase so alternate spellings
-    (e.g. ``emulator-5556`` vs ``EMULATOR-5556`` or mixed-case UUIDs) contend on the exact same
-    atomic lease file on case-sensitive filesystems. Ordinary slugs (``Pixel9`` vs ``pixel9``)
-    remain exact case-sensitive and distinct.
-    """
-    if _is_case_insensitive_simlock_key(resource):
-        return resource.lower()
-    return resource
 
 
 def _lstat_file_identity(path: Path) -> tuple[int, int] | None:
@@ -558,9 +536,9 @@ def _find_matching_simlock_lease_files_locked(
     - On case-sensitive volumes (Linux), ``iterdir()`` yields every distinct directory entry
       (including hard-linked alternate-case entries) so renewal and release clean up all of them.
     """
-    canonical_key = _canonical_simlock_lease_key(resource)
+    canonical_key = canonical_simlock_resource_key(resource)
     canonical_file = leases_dir / f"{canonical_key}.json"
-    if not _is_case_insensitive_simlock_key(resource):
+    if not is_case_insensitive_simlock_key(resource):
         if canonical_file.is_file() and not canonical_file.is_symlink():
             return canonical_file, [(canonical_file, _read_lease_file(canonical_file, now))]
         return canonical_file, []
@@ -572,10 +550,10 @@ def _find_matching_simlock_lease_files_locked(
         if not entry.is_file() or entry.is_symlink():
             continue
         stem = entry.name[:-5]
-        stem_matches = _canonical_simlock_lease_key(stem) == canonical_key
+        stem_matches = canonical_simlock_resource_key(stem) == canonical_key
         lease = _read_lease_file(entry, now)
         resource_matches = (
-            lease is not None and _canonical_simlock_lease_key(lease.resource) == canonical_key
+            lease is not None and canonical_simlock_resource_key(lease.resource) == canonical_key
         )
         if stem_matches or resource_matches:
             matches.append((entry, lease))
@@ -588,13 +566,49 @@ def _released_tombstone_path(leases_dir: Path, lease_id: str) -> Path:
     return leases_dir / f".released-{digest}"
 
 
+def _any_other_lease_file_has_id(leases_dir: Path, lease_id: str, *, exclude: Path) -> bool:
+    """Return True if another regular JSON file in ``leases_dir`` carries ``lease_id``.
+
+    Fails safe (returns ``True``) on transient ``OSError`` so a released tombstone is never
+    prematurely removed while a duplicate local record for the same ``lease_id`` still exists.
+    """
+    try:
+        entries = list(leases_dir.iterdir())
+    except OSError:
+        return True
+    for entry in entries:
+        if entry == exclude or not entry.name.endswith(".json"):
+            continue
+        if _same_lstat_file(entry, exclude):
+            continue
+        try:
+            if not entry.is_file() or entry.is_symlink():
+                continue
+            raw = read_bounded_regular_bytes(entry, MAX_SIMLOCK_LEASE_BYTES)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.EINVAL, errno.EFBIG):
+                continue
+            return True
+        except SimboxError:
+            continue
+        try:
+            data = strict_json_loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError, OverflowError, RecursionError):
+            continue
+        if isinstance(data, Mapping) and data.get("lease_id") == lease_id:
+            return True
+    return False
+
+
 def _read_lease_file(lease_path: Path, now: datetime) -> SimlockLease | None:
     if not lease_path.is_file() or lease_path.is_symlink():
         return None
     try:
         raw = read_bounded_regular_bytes(lease_path, MAX_SIMLOCK_LEASE_BYTES)
         data = strict_json_loads(raw.decode("utf-8"))
-    except (SimboxError, OSError, UnicodeDecodeError, ValueError, OverflowError):
+    except (SimboxError, OSError, UnicodeDecodeError, ValueError, OverflowError, RecursionError):
         return None
     if not isinstance(data, Mapping):
         return None
@@ -616,7 +630,9 @@ def _read_lease_file(lease_path: Path, now: datetime) -> SimlockLease | None:
             removed_lease = True
         except OSError:
             removed_lease = False
-        if removed_lease:
+        if removed_lease and not _any_other_lease_file_has_id(
+            lease_path.parent, str(lease_id), exclude=lease_path
+        ):
             with contextlib.suppress(OSError):
                 tomb.unlink(missing_ok=True)
         return None
@@ -673,6 +689,7 @@ class _ExternalSimlockLeaseInfo:
     lease_id: str
     expires_at: datetime | None = None
     ttl_seconds: float | None = None
+    invalid_deadline: bool = False
 
 
 def _normalize_callstack_platform(raw_platform: object, label: str = "platform") -> str:
@@ -966,27 +983,43 @@ def _probe_external_simlock_cli(
     )
 
 
+def _is_explicit_deadline_value(raw: Any) -> bool:
+    """Return True when a deadline field carries an explicit non-null, non-blank value."""
+    if raw is None:
+        return False
+    return not (isinstance(raw, str) and not raw.strip())
+
+
 def _extract_lease_metadata_from_mapping(
     sources: Sequence[Mapping[str, Any]],
-) -> tuple[datetime | None, float | None]:
+) -> tuple[datetime | None, float | None, bool]:
+    """Return ``(expires_at, ttl_seconds, invalid_deadline)`` from parsed JSON lease mappings."""
     for src in sources:
         for dl_key in ("ttlDeadline", "ttl_deadline"):
             if dl_key in src:
-                parsed_dl = _parse_simlock_deadline_value(src[dl_key], epoch_unit="ms")
+                raw_dl = src[dl_key]
+                if not _is_explicit_deadline_value(raw_dl):
+                    continue
+                parsed_dl = _parse_simlock_deadline_value(raw_dl, epoch_unit="ms")
                 if parsed_dl is not None:
-                    return parsed_dl, None
+                    return parsed_dl, None, False
+                return None, None, True
     for src in sources:
         for exp_key in ("expiresAt", "expires_at", "deadline", "expiration", "expires"):
             if exp_key in src:
-                parsed_exp = _parse_simlock_deadline_value(src[exp_key])
+                raw_exp = src[exp_key]
+                if not _is_explicit_deadline_value(raw_exp):
+                    continue
+                parsed_exp = _parse_simlock_deadline_value(raw_exp)
                 if parsed_exp is not None:
-                    return parsed_exp, None
+                    return parsed_exp, None, False
+                return None, None, True
     for src in sources:
         for ms_key in ("ttlMs", "ttl_ms", "durationMs", "duration_ms"):
             if ms_key in src:
                 parsed_ttl = _parse_simlock_duration_value(src[ms_key], default_unit="ms")
                 if parsed_ttl is not None:
-                    return None, parsed_ttl
+                    return None, parsed_ttl, False
         for sec_key in (
             "ttlSeconds",
             "ttl_seconds",
@@ -998,8 +1031,8 @@ def _extract_lease_metadata_from_mapping(
             if sec_key in src:
                 parsed_ttl = _parse_simlock_duration_value(src[sec_key], default_unit="s")
                 if parsed_ttl is not None:
-                    return None, parsed_ttl
-    return None, None
+                    return None, parsed_ttl, False
+    return None, None, False
 
 
 def _parse_external_simlock_lease_output(stdout: str) -> _ExternalSimlockLeaseInfo | None:
@@ -1014,7 +1047,7 @@ def _parse_external_simlock_lease_output(stdout: str) -> _ExternalSimlockLeaseIn
     for blob in json_candidates:
         if not blob.startswith("{"):
             continue
-        with contextlib.suppress(ValueError):
+        with contextlib.suppress(ValueError, RecursionError):
             parsed = strict_json_loads(blob)
             if isinstance(parsed, Mapping):
                 nested_lease = parsed.get("lease")
@@ -1031,11 +1064,14 @@ def _parse_external_simlock_lease_output(stdout: str) -> _ExternalSimlockLeaseIn
                 if isinstance(raw_id, str):
                     candidate = raw_id.strip()
                     if _LEASE_ID_RE.match(candidate):
-                        expires_at, ttl_seconds = _extract_lease_metadata_from_mapping(sources)
+                        expires_at, ttl_seconds, invalid_deadline = (
+                            _extract_lease_metadata_from_mapping(sources)
+                        )
                         return _ExternalSimlockLeaseInfo(
                             lease_id=candidate,
                             expires_at=expires_at,
                             ttl_seconds=ttl_seconds,
+                            invalid_deadline=invalid_deadline,
                         )
     lease_id: str | None = None
     match = _SIMLOCK_TEXT_LEASE_ID_RE.search(text)
@@ -1049,15 +1085,24 @@ def _parse_external_simlock_lease_output(stdout: str) -> _ExternalSimlockLeaseIn
         return None
 
     expires_at = None
+    invalid_deadline = False
     ttl_dl_match = _SIMLOCK_TEXT_TTL_DEADLINE_RE.search(text)
     if ttl_dl_match is not None:
-        expires_at = _parse_simlock_deadline_value(ttl_dl_match.group(1), epoch_unit="ms")
-    if expires_at is None:
+        raw_tok = ttl_dl_match.group(1)
+        if raw_tok.lower() != "null":
+            expires_at = _parse_simlock_deadline_value(raw_tok, epoch_unit="ms")
+            if expires_at is None:
+                invalid_deadline = True
+    if expires_at is None and not invalid_deadline:
         exp_match = _SIMLOCK_TEXT_EXPIRES_RE.search(text)
         if exp_match is not None:
-            expires_at = _parse_simlock_deadline_value(exp_match.group(1))
+            raw_tok = exp_match.group(1)
+            if raw_tok.lower() != "null":
+                expires_at = _parse_simlock_deadline_value(raw_tok)
+                if expires_at is None:
+                    invalid_deadline = True
     ttl_seconds = None
-    if expires_at is None:
+    if expires_at is None and not invalid_deadline:
         ttl_ms_match = _SIMLOCK_TEXT_TTL_MS_RE.search(text)
         if ttl_ms_match is not None:
             ttl_seconds = _parse_simlock_duration_value(ttl_ms_match.group(1), default_unit="ms")
@@ -1069,6 +1114,7 @@ def _parse_external_simlock_lease_output(stdout: str) -> _ExternalSimlockLeaseIn
         lease_id=lease_id,
         expires_at=expires_at,
         ttl_seconds=ttl_seconds,
+        invalid_deadline=invalid_deadline,
     )
 
 
@@ -1115,7 +1161,13 @@ def acquire_simlock_lease(
             f"process_scoped must be a bool or None, got {type(process_scoped).__name__}"
         )
     clean_owner_pid = (
-        validate_int_range(owner_pid, label="owner_pid", minimum=1, error_cls=FabricError)
+        validate_int_range(
+            owner_pid,
+            label="owner_pid",
+            minimum=1,
+            maximum=_MAX_PID_T,
+            error_cls=FabricError,
+        )
         if owner_pid is not None
         else None
     )
@@ -1214,11 +1266,28 @@ def acquire_simlock_lease(
                     "External simlock lease succeeded without returning a valid lease ID",
                     hint="Verify the installed simlock CLI version or pass --builtin.",
                 )
+
+            def _release_rejected_external_lease(ext_id: str) -> None:
+                with contextlib.suppress(SimboxError, OSError):
+                    run_argv(
+                        [simlock_bin, "release", ext_id],
+                        timeout=min(clean_timeout, 10.0),
+                        c_locale=True,
+                        error_cls=FabricError,
+                    )
+
+            if lease_info.invalid_deadline:
+                _release_rejected_external_lease(lease_info.lease_id)
+                raise FabricError(
+                    "External simlock returned an invalid or unrepresentable lease deadline",
+                    hint="Verify the installed simlock CLI version or pass --builtin.",
+                )
             now = datetime.now(UTC)
             acquired_iso = now.isoformat().replace("+00:00", "Z")
             if lease_info.expires_at is not None:
                 expires_dt = lease_info.expires_at.astimezone(UTC)
                 if expires_dt <= now:
+                    _release_rejected_external_lease(lease_info.lease_id)
                     raise FabricError(
                         "External simlock returned an already-expired lease grant",
                         hint="Increase --ttl or retry lease acquisition.",
@@ -1276,7 +1345,8 @@ def acquire_simlock_lease(
                                 hint="Retry after the conflicting lease is released or expires.",
                             )
                         commit_exp = _parse_iso_utc(ext_lease.expires_at)
-                        if commit_exp is None or commit_now >= commit_exp:
+                        publish_now = max(commit_now, datetime.now(UTC))
+                        if commit_exp is None or publish_now >= commit_exp:
                             raise FabricError(
                                 "External simlock lease expired before it was published",
                                 hint="Increase --ttl or retry lease acquisition.",
@@ -1284,6 +1354,12 @@ def acquire_simlock_lease(
                         _released_tombstone_path(coord_dir, ext_lease.lease_id).unlink(
                             missing_ok=True
                         )
+                        publish_now = max(publish_now, datetime.now(UTC))
+                        if publish_now >= commit_exp:
+                            raise FabricError(
+                                "External simlock lease expired before it was published",
+                                hint="Increase --ttl or retry lease acquisition.",
+                            )
                         atomic_write_json(coord_file, ext_lease.to_dict(), mode=0o600)
                         removed_alt = False
                         for alt_path, _alt_lease in matches_after:
@@ -1297,13 +1373,7 @@ def acquire_simlock_lease(
                             with contextlib.suppress(OSError):
                                 fsync_dir(coord_dir)
                 except BaseException:
-                    with contextlib.suppress(SimboxError, OSError):
-                        run_argv(
-                            [simlock_bin, "release", ext_lease.lease_id],
-                            timeout=min(clean_timeout, 10.0),
-                            c_locale=True,
-                            error_cls=FabricError,
-                        )
+                    _release_rejected_external_lease(ext_lease.lease_id)
                     raise
             return ext_lease
         fallback_note = ext_probe.warning or (
@@ -1408,8 +1478,11 @@ def acquire_simlock_lease(
                 effective_pid = None
                 effective_hostname = socket.gethostname()
 
-        acquired_iso = now.isoformat().replace("+00:00", "Z")
-        expires_iso = (now + timedelta(seconds=clean_ttl)).isoformat().replace("+00:00", "Z")
+        # CodeRabbit R29 #4: Start built-in TTL after the registry scan so an uncontended grant
+        # or renewal always receives its full requested clean_ttl.
+        grant_now = max(now, datetime.now(UTC))
+        acquired_iso = grant_now.isoformat().replace("+00:00", "Z")
+        expires_iso = (grant_now + timedelta(seconds=clean_ttl)).isoformat().replace("+00:00", "Z")
         detail = f"Acquired built-in simlock lease {lease_id} for {clean_resource}."
         if fallback_note:
             detail = f"{detail} ({fallback_note})"
@@ -3113,7 +3186,7 @@ def _resolve_external_maestro_device_id(
             hint=hint,
         ) from exc
 
-    is_uuid = _UUID_RE.match(device_name) is not None
+    is_uuid = is_uuid_identifier(device_name)
     id_matches: list[str] = []
     name_matches: list[Mapping[str, Any]] = []
     for dev in devices:

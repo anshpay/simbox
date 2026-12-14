@@ -3428,3 +3428,300 @@ def test_simlock_canonical_case_insensitive_android_serial_and_uuid_keys(
         )
         assert renewed_hl.lease_id == "lease-hl-2"
         assert _json_names(hl_ren_dir) == ["emulator-5556.json"]
+
+
+def test_simlock_round29_deadline_recursion_pid_ttl_and_duplicate_tombstone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CodeRabbit R29 #1-#7: invalid deadline, RecursionError, pid_t, post-scan TTL, tombstone."""
+    import socket
+
+    from simbox.fabric import interop as interop_mod
+    from simbox.fabric.models import (
+        canonical_simlock_resource_key,
+        is_android_transient_serial,
+        is_case_insensitive_simlock_key,
+        is_uuid_identifier,
+    )
+
+    # 0. Shared public helpers in simbox.fabric.models (#7).
+    upper_uuid = "AAAAAAAA-2929-4929-8929-AAAAAAAAAAAA"
+    assert is_uuid_identifier(upper_uuid) is True
+    assert is_uuid_identifier("not-a-uuid") is False
+    assert is_android_transient_serial("EMULATOR-5556") is True
+    assert is_android_transient_serial("pixel9") is False
+    assert is_case_insensitive_simlock_key("EMULATOR-5556") is True
+    assert is_case_insensitive_simlock_key(upper_uuid) is True
+    assert is_case_insensitive_simlock_key("Pixel9") is False
+    assert canonical_simlock_resource_key("EMULATOR-5556") == "emulator-5556"
+    assert canonical_simlock_resource_key(upper_uuid) == upper_uuid.lower()
+    assert canonical_simlock_resource_key("Pixel9") == "Pixel9"
+
+    # 1. External simlock returning explicit underflowing/malformed deadline fails closed and
+    #    releases the external lease (never falling back to requested TTL), while omitted / null
+    #    deadline still falls back to requested TTL (#1).
+    fixed_now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
+
+    class _FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:
+            return fixed_now
+
+    monkeypatch.setattr("simbox.fabric.interop.datetime", _FrozenDatetime)
+    monkeypatch.setattr(
+        "simbox.fabric.interop.shutil.which",
+        lambda name: "/usr/local/bin/simlock" if name == "simlock" else None,
+    )
+    released_calls: list[list[str]] = []
+    ext_responses: list[str] = [
+        # Underflow ISO timestamp (dt.astimezone(UTC) OverflowError) -> MUST fail & release!
+        json.dumps(
+            {
+                "lease": {
+                    "id": "cs-underflow",
+                    "expiresAt": "0001-01-01T00:00:00+01:00",
+                    "ttlMs": 60_000,
+                }
+            }
+        ),
+        # Malformed string deadline -> MUST fail & release (never fall back to ttlMs / clean_ttl)!
+        json.dumps({"lease": {"id": "cs-malformed", "expiresAt": "not-a-date", "ttlMs": 60_000}}),
+        # Plain text malformed deadline -> MUST fail & release!
+        "lease_id=cs-bad-text expires_at=0001-01-01T00:00:00+01:00 ttl=60s\n",
+        # Omitted deadline -> falls back to requested clean_ttl (90s)!
+        json.dumps({"lease": {"id": "cs-omitted"}}),
+        # Explicit JSON null deadline -> falls back to requested clean_ttl (90s)!
+        json.dumps({"lease": {"id": "cs-null-dl", "expiresAt": None}}),
+    ]
+
+    def _ext_deadline_cli(argv: Sequence[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        cmd = list(argv)
+        if cmd[1:] == ["--help"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=(
+                    "Commands:\n  lease (--platform --device --ttl --detach --json)\n  release\n"
+                ),
+                stderr="",
+            )
+        if cmd[1] == "lease":
+            return subprocess.CompletedProcess(cmd, 0, stdout=ext_responses.pop(0), stderr="")
+        if cmd[1] == "release":
+            released_calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="unexpected")
+
+    monkeypatch.setattr("simbox.fabric.interop.run_argv", _ext_deadline_cli)
+
+    for idx, expected_id in enumerate(("cs-underflow", "cs-malformed", "cs-bad-text")):
+        with pytest.raises(FabricError, match="invalid or unrepresentable lease deadline"):
+            acquire_simlock_lease(
+                SimboxPaths(home=tmp_path / f"bad-dl-{idx}"),
+                "iphone18",
+                owner="ci-1",
+                ttl_seconds=90,
+            )
+        assert released_calls[-1] == ["/usr/local/bin/simlock", "release", expected_id]
+
+    for idx, expected_id in enumerate(("cs-omitted", "cs-null-dl")):
+        fallback_lease = acquire_simlock_lease(
+            SimboxPaths(home=tmp_path / f"ok-fallback-{idx}"),
+            "iphone18",
+            owner="ci-1",
+            ttl_seconds=90,
+        )
+        assert fallback_lease.lease_id == expected_id
+        assert fallback_lease.expires_at == "2026-06-01T12:01:30Z"
+        assert fallback_lease.ttl_seconds == 90
+
+    monkeypatch.setattr("simbox.fabric.interop.datetime", datetime)
+    monkeypatch.setattr("simbox.fabric.interop.shutil.which", lambda _name: None)
+
+    # 2. Over-nested JSON (RecursionError) in unrelated phone.json never aborts emulator-5556 (#2).
+    paths_rec = SimboxPaths(home=tmp_path / "recursion-unrelated")
+    rec_dir = paths_rec.home / "interop" / "leases"
+    rec_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    nested_blob = "[" * 10_000 + "]" * 10_000
+    (rec_dir / "phone.json").write_text(nested_blob, encoding="utf-8")
+    os.chmod(rec_dir / "phone.json", 0o600)
+    assert interop_mod._parse_external_simlock_lease_output("{" * 5_000 + "}" * 5_000) is None
+
+    rec_lease = acquire_simlock_lease(
+        paths_rec, "emulator-5556", owner="owner-a", ttl_seconds=60, prefer_builtin=True
+    )
+    assert rec_lease.active is True
+    rec_rel = release_simlock_lease(
+        paths_rec, "emulator-5556", owner="owner-a", prefer_builtin=True
+    )
+    assert rec_rel["released"] is True
+
+    # 3. Reject owner_pid > 2147483647; pre-existing out-of-range PID on disk does not crash or
+    #    treat the lease as dead (#3).
+    paths_pid = SimboxPaths(home=tmp_path / "pid-overflow")
+    with pytest.raises(FabricError, match="owner_pid"):
+        acquire_simlock_lease(
+            paths_pid,
+            "emulator-5556",
+            owner="owner-a",
+            owner_pid=2_147_483_648,
+            prefer_builtin=True,
+        )
+    pid_dir = paths_pid.home / "interop" / "leases"
+    pid_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    now_real = datetime.now(UTC)
+    future_real = (now_real + timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
+    (pid_dir / "emulator-5556.json").write_text(
+        json.dumps(
+            {
+                "lease_id": "lease-huge-pid",
+                "resource": "emulator-5556",
+                "owner": "legacy-ci",
+                "acquired_at": now_real.isoformat().replace("+00:00", "Z"),
+                "expires_at": future_real,
+                "ttl_seconds": 600,
+                "backend_mode": "builtin",
+                "pid": 2_147_483_648,
+                "hostname": socket.gethostname(),
+                "process_scoped": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.chmod(pid_dir / "emulator-5556.json", 0o600)
+    assert interop_mod._is_local_pid_dead(2_147_483_648, socket.gethostname()) is False
+    listed_pid = list_simlock_leases(paths_pid)
+    assert len(listed_pid) == 1
+    assert listed_pid[0].lease_id == "lease-huge-pid"
+    assert listed_pid[0].active is True
+    with pytest.raises(FabricError, match="already leased by 'legacy-ci'"):
+        acquire_simlock_lease(
+            paths_pid, "emulator-5556", owner="other-ci", ttl_seconds=60, prefer_builtin=True
+        )
+
+    # 4. Built-in lease TTL starts AFTER the registry scan (#4).
+    paths_ttl = SimboxPaths(home=tmp_path / "builtin-post-scan-ttl")
+    base_t = datetime(2026, 6, 1, 13, 0, 0, tzinfo=UTC)
+    clock_state = [base_t]
+
+    class _StepDatetime(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:
+            return clock_state[0]
+
+    real_find = interop_mod._find_matching_simlock_lease_files_locked
+
+    def _slow_scan(
+        leases_dir: Path, resource: str, scan_now: datetime
+    ) -> tuple[Path, list[tuple[Path, interop_mod.SimlockLease | None]]]:
+        result = real_find(leases_dir, resource, scan_now)
+        clock_state[0] = base_t + timedelta(seconds=20)
+        return result
+
+    monkeypatch.setattr("simbox.fabric.interop.datetime", _StepDatetime)
+    monkeypatch.setattr(
+        "simbox.fabric.interop._find_matching_simlock_lease_files_locked", _slow_scan
+    )
+    ttl_lease = acquire_simlock_lease(
+        paths_ttl, "emulator-5556", owner="owner-a", ttl_seconds=60, prefer_builtin=True
+    )
+    assert ttl_lease.acquired_at == "2026-06-01T13:00:20Z"
+    assert ttl_lease.expires_at == "2026-06-01T13:01:20Z"
+
+    # 5. External publication check rejects a grant expiring DURING the post-acquire scan (#6).
+    paths_pub = SimboxPaths(home=tmp_path / "ext-expire-during-scan")
+    pub_base = datetime(2026, 6, 1, 14, 0, 0, tzinfo=UTC)
+    clock_state[0] = pub_base
+    pub_deadline_ms = int((pub_base + timedelta(seconds=10)).timestamp() * 1000)
+    pub_released: list[list[str]] = []
+    scan_calls = [0]
+
+    def _slow_post_grant_scan(
+        leases_dir: Path, resource: str, scan_now: datetime
+    ) -> tuple[Path, list[tuple[Path, interop_mod.SimlockLease | None]]]:
+        scan_calls[0] += 1
+        result = real_find(leases_dir, resource, scan_now)
+        # First scan is pre-check; second scan is post-grant commit where 12s elapse!
+        if scan_calls[0] >= 2:
+            clock_state[0] = pub_base + timedelta(seconds=12)
+        return result
+
+    def _pub_cli(argv: Sequence[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        cmd = list(argv)
+        if cmd[1:] == ["--help"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=(
+                    "Commands:\n  lease (--platform --device --ttl --detach --json)\n  release\n"
+                ),
+                stderr="",
+            )
+        if cmd[1] == "lease":
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=json.dumps({"lease": {"id": "cs-scan-exp", "ttlDeadline": pub_deadline_ms}}),
+                stderr="",
+            )
+        if cmd[1] == "release":
+            pub_released.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="unexpected")
+
+    monkeypatch.setattr(
+        "simbox.fabric.interop.shutil.which",
+        lambda name: "/usr/local/bin/simlock" if name == "simlock" else None,
+    )
+    monkeypatch.setattr("simbox.fabric.interop.run_argv", _pub_cli)
+    monkeypatch.setattr(
+        "simbox.fabric.interop._find_matching_simlock_lease_files_locked", _slow_post_grant_scan
+    )
+    with pytest.raises(FabricError, match="expired before it was published"):
+        acquire_simlock_lease(paths_pub, "iphone18", owner="job-scan", ttl_seconds=60)
+    assert pub_released == [["/usr/local/bin/simlock", "release", "cs-scan-exp"]]
+    assert not (paths_pub.home / "interop" / "leases" / "iphone18.json").exists()
+
+    monkeypatch.setattr("simbox.fabric.interop.datetime", datetime)
+    monkeypatch.setattr(
+        "simbox.fabric.interop._find_matching_simlock_lease_files_locked", real_find
+    )
+    monkeypatch.setattr("simbox.fabric.interop.shutil.which", lambda _name: None)
+
+    # 6. Duplicate local records sharing the same lease_id with a tombstone: reading the first
+    #    record unlinks it while KEEPING the tombstone so reading the second also unlinks it
+    #    (never returning active=True!) and ONLY THEN deletes the tombstone (#5).
+    paths_tomb = SimboxPaths(home=tmp_path / "dup-tombstone")
+    tomb_dir = paths_tomb.home / "interop" / "leases"
+    tomb_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    dup_payload = json.dumps(
+        {
+            "lease_id": "cs-dup-tomb-1",
+            "resource": "emulator-5556",
+            "owner": "owner-a",
+            "acquired_at": now_real.isoformat().replace("+00:00", "Z"),
+            "expires_at": future_real,
+            "ttl_seconds": 600,
+            "backend_mode": "external",
+        }
+    )
+    dup_a = tomb_dir / "emulator-5556.json"
+    dup_b = tomb_dir / "legacy-dup-5556.json"
+    dup_a.write_text(dup_payload, encoding="utf-8")
+    dup_b.write_text(dup_payload, encoding="utf-8")
+    os.chmod(dup_a, 0o600)
+    os.chmod(dup_b, 0o600)
+    tomb_path = interop_mod._released_tombstone_path(tomb_dir, "cs-dup-tomb-1")
+    tomb_path.write_text("", encoding="utf-8")
+    os.chmod(tomb_path, 0o600)
+
+    # Reading dup_a unlinks dup_a while keeping tomb_path because dup_b still carries cs-dup-tomb-1!
+    assert interop_mod._read_lease_file(dup_a, now_real) is None
+    assert not dup_a.exists()
+    assert dup_b.is_file()
+    assert tomb_path.is_file()
+
+    # Reading dup_b unlinks dup_b (never returns active=True!) and NOW removes tomb_path!
+    assert interop_mod._read_lease_file(dup_b, now_real) is None
+    assert not dup_b.exists()
+    assert not tomb_path.exists()

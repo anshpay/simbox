@@ -40,6 +40,9 @@ from simbox.fabric.models import (
     MAX_DETAIL_LENGTH,
     BackendKind,
     DriverActionResult,
+    canonical_simlock_resource_key,
+    is_android_transient_serial,
+    is_uuid_identifier,
     validate_fabric_slug,
 )
 from simbox.fabric.protocol import (
@@ -83,11 +86,6 @@ _COOL_GUARD_RENEW_INTERVAL_SECONDS = 60.0
 _MAX_COOL_PROBE_RETRIES = 3
 _BACKEND_VALUES: frozenset[str] = frozenset(b.value for b in BackendKind)
 _SAFE_TRANSITION_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}\Z", re.ASCII)
-_UUID_RE = re.compile(
-    r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\Z",
-    re.ASCII,
-)
-_ANDROID_TRANSIENT_SERIAL_RE = re.compile(r"^emulator-[0-9]+\Z", re.ASCII | re.IGNORECASE)
 _NAME_ENTRY_KEYS: tuple[str, ...] = ("name", "device", "device_name", "device_id")
 _ALIAS_CAPABLE_BACKENDS: frozenset[BackendKind] = frozenset(
     {BackendKind.MAC_NATIVE, BackendKind.LINUX_X86SIM, BackendKind.PHYSICAL_IOS}
@@ -211,15 +209,15 @@ def _validate_alias(value: object, field_name: str = "alias") -> str:
 
 
 def _is_uuid(value: str) -> bool:
-    return _UUID_RE.match(value) is not None
+    return is_uuid_identifier(value)
 
 
 def _extract_uuid(value: str) -> str | None:
-    return value.lower() if _is_uuid(value) else None
+    return value.lower() if is_uuid_identifier(value) else None
 
 
 def _is_android_transient_serial(value: str) -> bool:
-    return _ANDROID_TRANSIENT_SERIAL_RE.match(value) is not None
+    return is_android_transient_serial(value)
 
 
 def _normalize_alias_key(alias: str, *, backend: BackendKind | None = None) -> str:
@@ -1872,13 +1870,6 @@ def _interpret_driver_outcome(
     return True, default_ok_detail, {}
 
 
-def _canonical_bare_simlock_key(resource: str) -> str:
-    """Return the canonical built-in simlock key for a bare (unqualified) slug resource."""
-    if _is_uuid(resource) or _is_android_transient_serial(resource):
-        return resource.lower()
-    return resource
-
-
 def _normalize_simlock_resource_key(
     resource: str,
     *,
@@ -1892,9 +1883,9 @@ def _normalize_simlock_resource_key(
                 f"{prefix_lower}:{_normalize_alias_key(suffix, backend=BackendKind(prefix_lower))}"
             )
         return f"{prefix}:{_normalize_alias_key(suffix, backend=backend)}"
-    # CodeRabbit R28 #4: Bare built-in simlock resources always map through the canonical built-in
-    # simlock key (lowercasing UUIDs and emulator-<digits>), matching interop.py across renewals!
-    return _canonical_bare_simlock_key(resource)
+    # CodeRabbit R28 #4 & R29 #7: Bare built-in simlock resources always map through the shared
+    # canonical_simlock_resource_key helper from simbox.fabric.models!
+    return canonical_simlock_resource_key(resource)
 
 
 def _list_active_simlock_leases(paths: SimboxPaths, *, now: datetime) -> tuple[SimlockLease, ...]:
@@ -1931,13 +1922,13 @@ def _find_active_simlock_leases(
         if backend is BackendKind.ANDROID and _is_android_transient_serial(alias):
             continue
         norm_alias = _normalize_alias_key(alias, backend=backend)
-        candidate_keys.add(_canonical_bare_simlock_key(alias))
+        candidate_keys.add(canonical_simlock_resource_key(alias))
         candidate_keys.add(f"{backend.value}:{norm_alias}")
     for live_alias in extra_live_aliases:
         if not isinstance(live_alias, str) or not live_alias:
             continue
         norm_live = _normalize_alias_key(live_alias, backend=backend)
-        candidate_keys.add(_canonical_bare_simlock_key(live_alias))
+        candidate_keys.add(canonical_simlock_resource_key(live_alias))
         candidate_keys.add(f"{backend.value}:{norm_live}")
     if not candidate_keys:
         return ()
@@ -1970,7 +1961,7 @@ def _is_distinct_uuid_cool_guard(
         matches_ambiguous = res_key in ambiguous_names
     else:
         matches_ambiguous = res_key in ambiguous_names or res_key in {
-            _canonical_bare_simlock_key(name) for name in ambiguous_names
+            canonical_simlock_resource_key(name) for name in ambiguous_names
         }
     if not matches_ambiguous:
         return False
@@ -2007,18 +1998,18 @@ def _cool_guard_slug_resources(
             clean = validate_fabric_slug(raw_alias, "resource")
         except FabricError:
             return
-        # CodeRabbit R27 #1: interop.py maps UUIDs (all backends) and emulator-<digits> serials
-        # to a single lowercase canonical lock file; emit the single canonical slug for UUIDs and
-        # Android serials and deduplicate by canonical simlock key so cooling never acquires,
+        # CodeRabbit R27 #1 & R29 #7: interop.py maps UUIDs (all backends) and emulator-<digits>
+        # serials via canonical_simlock_resource_key(); emit the single canonical slug for UUIDs
+        # and Android serials and deduplicate by canonical simlock key so cooling never acquires,
         # verifies, or releases the same atomic lock file twice under alternate spellings!
         is_uuid = _is_uuid(clean)
         is_serial = _is_android_transient_serial(clean)
-        simlock_key = clean.lower() if (is_uuid or is_serial) else clean
+        simlock_key = canonical_simlock_resource_key(clean)
         if simlock_key in seen_canonical:
             return
         seen_canonical.add(simlock_key)
         if is_uuid or (backend is BackendKind.ANDROID and is_serial):
-            slugs.append(clean.lower())
+            slugs.append(simlock_key)
         else:
             slugs.append(clean)
 
