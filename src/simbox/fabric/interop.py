@@ -1228,6 +1228,7 @@ def _try_retry_forced_barrier_override_locked(
     clean_resource: str,
     clean_lease_id: str,
     *,
+    now: datetime,
     clean_owner: str | None = None,
 ) -> dict[str, Any] | None:
     """Complete a previously failed forced barrier override for ``clean_lease_id`` if still held.
@@ -1260,6 +1261,16 @@ def _try_retry_forced_barrier_override_locked(
                 f"before overriding cooling barrier: {tomb_exc}",
                 hint="Verify storage health/permissions and retry.",
             ) from tomb_exc
+    elif pending.canon_key != canon_key:
+        # CodeRabbit R45 #1: On case-insensitive volumes, a differently cased retry (e.g.
+        # 'pixel9' for 'Pixel9') excludes the recorded guard from its own scan because the
+        # stored resource differs. Verify the guard is actually absent under its recorded
+        # resource key before applying the override.
+        _rec_canon, rec_matches = _find_matching_simlock_lease_files_locked(
+            leases_dir, pending.canon_key, now
+        )
+        if any(ml is not None and ml.lease_id == clean_lease_id for _mp, ml in rec_matches):
+            return None
     try:
         info = _get_held_cooling_barrier_info_locked(leases_dir, probe_key, include_broken=True)
     except FabricError as exc:
@@ -1322,6 +1333,7 @@ def _try_retry_resource_forced_barrier_override_locked(
     clean_resource: str,
     resources: Sequence[str],
     *,
+    now: datetime,
     present_lease_ids: set[str] | frozenset[str] = frozenset(),
     clean_owner: str | None = None,
 ) -> dict[str, Any] | None:
@@ -1360,6 +1372,7 @@ def _try_retry_resource_forced_barrier_override_locked(
             leases_dir,
             clean_resource,
             info.lease_id,
+            now=now,
             clean_owner=clean_owner,
         )
         if retry_res is not None:
@@ -3239,7 +3252,7 @@ def _build_local_release_result(
 ) -> dict[str, Any]:
     """Build a structured result dict for a completed local simlock lease release."""
     if rep.backend_mode == "external":
-        return {
+        out: dict[str, Any] = {
             "ok": True,
             "released": True,
             "resource": clean_resource,
@@ -3250,15 +3263,16 @@ def _build_local_release_result(
                 f"Cleaned up expired external simlock record {rep.lease_id} for {clean_resource}."
             ),
         }
-    out: dict[str, Any] = {
-        "ok": True,
-        "released": True,
-        "resource": clean_resource,
-        "lease_id": rep.lease_id,
-        "owner": rep.owner,
-        "backend_mode": "builtin",
-        "detail": f"Released built-in simlock lease {rep.lease_id} for {clean_resource}.",
-    }
+    else:
+        out = {
+            "ok": True,
+            "released": True,
+            "resource": clean_resource,
+            "lease_id": rep.lease_id,
+            "owner": rep.owner,
+            "backend_mode": "builtin",
+            "detail": f"Released built-in simlock lease {rep.lease_id} for {clean_resource}.",
+        }
     if barrier_overridden:
         out["cooling_barrier_overridden"] = True
     return out
@@ -3296,6 +3310,7 @@ def _try_verified_builtin_release_fallback_locked(
             coord_leases_dir,
             clean_resource,
             clean_lease_id,
+            now=now,
             clean_owner=clean_owner,
         )
     if clean_owner is None:
@@ -3464,6 +3479,130 @@ def _enforce_release_guardrails(
             )
 
 
+def _format_resumed_override_prefix(
+    resumed_pending_override: Mapping[str, Any] | None,
+) -> str:
+    """Return an operator-facing prefix when a pending barrier override already completed."""
+    if resumed_pending_override is None:
+        return ""
+    overridden_id = resumed_pending_override.get("lease_id")
+    if isinstance(overridden_id, str) and overridden_id:
+        return (
+            f"Cooling barrier override completed for retired simlock lease {overridden_id!r}, but "
+        )
+    return "Cooling barrier override completed, but "
+
+
+def _release_via_external_simlock_cli(
+    simlock_bin: str,
+    clean_resource: str,
+    clean_lease_id: str | None,
+    *,
+    clean_timeout: float,
+    coord_leases_dir: Path | None,
+    tracked_external_lease: SimlockLease | None,
+    tracked_external_paths: Sequence[Path],
+    resumed_pending_override: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Run external ``simlock release`` and reconcile any local tracked registry files."""
+    override_prefix = _format_resumed_override_prefix(resumed_pending_override)
+    if clean_lease_id is None:
+        raise FabricError(
+            f"External simlock release requires --lease-id for {clean_resource!r}",
+            hint=(
+                "Pass the lease ID returned by 'simbox interop simlock acquire' "
+                "(or use --builtin for local flock leases)."
+            ),
+        )
+    cmd = [simlock_bin, "release", clean_lease_id]
+    try:
+        proc = run_argv(cmd, timeout=clean_timeout, c_locale=True, error_cls=FabricError)
+    except FabricError as run_exc:
+        if override_prefix:
+            raise FabricError(
+                f"{override_prefix}external simlock release for lease {clean_lease_id!r} on "
+                f"{clean_resource!r} failed: {run_exc}",
+                hint=run_exc.hint,
+            ) from run_exc
+        raise
+    if proc.returncode != 0:
+        detail_text = sanitize_detail(proc.stderr or proc.stdout)
+        if override_prefix:
+            raise FabricError(
+                f"{override_prefix}external simlock release for lease {clean_lease_id!r} on "
+                f"{clean_resource!r} failed (exit {proc.returncode}): {detail_text}",
+                hint=(
+                    "The cooling barrier override has already been applied; retry releasing "
+                    f"external lease {clean_lease_id!r} once the external simlock CLI succeeds."
+                ),
+            )
+        raise FabricError(f"simlock release failed (exit {proc.returncode}): {detail_text}")
+    if (
+        tracked_external_lease is not None
+        and coord_leases_dir is not None
+        and tracked_external_paths
+    ):
+        try:
+            with _simlock_dir_lock(coord_leases_dir, timeout_seconds=clean_timeout):
+                cleanup_now = datetime.now(UTC)
+                removed_ext = False
+                unreadable_tracked_err: str | None = None
+                for ext_path in tracked_external_paths:
+                    ext_status, cur, ext_io_err = _read_lease_file_status(ext_path, cleanup_now)
+                    if ext_status == "io_error":
+                        unreadable_tracked_err = (
+                            f"Failed to read tracked simlock lease file "
+                            f"{ext_path.name!r}: {ext_io_err}"
+                        )
+                        continue
+                    if (
+                        ext_status == "ok"
+                        and cur is not None
+                        and cur.lease_id == tracked_external_lease.lease_id
+                    ):
+                        ext_path.unlink(missing_ok=True)
+                        removed_ext = True
+                if removed_ext:
+                    with contextlib.suppress(OSError):
+                        fsync_dir(coord_leases_dir)
+                if unreadable_tracked_err is not None:
+                    raise FabricError(unreadable_tracked_err)
+        except (FabricError, OSError):
+            # External release already succeeded; record an ID-scoped tombstone (0o600)
+            # so subsequent locked reads immediately unblock this resource without
+            # re-running external release or ever affecting a newer lease ID.
+            try:
+                _write_released_tombstone_locked(coord_leases_dir, tracked_external_lease.lease_id)
+            except OSError as tomb_exc:
+                if resumed_pending_override is not None:
+                    overridden_id = resumed_pending_override.get("lease_id")
+                    ov_desc = (
+                        f"for retired simlock lease {overridden_id!r} "
+                        if isinstance(overridden_id, str) and overridden_id
+                        else ""
+                    )
+                    raise FabricError(
+                        f"Cooling barrier override completed {ov_desc}and external simlock "
+                        f"lease {clean_lease_id} was released, but local registry cleanup "
+                        f"failed: {tomb_exc}"
+                    ) from tomb_exc
+                raise FabricError(
+                    f"External simlock lease {clean_lease_id} was released, but local "
+                    f"registry cleanup failed: {tomb_exc}"
+                ) from tomb_exc
+    ext_out: dict[str, Any] = {
+        "ok": True,
+        "released": True,
+        "resource": clean_resource,
+        "lease_id": clean_lease_id,
+        "backend_mode": "external",
+        "detail": f"Released external simlock lease {clean_lease_id} for {clean_resource}.",
+    }
+    if resumed_pending_override is not None:
+        ext_out["cooling_barrier_overridden"] = True
+    return ext_out
+
+
 def release_simlock_lease(
     paths: SimboxPaths,
     resource: str,
@@ -3554,6 +3693,7 @@ def release_simlock_lease(
                             coord_leases_dir,
                             clean_resource,
                             clean_lease_id,
+                            now=now,
                             clean_owner=clean_owner,
                         )
                         if retry_result is not None:
@@ -3603,6 +3743,7 @@ def release_simlock_lease(
                         coord_leases_dir,
                         clean_resource,
                         (clean_resource, *(ml.resource for _mp, ml in parsed_matches)),
+                        now=now,
                         present_lease_ids={ml.lease_id for _mp, ml in parsed_matches},
                         clean_owner=clean_owner,
                     )
@@ -3628,17 +3769,31 @@ def release_simlock_lease(
                         (ml for _mp, ml in parsed_matches if ml.active),
                         parsed_matches[0][1],
                     )
-                    return _retire_builtin_matches_and_override_locked(
-                        coord_leases_dir,
-                        canonical_file,
-                        clean_resource,
-                        parsed_matches,
-                        rep=rep,
-                        force=force,
-                        now=now,
-                        stale_unparsed=stale_unparsed,
-                        already_overridden=resumed_pending_override is not None,
-                    )
+                    try:
+                        return _retire_builtin_matches_and_override_locked(
+                            coord_leases_dir,
+                            canonical_file,
+                            clean_resource,
+                            parsed_matches,
+                            rep=rep,
+                            force=force,
+                            now=now,
+                            stale_unparsed=stale_unparsed,
+                            already_overridden=resumed_pending_override is not None,
+                        )
+                    except (FabricError, OSError) as local_exc:
+                        override_prefix = _format_resumed_override_prefix(resumed_pending_override)
+                        if override_prefix:
+                            raise FabricError(
+                                f"{override_prefix}releasing remaining local simlock lease "
+                                f"{rep.lease_id!r} on {clean_resource!r} failed: {local_exc}",
+                                hint=(
+                                    local_exc.hint
+                                    if isinstance(local_exc, FabricError)
+                                    else "Verify storage health/permissions and retry."
+                                ),
+                            ) from local_exc
+                        raise
             else:
                 if stale_unparsed:
                     for stale_path in stale_unparsed:
@@ -3650,6 +3805,7 @@ def release_simlock_lease(
                         coord_leases_dir,
                         clean_resource,
                         (clean_resource,),
+                        now=now,
                         clean_owner=clean_owner,
                     )
                     if retry_result is not None:
@@ -3662,86 +3818,32 @@ def release_simlock_lease(
             simlock_bin, timeout=clean_timeout, require_detach=False
         )
         if ext_probe.supported:
-            if clean_lease_id is None:
-                raise FabricError(
-                    f"External simlock release requires --lease-id for {clean_resource!r}",
-                    hint=(
-                        "Pass the lease ID returned by 'simbox interop simlock acquire' "
-                        "(or use --builtin for local flock leases)."
-                    ),
-                )
-            cmd = [simlock_bin, "release", clean_lease_id]
-            proc = run_argv(cmd, timeout=clean_timeout, c_locale=True, error_cls=FabricError)
-            if proc.returncode != 0:
-                raise FabricError(
-                    f"simlock release failed (exit {proc.returncode}): "
-                    f"{sanitize_detail(proc.stderr or proc.stdout)}"
-                )
-            if (
-                tracked_external_lease is not None
-                and coord_leases_dir is not None
-                and tracked_external_paths
-            ):
-                try:
-                    with _simlock_dir_lock(coord_leases_dir, timeout_seconds=clean_timeout):
-                        cleanup_now = datetime.now(UTC)
-                        removed_ext = False
-                        unreadable_tracked_err: str | None = None
-                        for ext_path in tracked_external_paths:
-                            ext_status, cur, ext_io_err = _read_lease_file_status(
-                                ext_path, cleanup_now
-                            )
-                            if ext_status == "io_error":
-                                unreadable_tracked_err = (
-                                    f"Failed to read tracked simlock lease file "
-                                    f"{ext_path.name!r}: {ext_io_err}"
-                                )
-                                continue
-                            if (
-                                ext_status == "ok"
-                                and cur is not None
-                                and cur.lease_id == tracked_external_lease.lease_id
-                            ):
-                                ext_path.unlink(missing_ok=True)
-                                removed_ext = True
-                        if removed_ext:
-                            with contextlib.suppress(OSError):
-                                fsync_dir(coord_leases_dir)
-                        if unreadable_tracked_err is not None:
-                            raise FabricError(unreadable_tracked_err)
-                except (FabricError, OSError):
-                    # External release already succeeded; record an ID-scoped tombstone (0o600)
-                    # so subsequent locked reads immediately unblock this resource without
-                    # re-running external release or ever affecting a newer lease ID.
-                    try:
-                        _write_released_tombstone_locked(
-                            coord_leases_dir, tracked_external_lease.lease_id
-                        )
-                    except OSError as tomb_exc:
-                        raise FabricError(
-                            f"External simlock lease {clean_lease_id} was released, but local "
-                            f"registry cleanup failed: {tomb_exc}"
-                        ) from tomb_exc
-            ext_out: dict[str, Any] = {
-                "ok": True,
-                "released": True,
-                "resource": clean_resource,
-                "lease_id": clean_lease_id,
-                "backend_mode": "external",
-                "detail": f"Released external simlock lease {clean_lease_id} for {clean_resource}.",
-            }
-            if resumed_pending_override is not None:
-                ext_out["cooling_barrier_overridden"] = True
-            return ext_out
+            return _release_via_external_simlock_cli(
+                simlock_bin,
+                clean_resource,
+                clean_lease_id,
+                clean_timeout=clean_timeout,
+                coord_leases_dir=coord_leases_dir,
+                tracked_external_lease=tracked_external_lease,
+                tracked_external_paths=tracked_external_paths,
+                resumed_pending_override=resumed_pending_override,
+            )
         fallback_note = ext_probe.warning
         if fallback_note:
             logger.warning("%s", fallback_note)
 
     if tracked_external_lease is not None and tracked_external_lease.active:
         reason = fallback_note or "External Callstack simlock CLI is not installed on PATH."
+        override_prefix = _format_resumed_override_prefix(resumed_pending_override)
+        msg = (
+            f"{override_prefix}cannot release active external simlock lease "
+            f"{tracked_external_lease.lease_id!r} for {clean_resource!r}: {reason}"
+            if override_prefix
+            else f"Cannot release active external simlock lease "
+            f"{tracked_external_lease.lease_id!r} for {clean_resource!r}: {reason}"
+        )
         raise FabricError(
-            f"Cannot release active external simlock lease {tracked_external_lease.lease_id!r} "
-            f"for {clean_resource!r}: {reason}",
+            msg,
             hint=(
                 "Install or restore the external simlock CLI on PATH to release the external lease."
             ),

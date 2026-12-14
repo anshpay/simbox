@@ -7145,9 +7145,7 @@ def test_simlock_round41_intent_prepersist_hint_unsynced_marker_and_payload_limi
         encoding="utf-8",
     )
     os.chmod(ext_dir / f"{res_serial}.json", 0o600)
-    fake_simlock_bin = tmp_path / "fake-simlock-r44.sh"
-    fake_simlock_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    os.chmod(fake_simlock_bin, 0o700)
+    fake_simlock_bin = "/fake/simlock"
     with interop_mod.acquire_simlock_cooling_barrier(
         paths_r44_ext,
         (res_serial,),
@@ -7188,7 +7186,8 @@ def test_simlock_round41_intent_prepersist_hint_unsynced_marker_and_payload_limi
         with pytest.raises(FabricError, match="cannot release with --builtin"):
             release_simlock_lease(paths_r44_ext, res_serial, force=True, prefer_builtin=True)
         assert interop_mod.is_simlock_cooling_barrier_held(paths_r44_ext, res_serial) is True
-        # Restore expired external Z and retry with `prefer_builtin=False` (external routing!):
+        # Restore expired external Z and retry with `prefer_builtin=False` (external routing!),
+        # stubbing `interop_mod.run_argv` so no temporary script is executed on `noexec` mounts:
         (ext_dir / f"{res_serial}.json").write_text(
             json.dumps(
                 {
@@ -7206,11 +7205,17 @@ def test_simlock_round41_intent_prepersist_hint_unsynced_marker_and_payload_limi
             encoding="utf-8",
         )
         os.chmod(ext_dir / f"{res_serial}.json", 0o600)
+        seen_ext_argvs: list[list[str]] = []
+
+        def _fake_run_argv(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            seen_ext_argvs.append(list(argv))
+            return subprocess.CompletedProcess(list(argv), 0, stdout="", stderr="")
+
         with monkeypatch.context() as mp:
             mp.setattr(
                 interop_mod.shutil,
                 "which",
-                lambda name: str(fake_simlock_bin) if name == "simlock" else None,
+                lambda name: fake_simlock_bin if name == "simlock" else None,
             )
             mp.setattr(
                 interop_mod,
@@ -7221,10 +7226,394 @@ def test_simlock_round41_intent_prepersist_hint_unsynced_marker_and_payload_limi
                     binary_path=str(binary),
                 ),
             )
+            mp.setattr(interop_mod, "run_argv", _fake_run_argv)
             ext_resumed = release_simlock_lease(
                 paths_r44_ext, res_serial, force=True, prefer_builtin=False
             )
+        assert seen_ext_argvs == [[fake_simlock_bin, "release", "lease-externalz00002"]]
         assert ext_resumed["released"] is True
+        assert ext_resumed["lease_id"] == "lease-externalz00002"
         assert ext_resumed["backend_mode"] == "external"
         assert ext_resumed.get("cooling_barrier_overridden") is True
         assert interop_mod.is_simlock_cooling_barrier_held(paths_r44_ext, res_serial) is False
+
+
+def test_simlock_round45_case_variant_and_external_override_reporting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify CodeRabbit Round 45 fixes:
+    1. On a case-insensitive volume, a forced retry for ``pixel9`` MUST verify whether the
+       recorded ``Pixel9`` guard lease still exists before applying a pending barrier override;
+       keep the barrier in force while ``Pixel9.json`` holds guard L (active, expired, or EIO),
+       and allow override only once guard L is actually retired.
+    2. Local cleanup with ``prefer_builtin=True`` removing an expired external record Z after
+       resuming guard A's pending override MUST include ``cooling_barrier_overridden=True``
+       while preserving Z's ``lease_id`` and ``backend_mode="external"``.
+    3. When a resource-wide retry resumes guard A's pending override and releasing remaining
+       external lease Z then fails (nonzero CLI exit, ``run_argv`` error, or missing CLI), the
+       raised ``FabricError`` MUST distinguish BOTH the completed barrier override for A and the
+       failed release of Z.
+    """
+    clock = [datetime(2026, 6, 2, 12, 0, 0, tzinfo=UTC)]
+    import errno
+
+    import simbox.fabric.interop as interop_mod
+
+    class _FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:
+            cur = clock[0]
+            return cur if tz is None else cur.astimezone(tz)
+
+    monkeypatch.setattr(interop_mod, "datetime", _FixedDatetime)
+    now_iso = clock[0].isoformat()
+    exp_iso = (clock[0] + timedelta(seconds=300)).isoformat()
+    past_iso = (clock[0] - timedelta(seconds=600)).isoformat()
+
+    # 1. CR R45 #1: Case-variant retry (`pixel9` for `Pixel9`) while guard L still exists on disk!
+    paths_ci = SimboxPaths(home=tmp_path / "r45-ci-guard")
+    ci_guard = acquire_simlock_lease(
+        paths_ci, "Pixel9", owner="cool-owner", ttl_seconds=300, prefer_builtin=True
+    )
+    ci_dir = paths_ci.home / "interop" / "leases"
+    pixel_upper = ci_dir / "Pixel9.json"
+    pixel_lower = ci_dir / "pixel9.json"
+    barrier_upper = interop_mod._cooling_barrier_path(ci_dir, "Pixel9")
+    barrier_lower = interop_mod._cooling_barrier_path(ci_dir, "pixel9")
+    real_read_status = interop_mod._read_lease_file_status
+    real_same_spelling = interop_mod._is_same_directory_entry_spelling
+    real_barrier_info = interop_mod._get_held_cooling_barrier_info_locked
+
+    with interop_mod.acquire_simlock_cooling_barrier(
+        paths_ci,
+        ("Pixel9",),
+        op_id="op-r45-ci",
+        lease_ids={"Pixel9": ci_guard.lease_id},
+    ):
+        # Simulate a releasing process persisting the override intent for Pixel9 / guard L
+        # and crashing BEFORE unlinking Pixel9.json!
+        with interop_mod._simlock_dir_lock(ci_dir, timeout_seconds=5.0):
+            prepared = interop_mod._prepare_forced_barrier_override_intents_locked(
+                ci_dir, "Pixel9", ("Pixel9",), {ci_guard.lease_id}
+            )
+        assert len(prepared) == 1
+        assert pixel_upper.exists()
+        assert interop_mod._pending_barrier_override_path(ci_dir, ci_guard.lease_id).exists()
+
+        # Simulate a case-insensitive volume where `pixel9.json` and `.inflight-cool-pixel9.lock`
+        # alias `Pixel9.json` and `.inflight-cool-Pixel9.lock`.
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                interop_mod,
+                "_read_lease_file_status",
+                lambda p, now: (
+                    real_read_status(pixel_upper, now)
+                    if p == pixel_lower
+                    else real_read_status(p, now)
+                ),
+            )
+            mp.setattr(
+                interop_mod,
+                "_get_held_cooling_barrier_info_locked",
+                lambda ld, key, *, include_broken=False: real_barrier_info(
+                    ld,
+                    "Pixel9" if key == "pixel9" else key,
+                    include_broken=include_broken,
+                ),
+            )
+            mp.setattr(
+                interop_mod,
+                "_is_same_directory_entry_spelling",
+                lambda a, b: (
+                    True
+                    if {a, b} in ({pixel_upper, pixel_lower}, {barrier_upper, barrier_lower})
+                    else real_same_spelling(a, b)
+                ),
+            )
+            # (1a) Resource-wide retry for `pixel9` MUST NOT override barrier while Pixel9.json
+            #      still holds guard L!
+            res_wide = release_simlock_lease(paths_ci, "pixel9", force=True, prefer_builtin=True)
+            assert res_wide["released"] is False
+            assert interop_mod.is_simlock_cooling_barrier_held(paths_ci, "Pixel9") is True
+            assert interop_mod._pending_barrier_override_path(ci_dir, ci_guard.lease_id).exists()
+            assert pixel_upper.exists()
+
+            # (1b) Exact-ID retry for `pixel9` with guard L MUST ALSO keep the barrier held!
+            res_exact = release_simlock_lease(
+                paths_ci, "pixel9", lease_id=ci_guard.lease_id, force=True, prefer_builtin=True
+            )
+            assert res_exact["released"] is False
+            assert interop_mod.is_simlock_cooling_barrier_held(paths_ci, "Pixel9") is True
+
+            # (1c) Even after guard L expires on the clock, Pixel9.json still exists on disk so
+            #      the barrier MUST remain in force until L is actually retired!
+            clock[0] = clock[0] + timedelta(seconds=600)
+            res_exp = release_simlock_lease(paths_ci, "pixel9", force=True, prefer_builtin=True)
+            assert res_exp["released"] is False
+            assert interop_mod.is_simlock_cooling_barrier_held(paths_ci, "Pixel9") is True
+
+            # (1d) EIO reading Pixel9.json during case-variant retry MUST fail closed!
+            with monkeypatch.context() as mp_eio:
+                mp_eio.setattr(
+                    interop_mod,
+                    "_read_lease_file_status",
+                    lambda p, now: (
+                        ("io_error", None, "simulated pixel9 EIO")
+                        if p == pixel_upper
+                        else (
+                            real_read_status(pixel_upper, now)
+                            if p == pixel_lower
+                            else real_read_status(p, now)
+                        )
+                    ),
+                )
+                with pytest.raises(FabricError, match="simulated pixel9 EIO"):
+                    release_simlock_lease(paths_ci, "pixel9", force=True, prefer_builtin=True)
+                assert interop_mod.is_simlock_cooling_barrier_held(paths_ci, "Pixel9") is True
+
+            # (1e) Once Pixel9.json IS unlinked (guard L retired), retrying `pixel9` succeeds!
+            pixel_upper.unlink()
+            res_retired = release_simlock_lease(paths_ci, "pixel9", force=True, prefer_builtin=True)
+            assert res_retired["released"] is True
+            assert res_retired["lease_id"] == ci_guard.lease_id
+            assert res_retired.get("cooling_barrier_overridden") is True
+            assert interop_mod.is_simlock_cooling_barrier_held(paths_ci, "Pixel9") is False
+
+    # Reset clock for parts 2 & 3.
+    clock[0] = datetime(2026, 6, 2, 12, 0, 0, tzinfo=UTC)
+    res_serial = "emulator-5596"
+    real_strict = interop_mod._fsync_dir_strict
+
+    def _setup_retired_guard_a_with_external_z(
+        base_dir: Path,
+        *,
+        z_active: bool,
+    ) -> tuple[SimboxPaths, Path]:
+        p = SimboxPaths(home=base_dir)
+        ld = p.home / "interop" / "leases"
+        ld.mkdir(parents=True, exist_ok=True)
+        (ld / "legacy-builtin-a.json").write_text(
+            json.dumps(
+                {
+                    "lease_id": "lease-builtina000045",
+                    "resource": res_serial,
+                    "owner": "alice",
+                    "acquired_at": now_iso,
+                    "expires_at": exp_iso,
+                    "ttl_seconds": 300,
+                    "backend_mode": "builtin",
+                    "active": True,
+                    "expired": False,
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.chmod(ld / "legacy-builtin-a.json", 0o600)
+        (ld / f"{res_serial}.json").write_text(
+            json.dumps(
+                {
+                    "lease_id": "lease-externalz00045",
+                    "resource": res_serial,
+                    "owner": "ext-owner",
+                    "acquired_at": now_iso if z_active else past_iso,
+                    "expires_at": exp_iso if z_active else past_iso,
+                    "ttl_seconds": 300 if z_active else 60,
+                    "backend_mode": "external",
+                    "active": z_active,
+                    "expired": not z_active,
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.chmod(ld / f"{res_serial}.json", 0o600)
+        return p, ld
+
+    # 2. CR R45 #2: `prefer_builtin=True` local cleanup of expired external record Z after
+    #    resuming guard A's override MUST include `cooling_barrier_overridden=True` while
+    #    preserving Z's lease_id and backend_mode="external".
+    paths_p2, dir_p2 = _setup_retired_guard_a_with_external_z(
+        tmp_path / "r45-builtin-expired-ext", z_active=False
+    )
+    with interop_mod.acquire_simlock_cooling_barrier(
+        paths_p2,
+        (res_serial,),
+        op_id="op-r45-p2",
+        lease_ids={res_serial: "lease-builtina000045"},
+    ):
+
+        def _fail_sync_p2(directory: Path) -> None:
+            if not (dir_p2 / "legacy-builtin-a.json").exists():
+                raise OSError(errno.EIO, "sync eio p2")
+            real_strict(directory)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(interop_mod, "_fsync_dir_strict", _fail_sync_p2)
+            with pytest.raises(OSError, match="sync eio p2"):
+                release_simlock_lease(paths_p2, res_serial, force=True, prefer_builtin=True)
+        assert not (dir_p2 / "legacy-builtin-a.json").exists()
+        assert (dir_p2 / f"{res_serial}.json").exists()
+
+        res_p2 = release_simlock_lease(paths_p2, res_serial, force=True, prefer_builtin=True)
+        assert res_p2["ok"] is True
+        assert res_p2["released"] is True
+        assert res_p2["lease_id"] == "lease-externalz00045"
+        assert res_p2["backend_mode"] == "external"
+        assert res_p2.get("cooling_barrier_overridden") is True
+        assert not (dir_p2 / f"{res_serial}.json").exists()
+        assert interop_mod.is_simlock_cooling_barrier_held(paths_p2, res_serial) is False
+
+    # 3. CR R45 #3: When a resource-wide retry resumes guard A's override and external release of
+    #    Z then fails, the error MUST distinguish BOTH outcomes (override completed + Z failed)!
+    # (3a) External CLI exits nonzero.
+    paths_p3a, dir_p3a = _setup_retired_guard_a_with_external_z(
+        tmp_path / "r45-ext-exit1", z_active=False
+    )
+    with interop_mod.acquire_simlock_cooling_barrier(
+        paths_p3a,
+        (res_serial,),
+        op_id="op-r45-p3a",
+        lease_ids={res_serial: "lease-builtina000045"},
+    ):
+
+        def _fail_sync_p3a(directory: Path) -> None:
+            if not (dir_p3a / "legacy-builtin-a.json").exists():
+                raise OSError(errno.EIO, "sync eio p3a")
+            real_strict(directory)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(interop_mod, "_fsync_dir_strict", _fail_sync_p3a)
+            with pytest.raises(OSError, match="sync eio p3a"):
+                release_simlock_lease(paths_p3a, res_serial, force=True, prefer_builtin=False)
+
+        seen_p3a: list[list[str]] = []
+
+        def _fail_cli_exit1(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            seen_p3a.append(list(argv))
+            return subprocess.CompletedProcess(
+                list(argv), 1, stdout="", stderr="external daemon refused"
+            )
+
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                interop_mod.shutil,
+                "which",
+                lambda name: "/fake/simlock" if name == "simlock" else None,
+            )
+            mp.setattr(
+                interop_mod,
+                "_probe_external_simlock_cli",
+                lambda binary, **_kw: interop_mod._ExternalSimlockProbe(
+                    supported=True,
+                    adapter="callstack-simlock",
+                    binary_path=str(binary),
+                ),
+            )
+            mp.setattr(interop_mod, "run_argv", _fail_cli_exit1)
+            with pytest.raises(FabricError) as exc_p3a:
+                release_simlock_lease(paths_p3a, res_serial, force=True, prefer_builtin=False)
+        msg_p3a = str(exc_p3a.value)
+        assert seen_p3a == [["/fake/simlock", "release", "lease-externalz00045"]]
+        assert "Cooling barrier override completed" in msg_p3a
+        assert "lease-builtina000045" in msg_p3a
+        assert "lease-externalz00045" in msg_p3a
+        assert "exit 1" in msg_p3a
+        assert "external daemon refused" in msg_p3a
+        assert interop_mod.is_simlock_cooling_barrier_held(paths_p3a, res_serial) is False
+
+    # (3b) External CLI `run_argv` raises FabricError (e.g. spawn/timeout error).
+    paths_p3b, dir_p3b = _setup_retired_guard_a_with_external_z(
+        tmp_path / "r45-ext-run-err", z_active=False
+    )
+    with interop_mod.acquire_simlock_cooling_barrier(
+        paths_p3b,
+        (res_serial,),
+        op_id="op-r45-p3b",
+        lease_ids={res_serial: "lease-builtina000045"},
+    ):
+
+        def _fail_sync_p3b(directory: Path) -> None:
+            if not (dir_p3b / "legacy-builtin-a.json").exists():
+                raise OSError(errno.EIO, "sync eio p3b")
+            real_strict(directory)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(interop_mod, "_fsync_dir_strict", _fail_sync_p3b)
+            with pytest.raises(OSError, match="sync eio p3b"):
+                release_simlock_lease(paths_p3b, res_serial, force=True, prefer_builtin=False)
+
+        def _raise_cli_timeout(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            raise FabricError(f"command timed out: {argv[0]}", hint="Retry with a larger timeout.")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                interop_mod.shutil,
+                "which",
+                lambda name: "/fake/simlock" if name == "simlock" else None,
+            )
+            mp.setattr(
+                interop_mod,
+                "_probe_external_simlock_cli",
+                lambda binary, **_kw: interop_mod._ExternalSimlockProbe(
+                    supported=True,
+                    adapter="callstack-simlock",
+                    binary_path=str(binary),
+                ),
+            )
+            mp.setattr(interop_mod, "run_argv", _raise_cli_timeout)
+            with pytest.raises(FabricError) as exc_p3b:
+                release_simlock_lease(paths_p3b, res_serial, force=True, prefer_builtin=False)
+        msg_p3b = str(exc_p3b.value)
+        assert "Cooling barrier override completed" in msg_p3b
+        assert "lease-builtina000045" in msg_p3b
+        assert "lease-externalz00045" in msg_p3b
+        assert "command timed out" in msg_p3b
+        assert interop_mod.is_simlock_cooling_barrier_held(paths_p3b, res_serial) is False
+
+    # (3c) External CLI unavailable on PATH while remaining external record Z is active.
+    paths_p3c, dir_p3c = _setup_retired_guard_a_with_external_z(
+        tmp_path / "r45-ext-missing-cli", z_active=False
+    )
+    with interop_mod.acquire_simlock_cooling_barrier(
+        paths_p3c,
+        (res_serial,),
+        op_id="op-r45-p3c",
+        lease_ids={res_serial: "lease-builtina000045"},
+    ):
+
+        def _fail_sync_p3c(directory: Path) -> None:
+            if not (dir_p3c / "legacy-builtin-a.json").exists():
+                raise OSError(errno.EIO, "sync eio p3c")
+            real_strict(directory)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(interop_mod, "_fsync_dir_strict", _fail_sync_p3c)
+            with pytest.raises(OSError, match="sync eio p3c"):
+                release_simlock_lease(paths_p3c, res_serial, force=True, prefer_builtin=False)
+        # Mark remaining external Z as active while external CLI is absent from PATH.
+        (dir_p3c / f"{res_serial}.json").write_text(
+            json.dumps(
+                {
+                    "lease_id": "lease-externalz00045",
+                    "resource": res_serial,
+                    "owner": "ext-owner",
+                    "acquired_at": now_iso,
+                    "expires_at": exp_iso,
+                    "ttl_seconds": 300,
+                    "backend_mode": "external",
+                    "active": True,
+                    "expired": False,
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.chmod(dir_p3c / f"{res_serial}.json", 0o600)
+        with monkeypatch.context() as mp:
+            mp.setattr(interop_mod.shutil, "which", lambda _name: None)
+            with pytest.raises(FabricError) as exc_p3c:
+                release_simlock_lease(paths_p3c, res_serial, force=True, prefer_builtin=False)
+        msg_p3c = str(exc_p3c.value)
+        assert "Cooling barrier override completed" in msg_p3c
+        assert "lease-builtina000045" in msg_p3c
+        assert "cannot release active external simlock lease" in msg_p3c
+        assert "lease-externalz00045" in msg_p3c
+        assert interop_mod.is_simlock_cooling_barrier_held(paths_p3c, res_serial) is False
