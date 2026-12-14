@@ -5605,7 +5605,7 @@ def test_simlock_round36_hardlink_retirement_strict_dirsync_and_release_order(
     fb_unrel.write_text('{"lease_id":"lease-other"}', encoding="utf-8")
     os.chmod(fb_unrel, 0o600)
     try:
-        # Failed retirement (dir-sync EIO) -> barrier remains held!
+        # Failed intent persistence (dir-sync EIO before retirement) -> guard & barrier preserved!
         with monkeypatch.context() as mp:
             mp.setattr(
                 interop_mod,
@@ -5619,8 +5619,41 @@ def test_simlock_round36_hardlink_retirement_strict_dirsync_and_release_order(
             mp.setattr(
                 interop_mod,
                 "_fsync_dir_strict",
-                lambda d: (_ for _ in ()).throw(OSError(errno.EIO, "fb sync eio")),
+                lambda d: (_ for _ in ()).throw(OSError(errno.EIO, "fb intent sync eio")),
             )
+            with pytest.raises(
+                FabricError, match=r"Failed to persist cooling barrier override intent.*preserved"
+            ):
+                release_simlock_lease(
+                    paths_fb,
+                    fb_uuid,
+                    lease_id=fb_g2.lease_id,
+                    owner="simbox-cool-fb2",
+                    force=True,
+                    prefer_builtin=True,
+                )
+        assert interop_mod.is_simlock_cooling_barrier_held(paths_fb, fb_uuid) is True
+        # Failed tombstone retirement (dir-sync EIO after intent persisted) -> barrier remains held!
+        real_strict_fb2 = interop_mod._fsync_dir_strict
+        fb2_sync_calls = [0]
+
+        def _fail_tombstone_sync_fb2(directory: Path) -> None:
+            fb2_sync_calls[0] += 1
+            if fb2_sync_calls[0] >= 2:
+                raise OSError(errno.EIO, "fb sync eio")
+            real_strict_fb2(directory)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                interop_mod,
+                "read_bounded_regular_bytes",
+                lambda p, m: (
+                    (_ for _ in ()).throw(OSError(errno.EIO, "fb unrel eio"))
+                    if p == fb_unrel
+                    else real_read_bytes(p, m)
+                ),
+            )
+            mp.setattr(interop_mod, "_fsync_dir_strict", _fail_tombstone_sync_fb2)
             with pytest.raises(FabricError, match="Indeterminate fallback release"):
                 release_simlock_lease(
                     paths_fb,
@@ -5886,11 +5919,11 @@ def test_simlock_round36_hardlink_retirement_strict_dirsync_and_release_order(
     )
     try:
         real_strict = interop_mod._fsync_dir_strict
-        fail_after_first = [0]
+        fail_started = [False]
 
         def _fail_marker_dir_sync(directory: Path) -> None:
-            fail_after_first[0] += 1
-            if fail_after_first[0] >= 2:
+            if fail_started[0] or ov3_marker.exists():
+                fail_started[0] = True
                 raise OSError(errno.EIO, "persistent marker dir sync eio")
             real_strict(directory)
 
@@ -5972,20 +6005,20 @@ def test_simlock_round40_nonblocking_override_retry_metadata_and_renewal_rollbac
     if hasattr(os, "mkfifo"):
         marker = interop_mod._cooling_barrier_broken_path(fifo_dir, "lease-fifo-1")
         os.mkfifo(marker)
+        src_dir = str(Path(interop_mod.__file__).parents[2])
         child_script = (
             "from pathlib import Path\n"
             "import sys\n"
+            "sys.path.insert(0, sys.argv[1])\n"
             "from simbox.fabric import interop\n"
             "try:\n"
-            "    interop._write_cooling_barrier_broken_locked(Path(sys.argv[1]), 'lease-fifo-1')\n"
+            "    interop._write_cooling_barrier_broken_locked(Path(sys.argv[2]), 'lease-fifo-1')\n"
             "except OSError:\n"
             "    sys.exit(0)\n"
             "sys.exit(1)\n"
         )
-        env = dict(os.environ, PYTHONPATH=str(Path(interop_mod.__file__).parents[2]))
         proc = subprocess.run(
-            [sys.executable, "-c", child_script, str(fifo_dir)],
-            env=env,
+            [sys.executable, "-I", "-c", child_script, src_dir, str(fifo_dir)],
             timeout=3,
             check=False,
         )
@@ -6275,3 +6308,267 @@ def test_simlock_round40_nonblocking_override_retry_metadata_and_renewal_rollbac
                 expected_lease_id=orig_indet.lease_id,
                 prefer_builtin=True,
             )
+
+
+def test_simlock_round41_intent_prepersist_hint_unsynced_marker_and_payload_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify CR R41 fixes: retry hint selection, pre-removal intent, unsynced marker, size cap."""
+    import errno
+
+    import simbox.fabric.interop as interop_mod
+
+    # 1. CR R41 #1: Resource-wide forced release retiring lease-a and lease-z while the held
+    #    barrier belongs to lease-z MUST recommend retrying lease-z (not lease-a).
+    paths_hint = SimboxPaths(home=tmp_path / "r41-hint")
+    res_serial = "emulator-5556"
+    leases_hint = paths_hint.home / "interop" / "leases"
+    leases_hint.mkdir(parents=True, exist_ok=True)
+    now_iso = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    exp_iso = (datetime.now(UTC) + timedelta(seconds=300)).isoformat().replace("+00:00", "Z")
+    for fname, lid in (
+        ("legacy-a.json", "lease-aaaaaaaaaaaa0001"),
+        ("emulator-5556.json", "lease-zzzzzzzzzzzz0002"),
+    ):
+        (leases_hint / fname).write_text(
+            json.dumps(
+                {
+                    "lease_id": lid,
+                    "resource": res_serial,
+                    "owner": "alice",
+                    "acquired_at": now_iso,
+                    "expires_at": exp_iso,
+                    "ttl_seconds": 300,
+                    "backend_mode": "builtin",
+                    "active": True,
+                    "expired": False,
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.chmod(leases_hint / fname, 0o600)
+    with interop_mod.acquire_simlock_cooling_barrier(
+        paths_hint,
+        (res_serial,),
+        op_id="op-r41-hint",
+        lease_ids={res_serial: "lease-zzzzzzzzzzzz0002"},
+    ):
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                interop_mod,
+                "_write_cooling_barrier_broken_locked",
+                lambda d, lid: (_ for _ in ()).throw(OSError(errno.EIO, "marker eio")),
+            )
+            with pytest.raises(FabricError) as hint_exc:
+                release_simlock_lease(paths_hint, res_serial, force=True, prefer_builtin=True)
+        assert "--lease-id lease-zzzzzzzzzzzz0002 --force" in (hint_exc.value.hint or "")
+        assert "lease-aaaaaaaaaaaa0001" not in (hint_exc.value.hint or "")
+        retried_z = release_simlock_lease(
+            paths_hint,
+            res_serial,
+            lease_id="lease-zzzzzzzzzzzz0002",
+            force=True,
+            prefer_builtin=True,
+        )
+        assert retried_z["released"] is True and retried_z.get("cooling_barrier_overridden") is True
+
+    # 2. CR R41 #2: Persist override intent BEFORE removing the guard:
+    #    (2a) Intent persistence failure preserves the guard lease and barrier.
+    #    (2b) Read-only storage RIGHT AFTER guard removal still lets a fresh process (cleared
+    #         in-memory state) finish the override from the pre-persisted intent file!
+    res_uuid = "88888888-aaaa-4bbb-8ccc-888888888888"
+    paths_pre = SimboxPaths(home=tmp_path / "r41-prepersist")
+    g_pre = acquire_simlock_lease(
+        paths_pre, res_uuid, owner="alice", ttl_seconds=300, prefer_builtin=True
+    )
+    with interop_mod.acquire_simlock_cooling_barrier(
+        paths_pre,
+        (res_uuid,),
+        op_id="op-r41-pre",
+        lease_ids={res_uuid: g_pre.lease_id},
+        expected_owner="alice",
+    ):
+        real_atomic = interop_mod.atomic_write_json
+
+        def _fail_intent_write(path: Path, payload: Any, *, mode: int = 0o600) -> None:
+            if ".cool-barrier-retry-" in path.name:
+                raise OSError(errno.EROFS, "read-only before guard removal")
+            real_atomic(path, payload, mode=mode)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(interop_mod, "atomic_write_json", _fail_intent_write)
+            with pytest.raises(
+                FabricError, match=r"Failed to persist cooling barrier override intent.*preserved"
+            ):
+                release_simlock_lease(
+                    paths_pre,
+                    res_uuid,
+                    lease_id=g_pre.lease_id,
+                    owner="alice",
+                    force=True,
+                    prefer_builtin=True,
+                )
+        # Guard lease MUST remain active and barrier held!
+        assert [le.lease_id for le in list_simlock_leases(paths_pre)] == [g_pre.lease_id]
+        assert interop_mod.is_simlock_cooling_barrier_held(paths_pre, res_uuid) is True
+
+        # Now allow intent persist + guard removal, then simulate storage turning read-only!
+        real_os_open = os.open
+
+        def _fail_all_post_removal_writes(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+            if ".cool-barrier-broken-" in str(path):
+                raise OSError(errno.EROFS, "read-only after guard removal")
+            return real_os_open(path, flags, *args, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "open", _fail_all_post_removal_writes)
+            with pytest.raises(FabricError, match="failed to override active cooling barrier"):
+                release_simlock_lease(
+                    paths_pre,
+                    res_uuid,
+                    lease_id=g_pre.lease_id,
+                    owner="alice",
+                    force=True,
+                    prefer_builtin=True,
+                )
+        # Simulate brand-new CLI process (no in-memory retry cache)!
+        with interop_mod._PENDING_BARRIER_OVERRIDES_LOCK:
+            interop_mod._PENDING_BARRIER_OVERRIDES.clear()
+        assert list_simlock_leases(paths_pre) == ()
+        assert interop_mod.is_simlock_cooling_barrier_held(paths_pre, res_uuid) is True
+        done_pre = release_simlock_lease(
+            paths_pre,
+            res_uuid,
+            lease_id=g_pre.lease_id,
+            owner="alice",
+            force=True,
+            prefer_builtin=True,
+        )
+        assert done_pre["released"] is True and done_pre.get("cooling_barrier_overridden") is True
+        assert interop_mod.is_simlock_cooling_barrier_held(paths_pre, res_uuid) is False
+
+    # 3. CR R41 #3: When marker creation succeeds but sync AND rollback unlink both fail, the
+    #    unsynced marker remains visible; retry MUST NOT discard the retry intent, MUST keep
+    #    retrying durability if sync still fails, and MUST confirm durability once sync recovers!
+    paths_unsync = SimboxPaths(home=tmp_path / "r41-unsynced-marker")
+    g_un = acquire_simlock_lease(
+        paths_unsync, res_uuid, owner="alice", ttl_seconds=300, prefer_builtin=True
+    )
+    un_dir = paths_unsync.home / "interop" / "leases"
+    un_marker = interop_mod._cooling_barrier_broken_path(un_dir, g_un.lease_id)
+    un_retry_file = interop_mod._pending_barrier_override_path(un_dir, g_un.lease_id)
+    real_strict = interop_mod._fsync_dir_strict
+    real_unlink = Path.unlink
+
+    with interop_mod.acquire_simlock_cooling_barrier(
+        paths_unsync,
+        (res_uuid,),
+        op_id="op-r41-unsync",
+        lease_ids={res_uuid: g_un.lease_id},
+        expected_owner="alice",
+    ):
+
+        def _fail_sync_once_marker_exists(directory: Path) -> None:
+            if un_marker.exists():
+                raise OSError(errno.EIO, "dir sync eio with visible marker")
+            real_strict(directory)
+
+        def _fail_marker_unlink(self: Path, missing_ok: bool = False) -> None:
+            if self == un_marker:
+                raise OSError(errno.EIO, "rollback unlink eio")
+            real_unlink(self, missing_ok=missing_ok)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(interop_mod, "_fsync_dir_strict", _fail_sync_once_marker_exists)
+            mp.setattr(Path, "unlink", _fail_marker_unlink)
+            with pytest.raises(FabricError, match="indeterminate"):
+                release_simlock_lease(
+                    paths_unsync,
+                    res_uuid,
+                    lease_id=g_un.lease_id,
+                    owner="alice",
+                    force=True,
+                    prefer_builtin=True,
+                )
+        assert un_marker.exists()
+        assert un_retry_file.exists()
+        # Retry while sync STILL fails MUST keep the retry intent and raise indeterminate!
+        with interop_mod._PENDING_BARRIER_OVERRIDES_LOCK:
+            interop_mod._PENDING_BARRIER_OVERRIDES.clear()
+        with monkeypatch.context() as mp:
+            mp.setattr(interop_mod, "_fsync_dir_strict", _fail_sync_once_marker_exists)
+            with pytest.raises(FabricError, match="indeterminate"):
+                release_simlock_lease(
+                    paths_unsync,
+                    res_uuid,
+                    lease_id=g_un.lease_id,
+                    owner="alice",
+                    force=True,
+                    prefer_builtin=True,
+                )
+        assert un_retry_file.exists()
+        # Once sync recovers, retry confirms marker + dir durability and clears intent!
+        synced_dirs: list[Path] = []
+
+        def _spy_strict_sync(directory: Path) -> None:
+            synced_dirs.append(directory)
+            real_strict(directory)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(interop_mod, "_fsync_dir_strict", _spy_strict_sync)
+            confirmed = release_simlock_lease(
+                paths_unsync,
+                res_uuid,
+                lease_id=g_un.lease_id,
+                owner="alice",
+                force=True,
+                prefer_builtin=True,
+            )
+        assert confirmed["released"] is True and confirmed.get("cooling_barrier_overridden") is True
+        assert un_dir in synced_dirs
+        assert not un_retry_file.exists()
+
+    # 4. CR R41 #4: Reject oversized barrier metadata (> 4096 bytes) before writing while keeping
+    #    short and near-limit op_ids (plus their larger retry intent files) valid!
+    paths_sz = SimboxPaths(home=tmp_path / "r41-size")
+    with pytest.raises(FabricError, match="exceeds 4096 bytes"):
+        interop_mod.acquire_simlock_cooling_barrier(paths_sz, (res_uuid,), op_id="x" * 4096)
+    with pytest.raises(FabricError, match="exceeds 4096 bytes"):
+        interop_mod.acquire_simlock_cooling_barrier(paths_sz, (res_uuid,), op_id='"' * 2100)
+    # Near-limit op_id (barrier ~4061 bytes <= 4096; retry intent ~4148 bytes <= 8192) recovers!
+    g_near = acquire_simlock_lease(
+        paths_sz, res_uuid, owner="alice", ttl_seconds=300, prefer_builtin=True
+    )
+    with interop_mod.acquire_simlock_cooling_barrier(
+        paths_sz,
+        (res_uuid,),
+        op_id="x" * 3930,
+        lease_ids={res_uuid: g_near.lease_id},
+        expected_owner="alice",
+    ):
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                interop_mod,
+                "_write_cooling_barrier_broken_locked",
+                lambda d, lid: (_ for _ in ()).throw(OSError(errno.EIO, "marker eio")),
+            )
+            with pytest.raises(FabricError, match="failed to override active cooling barrier"):
+                release_simlock_lease(
+                    paths_sz,
+                    res_uuid,
+                    lease_id=g_near.lease_id,
+                    owner="alice",
+                    force=True,
+                    prefer_builtin=True,
+                )
+        with interop_mod._PENDING_BARRIER_OVERRIDES_LOCK:
+            interop_mod._PENDING_BARRIER_OVERRIDES.clear()
+        near_done = release_simlock_lease(
+            paths_sz,
+            res_uuid,
+            lease_id=g_near.lease_id,
+            owner="alice",
+            force=True,
+            prefer_builtin=True,
+        )
+        assert near_done["released"] is True and near_done.get("cooling_barrier_overridden") is True
