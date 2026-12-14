@@ -1793,3 +1793,83 @@ def test_freeze_metadata_write_failure_rollback(
         assert record.pids == tuple(pids) and record.device_uuid is None
         assert client.thaw_device("phone")["resumed_processes"] == 2
     assert not state_file.exists()
+
+
+@pytest.mark.parametrize(
+    ("doc", "expect_valid"),
+    [
+        (
+            {
+                "device": "phone",
+                "method": "sigstop",
+                "frozen_at": "2026-12-14T00:00:00Z",
+                "pids": [],
+                "device_uuid": "11111111-aaaa-4bbb-8ccc-111111111111",
+            },
+            False,
+        ),
+        (
+            {
+                "device": "phone",
+                "method": "sigstop",
+                "frozen_at": "2026-12-14T00:00:00Z",
+                "pids": [{"pid": 1, "starttime": 12}, {"pid": True, "starttime": 51}],
+                "device_uuid": "11111111-aaaa-4bbb-8ccc-111111111111",
+            },
+            False,
+        ),
+        (
+            {
+                "device": "phone",
+                "method": "cgroup_v2",
+                "frozen_at": "2026-12-14T00:00:00Z",
+                "cgroup_freeze_file": None,
+                "cgroup_dev": 10,
+                "cgroup_ino": 20,
+                "device_uuid": "11111111-aaaa-4bbb-8ccc-111111111111",
+            },
+            False,
+        ),
+        (
+            {
+                "device": "phone",
+                "method": "cgroup_v2",
+                "frozen_at": "2026-12-14T00:00:00Z",
+                "cgroup_freeze_file": "/sys/fs/cgroup/simbox/phone/cgroup.freeze",
+                "device_uuid": "11111111-aaaa-4bbb-8ccc-111111111111",
+            },
+            False,
+        ),
+        (
+            {
+                "device": "phone",
+                "method": "sigstop",
+                "frozen_at": "2026-12-14T00:00:00Z",
+                "pids": [{"pid": 42424, "starttime": 98765}],
+                "device_uuid": "11111111-aaaa-4bbb-8ccc-111111111111",
+            },
+            True,
+        ),
+        (
+            {
+                "device": "phone",
+                "method": "cgroup_v2",
+                "frozen_at": "2026-12-14T00:00:00Z",
+                "cgroup_freeze_file": "/sys/fs/cgroup/simbox/phone/cgroup.freeze",
+                "cgroup_dev": 10,
+                "cgroup_ino": 20,
+                "pids": [],
+                "device_uuid": "11111111-aaaa-4bbb-8ccc-111111111111",
+            },
+            True,
+        ),
+    ],
+)
+def test_frozen_device_record_rejects_missing_method_target(
+    doc: dict[str, Any], expect_valid: bool
+) -> None:
+    """CR R59 #1: FrozenDeviceRecord.from_dict() requires usable method-specific targets."""
+    from simbox.turbo import FrozenDeviceRecord
+
+    rec = FrozenDeviceRecord.from_dict(doc)
+    assert (rec is not None) is expect_valid

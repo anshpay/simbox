@@ -564,6 +564,11 @@ class FrozenDeviceRecord:
                     and 0 <= st <= _MAX_STARTTIME_TICKS
                 ):
                     parsed_pids.append((p, st))
+        if method == "sigstop":
+            if not parsed_pids:
+                return None
+        elif cg_file is None or cg_dev is None or cg_ino is None:
+            return None
         raw_uuid = doc.get("device_uuid")
         device_uuid: str | None = None
         if isinstance(raw_uuid, str) and _CANONICAL_UUID_RE.match(raw_uuid):

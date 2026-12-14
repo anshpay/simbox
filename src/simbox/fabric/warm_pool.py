@@ -1473,24 +1473,23 @@ def _resolve_release_manual_recovery(
     cool_dispatch_name: str,
 ) -> bool:
     """Return True only when release-driven x86sim cooling requires manual thaw recovery."""
-    if bool(cool_res.data.get("stale_release")):
-        return False
-    if bool(cool_res.data.get("manual_recovery_required")):
-        return True
     if (
-        cool_res.ok
+        bool(cool_res.data.get("stale_release"))
+        or cool_res.ok
         or cool_completed
         or backend is not BackendKind.LINUX_X86SIM
         or cool_res.data.get("selected_op") not in {"freeze", "turbo_freeze"}
     ):
         return False
+    if bool(cool_res.data.get("manual_recovery_required")):
+        return True
     prior_manual_recovery = bool(
         cool_target_slot is not None
         and cool_target_slot.last_error is not None
         and "manual recovery" in cool_target_slot.last_error.lower()
     )
     already_frozen_hit = "already recorded as frozen" in cool_res.detail.lower()
-    if not (prior_manual_recovery or already_frozen_hit or cool_res.transition == "name_mismatch"):
+    if not (prior_manual_recovery or already_frozen_hit):
         return False
     target_slot_uuids = (
         frozenset(u for a in cool_target_slot.all_aliases() if (u := _extract_uuid(a)) is not None)
@@ -1503,7 +1502,7 @@ def _resolve_release_manual_recovery(
         if isinstance(dispatch_target, str) and dispatch_target.strip()
         else cool_dispatch_name
     )
-    rec_exists, rec_valid, rec_uuid = _inspect_x86sim_freeze_file(
+    rec_exists, rec_valid, rec_uuid, _read_error = _inspect_x86sim_freeze_file(
         paths.native_freeze_dir / f"{check_name}.json"
     )
     return bool(
@@ -1769,8 +1768,17 @@ _MAX_X86SIM_FREEZE_RECORD_BYTES = 64 * 1024
 _MAX_X86SIM_FREEZE_DIR_SCAN = 256
 
 
-def _inspect_x86sim_freeze_file(freeze_path: Path) -> tuple[bool, bool, str | None]:
-    """Return ``(record_exists, record_valid, verified_device_uuid)`` for a freeze JSON file."""
+@dataclass(frozen=True)
+class _X86SimFreezeIndex:
+    """Single-pass snapshot of ``native_freeze_dir`` for O(N+M) reconciliation and probing."""
+
+    by_name: Mapping[str, tuple[bool, bool, str | None]]
+    verified_uuids: frozenset[str]
+    scan_incomplete: bool
+
+
+def _inspect_x86sim_freeze_file(freeze_path: Path) -> tuple[bool, bool, str | None, bool]:
+    """Return ``(exists, valid, verified_device_uuid, read_error)`` for a freeze JSON file."""
     open_flags = (
         os.O_RDONLY
         | getattr(os, "O_NOFOLLOW", 0)
@@ -1782,7 +1790,7 @@ def _inspect_x86sim_freeze_file(freeze_path: Path) -> tuple[bool, bool, str | No
         fd = os.open(freeze_path, open_flags)
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
-            return False, False, None
+            return False, False, None, False
         chunks: list[bytes] = []
         total = 0
         max_bytes = _MAX_X86SIM_FREEZE_RECORD_BYTES
@@ -1796,69 +1804,99 @@ def _inspect_x86sim_freeze_file(freeze_path: Path) -> tuple[bool, bool, str | No
         if exc.errno not in {errno.ENOENT, errno.ENOTDIR, getattr(errno, "ELOOP", -1)}:
             try:
                 if stat.S_ISREG(os.lstat(freeze_path).st_mode):
-                    return True, False, None
+                    return True, False, None, True
             except OSError:
                 pass
-        return False, False, None
+            return False, False, None, True
+        return False, False, None, False
     finally:
         if fd >= 0:
             with contextlib.suppress(OSError):
                 os.close(fd)
     if total > max_bytes:
-        return True, False, None
+        return True, False, None, False
     try:
         doc = strict_json_loads(b"".join(chunks).decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
-        return True, False, None
+        return True, False, None, False
     if not isinstance(doc, Mapping):
-        return True, False, None
+        return True, False, None, False
     rec = FrozenDeviceRecord.from_dict(doc)
     if rec is None:
-        return True, False, None
-    return True, True, rec.device_uuid
+        return True, False, None, False
+    return True, True, rec.device_uuid, False
 
 
 def _inspect_x86sim_freeze_record(paths: SimboxPaths, device_name: str) -> tuple[bool, str | None]:
     """Return ``(record_exists, verified_device_uuid)`` for an x86sim freeze metadata file."""
-    exists, _valid, rec_uuid = _inspect_x86sim_freeze_file(
+    exists, _valid, rec_uuid, _read_error = _inspect_x86sim_freeze_file(
         paths.native_freeze_dir / f"{device_name}.json"
     )
     return exists, rec_uuid
 
 
-def _has_verified_x86sim_freeze_record_for_uuid(
-    paths: SimboxPaths,
-    expected_uuid: str,
-    *,
-    skip_names: frozenset[str] = frozenset(),
-) -> bool:
-    """Return True if any valid freeze file in ``native_freeze_dir`` binds to ``expected_uuid``."""
+def _build_x86sim_freeze_index(paths: SimboxPaths) -> _X86SimFreezeIndex:
+    """Scan ``native_freeze_dir`` once, preserving exhaustive-miss vs incomplete-scan status."""
+    by_name: dict[str, tuple[bool, bool, str | None]] = {}
+    verified_uuids: set[str] = set()
+    scan_incomplete = False
     try:
         with os.scandir(paths.native_freeze_dir) as entries:
             scanned = 0
             for entry in entries:
-                if not entry.name.endswith(".json") or entry.is_symlink():
+                if not entry.name.endswith(".json"):
                     continue
-                if entry.name[:-5] in skip_names:
+                try:
+                    if entry.is_symlink():
+                        continue
+                except OSError:
+                    scan_incomplete = True
                     continue
                 scanned += 1
                 if scanned > _MAX_X86SIM_FREEZE_DIR_SCAN:
+                    scan_incomplete = True
                     break
-                exists, valid, rec_uuid = _inspect_x86sim_freeze_file(Path(entry.path))
-                if exists and valid and rec_uuid == expected_uuid:
-                    return True
-    except OSError:
-        return False
-    return False
+                exists, valid, rec_uuid, read_error = _inspect_x86sim_freeze_file(Path(entry.path))
+                if read_error:
+                    scan_incomplete = True
+                if exists:
+                    by_name[entry.name[:-5]] = (True, valid, rec_uuid)
+                    if valid and rec_uuid is not None:
+                        verified_uuids.add(rec_uuid)
+    except OSError as exc:
+        if exc.errno not in {errno.ENOENT, errno.ENOTDIR}:
+            scan_incomplete = True
+    return _X86SimFreezeIndex(
+        by_name=by_name,
+        verified_uuids=frozenset(verified_uuids),
+        scan_incomplete=scan_incomplete,
+    )
+
+
+def _lookup_x86sim_freeze_record(
+    paths: SimboxPaths,
+    device_name: str,
+    freeze_index: _X86SimFreezeIndex | None = None,
+) -> tuple[bool, str | None]:
+    """Look up ``(exists, rec_uuid)`` from a per-pass freeze index or directly from disk."""
+    if freeze_index is not None:
+        cached = freeze_index.by_name.get(device_name)
+        if cached is not None:
+            return cached[0], cached[2]
+        if not freeze_index.scan_incomplete:
+            return False, None
+    return _inspect_x86sim_freeze_record(paths, device_name)
 
 
 def _x86sim_freeze_record_matches(
     paths: SimboxPaths,
     device_name: str,
     expected_uuids: frozenset[str] = frozenset(),
+    *,
+    freeze_index: _X86SimFreezeIndex | None = None,
 ) -> tuple[bool, bool]:
     """Return ``(confirmed_frozen, unverified_record_present)`` for an x86sim freeze file."""
-    exists, rec_uuid = _inspect_x86sim_freeze_record(paths, device_name)
+    exists, rec_uuid = _lookup_x86sim_freeze_record(paths, device_name, freeze_index=freeze_index)
     if not exists:
         return False, False
     if not expected_uuids:
@@ -1876,6 +1914,8 @@ def _check_x86sim_freeze_records(
     paths: SimboxPaths,
     check_names: Iterable[str],
     expected_uuids: frozenset[str],
+    *,
+    freeze_index: _X86SimFreezeIndex | None = None,
 ) -> tuple[bool, bool]:
     """Check candidate freeze filenames and verified UUID records in ``native_freeze_dir``."""
     has_unverified = False
@@ -1884,15 +1924,20 @@ def _check_x86sim_freeze_records(
         if name in checked_names:
             continue
         checked_names.add(name)
-        confirmed, unverified = _x86sim_freeze_record_matches(paths, name, expected_uuids)
+        confirmed, unverified = _x86sim_freeze_record_matches(
+            paths, name, expected_uuids, freeze_index=freeze_index
+        )
         if confirmed:
             return True, False
         if unverified:
             has_unverified = True
-    if len(expected_uuids) == 1 and _has_verified_x86sim_freeze_record_for_uuid(
-        paths, next(iter(expected_uuids)), skip_names=frozenset(checked_names)
-    ):
-        return True, False
+    if len(expected_uuids) == 1:
+        expected_uuid = next(iter(expected_uuids))
+        idx = freeze_index if freeze_index is not None else _build_x86sim_freeze_index(paths)
+        if expected_uuid in idx.verified_uuids:
+            return True, False
+        if idx.scan_incomplete:
+            has_unverified = True
     return False, has_unverified
 
 
@@ -2004,6 +2049,8 @@ def _entry_live_state_with_freeze_info(
     backend: BackendKind,
     entry: Mapping[str, Any],
     check_names: Iterable[str],
+    *,
+    freeze_index: _X86SimFreezeIndex | None = None,
 ) -> tuple[str, bool]:
     is_frozen_entry = entry.get("frozen") is True
     raw_state = entry.get("state") or entry.get("status")
@@ -2013,7 +2060,9 @@ def _entry_live_state_with_freeze_info(
     if backend is BackendKind.LINUX_X86SIM and normalized not in {"cold", "frozen"}:
         entry_uuid = _extract_entry_identity(entry, backend=backend)[1]
         expected_uuids = frozenset({entry_uuid}) if entry_uuid is not None else frozenset()
-        confirmed, unverified = _check_x86sim_freeze_records(paths, check_names, expected_uuids)
+        confirmed, unverified = _check_x86sim_freeze_records(
+            paths, check_names, expected_uuids, freeze_index=freeze_index
+        )
         if confirmed:
             return "frozen", False
         if unverified:
@@ -2030,6 +2079,7 @@ def _evaluate_all_stored_uuid_candidates(
     non_uuid_search_terms: Sequence[str],
     parsed_entries: Sequence[tuple[Mapping[str, Any], str | None, str | None, tuple[str, ...]]],
     has_stable_cool_identity: bool,
+    freeze_index: _X86SimFreezeIndex | None = None,
 ) -> tuple[bool, bool]:
     """Return ``(all_stored_uuids_cooled, any_unverified_freeze)`` across every stored UUID."""
     uuid_to_entries: dict[
@@ -2056,7 +2106,7 @@ def _evaluate_all_stored_uuid_candidates(
                     entry_ids_c.append(cand_uuid)
                     entry_ids_c.extend(non_uuid_search_terms)
                 st_c, unv_c = _entry_live_state_with_freeze_info(
-                    paths, backend, entry_c, entry_ids_c
+                    paths, backend, entry_c, entry_ids_c, freeze_index=freeze_index
                 )
                 if unv_c:
                     any_unverified = True
@@ -2069,7 +2119,7 @@ def _evaluate_all_stored_uuid_candidates(
                 *non_uuid_search_terms,
             ]
             _confirmed, unv_absent = _check_x86sim_freeze_records(
-                paths, absent_names, frozenset({cand_uuid})
+                paths, absent_names, frozenset({cand_uuid}), freeze_index=freeze_index
             )
             if unv_absent:
                 any_unverified = True
@@ -2136,6 +2186,7 @@ def _probe_live_device(
     entries: Sequence[Mapping[str, Any]] | None = None,
     match_aliases: Iterable[str] = (),
     evaluate_all_stored_uuids: bool = False,
+    freeze_index: _X86SimFreezeIndex | None = None,
 ) -> _LiveDeviceProbe:
     """Probe live driver inventory with disambiguated display-name and Android-serial handling."""
     direct_uuid = _extract_uuid(device_name) if backend is not BackendKind.ANDROID else None
@@ -2195,6 +2246,12 @@ def _probe_live_device(
                 probe_error=sanitize_detail(str(exc)) or type(exc).__name__,
             )
 
+    x86_freeze_index = (
+        freeze_index
+        if freeze_index is not None
+        else (_build_x86sim_freeze_index(paths) if backend is BackendKind.LINUX_X86SIM else None)
+    )
+
     if raw_entries is None:
         primary_expected_uuids = (
             frozenset({direct_uuid})
@@ -2206,6 +2263,7 @@ def _probe_live_device(
                 paths,
                 (device_name, *non_uuid_search_terms),
                 primary_expected_uuids,
+                freeze_index=x86_freeze_index,
             )
             if backend is BackendKind.LINUX_X86SIM
             else (False, False)
@@ -2332,6 +2390,7 @@ def _probe_live_device(
                 non_uuid_search_terms=non_uuid_search_terms,
                 parsed_entries=parsed_entries,
                 has_stable_cool_identity=has_stable_cool_identity,
+                freeze_index=x86_freeze_index,
             )
         )
 
@@ -2357,7 +2416,12 @@ def _probe_live_device(
                 absent_primary_names.extend(raw_search_uuids)
             absent_primary_names.extend(non_uuid_search_terms)
             confirmed_frozen, primary_unverified_freeze = (
-                _check_x86sim_freeze_records(paths, absent_primary_names, primary_expected_uuids)
+                _check_x86sim_freeze_records(
+                    paths,
+                    absent_primary_names,
+                    primary_expected_uuids,
+                    freeze_index=x86_freeze_index,
+                )
                 if backend is BackendKind.LINUX_X86SIM
                 else (False, False)
             )
@@ -2473,7 +2537,7 @@ def _probe_live_device(
             else guard_aliases
         )
         live_state, primary_unverified_freeze = _entry_live_state_with_freeze_info(
-            paths, backend, entry, freeze_check_names
+            paths, backend, entry, freeze_check_names, freeze_index=x86_freeze_index
         )
         unverified_freeze = primary_unverified_freeze or any_candidate_unverified_freeze
         return _LiveDeviceProbe(
@@ -2492,7 +2556,7 @@ def _probe_live_device(
                 not unverified_freeze
                 and (
                     all_stored_uuids_cooled
-                    if all_stored_uuids_cooled is not None
+                    if all_stored_uuids_cooled is not None and live_state in _COOLED_STATES
                     else (
                         not android_row_ambiguous
                         and has_complete_cool_coverage
@@ -2525,6 +2589,7 @@ def _probe_live_device(
             (*entry_ids, *non_uuid_search_terms)
             if backend is BackendKind.LINUX_X86SIM
             else entry_ids,
+            freeze_index=x86_freeze_index,
         )
         if unv_m:
             ambig_unverified_freeze = True
@@ -2532,7 +2597,11 @@ def _probe_live_device(
 
     all_cooled = not ambig_unverified_freeze and (
         all_stored_uuids_cooled
-        if all_stored_uuids_cooled is not None
+        if (
+            all_stored_uuids_cooled is not None
+            and bool(observed_states)
+            and all(st in _COOLED_STATES for st in observed_states)
+        )
         else (
             has_complete_cool_coverage
             and not any_row_marked_ambiguous
@@ -7925,6 +7994,8 @@ def _cool_pool_device_impl(
             "selected_op": selected_op,
             "dispatch_device": dispatch_device_name,
         }
+        # Only pool-owned unconfirmed-freeze handling may set manual_recovery_required.
+        out_data.pop("manual_recovery_required", None)
 
         with warm_pool_lock(clean_paths):
             if heartbeat is not None:
@@ -9003,6 +9074,12 @@ def reconcile_warm_pool(
                 continue
             live_entries_by_backend[bk] = entries
 
+        x86sim_freeze_index = (
+            _build_x86sim_freeze_index(clean_paths)
+            if BackendKind.LINUX_X86SIM in live_entries_by_backend
+            else None
+        )
+
         # Phase 3: Re-acquire lock and commit ONLY unchanged slots with no live pending_op owner.
         gen_conflicted_keys: set[tuple[BackendKind, str]] = set()
         with warm_pool_lock(clean_paths):
@@ -9047,6 +9124,9 @@ def reconcile_warm_pool(
                     entries=entries,
                     match_aliases=slot.all_aliases(),
                     evaluate_all_stored_uuids=True,
+                    freeze_index=(
+                        x86sim_freeze_index if slot.backend is BackendKind.LINUX_X86SIM else None
+                    ),
                 )
                 live_state = probe.live_state
 
