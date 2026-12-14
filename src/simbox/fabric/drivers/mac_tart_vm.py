@@ -54,10 +54,10 @@ import math
 import os
 import re
 import secrets
-import shlex
 import shutil
 import signal
 import stat
+import struct
 import subprocess
 import sys
 import threading
@@ -352,20 +352,143 @@ def _is_pid_alive(pid: int) -> bool:
 
 
 _MAX_PROC_FP_STR_BYTES = 1024
+_MAX_PROC_FP_ARGV_LEN = 64
 _MAX_PROC_STAT_BYTES = 8192
+_MAX_DARWIN_PROCARGS2_BYTES = 1024 * 1024
+_CTL_KERN = 1
+_KERN_PROCARGS2 = 49
+
+
+def _is_valid_fp_argv(value: object) -> TypeGuard[list[str]]:
+    """Return True iff ``value`` is a bounded list of safe non-empty argument strings."""
+    if not isinstance(value, list) or not (1 <= len(value) <= _MAX_PROC_FP_ARGV_LEN):
+        return False
+    return all(
+        isinstance(arg, str)
+        and 0 < len(arg) <= _MAX_PROC_FP_STR_BYTES
+        and not has_control_chars(arg)
+        and not has_surrogates(arg)
+        for arg in value
+    )
+
+
+def _sanitize_probed_argv(raw_argv: Sequence[str]) -> list[str]:
+    """Return ``list(raw_argv)`` if valid and bounded, else ``[]`` for safe mismatching."""
+    if not (1 <= len(raw_argv) <= _MAX_PROC_FP_ARGV_LEN):
+        return []
+    cleaned: list[str] = []
+    for arg in raw_argv:
+        if (
+            not isinstance(arg, str)
+            or not (0 < len(arg) <= _MAX_PROC_FP_STR_BYTES)
+            or has_control_chars(arg)
+            or has_surrogates(arg)
+        ):
+            return []
+        cleaned.append(arg)
+    return cleaned
+
+
+def _parse_darwin_procargs2_buffer(buf: bytes) -> list[str] | None:
+    """Parse an XNU ``KERN_PROCARGS2`` buffer into exact NUL-separated ``argv`` strings.
+
+    Layout (``bsd/kern/kern_sysctl.c``):
+      1. Native-endian 4-byte signed ``int32`` ``argc`` (require ``1 <= argc <= 1024``).
+      2. NUL-terminated ``exec_path``, followed by one or more NUL padding bytes.
+      3. ``argc`` consecutive NUL-terminated ``argv[0]..argv[argc - 1]`` strings.
+    Returns ``None`` on truncated or malformed buffers.
+    """
+    n = len(buf)
+    if n < 4:
+        return None
+    argc = int(struct.unpack_from("=i", buf, 0)[0])
+    if argc < 1 or argc > 1024:
+        return None
+    exec_end = buf.find(b"\x00", 4)
+    if exec_end <= 4:
+        return None
+    pos = exec_end
+    while pos < n and buf[pos] == 0:
+        pos += 1
+    argv: list[str] = []
+    for _ in range(argc):
+        if pos >= n:
+            return None
+        nul = buf.find(b"\x00", pos)
+        if nul < 0:
+            return None
+        argv.append(buf[pos:nul].decode("utf-8", errors="replace"))
+        pos = nul + 1
+    return argv
+
+
+def _read_darwin_procargs2(
+    pid: int,
+) -> tuple[Literal["alive", "dead", "error"], list[str] | None]:
+    """Read exact NUL-separated ``argv`` for ``pid`` via XNU ``sysctl(KERN_PROCARGS2)``."""
+    import ctypes
+
+    try:
+        libsystem = ctypes.CDLL("libSystem.B.dylib", use_errno=True)
+        sysctl_fn = libsystem.sysctl
+    except (OSError, AttributeError):
+        return ("dead", None) if not _is_pid_alive(pid) else ("error", None)
+
+    sysctl_fn.argtypes = [
+        ctypes.POINTER(ctypes.c_int),
+        ctypes.c_uint,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_size_t),
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+    ]
+    sysctl_fn.restype = ctypes.c_int
+    mib = (ctypes.c_int * 3)(_CTL_KERN, _KERN_PROCARGS2, pid)
+    probe_size = ctypes.c_size_t(0)
+    ctypes.set_errno(0)
+    probe_rc = sysctl_fn(mib, 3, None, ctypes.byref(probe_size), None, 0)
+    if probe_rc != 0:
+        probe_err = ctypes.get_errno()
+        if probe_err == errno.ESRCH:
+            return "dead", None
+        if probe_err == errno.EINVAL:
+            return ("dead", None) if not _is_pid_alive(pid) else ("error", None)
+        buf_size = 4096
+    else:
+        buf_size = min(max(int(probe_size.value) + 256, 4096), _MAX_DARWIN_PROCARGS2_BYTES)
+    while True:
+        buf = ctypes.create_string_buffer(buf_size)
+        size = ctypes.c_size_t(buf_size)
+        ctypes.set_errno(0)
+        rc = sysctl_fn(mib, 3, buf, ctypes.byref(size), None, 0)
+        if rc == 0:
+            raw = buf.raw[: int(size.value)]
+            parsed = _parse_darwin_procargs2_buffer(raw)
+            if parsed is None:
+                return "error", None
+            return "alive", parsed
+        err = ctypes.get_errno()
+        if err == errno.ESRCH:
+            return "dead", None
+        if err == errno.ENOMEM and buf_size < _MAX_DARWIN_PROCARGS2_BYTES:
+            buf_size = min(buf_size * 4, _MAX_DARWIN_PROCARGS2_BYTES)
+            continue
+        if err == errno.EINVAL:
+            return ("dead", None) if not _is_pid_alive(pid) else ("error", None)
+        return "error", None
 
 
 def _probe_os_process_identity(
     pid: int,
     *,
     timeout: float = 2.0,
-) -> tuple[Literal["alive", "dead", "error"], dict[str, str] | None]:
-    """Inspect OS process start token and command line for ``pid`` without ``shell=True``.
+) -> tuple[Literal["alive", "dead", "error"], dict[str, Any] | None]:
+    """Inspect OS process start token and exact ``argv`` for ``pid`` without ``shell=True``.
 
-    Returns ``("alive", {"start": ..., "command": ...})``, ``("dead", None)``, or
-    ``("error", None)``. Uses timezone-independent ``/proc`` start ticks (``linux:<ticks>``) on
-    Linux and ``LC_ALL=C TZ=UTC0 ps -o stat=,lstart=,args=`` (``ps-utc:<lstart>``) on
-    Darwin/BSD POSIX hosts.
+    Returns ``("alive", {"start": ..., "argv": [...]})``, ``("dead", None)``, or
+    ``("error", None)``. Preserves exact argument boundaries (including whitespace in binary
+    paths such as ``/Volumes/Build Tools/bin/tart``) via NUL-separated ``/proc/<pid>/cmdline``
+    on Linux and XNU ``KERN_PROCARGS2`` + ``LC_ALL=C TZ=UTC0 ps -o stat=,lstart=`` on Darwin.
     """
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return "dead", None
@@ -382,13 +505,25 @@ def _probe_os_process_identity(
             stat_text = read_bounded_regular_bytes(proc_dir / "stat", _MAX_PROC_STAT_BYTES).decode(
                 "utf-8", errors="replace"
             )
-            cmd_bytes = read_bounded_regular_bytes(proc_dir / "cmdline", _MAX_PROC_STAT_BYTES)
         except (FileNotFoundError, ProcessLookupError):
             return "dead", None
         except OSError as exc:
             if exc.errno in (errno.ENOENT, errno.ESRCH):
                 return "dead", None
             return "error", None
+        try:
+            cmd_bytes = read_bounded_regular_bytes(proc_dir / "cmdline", _MAX_PROC_STAT_BYTES)
+        except (FileNotFoundError, ProcessLookupError):
+            return "dead", None
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ESRCH):
+                return "dead", None
+            if exc.errno == errno.EFBIG:
+                # Oversized /proc/<pid>/cmdline cannot be `tart run`; treat as alive empty argv
+                # so PID reuse classifies as "mismatch" rather than "inconclusive".
+                cmd_bytes = b""
+            else:
+                return "error", None
         rparen = stat_text.rfind(")")
         if rparen < 0:
             return "error", None
@@ -400,16 +535,16 @@ def _probe_os_process_identity(
         start_ticks = fields[19]
         if not start_ticks.isdigit():
             return "error", None
-        parts = [p.decode("utf-8", errors="replace") for p in cmd_bytes.split(b"\x00") if p]
-        cmd_str = shlex.join(parts).strip() if parts else ""
-        if has_control_chars(cmd_str) or has_surrogates(cmd_str):
-            # Alive process with non-printable command line cannot be `tart run`; surface as
-            # alive with empty command so fingerprint verification classifies PID reuse as
-            # "mismatch" rather than "inconclusive".
-            cmd_str = ""
+        trimmed = cmd_bytes.rstrip(b"\x00")
+        raw_argv = (
+            [p.decode("utf-8", errors="replace") for p in trimmed.split(b"\x00")] if trimmed else []
+        )
+        # Alive process with oversized/non-printable argv cannot be `tart run`; surface as
+        # alive with empty argv so fingerprint verification classifies PID reuse as "mismatch".
+        clean_argv = _sanitize_probed_argv(raw_argv)
         return "alive", {
             "start": f"linux:{start_ticks}"[:_MAX_PROC_FP_STR_BYTES],
-            "command": cmd_str[:_MAX_PROC_FP_STR_BYTES],
+            "argv": clean_argv,
         }
 
     ps_bin = shutil.which("ps")
@@ -419,7 +554,7 @@ def _probe_os_process_identity(
     ps_env["TZ"] = "UTC0"
     try:
         proc = subprocess.run(
-            [ps_bin, "-o", "stat=,lstart=,args=", "-p", str(pid)],
+            [ps_bin, "-o", "stat=,lstart=", "-p", str(pid)],
             env=ps_env,
             capture_output=True,
             text=True,
@@ -433,37 +568,36 @@ def _probe_os_process_identity(
     lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
     if not lines:
         return ("dead", None) if not _is_pid_alive(pid) else ("error", None)
-    tokens = lines[0].split(None, 6)
+    tokens = lines[0].split(None, 5)
     if tokens and tokens[0].startswith(("Z", "X")):
         return "dead", None
-    if len(tokens) < 7:
+    if len(tokens) < 6:
         return "error", None
     start_str = f"ps-utc:{' '.join(tokens[1:6])}"
-    cmd_str = tokens[6].strip()
     if has_control_chars(start_str) or has_surrogates(start_str):
         return "error", None
-    if has_control_chars(cmd_str) or has_surrogates(cmd_str):
-        cmd_str = ""
+    arg_state, raw_darwin_argv = _read_darwin_procargs2(pid)
+    if arg_state == "dead":
+        return "dead", None
+    if arg_state != "alive" or raw_darwin_argv is None:
+        return "error", None
+    clean_darwin_argv = _sanitize_probed_argv(raw_darwin_argv)
     return "alive", {
         "start": start_str[:_MAX_PROC_FP_STR_BYTES],
-        "command": cmd_str[:_MAX_PROC_FP_STR_BYTES],
+        "argv": clean_darwin_argv,
     }
 
 
-def _command_matches_tart_run_vm(command: str, vm_name: str) -> bool:
-    """Return True iff ``command`` represents a ``tart run [--flags...] <vm_name>`` invocation."""
-    if not command or not vm_name:
+def _command_matches_tart_run_vm(argv: Sequence[str], vm_name: str) -> bool:
+    """Return True iff ``argv`` represents a ``tart run [--flags...] <vm_name>`` invocation."""
+    if isinstance(argv, (str, bytes)) or not vm_name or len(argv) < 3:
         return False
-    try:
-        tokens = shlex.split(command)
-    except ValueError:
-        tokens = command.split()
-    if len(tokens) < 3:
+    if not all(isinstance(tok, str) and tok for tok in argv):
         return False
-    exe_name = Path(tokens[0]).name
-    if exe_name != "tart" or tokens[1] != "run":
+    exe_name = Path(argv[0]).name
+    if exe_name != "tart" or argv[1] != "run":
         return False
-    return all(tok.startswith("-") for tok in tokens[2:-1]) and tokens[-1] == vm_name
+    return all(tok.startswith("-") for tok in argv[2:-1]) and argv[-1] == vm_name
 
 
 def _verify_process_fingerprint(
@@ -479,13 +613,12 @@ def _verify_process_fingerprint(
     if not isinstance(expected_fp, Mapping):
         return "dead" if not _is_pid_alive(pid) else "inconclusive"
     exp_start = expected_fp.get("start")
-    exp_cmd = expected_fp.get("command")
+    exp_argv = expected_fp.get("argv")
     if (
         not isinstance(exp_start, str)
         or not exp_start
-        or not isinstance(exp_cmd, str)
-        or not exp_cmd
         or not (exp_start.startswith("linux:") or exp_start.startswith("ps-utc:"))
+        or not _is_valid_fp_argv(exp_argv)
     ):
         return "dead" if not _is_pid_alive(pid) else "inconclusive"
     state, actual_fp = _probe_os_process_identity(pid, timeout=timeout)
@@ -493,10 +626,12 @@ def _verify_process_fingerprint(
         return "dead"
     if state != "alive" or actual_fp is None:
         return "inconclusive"
+    actual_argv = actual_fp.get("argv")
     if (
-        actual_fp["start"] == exp_start
-        and actual_fp["command"] == exp_cmd
-        and _command_matches_tart_run_vm(actual_fp["command"], vm_name)
+        actual_fp.get("start") == exp_start
+        and isinstance(actual_argv, list)
+        and actual_argv == exp_argv
+        and _command_matches_tart_run_vm(actual_argv, vm_name)
     ):
         return "match"
     return "mismatch"
@@ -2087,7 +2222,7 @@ class MacTartVmDriver:
         entry: Mapping[str, Any],
         key: str,
         ledger_path: Path,
-    ) -> tuple[bool, str | None, dict[str, str] | None]:
+    ) -> tuple[bool, str | None, dict[str, Any] | None]:
         """Validate optional cleanup_retry_needed, prior_state, and child_fingerprint."""
         raw_retry = entry.get("cleanup_retry_needed")
         if raw_retry is None:
@@ -2113,20 +2248,29 @@ class MacTartVmDriver:
             )
         raw_fp = entry.get("child_fingerprint")
         if raw_fp is None:
-            child_fp: dict[str, str] | None = None
+            child_fp: dict[str, Any] | None = None
         elif isinstance(raw_fp, Mapping):
             fp_start = raw_fp.get("start")
+            fp_argv = raw_fp.get("argv")
             fp_cmd = raw_fp.get("command")
-            if (
+            valid_start = (
                 isinstance(fp_start, str)
                 and 0 < len(fp_start) <= _MAX_PROC_FP_STR_BYTES
                 and not has_control_chars(fp_start)
                 and not has_surrogates(fp_start)
+            )
+            if valid_start and fp_argv is not None and _is_valid_fp_argv(fp_argv):
+                child_fp = {"start": fp_start, "argv": list(fp_argv)}
+            elif (
+                valid_start
+                and fp_argv is None
                 and isinstance(fp_cmd, str)
                 and 0 < len(fp_cmd) <= _MAX_PROC_FP_STR_BYTES
                 and not has_control_chars(fp_cmd)
                 and not has_surrogates(fp_cmd)
             ):
+                # Legacy command-only record: load without crashing, treated as inconclusive
+                # by `_verify_process_fingerprint` (never signaled).
                 child_fp = {"start": fp_start, "command": fp_cmd}
             else:
                 raise FabricError(
@@ -4293,7 +4437,7 @@ class MacTartVmDriver:
         tart_home: Path,
         store_fs_id: tuple[int, int] | None,
         child_pid: int | None = None,
-        child_fingerprint: Mapping[str, str] | None = None,
+        child_fingerprint: Mapping[str, Any] | None = None,
         cleanup_interrupted: bool | None = None,
         cleanup_retry_needed: bool | None = None,
         rolling_back: bool | None = None,
@@ -4322,11 +4466,13 @@ class MacTartVmDriver:
                     entry["child_pid"] = child_pid
                     mutated = True
                 if child_fingerprint is not None:
-                    entry["child_fingerprint"] = {
-                        "start": str(child_fingerprint["start"]),
-                        "command": str(child_fingerprint["command"]),
-                    }
-                    mutated = True
+                    fp_argv = child_fingerprint.get("argv")
+                    if _is_valid_fp_argv(fp_argv):
+                        entry["child_fingerprint"] = {
+                            "start": str(child_fingerprint["start"]),
+                            "argv": list(fp_argv),
+                        }
+                        mutated = True
                 if cleanup_interrupted is not None:
                     if cleanup_interrupted:
                         entry["cleanup_interrupted"] = True
@@ -4355,7 +4501,7 @@ class MacTartVmDriver:
         vm_name: str,
         deadline: float | None,
         max_attempts: int = 3,
-    ) -> dict[str, str] | None:
+    ) -> dict[str, Any] | None:
         """Capture OS process fingerprint for an owned live ``proc`` with bounded retries.
 
         Probes ONLY while ``proc`` itself is still un-reaped (``proc.poll() is None``) so PID
@@ -4385,13 +4531,15 @@ class MacTartVmDriver:
             )
             if fp_state == "dead":
                 return None
+            fp_argv = child_fp.get("argv") if child_fp is not None else None
             if (
                 fp_state == "alive"
                 and child_fp is not None
-                and _command_matches_tart_run_vm(child_fp["command"], vm_name)
+                and _is_valid_fp_argv(fp_argv)
+                and _command_matches_tart_run_vm(fp_argv, vm_name)
                 and proc.poll() is None
             ):
-                return child_fp
+                return {"start": str(child_fp["start"]), "argv": list(fp_argv)}
             if attempt + 1 >= max_attempts or proc.poll() is not None:
                 return None
             rem_sleep = sub_deadline - time.monotonic()
@@ -4410,7 +4558,7 @@ class MacTartVmDriver:
         tart_home: Path,
         store_fs_id: tuple[int, int] | None,
         deadline: float,
-    ) -> dict[str, str] | None:
+    ) -> dict[str, Any] | None:
         """Best-effort record detached ``tart run`` child PID and OS fingerprint on reservation."""
         raw_child_pid = getattr(proc, "pid", None)
         rem_for_pid = deadline - time.monotonic()
@@ -4590,31 +4738,31 @@ class MacTartVmDriver:
             return None
         return min(max_step_timeout, rem)
 
-    def _terminate_verified_child_pid(
+    def _terminate_verified_child_pid_checked(
         self,
         *,
         child_pid: int | None,
-        child_fingerprint: Mapping[str, str] | None,
+        child_fingerprint: Mapping[str, Any] | None,
         vm_name: str,
         deadline: float | None,
         max_step_timeout: float,
-    ) -> bool:
-        """Terminate ``child_pid`` across processes ONLY after positive fingerprint verification.
+    ) -> Literal["no_child", "already_gone", "terminated", "failed"]:
+        """Verify and terminate ``child_pid`` across processes, distinguishing pre-signal exit.
 
         Never signals an unverified or reused PID:
-        - ``"dead"`` or ``"mismatch"`` (PID exited/reused): returns True without signaling.
-        - ``"inconclusive"`` (missing fingerprint or inspection error): returns False without
-          signaling.
-        - ``"match"``: sends SIGTERM (and SIGKILL only after re-verifying ``"match"``), polling
-          strictly within ``deadline``.
+        - ``"no_child"``: ``child_pid is None`` (no child recorded).
+        - ``"already_gone"``: initial probe positively confirmed ``"dead"`` or ``"mismatch"``
+          with zero signals sent.
+        - ``"terminated"``: initial probe matched, and our child exited after SIGTERM/SIGKILL.
+        - ``"failed"``: inconclusive/missing fingerprint, deadline elapsed, or kill failed.
         """
         if child_pid is None:
-            return True
+            return "no_child"
         if child_pid == os.getpid():
-            return False
+            return "failed"
         step_timeout = self._remaining_step_timeout(deadline, max_step_timeout)
         if step_timeout is None:
-            return False
+            return "failed"
         verdict = _verify_process_fingerprint(
             child_pid,
             child_fingerprint,
@@ -4622,26 +4770,26 @@ class MacTartVmDriver:
             timeout=min(2.0, step_timeout),
         )
         if verdict in ("dead", "mismatch"):
-            return True
+            return "already_gone"
         if verdict != "match":
-            return False
+            return "failed"
         if self._remaining_step_timeout(deadline, max_step_timeout) is None:
-            return False
+            return "failed"
         try:
             os.kill(child_pid, signal.SIGTERM)
         except ProcessLookupError:
-            return True
+            return "already_gone"
         except OSError:
-            return False
+            return "failed"
 
         rem_after_term = self._remaining_step_timeout(deadline, min(2.0, max_step_timeout))
         if rem_after_term is None:
-            return False
+            return "failed"
         term_deadline = time.monotonic() + rem_after_term
         while True:
             rem_probe = self._remaining_step_timeout(deadline, min(2.0, max_step_timeout))
             if rem_probe is None:
-                return False
+                return "failed"
             verdict = _verify_process_fingerprint(
                 child_pid,
                 child_fingerprint,
@@ -4649,9 +4797,9 @@ class MacTartVmDriver:
                 timeout=rem_probe,
             )
             if verdict in ("dead", "mismatch"):
-                return True
+                return "terminated"
             if verdict != "match":
-                return False
+                return "failed"
             rem_wait = term_deadline - time.monotonic()
             if rem_wait <= 0.0:
                 break
@@ -4660,7 +4808,7 @@ class MacTartVmDriver:
         # Re-verify exact fingerprint immediately before SIGKILL (zero PID-reuse TOCTOU!).
         kill_probe = self._remaining_step_timeout(deadline, min(2.0, max_step_timeout))
         if kill_probe is None:
-            return False
+            return "failed"
         verdict = _verify_process_fingerprint(
             child_pid,
             child_fingerprint,
@@ -4668,26 +4816,26 @@ class MacTartVmDriver:
             timeout=kill_probe,
         )
         if verdict in ("dead", "mismatch"):
-            return True
+            return "terminated"
         if verdict != "match":
-            return False
+            return "failed"
         if self._remaining_step_timeout(deadline, max_step_timeout) is None:
-            return False
+            return "failed"
         try:
             os.kill(child_pid, signal.SIGKILL)
         except ProcessLookupError:
-            return True
+            return "terminated"
         except OSError:
-            return False
+            return "failed"
 
         rem_after_kill = self._remaining_step_timeout(deadline, min(2.0, max_step_timeout))
         if rem_after_kill is None:
-            return False
+            return "failed"
         kill_deadline = time.monotonic() + rem_after_kill
         while True:
             rem_probe = self._remaining_step_timeout(deadline, min(2.0, max_step_timeout))
             if rem_probe is None:
-                return False
+                return "failed"
             verdict = _verify_process_fingerprint(
                 child_pid,
                 child_fingerprint,
@@ -4695,13 +4843,34 @@ class MacTartVmDriver:
                 timeout=rem_probe,
             )
             if verdict in ("dead", "mismatch"):
-                return True
+                return "terminated"
             if verdict != "match":
-                return False
+                return "failed"
             rem_wait = kill_deadline - time.monotonic()
             if rem_wait <= 0.0:
-                return False
+                return "failed"
             time.sleep(min(self._poll_interval, rem_wait))
+
+    def _terminate_verified_child_pid(
+        self,
+        *,
+        child_pid: int | None,
+        child_fingerprint: Mapping[str, Any] | None,
+        vm_name: str,
+        deadline: float | None,
+        max_step_timeout: float,
+    ) -> bool:
+        """Terminate ``child_pid`` across processes ONLY after positive fingerprint verification."""
+        return (
+            self._terminate_verified_child_pid_checked(
+                child_pid=child_pid,
+                child_fingerprint=child_fingerprint,
+                vm_name=vm_name,
+                deadline=deadline,
+                max_step_timeout=max_step_timeout,
+            )
+            != "failed"
+        )
 
     def _execute_fenced_recovery_cleanup(
         self,
@@ -4713,9 +4882,10 @@ class MacTartVmDriver:
         prior_state: str,
         proc: subprocess.Popen[bytes] | None,
         child_pid: int | None,
-        child_fingerprint: Mapping[str, str] | None,
+        child_fingerprint: Mapping[str, Any] | None,
         deadline: float | None,
         max_step_timeout: float,
+        past_startup_expiry: bool = False,
     ) -> bool:
         """Stop/reap a confirmed-owned failed boot under an already-held rollback fence.
 
@@ -4723,8 +4893,10 @@ class MacTartVmDriver:
         concurrent ``suspend_device()`` can finish between ``tart list`` and ``tart stop`` and
         ``tart stop`` would destroy the saved suspended session. Terminates ONLY the owned
         ``proc`` handle (in-process) or a fingerprint-verified ``tart run ... <vm_name>`` child
-        PID (cross-process), recomputing remaining ``deadline`` budget before EVERY step and
-        re-confirming ``Running: false`` via live ``tart list`` before returning ``True``.
+        PID (cross-process), recomputing remaining ``deadline`` budget before EVERY step.
+        If our failed child is ALREADY positively confirmed gone (zero signals sent) and
+        ``past_startup_expiry`` is True while ``live_vm["running"]`` is True (an external
+        replacement now owns the VM), retires ONLY our old token without signaling the replacement.
         """
         _ = prior_state  # Deferred rollback never calls name-based `tart stop` regardless of state.
         try:
@@ -4768,19 +4940,29 @@ class MacTartVmDriver:
             )
 
         # VM is currently running: terminate ONLY our owned child handle or fingerprint-verified
-        # child PID (never name-based `tart stop`!), then re-confirm `Running: false`.
+        # child PID (never name-based `tart stop`!). If our failed child was ALREADY positively
+        # confirmed gone BEFORE any signal AND past startup expiry, an external replacement now
+        # owns the VM -> retire ONLY our old token without signaling the replacement!
         if proc is not None:
-            proc_reaped = self._terminate_spawned_proc(proc, deadline=deadline)
+            if proc.poll() is not None:
+                if past_startup_expiry:
+                    return True
+                proc_reaped = True
+            else:
+                proc_reaped = self._terminate_spawned_proc(proc, deadline=deadline)
         else:
             if child_pid is None:
                 return False
-            proc_reaped = self._terminate_verified_child_pid(
+            child_status = self._terminate_verified_child_pid_checked(
                 child_pid=child_pid,
                 child_fingerprint=child_fingerprint,
                 vm_name=vm_name,
                 deadline=deadline,
                 max_step_timeout=max_step_timeout,
             )
+            if child_status == "already_gone" and past_startup_expiry:
+                return True
+            proc_reaped = child_status in ("already_gone", "terminated")
         if not proc_reaped:
             return False
         confirm_timeout = self._remaining_step_timeout(deadline, max_step_timeout)
@@ -4801,6 +4983,7 @@ class MacTartVmDriver:
         mutated: bool,
         tart_bin: str | None = None,
         deadline: float | None = None,
+        now: float | None = None,
     ) -> bool:
         """Complete fenced cleanup for failed boots whose ownership read failed transiently.
 
@@ -4827,6 +5010,7 @@ class MacTartVmDriver:
             self._discard_pending_failed_cleanup(stale_tok)
             in_proc.pop(stale_tok, None)
 
+        eff_now = time.time() if now is None else now
         max_step_timeout = min(self._tart_timeout, _DEFAULT_STOP_CONFIRM_TIMEOUT)
         recovered_tokens: list[str] = []
         for res_key, entry in list(active_reservations.items()):
@@ -4899,6 +5083,13 @@ class MacTartVmDriver:
                 )
                 raw_fp = entry.get("child_fingerprint")
                 cand_child_fp = raw_fp if isinstance(raw_fp, Mapping) else None
+                raw_exp = entry.get("expires_at")
+                past_startup_expiry = (
+                    isinstance(raw_exp, (int, float))
+                    and not isinstance(raw_exp, bool)
+                    and math.isfinite(float(raw_exp))
+                    and float(raw_exp) <= eff_now
+                )
                 cleaned = self._execute_fenced_recovery_cleanup(
                     tart_bin=cand_tart_bin,
                     vm_name=cand_vm_name,
@@ -4910,6 +5101,7 @@ class MacTartVmDriver:
                     child_fingerprint=cand_child_fp,
                     deadline=deadline,
                     max_step_timeout=max_step_timeout,
+                    past_startup_expiry=past_startup_expiry,
                 )
                 if cleaned:
                     active_reservations.pop(res_key, None)
@@ -5173,7 +5365,7 @@ class MacTartVmDriver:
         admitted_tart_home: Path,
         admitted_store_fs_id: tuple[int, int] | None,
         prior_state: str = "stopped",
-        child_fingerprint: Mapping[str, str] | None = None,
+        child_fingerprint: Mapping[str, Any] | None = None,
         cleanup_ownership_unverified: bool = False,
         cleanup_retry_eligible: bool = False,
         rollback_fence_holder: list[int] | None = None,
@@ -5378,6 +5570,7 @@ class MacTartVmDriver:
                 mutated=mutated,
                 tart_bin=tart_bin,
                 deadline=deadline,
+                now=now,
             )
             if mutated:
                 self._save_sla_ledger(active, known_stores=known_stores)
@@ -5440,8 +5633,12 @@ class MacTartVmDriver:
             with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
                 can_signal_pg = os.getpgid(pid) == pid and pid != os.getpgrp()
         if can_signal_pg and isinstance(pid, int):
+            if deadline is not None and self._remaining_step_timeout(deadline, 2.0) is None:
+                return proc.poll() is not None
             with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
                 os.killpg(pid, signal.SIGTERM)
+        if deadline is not None and self._remaining_step_timeout(deadline, 2.0) is None:
+            return proc.poll() is not None
         with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
             proc.terminate()
         term_wait = self._remaining_step_timeout(deadline, 2.0)
@@ -5450,11 +5647,13 @@ class MacTartVmDriver:
         with contextlib.suppress(subprocess.TimeoutExpired):
             proc.wait(timeout=term_wait)
         if proc.poll() is None:
-            if deadline is not None and self._remaining_step_timeout(deadline, 2.0) is None:
-                return False
             if can_signal_pg and isinstance(pid, int):
+                if deadline is not None and self._remaining_step_timeout(deadline, 2.0) is None:
+                    return proc.poll() is not None
                 with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
                     os.killpg(pid, signal.SIGKILL)
+            if deadline is not None and self._remaining_step_timeout(deadline, 2.0) is None:
+                return proc.poll() is not None
             with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
                 proc.kill()
             kill_wait = self._remaining_step_timeout(deadline, 2.0)
@@ -7237,6 +7436,62 @@ class MacTartVmDriver:
         finally:
             self._finish_boot_transition(boot_op_id)
 
+    @staticmethod
+    def _build_duplicate_reservation_error(
+        clean_name: str,
+        dup_entry: Mapping[str, Any],
+    ) -> FabricError:
+        """Build structured duplicate-reservation error without misdirecting to ``owner_pid``."""
+        owner_pid = dup_entry["pid"]
+        dup_child_pid = dup_entry.get("child_pid")
+        dup_suffix = (
+            f" (cleanup interrupted, child_pid={dup_child_pid})"
+            if dup_entry.get("cleanup_interrupted")
+            else ""
+        )
+        if dup_entry.get("cleanup_interrupted") and (
+            dup_entry.get("prior_state") == "suspended"
+            or (dup_entry.get("cleanup_retry_needed") and dup_entry.get("prior_state") != "stopped")
+        ):
+            if dup_child_pid is not None:
+                dup_hint = (
+                    f"Saved suspended session detected: inspect child PID "
+                    f"{dup_child_pid} (e.g. 'ps -o pid,lstart,args -p <pid>') and "
+                    "terminate ONLY the stalled 'tart run' process (avoid 'tart stop', "
+                    "which discards the saved suspended session) before retrying."
+                )
+            else:
+                dup_hint = (
+                    "Saved suspended session detected (Tart child PID is unknown): "
+                    f"identify the stalled 'tart run' process for {clean_name!r} "
+                    "independently and terminate ONLY that 'tart run' process (avoid "
+                    "'tart stop', which discards the saved suspended session) before "
+                    "retrying."
+                )
+        elif dup_entry.get("cleanup_retry_needed"):
+            if dup_child_pid is not None:
+                dup_hint = (
+                    f"Deferred rollback could not verify/terminate child PID "
+                    f"{dup_child_pid} without risking a concurrent suspend: inspect "
+                    "and terminate the stalled 'tart run' process (or stop the VM once "
+                    "confirmed safe) before retrying."
+                )
+            else:
+                dup_hint = (
+                    "Deferred rollback could not verify/terminate the failed boot "
+                    "because the Tart child PID is unknown: identify the stalled "
+                    f"'tart run' process for {clean_name!r} independently and "
+                    "terminate it (or stop the VM once confirmed safe) before retrying."
+                )
+        else:
+            dup_hint = "Wait for the in-flight startup to finish or stop the VM before retrying."
+        return FabricError(
+            f"Tart VM {clean_name!r} already has an active startup reservation "
+            f"(pid={owner_pid}){dup_suffix}; concurrent boot of the same VM is not "
+            "permitted",
+            hint=dup_hint,
+        )
+
     def _boot_device_impl(
         self,
         *,
@@ -7375,6 +7630,7 @@ class MacTartVmDriver:
                     mutated=mutated,
                     tart_bin=tart_bin,
                     deadline=deadline,
+                    now=now,
                 )
 
                 rem_for_list = deadline - time.monotonic()
@@ -7475,54 +7731,8 @@ class MacTartVmDriver:
                 if dup_res_key is not None:
                     if mutated:
                         self._save_sla_ledger(active_reservations, known_stores=known_stores)
-                    dup_entry = active_reservations[dup_res_key]
-                    owner_pid = dup_entry["pid"]
-                    dup_child_pid = dup_entry.get("child_pid")
-                    dup_suffix = (
-                        f" (cleanup interrupted, child_pid={dup_child_pid})"
-                        if dup_entry.get("cleanup_interrupted")
-                        else ""
-                    )
-                    if dup_entry.get("cleanup_interrupted") and (
-                        dup_entry.get("prior_state") == "suspended"
-                        or (
-                            dup_entry.get("cleanup_retry_needed")
-                            and dup_entry.get("prior_state") != "stopped"
-                        )
-                    ):
-                        pid_desc = (
-                            f"child PID {dup_child_pid}"
-                            if dup_child_pid is not None
-                            else f"owner PID {owner_pid}"
-                        )
-                        dup_hint = (
-                            f"Saved suspended session detected: inspect {pid_desc} "
-                            "(e.g. 'ps -o pid,lstart,args -p <pid>') and terminate ONLY the "
-                            "stalled 'tart run' process (avoid 'tart stop', which discards "
-                            "the saved suspended session) before retrying."
-                        )
-                    elif dup_entry.get("cleanup_retry_needed"):
-                        pid_desc = (
-                            f"child PID {dup_child_pid}"
-                            if dup_child_pid is not None
-                            else f"owner PID {owner_pid}"
-                        )
-                        dup_hint = (
-                            f"Deferred rollback could not verify/terminate {pid_desc} without "
-                            "risking a concurrent suspend: inspect and terminate the stalled "
-                            "'tart run' process (or stop the VM once confirmed safe) before "
-                            "retrying."
-                        )
-                    else:
-                        dup_hint = (
-                            "Wait for the in-flight startup to finish or stop the VM "
-                            "before retrying."
-                        )
-                    raise FabricError(
-                        f"Tart VM {clean_name!r} already has an active startup reservation "
-                        f"(pid={owner_pid}){dup_suffix}; concurrent boot of the same VM is not "
-                        "permitted",
-                        hint=dup_hint,
+                    raise self._build_duplicate_reservation_error(
+                        clean_name, active_reservations[dup_res_key]
                     )
 
                 if existing["running"] is True:
@@ -7708,7 +7918,7 @@ class MacTartVmDriver:
         run_argv.append(clean_name)
 
         proc: subprocess.Popen[bytes] | None = None
-        boot_child_fingerprint: dict[str, str] | None = None
+        boot_child_fingerprint: dict[str, Any] | None = None
         spawned = False
         running_confirmed = False
         release_attempted = False

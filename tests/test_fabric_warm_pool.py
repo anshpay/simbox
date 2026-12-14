@@ -14337,3 +14337,369 @@ class TestWarmPoolRound24Regressions:
         assert slot_c_err.state == "cold"
         assert slot_c_err.identity_unresolved is True
         assert slot_c_err.lease_owner is None
+
+
+class TestWarmPoolRound25Regressions:
+    def test_android_simlock_narrowing_requires_inventory_identified_serial(
+        self, tmp_path: Path
+    ) -> None:
+        """CodeRabbit R25 #1: Narrow commit simlock check ONLY when inventory named the serial."""
+
+        class _SerialMoveAndroidDriver(_FakeDriver):
+            def __init__(
+                self,
+                target_paths: SimboxPaths,
+                *,
+                foreign_simlock_serial: str,
+                post_rows: list[dict[str, Any]] | None,
+            ) -> None:
+                super().__init__(
+                    BackendKind.ANDROID,
+                    provenance=HardwareProvenance.ANDROID_HOST,
+                )
+                self._target_paths = target_paths
+                self._foreign_simlock_serial = foreign_simlock_serial
+                self._post_rows = post_rows
+                self._booted = False
+
+            def list_devices(self) -> list[dict[str, Any]]:
+                self.calls.append(("list_devices", (), {}))
+                if not self._booted:
+                    return [{"name": "pixel9", "state": "running", "serial": "emulator-5554"}]
+                if self._post_rows is None:
+                    raise FabricError("adb follow-up probe failed")
+                return [dict(r) for r in self._post_rows]
+
+            def boot_device(
+                self, device_name: str, *, preset: str | None = None, dry_run: bool = False
+            ) -> DriverActionResult:
+                self.calls.append(
+                    ("boot_device", (device_name,), {"preset": preset, "dry_run": dry_run})
+                )
+                self._booted = True
+                # Install foreign simlock AFTER admission probe, BEFORE Phase 3 commit.
+                acquire_simlock_lease(
+                    self._target_paths,
+                    self._foreign_simlock_serial,
+                    owner="foreign-ci",
+                    ttl_seconds=300,
+                    prefer_builtin=True,
+                )
+                return DriverActionResult(
+                    ok=True,
+                    backend=self._backend,
+                    node_id=self._node_id,
+                    action="boot-device",
+                    device=device_name,
+                    detail="Booted on emulator-5556",
+                    data={"serial": "emulator-5556"},
+                )
+
+        # (a) Admission sees emulator-5554, boot reports emulator-5556, follow-up inventory reports
+        # running WITHOUT a serial while foreign simlock exists on emulator-5554 -> retains
+        # emulator-5554 in commit simlock check and REFUSES with refused_simlock!
+        paths_noserial = SimboxPaths(home=tmp_path / "simbox-r25-noserial")
+        drv_noserial = _SerialMoveAndroidDriver(
+            paths_noserial,
+            foreign_simlock_serial="emulator-5554",
+            post_rows=[{"name": "pixel9", "state": "running"}],
+        )
+        res_noserial = acquire_warm_slot(
+            paths_noserial,
+            device_name="pixel9",
+            backend=BackendKind.ANDROID,
+            owner="ci-a",
+            driver=drv_noserial,
+        )
+        assert sum(1 for c in drv_noserial.calls if c[0] == "boot_device") == 1
+        assert sum(1 for c in drv_noserial.calls if c[0] == "list_devices") == 2
+        assert res_noserial.ok is False
+        assert res_noserial.transition == "refused_simlock"
+        slot_noserial = get_warm_pool_status(paths_noserial).get_slot(BackendKind.ANDROID, "pixel9")
+        assert slot_noserial is not None
+        assert slot_noserial.lease_owner is None
+
+        # (b) Same setup when follow-up inventory explicitly names emulator-5556
+        # (serial_from_inventory=True) -> narrows to emulator-5556 and SUCCEEDS even with foreign
+        # simlock on superseded emulator-5554!
+        paths_named = SimboxPaths(home=tmp_path / "simbox-r25-named-ok")
+        drv_named = _SerialMoveAndroidDriver(
+            paths_named,
+            foreign_simlock_serial="emulator-5554",
+            post_rows=[{"name": "pixel9", "state": "running", "serial": "emulator-5556"}],
+        )
+        res_named = acquire_warm_slot(
+            paths_named,
+            device_name="pixel9",
+            backend=BackendKind.ANDROID,
+            owner="ci-a",
+            driver=drv_named,
+        )
+        assert sum(1 for c in drv_named.calls if c[0] == "boot_device") == 1
+        assert sum(1 for c in drv_named.calls if c[0] == "list_devices") == 2
+        assert res_named.ok is True
+        assert res_named.state == "leased"
+        assert res_named.slot is not None
+        assert res_named.slot.lease_owner == "ci-a"
+        assert res_named.slot.identity_unresolved is False
+
+        # (b2) Inverse control: follow-up inventory explicitly names emulator-5556 while foreign
+        # simlock exists on verified emulator-5556 -> REFUSES with refused_simlock!
+        paths_named_blocked = SimboxPaths(home=tmp_path / "simbox-r25-named-blocked")
+        drv_named_blocked = _SerialMoveAndroidDriver(
+            paths_named_blocked,
+            foreign_simlock_serial="emulator-5556",
+            post_rows=[{"name": "pixel9", "state": "running", "serial": "emulator-5556"}],
+        )
+        res_named_blocked = acquire_warm_slot(
+            paths_named_blocked,
+            device_name="pixel9",
+            backend=BackendKind.ANDROID,
+            owner="ci-a",
+            driver=drv_named_blocked,
+        )
+        assert res_named_blocked.ok is False
+        assert res_named_blocked.transition == "refused_simlock"
+        slot_named_blocked = get_warm_pool_status(paths_named_blocked).get_slot(
+            BackendKind.ANDROID, "pixel9"
+        )
+        assert slot_named_blocked is not None
+        assert slot_named_blocked.lease_owner is None
+
+        # (c) Probe-error fallback control: follow-up inventory fails -> serial_from_inventory is
+        # False -> retains emulator-5554 and REFUSES foreign simlock on emulator-5554!
+        paths_probe_err = SimboxPaths(home=tmp_path / "simbox-r25-probe-err")
+        drv_probe_err = _SerialMoveAndroidDriver(
+            paths_probe_err,
+            foreign_simlock_serial="emulator-5554",
+            post_rows=None,
+        )
+        res_probe_err = acquire_warm_slot(
+            paths_probe_err,
+            device_name="pixel9",
+            backend=BackendKind.ANDROID,
+            owner="ci-a",
+            driver=drv_probe_err,
+        )
+        assert res_probe_err.ok is False
+        assert res_probe_err.transition == "refused_simlock"
+
+    def test_reconcile_retries_generation_only_mismatch_and_skips_semantic_mutations(
+        self, tmp_path: Path
+    ) -> None:
+        """CodeRabbit R25 #2: Retry generation-only mismatch; skip semantic changes; warn at cap."""
+        now_iso = utc_now_iso()
+        uuid_a = "aaaaaaaa-2525-4525-8525-aaaaaaaaaaaa"
+
+        def _seed_pool(home: Path, slots: tuple[WarmPoolSlot, ...]) -> SimboxPaths:
+            p = SimboxPaths(home=home)
+            snap = WarmPoolSnapshot(slots=slots, updated_at=now_iso)
+            sf = warm_pool_state_path(p)
+            sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            sf.write_text(json.dumps(snap.to_dict()), encoding="utf-8")
+            os.chmod(sf, 0o600)
+            return p
+
+        # (a) Exact overlapping-reconcile race: warm pixel9 + sibling warm mac-native sim-a.
+        # During Reconcile B's Pass 0 Android probe (seeing 2 running serials!), Reconcile A sees
+        # 1 running serial and commits a generation-only bump (rev=7 unchanged, inv_gen 0 -> 1).
+        # B commits sim-a once (NOT re-probed!), detects generation-only mismatch on pixel9,
+        # re-probes ONLY Android with fresh baseline, and commits cold + identity_unresolved=True!
+        paths_race = _seed_pool(
+            tmp_path / "simbox-r25-gen-retry",
+            (
+                WarmPoolSlot(
+                    slot_id=canonical_slot_id(BackendKind.ANDROID, "pixel9"),
+                    device_name="pixel9",
+                    backend=BackendKind.ANDROID,
+                    state="warm",
+                    revision=7,
+                    inventory_generation=0,
+                    aliases=("pixel9",),
+                    identity_unresolved=False,
+                    updated_at=now_iso,
+                ),
+                WarmPoolSlot(
+                    slot_id=canonical_slot_id(BackendKind.MAC_NATIVE, uuid_a),
+                    device_name=uuid_a,
+                    backend=BackendKind.MAC_NATIVE,
+                    state="warm",
+                    revision=1,
+                    aliases=(uuid_a, "sim-a"),
+                    updated_at=now_iso,
+                ),
+            ),
+        )
+        mac_drv = _FakeDriver(
+            BackendKind.MAC_NATIVE,
+            provenance=HardwareProvenance.APPLE_HARDWARE,
+            devices={uuid_a: {"name": "sim-a", "udid": uuid_a, "state": "Booted"}},
+        )
+        reconcile_a_drv = _FakeDriver(
+            BackendKind.ANDROID,
+            provenance=HardwareProvenance.ANDROID_HOST,
+            devices={"pixel9": {"name": "pixel9", "state": "running", "serial": "emulator-5554"}},
+        )
+        overlap_injected = False
+
+        class _OverlappingReconcileBDriver(_FakeDriver):
+            def list_devices(self) -> list[dict[str, Any]]:
+                nonlocal overlap_injected
+                self.calls.append(("list_devices", (), {}))
+                if not overlap_injected:
+                    overlap_injected = True
+                    rec_a = reconcile_warm_pool(
+                        paths_race,
+                        drivers={BackendKind.ANDROID: reconcile_a_drv},
+                        backends=[BackendKind.ANDROID],
+                    )
+                    slot_a = rec_a.get_slot(BackendKind.ANDROID, "pixel9")
+                    assert slot_a is not None
+                    assert slot_a.state == "warm"
+                    assert slot_a.revision == 7
+                    assert slot_a.inventory_generation == 1
+                return [
+                    {
+                        "name": "pixel9",
+                        "state": "offline",
+                        "ambiguous": True,
+                        "serials": ["emulator-5554", "emulator-5556"],
+                    }
+                ]
+
+        android_b_drv = _OverlappingReconcileBDriver(
+            BackendKind.ANDROID,
+            provenance=HardwareProvenance.ANDROID_HOST,
+        )
+        rec_b = reconcile_warm_pool(
+            paths_race,
+            drivers={
+                BackendKind.ANDROID: android_b_drv,
+                BackendKind.MAC_NATIVE: mac_drv,
+            },
+        )
+        assert overlap_injected is True
+        # Already-committed MAC_NATIVE backend is NOT re-probed on retry!
+        assert sum(1 for c in mac_drv.calls if c[0] == "list_devices") == 1
+        assert sum(1 for c in android_b_drv.calls if c[0] == "list_devices") == 2
+        slot_b = rec_b.get_slot(BackendKind.ANDROID, "pixel9")
+        assert slot_b is not None
+        assert slot_b.state == "cold"
+        assert slot_b.identity_unresolved is True
+        assert slot_b.revision == 8
+        assert slot_b.inventory_generation == 2
+        assert rec_b.warnings == ()
+
+        # Cached acquire must now refuse because duplicate-instance observation was persisted!
+        cached_acq = acquire_warm_slot(
+            paths_race,
+            device_name="pixel9",
+            backend=BackendKind.ANDROID,
+            owner="ci-a",
+            auto_warm=False,
+            registry=DriverRegistry(),
+        )
+        assert cached_acq.ok is False
+
+        # (b) Semantic mutation control: concurrent acquire bumps revision -> Reconcile B skips
+        # WITHOUT retrying and NEVER overwrites the newly granted lease!
+        paths_sem = _seed_pool(
+            tmp_path / "simbox-r25-semantic-skip",
+            (
+                WarmPoolSlot(
+                    slot_id=canonical_slot_id(BackendKind.ANDROID, "pixel9"),
+                    device_name="pixel9",
+                    backend=BackendKind.ANDROID,
+                    state="warm",
+                    revision=7,
+                    inventory_generation=0,
+                    aliases=("pixel9",),
+                    identity_unresolved=False,
+                    updated_at=now_iso,
+                ),
+            ),
+        )
+        semantic_mutated = False
+
+        class _SemanticRaceDriver(_FakeDriver):
+            def list_devices(self) -> list[dict[str, Any]]:
+                nonlocal semantic_mutated
+                self.calls.append(("list_devices", (), {}))
+                if not semantic_mutated:
+                    semantic_mutated = True
+                    granted = acquire_warm_slot(
+                        paths_sem,
+                        device_name="pixel9",
+                        backend=BackendKind.ANDROID,
+                        owner="ci-winner",
+                        auto_warm=False,
+                        registry=DriverRegistry(),
+                    )
+                    assert granted.ok is True
+                    assert granted.slot is not None
+                    assert granted.slot.revision == 8
+                return [{"name": "pixel9", "state": "Stopped"}]
+
+        sem_drv = _SemanticRaceDriver(
+            BackendKind.ANDROID,
+            provenance=HardwareProvenance.ANDROID_HOST,
+        )
+        rec_sem = reconcile_warm_pool(paths_sem, drivers={BackendKind.ANDROID: sem_drv})
+        assert semantic_mutated is True
+        assert sum(1 for c in sem_drv.calls if c[0] == "list_devices") == 1
+        slot_sem = rec_sem.get_slot(BackendKind.ANDROID, "pixel9")
+        assert slot_sem is not None
+        assert slot_sem.state == "leased"
+        assert slot_sem.lease_owner == "ci-winner"
+        assert slot_sem.revision == 8
+
+        # (c) Exhausted-retries control: continuous concurrent generation-only bumps on every
+        # probe attempt -> stops after 3 total attempts and emits explicit warning!
+        paths_exhaust = _seed_pool(
+            tmp_path / "simbox-r25-gen-exhaust",
+            (
+                WarmPoolSlot(
+                    slot_id=canonical_slot_id(BackendKind.ANDROID, "pixel9"),
+                    device_name="pixel9",
+                    backend=BackendKind.ANDROID,
+                    state="warm",
+                    revision=7,
+                    inventory_generation=0,
+                    aliases=("pixel9",),
+                    identity_unresolved=False,
+                    updated_at=now_iso,
+                ),
+            ),
+        )
+
+        class _PerpetualGenBumpDriver(_FakeDriver):
+            def list_devices(self) -> list[dict[str, Any]]:
+                self.calls.append(("list_devices", (), {}))
+                reconcile_warm_pool(
+                    paths_exhaust,
+                    drivers={BackendKind.ANDROID: reconcile_a_drv},
+                    backends=[BackendKind.ANDROID],
+                )
+                return [
+                    {
+                        "name": "pixel9",
+                        "state": "offline",
+                        "ambiguous": True,
+                        "serials": ["emulator-5554", "emulator-5556"],
+                    }
+                ]
+
+        exhaust_drv = _PerpetualGenBumpDriver(
+            BackendKind.ANDROID,
+            provenance=HardwareProvenance.ANDROID_HOST,
+        )
+        rec_exhaust = reconcile_warm_pool(paths_exhaust, drivers={BackendKind.ANDROID: exhaust_drv})
+        assert sum(1 for c in exhaust_drv.calls if c[0] == "list_devices") == 3
+        assert any(
+            "android:pixel9" in w and "reconciliation attempts" in w for w in rec_exhaust.warnings
+        )
+        persisted_exhaust = get_warm_pool_status(paths_exhaust)
+        assert any(
+            "android:pixel9" in w and "reconciliation attempts" in w
+            for w in persisted_exhaust.warnings
+        )

@@ -11,6 +11,7 @@ import secrets
 import shutil
 import signal
 import stat
+import struct
 import subprocess
 import sys
 import threading
@@ -9833,9 +9834,9 @@ class TestTartLifecycleAndRollback:
         key_c = drv_c._sla_reservation_key("vm-r22-2c", tart_home=store_c, store_fs_id=store_c_fs)
         now = time.time()
         seeded_child_pid = 515151
-        seeded_fp = {
+        seeded_fp: dict[str, Any] = {
             "start": "ps-utc:Sun Dec 14 01:00:00 2026",
-            "command": "/opt/homebrew/bin/tart run --no-graphics vm-r22-2c",
+            "argv": ["/opt/homebrew/bin/tart", "run", "--no-graphics", "vm-r22-2c"],
         }
         _write_sla_ledger(
             paths_c,
@@ -10150,18 +10151,24 @@ class TestTartLifecycleAndRollback:
         fingerprint-verified `tart run ... <vm>` child PID (never signaling unverified/reused
         PIDs and never calling `tart stop`), surfacing an actionable operator hint when
         verification is impossible."""
-        # Direct command-matcher checks (strict against shell wrappers / non-run subcommands).
+        # Direct argv-matcher checks (strict against shell wrappers / non-run subcommands / spaces).
         assert mac_tart_vm._command_matches_tart_run_vm(
-            "/opt/homebrew/bin/tart run --no-graphics --suspendable vm-fp", "vm-fp"
+            ["/opt/homebrew/bin/tart", "run", "--no-graphics", "--suspendable", "vm-fp"], "vm-fp"
+        )
+        assert mac_tart_vm._command_matches_tart_run_vm(
+            ["/Volumes/Build Tools/bin/tart", "run", "--no-graphics", "vm-fp"], "vm-fp"
         )
         assert not mac_tart_vm._command_matches_tart_run_vm(
-            "/bin/sh -c 'tart run --no-graphics vm-fp'", "vm-fp"
+            ["/bin/sh", "-c", "tart run --no-graphics vm-fp"], "vm-fp"
         )
         assert not mac_tart_vm._command_matches_tart_run_vm(
-            "/opt/homebrew/bin/tart set --note run vm-fp", "vm-fp"
+            ["/opt/homebrew/bin/tart", "set", "--note", "run", "vm-fp"], "vm-fp"
         )
         assert not mac_tart_vm._command_matches_tart_run_vm(
-            "/opt/homebrew/bin/tart run --no-graphics other-vm", "vm-fp"
+            ["/opt/homebrew/bin/tart", "run", "extra-pos", "vm-fp"], "vm-fp"
+        )
+        assert not mac_tart_vm._command_matches_tart_run_vm(
+            ["/opt/homebrew/bin/tart", "run", "--no-graphics", "other-vm"], "vm-fp"
         )
 
         monkeypatch.setattr(
@@ -10170,9 +10177,15 @@ class TestTartLifecycleAndRollback:
             lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
         )
         fake_child_pid = 424242
-        expected_fp = {
+        expected_fp: dict[str, Any] = {
             "start": "ps-utc:Sun Dec 14 01:00:00 2026",
-            "command": "/opt/homebrew/bin/tart run --no-graphics --suspendable vm-r23-fp",
+            "argv": [
+                "/opt/homebrew/bin/tart",
+                "run",
+                "--no-graphics",
+                "--suspendable",
+                "vm-r23-fp",
+            ],
         }
 
         # (a) Matching fingerprint -> sends SIGTERM to verified child_pid, NEVER calls `tart stop`,
@@ -10305,14 +10318,14 @@ class TestTartLifecycleAndRollback:
                 return
             real_kill(pid, sig)
 
-        def _fake_probe_b(pid: int, *, timeout: float = 2.0) -> tuple[Any, dict[str, str] | None]:
+        def _fake_probe_b(pid: int, *, timeout: float = 2.0) -> tuple[Any, dict[str, Any] | None]:
             _ = timeout
             if pid == fake_child_pid:
                 return (
                     "alive",
                     {
                         "start": "ps-utc:Sun Dec 14 01:05:00 2026",
-                        "command": "/usr/bin/python3 unrelated-worker.py",
+                        "argv": ["/usr/bin/python3", "unrelated-worker.py"],
                     },
                 )
             return ("dead", None)
@@ -10484,9 +10497,9 @@ class TestTartLifecycleAndRollback:
         key = drv._sla_reservation_key("vm-r23-budget", tart_home=store, store_fs_id=store_fs)
         now = time.time()
         budget_child_pid = 434343
-        budget_fp = {
+        budget_fp: dict[str, Any] = {
             "start": "ps-utc:Sun Dec 14 01:00:00 2026",
-            "command": "/opt/homebrew/bin/tart run --no-graphics vm-r23-budget",
+            "argv": ["/opt/homebrew/bin/tart", "run", "--no-graphics", "vm-r23-budget"],
         }
         _write_sla_ledger(
             paths,
@@ -10782,11 +10795,11 @@ class TestTartLifecycleAndRollback:
             "import signal, sys, time\n"
             "from pathlib import Path\n"
             f"state_path = Path({str(state_file)!r})\n"
-            "state_path.write_text('running\\n', encoding='utf-8')\n"
             "def _on_term(_signum, _frame):\n"
             "    state_path.write_text('stopped\\n', encoding='utf-8')\n"
             "    sys.exit(0)\n"
             "signal.signal(signal.SIGTERM, _on_term)\n"
+            "state_path.write_text('running\\n', encoding='utf-8')\n"
             "time.sleep(30)\n",
             encoding="utf-8",
         )
@@ -10826,12 +10839,17 @@ class TestTartLifecycleAndRollback:
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
-            # Wait briefly until child writes "running" and installs its SIGTERM handler.
+            # Wait until child installs its SIGTERM handler and writes "running"; fail setup
+            # deterministically if the child does not become ready in time.
             wait_dl = time.monotonic() + 5.0
+            child_ready = False
             while time.monotonic() < wait_dl:
                 if state_file.read_text(encoding="utf-8").strip() == "running":
+                    child_ready = True
                     break
+                assert real_child.poll() is None, "fake tart run child exited before ready"
                 time.sleep(0.01)
+            assert child_ready, "timed out waiting for fake tart run child to become ready"
             return real_child
 
         monkeypatch.setattr(drv1, "_spawn_tart_run", _spawn_real_p1)
@@ -11157,9 +11175,9 @@ class TestTartLifecycleAndRollback:
             vm_name = f"vm-r24-exp-{prior_state}"
             key = drv._sla_reservation_key(vm_name, tart_home=store, store_fs_id=fs_id)
             child_pid = 616161
-            child_fp = {
+            child_fp: dict[str, Any] = {
                 "start": "ps-utc:Sun Dec 14 01:00:00 2026",
-                "command": f"/opt/homebrew/bin/tart run --no-graphics {vm_name}",
+                "argv": ["/opt/homebrew/bin/tart", "run", "--no-graphics", vm_name],
             }
             _write_sla_ledger(
                 paths,
@@ -11208,9 +11226,9 @@ class TestTartLifecycleAndRollback:
                 *,
                 timeout: float = 2.0,
                 _cpid: int = child_pid,
-                _fp: dict[str, str] = child_fp,
+                _fp: dict[str, Any] = child_fp,
                 _st: dict[str, bool] = loop_state,
-            ) -> tuple[Any, dict[str, str] | None]:
+            ) -> tuple[Any, dict[str, Any] | None]:
                 _ = timeout
                 if pid == _cpid:
                     return ("alive", dict(_fp)) if _st["child_alive"] else ("dead", None)
@@ -11295,28 +11313,33 @@ class TestTartLifecycleAndRollback:
                 }
             },
         )
-        monkeypatch.setattr(
-            mac_tart_vm.os,
-            "kill",
-            lambda pid, sig: None if (pid == 626262 and sig == 0) else real_kill(pid, sig),
-        )
-        monkeypatch.setattr(
-            mac_tart_vm,
-            "run_bounded",
-            lambda argv, **_kw: _completed(
-                argv,
-                stdout=_tart_list_payload(
-                    [
-                        {
-                            "Source": "local",
-                            "Name": "vm-r24-exp-blk",
-                            "State": "running",
-                            "Running": True,
-                        }
-                    ]
-                ),
-            ),
-        )
+
+        def _fake_kill_blk(pid: int, sig: int) -> None:
+            if pid == 626262:
+                if sig == 0:
+                    return
+                pytest.fail(f"Unexpected nonzero signal {sig} to fixture PID {pid}")
+            real_kill(pid, sig)
+
+        def _fake_run_blk(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            if argv[1] == "list":
+                return _completed(
+                    argv,
+                    stdout=_tart_list_payload(
+                        [
+                            {
+                                "Source": "local",
+                                "Name": "vm-r24-exp-blk",
+                                "State": "running",
+                                "Running": True,
+                            }
+                        ]
+                    ),
+                )
+            pytest.fail(f"Unexpected tart command: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm.os, "kill", _fake_kill_blk)
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run_blk)
         with pytest.raises(FabricError, match="already has an active startup reservation"):
             drv_blk.boot_device("vm-r24-exp-blk", boot_timeout=10.0)
         assert key_blk in _read_sla_ledger(paths_blk)["reservations"]
@@ -11368,14 +11391,14 @@ class TestTartLifecycleAndRollback:
 
         def _fake_ps_run(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
             seen_timeouts.append(float(kw["timeout"]))
-            return _completed(
-                argv,
-                stdout=(
-                    "S+ Sun Dec 14 01:00:00 2026 /opt/homebrew/bin/tart run --no-graphics vm-t\n"
-                ),
-            )
+            return _completed(argv, stdout="S+ Sun Dec 14 01:00:00 2026\n")
 
         monkeypatch.setattr(mac_tart_vm.subprocess, "run", _fake_ps_run)
+        monkeypatch.setattr(
+            mac_tart_vm,
+            "_read_darwin_procargs2",
+            lambda _pid: ("alive", ["/opt/homebrew/bin/tart", "run", "--no-graphics", "vm-t"]),
+        )
         st_zero, fp_zero = _REAL_PROBE_OS_PROCESS_IDENTITY(12345, timeout=0.0)
         assert (st_zero, fp_zero) == ("error", None)
         assert seen_timeouts == []
@@ -11386,9 +11409,9 @@ class TestTartLifecycleAndRollback:
         # (b) Pre-SIGTERM deadline expiry during verification probe -> `os.kill` MUST NOT be called!
         paths = SimboxPaths(home=tmp_path / "home-r24-3")
         drv = MacTartVmDriver(paths=paths, poll_interval=0.005)
-        fp = {
+        fp: dict[str, Any] = {
             "start": "ps-utc:Sun Dec 14 01:00:00 2026",
-            "command": "/opt/homebrew/bin/tart run --no-graphics vm-t",
+            "argv": ["/opt/homebrew/bin/tart", "run", "--no-graphics", "vm-t"],
         }
         clock = [100.0]
         monkeypatch.setattr(mac_tart_vm.time, "monotonic", lambda: clock[0])
@@ -11525,14 +11548,15 @@ class TestTartLifecycleAndRollback:
             captured_envs.append(env)
             assert env["TZ"] == "UTC0"
             assert env["LC_ALL"] == "C"
-            return _completed(
-                argv,
-                stdout=(
-                    "S+ Sun Dec 14 01:00:00 2026 /opt/homebrew/bin/tart run --no-graphics vm-tz\n"
-                ),
-            )
+            assert "stat=,lstart=" in argv
+            return _completed(argv, stdout="S+ Sun Dec 14 01:00:00 2026\n")
 
         monkeypatch.setattr(mac_tart_vm.subprocess, "run", _fake_ps)
+        monkeypatch.setattr(
+            mac_tart_vm,
+            "_read_darwin_procargs2",
+            lambda _pid: ("alive", ["/opt/homebrew/bin/tart", "run", "--no-graphics", "vm-tz"]),
+        )
         monkeypatch.setenv("TZ", "America/Los_Angeles")
         st1, fp1 = _REAL_PROBE_OS_PROCESS_IDENTITY(88888, timeout=1.0)
         monkeypatch.setenv("TZ", "Asia/Tokyo")
@@ -11540,6 +11564,7 @@ class TestTartLifecycleAndRollback:
         assert st1 == "alive" and st2 == "alive"
         assert fp1 == fp2
         assert fp1 is not None and fp1["start"] == "ps-utc:Sun Dec 14 01:00:00 2026"
+        assert fp1["argv"] == ["/opt/homebrew/bin/tart", "run", "--no-graphics", "vm-tz"]
         assert len(captured_envs) == 2
 
         # Darwin zombie (even with empty args) classifies cleanly as "dead".
@@ -11588,9 +11613,9 @@ class TestTartLifecycleAndRollback:
             "which",
             lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
         )
-        valid_fp = {
+        valid_fp: dict[str, Any] = {
             "start": "ps-utc:Sun Dec 14 02:00:00 2026",
-            "command": "/opt/homebrew/bin/tart run --no-graphics vm-r24-cap",
+            "argv": ["/opt/homebrew/bin/tart", "run", "--no-graphics", "vm-r24-cap"],
         }
 
         # (a) First probe errors transiently, second succeeds while `proc` is alive -> captured!
@@ -11760,6 +11785,608 @@ class TestTartLifecycleAndRollback:
         monkeypatch.setattr(drv, "_spawn_tart_run", _spawn)
         res = drv.boot_device("vm-r24-iso", boot_timeout=10.0)
         assert res.ok is True
+
+    def test_expired_failed_boot_retires_once_child_positively_gone_and_adopts_replacement(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """CR R25 #1: once failed boot A's child is ALREADY positively confirmed gone (zero
+        signals sent) AND `expires_at <= now` while an external replacement owns the running VM,
+        retire ONLY A's old token without signaling the replacement and adopt (`already_running`).
+        Keep blocking when A's child is still alive, inconclusive, unknown, or pre-expiry."""
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+        real_kill = os.kill
+        past = time.time() - 600.0
+        future = time.time() + 600.0
+
+        # (a) Cross-process `"dead"` AND `"mismatch"` (PID reused) past `expires_at` while an
+        #     external replacement owns `running=True` -> zero signals, retire A, `already_running`!
+        for case_name, probe_result in (
+            ("dead", ("dead", None)),
+            (
+                "mismatch",
+                (
+                    "alive",
+                    {
+                        "start": "ps-utc:Sun Dec 14 03:00:00 2026",
+                        "argv": ["/usr/bin/python3", "unrelated.py"],
+                    },
+                ),
+            ),
+        ):
+            paths = SimboxPaths(home=tmp_path / f"home-r25-1a-{case_name}")
+            store = (tmp_path / f"store-r25-1a-{case_name}").resolve()
+            store.mkdir()
+            drv = MacTartVmDriver(paths=paths, tart_home=store, poll_interval=0.005)
+            fs_id = mac_tart_vm._stat_store_fs_identity(store)
+            vm_name = f"vm-r25-rep-{case_name}"
+            key = drv._sla_reservation_key(vm_name, tart_home=store, store_fs_id=fs_id)
+            old_pid = 818181
+            old_fp = {
+                "start": "ps-utc:Sun Dec 14 01:00:00 2026",
+                "argv": ["/opt/homebrew/bin/tart", "run", "--no-graphics", vm_name],
+            }
+            _write_sla_ledger(
+                paths,
+                {
+                    key: {
+                        "tart_home": str(store),
+                        "store_dev": fs_id[0] if fs_id else None,
+                        "store_ino": fs_id[1] if fs_id else None,
+                        "vm_name": vm_name,
+                        "pid": os.getpid(),
+                        "child_pid": old_pid,
+                        "child_fingerprint": old_fp,
+                        "token": f"aa25bb25cc25dd25ee25{len(case_name):012x}",
+                        "prior_state": "stopped",
+                        "cleanup_interrupted": True,
+                        "cleanup_retry_needed": True,
+                        "acquired_at": past - 120.0,
+                        "expires_at": past,
+                    }
+                },
+            )
+
+            def _forbid_any_signal(
+                pid: int, sig: int, *, _p: int = old_pid, _case: str = case_name
+            ) -> None:
+                if pid == _p:
+                    if sig == 0:
+                        if _case == "dead":
+                            raise ProcessLookupError(errno.ESRCH, "dead")
+                        return
+                    pytest.fail(f"MUST NEVER signal {_case} PID {pid} with sig={sig}!")
+                real_kill(pid, sig)
+
+            def _fake_run_rep(
+                argv: list[str], *, _vm: str = vm_name, **_kw: Any
+            ) -> subprocess.CompletedProcess[str]:
+                if argv[1] == "list":
+                    return _completed(
+                        argv,
+                        stdout=_tart_list_payload(
+                            [
+                                {
+                                    "Source": "local",
+                                    "Name": _vm,
+                                    "State": "running",
+                                    "Running": True,
+                                }
+                            ]
+                        ),
+                    )
+                pytest.fail(f"Unexpected tart command: {argv}")
+
+            monkeypatch.setattr(mac_tart_vm.os, "kill", _forbid_any_signal)
+            monkeypatch.setattr(
+                mac_tart_vm,
+                "_probe_os_process_identity",
+                lambda pid, *, timeout=2.0, _p=old_pid, _res=probe_result: (
+                    _res if pid == _p else ("dead", None)
+                ),
+            )
+            monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run_rep)
+            res = drv.boot_device(vm_name, boot_timeout=10.0)
+            assert res.ok is True
+            assert res.data["lifecycle_transition"] == "already_running"
+            assert _read_sla_ledger(paths)["reservations"] == {}
+
+        # (a2) Pre-expiry control: if `now < expires_at` even when A's child is dead, do NOT
+        #      retire while `Running: true` (protects against brief teardown lag)!
+        paths_pre = SimboxPaths(home=tmp_path / "home-r25-1-pre")
+        store_pre = (tmp_path / "store-r25-1-pre").resolve()
+        store_pre.mkdir()
+        drv_pre = MacTartVmDriver(paths=paths_pre, tart_home=store_pre, poll_interval=0.005)
+        fs_pre = mac_tart_vm._stat_store_fs_identity(store_pre)
+        key_pre = drv_pre._sla_reservation_key(
+            "vm-r25-pre", tart_home=store_pre, store_fs_id=fs_pre
+        )
+        _write_sla_ledger(
+            paths_pre,
+            {
+                key_pre: {
+                    "tart_home": str(store_pre),
+                    "store_dev": fs_pre[0] if fs_pre else None,
+                    "store_ino": fs_pre[1] if fs_pre else None,
+                    "vm_name": "vm-r25-pre",
+                    "pid": os.getpid(),
+                    "child_pid": 828282,
+                    "child_fingerprint": {
+                        "start": "ps-utc:Sun Dec 14 01:00:00 2026",
+                        "argv": ["/opt/homebrew/bin/tart", "run", "--no-graphics", "vm-r25-pre"],
+                    },
+                    "token": "bb25cc25dd25ee25ff25001122334455",
+                    "prior_state": "stopped",
+                    "cleanup_interrupted": True,
+                    "cleanup_retry_needed": True,
+                    "acquired_at": time.time() - 5.0,
+                    "expires_at": future,
+                }
+            },
+        )
+        monkeypatch.setattr(
+            mac_tart_vm, "_probe_os_process_identity", lambda _p, *, timeout=2.0: ("dead", None)
+        )
+        monkeypatch.setattr(
+            mac_tart_vm,
+            "run_bounded",
+            lambda argv, **_kw: (
+                _completed(
+                    argv,
+                    stdout=_tart_list_payload(
+                        [
+                            {
+                                "Source": "local",
+                                "Name": "vm-r25-pre",
+                                "State": "running",
+                                "Running": True,
+                            }
+                        ]
+                    ),
+                )
+                if argv[1] == "list"
+                else pytest.fail(f"Unexpected tart command: {argv}")
+            ),
+        )
+        with pytest.raises(FabricError, match="already has an active startup reservation"):
+            drv_pre.boot_device("vm-r25-pre", boot_timeout=10.0)
+        assert key_pre in _read_sla_ledger(paths_pre)["reservations"]
+
+        # (b) A's child STILL alive (`"match"`) past `expires_at`, terminated in this call,
+        #     VM stays `running=True` -> MUST NOT retire (returns False, rejects boot)!
+        paths_b = SimboxPaths(home=tmp_path / "home-r25-1b")
+        store_b = (tmp_path / "store-r25-1b").resolve()
+        store_b.mkdir()
+        drv_b = MacTartVmDriver(paths=paths_b, tart_home=store_b, poll_interval=0.005)
+        fs_b = mac_tart_vm._stat_store_fs_identity(store_b)
+        key_b = drv_b._sla_reservation_key("vm-r25-alive", tart_home=store_b, store_fs_id=fs_b)
+        alive_pid_b = 838383
+        fp_b = {
+            "start": "ps-utc:Sun Dec 14 01:00:00 2026",
+            "argv": ["/opt/homebrew/bin/tart", "run", "--no-graphics", "vm-r25-alive"],
+        }
+        _write_sla_ledger(
+            paths_b,
+            {
+                key_b: {
+                    "tart_home": str(store_b),
+                    "store_dev": fs_b[0] if fs_b else None,
+                    "store_ino": fs_b[1] if fs_b else None,
+                    "vm_name": "vm-r25-alive",
+                    "pid": os.getpid(),
+                    "child_pid": alive_pid_b,
+                    "child_fingerprint": fp_b,
+                    "token": "cc25dd25ee25ff250011223344556677",
+                    "prior_state": "stopped",
+                    "cleanup_interrupted": True,
+                    "cleanup_retry_needed": True,
+                    "acquired_at": past - 120.0,
+                    "expires_at": past,
+                }
+            },
+        )
+        child_alive_b = True
+        sigs_b: list[tuple[int, int]] = []
+
+        def _kill_b(pid: int, sig: int) -> None:
+            nonlocal child_alive_b
+            if pid == alive_pid_b:
+                sigs_b.append((pid, sig))
+                if sig == 0:
+                    if not child_alive_b:
+                        raise ProcessLookupError(errno.ESRCH, "dead")
+                    return
+                child_alive_b = False
+                return
+            real_kill(pid, sig)
+
+        monkeypatch.setattr(mac_tart_vm.os, "kill", _kill_b)
+        monkeypatch.setattr(
+            mac_tart_vm,
+            "_probe_os_process_identity",
+            lambda pid, *, timeout=2.0: (
+                ("alive", dict(fp_b)) if (pid == alive_pid_b and child_alive_b) else ("dead", None)
+            ),
+        )
+        monkeypatch.setattr(
+            mac_tart_vm,
+            "run_bounded",
+            lambda argv, **_kw: (
+                _completed(
+                    argv,
+                    stdout=_tart_list_payload(
+                        [
+                            {
+                                "Source": "local",
+                                "Name": "vm-r25-alive",
+                                "State": "running",
+                                "Running": True,
+                            }
+                        ]
+                    ),
+                )
+                if argv[1] == "list"
+                else pytest.fail(f"Unexpected tart command: {argv}")
+            ),
+        )
+        with pytest.raises(FabricError, match="already has an active startup reservation"):
+            drv_b.boot_device("vm-r25-alive", boot_timeout=10.0)
+        assert (alive_pid_b, signal.SIGTERM) in sigs_b
+        assert key_b in _read_sla_ledger(paths_b)["reservations"]
+
+        # (c) Past `expires_at` with `"inconclusive"` probe OR `child_pid=None` -> retains A's
+        #     token, sends ZERO signals, rejects boot!
+        for case_c, cpid_c, cfp_c in (
+            (
+                "inconclusive",
+                848484,
+                {
+                    "start": "ps-utc:Sun Dec 14 01:00:00 2026",
+                    "argv": ["/opt/homebrew/bin/tart", "run", "--no-graphics", "vm-r25-c"],
+                },
+            ),
+            ("no_child", None, None),
+        ):
+            paths_c = SimboxPaths(home=tmp_path / f"home-r25-1c-{case_c}")
+            store_c = (tmp_path / f"store-r25-1c-{case_c}").resolve()
+            store_c.mkdir()
+            drv_c = MacTartVmDriver(paths=paths_c, tart_home=store_c, poll_interval=0.005)
+            fs_c = mac_tart_vm._stat_store_fs_identity(store_c)
+            key_c = drv_c._sla_reservation_key("vm-r25-c", tart_home=store_c, store_fs_id=fs_c)
+            entry_c: dict[str, Any] = {
+                "tart_home": str(store_c),
+                "store_dev": fs_c[0] if fs_c else None,
+                "store_ino": fs_c[1] if fs_c else None,
+                "vm_name": "vm-r25-c",
+                "pid": os.getpid(),
+                "token": f"dd25ee25ff2500112233{len(case_c):012x}",
+                "prior_state": "stopped",
+                "cleanup_interrupted": True,
+                "cleanup_retry_needed": True,
+                "acquired_at": past - 120.0,
+                "expires_at": past,
+            }
+            if cpid_c is not None:
+                entry_c["child_pid"] = cpid_c
+            if cfp_c is not None:
+                entry_c["child_fingerprint"] = cfp_c
+            _write_sla_ledger(paths_c, {key_c: entry_c})
+
+            def _kill_c(pid: int, sig: int, *, _cp: int | None = cpid_c) -> None:
+                if _cp is not None and pid == _cp:
+                    if sig == 0:
+                        return
+                    pytest.fail(f"Unexpected nonzero signal {sig} to PID {pid}")
+                real_kill(pid, sig)
+
+            monkeypatch.setattr(mac_tart_vm.os, "kill", _kill_c)
+            monkeypatch.setattr(
+                mac_tart_vm,
+                "_probe_os_process_identity",
+                lambda _p, *, timeout=2.0: ("error", None),
+            )
+            monkeypatch.setattr(
+                mac_tart_vm,
+                "run_bounded",
+                lambda argv, **_kw: (
+                    _completed(
+                        argv,
+                        stdout=_tart_list_payload(
+                            [
+                                {
+                                    "Source": "local",
+                                    "Name": "vm-r25-c",
+                                    "State": "running",
+                                    "Running": True,
+                                }
+                            ]
+                        ),
+                    )
+                    if argv[1] == "list"
+                    else pytest.fail(f"Unexpected tart command: {argv}")
+                ),
+            )
+            with pytest.raises(FabricError, match="already has an active startup reservation"):
+                drv_c.boot_device("vm-r25-c", boot_timeout=10.0)
+            assert key_c in _read_sla_ledger(paths_c)["reservations"]
+
+    def test_darwin_procargs2_preserves_spaces_in_tart_binary_path_and_rejects_legacy_command_only(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """CR R25 #2: XNU `KERN_PROCARGS2` parsing preserves exact NUL-separated `argv`
+        including spaces in `/Volumes/Build Tools/bin/tart`, rejects malformed buffers, round-trips
+        through SLA ledger persistence, and treats legacy `command`-only fingerprints as
+        `inconclusive` without signaling."""
+        # (a) Pure-Python `_parse_darwin_procargs2_buffer` exact layout + corrupt/truncated checks.
+        spaced_argv = [
+            "/Volumes/Build Tools/bin/tart",
+            "run",
+            "--no-graphics",
+            "--suspendable",
+            "my-vm",
+        ]
+        good_buf = (
+            struct.pack("=i", len(spaced_argv))
+            + b"/Volumes/Build Tools/bin/tart\x00\x00\x00\x00"
+            + b"\x00".join(a.encode("utf-8") for a in spaced_argv)
+            + b"\x00PATH=/usr/bin\x00HOME=/Users/ci\x00"
+        )
+        assert mac_tart_vm._parse_darwin_procargs2_buffer(good_buf) == spaced_argv
+        assert mac_tart_vm._parse_darwin_procargs2_buffer(b"") is None
+        assert mac_tart_vm._parse_darwin_procargs2_buffer(struct.pack("=i", 0) + b"/x\x00") is None
+        assert (
+            mac_tart_vm._parse_darwin_procargs2_buffer(struct.pack("=i", 2048) + b"/x\x00") is None
+        )
+        assert (
+            mac_tart_vm._parse_darwin_procargs2_buffer(struct.pack("=i", 2) + b"no-nul-exec")
+            is None
+        )
+        assert (
+            mac_tart_vm._parse_darwin_procargs2_buffer(struct.pack("=i", 1) + b"\x00\x00a\x00")
+            is None
+        )
+        assert (
+            mac_tart_vm._parse_darwin_procargs2_buffer(
+                struct.pack("=i", 3) + b"/bin/tart\x00\x00/bin/tart\x00run\x00"
+            )
+            is None
+        )
+
+        # (b) Darwin `_probe_os_process_identity` + `_capture_owned_child_fingerprint` +
+        #     ledger persistence + `_verify_process_fingerprint` with spaces in binary path!
+        monkeypatch.setattr(mac_tart_vm.sys, "platform", "darwin")
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/bin/ps" if name == "ps" else None,
+        )
+        monkeypatch.setattr(
+            mac_tart_vm.subprocess,
+            "run",
+            lambda argv, **_kw: _completed(argv, stdout="S+ Sun Dec 14 01:00:00 2026\n"),
+        )
+        monkeypatch.setattr(
+            mac_tart_vm,
+            "_read_darwin_procargs2",
+            lambda _pid: ("alive", mac_tart_vm._parse_darwin_procargs2_buffer(good_buf)),
+        )
+        monkeypatch.setattr(
+            mac_tart_vm, "_probe_os_process_identity", _REAL_PROBE_OS_PROCESS_IDENTITY
+        )
+        paths = SimboxPaths(home=tmp_path / "home-r25-2")
+        store = (tmp_path / "store-r25-2").resolve()
+        store.mkdir()
+        drv = MacTartVmDriver(paths=paths, tart_home=store, poll_interval=0.005)
+        proc = _FakePopen(spaced_argv, pid=747474)
+        captured = drv._capture_owned_child_fingerprint(
+            proc, vm_name="my-vm", deadline=time.monotonic() + 5.0
+        )
+        assert captured == {
+            "start": "ps-utc:Sun Dec 14 01:00:00 2026",
+            "argv": spaced_argv,
+        }
+        # Persist and reload from `tart-sla.json`, then verify exact match & rejections.
+        fs_id = mac_tart_vm._stat_store_fs_identity(store)
+        key = drv._sla_reservation_key("my-vm", tart_home=store, store_fs_id=fs_id)
+        now = time.time()
+        _write_sla_ledger(
+            paths,
+            {
+                key: {
+                    "tart_home": str(store),
+                    "store_dev": fs_id[0] if fs_id else None,
+                    "store_ino": fs_id[1] if fs_id else None,
+                    "vm_name": "my-vm",
+                    "pid": os.getpid(),
+                    "child_pid": 747474,
+                    "child_fingerprint": captured,
+                    "token": "ee25ff2500112233445566778899aabb",
+                    "acquired_at": now,
+                    "expires_at": now + 120.0,
+                }
+            },
+        )
+        with drv._sla_lock(timeout=5.0):
+            loaded, _, _ = drv._load_and_reconcile_sla_ledger(now=now)
+        reloaded_fp = loaded[key]["child_fingerprint"]
+        assert reloaded_fp == captured
+        assert (
+            mac_tart_vm._verify_process_fingerprint(747474, reloaded_fp, vm_name="my-vm") == "match"
+        )
+        assert (
+            mac_tart_vm._verify_process_fingerprint(747474, reloaded_fp, vm_name="other-vm")
+            == "mismatch"
+        )
+
+        # (c) Legacy `command`-only fingerprint loads without crashing AND classifies as
+        #     `inconclusive` on live PID (never falsely matching or signaling!).
+        legacy_cmd_fp = {
+            "start": "ps-utc:Sun Dec 14 01:00:00 2026",
+            "command": "/Volumes/Build Tools/bin/tart run --no-graphics my-vm",
+        }
+        _write_sla_ledger(
+            paths,
+            {
+                key: {
+                    "tart_home": str(store),
+                    "store_dev": fs_id[0] if fs_id else None,
+                    "store_ino": fs_id[1] if fs_id else None,
+                    "vm_name": "my-vm",
+                    "pid": os.getpid(),
+                    "child_pid": 747474,
+                    "child_fingerprint": legacy_cmd_fp,
+                    "token": "ff2500112233445566778899aabbccdd",
+                    "acquired_at": now,
+                    "expires_at": now + 120.0,
+                }
+            },
+        )
+        with drv._sla_lock(timeout=5.0):
+            loaded_legacy, _, _ = drv._load_and_reconcile_sla_ledger(now=now)
+        assert loaded_legacy[key]["child_fingerprint"] == legacy_cmd_fp
+        real_kill = os.kill
+        monkeypatch.setattr(
+            mac_tart_vm.os,
+            "kill",
+            lambda pid, sig: (
+                None
+                if (pid == 747474 and sig == 0)
+                else (
+                    pytest.fail(f"Unexpected nonzero signal {sig}")
+                    if pid == 747474
+                    else real_kill(pid, sig)
+                )
+            ),
+        )
+        assert (
+            mac_tart_vm._verify_process_fingerprint(
+                747474, loaded_legacy[key]["child_fingerprint"], vm_name="my-vm"
+            )
+            == "inconclusive"
+        )
+
+    def test_terminate_spawned_proc_rechecks_deadline_before_every_signal(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """CR R25 #3: `_terminate_spawned_proc` re-checks remaining `deadline` immediately before
+        `os.killpg(SIGTERM)`, `proc.terminate()`, `os.killpg(SIGKILL)`, and `proc.kill()`."""
+        drv = MacTartVmDriver(paths=SimboxPaths(home=tmp_path / "home-r25-3"), poll_interval=0.005)
+        clock = [100.0]
+        monkeypatch.setattr(mac_tart_vm.time, "monotonic", lambda: clock[0])
+
+        class _FakeSubprocessPopen(subprocess.Popen[bytes]):
+            def __init__(self, pid: int) -> None:
+                self.pid = pid
+                self.returncode: int | None = None
+                self.terminated = False
+                self.killed = False
+
+            def poll(self) -> int | None:
+                return self.returncode
+
+            def terminate(self) -> None:
+                self.terminated = True
+
+            def kill(self) -> None:
+                self.killed = True
+
+            def wait(self, timeout: float | None = None) -> int:
+                raise subprocess.TimeoutExpired(["tart"], timeout or 0.0)
+
+        # (a) `os.getpgid()` consumes remaining budget -> NEITHER killpg NOR terminate runs!
+        pg_pid = 757575
+        killpg_calls: list[tuple[int, int]] = []
+
+        def _getpgid_expires(pid: int) -> int:
+            clock[0] = 105.0  # Past deadline=102.0!
+            return pid
+
+        monkeypatch.setattr(mac_tart_vm.os, "getpgid", _getpgid_expires)
+        monkeypatch.setattr(mac_tart_vm.os, "getpgrp", lambda: 1)
+        monkeypatch.setattr(
+            mac_tart_vm.os,
+            "killpg",
+            lambda pid, sig: killpg_calls.append((pid, sig)),
+        )
+        proc_a = _FakeSubprocessPopen(pg_pid)
+        assert drv._terminate_spawned_proc(proc_a, deadline=102.0) is False
+        assert killpg_calls == []
+        assert proc_a.terminated is False
+        assert proc_a.killed is False
+
+        # (b) `os.killpg(SIGTERM)` consumes remaining budget -> `proc.terminate()` MUST NOT run!
+        clock[0] = 200.0
+        killpg_calls.clear()
+        monkeypatch.setattr(mac_tart_vm.os, "getpgid", lambda pid: pid)
+
+        def _killpg_expires_on_term(pid: int, sig: int) -> None:
+            killpg_calls.append((pid, sig))
+            clock[0] = 205.0  # Past deadline=202.0!
+
+        monkeypatch.setattr(mac_tart_vm.os, "killpg", _killpg_expires_on_term)
+        proc_b = _FakeSubprocessPopen(pg_pid)
+        assert drv._terminate_spawned_proc(proc_b, deadline=202.0) is False
+        assert killpg_calls == [(pg_pid, signal.SIGTERM)]
+        assert proc_b.terminated is False
+        assert proc_b.killed is False
+
+        # (c) `os.killpg(SIGKILL)` consumes remaining budget -> `proc.kill()` MUST NOT run!
+        clock[0] = 300.0
+        killpg_calls.clear()
+
+        def _killpg_expires_on_kill(pid: int, sig: int) -> None:
+            killpg_calls.append((pid, sig))
+            if sig == signal.SIGKILL:
+                clock[0] = 310.0  # Past deadline=305.0!
+
+        monkeypatch.setattr(mac_tart_vm.os, "killpg", _killpg_expires_on_kill)
+        proc_c = _FakeSubprocessPopen(pg_pid)
+        assert drv._terminate_spawned_proc(proc_c, deadline=305.0) is False
+        assert killpg_calls == [(pg_pid, signal.SIGTERM), (pg_pid, signal.SIGKILL)]
+        assert proc_c.terminated is True
+        assert proc_c.killed is False
+
+    def test_duplicate_reservation_hint_never_directs_operator_to_owner_pid_when_child_pid_unknown(
+        self,
+    ) -> None:
+        """CR R25 #4: when `child_pid` is absent, duplicate-reservation hints MUST state the Tart
+        child PID is unknown and NEVER direct the operator to inspect/terminate `owner_pid`."""
+        owner_pid = 987654
+        for prior_state in ("suspended", "stopped"):
+            err_unknown = MacTartVmDriver._build_duplicate_reservation_error(
+                "vm-r25-hint",
+                {
+                    "pid": owner_pid,
+                    "prior_state": prior_state,
+                    "cleanup_interrupted": True,
+                    "cleanup_retry_needed": True,
+                },
+            )
+            hint = err_unknown.hint or ""
+            assert "Tart child PID is unknown" in hint
+            assert "'vm-r25-hint'" in hint
+            assert str(owner_pid) not in hint
+            assert "owner PID" not in hint
+            if prior_state == "suspended":
+                assert "avoid 'tart stop'" in hint
+
+            # Positive control: when `child_pid` IS known, hint still names `child PID <pid>`.
+            err_known = MacTartVmDriver._build_duplicate_reservation_error(
+                "vm-r25-hint",
+                {
+                    "pid": owner_pid,
+                    "child_pid": 543210,
+                    "prior_state": prior_state,
+                    "cleanup_interrupted": True,
+                    "cleanup_retry_needed": True,
+                },
+            )
+            hint_known = err_known.hint or ""
+            assert "child PID 543210" in hint_known
+            assert str(owner_pid) not in hint_known
 
     def test_second_keyboard_interrupt_during_release_readback_preserves_stop_veto_in_topology(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
