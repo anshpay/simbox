@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import errno
 import importlib.resources
 import io
@@ -1132,62 +1133,69 @@ Connected Ports:
         with pytest.raises(SshError, match="exit 42"):
             bridge.open_ui(SAMPLE_UDID)
 
-    def test_debloat_script_wave4_timeout_macos27_daemons_and_conditional_audiomxd(
-        self, tmp_path: Path
-    ) -> None:
+    def _make_wave4_debloat_stub_env(
+        self,
+        tmp_path: Path,
+        case_name: str,
+        *,
+        xcrun_body: str,
+        sp_body: str | None,
+        timeout_secs: str = "1",
+    ) -> tuple[dict[str, str], Path]:
+        bin_dir = tmp_path / f"bin_{case_name}"
+        bin_dir.mkdir(parents=True)
+        call_log = tmp_path / f"calls_{case_name}.log"
+        call_log.write_text("", encoding="utf-8")
+
+        for tool in ("mdutil", "defaults", "pmset", "sysctl", "launchctl", "sudo"):
+            stub = bin_dir / tool
+            if tool == "sudo":
+                stub.write_text(
+                    f'#!/bin/sh\nif [ "$1" = "-n" ]; then shift; fi\n'
+                    f'if [ "$1" = "true" ]; then exit 0; fi\n'
+                    f'echo "sudo $*" >> {shlex.quote(str(call_log))}\n'
+                    f'exec "$@"\n',
+                    encoding="utf-8",
+                )
+            elif tool == "sysctl":
+                stub.write_text("#!/bin/sh\necho 4\n", encoding="utf-8")
+            else:
+                stub.write_text(
+                    f'#!/bin/sh\necho "{tool} $*" >> {shlex.quote(str(call_log))}\nexit 0\n',
+                    encoding="utf-8",
+                )
+            stub.chmod(0o755)
+
+        xcrun_stub = bin_dir / "xcrun"
+        xcrun_stub.write_text(xcrun_body, encoding="utf-8")
+        xcrun_stub.chmod(0o755)
+
+        if sp_body is not None:
+            sp_stub = bin_dir / "system_profiler"
+            sp_stub.write_text(sp_body, encoding="utf-8")
+            sp_stub.chmod(0o755)
+
+        env = _controlled_bash_env(bin_dir)
+        env["SIMBOX_SIMCTL_TIMEOUT_SECS"] = timeout_secs
+        env["SIMBOX_SSHD_ETC_DIR"] = str(tmp_path / f"etc_ssh_{case_name}")
+        env["SIMBOX_GUEST_STATE_DIR"] = str(tmp_path / f"state_{case_name}")
+        return env, call_log
+
+    @staticmethod
+    def _read_debloat_script() -> str:
         resource = importlib.resources.files("simbox.guest").joinpath("debloat-macos.sh")
         with importlib.resources.as_file(resource) as script_path:
-            script_text = script_path.read_text(encoding="utf-8")
+            return script_path.read_text(encoding="utf-8")
 
-        def _make_stub_env(
-            case_name: str,
-            *,
-            xcrun_body: str,
-            sp_body: str | None,
-            timeout_secs: str = "1",
-        ) -> tuple[dict[str, str], Path]:
-            bin_dir = tmp_path / f"bin_{case_name}"
-            bin_dir.mkdir(parents=True)
-            call_log = tmp_path / f"calls_{case_name}.log"
-            call_log.write_text("", encoding="utf-8")
-
-            for tool in ("mdutil", "defaults", "pmset", "sysctl", "launchctl", "sudo"):
-                stub = bin_dir / tool
-                if tool == "sudo":
-                    stub.write_text(
-                        f'#!/bin/sh\nif [ "$1" = "-n" ]; then shift; fi\n'
-                        f'if [ "$1" = "true" ]; then exit 0; fi\n'
-                        f'echo "sudo $*" >> {shlex.quote(str(call_log))}\n'
-                        f'exec "$@"\n',
-                        encoding="utf-8",
-                    )
-                elif tool == "sysctl":
-                    stub.write_text("#!/bin/sh\necho 4\n", encoding="utf-8")
-                else:
-                    stub.write_text(
-                        f'#!/bin/sh\necho "{tool} $*" >> {shlex.quote(str(call_log))}\nexit 0\n',
-                        encoding="utf-8",
-                    )
-                stub.chmod(0o755)
-
-            xcrun_stub = bin_dir / "xcrun"
-            xcrun_stub.write_text(xcrun_body, encoding="utf-8")
-            xcrun_stub.chmod(0o755)
-
-            if sp_body is not None:
-                sp_stub = bin_dir / "system_profiler"
-                sp_stub.write_text(sp_body, encoding="utf-8")
-                sp_stub.chmod(0o755)
-
-            env = _controlled_bash_env(bin_dir)
-            env["SIMBOX_SIMCTL_TIMEOUT_SECS"] = timeout_secs
-            env["SIMBOX_SSHD_ETC_DIR"] = str(tmp_path / f"etc_ssh_{case_name}")
-            env["SIMBOX_GUEST_STATE_DIR"] = str(tmp_path / f"state_{case_name}")
-            return env, call_log
+    def test_debloat_script_wave4_headless_timeout_and_macos27_daemons(
+        self, tmp_path: Path
+    ) -> None:
+        script_text = self._read_debloat_script()
 
         # Case 1: Hung `xcrun simctl list devices booted` times out cleanly (never hangs)
         # AND headless VM (zero audio devices) disables audiomxd + new macOS 27 daemons.
-        env_headless, log_headless = _make_stub_env(
+        env_headless, log_headless = self._make_wave4_debloat_stub_env(
+            tmp_path,
             "headless_timeout",
             xcrun_body="#!/bin/sh\nsleep 30\n",
             sp_body="#!/bin/sh\nprintf 'Audio:\\n\\n    Devices:\\n'\nexit 0\n",
@@ -1227,8 +1235,12 @@ Connected Ports:
             assert f"launchctl disable system/{sys_svc}" in calls1_lines
         assert "  + macos:disable:com.apple.audiomxd" in proc1.stdout
 
+    def test_debloat_script_wave4_conditional_audiomxd_fail_closed(self, tmp_path: Path) -> None:
+        script_text = self._read_debloat_script()
+
         # Case 2: Audio hardware present -> audiomxd MUST stay 100% untouched!
-        env_audio, log_audio = _make_stub_env(
+        env_audio, log_audio = self._make_wave4_debloat_stub_env(
+            tmp_path,
             "audio_present",
             xcrun_body="#!/bin/sh\nexit 0\n",
             sp_body=(
@@ -1253,7 +1265,8 @@ Connected Ports:
         assert "audiomxd" not in proc2.stdout
 
         # Case 3: system_profiler fails -> fail closed, audiomxd untouched!
-        env_sp_fail, log_sp_fail = _make_stub_env(
+        env_sp_fail, log_sp_fail = self._make_wave4_debloat_stub_env(
+            tmp_path,
             "sp_fail",
             xcrun_body="#!/bin/sh\nexit 0\n",
             sp_body="#!/bin/sh\nexit 1\n",
@@ -1272,7 +1285,8 @@ Connected Ports:
         assert "com.apple.audiomxd" not in log_sp_fail.read_text(encoding="utf-8")
 
         # Case 3b: Non-English localized system_profiler output -> fail closed, audiomxd untouched!
-        env_sp_l10n, log_sp_l10n = _make_stub_env(
+        env_sp_l10n, log_sp_l10n = self._make_wave4_debloat_stub_env(
+            tmp_path,
             "sp_l10n",
             xcrun_body="#!/bin/sh\nexit 0\n",
             sp_body="#!/bin/sh\nprintf 'Audio:\\n\\n    Geräte:\\n'\nexit 0\n",
@@ -1291,7 +1305,8 @@ Connected Ports:
         assert "com.apple.audiomxd" not in log_sp_l10n.read_text(encoding="utf-8")
 
         # Case 3c: Minimal audio device entry without English fields -> fail closed!
-        env_sp_min, log_sp_min = _make_stub_env(
+        env_sp_min, log_sp_min = self._make_wave4_debloat_stub_env(
+            tmp_path,
             "sp_minimal_dev",
             xcrun_body="#!/bin/sh\nexit 0\n",
             sp_body=(
@@ -1314,7 +1329,8 @@ Connected Ports:
         assert "com.apple.audiomxd" not in log_sp_min.read_text(encoding="utf-8")
 
         # Case 3d: Warning/extra line alongside Audio:/Devices: -> fail closed!
-        env_sp_warn, log_sp_warn = _make_stub_env(
+        env_sp_warn, log_sp_warn = self._make_wave4_debloat_stub_env(
+            tmp_path,
             "sp_warn",
             xcrun_body="#!/bin/sh\nexit 0\n",
             sp_body=(
@@ -1336,8 +1352,12 @@ Connected Ports:
         assert proc3d.returncode == 0, proc3d.stderr
         assert "com.apple.audiomxd" not in log_sp_warn.read_text(encoding="utf-8")
 
+    def test_debloat_script_wave4_spawn_timeout(self, tmp_path: Path) -> None:
+        script_text = self._read_debloat_script()
+
         # Case 4: Hung `xcrun simctl spawn` on one daemon reports `(timed out)` cleanly.
-        env_spawn_to, _ = _make_stub_env(
+        env_spawn_to, _ = self._make_wave4_debloat_stub_env(
+            tmp_path,
             "spawn_timeout",
             xcrun_body=(
                 "#!/bin/sh\n"
@@ -1360,9 +1380,13 @@ Connected Ports:
         assert f"sim:{SAMPLE_UDID}:com.apple.mediaanalysisd (timed out)" in proc4.stdout
         assert f"sim:{SAMPLE_UDID}:com.apple.photoanalysisd" in proc4.stdout
 
+    def test_debloat_script_wave4_nested_grandchild_timeout(self, tmp_path: Path) -> None:
+        script_text = self._read_debloat_script()
+
         # Case 5: Multi-level grandchild `sh -c "sh -c 'sleep 8; echo leaked'"` under
         # debloat-macos.sh run_with_timeout + bad TMPDIR returns 124 in ~1-3s (NOT 8s!).
-        env_nested, _ = _make_stub_env(
+        env_nested, _ = self._make_wave4_debloat_stub_env(
+            tmp_path,
             "nested_grandchild",
             xcrun_body="#!/bin/sh\nsh -c 'sh -c \"sleep 8; echo leaked\"'\n",
             sp_body=None,
@@ -1387,6 +1411,9 @@ Connected Ports:
             f"debloat-macos.sh nested grandchild hung for {elapsed_debloat_nested:.2f}s"
         )
 
+    def test_debloat_script_wave4_sigterm_cleanup(self, tmp_path: Path) -> None:
+        script_text = self._read_debloat_script()
+
         # Case 6: SIGTERM during debloat-macos.sh `xcrun simctl list` exits promptly and
         # leaks ZERO `.simbox-to.*` temp files!
         sig_tmpdir = tmp_path / "sig_tmpdir"
@@ -1394,7 +1421,8 @@ Connected Ports:
         ready_file = tmp_path / "simctl_ready"
         q_ready = shlex.quote(str(ready_file))
         q_ready_tmp = shlex.quote(f"{ready_file}.tmp")
-        env_sig, _ = _make_stub_env(
+        env_sig, _ = self._make_wave4_debloat_stub_env(
+            tmp_path,
             "sigterm_cleanup",
             xcrun_body=(
                 f"#!/bin/sh\n"
@@ -1434,6 +1462,326 @@ Connected Ports:
             if proc_sig.poll() is None:
                 proc_sig.kill()
                 proc_sig.wait(timeout=5)
+
+    def test_debloat_watchdog_zero_orphan_sleeps_exit_125_and_mktemp_signal_cleanup(
+        self, tmp_path: Path
+    ) -> None:
+        """Verify debloat run_with_timeout leaves 0 orphaned sleeps, exits 125 consistently on
+        mktemp failure, and cleans up TIMEOUT_WORK_DIR if signaled during workspace creation."""
+        script_text = self._read_debloat_script()
+        lines = script_text.splitlines()
+        idx_vars = next(i for i, line in enumerate(lines) if line.startswith("TIMEOUT_WORK_DIR="))
+        idx_tree = next(i for i, line in enumerate(lines) if line.startswith("_sbx_collect_tree()"))
+        idx_traps_end = (
+            next(i for i, line in enumerate(lines) if line == "install_signal_traps") + 1
+        )
+        preamble = "\n".join(
+            [
+                "set -euo pipefail",
+                "UI_STATE_TMP=''",
+                "UI_STATE_LOCK_DIR=''",
+                "SSHD_VALIDATION_PENDING=0",
+                "SSHD_STAGE_TMP=''",
+                "SSHD_PRESERVE_BACKUP=0",
+                "SSHD_BACKUP_TMP=''",
+                "SSHD_LOCK_DIR=''",
+                "cleanup_ui_state_temps() { :; }",
+                "cleanup_sshd_temps() { :; }",
+                *lines[idx_vars : idx_vars + 8],
+                *lines[idx_tree:idx_traps_end],
+            ]
+        )
+
+        # 1. Subreaper child probe: 60 fast commands must leave ZERO live orphaned sleeps.
+        probe_tmpdir = tmp_path / "orphan_probe_tmp"
+        probe_tmpdir.mkdir()
+        subreaper_py = (
+            "import ctypes, os, subprocess, sys\n"
+            "from pathlib import Path\n"
+            "libc = ctypes.CDLL('libc.so.6')\n"
+            "assert libc.prctl(36, 1, 0, 0, 0) == 0\n"
+            "harness = Path(sys.argv[1]).read_text(encoding='utf-8')\n"
+            "p = subprocess.run(\n"
+            "    ['bash', '-O', 'compat32', '-s'],\n"
+            "    input=harness,\n"
+            "    env={'PATH': '/usr/bin:/bin', 'TMPDIR': sys.argv[2]},\n"
+            "    capture_output=True, text=True, timeout=20,\n"
+            ")\n"
+            "assert p.returncode == 0, p.stderr\n"
+            "me = os.getpid()\n"
+            "orphans = []\n"
+            "for entry in os.listdir('/proc'):\n"
+            "    if not entry.isdigit(): continue\n"
+            "    try:\n"
+            "        st = Path(f'/proc/{entry}/stat').read_text()\n"
+            "        rp = st.rfind(')')\n"
+            "        fields = st[rp+2:].split()\n"
+            "        if int(fields[1]) == me and fields[0] != 'Z':\n"
+            "            orphans.append((int(entry), st[st.find('(')+1:rp]))\n"
+            "    except OSError:\n"
+            "        pass\n"
+            "assert orphans == [], f'Live orphaned descendants: {orphans}'\n"
+        )
+        orphan_harness = tmp_path / "orphan_harness.sh"
+        orphan_harness.write_text(
+            preamble + "\nfor _i in $(seq 1 60); do run_with_timeout 5 true; done\ncleanup_temps\n",
+            encoding="utf-8",
+        )
+        if Path("/proc").is_dir():
+            sub_proc = subprocess.run(
+                [sys.executable, "-c", subreaper_py, str(orphan_harness), str(probe_tmpdir)],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            assert sub_proc.returncode == 0, sub_proc.stderr
+            assert list(probe_tmpdir.glob(".simbox-to.*")) == []
+
+        # 2. Both run_with_timeout and run_with_timeout_capture return 125 without launching
+        #    the wrapped command when both TMPDIR and /tmp mktemp calls fail.
+        should_not_run = tmp_path / "never_created"
+        fail_mktemp_harness = (
+            preamble
+            + "\nmktemp() { return 1; }\n"
+            + f"rc1=0; run_with_timeout 5 touch {shlex.quote(str(should_not_run))} || rc1=$?\n"
+            + "rc2=0; run_with_timeout_capture 5 touch "
+            + f"{shlex.quote(str(should_not_run))} || rc2=$?\n"
+            + 'printf "rc1=%s rc2=%s\\n" "$rc1" "$rc2"\n'
+        )
+        fail_proc = subprocess.run(
+            _bash_compat32_argv("-s"),
+            input=fail_mktemp_harness,
+            capture_output=True,
+            text=True,
+            env={"PATH": "/usr/bin:/bin", "TMPDIR": str(tmp_path)},
+            timeout=15,
+            check=False,
+        )
+        assert fail_proc.returncode == 0, fail_proc.stderr
+        assert "rc1=125 rc2=125" in fail_proc.stdout
+        assert not should_not_run.exists()
+
+        # 3. HUP / INT / TERM arriving during mktemp -d inside _ensure_timeout_work_dir
+        #    must still remove the newly created .simbox-to.* directory before exiting.
+        #    Reset HUP/INT/TERM to SIG_DFL before execing bash because non-interactive
+        #    shells cannot trap a signal inherited as SIG_IGN from a parent runner.
+        sig_exec_py = (
+            "import os, signal, sys\n"
+            "for _s in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):\n"
+            "    signal.signal(_s, signal.SIG_DFL)\n"
+            "os.execv(sys.argv[1], sys.argv[1:])\n"
+        )
+        for sig_name, expected_rc in (("HUP", 129), ("INT", 130), ("TERM", 143)):
+            sig_dir = tmp_path / f"mktemp_sig_{sig_name}"
+            sig_dir.mkdir()
+            sig_harness = (
+                preamble
+                + "\n_real_mktemp=$(command -v mktemp)\n"
+                + "mktemp() {\n"
+                + '  local d=""\n'
+                + '  d="$("$_real_mktemp" "$@")"\n'
+                + f'  kill -{sig_name} "$$"\n'
+                + '  printf "%s\\n" "$d"\n'
+                + "}\n"
+                + "run_with_timeout 5 true\n"
+            )
+            sp = subprocess.run(
+                [sys.executable, "-S", "-c", sig_exec_py, *_bash_compat32_argv("-s")],
+                input=sig_harness,
+                capture_output=True,
+                text=True,
+                env={"PATH": "/usr/bin:/bin", "TMPDIR": str(sig_dir)},
+                timeout=15,
+                check=False,
+            )
+            assert sp.returncode == expected_rc, f"{sig_name}: rc={sp.returncode} err={sp.stderr}"
+            assert list(sig_dir.glob(".simbox-to.*")) == []
+
+        # 4. Canceling an already-expired watchdog mid-grace (after the leader exits on
+        #    TERM) must still SIGKILL any TERM-ignoring grandchild captured in $_wd_tree.
+        grace_dir = tmp_path / "grace_cancel"
+        grace_dir.mkdir()
+        leader_pid_file = grace_dir / "leader.pid"
+        gc_pid_file = grace_dir / "gc.pid"
+        grace_script = (
+            f"printf '%s\\n' \"$$\" > {shlex.quote(str(leader_pid_file))}\n"
+            'sh -c \'trap "" TERM; printf "%s\\n" "$$" > "$1"; exec sleep 30\' '
+            f"_ {shlex.quote(str(gc_pid_file))} &\n"
+            "exec sleep 30\n"
+        )
+        grace_cmd = grace_dir / "cmd.sh"
+        grace_cmd.write_text("#!/bin/sh\n" + grace_script, encoding="utf-8")
+        grace_cmd.chmod(0o755)
+        grace_harness_file = grace_dir / "harness.sh"
+        grace_harness_file.write_text(
+            preamble + f"\nrun_with_timeout 1 {shlex.quote(str(grace_cmd))}\n",
+            encoding="utf-8",
+        )
+        if Path("/proc").is_dir():
+            # Run inside a child subreaper so adopted grandchildren are reaped directly
+            # with waitpid (immune to host zombie-reaping timing or outer subreapers)
+            # and we can assert exact SIGKILL termination.
+            grace_subreaper_py = (
+                "import contextlib, ctypes, os, signal, subprocess, sys, time\n"
+                "from pathlib import Path\n"
+                "libc = ctypes.CDLL('libc.so.6')\n"
+                "assert libc.prctl(36, 1, 0, 0, 0) == 0\n"
+                "for _s in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):\n"
+                "    signal.signal(_s, signal.SIG_DFL)\n"
+                "grace_dir = Path(sys.argv[1])\n"
+                "leader_f = Path(sys.argv[2])\n"
+                "gc_f = Path(sys.argv[3])\n"
+                "bash_argv = sys.argv[4:]\n"
+                "def _is_live(pid: int) -> bool:\n"
+                "    try:\n"
+                "        st = Path(f'/proc/{pid}/stat').read_text(encoding='utf-8')\n"
+                "        return st[st.rfind(')') + 2 :].split()[0] != 'Z'\n"
+                "    except OSError:\n"
+                "        return False\n"
+                "proc = subprocess.Popen(\n"
+                "    bash_argv,\n"
+                "    stdin=subprocess.DEVNULL,\n"
+                "    stdout=subprocess.PIPE,\n"
+                "    stderr=subprocess.PIPE,\n"
+                "    text=True,\n"
+                "    env={'PATH': '/usr/bin:/bin', 'TMPDIR': str(grace_dir)},\n"
+                ")\n"
+                "gc_pid = None\n"
+                "try:\n"
+                "    deadline = time.monotonic() + 8.0\n"
+                "    while time.monotonic() < deadline and (\n"
+                "        not leader_f.exists()\n"
+                "        or not gc_f.exists()\n"
+                "        or not leader_f.read_text(encoding='utf-8').strip()\n"
+                "        or not gc_f.read_text(encoding='utf-8').strip()\n"
+                "    ):\n"
+                "        time.sleep(0.02)\n"
+                "    assert leader_f.exists() and leader_f.read_text().strip(), 'no leader pid'\n"
+                "    assert gc_f.exists() and gc_f.read_text().strip(), 'no grandchild pid'\n"
+                "    leader_pid = int(leader_f.read_text(encoding='utf-8').strip())\n"
+                "    gc_pid = int(gc_f.read_text(encoding='utf-8').strip())\n"
+                "    assert leader_pid != gc_pid\n"
+                "    leader_dead = False\n"
+                "    while time.monotonic() < deadline:\n"
+                "        if not _is_live(leader_pid):\n"
+                "            leader_dead = True\n"
+                "            break\n"
+                "        time.sleep(0.02)\n"
+                "    assert leader_dead, f'leader {leader_pid} did not exit on watchdog timeout'\n"
+                "    assert _is_live(gc_pid), f'grandchild {gc_pid} exited before cancel'\n"
+                "    proc.terminate()\n"
+                "    _, err = proc.communicate(timeout=5)\n"
+                "    assert proc.returncode == 143, f'expected 143, got {proc.returncode}: {err}'\n"
+                "    reap_deadline = time.monotonic() + 1.5\n"
+                "    reaped_status = None\n"
+                "    while time.monotonic() < reap_deadline:\n"
+                "        try:\n"
+                "            wpid, wst = os.waitpid(gc_pid, os.WNOHANG)\n"
+                "        except ChildProcessError:\n"
+                "            assert not _is_live(gc_pid), f'gc {gc_pid} still live'\n"
+                "            reaped_status = -1\n"
+                "            break\n"
+                "        if wpid == gc_pid:\n"
+                "            reaped_status = wst\n"
+                "            break\n"
+                "        time.sleep(0.02)\n"
+                "    assert reaped_status is not None, f'gc {gc_pid} survived mid-grace cancel'\n"
+                "    if reaped_status >= 0:\n"
+                "        sig_killed = os.WIFSIGNALED(reaped_status)\n"
+                "        term_sig = os.WTERMSIG(reaped_status) if sig_killed else -1\n"
+                "        assert sig_killed and term_sig == signal.SIGKILL, (\n"
+                "            f'expected SIGKILL for gc {gc_pid}, got status={reaped_status}'\n"
+                "        )\n"
+                "finally:\n"
+                "    if proc.poll() is None:\n"
+                "        proc.kill()\n"
+                "        proc.wait(timeout=5)\n"
+                "    if gc_pid is not None:\n"
+                "        with contextlib.suppress(OSError):\n"
+                "            os.kill(gc_pid, signal.SIGKILL)\n"
+                "        with contextlib.suppress(OSError):\n"
+                "            os.waitpid(gc_pid, 0)\n"
+            )
+            grace_proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-S",
+                    "-c",
+                    grace_subreaper_py,
+                    str(grace_dir),
+                    str(leader_pid_file),
+                    str(gc_pid_file),
+                    *_bash_compat32_argv(str(grace_harness_file)),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+            assert grace_proc.returncode == 0, grace_proc.stderr
+            assert list(grace_dir.glob(".simbox-to.*")) == []
+        else:
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-S",
+                    "-c",
+                    sig_exec_py,
+                    *_bash_compat32_argv(str(grace_harness_file)),
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env={"PATH": "/usr/bin:/bin", "TMPDIR": str(grace_dir)},
+            )
+            gc_pid: int | None = None
+            try:
+                deadline = time.monotonic() + 8.0
+                while time.monotonic() < deadline and (
+                    not leader_pid_file.exists()
+                    or not gc_pid_file.exists()
+                    or not leader_pid_file.read_text(encoding="utf-8").strip()
+                    or not gc_pid_file.read_text(encoding="utf-8").strip()
+                ):
+                    time.sleep(0.02)
+                assert leader_pid_file.exists() and leader_pid_file.read_text().strip()
+                assert gc_pid_file.exists() and gc_pid_file.read_text().strip()
+                leader_pid = int(leader_pid_file.read_text(encoding="utf-8").strip())
+                gc_pid = int(gc_pid_file.read_text(encoding="utf-8").strip())
+                assert leader_pid != gc_pid
+                leader_dead = False
+                while time.monotonic() < deadline:
+                    try:
+                        os.kill(leader_pid, 0)
+                    except ProcessLookupError:
+                        leader_dead = True
+                        break
+                    time.sleep(0.02)
+                assert leader_dead, f"leader {leader_pid} did not exit on watchdog timeout"
+                os.kill(gc_pid, 0)
+                proc.terminate()
+                _, err = proc.communicate(timeout=5)
+                assert proc.returncode == 143, f"expected 143, got {proc.returncode}: {err}"
+                reap_deadline = time.monotonic() + 1.5
+                gc_alive = True
+                while time.monotonic() < reap_deadline:
+                    try:
+                        os.kill(gc_pid, 0)
+                    except ProcessLookupError:
+                        gc_alive = False
+                        break
+                    time.sleep(0.02)
+                assert not gc_alive, f"TERM-ignoring grandchild {gc_pid} survived mid-grace cancel"
+                assert list(grace_dir.glob(".simbox-to.*")) == []
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                if gc_pid is not None:
+                    with contextlib.suppress(OSError):
+                        os.kill(gc_pid, signal.SIGKILL)
 
     def test_wave4_round2_indented_enumerate_redos_and_expanduser_error_translation(
         self, tmp_path: Path
@@ -2992,6 +3340,41 @@ Port:
         assert ssh.run.call_args_list[2].kwargs["timeout"] == pytest.approx(160.0)
         assert ssh.run.call_args_list[3].kwargs["timeout"] == pytest.approx(160.0)
 
+        # Max host SSH timeout must stay below Linux epoll/poll INT32_MAX ms cap
+        # across _exec, run_bytes, run_stdout_to_file, and run_stream_stdin.
+        from simbox.iphone import _MAX_HOST_SSH_TIMEOUT_SECS
+
+        assert _MAX_HOST_SSH_TIMEOUT_SECS < 2_147_483.0
+        real_ssh = GuestSshClient(SshConfig(port=2222, multiplex=False))
+        noop_argv = [sys.executable, "-c", "pass"]
+        with patch.object(real_ssh, "build_ssh_argv", return_value=noop_argv):
+            assert (
+                real_ssh._exec(
+                    noop_argv, timeout=_MAX_HOST_SSH_TIMEOUT_SECS, action="max"
+                ).returncode
+                == 0
+            )
+            assert real_ssh.run_bytes("true", timeout=_MAX_HOST_SSH_TIMEOUT_SECS).returncode == 0
+            out_file = tmp_path / "max_to_out.bin"
+            assert (
+                real_ssh.run_stdout_to_file(
+                    "true", out_file, max_bytes=1024, timeout=_MAX_HOST_SSH_TIMEOUT_SECS
+                )
+                == 0
+            )
+            assert (
+                real_ssh.run_stream_stdin(
+                    "true",
+                    lambda fh: fh.write(b""),
+                    timeout=_MAX_HOST_SSH_TIMEOUT_SECS,
+                ).returncode
+                == 0
+            )
+
+    def test_wave5_install_app_compat32_timeout_and_cleanup(self, tmp_path: Path) -> None:
+        ssh = MagicMock(spec=GuestSshClient)
+        bridge = IphoneBridge(ssh)
+
         # 6. install_app accounts for tar elapsed time via SECONDS=0 / _sbx_rem, wraps
         #    xcrun simctl install in _wrap_guest_timeout, and cleans up remote_tmp under compat32.
         app_dir = tmp_path / "Demo.app"
@@ -3008,7 +3391,7 @@ Port:
         assert "420" in install_cmd
         assert ssh.run_stream_stdin.call_args.kwargs["timeout"] == pytest.approx(430.0)
 
-        # Execute the real install_app shell script under bash -O compat32 (with a 2s timeout):
+        # Execute the real install_app shell script under bash -O compat32 (with a 1s timeout):
         # (a) fast xcrun succeeds and outer EXIT trap cleans up remote_tmp;
         # (b) stalled xcrun triggers exit 124 and outer EXIT trap still cleans up remote_tmp.
         import io
@@ -3099,6 +3482,7 @@ Port:
             assert not xcrun_called.exists()
             assert not isolated_guest_tmp.exists()
 
+    def test_wave5_watchdog_uses_wall_clock_seconds_not_sleep_count(self, tmp_path: Path) -> None:
         # Watchdog loop uses wall-clock SECONDS (not sleep-iteration count), so heavy CPU
         # load stretching `sleep 1` to 3s still triggers a 3s timeout after 1 loop tick
         # (+ at most 1 post-TERM grace `sleep 1`, i.e. 1..2 calls vs 3..4 under counting).
@@ -3134,36 +3518,13 @@ Port:
         sleep_calls = len(sleep_count_file.read_text(encoding="utf-8").splitlines())
         assert 1 <= sleep_calls <= 2
 
-        # Max host SSH timeout must stay below Linux epoll/poll INT32_MAX ms cap
-        # across _exec, run_bytes, run_stdout_to_file, and run_stream_stdin.
-        from simbox.iphone import _MAX_GUEST_TIMEOUT_SECS, _MAX_HOST_SSH_TIMEOUT_SECS
+    def test_wave5_invalid_and_overflowing_timeouts_rejected(self, tmp_path: Path) -> None:
+        from simbox.iphone import _MAX_GUEST_TIMEOUT_SECS
 
-        assert _MAX_HOST_SSH_TIMEOUT_SECS < 2_147_483.0
-        real_ssh = GuestSshClient(SshConfig(port=2222, multiplex=False))
-        noop_argv = [sys.executable, "-c", "pass"]
-        with patch.object(real_ssh, "build_ssh_argv", return_value=noop_argv):
-            assert (
-                real_ssh._exec(
-                    noop_argv, timeout=_MAX_HOST_SSH_TIMEOUT_SECS, action="max"
-                ).returncode
-                == 0
-            )
-            assert real_ssh.run_bytes("true", timeout=_MAX_HOST_SSH_TIMEOUT_SECS).returncode == 0
-            out_file = tmp_path / "max_to_out.bin"
-            assert (
-                real_ssh.run_stdout_to_file(
-                    "true", out_file, max_bytes=1024, timeout=_MAX_HOST_SSH_TIMEOUT_SECS
-                )
-                == 0
-            )
-            assert (
-                real_ssh.run_stream_stdin(
-                    "true",
-                    lambda fh: fh.write(b""),
-                    timeout=_MAX_HOST_SSH_TIMEOUT_SECS,
-                ).returncode
-                == 0
-            )
+        ssh = MagicMock(spec=GuestSshClient)
+        bridge = IphoneBridge(ssh)
+        app_dir = tmp_path / "Demo.app"
+        app_dir.mkdir()
 
         # Invalid & overflowing timeouts rejected consistently across all timeout parameters.
         for bad_to in (

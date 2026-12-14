@@ -89,7 +89,9 @@ def test_console_and_worker_auth_separate(tmp_path: Path, *, enabled: bool) -> N
         manager=Mock(stop_event=threading.Event()),
         auth_token=token,
     ) as server:
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
         thread.start()
 
         def post(path: str, auth: str = "") -> tuple[int, dict[str, str]]:
@@ -119,8 +121,13 @@ def test_console_and_worker_auth_separate(tmp_path: Path, *, enabled: bool) -> N
 @pytest.mark.parametrize("failure", [ConnectionError(), UploadRejected("too large")])
 def test_reconnect_retries_result_without_replaying_command(failure: Exception) -> None:
     manager = Mock()
-    manager.stop_event = threading.Event()
-    manager.request_shutdown.side_effect = manager.stop_event.set
+    stop_event = threading.Event()
+    orig_wait = stop_event.wait
+    manager.stop_event = Mock(wraps=stop_event)
+    manager.stop_event.wait.side_effect = lambda timeout=None: orig_wait(
+        0.0 if timeout == 1 else timeout
+    )
+    manager.request_shutdown.side_effect = stop_event.set
     action = {"id": "a", "command": {"op": "frame", "name": "phone"}}
     with (
         patch("simbox.deploy.worker.summary", return_value={}),
@@ -231,7 +238,9 @@ def test_shutdown_after_pair_commit_delivers_saved_credential(tmp_path: Path) ->
             server._shutdown_signaled = True
             return key
 
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
         thread.start()
         conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=3)
         try:

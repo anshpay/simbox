@@ -1,0 +1,70 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+
+language: "en-US"
+
+reviews:
+  profile: "chill"
+  request_changes_workflow: false
+  high_level_summary: false
+  high_level_summary_in_walkthrough: false
+  changed_files_summary: false
+  sequence_diagrams: false
+  estimate_code_review_effort: false
+  assess_linked_issues: false
+  related_issues: false
+  related_prs: false
+  suggested_labels: false
+  suggested_reviewers: false
+  enable_prompt_for_ai_agents: false
+  poem: false
+  in_progress_fortune: false
+  collapse_walkthrough: true
+  review_status: true
+  abort_on_close: true
+  path_filters:
+    - "!docs/assets/**"
+
+  auto_review:
+    enabled: true
+    drafts: false
+    auto_incremental_review: true
+    auto_pause_after_reviewed_commits: 3
+    base_branches:
+      - ".*"
+
+  pre_merge_checks:
+    title:
+      mode: "off"
+    description:
+      mode: "off"
+    issue_assessment:
+      mode: "off"
+
+  finishing_touches:
+    unit_tests:
+      enabled: false
+
+  tools:
+    # Do not serialize review start behind GitHub Actions; CI rulesets already gate merges.
+    github-checks:
+      enabled: false
+    # Ruff (enforced locally and in ci.yml) already covers Python linting/formatting
+    # (including flake8/pylint rule equivalents), and shellcheck runs in ci.yml / docker.yml.
+    ruff:
+      enabled: false
+    shellcheck:
+      enabled: false
+    flake8:
+      enabled: false
+    pylint:
+      enabled: false
+
+knowledge_base:
+  web_search:
+    enabled: false
+  code_guidelines:
+    enabled: true
+    filePatterns:
+      - "AGENTS.md"
+      - "COMMON_ISSUES.md"
+      - "ARCHITECTURE.md"

@@ -13,7 +13,16 @@ from pathlib import Path
 from playwright.sync_api import Page, expect, sync_playwright
 
 
-def remote(page: Page, home: Path) -> None:
+def check_deployment_report(page: Page, token: str) -> None:
+    page.get_by_text("Review deployment report").click()
+    with page.expect_download() as download:
+        page.get_by_role("button", name="Download report").click()
+    report = download.value.path().read_text(encoding="utf-8")
+    assert token not in report
+    assert json.loads(report)["simulator"] == "unavailable"
+
+
+def remote(page: Page, home: Path, token: str) -> None:
     # Hold one real response after the gateway commits, then change UI state.
     page.evaluate("""() => {
         const send = window.fetch.bind(window);
@@ -58,6 +67,9 @@ def remote(page: Page, home: Path) -> None:
             expect(page.locator("#remote-device")).to_contain_text(
                 "second · Running", timeout=15000
             )
+            expect(page.locator("#worker-help")).to_contain_text(
+                "Last task: succeeded", timeout=15000
+            )
             page.locator("#remote-view").click()
             screen = page.locator("#remote-screen")
             expect(screen).to_be_visible()
@@ -83,6 +95,8 @@ def remote(page: Page, home: Path) -> None:
         finally:
             worker.kill()
             worker.wait(timeout=5)
+    # Overlap the independent deployment-report check with the 15s offline transition.
+    check_deployment_report(page, token)
     expect(page.locator("#worker-state")).to_have_text("Offline", timeout=22000)
     expect(screen).to_be_hidden()
     with subprocess.Popen(argv, env=env) as resumed:
@@ -111,13 +125,7 @@ def main() -> None:
         expect(page.locator("#btn-boot")).to_be_disabled()
         expect(page.locator("#cap-grid")).to_contain_text("512 MiB")
         with tempfile.TemporaryDirectory() as tmp:
-            remote(page, Path(tmp))
-        page.get_by_text("Review deployment report").click()
-        with page.expect_download() as download:
-            page.get_by_role("button", name="Download report").click()
-        report = download.value.path().read_text(encoding="utf-8")
-        assert token not in report
-        assert json.loads(report)["simulator"] == "unavailable"
+            remote(page, Path(tmp), token)
         page.reload()
         expect(page.locator("#dashboard")).to_be_visible()
         page.get_by_role("button", name="Sign Out").click()

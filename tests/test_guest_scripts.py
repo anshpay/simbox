@@ -1010,7 +1010,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
             "# comment\nInclude /etc/ssh/sshd_config.d/*\n", encoding="utf-8"
         )
 
-        # Stub defaults, sysctl, launchctl, xcrun, sudo, sshd, mdutil, pmset, and chmod wrapper
+        # Stub defaults, sysctl, launchctl, xcrun, sudo, sshd, mdutil, pmset, pgrep, and chmod
         (bin_dir / "defaults").write_text(
             f'#!/bin/sh\ncat >/dev/null\necho "defaults $*" >> {shlex.quote(str(call_log))}\n',
             encoding="utf-8",
@@ -1020,7 +1020,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
             encoding="utf-8",
         )
         (bin_dir / "launchctl").write_text(
-            f'#!/bin/sh\ncat >/dev/null\necho "launchctl $*" >> {shlex.quote(str(call_log))}\n',
+            f'#!/bin/sh\necho "launchctl $*" >> {shlex.quote(str(call_log))}\n',
             encoding="utf-8",
         )
         (bin_dir / "xcrun").write_text(
@@ -1061,7 +1061,8 @@ class TestCompoundProbeFastXcodeAndDebloat:
             encoding="utf-8",
         )
         for tool in ("mdutil", "pmset"):
-            (bin_dir / tool).write_text("#!/bin/sh\ncat >/dev/null\nexit 0\n", encoding="utf-8")
+            (bin_dir / tool).write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (bin_dir / "pgrep").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
         for script in bin_dir.iterdir():
             script.chmod(0o755)
 
@@ -1223,7 +1224,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
         )
         # Leading-zero ncpu ("08") must NOT trigger bash octal error and must clamp to 4
         (bin_dir / "sysctl").write_text("#!/bin/sh\ncat >/dev/null\necho 08\n", encoding="utf-8")
-        (bin_dir / "launchctl").write_text("#!/bin/sh\ncat >/dev/null\nexit 0\n", encoding="utf-8")
+        (bin_dir / "launchctl").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         # Parenthesized simulator device name + non-UUID noise
         (bin_dir / "xcrun").write_text(
             f"#!/bin/sh\ncat >/dev/null\n"
@@ -1250,7 +1251,8 @@ class TestCompoundProbeFastXcodeAndDebloat:
             encoding="utf-8",
         )
         for tool in ("mdutil", "pmset"):
-            (bin_dir / tool).write_text("#!/bin/sh\ncat >/dev/null\nexit 0\n", encoding="utf-8")
+            (bin_dir / tool).write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (bin_dir / "pgrep").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
         for script in bin_dir.iterdir():
             script.chmod(0o755)
 
@@ -1421,8 +1423,9 @@ class TestCompoundProbeFastXcodeAndDebloat:
         conf_file = sshd_conf_d / "99-simbox.conf"
 
         for tool in ("defaults", "launchctl", "xcrun", "mdutil", "pmset"):
-            (bin_dir / tool).write_text("#!/bin/sh\ncat >/dev/null\nexit 0\n", encoding="utf-8")
-        (bin_dir / "sysctl").write_text("#!/bin/sh\ncat >/dev/null\necho 4\n", encoding="utf-8")
+            (bin_dir / tool).write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (bin_dir / "pgrep").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        (bin_dir / "sysctl").write_text("#!/bin/sh\necho 4\n", encoding="utf-8")
         (bin_dir / "sudo").write_text(
             '#!/bin/sh\nif [ "$1" = "-n" ]; then shift; fi\nexec "$@"\n',
             encoding="utf-8",
@@ -1611,8 +1614,9 @@ class TestCompoundProbeFastXcodeAndDebloat:
             encoding="utf-8",
         )
         for tool in ("mdutil", "pmset", "launchctl", "xcrun"):
-            (bin_dir / tool).write_text("#!/bin/sh\ncat >/dev/null\nexit 0\n", encoding="utf-8")
-        (bin_dir / "sysctl").write_text("#!/bin/sh\ncat >/dev/null\necho 4\n", encoding="utf-8")
+            (bin_dir / tool).write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (bin_dir / "pgrep").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        (bin_dir / "sysctl").write_text("#!/bin/sh\necho 4\n", encoding="utf-8")
         (bin_dir / "sudo").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
         for script in bin_dir.iterdir():
             script.chmod(0o755)
@@ -1758,12 +1762,9 @@ class TestCompoundProbeFastXcodeAndDebloat:
             priv_bin = tmp_path / "priv_sshd_bin"
             priv_bin.mkdir()
             for tool in ("defaults", "mdutil", "pmset", "launchctl", "xcrun", "sshd"):
-                (priv_bin / tool).write_text(
-                    "#!/bin/sh\ncat >/dev/null\nexit 0\n", encoding="utf-8"
-                )
-            (priv_bin / "sysctl").write_text(
-                "#!/bin/sh\ncat >/dev/null\necho 4\n", encoding="utf-8"
-            )
+                (priv_bin / tool).write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            (priv_bin / "pgrep").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            (priv_bin / "sysctl").write_text("#!/bin/sh\necho 4\n", encoding="utf-8")
             sudo_log = tmp_path / "sudo_priv.log"
             real_chmod = next(
                 (p for p in ("/usr/bin/chmod", "/bin/chmod") if os.path.exists(p)), None
@@ -1854,6 +1855,7 @@ class TestCompoundProbeFastXcodeAndDebloat:
 
         (bin_dir / "defaults").write_text(
             "#!/bin/sh\n"
+            "cat >/dev/null\n"
             f'echo "$*" >> {shlex.quote(str(defaults_log))}\n'
             f'mode="$(cat {shlex.quote(str(defaults_mode))})"\n'
             'if [ "$1" = "read" ]; then\n'
@@ -1903,8 +1905,9 @@ class TestCompoundProbeFastXcodeAndDebloat:
             encoding="utf-8",
         )
         for tool in ("mdutil", "pmset", "launchctl", "xcrun"):
-            (bin_dir / tool).write_text("#!/bin/sh\ncat >/dev/null\nexit 0\n", encoding="utf-8")
-        (bin_dir / "sysctl").write_text("#!/bin/sh\ncat >/dev/null\necho 4\n", encoding="utf-8")
+            (bin_dir / tool).write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (bin_dir / "pgrep").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        (bin_dir / "sysctl").write_text("#!/bin/sh\necho 4\n", encoding="utf-8")
         (bin_dir / "sudo").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
         for script in bin_dir.iterdir():
             script.chmod(0o755)
@@ -2191,12 +2194,9 @@ class TestCompoundProbeFastXcodeAndDebloat:
             sshd_bin_dir = tmp_path / "r2_sshd_bin"
             sshd_bin_dir.mkdir()
             for tool in ("defaults", "mdutil", "pmset", "launchctl", "xcrun"):
-                (sshd_bin_dir / tool).write_text(
-                    "#!/bin/sh\ncat >/dev/null\nexit 0\n", encoding="utf-8"
-                )
-            (sshd_bin_dir / "sysctl").write_text(
-                "#!/bin/sh\ncat >/dev/null\necho 4\n", encoding="utf-8"
-            )
+                (sshd_bin_dir / tool).write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            (sshd_bin_dir / "pgrep").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            (sshd_bin_dir / "sysctl").write_text("#!/bin/sh\necho 4\n", encoding="utf-8")
             sshd_behavior = tmp_path / "r2_sshd_behavior.txt"
             sshd_behavior.write_text("t_fail", encoding="utf-8")
             (sshd_bin_dir / "sshd").write_text(
@@ -2372,8 +2372,9 @@ class TestCompoundProbeFastXcodeAndDebloat:
             encoding="utf-8",
         )
         for tool in ("mdutil", "pmset", "launchctl", "xcrun"):
-            (bin_dir / tool).write_text("#!/bin/sh\ncat >/dev/null\nexit 0\n", encoding="utf-8")
-        (bin_dir / "sysctl").write_text("#!/bin/sh\ncat >/dev/null\necho 4\n", encoding="utf-8")
+            (bin_dir / tool).write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (bin_dir / "pgrep").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        (bin_dir / "sysctl").write_text("#!/bin/sh\necho 4\n", encoding="utf-8")
         (bin_dir / "sudo").write_text(
             '#!/bin/sh\nif [ "$1" = "-n" ]; then shift; fi\nexec "$@"\n',
             encoding="utf-8",
@@ -2706,8 +2707,9 @@ class TestCompoundProbeFastXcodeAndDebloat:
             encoding="utf-8",
         )
         for tool in ("mdutil", "pmset", "launchctl", "xcrun"):
-            (bin_dir / tool).write_text("#!/bin/sh\ncat >/dev/null\nexit 0\n", encoding="utf-8")
-        (bin_dir / "sysctl").write_text("#!/bin/sh\ncat >/dev/null\necho 4\n", encoding="utf-8")
+            (bin_dir / tool).write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (bin_dir / "pgrep").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        (bin_dir / "sysctl").write_text("#!/bin/sh\necho 4\n", encoding="utf-8")
         (bin_dir / "sudo").write_text(
             '#!/bin/sh\nif [ "$1" = "-n" ]; then shift; fi\nexec "$@"\n',
             encoding="utf-8",

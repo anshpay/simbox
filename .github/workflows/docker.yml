@@ -17,10 +17,14 @@ on:
       - "pyproject.toml"
       - "src/simbox/**"
       - ".github/workflows/docker.yml"
-  # Required on every PR, including changes outside the current Python tree.
+  # Required on every PR (including stacked PRs targeting non-main branches),
+  # including changes outside the current Python tree.
   pull_request:
-    branches: [main]
   merge_group:
+
+concurrency:
+  group: docker-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -35,12 +39,21 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: .github/scripts/check-deploy.py
+          cache-suffix: deploy-templates
+
       - name: Validate provider settings and Render Blueprint
         run: |
-          python -m pip install PyYAML==6.0.3 jsonschema==4.26.0
           curl -fsSL --proto '=https' --max-time 25 --retry 3 --max-filesize 2097152 \
             https://render.com/schema/render.yaml.json -o "$RUNNER_TEMP/render.json"
-          python .github/scripts/check-deploy.py "$RUNNER_TEMP/render.json" "$RUNNER_TEMP/vm.yml"
+          uv run --no-project --with PyYAML==6.0.3 --with jsonschema==4.26.0 \
+            python .github/scripts/check-deploy.py "$RUNNER_TEMP/render.json" "$RUNNER_TEMP/vm.yml"
+
       - name: Validate cloud-init and Compose variants
         run: |
           if ! command -v cloud-init >/dev/null; then
@@ -72,13 +85,11 @@ jobs:
           done
 
   build-and-publish:
-    needs: templates
     timeout-minutes: 25
     # Playwright 1.56 has no Chromium headless shell for Ubuntu 26.04.
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-      packages: write
     strategy:
       fail-fast: false
       matrix:
@@ -93,6 +104,13 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: .github/scripts/console-smoke.py
+          cache-suffix: playwright-smoke
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
@@ -101,11 +119,13 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          flavor: |
+            latest=false
           labels: |
             org.opencontainers.image.description=Linux simulator and VM orchestrator. Check Apple's hardware and hosting restrictions before setup. Violations can put apps and developer membership at risk. See https://github.com/${{ github.repository }}/blob/main/NOTICE.md#apple-licensing-risks
           tags: |
             type=raw,value=${{ matrix.primary_tag }},enable={{is_default_branch}}
-            type=semver,pattern={{version}}${{ matrix.tag_suffix }}
+            type=semver,pattern={{version}},suffix=${{ matrix.tag_suffix }}
             type=sha,prefix=sha-,suffix=${{ matrix.tag_suffix }}
 
       - name: Build clean-room image (${{ matrix.target }})
@@ -120,30 +140,119 @@ jobs:
           cache-from: type=gha,scope=${{ matrix.target }}
           cache-to: ${{ github.event_name == 'push' && format('type=gha,mode=max,scope={0}', matrix.target) || '' }}
 
+      - name: Cache Playwright Chromium headless shell
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: ms-playwright-${{ runner.os }}-ubuntu24.04-1.56.0
+
       - name: Test restricted container, browser onboarding and volume replacement
         env:
           IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
         run: |
-          python -m pip install playwright==1.56.0
-          python -m playwright install --with-deps chromium --only-shell
-          bash .github/scripts/deploy-smoke.sh "$(head -n1 <<< "$IMAGE_TAGS")"
+          uv venv --python "$(command -v python3)" "$RUNNER_TEMP/pw-venv"
+          uv pip install --python "$RUNNER_TEMP/pw-venv/bin/python" playwright==1.56.0
+          pw_py="$RUNNER_TEMP/pw-venv/bin/python"
+          probe_cmd='from playwright.sync_api import sync_playwright; p = sync_playwright().start(); b = p.chromium.launch(); b.close(); p.stop()'
+          if ! "$pw_py" -c "$probe_cmd" >/dev/null 2>&1; then
+            "$pw_py" -m playwright install chromium --only-shell
+            if ! "$pw_py" -c "$probe_cmd" >/dev/null 2>&1; then
+              "$pw_py" -m playwright install --with-deps chromium --only-shell
+            fi
+          fi
+          PYTHON="$pw_py" bash .github/scripts/deploy-smoke.sh "$(head -n1 <<< "$IMAGE_TAGS")"
+
+      - name: Export tested image artifact (${{ matrix.target }})
+        if: github.event_name == 'push'
+        env:
+          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          out_dir="$RUNNER_TEMP/tested-image"
+          mkdir -p "$out_dir"
+          primary_tag="$(head -n1 <<< "$IMAGE_TAGS")"
+          test -n "$primary_tag"
+          image_id="$(docker image inspect --format '{{.Id}}' "$primary_tag")"
+          test -n "$image_id"
+          printf '%s\n' "$image_id" > "$out_dir/image-id.txt"
+          printf '%s\n' "$IMAGE_TAGS" > "$out_dir/tags.txt"
+          mapfile -t tag_list < <(grep -v '^[[:space:]]*$' "$out_dir/tags.txt")
+          test "${#tag_list[@]}" -gt 0
+          docker save -o "$out_dir/image.tar" "${tag_list[@]}"
+          (cd "$out_dir" && sha256sum image.tar image-id.txt tags.txt > checksums.sha256)
+
+      - name: Upload tested image artifact (${{ matrix.target }})
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tested-image-${{ matrix.target }}
+          path: ${{ runner.temp }}/tested-image
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 1
+          overwrite: true
+
+  publish:
+    # Publish the exact tested image artifact to GHCR only after the single
+    # authoritative templates job AND both image smoke tests pass. PRs skip this.
+    if: github.event_name == 'push'
+    needs: [templates, build-and-publish]
+    timeout-minutes: 15
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: runtime
+          - target: gpu
+
+    steps:
+      - name: Download tested image artifact (${{ matrix.target }})
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tested-image-${{ matrix.target }}
+          path: ${{ runner.temp }}/tested-image
+          digest-mismatch: error
+
+      - name: Verify and load tested image (${{ matrix.target }})
+        run: |
+          in_dir="$RUNNER_TEMP/tested-image"
+          (cd "$in_dir" && sha256sum -c checksums.sha256)
+          expected_id="$(tr -d '\r\n' < "$in_dir/image-id.txt")"
+          test -n "$expected_id"
+          expected_prefix="${REGISTRY,,}/${IMAGE_NAME,,}:"
+          docker load -i "$in_dir/image.tar"
+          tag_count=0
+          while IFS= read -r tag; do
+            test -n "$tag" || continue
+            if [[ "$tag" != "${expected_prefix}"* ]]; then
+              echo "Unexpected tag in tested image artifact: $tag" >&2
+              exit 1
+            fi
+            loaded_id="$(docker image inspect --format '{{.Id}}' "$tag")"
+            if [[ "$loaded_id" != "$expected_id" ]]; then
+              echo "Image ID mismatch for $tag: got $loaded_id, expected $expected_id" >&2
+              exit 1
+            fi
+            tag_count=$((tag_count + 1))
+          done < "$in_dir/tags.txt"
+          test "$tag_count" -gt 0
 
       - name: Log in to GitHub Container Registry
-        if: github.event_name == 'push'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Publish tested image
-        if: github.event_name == 'push'
-        env:
-          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
+      - name: Publish verified image (${{ matrix.target }})
         run: |
           while IFS= read -r tag; do
+            test -n "$tag" || continue
             docker push "$tag"
-          done <<< "$IMAGE_TAGS"
+          done < "$RUNNER_TEMP/tested-image/tags.txt"
 
   cloud-compatibility:
     # Keep this job name stable. The main branch ruleset requires it.

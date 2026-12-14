@@ -3,6 +3,7 @@ from __future__ import annotations
 import tempfile
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -175,3 +176,83 @@ def _isolate_host_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iter
         )
         monkeypatch.setattr("simbox.deploy.probe.shutil.which", lambda _name: None)
         yield
+
+
+# Deterministic 16-bucket balanced scheduling for pytest-xdist (`--dist=worksteal`):
+# Worksteal initially assigns contiguous N/W slices to W workers (W=4 on GitHub
+# Actions, W=8 locally). Dealing heavy subprocess/timeout items round-robin across
+# 16 buckets (divisible by 2, 4, 8, and 16) with slow items at the front of each
+# bucket ensures every worker gets an equal share of slow tests at t=0 and finishes
+# with tiny millisecond unit tests so tail imbalance stays near zero.
+# `test_architecture.py` stays grouped inside a single bucket so its shared AST
+# cache parses src/simbox/ exactly once across the entire run.
+_HEAVY_TEST_FILES: frozenset[str] = frozenset(
+    {
+        "test_iphone_bridge.py",
+        "test_guest_scripts.py",
+        "test_fabric_driver_android.py",
+        "test_mesh_delivery_recovery.py",
+        "test_ssh.py",
+        "test_mesh_cas_and_remote_exec.py",
+    }
+)
+_ARCH_TEST_FILE = "test_architecture.py"
+_SCHEDULE_BUCKETS = 16
+_WORKSTEAL_BALANCE_KEY = "simbox_worksteal_balance"
+
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_configure_node(node: Any) -> None:
+    """Propagate controller xdist worksteal selection to workers before collection.
+
+    pytest-xdist resets ``config.option.dist`` to ``"no"`` and ``numprocesses`` to
+    ``None`` inside worker processes, so workers read this flag from ``workerinput``.
+    """
+    node.workerinput[_WORKSTEAL_BALANCE_KEY] = getattr(
+        node.config.option, "dist", None
+    ) == "worksteal" and bool(getattr(node.config.option, "numprocesses", None))
+
+
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """Balance heavy subprocess/timeout tests evenly across xdist worksteal worker slices."""
+    workerinput = getattr(config, "workerinput", None)
+    worksteal_active = (
+        bool(workerinput.get(_WORKSTEAL_BALANCE_KEY, False))
+        if isinstance(workerinput, dict)
+        else (
+            getattr(config.option, "dist", None) == "worksteal"
+            and bool(getattr(config.option, "numprocesses", None))
+        )
+    )
+    if not worksteal_active or len(items) < _SCHEDULE_BUCKETS * 2:
+        return
+    heavy: list[pytest.Item] = []
+    arch: list[pytest.Item] = []
+    fast: list[pytest.Item] = []
+    for item in items:
+        name = item.path.name
+        if name == _ARCH_TEST_FILE:
+            arch.append(item)
+        elif name in _HEAVY_TEST_FILES:
+            heavy.append(item)
+        else:
+            fast.append(item)
+    if not heavy and not arch:
+        return
+    buckets: list[list[pytest.Item]] = [[] for _ in range(_SCHEDULE_BUCKETS)]
+    for idx, item in enumerate(heavy):
+        buckets[idx % _SCHEDULE_BUCKETS].append(item)
+    # Keep all architecture AST tests contiguous in the last bucket so one worker
+    # populates and reuses `_load_src_asts()` once.
+    buckets[-1].extend(arch)
+    # Distribute remaining fast unit tests evenly across all buckets (keeping each
+    # module's items mostly contiguous within its bucket for fixture/import locality).
+    fast_per_bucket = (len(fast) + _SCHEDULE_BUCKETS - 1) // _SCHEDULE_BUCKETS
+    for b_idx in range(_SCHEDULE_BUCKETS):
+        start = b_idx * fast_per_bucket
+        if start < len(fast):
+            buckets[b_idx].extend(fast[start : start + fast_per_bucket])
+    reordered: list[pytest.Item] = []
+    for bucket in buckets:
+        reordered.extend(bucket)
+    items[:] = reordered

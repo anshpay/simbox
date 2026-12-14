@@ -520,7 +520,9 @@ class TestDeployHttpServer:
         ):
             server, _tok, _gen = create_deploy_server(paths, cfg)
         bound_port = int(server.server_address[1])
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
         thread.start()
         return server, bound_port, thread
 
@@ -566,7 +568,9 @@ class TestDeployHttpServer:
 
         upstream = http.server.HTTPServer(("127.0.0.1", 0), _FakeUpstream)
         upstream_port = int(upstream.server_address[1])
-        upstream_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+        upstream_thread = threading.Thread(
+            target=upstream.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
         upstream_thread.start()
 
         token = "test-deploy-secret-token-12345"
@@ -855,7 +859,9 @@ class TestDeployHttpServer:
 
         upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _LiveUpstream)
         upstream_port = int(upstream.server_address[1])
-        upstream_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+        upstream_thread = threading.Thread(
+            target=upstream.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
         upstream_thread.start()
 
         tok = "live-stream-secret-token-12345"
@@ -970,7 +976,9 @@ class TestDeployHttpServer:
 
         upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _WsAndApiUpstream)
         upstream_port = int(upstream.server_address[1])
-        upstream_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+        upstream_thread = threading.Thread(
+            target=upstream.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
         upstream_thread.start()
 
         tok = "ws-csp-proxy-secret-token-1234"
@@ -1191,7 +1199,9 @@ class TestDeployHttpServer:
 
         upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _WsEdgeUpstream)
         upstream_port = int(upstream.server_address[1])
-        upstream_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+        upstream_thread = threading.Thread(
+            target=upstream.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
         upstream_thread.start()
 
         tok = "ws-edge-security-token-123456"
@@ -1513,7 +1523,9 @@ class TestDeployHttpServer:
 
         upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _HeaderInspectUpstream)
         upstream_port = int(upstream.server_address[1])
-        upstream_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+        upstream_thread = threading.Thread(
+            target=upstream.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
         upstream_thread.start()
 
         tok = "proxy-hardening-token-123456"
@@ -1624,7 +1636,9 @@ class TestDeployHttpServer:
         ):
             server, _t, _g = create_deploy_server(paths, cfg)
         port = int(server.server_address[1])
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
         thread.start()
         sock = socket.create_connection(("127.0.0.1", port), timeout=5.0)
         try:
@@ -1758,7 +1772,9 @@ class TestDeployHttpServer:
         ):
             server, _t, _g = create_deploy_server(paths, cfg)
         port = int(server.server_address[1])
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
         thread.start()
         try:
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
