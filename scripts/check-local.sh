@@ -222,6 +222,48 @@ for rel in sorted(changed):
     emit(["__ALL__"])
 
 if module_tokens or stem_tokens:
+    # Expand changed src/simbox modules across reverse imports inside src/simbox/
+    # so changes to shared helpers (e.g. simbox.ssh.client -> simbox.iphone) select
+    # dependent test suites automatically.
+    src_root = root / "src" / "simbox"
+    src_modules: dict[str, set[str]] = {}
+    import_ref_re = re.compile(
+        r"^\s*(?:from\s+(simbox(?:\.[A-Za-z0-9_]+)*)\s+import\b|import\s+(simbox(?:\.[A-Za-z0-9_]+)*))",
+        re.MULTILINE,
+    )
+    for py_path in sorted(src_root.rglob("*.py")):
+        if not py_path.is_file() or py_path.is_symlink():
+            continue
+        mod_name = py_path.relative_to(root / "src").with_suffix("").as_posix().replace("/", ".")
+        if mod_name.endswith(".__init__"):
+            mod_name = mod_name[: -len(".__init__")]
+        src_text = py_path.read_text(encoding="utf-8", errors="ignore")
+        refs: set[str] = set()
+        for m in import_ref_re.finditer(src_text):
+            target = m.group(1) or m.group(2)
+            if target:
+                refs.add(target)
+        src_modules[mod_name] = refs
+
+    expanded_mods = set(module_tokens)
+    frontier = set(module_tokens)
+    while frontier:
+        next_frontier: set[str] = set()
+        for mod_name, refs in src_modules.items():
+            if mod_name in expanded_mods:
+                continue
+            if refs & frontier:
+                expanded_mods.add(mod_name)
+                if mod_name not in {"simbox", "simbox.cli", "simbox.cli.app"}:
+                    next_frontier.add(mod_name)
+                m_parts = mod_name.split(".")
+                if len(m_parts) >= 2 and m_parts[1] != "cli":
+                    stem_tokens.add(m_parts[1])
+                if len(m_parts) >= 3:
+                    stem_tokens.add(f"{m_parts[1]}_{m_parts[-1]}")
+        frontier = next_frontier
+    module_tokens = expanded_mods
+
     import_pat = (
         re.compile(
             r"\b(?:"
@@ -276,13 +318,14 @@ if [[ "$run_mode" == "failed" ]]; then
   done < <("$PYTHON_BIN" - <<'PY'
 import json
 import os
+import shlex
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 root = Path.cwd().resolve()
 tests_root = (root / "tests").resolve()
-cache = root / ".pytest_cache/v/cache/lastfailed"
 cached_nodes: set[str] = set()
 valid_files: set[str] = set()
 
@@ -290,6 +333,54 @@ valid_files: set[str] = set()
 def emit_error(msg: str) -> None:
     sys.stdout.buffer.write(b"ERROR\0" + msg.encode("utf-8", errors="replace") + b"\0")
     raise SystemExit(0)
+
+
+def resolve_cache_dir() -> Path:
+    cache_dir_val = ".pytest_cache"
+    pyproject = root / "pyproject.toml"
+    if pyproject.is_file():
+        try:
+            cfg = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+            ini_opts = cfg.get("tool", {}).get("pytest", {}).get("ini_options", {})
+            if isinstance(ini_opts, dict) and isinstance(ini_opts.get("cache_dir"), str):
+                cache_dir_val = ini_opts["cache_dir"]
+        except (OSError, ValueError) as exc:
+            emit_error(f"Failed to parse pyproject.toml while resolving pytest cache_dir: {exc}")
+
+    raw_addopts = os.environ.get("PYTEST_ADDOPTS", "")
+    if raw_addopts.strip():
+        try:
+            tokens = shlex.split(raw_addopts)
+        except ValueError as exc:
+            emit_error(f"Failed to parse PYTEST_ADDOPTS: {exc}")
+        i = 0
+        while i < len(tokens):
+            tok = tokens[i]
+            if tok == "-p" and i + 1 < len(tokens) and tokens[i + 1] == "no:cacheprovider":
+                emit_error("PYTEST_ADDOPTS disables cacheprovider; cannot resolve failed tests.")
+            if tok == "-pno:cacheprovider":
+                emit_error("PYTEST_ADDOPTS disables cacheprovider; cannot resolve failed tests.")
+            override = None
+            if tok in ("-o", "--override-ini") and i + 1 < len(tokens):
+                override = tokens[i + 1]
+                i += 1
+            elif tok.startswith("-o") and len(tok) > 2:
+                override = tok[2:]
+            elif tok.startswith("--override-ini="):
+                override = tok[len("--override-ini=") :]
+            if override is not None:
+                key, sep, val = override.partition("=")
+                if sep and key.strip() == "cache_dir":
+                    cache_dir_val = val.strip()
+            i += 1
+
+    cache_path = Path(cache_dir_val).expanduser()
+    if not cache_path.is_absolute():
+        cache_path = root / cache_path
+    return cache_path
+
+
+cache = resolve_cache_dir() / "v/cache/lastfailed"
 
 
 if cache.is_file():
