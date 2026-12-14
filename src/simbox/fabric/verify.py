@@ -38,8 +38,11 @@ from simbox.fabric.models import (
 from simbox.fabric.protocol import (
     DriverRegistry,
     SimboxDriver,
+    call_driver_boot_device,
     call_driver_stop_device,
     extract_verified_boot_uuid,
+    extract_verified_result_device_path,
+    extract_verified_result_uuid,
     reconcile_boot_ownership,
     sanitize_detail,
     sanitize_json_data,
@@ -507,6 +510,8 @@ def _run_verify_on_node(
             )
             return outcome_run
         created_by_ensure = ens_res.data.get("created") is True
+        ensured_uuid = extract_verified_result_uuid(ens_res)
+        ensured_device_path = extract_verified_result_device_path(ens_res)
 
         # 2. Boot device and reconcile authoritative ownership on normal AND exceptional exits!
         stage = "boot"
@@ -515,12 +520,14 @@ def _run_verify_on_node(
             with contextlib.suppress(AttributeError, TypeError):
                 driver_any.last_boot_transition = None
         try:
-            if isinstance(driver, RemoteMeshDriver):
-                boot_res = driver.boot_device(
-                    plan.device_name, preset=plan.preset, timeout=plan.timeout_seconds
-                )
-            else:
-                boot_res = driver.boot_device(plan.device_name, preset=plan.preset)
+            boot_res = call_driver_boot_device(
+                driver,
+                plan.device_name,
+                preset=plan.preset,
+                timeout=plan.timeout_seconds if isinstance(driver, RemoteMeshDriver) else None,
+                expected_uuid=ensured_uuid,
+                expected_device_path=ensured_device_path,
+            )
         except BaseException as boot_exc:
             verified_boot_uuid = extract_verified_boot_uuid(
                 driver, boot_res=None, boot_exc=boot_exc

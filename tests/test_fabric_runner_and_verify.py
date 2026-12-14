@@ -1606,3 +1606,89 @@ class TestWorkflowCliAndLazyImports:
         )
         assert res.ok is True
         assert drv_lin.stop_calls == [(udid, True, False)]
+
+
+@pytest.mark.parametrize("source", ["inventory", "folder", "created", "uninitialized", "rewritten"])
+@pytest.mark.parametrize("replacement", [True, False])
+def test_round69_verify_pins_ensured_uuid_and_device_path_before_boot(
+    tmp_path: Path, source: str, replacement: bool
+) -> None:
+    """Ensure-to-boot pinning: _run_verify_on_node forwards expected_uuid and expected_device_path
+    from ensure_device to LinuxX86SimDriver.boot_device, refusing replacements before start."""
+    from unittest.mock import Mock
+
+    from simbox.fabric import verify as verify_mod
+    from simbox.fabric.artifacts import ArtifactStore
+    from simbox.fabric.drivers import LinuxX86SimDriver
+    from simbox.fabric.models import NodeCapabilityManifest
+    from simbox.native.client import NativeSimulatorClient
+    from simbox.native.models import X86SimDevice
+
+    udid_a = "aaaaaaaa-1111-2222-3333-444444444444"
+    udid_b = "bbbbbbbb-1111-2222-3333-444444444444"
+    paths = SimboxPaths(home=tmp_path / "home")
+
+    def _dev(uid: str) -> X86SimDevice:
+        folder = tmp_path / f"device-a64-{uid[0]}"
+        folder.mkdir()
+        (folder / "data").mkdir()
+        (folder / "sim.env").write_text(f"SIMULATOR_UDID={uid}\n", encoding="utf-8")
+        return X86SimDevice(
+            id=uid if source == "inventory" else folder.name,
+            name="phone",
+            model="iPhone 17 Pro",
+            os_version="iOS 27.2",
+            installed=True,
+            state="Stopped",
+            home=False,
+            responsive=None,
+            hung=False,
+            memory_mb=0,
+            gpu_memory_mb=0,
+            cpu_pct=0,
+            processes=0,
+            uptime_ms=0,
+            path=str(folder),
+        )
+
+    dev_a, dev_b = _dev(udid_a), _dev(udid_b)
+    if source == "uninitialized":
+        (Path(dev_a.path) / "sim.env").unlink()
+    client = Mock(spec=NativeSimulatorClient)
+    client.create_device.return_value = {"name": "phone", "path": dev_a.path}
+
+    def _inv() -> list[X86SimDevice]:
+        if client.list_devices.call_count == 1:
+            return [] if source in {"created", "uninitialized"} else [dev_a]
+        if source == "rewritten" and replacement:
+            (Path(dev_a.path) / "sim.env").write_text(
+                f"SIMULATOR_UDID={udid_b}\n", encoding="utf-8"
+            )
+            return [dev_a]
+        return [dev_b if replacement else dev_a]
+
+    client.list_devices.side_effect = _inv
+    client.start_device.side_effect = FabricError("start boundary")
+    turbo = Mock(spec=["list_frozen_devices"])
+    turbo.list_frozen_devices.return_value = []
+    driver = LinuxX86SimDriver(paths=paths, client=client, turbo_client=turbo)
+    manifest = Mock(
+        spec=NodeCapabilityManifest,
+        backend=driver.backend,
+        node_id=driver.node_id,
+        provenance=driver.provenance,
+    )
+    run = verify_mod._run_verify_on_node(
+        driver,
+        manifest,
+        plan=VerifyPlan("phone", "com.example.test", keep_running=True),
+        store=ArtifactStore(paths),
+        resolved_artifact_id=None,
+        run_id="r69-bind",
+    )
+    assert not run.ok and run.stage == "boot"
+    assert client.start_device.call_count == (0 if replacement else 1)
+    if not replacement:
+        kwargs = client.start_device.call_args.kwargs
+        assert kwargs["device_path"] == Path(dev_a.path)
+        assert kwargs.get("expected_uuid") == (None if source == "uninitialized" else udid_a)

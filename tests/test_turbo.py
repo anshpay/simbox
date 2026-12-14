@@ -3616,8 +3616,139 @@ def test_round68_turbo_resolver_conflict_and_rollback_preserves_older_generation
     with pytest.raises(IphoneBridgeError):
         client.freeze_device("phone")
 
+    assert write_calls == ["1", "0", "1", "0"]
     assert marker.exists()
     rows = [
         (r.device_uuid, r.thaw_recovery_needed) for r in client.list_frozen_devices(strict=True)
     ]
     assert (udid_a, True) in rows
+
+
+@pytest.mark.parametrize("fault_target", ["status", "stat", "fdinfo", "healthy", "gone", "reused"])
+def test_round69_duplicate_uuid_blocks_enrichment_and_proc_io_errors_preserve_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault_target: str
+) -> None:
+    """CR R69 PRRT_kwDOWLcHvc7EE_FX & Body ff0b092c:
+    - Duplicate UUID across multiple inventory rows refuses freeze-record UUID binding.
+    - Indeterminate /proc I/O errors (EMFILE/EIO) during pidfd verification surface
+      IphoneBridgeError, emit zero SIGCONT signals, and retain phone.json; gone/reused PIDs
+      still skip cleanly."""
+    import errno as _errno
+    import signal as _signal
+    from dataclasses import replace
+
+    from simbox.native.models import X86SimDevice
+    from simbox.turbo import freeze as turbo_freeze
+    from simbox.turbo import pool as turbo_pool
+    from simbox.turbo.freeze import FrozenDeviceRecord
+
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    paths = SimboxPaths(home=tmp_path / f"box-{fault_target}")
+
+    # 1. Duplicate UUID ownership in inventory blocks freeze-record UUID enrichment.
+    if fault_target == "healthy":
+        dev_phone = X86SimDevice(
+            id=udid_a,
+            name="phone",
+            model="iPhone 18 Pro",
+            os_version="27.2",
+            installed=True,
+            state="Running",
+            home=True,
+            responsive=True,
+            hung=False,
+            memory_mb=100.0,
+            gpu_memory_mb=10.0,
+            cpu_pct=1.0,
+            processes=5,
+            uptime_ms=1000,
+            path="",
+        )
+        dup_client = NativeTurboClient(
+            paths=paths,
+            list_devices_fn=lambda: [dev_phone, replace(dev_phone, name="tablet")],
+        )
+        monkeypatch.setenv("SIMBOX_CGROUP_FREEZE_EXCLUSIVE", "1")
+        monkeypatch.setattr(turbo_pool, "_discover_device_pids", lambda *_a, **_kw: [(4242, 123)])
+        cg_dup = tmp_path / "cgroup.freeze"
+        cg_dup.write_text("0\n", encoding="utf-8")
+        monkeypatch.setattr(
+            turbo_pool, "_find_dedicated_cgroup_freeze_file", lambda *_a, **_kw: cg_dup
+        )
+        monkeypatch.setattr(turbo_pool, "_write_cgroup_freeze_value", lambda *_a, **_kw: (10, 20))
+        monkeypatch.setattr(
+            dup_client, "ps", lambda *_a, **_kw: {"processes": [{"linux_pid": 4242}]}
+        )
+        rec_dup = dup_client.freeze_device("phone")
+        assert rec_dup.device_uuid is None
+        (paths.native_freeze_dir / "phone.json").unlink()
+
+    # 2. /proc I/O errors during pidfd verification propagate and retain phone.json.
+    paths.native_freeze_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    state_file = paths.native_freeze_dir / "phone.json"
+    rec = FrozenDeviceRecord(
+        device="phone",
+        method="sigstop",
+        frozen_at="2026-12-14T00:00:00Z",
+        pids=((4242, 777),),
+        device_uuid=udid_a,
+    )
+    state_file.write_text(json.dumps(rec.to_dict()), encoding="utf-8")
+
+    fake_proc = tmp_path / "proc"
+    pid_dir = fake_proc / "4242"
+    fdinfo_dir = fake_proc / "self" / "fdinfo"
+    pid_dir.mkdir(parents=True)
+    fdinfo_dir.mkdir(parents=True)
+    my_uid = os.getuid()
+    (pid_dir / "status").write_text(
+        f"Uid:\t{my_uid}\t{my_uid}\t{my_uid}\t{my_uid}\n", encoding="utf-8"
+    )
+    stat_start = 999 if fault_target == "reused" else 777
+    (pid_dir / "stat").write_text(
+        f"4242 (sim) T 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 {stat_start} 0\n", encoding="utf-8"
+    )
+    (fdinfo_dir / "99").write_text("Pid:\t4242\n", encoding="utf-8")
+    if fault_target == "gone":
+        (pid_dir / "status").unlink()
+        (pid_dir / "stat").unlink()
+
+    monkeypatch.setattr(turbo_freeze, "_PROC_ROOT", fake_proc)
+    monkeypatch.setattr(turbo_freeze.os, "pidfd_open", lambda pid, flags=0: 99, raising=False)
+    monkeypatch.setattr(turbo_freeze.os, "close", lambda fd: None)
+
+    orig_open = turbo_freeze.os.open
+
+    def _faulting_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        s = str(path)
+        if fault_target == "status" and s.endswith("/status"):
+            raise OSError(_errno.EMFILE, "too many open files")
+        if fault_target == "stat" and s.endswith("/stat"):
+            raise OSError(_errno.EMFILE, "too many open files")
+        if fault_target == "fdinfo" and "/fdinfo/" in s:
+            raise OSError(_errno.EMFILE, "too many open files")
+        return orig_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(turbo_freeze.os, "open", _faulting_open)
+    signals_sent: list[tuple[int, int]] = []
+    monkeypatch.setattr(
+        _signal,
+        "pidfd_send_signal",
+        lambda fd, sig, *_a: signals_sent.append((fd, int(sig))),
+        raising=False,
+    )
+
+    client = NativeTurboClient(paths=paths, list_devices_fn=lambda: [])
+    if fault_target in {"status", "stat", "fdinfo"}:
+        with pytest.raises(IphoneBridgeError):
+            client.thaw_device("phone")
+        assert signals_sent == []
+        assert state_file.exists()
+    else:
+        res = client.thaw_device("phone")
+        if fault_target == "healthy":
+            assert len(signals_sent) == 1
+            assert res["resumed_processes"] == 1
+        else:
+            assert signals_sent == []
+            assert res["resumed_processes"] == 0

@@ -396,7 +396,12 @@ def _validate_limit_kv(key: str, value: str) -> tuple[str, str]:
     return key, value
 
 
-def _read_bounded_sysfs_text(path: Path, *, max_bytes: int = 16384) -> str | None:
+def _read_bounded_sysfs_text(
+    path: Path,
+    *,
+    max_bytes: int = 16384,
+    raise_on_io_error: bool = False,
+) -> str | None:
     open_flags = (
         os.O_RDONLY
         | getattr(os, "O_NOFOLLOW", 0)
@@ -415,7 +420,9 @@ def _read_bounded_sysfs_text(path: Path, *, max_bytes: int = 16384) -> str | Non
             chunks.append(chunk)
             total += len(chunk)
         return b"".join(chunks).decode("utf-8", errors="replace").strip()
-    except OSError:
+    except OSError as exc:
+        if raise_on_io_error and exc.errno not in {errno.ENOENT, errno.ESRCH}:
+            raise
         return None
     finally:
         if fd >= 0:
@@ -1106,11 +1113,18 @@ class FrozenDeviceRecord:
         )
 
 
-def _read_pidfd_pid(pidfd: int, *, proc_root: Path | None = None) -> int | None:
+def _read_pidfd_pid(
+    pidfd: int,
+    *,
+    proc_root: Path | None = None,
+    raise_on_io_error: bool = False,
+) -> int | None:
     """Read the numeric PID bound to an open pidfd via procfs fdinfo, or None if reaped/absent."""
     root = proc_root if proc_root is not None else _PROC_ROOT
     fdinfo_path = root / "self" / "fdinfo" / str(pidfd)
-    text = _read_bounded_sysfs_text(fdinfo_path, max_bytes=4096)
+    text = _read_bounded_sysfs_text(
+        fdinfo_path, max_bytes=4096, raise_on_io_error=raise_on_io_error
+    )
     if text is None:
         return None
     for line in text.splitlines():
@@ -1127,7 +1141,13 @@ def _open_verified_pidfd(
     *,
     proc_root: Path | None = None,
 ) -> int | None:
-    """Open a pidfd and verify UID + start-time against that handle (PID-reuse safe)."""
+    """Open a pidfd and verify UID + start-time against that handle (PID-reuse safe).
+
+    Returns ``None`` only when the PID is confirmed gone or no longer matches the
+    recorded identity. Propagates ``OSError`` on indeterminate ``/proc`` or ``fdinfo``
+    read failures (e.g., ``EMFILE``, ``EIO``, ``EACCES``) so callers fail closed and
+    preserve freeze recovery records.
+    """
     if isinstance(pid, bool) or not isinstance(pid, int) or not (1 < pid <= _MAX_LINUX_PID):
         return None
     pidfd = -1
@@ -1136,14 +1156,21 @@ def _open_verified_pidfd(
             pidfd = os.pidfd_open(pid, 0)
         except ProcessLookupError:
             return None
-        cur = _read_proc_uid_and_starttime(pid, proc_root=proc_root)
+        cur = _read_proc_uid_and_starttime(pid, proc_root=proc_root, raise_on_io_error=True)
         if cur is None or cur[0] != expected_uid or cur[1] != expected_starttime:
             return None
         # Verify the open pidfd is still attached to the same live PID (not reaped/reused).
         # On real Linux (proc_root is None), require a matching /proc/self/fdinfo/<pidfd>.
         # In synthetic proc_root unit tests, enforce it whenever self/fdinfo/<pidfd> exists.
-        if proc_root is None or (proc_root / "self" / "fdinfo" / str(pidfd)).exists():
-            bound_pid = _read_pidfd_pid(pidfd, proc_root=proc_root)
+        check_fdinfo = proc_root is None
+        if not check_fdinfo and proc_root is not None:
+            try:
+                os.lstat(proc_root / "self" / "fdinfo" / str(pidfd))
+                check_fdinfo = True
+            except FileNotFoundError:
+                check_fdinfo = False
+        if check_fdinfo:
+            bound_pid = _read_pidfd_pid(pidfd, proc_root=proc_root, raise_on_io_error=True)
             if bound_pid != pid:
                 return None
         out_fd, pidfd = pidfd, -1
@@ -1155,14 +1182,25 @@ def _open_verified_pidfd(
 
 
 def _read_proc_uid_and_starttime(
-    pid: int, *, proc_root: Path | None = None
+    pid: int,
+    *,
+    proc_root: Path | None = None,
+    raise_on_io_error: bool = False,
 ) -> tuple[int, int] | None:
     """Return (real_uid, starttime_ticks) for a live Linux PID, or None if unavailable."""
     if isinstance(pid, bool) or not isinstance(pid, int) or not (1 < pid <= _MAX_LINUX_PID):
         return None
     root = proc_root if proc_root is not None else _PROC_ROOT
-    status_txt = _read_bounded_sysfs_text(root / str(pid) / "status", max_bytes=8192)
-    stat_txt = _read_bounded_sysfs_text(root / str(pid) / "stat", max_bytes=4096)
+    status_txt = _read_bounded_sysfs_text(
+        root / str(pid) / "status",
+        max_bytes=8192,
+        raise_on_io_error=raise_on_io_error,
+    )
+    stat_txt = _read_bounded_sysfs_text(
+        root / str(pid) / "stat",
+        max_bytes=4096,
+        raise_on_io_error=raise_on_io_error,
+    )
     if not status_txt or not stat_txt:
         return None
     uid_val: int | None = None

@@ -42,7 +42,11 @@ from simbox.fabric.models import (
 from simbox.fabric.protocol import (
     DriverRegistry,
     SimboxDriver,
+    call_driver_boot_device,
     call_driver_stop_device,
+    driver_boot_declares_expected_device_path,
+    driver_boot_declares_expected_uuid,
+    extract_verified_result_device_path,
     merge_labels,
     resolve_boot_transition_record,
     sanitize_detail,
@@ -1249,6 +1253,18 @@ def _validate_device_state_entry(
         explicit_id_source = device_name
         had_nonempty_explicit_id = False
     device_id = _validate_required_state_token(explicit_id_source, f"{field_prefix}.device_id")
+    if raw_device_id is not None and raw_udid is not None:
+        if not isinstance(raw_udid, str):
+            raise FabricError(
+                f"Invalid {field_prefix}.udid: expected string, got {type(raw_udid).__name__}"
+            )
+        if raw_udid.strip():
+            clean_udid = _validate_required_state_token(raw_udid, f"{field_prefix}.udid")
+            if _normalize_physical_id(device_id) != _normalize_physical_id(clean_udid):
+                raise FabricError(
+                    f"Contradictory {field_prefix} identifiers: device_id={device_id!r} "
+                    f"disagrees with udid={clean_udid!r}"
+                )
     if "device_id_kind" not in raw_entry:
         # Only legacy rows lack provenance. Never infer a UUID from a damaged tag.
         device_id_kind = (
@@ -1696,29 +1712,32 @@ def _resolve_transition_device_target(
 
 
 def _extract_result_udid(res: DriverActionResult | None) -> str | None:
-    """Extract a physical device ID from ``data['udid']`` and/or ``data['device_id']``.
+    """Extract a physical device ID from ``udid``, ``device_id``, and/or ``device_uuid``.
 
-    Raises :class:`FabricError` if both keys are non-empty strings whose normalized
+    Raises :class:`FabricError` if multiple keys are non-empty strings whose normalized
     physical identities disagree.
     """
     if res is None or not isinstance(res.data, dict):
         return None
-    raw_udid = res.data.get("udid")
-    udid_val = raw_udid.strip() if isinstance(raw_udid, str) and raw_udid.strip() else None
-    raw_device_id = res.data.get("device_id")
-    dev_id_val = (
-        raw_device_id.strip() if isinstance(raw_device_id, str) and raw_device_id.strip() else None
-    )
-    if udid_val is not None and dev_id_val is not None:
-        if _normalize_physical_id(udid_val) != _normalize_physical_id(dev_id_val):
-            raise FabricError(
-                f"Driver device identity mismatch in {res.action or 'action'} for "
-                f"{res.device or '<unknown>'!r}: udid={udid_val!r} disagrees with "
-                f"device_id={dev_id_val!r}",
-                hint="Ensure the driver reports a single consistent physical device identifier.",
-            )
-        return udid_val
-    return udid_val if udid_val is not None else dev_id_val
+    found: list[tuple[str, str]] = []
+    for key in ("udid", "device_id", "device_uuid"):
+        raw = res.data.get(key)
+        if isinstance(raw, str) and raw.strip():
+            found.append((key, raw.strip()))
+    if not found:
+        return None
+    norm_vals = {_normalize_physical_id(val) for _key, val in found}
+    if len(norm_vals) > 1:
+        k0, v0 = found[0]
+        k1, v1 = next(
+            (k, v) for k, v in found[1:] if _normalize_physical_id(v) != _normalize_physical_id(v0)
+        )
+        raise FabricError(
+            f"Driver device identity mismatch in {res.action or 'action'} for "
+            f"{res.device or '<unknown>'!r}: {k0}={v0!r} disagrees with {k1}={v1!r}",
+            hint="Ensure the driver reports a single consistent physical device identifier.",
+        )
+    return found[0][1]
 
 
 def _extract_device_id(
@@ -2142,6 +2161,30 @@ def _rollback_and_persist_apply_state(
                         rb_by_uuid = bool(
                             stop_target_id != dev_name and is_uuid_identifier(stop_target_id)
                         )
+                    if backend is BackendKind.LINUX_X86SIM and not rb_by_uuid:
+                        if record_errors:
+                            rb_err = _sanitize_error_message(
+                                f"Skipped automatic rollback stop for x86sim device {dev_name!r} "
+                                f"on {node_id}: missing verified simulator UUID provenance"
+                            )
+                            results.append(
+                                DriverActionResult(
+                                    ok=False,
+                                    backend=backend,
+                                    node_id=node_id,
+                                    action="rollback-stop",
+                                    device=dev_name,
+                                    detail=rb_err,
+                                    data={
+                                        "rollback": True,
+                                        "dispatched": False,
+                                        "manual_recovery_required": True,
+                                    },
+                                )
+                            )
+                            errors.append(rb_err)
+                        failed_rollback_keys.add(target_key)
+                        continue
                     rb_res = call_driver_stop_device(
                         rb_driver,
                         stop_target_id,
@@ -2602,6 +2645,7 @@ def _execute_apply_boot_step(
         return False
     resolved_id = ensure_udid if ensure_udid is not None else dev.name
     resolved_is_verified_uuid = bool(ensure_udid is not None and is_uuid_identifier(resolved_id))
+    ensure_device_path = extract_verified_result_device_path(ensure_res)
     _validate_resolved_device_ownership(
         project_name=clean_spec.project_name,
         dev_name=dev.name,
@@ -2645,7 +2689,23 @@ def _execute_apply_boot_step(
                     provisional.set_active(
                         resolved_id, state="degraded", verified_uuid=resolved_is_verified_uuid
                     )
-            boot_res = driver.boot_device(resolved_id, preset=dev.preset, dry_run=False)
+            if act.backend is BackendKind.LINUX_X86SIM and (
+                (resolved_is_verified_uuid and driver_boot_declares_expected_uuid(driver))
+                or (
+                    ensure_device_path is not None
+                    and driver_boot_declares_expected_device_path(driver)
+                )
+            ):
+                boot_res = call_driver_boot_device(
+                    driver,
+                    dev.name,
+                    preset=dev.preset,
+                    dry_run=False,
+                    expected_uuid=(resolved_id if resolved_is_verified_uuid else None),
+                    expected_device_path=ensure_device_path,
+                )
+            else:
+                boot_res = driver.boot_device(resolved_id, preset=dev.preset, dry_run=False)
         except (SimboxError, OSError) as exc:
             provisional.reconcile_boot_exception(
                 driver=driver,

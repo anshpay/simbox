@@ -514,6 +514,9 @@ class WarmPoolSlot:
     # Optional per-basename canonical lowercase UUID owners as sorted (basename, uuid) pairs so
     # secondary cooldown references stay separate from primary readiness and drop on retirement.
     tracked_freeze_record_owners: tuple[tuple[str, str], ...] = ()
+    # Persisted uncertainty when unresolved freeze references exceeded the tracking cap; blocks
+    # cached grants and warm promotion until a complete freeze-dir scan confirms zero damaged files.
+    tracked_freeze_records_overflow: bool = False
 
     def __post_init__(self) -> None:
         _validate_backend(self.backend)
@@ -564,6 +567,7 @@ class WarmPoolSlot:
         _validate_bool(self.identity_unresolved, "identity_unresolved")
         _validate_bool(self.cooling_pending, "cooling_pending")
         _validate_bool(self.late_cool_eligible, "late_cool_eligible")
+        _validate_bool(self.tracked_freeze_records_overflow, "tracked_freeze_records_overflow")
         if self.last_released_lease_id is not None:
             validate_fabric_slug(self.last_released_lease_id, "last_released_lease_id")
         if self.last_released_owner is not None:
@@ -724,6 +728,8 @@ class WarmPoolSlot:
             payload["tracked_freeze_record_owners"] = {
                 base: uid for base, uid in self.tracked_freeze_record_owners
             }
+        if self.tracked_freeze_records_overflow:
+            payload["tracked_freeze_records_overflow"] = True
         return payload
 
     @classmethod
@@ -821,6 +827,10 @@ class WarmPoolSlot:
             freeze_record_basename=data.get("freeze_record_basename"),
             tracked_freeze_record_basenames=dedup_tracked_freeze,
             tracked_freeze_record_owners=tuple(parsed_tracked_owners),
+            tracked_freeze_records_overflow=_validate_bool(
+                data.get("tracked_freeze_records_overflow", False),
+                "tracked_freeze_records_overflow",
+            ),
         )
 
 
@@ -1053,6 +1063,7 @@ class _LiveDeviceProbe:
     verified_freeze_record_basename: str | None = None
     tracked_freeze_record_basenames: tuple[str, ...] = ()
     tracked_freeze_record_owners: tuple[tuple[str, str], ...] = ()
+    tracked_freeze_records_overflow: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -1993,6 +2004,7 @@ class _X86SimFreezeCheckResult:
     owner_uuid: str | None = None
     observed_owners: tuple[tuple[str, str], ...] = ()
     checked_uuids: frozenset[str] = frozenset()
+    overflow: bool = False
 
 
 @contextlib.contextmanager
@@ -2722,6 +2734,7 @@ def _check_x86sim_freeze_records(
     prior_freeze_record_basename: str | None = None,
     prior_tracked_freeze_basenames: Iterable[str] = (),
     prior_tracked_freeze_owners: Mapping[str, str] | None = None,
+    prior_tracked_freeze_overflow: bool = False,
 ) -> _X86SimFreezeCheckResult:
     """Check candidate freeze filenames, prior tracked refs, and verified UUID records.
 
@@ -2811,9 +2824,6 @@ def _check_x86sim_freeze_records(
                     owned_by_expected.add(valid_base)
                     _record_observed_owner(valid_base, only_uid)
 
-    for name in check_names:
-        _inspect_stem(name)
-
     prior_basenames, prior_overflow = _merge_tracked_freeze_basenames(
         (
             f"{prior_freeze_record_name}.json" if prior_freeze_record_name is not None else None,
@@ -2824,6 +2834,8 @@ def _check_x86sim_freeze_records(
     )
     if prior_overflow:
         has_unverified = True
+    # Inspect persisted references BEFORE newly discovered live-name references so stored
+    # damaged records stay ahead of new ones and are never evicted by the output cap.
     for prior_base in prior_basenames:
         prior_stem = prior_base[:-5]
         # Only deduplicate indexed reads. An earlier live-name miss during a
@@ -2838,6 +2850,9 @@ def _check_x86sim_freeze_records(
                 only_uid = next(iter(expected_uuids))
                 owned_by_expected.add(prior_base)
                 _record_observed_owner(prior_base, only_uid)
+
+    for name in check_names:
+        _inspect_stem(name)
 
     uuid_confirmed, uuid_unverified, confirmed_name, confirmed_basename = (
         _collect_x86sim_uuid_freeze_evidence(
@@ -2868,7 +2883,18 @@ def _check_x86sim_freeze_records(
         (confirmed_basename,),
         tracked_verified,
     )
-    if tracked_overflow:
+    has_any_damaged_in_dir = any(
+        (ex or err) and not val for ex, val, _ruid, err in idx.by_name.values()
+    )
+    persisted_overflow = bool(
+        prior_overflow
+        or tracked_overflow
+        or (
+            prior_tracked_freeze_overflow
+            and (idx.scan_incomplete or idx.intent_scan_incomplete or has_any_damaged_in_dir)
+        )
+    )
+    if persisted_overflow:
         has_unverified = True
     observed_owners = tuple(
         sorted(
@@ -2888,6 +2914,7 @@ def _check_x86sim_freeze_records(
         owner_uuid=next(iter(expected_uuids)) if len(expected_uuids) == 1 else None,
         observed_owners=observed_owners,
         checked_uuids=expected_uuids,
+        overflow=persisted_overflow,
     )
 
 
@@ -3031,12 +3058,15 @@ def _inspect_action_data_identity(
     *,
     backend: BackendKind,
     ambiguous_names: frozenset[str] = frozenset(),
+    check_readiness: bool = False,
 ) -> tuple[tuple[str, ...], bool]:
     """Extract safe persistent aliases from action ``data``, reporting any identity conflict.
 
     For ``LINUX_X86SIM``, returns ``((), True)`` when any top-level or nested device/boot/
-    transition mapping reports contradictory UUIDs, malformed/conflicting ``sim.env`` evidence,
-    an unverified folder, or mismatched ``boot_op_id`` / ``boot_transition.op_id``.
+    transition mapping reports contradictory or malformed UUIDs, invalid/conflicting ``sim.env``
+    or ``device_path`` evidence, conflicting boot operation IDs, or (when ``check_readiness``
+    is True) explicit unready state (``reached_home=False``, ``home=False``, ``hung=True``, or
+    non-running ``state``/``status``).
     """
     collected: list[str] = []
     if backend is not BackendKind.LINUX_X86SIM:
@@ -3057,33 +3087,87 @@ def _inspect_action_data_identity(
         return _merge_aliases(collected, backend=backend, max_items=None), False
 
     claimed_uuids: set[str] = set()
-    outer_op = data.get("boot_op_id")
+    op_ids: set[str] = set()
+
+    def _record_op_id(raw_val: object) -> None:
+        if isinstance(raw_val, str) and raw_val.strip():
+            op_ids.add(raw_val.strip())
+
+    def _collect_strict_uuid_fields(mapping: Mapping[str, Any]) -> bool:
+        for uuid_key in ("udid", "device_uuid", "uuid"):
+            val = mapping.get(uuid_key)
+            if val is None or (isinstance(val, str) and not val.strip()):
+                continue
+            if not isinstance(val, str):
+                return False
+            uid = _extract_uuid(val.strip())
+            if uid is None:
+                return False
+            claimed_uuids.add(uid)
+        for id_key in ("id", "device_id"):
+            val = mapping.get(id_key)
+            if isinstance(val, str) and (uid := _extract_uuid(val.strip())) is not None:
+                claimed_uuids.add(uid)
+        return True
+
+    _record_op_id(data.get("boot_op_id"))
+    # Only treat top-level `op_id` as a boot-transition op ID when inline transition fields
+    # (`did_transition`) are present; a mesh envelope `op_id` is separate from driver boot ops.
+    if "did_transition" in data:
+        _record_op_id(data.get("op_id"))
+    if not _collect_strict_uuid_fields(data):
+        return (), True
+
     raw_bt = data.get("boot_transition")
     if isinstance(raw_bt, Mapping):
-        bt_op = raw_bt.get("op_id")
-        if (
-            isinstance(outer_op, str)
-            and outer_op.strip()
-            and isinstance(bt_op, str)
-            and bt_op.strip()
-            and outer_op.strip() != bt_op.strip()
-        ):
+        _record_op_id(raw_bt.get("op_id"))
+        if not _collect_strict_uuid_fields(raw_bt):
             return (), True
-        for uuid_key in ("udid", "device_uuid", "uuid", "id", "device_id"):
-            val = raw_bt.get(uuid_key)
-            if isinstance(val, str) and (uid := _extract_uuid(val.strip())) is not None:
-                claimed_uuids.add(uid)
+
     raw_boot = data.get("boot")
     if isinstance(raw_boot, Mapping):
-        for uuid_key in ("device_uuid", "udid", "uuid", "id", "device_id"):
-            val = raw_boot.get(uuid_key)
-            if isinstance(val, str) and (uid := _extract_uuid(val.strip())) is not None:
-                claimed_uuids.add(uid)
+        _record_op_id(raw_boot.get("op_id"))
+        if not _collect_strict_uuid_fields(raw_boot):
+            return (), True
+        if check_readiness:
+            if raw_boot.get("reached_home") is False:
+                return (), True
+            if raw_boot.get("home") is False or raw_boot.get("hung") is True:
+                return (), True
+            for st_key in ("state", "status"):
+                raw_st = raw_boot.get(st_key)
+                if raw_st is not None and _normalize_live_device_state(raw_st) != "running":
+                    return (), True
+        for path_key in ("device_path", "path"):
+            raw_bpath = raw_boot.get(path_key)
+            if raw_bpath is not None and (not isinstance(raw_bpath, str) or raw_bpath.strip()):
+                raw_bid = raw_boot.get("id")
+                b_status, b_uid = inspect_x86sim_device_udid_from_path(
+                    raw_bpath, expected_id=raw_bid if isinstance(raw_bid, str) else None
+                )
+                if b_status == "invalid":
+                    return (), True
+                if b_status == "ok" and b_uid is not None:
+                    claimed_uuids.add(b_uid)
+
+    if len(op_ids) > 1:
+        return (), True
 
     mappings_to_check: list[Mapping[str, Any]] = [data]
     for nested_key in ("device", "vm", "simulator"):
         nested = data.get(nested_key)
         if isinstance(nested, Mapping):
+            if not _collect_strict_uuid_fields(nested):
+                return (), True
+            if check_readiness:
+                if nested.get("home") is False or nested.get("hung") is True:
+                    return (), True
+                if nested.get("reached_home") is False:
+                    return (), True
+                for st_key in ("state", "status"):
+                    raw_st = nested.get(st_key)
+                    if raw_st is not None and _normalize_live_device_state(raw_st) != "running":
+                        return (), True
             mappings_to_check.append(nested)
 
     for mapping in mappings_to_check:
@@ -3101,6 +3185,10 @@ def _inspect_action_data_identity(
 
     if len(claimed_uuids) > 1:
         return (), True
+    if len(claimed_uuids) == 1:
+        only_claimed = next(iter(claimed_uuids))
+        if not any(_extract_uuid(a) == only_claimed for a in collected):
+            collected.append(only_claimed)
     return _merge_aliases(collected, backend=backend, max_items=None), False
 
 
@@ -3154,10 +3242,8 @@ def _inventory_entry(item: Mapping[str, Any], backend: BackendKind) -> _Inventor
         if is_schema1_folder
         else None
     )
-    row_state_norm = _normalize_live_device_state(row.get("state"))
     unverified_folder = is_schema1_folder and (
-        validated_folder is None
-        or (env_status != "ok" and (bool(claims) or row_state_norm != "cold"))
+        validated_folder is None or (env_status != "ok" and bool(claims))
     )
     if (
         env_status == "invalid"
@@ -3166,7 +3252,15 @@ def _inventory_entry(item: Mapping[str, Any], backend: BackendKind) -> _Inventor
         or (not claims and any(_extract_uuid(n) for n in names))
     ):
         return _InventoryConflict(frozenset(claims | names))
-    if env_status == "ok" and folder_uid and not row.get("device_uuid"):
+    existing_dev_uuid = row.get("device_uuid")
+    if (
+        env_status == "ok"
+        and folder_uid
+        and not (
+            isinstance(existing_dev_uuid, str)
+            and _extract_uuid(existing_dev_uuid.strip()) is not None
+        )
+    ):
         row["device_uuid"] = folder_uid
     return row
 
@@ -3201,8 +3295,10 @@ def _entry_live_state_with_freeze_info(
     prior_freeze_record_basename: str | None = None,
     prior_tracked_freeze_basenames: Iterable[str] = (),
     prior_tracked_freeze_owners: Mapping[str, str] | None = None,
+    prior_tracked_freeze_overflow: bool = False,
     owned_basenames_out: set[str] | None = None,
     unresolved_basenames_out: set[str] | None = None,
+    overflow_out: list[bool] | None = None,
 ) -> tuple[str, bool, str | None, str | None, tuple[str, ...]]:
     is_frozen_entry = entry.get("frozen") is True
     raw_state = entry.get("state") or entry.get("status")
@@ -3221,11 +3317,14 @@ def _entry_live_state_with_freeze_info(
             prior_freeze_record_basename=prior_freeze_record_basename,
             prior_tracked_freeze_basenames=prior_tracked_freeze_basenames,
             prior_tracked_freeze_owners=prior_tracked_freeze_owners,
+            prior_tracked_freeze_overflow=prior_tracked_freeze_overflow,
         )
         if owned_basenames_out is not None and check.owned_basenames:
             owned_basenames_out.update(check.owned_basenames)
         if unresolved_basenames_out is not None and check.unresolved_basenames:
             unresolved_basenames_out.update(check.unresolved_basenames)
+        if overflow_out is not None and check.overflow:
+            overflow_out.append(True)
         if normalized == "cold":
             return (
                 "cold",
@@ -3287,8 +3386,10 @@ def _evaluate_all_stored_uuid_candidates(
     prior_freeze_record_basename: str | None = None,
     prior_tracked_freeze_basenames: Iterable[str] = (),
     prior_tracked_freeze_owners: Mapping[str, str] | None = None,
+    prior_tracked_freeze_overflow: bool = False,
     candidate_owners_out: dict[str, str | None] | None = None,
     candidate_unresolved_out: set[str] | None = None,
+    overflow_out: list[bool] | None = None,
 ) -> tuple[bool, bool, tuple[str, ...]]:
     """Return ``(all_stored_uuids_cooled, any_unverified_freeze, tracked_basenames)``."""
     uuid_to_entries: dict[
@@ -3349,8 +3450,10 @@ def _evaluate_all_stored_uuid_candidates(
                     prior_freeze_record_basename=cand_prior_basename,
                     prior_tracked_freeze_basenames=cand_prior_tracked,
                     prior_tracked_freeze_owners=owners_map,
+                    prior_tracked_freeze_overflow=prior_tracked_freeze_overflow,
                     owned_basenames_out=entry_owned_c,
                     unresolved_basenames_out=entry_unres_c,
+                    overflow_out=overflow_out,
                 )
                 if tracked_c:
                     if entry_unres_c:
@@ -3384,7 +3487,10 @@ def _evaluate_all_stored_uuid_candidates(
                 prior_freeze_record_basename=cand_prior_basename,
                 prior_tracked_freeze_basenames=cand_prior_tracked,
                 prior_tracked_freeze_owners=owners_map,
+                prior_tracked_freeze_overflow=prior_tracked_freeze_overflow,
             )
+            if absent_check.overflow and overflow_out is not None:
+                overflow_out.append(True)
             if absent_check.tracked_basenames:
                 absent_unres = set(absent_check.unresolved_basenames)
                 if absent_unres:
@@ -3414,6 +3520,8 @@ def _evaluate_all_stored_uuid_candidates(
     if tracked_overflow:
         any_unverified = True
         all_cooled = False
+        if overflow_out is not None:
+            overflow_out.append(True)
     return all_cooled and not any_unverified, any_unverified, merged_tracked
 
 
@@ -3535,7 +3643,37 @@ def _check_x86sim_cached_grant_freeze(
         prior_freeze_record_basename=scoped_basename,
         prior_tracked_freeze_basenames=scoped_tracked,
         prior_tracked_freeze_owners=owners_map,
+        prior_tracked_freeze_overflow=slot.tracked_freeze_records_overflow,
     )
+
+
+def _match_parsed_inventory_entries(
+    parsed_entries: Sequence[tuple[Mapping[str, Any], str | None, str | None, tuple[str, ...]]],
+    *,
+    backend: BackendKind,
+    direct_uuid: str | None,
+    search_uuids: set[str | None],
+    search_keys: set[str],
+) -> list[tuple[Mapping[str, Any], str | None, str | None, tuple[str, ...]]]:
+    """Select inventory rows matching the requested UUID or display-name search terms."""
+    matched: list[tuple[Mapping[str, Any], str | None, str | None, tuple[str, ...]]] = []
+    if direct_uuid is not None and backend is not BackendKind.ANDROID:
+        for item in parsed_entries:
+            if item[2] is not None and item[2] == direct_uuid:
+                matched.append(item)
+    elif search_uuids and backend is not BackendKind.ANDROID:
+        for item in parsed_entries:
+            if item[2] is not None and item[2] in search_uuids:
+                matched.append(item)
+    else:
+        for item in parsed_entries:
+            _entry, _ruuid, nuuid, names = item
+            if nuuid is not None and nuuid in search_keys:
+                matched.append(item)
+                continue
+            if any(_normalize_alias_key(n, backend=backend) in search_keys for n in names):
+                matched.append(item)
+    return matched
 
 
 def _probe_live_device(
@@ -3552,6 +3690,7 @@ def _probe_live_device(
     prior_freeze_record_basename: str | None = None,
     prior_tracked_freeze_basenames: Iterable[str] = (),
     prior_tracked_freeze_owners: Mapping[str, str] | None = None,
+    prior_tracked_freeze_overflow: bool = False,
 ) -> _LiveDeviceProbe:
     """Probe live driver inventory with disambiguated display-name and Android-serial handling."""
     direct_uuid = _extract_uuid(device_name) if backend is not BackendKind.ANDROID else None
@@ -3665,6 +3804,7 @@ def _probe_live_device(
                 prior_freeze_record_basename=raw_prior_basename,
                 prior_tracked_freeze_basenames=raw_prior_tracked,
                 prior_tracked_freeze_owners=raw_owners_map,
+                prior_tracked_freeze_overflow=prior_tracked_freeze_overflow,
             )
             if backend is BackendKind.LINUX_X86SIM
             else _X86SimFreezeCheckResult(confirmed=False, unverified=False)
@@ -3699,6 +3839,7 @@ def _probe_live_device(
             verified_freeze_record_basename=raw_check.confirmed_basename,
             tracked_freeze_record_basenames=raw_check.tracked_basenames,
             tracked_freeze_record_owners=raw_owners_out,
+            tracked_freeze_records_overflow=raw_check.overflow,
             probe_error="inventory unavailable (driver does not expose a usable list_devices())",
         )
 
@@ -3740,7 +3881,6 @@ def _probe_live_device(
     #   candidates are cooled.
     # - When a display-name slot already has stored UUID(s), search only those stored UUIDs so
     #   display-name reuse never hijacks a different UUID.
-    matched: list[tuple[Mapping[str, Any], str | None, str | None, tuple[str, ...]]] = []
     all_candidate_uuids: set[str] = (
         {u for u in search_uuids if u is not None}
         | ({direct_uuid} if direct_uuid is not None else set())
@@ -3752,22 +3892,13 @@ def _probe_live_device(
         and backend is not BackendKind.ANDROID
         and bool(all_candidate_uuids)
     )
-    if direct_uuid is not None and backend is not BackendKind.ANDROID:
-        for item in parsed_entries:
-            if item[2] is not None and item[2] == direct_uuid:
-                matched.append(item)
-    elif search_uuids and backend is not BackendKind.ANDROID:
-        for item in parsed_entries:
-            if item[2] is not None and item[2] in search_uuids:
-                matched.append(item)
-    else:
-        for item in parsed_entries:
-            _entry, _ruuid, nuuid, names = item
-            if nuuid is not None and nuuid in search_keys:
-                matched.append(item)
-                continue
-            if any(_normalize_alias_key(n, backend=backend) in search_keys for n in names):
-                matched.append(item)
+    matched = _match_parsed_inventory_entries(
+        parsed_entries,
+        backend=backend,
+        direct_uuid=direct_uuid,
+        search_uuids=search_uuids,
+        search_keys=search_keys,
+    )
 
     # Detect whether caller addressed a mutable display name that now belongs to a DIFFERENT
     # UUID in live inventory (CodeRabbit R4 #2).
@@ -3807,6 +3938,7 @@ def _probe_live_device(
     candidate_tracked_basenames: tuple[str, ...] = ()
     candidate_owners_out: dict[str, str | None] = {}
     candidate_unresolved_out: set[str] = set()
+    candidate_overflow_flags: list[bool] = []
     if eval_all_uuids:
         (
             all_stored_uuids_cooled,
@@ -3825,8 +3957,10 @@ def _probe_live_device(
             prior_freeze_record_basename=prior_freeze_record_basename,
             prior_tracked_freeze_basenames=prior_tracked_freeze_basenames,
             prior_tracked_freeze_owners=prior_owners_map,
+            prior_tracked_freeze_overflow=prior_tracked_freeze_overflow,
             candidate_owners_out=candidate_owners_out,
             candidate_unresolved_out=candidate_unresolved_out,
+            overflow_out=candidate_overflow_flags,
         )
 
     if not matched:
@@ -3892,6 +4026,7 @@ def _probe_live_device(
                     prior_freeze_record_basename=absent_prior_basename,
                     prior_tracked_freeze_basenames=absent_prior_tracked,
                     prior_tracked_freeze_owners=prior_owners_map,
+                    prior_tracked_freeze_overflow=prior_tracked_freeze_overflow,
                 )
                 if backend is BackendKind.LINUX_X86SIM
                 else _X86SimFreezeCheckResult(confirmed=False, unverified=False)
@@ -3983,7 +4118,21 @@ def _probe_live_device(
             verified_freeze_record_basename=absent_primary_check.confirmed_basename,
             tracked_freeze_record_basenames=combined_absent_tracked,
             tracked_freeze_record_owners=combined_absent_owners,
+            tracked_freeze_records_overflow=bool(
+                absent_primary_check.overflow
+                or absent_tracked_overflow
+                or bool(candidate_overflow_flags)
+            ),
         )
+
+    if len(matched) == 1:
+        _first_entry, _first_raw_uuid, _first_norm_uuid, _first_names = matched[0]
+        if (
+            _first_norm_uuid is not None
+            and backend is not BackendKind.ANDROID
+            and sum(1 for item in parsed_entries if item[2] == _first_norm_uuid) > 1
+        ):
+            matched = [item for item in parsed_entries if item[2] == _first_norm_uuid]
 
     if len(matched) == 1:
         entry, raw_uuid, norm_uuid, names = matched[0]
@@ -4069,6 +4218,7 @@ def _probe_live_device(
         )
         primary_owned_basenames: set[str] = set()
         primary_unresolved_basenames: set[str] = set()
+        primary_overflow_flags: list[bool] = []
         (
             live_state,
             primary_unverified_freeze,
@@ -4085,8 +4235,10 @@ def _probe_live_device(
             prior_freeze_record_basename=primary_prior_basename,
             prior_tracked_freeze_basenames=primary_prior_tracked,
             prior_tracked_freeze_owners=prior_owners_map,
+            prior_tracked_freeze_overflow=prior_tracked_freeze_overflow,
             owned_basenames_out=primary_owned_basenames,
             unresolved_basenames_out=primary_unresolved_basenames,
+            overflow_out=primary_overflow_flags,
         )
         primary_owners: dict[str, str | None] = {}
         if canonical_uuid is not None:
@@ -4139,6 +4291,11 @@ def _probe_live_device(
             verified_freeze_record_basename=confirmed_record_basename,
             tracked_freeze_record_basenames=combined_tracked_basenames,
             tracked_freeze_record_owners=combined_tracked_owners,
+            tracked_freeze_records_overflow=bool(
+                bool(primary_overflow_flags)
+                or combined_tracked_overflow
+                or bool(candidate_overflow_flags)
+            ),
         )
 
     # Ambiguous display name matching multiple distinct devices: NEVER merge their UUIDs into
@@ -4199,6 +4356,7 @@ def _probe_live_device(
         )
         entry_owned_m: set[str] = set()
         entry_unres_m: set[str] = set()
+        entry_overflow_m: list[bool] = []
         st_m, unv_m, _name_m, _base_m, tracked_m = _entry_live_state_with_freeze_info(
             paths,
             backend,
@@ -4211,9 +4369,13 @@ def _probe_live_device(
             prior_freeze_record_basename=entry_prior_basename,
             prior_tracked_freeze_basenames=entry_prior_tracked,
             prior_tracked_freeze_owners=prior_owners_map,
+            prior_tracked_freeze_overflow=prior_tracked_freeze_overflow,
             owned_basenames_out=entry_owned_m,
             unresolved_basenames_out=entry_unres_m,
+            overflow_out=entry_overflow_m,
         )
+        if entry_overflow_m:
+            candidate_overflow_flags.append(True)
         if tracked_m:
             if entry_unres_m:
                 ambig_unresolved_groups.append(tuple(b for b in tracked_m if b in entry_unres_m))
@@ -4281,6 +4443,9 @@ def _probe_live_device(
         unverified_freeze_record=ambig_unverified_freeze,
         tracked_freeze_record_basenames=ambig_tracked_basenames,
         tracked_freeze_record_owners=ambig_tracked_owners,
+        tracked_freeze_records_overflow=bool(
+            ambig_tracked_overflow or bool(candidate_overflow_flags)
+        ),
     )
 
 
@@ -4664,6 +4829,19 @@ def _resolve_dispatch_device_target(
             f"Display name {clean_name!r} now resolves to a different device than the verified "
             f"UUID {verified_raw_uuid or probe.canonical_uuid!r}; refusing to dispatch "
             "against the wrong device.",
+        )
+    if (
+        backend is BackendKind.LINUX_X86SIM
+        and existing_slot is not None
+        and existing_slot.state == "warm"
+        and verified_raw_uuid is None
+        and probe.entry is None
+        and probe.probe_error is None
+    ):
+        return (
+            clean_name,
+            f"Warm x86sim slot {existing_slot.slot_id!r} has no verified UUID and is missing "
+            "from live inventory; reconcile or confirm identity before recreating or booting.",
         )
     return clean_name, None
 
@@ -5116,6 +5294,7 @@ def _execute_backend_warm(
     driver: Any,
     is_default_builtin: bool,
     pre_probed_live_state: str | None = None,
+    expected_uuid: str | None = None,
 ) -> tuple[bool, str, str, str, dict[str, Any]]:
     """Run backend-specific warm dispatch.
 
@@ -5133,6 +5312,12 @@ def _execute_backend_warm(
                 ),
                 {"dispatched": False, "manual_recovery_required": True},
             )
+        boot_kwargs: dict[str, Any] = {"preset": preset}
+        if expected_uuid is not None and (
+            isinstance(driver, LinuxX86SimDriver)
+            or _callable_declares_kwarg(driver.boot_device, "expected_uuid")
+        ):
+            boot_kwargs["expected_uuid"] = expected_uuid
         live_state = pre_probed_live_state
         if live_state is None:
             live_state = _probe_live_device(paths, backend, device_name, driver).live_state
@@ -5152,7 +5337,7 @@ def _execute_backend_warm(
                     detail,
                     data,
                 )
-            raw = driver.boot_device(device_name, preset=preset)
+            raw = driver.boot_device(device_name, **boot_kwargs)
             ok, detail, data = _interpret_driver_outcome(
                 raw,
                 default_ok_detail=f"Warmed x86sim device {device_name!r}",
@@ -5164,7 +5349,7 @@ def _execute_backend_warm(
             )
             return ok, ("warm" if ok else "cold"), transition, detail, data
 
-        raw = driver.boot_device(device_name, preset=preset)
+        raw = driver.boot_device(device_name, **boot_kwargs)
         ok, detail, data = _interpret_driver_outcome(
             raw,
             default_ok_detail=f"Warmed x86sim device {device_name!r}",
@@ -6181,10 +6366,11 @@ def _check_x86sim_post_warm_freeze_locked(
     prior_freeze_record_basename: str | None = None,
     prior_tracked_freeze_basenames: Iterable[str] = (),
     prior_tracked_freeze_owners: Mapping[str, str] | None = None,
+    prior_tracked_freeze_overflow: bool = False,
 ) -> _X86SimFreezeCheckResult:
     """Check freeze evidence under an already-held ``.freeze.lock`` before committing warm/lease."""
     if not lock_acquired:
-        prior_tracked, _overflow = _merge_tracked_freeze_basenames(
+        prior_tracked, overflow_locked = _merge_tracked_freeze_basenames(
             prior_tracked_freeze_basenames,
             (
                 f"{prior_freeze_record_name}.json"
@@ -6197,6 +6383,7 @@ def _check_x86sim_post_warm_freeze_locked(
             confirmed=False,
             unverified=True,
             tracked_basenames=prior_tracked,
+            overflow=bool(prior_tracked_freeze_overflow or overflow_locked),
         )
     idx = _build_x86sim_freeze_index(paths)
     check_names = _merge_aliases(
@@ -6249,6 +6436,7 @@ def _check_x86sim_post_warm_freeze_locked(
         prior_freeze_record_basename=scoped_basename,
         prior_tracked_freeze_basenames=scoped_tracked,
         prior_tracked_freeze_owners=owners_map,
+        prior_tracked_freeze_overflow=prior_tracked_freeze_overflow,
     )
 
 
@@ -6303,13 +6491,14 @@ def _plan_blocked_grant(
         and (not slot_uuids or owner in slot_uuids)
     )
     if check.tracked_basenames or other_tracked:
-        tracked, _ = _merge_tracked_freeze_basenames(
+        tracked, merge_overflow = _merge_tracked_freeze_basenames(
             other_tracked,
             (check.confirmed_basename,),
             check.tracked_basenames,
         )
     else:
         tracked = slot.tracked_freeze_record_basenames
+        merge_overflow = False
     authoritative_owners: dict[str, str | None] = dict(check.observed_owners)
     if check.owner_uuid is not None and check.owned_basenames:
         for base in check.owned_basenames:
@@ -6324,6 +6513,7 @@ def _plan_blocked_grant(
         ),
         tracked_freeze_record_basenames=tracked,
         tracked_freeze_record_owners=next_owners,
+        tracked_freeze_records_overflow=bool(check.overflow or merge_overflow),
     )
     if auto_warm or (renewing and observed == slot):
         return observed
@@ -6452,6 +6642,57 @@ def _grant_cached_slot_locked(
     )
 
 
+def _check_auto_warm_x86sim_cached_readiness(
+    *,
+    slot: WarmPoolSlot,
+    clean_name: str,
+    clean_backend: BackendKind,
+    allow_fast_grant: bool,
+    has_driver: bool,
+    clean_auto_warm: bool,
+    probe_error: str | None,
+    probed_live_state: str | None,
+    started: float,
+) -> tuple[bool, WarmPoolActionResult | None]:
+    """Return ``(defer_to_boot, refusal_result)`` for automatic x86sim cached grants/renewals."""
+    if not (
+        allow_fast_grant
+        and has_driver
+        and clean_auto_warm
+        and clean_backend is BackendKind.LINUX_X86SIM
+    ):
+        return False, None
+    if probe_error is not None:
+        warn = sanitize_warning(
+            f"Refusing automatic cached lease for {clean_name!r}: live x86sim "
+            f"inventory verification failed ({probe_error})."
+        )
+        return (
+            False,
+            WarmPoolActionResult(
+                ok=False,
+                action="acquire",
+                slot_id=slot.slot_id,
+                device_name=slot.device_name,
+                backend=clean_backend,
+                state=slot.state,
+                previous_state=slot.state,
+                transition="not_warm",
+                detail=sanitize_detail(
+                    f"Refusing automatic cached lease for {clean_name!r}: live "
+                    f"x86sim inventory could not confirm readiness ({probe_error})."
+                ),
+                slot=slot,
+                duration_ms=_duration_ms(started),
+                warnings=(warn,),
+                data={"probe_error": probe_error},
+            ),
+        )
+    if probed_live_state != "running":
+        return True, None
+    return False, None
+
+
 def _evaluate_warm_or_acquire_locked(
     clean_paths: SimboxPaths,
     snapshot: WarmPoolSnapshot,
@@ -6477,6 +6718,7 @@ def _evaluate_warm_or_acquire_locked(
     probed_live_state: str | None = None,
     inventory_confirmed_uuid: str | None = None,
     android_identity_confirmed: bool = False,
+    probe_error: str | None = None,
     pre_probe_revisions: Mapping[str, int] | None = None,
     pre_probe_inventory_generations: Mapping[str, int] | None = None,
 ) -> tuple[WarmPoolActionResult | None, WarmPoolSlot | None, tuple[str, ...], tuple[str, ...]]:
@@ -6859,13 +7101,13 @@ def _evaluate_warm_or_acquire_locked(
                     or slot_has_unresolved_identity
                     or needs_simulator_probe
                     # Cache-only callers rely on explicit reconcile and the locked
-                    # freeze check. Automatic recovery must revalidate a bound identity.
+                    # freeze check. Automatic recovery must revalidate live x86sim
+                    # readiness for both UUID-bound and name-only warm rows.
                     or (
                         has_driver
                         and clean_auto_warm
                         and clean_backend is BackendKind.LINUX_X86SIM
                         and primary_slot is not None
-                        and primary_slot.canonical_uuid() is not None
                     )
                 ):
                     needs_inventory_before_grant = True
@@ -7165,6 +7407,21 @@ def _evaluate_warm_or_acquire_locked(
             if renew_slot is not None:
                 if needs_inventory_before_grant:
                     return None, renew_slot, merged_persistent, merged_guard
+                defer_renew, renew_probe_refusal = _check_auto_warm_x86sim_cached_readiness(
+                    slot=renew_slot,
+                    clean_name=clean_name,
+                    clean_backend=clean_backend,
+                    allow_fast_grant=allow_fast_grant,
+                    has_driver=has_driver,
+                    clean_auto_warm=clean_auto_warm,
+                    probe_error=probe_error,
+                    probed_live_state=probed_live_state,
+                    started=started,
+                )
+                if renew_probe_refusal is not None:
+                    return renew_probe_refusal, renew_slot, merged_persistent, merged_guard
+                if defer_renew:
+                    return None, renew_slot, merged_persistent, merged_guard
                 return _grant_cached_slot_locked(
                     clean_paths,
                     snapshot,
@@ -7294,6 +7551,21 @@ def _evaluate_warm_or_acquire_locked(
                         merged_persistent,
                         merged_guard,
                     )
+                defer_warm, warm_probe_refusal = _check_auto_warm_x86sim_cached_readiness(
+                    slot=warm_slot,
+                    clean_name=clean_name,
+                    clean_backend=clean_backend,
+                    allow_fast_grant=allow_fast_grant,
+                    has_driver=has_driver,
+                    clean_auto_warm=clean_auto_warm,
+                    probe_error=probe_error,
+                    probed_live_state=probed_live_state,
+                    started=started,
+                )
+                if warm_probe_refusal is not None:
+                    return warm_probe_refusal, warm_slot, merged_persistent, merged_guard
+                if defer_warm:
+                    return None, warm_slot, merged_persistent, merged_guard
                 return _grant_cached_slot_locked(
                     clean_paths,
                     snapshot,
@@ -7380,6 +7652,103 @@ def _evaluate_warm_or_acquire_locked(
     # Prefer an existing active leased row as reservation target for same-owner warm requests too!
     selected_slot = renewable_slots[0] if renewable_slots else primary_slot
     return None, selected_slot, merged_persistent, merged_guard
+
+
+def _reconcile_post_boot_probe_identity(
+    clean_paths: SimboxPaths,
+    *,
+    clean_backend: BackendKind,
+    clean_owner: str | None,
+    ok: bool,
+    existing_slot: WarmPoolSlot | None,
+    direct_uuid: str | None,
+    preserve_legacy_unanchored_sim: bool,
+    boot_action_identity_conflict: bool,
+    probe: _LiveDeviceProbe,
+    dispatch_device_name: str,
+    target_device_name: str,
+    resolved_driver: Any,
+    reserved_guard_aliases: tuple[str, ...],
+    post_aliases: tuple[str, ...],
+    boot_verified_uuid: str | None,
+) -> tuple[bool, tuple[str, ...], str | None]:
+    """Run optional post-boot live inventory probe for fresh/unanchored simulator grants."""
+    if (
+        ok
+        and clean_owner is not None
+        and clean_backend is BackendKind.LINUX_X86SIM
+        and existing_slot is None
+        and direct_uuid is None
+        and not boot_action_identity_conflict
+        and probe.inventory_confirmed_uuid is None
+        and not probe.ambiguous_display_name
+        and callable(getattr(resolved_driver, "list_devices", None))
+    ):
+        post_boot_probe = _probe_live_device(
+            clean_paths,
+            clean_backend,
+            dispatch_device_name,
+            resolved_driver,
+            match_aliases=reserved_guard_aliases,
+        )
+        post_boot_uuid = post_boot_probe.inventory_confirmed_uuid
+        if (
+            post_boot_probe.probe_error is not None
+            or post_boot_probe.identity_conflict
+            or post_boot_probe.ambiguous_display_name
+            or post_boot_probe.live_state != "running"
+            or (
+                boot_verified_uuid is not None
+                and post_boot_uuid is not None
+                and boot_verified_uuid != post_boot_uuid
+            )
+        ):
+            return True, (), None
+        if post_boot_uuid is not None:
+            merged = _merge_aliases(
+                post_aliases,
+                post_boot_probe.persistent_aliases,
+                backend=clean_backend,
+                preserve_primary=target_device_name,
+                exclude_keys=post_boot_probe.ambiguous_names,
+                preferred_uuid=post_boot_uuid,
+            )
+            return False, merged, post_boot_uuid
+        return False, post_aliases, boot_verified_uuid
+
+    if (
+        ok
+        and clean_owner is not None
+        and clean_backend in _UUID_SIMULATOR_BACKENDS
+        and not preserve_legacy_unanchored_sim
+        and not boot_action_identity_conflict
+        and probe.inventory_confirmed_uuid is None
+        and boot_verified_uuid is None
+        and not probe.ambiguous_display_name
+    ):
+        post_boot_probe = _probe_live_device(
+            clean_paths,
+            clean_backend,
+            dispatch_device_name,
+            resolved_driver,
+            match_aliases=reserved_guard_aliases,
+        )
+        if (
+            post_boot_probe.probe_error is None
+            and not post_boot_probe.ambiguous_display_name
+            and post_boot_probe.inventory_confirmed_uuid is not None
+        ):
+            found_uuid = post_boot_probe.inventory_confirmed_uuid
+            merged = _merge_aliases(
+                post_aliases,
+                post_boot_probe.persistent_aliases,
+                backend=clean_backend,
+                preserve_primary=target_device_name,
+                exclude_keys=post_boot_probe.ambiguous_names,
+                preferred_uuid=found_uuid,
+            )
+            return False, merged, found_uuid
+    return boot_action_identity_conflict, post_aliases, boot_verified_uuid
 
 
 def _warm_or_acquire_slot(
@@ -7555,11 +7924,22 @@ def _warm_or_acquire_slot(
             if fast_slot is not None and clean_backend is BackendKind.LINUX_X86SIM
             else None
         ),
+        prior_tracked_freeze_overflow=(
+            fast_slot.tracked_freeze_records_overflow
+            if fast_slot is not None and clean_backend is BackendKind.LINUX_X86SIM
+            else False
+        ),
     )
-    combined_persistent = _merge_aliases(
-        probe.persistent_aliases,
-        backend=clean_backend,
-        preserve_primary=clean_name,
+    # Handle conflicting inventory before enforcing the persisted alias storage limit so
+    # 32-alias unresolved slots still return refused_identity cleanly without raising.
+    combined_persistent = (
+        ()
+        if probe.identity_conflict
+        else _merge_aliases(
+            probe.persistent_aliases,
+            backend=clean_backend,
+            preserve_primary=clean_name,
+        )
     )
     # CodeRabbit R3 #3: Put live-probed guard aliases FIRST and pass max_items=None so the
     # 32-entry persisted alias cap can NEVER truncate identifiers from lease/simlock checks!
@@ -7642,6 +8022,7 @@ def _warm_or_acquire_slot(
                         live_state=probe.live_state,
                         live_ephemeral_aliases=probe.live_ephemeral_aliases,
                     ),
+                    probe_error=probe.probe_error,
                     pre_probe_revisions=pre_probe_revisions,
                     pre_probe_inventory_generations=pre_probe_inventory_generations,
                 )
@@ -7827,6 +8208,24 @@ def _warm_or_acquire_slot(
                 inventory_generation=(
                     existing_slot.inventory_generation if existing_slot is not None else 0
                 ),
+                cooling_pending=(
+                    existing_slot.cooling_pending if existing_slot is not None else False
+                ),
+                late_cool_eligible=(
+                    existing_slot.late_cool_eligible if existing_slot is not None else False
+                ),
+                last_released_lease_id=(
+                    existing_slot.last_released_lease_id if existing_slot is not None else None
+                ),
+                last_released_owner=(
+                    existing_slot.last_released_owner if existing_slot is not None else None
+                ),
+                last_released_uuid=(
+                    existing_slot.last_released_uuid if existing_slot is not None else None
+                ),
+                last_released_selector=(
+                    existing_slot.last_released_selector if existing_slot is not None else None
+                ),
                 aliases=(
                     existing_slot.aliases
                     if (preserve_legacy_unanchored_sim and existing_slot is not None)
@@ -7880,6 +8279,11 @@ def _warm_or_acquire_slot(
                 tracked_freeze_record_owners=(
                     existing_slot.tracked_freeze_record_owners if existing_slot is not None else ()
                 ),
+                tracked_freeze_records_overflow=(
+                    existing_slot.tracked_freeze_records_overflow
+                    if existing_slot is not None
+                    else False
+                ),
             )
             _register_local_op(my_op_id)
             reserved = True
@@ -7900,6 +8304,15 @@ def _warm_or_acquire_slot(
                 else probe.live_state
             )
         )
+        expected_boot_uuid = (
+            probe.inventory_confirmed_uuid
+            or (
+                existing_slot.canonical_uuid()
+                if existing_slot is not None and not existing_slot.identity_unresolved
+                else None
+            )
+            or (direct_uuid if clean_backend is BackendKind.LINUX_X86SIM else None)
+        )
         try:
             ok, final_state, warm_transition, detail, extra_data = _execute_backend_warm(
                 clean_paths,
@@ -7909,6 +8322,7 @@ def _warm_or_acquire_slot(
                 driver=resolved_driver,
                 is_default_builtin=is_default_builtin,
                 pre_probed_live_state=effective_pre_probed_live_state,
+                expected_uuid=expected_boot_uuid,
             )
         except (SimboxError, OSError) as exc:
             ok = False
@@ -7923,6 +8337,7 @@ def _warm_or_acquire_slot(
             extra_data,
             backend=clean_backend,
             ambiguous_names=probe.ambiguous_names,
+            check_readiness=ok,
         )
         post_aliases = (
             ()
@@ -8005,37 +8420,25 @@ def _warm_or_acquire_slot(
         # CodeRabbit R14 #5: If a simulator boot succeeded for a lease grant without yet capturing
         # its canonical UUID (e.g. device was created on boot or boot result omitted udid), probe
         # live inventory once outside the lock so the active lease records the canonical UUID!
-        if (
-            ok
-            and clean_owner is not None
-            and clean_backend in _UUID_SIMULATOR_BACKENDS
-            and not preserve_legacy_unanchored_sim
-            and not boot_action_identity_conflict
-            and probe.inventory_confirmed_uuid is None
-            and boot_verified_uuid is None
-            and not probe.ambiguous_display_name
-        ):
-            post_boot_probe = _probe_live_device(
+        boot_action_identity_conflict, post_aliases, boot_verified_uuid = (
+            _reconcile_post_boot_probe_identity(
                 clean_paths,
-                clean_backend,
-                dispatch_device_name,
-                resolved_driver,
-                match_aliases=reserved_guard_aliases,
+                clean_backend=clean_backend,
+                clean_owner=clean_owner,
+                ok=ok,
+                existing_slot=existing_slot,
+                direct_uuid=direct_uuid,
+                preserve_legacy_unanchored_sim=preserve_legacy_unanchored_sim,
+                boot_action_identity_conflict=boot_action_identity_conflict,
+                probe=probe,
+                dispatch_device_name=dispatch_device_name,
+                target_device_name=target_device_name,
+                resolved_driver=resolved_driver,
+                reserved_guard_aliases=reserved_guard_aliases,
+                post_aliases=post_aliases,
+                boot_verified_uuid=boot_verified_uuid,
             )
-            if (
-                post_boot_probe.probe_error is None
-                and not post_boot_probe.ambiguous_display_name
-                and post_boot_probe.inventory_confirmed_uuid is not None
-            ):
-                boot_verified_uuid = post_boot_probe.inventory_confirmed_uuid
-                post_aliases = _merge_aliases(
-                    post_aliases,
-                    post_boot_probe.persistent_aliases,
-                    backend=clean_backend,
-                    preserve_primary=target_device_name,
-                    exclude_keys=post_boot_probe.ambiguous_names,
-                    preferred_uuid=boot_verified_uuid,
-                )
+        )
 
         # Phase 3: Re-acquire lock, verify reservation & lease_generation, check simlock, and
         # ONLY THEN sample fresh clock for lease_expires_at (Astra P2 New #3 + CodeRabbit 1829)!
@@ -8085,19 +8488,32 @@ def _warm_or_acquire_slot(
                 and clean_backend in _UUID_SIMULATOR_BACKENDS
                 and not cur_stored_uuids
             )
-            confirmed_post_uuid = probe.inventory_confirmed_uuid or (
-                boot_verified_uuid if ok else None
+            explicit_request_uuid = (
+                direct_uuid
+                if (clean_backend is not BackendKind.ANDROID and direct_uuid is not None)
+                else None
             )
-            resolved_post_uuid = (
-                confirmed_post_uuid
-                or (None if cur_slot.identity_unresolved else probe.canonical_uuid)
-                or cur_slot.canonical_uuid()
+            explicit_uuid_mismatch = (
+                ok
+                and clean_backend is BackendKind.LINUX_X86SIM
+                and explicit_request_uuid is not None
+                and boot_verified_uuid is not None
+                and boot_verified_uuid != explicit_request_uuid
             )
-            boot_identity_mismatch = (
+            driver_reported_identity_mismatch = (
+                not ok
+                and clean_backend is BackendKind.LINUX_X86SIM
+                and (
+                    extra_data.get("identity_mismatch") is True
+                    or extra_data.get("lifecycle_transition") == "identity_mismatch"
+                )
+            )
+            boot_identity_mismatch = driver_reported_identity_mismatch or (
                 ok
                 and clean_backend is BackendKind.LINUX_X86SIM
                 and (
                     boot_action_identity_conflict
+                    or explicit_uuid_mismatch
                     or (
                         not cur_slot.identity_unresolved
                         and boot_verified_uuid is not None
@@ -8113,6 +8529,14 @@ def _warm_or_acquire_slot(
                         )
                     )
                 )
+            )
+            confirmed_post_uuid = probe.inventory_confirmed_uuid or (
+                boot_verified_uuid if (ok and not boot_identity_mismatch) else None
+            )
+            resolved_post_uuid = (
+                confirmed_post_uuid
+                or (None if cur_slot.identity_unresolved else probe.canonical_uuid)
+                or cur_slot.canonical_uuid()
             )
             alias_overflow_error: str | None = None
             if cur_active_legacy_unanchored_sim or boot_identity_mismatch:
@@ -8163,29 +8587,33 @@ def _warm_or_acquire_slot(
                 )
             )
             next_identity_unresolved = (
-                True
-                if (alias_overflow_error is not None or android_ambiguity_unresolved)
+                cur_slot.identity_unresolved
+                if boot_identity_mismatch
                 else (
-                    cur_slot.identity_unresolved
-                    if cur_active_ambiguous_lease
+                    True
+                    if (alias_overflow_error is not None or android_ambiguity_unresolved)
                     else (
-                        True
-                        if _slot_aliases_have_multiple_uuids(
-                            clean_backend,
-                            (target_device_name, *merged_post_persistent),
-                        )
+                        cur_slot.identity_unresolved
+                        if cur_active_ambiguous_lease
                         else (
-                            False
-                            if (
-                                _slot_aliases_uniquely_identify_uuid(
-                                    clean_backend,
-                                    (target_device_name, *merged_post_persistent),
-                                    confirmed_post_uuid,
-                                    ambiguous_display_name=probe.ambiguous_display_name,
-                                )
-                                or post_android_confirmed
+                            True
+                            if _slot_aliases_have_multiple_uuids(
+                                clean_backend,
+                                (target_device_name, *merged_post_persistent),
                             )
-                            else cur_slot.identity_unresolved
+                            else (
+                                False
+                                if (
+                                    _slot_aliases_uniquely_identify_uuid(
+                                        clean_backend,
+                                        (target_device_name, *merged_post_persistent),
+                                        confirmed_post_uuid,
+                                        ambiguous_display_name=probe.ambiguous_display_name,
+                                    )
+                                    or post_android_confirmed
+                                )
+                                else cur_slot.identity_unresolved
+                            )
                         )
                     )
                 )
@@ -8240,6 +8668,7 @@ def _warm_or_acquire_slot(
                     prior_freeze_record_basename=cur_slot.freeze_record_basename,
                     prior_tracked_freeze_basenames=cur_slot.tracked_freeze_record_basenames,
                     prior_tracked_freeze_owners=dict(cur_slot.tracked_freeze_record_owners),
+                    prior_tracked_freeze_overflow=cur_slot.tracked_freeze_records_overflow,
                 )
                 post_already_running_frozen = post_freeze_check.confirmed
                 post_already_running_unverified = post_freeze_check.unverified
@@ -8254,6 +8683,7 @@ def _warm_or_acquire_slot(
             committed_tracked_freeze_owners: tuple[tuple[str, str], ...] = (
                 cur_slot.tracked_freeze_record_owners
             )
+            committed_tracked_freeze_overflow: bool = cur_slot.tracked_freeze_records_overflow
             if alias_overflow_error is not None:
                 (
                     committed_state,
@@ -8364,12 +8794,16 @@ def _warm_or_acquire_slot(
                 result_ok = False
                 result_transition = "identity_mismatch"
                 result_detail = sanitize_detail(
-                    f"x86sim device {target_device_name!r} booted with conflicting or unverified "
-                    "identity evidence; refusing to attribute it to the bound slot."
-                    if boot_action_identity_conflict
+                    detail
+                    if driver_reported_identity_mismatch and detail
                     else (
-                        f"x86sim device {target_device_name!r} booted unexpected UUID "
-                        f"{boot_verified_uuid!r}; refusing to attribute it to the bound slot."
+                        f"x86sim device {target_device_name!r} booted with conflicting or "
+                        "unverified identity evidence; refusing to attribute it to the bound slot."
+                        if boot_action_identity_conflict
+                        else (
+                            f"x86sim device {target_device_name!r} booted unexpected UUID "
+                            f"{boot_verified_uuid!r}; refusing to attribute it to the bound slot."
+                        )
                     )
                 )
                 result_warnings = (
@@ -8379,7 +8813,7 @@ def _warm_or_acquire_slot(
                     ),
                 )
                 refusal_extra_data = {
-                    "device_started": True,
+                    "device_started": not driver_reported_identity_mismatch,
                     "identity_mismatch": True,
                     "boot_verified_uuid": boot_verified_uuid,
                     "warm_transition": warm_transition,
@@ -8422,13 +8856,20 @@ def _warm_or_acquire_slot(
                     and (not post_slot_uuids or o in post_slot_uuids)
                 )
                 if post_tracked_basenames or post_other_tracked:
-                    committed_tracked_freeze_basenames, _ = _merge_tracked_freeze_basenames(
-                        post_other_tracked,
-                        (post_freeze_basename,),
-                        post_tracked_basenames,
+                    committed_tracked_freeze_basenames, post_merge_overflow = (
+                        _merge_tracked_freeze_basenames(
+                            post_other_tracked,
+                            (post_freeze_basename,),
+                            post_tracked_basenames,
+                        )
                     )
                 else:
                     committed_tracked_freeze_basenames = cur_slot.tracked_freeze_record_basenames
+                    post_merge_overflow = False
+                committed_tracked_freeze_overflow = bool(
+                    (post_freeze_check.overflow if post_freeze_check is not None else False)
+                    or post_merge_overflow
+                )
                 post_owner_overrides: dict[str, str | None] = (
                     dict(post_freeze_check.observed_owners) if post_freeze_check is not None else {}
                 )
@@ -8788,11 +9229,11 @@ def _warm_or_acquire_slot(
                         success_other_tracked,
                         allowed_uuids=frozenset(remaining_post_uuids),
                     )
-            # A release during unlocked boot owns the newer cooldown decision.
-            # A subsequent grant supersedes it and must revoke all retry rights.
-            keep_release = (
-                cur_slot.lease_generation != reserved_lease_generation
-                and committed_lease_gen == cur_slot.lease_generation
+            # A release during unlocked boot or a failed/rejected acquisition without a new lease
+            # keeps prior cooldown/release evidence intact; a new lease grant revokes all retry
+            # rights.
+            keep_release = committed_lease_gen == cur_slot.lease_generation and (
+                not result_ok or cur_slot.lease_generation != reserved_lease_generation
             )
             final_slot = WarmPoolSlot(
                 slot_id=target_slot_id,
@@ -8825,6 +9266,9 @@ def _warm_or_acquire_slot(
                 ),
                 tracked_freeze_record_owners=(
                     success_other_owners if result_ok else committed_tracked_freeze_owners
+                ),
+                tracked_freeze_records_overflow=(
+                    False if result_ok else committed_tracked_freeze_overflow
                 ),
                 updated_at=commit_updated_at,
                 last_error=(
@@ -9642,13 +10086,22 @@ def _cool_pool_device_impl(
                     if initial_slot is not None and clean_backend is BackendKind.LINUX_X86SIM
                     else None
                 ),
+                prior_tracked_freeze_overflow=(
+                    initial_slot.tracked_freeze_records_overflow
+                    if initial_slot is not None and clean_backend is BackendKind.LINUX_X86SIM
+                    else False
+                ),
             )
-            combined_persistent = _merge_aliases(
-                probe.persistent_aliases,
-                backend=clean_backend,
-                preserve_primary=clean_name,
-                preferred_uuid=probe.inventory_confirmed_uuid,
-                strict_priority_limit=False,
+            combined_persistent = (
+                ()
+                if probe.identity_conflict
+                else _merge_aliases(
+                    probe.persistent_aliases,
+                    backend=clean_backend,
+                    preserve_primary=clean_name,
+                    preferred_uuid=probe.inventory_confirmed_uuid,
+                    strict_priority_limit=False,
+                )
             )
             combined_guard = _merge_aliases(
                 probe.guard_aliases,
@@ -11562,6 +12015,9 @@ def _probe_reconcile_slot(
         prior_tracked_freeze_owners=(
             dict(slot.tracked_freeze_record_owners) if is_x86sim else None
         ),
+        prior_tracked_freeze_overflow=(
+            slot.tracked_freeze_records_overflow if is_x86sim else False
+        ),
     )
     if is_x86sim and not freeze_lock_ok:
         return replace(
@@ -11569,6 +12025,7 @@ def _probe_reconcile_slot(
             live_state="unknown",
             all_candidates_cooled=False,
             unverified_freeze_record=True,
+            tracked_freeze_records_overflow=slot.tracked_freeze_records_overflow,
         )
     return probe
 
@@ -12124,6 +12581,11 @@ def reconcile_warm_pool(
                     next_tracked_freeze_basenames,
                     next_tracked_freeze_owners,
                 ) = _next_reconciled_freeze_refs(slot, probe, remaining_uuids=remaining_slot_uuids)
+                next_tracked_freeze_overflow = (
+                    bool(probe.tracked_freeze_records_overflow)
+                    if slot.backend is BackendKind.LINUX_X86SIM
+                    else False
+                )
                 slot_mutated = (
                     slot.pending_op is not None
                     or slot.state != target_state
@@ -12139,6 +12601,7 @@ def reconcile_warm_pool(
                     or slot.freeze_record_basename != next_freeze_record_basename
                     or slot.tracked_freeze_record_basenames != next_tracked_freeze_basenames
                     or slot.tracked_freeze_record_owners != next_tracked_freeze_owners
+                    or slot.tracked_freeze_records_overflow != next_tracked_freeze_overflow
                     or android_confirmed_ambiguous
                 )
                 android_inventory_observed = (
@@ -12177,6 +12640,7 @@ def reconcile_warm_pool(
                     freeze_record_basename=next_freeze_record_basename,
                     tracked_freeze_record_basenames=next_tracked_freeze_basenames,
                     tracked_freeze_record_owners=next_tracked_freeze_owners,
+                    tracked_freeze_records_overflow=next_tracked_freeze_overflow,
                     updated_at=utc_now_iso() if slot_mutated else slot.updated_at,
                     last_error=next_error,
                 )

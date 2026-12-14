@@ -1534,6 +1534,34 @@ def _is_rollback_unauthorized(record: Mapping[str, Any]) -> bool:
     return isinstance(nested, Mapping) and nested.get("rollback_unauthorized") is True
 
 
+def extract_verified_result_uuid(res: DriverActionResult | None) -> str | None:
+    """Extract a canonical lowercase UUID from a driver result if explicit fields agree."""
+    if res is None or not isinstance(res.data, Mapping):
+        return None
+    found: set[str] = set()
+    for key in ("udid", "device_uuid", "device_id"):
+        raw = res.data.get(key)
+        if isinstance(raw, str):
+            cleaned = raw.strip()
+            if cleaned and is_uuid_identifier(cleaned):
+                found.add(cleaned.lower())
+    if len(found) == 1:
+        return next(iter(found))
+    return None
+
+
+def extract_verified_result_device_path(res: DriverActionResult | None) -> str | None:
+    """Extract an explicitly published validated device folder path from ``res.data``."""
+    if res is None or not isinstance(res.data, Mapping):
+        return None
+    raw = res.data.get("device_path")
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        if cleaned:
+            return cleaned
+    return None
+
+
 def extract_verified_boot_uuid(
     driver: SimboxDriver,
     *,
@@ -2486,6 +2514,57 @@ def probe_driver_defensively(
             _release_driver_probe(driver_key)
 
 
+def _driver_boot_declares_kwarg(driver: Any, kwarg: str) -> bool:
+    """Return True iff ``driver.boot_device`` explicitly declares ``kwarg``."""
+    boot_fn = getattr(driver, "boot_device", None)
+    if not callable(boot_fn):
+        return False
+    try:
+        sig = inspect.signature(boot_fn)
+    except (TypeError, ValueError):
+        return False
+    param = sig.parameters.get(kwarg)
+    return param is not None and param.kind in (
+        inspect.Parameter.KEYWORD_ONLY,
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+    )
+
+
+def driver_boot_declares_expected_uuid(driver: Any) -> bool:
+    """Return True iff ``driver.boot_device`` explicitly declares ``expected_uuid``."""
+    return _driver_boot_declares_kwarg(driver, "expected_uuid")
+
+
+def driver_boot_declares_expected_device_path(driver: Any) -> bool:
+    """Return True iff ``driver.boot_device`` explicitly declares ``expected_device_path``."""
+    return _driver_boot_declares_kwarg(driver, "expected_device_path")
+
+
+def call_driver_boot_device(
+    driver: Any,
+    target_id: str,
+    *,
+    preset: str | None = None,
+    dry_run: bool | None = None,
+    timeout: float | None = None,
+    expected_uuid: str | None = None,
+    expected_device_path: Path | str | None = None,
+) -> DriverActionResult:
+    """Invoke ``driver.boot_device`` preserving target identity pins when supported."""
+    boot_fn = driver.boot_device
+    kwargs: dict[str, Any] = {"preset": preset}
+    if dry_run is not None:
+        kwargs["dry_run"] = dry_run
+    if timeout is not None:
+        kwargs["timeout"] = timeout
+    if expected_uuid is not None and driver_boot_declares_expected_uuid(driver):
+        kwargs["expected_uuid"] = expected_uuid
+    if expected_device_path is not None and driver_boot_declares_expected_device_path(driver):
+        kwargs["expected_device_path"] = expected_device_path
+    res: DriverActionResult = boot_fn(target_id, **kwargs)
+    return res
+
+
 def call_driver_stop_device(
     driver: Any,
     target_id: str,
@@ -2546,12 +2625,17 @@ __all__ = [
     "SimboxDriver",
     "StateCapableDriver",
     "SweepCapableDriver",
+    "call_driver_boot_device",
     "call_driver_stop_device",
     "capture_app_preferences_defaults",
     "copy_contained_regular_files",
     "decode_plist_defaults",
+    "driver_boot_declares_expected_device_path",
+    "driver_boot_declares_expected_uuid",
     "encode_plist_defaults",
     "extract_verified_boot_uuid",
+    "extract_verified_result_device_path",
+    "extract_verified_result_uuid",
     "host_cpu_cores",
     "host_memory_gb",
     "merge_labels",

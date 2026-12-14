@@ -54,8 +54,11 @@ from simbox.fabric.protocol import (
     DriverRegistry,
     SimboxDriver,
     SweepCapableDriver,
+    call_driver_boot_device,
     call_driver_stop_device,
     extract_verified_boot_uuid,
+    extract_verified_result_device_path,
+    extract_verified_result_uuid,
     reconcile_boot_ownership,
     sanitize_detail,
     sanitize_json_data,
@@ -218,7 +221,17 @@ class SweepCell:
         clean_id = validate_fabric_slug(self.cell_id, "SweepCell.cell_id")
         clean_dev = validate_driver_device_name(self.device)
         clean_plat = validate_fabric_slug(self.platform, "SweepCell.platform")
-        clean_preset = validate_driver_preset(self.preset)
+        if self.preferred_backend is not None and not isinstance(
+            self.preferred_backend, BackendKind
+        ):
+            raise FabricError(
+                "SweepCell.preferred_backend must be BackendKind or None, "
+                f"got {type(self.preferred_backend).__name__}"
+            )
+        clean_preset = validate_driver_preset(
+            self.preset,
+            allow_oci_ref=self.preferred_backend is BackendKind.MAC_TART_VM,
+        )
         clean_posture = validate_ui_posture(self.posture)
         if clean_posture == "both":
             raise FabricError(
@@ -227,13 +240,6 @@ class SweepCell:
         clean_appearance = validate_ui_appearance(self.appearance)
         clean_dt = validate_dynamic_type(self.dynamic_type)
         clean_locale = validate_ui_locale(self.locale)
-        if self.preferred_backend is not None and not isinstance(
-            self.preferred_backend, BackendKind
-        ):
-            raise FabricError(
-                "SweepCell.preferred_backend must be BackendKind or None, "
-                f"got {type(self.preferred_backend).__name__}"
-            )
         object.__setattr__(self, "cell_id", clean_id)
         object.__setattr__(self, "device", clean_dev)
         object.__setattr__(self, "platform", clean_plat)
@@ -1611,11 +1617,15 @@ def _setup_device_group(
 
     # 1. Ensure device
     created_by_ensure = False
+    ensured_uuid: str | None = None
+    ensured_device_path: str | None = None
     try:
         ens_res = driver.ensure_device(dev_spec)
         if not ens_res.ok:
             return ens_res.detail or f"ensure_device failed for {dev_name!r} on {node_id}"
         created_by_ensure = ens_res.data.get("created") is True
+        ensured_uuid = extract_verified_result_uuid(ens_res)
+        ensured_device_path = extract_verified_result_device_path(ens_res)
     except (SimboxError, OSError, ValueError) as exc:
         return _err_text(exc)
 
@@ -1625,12 +1635,14 @@ def _setup_device_group(
         with contextlib.suppress(AttributeError, TypeError):
             driver_any.last_boot_transition = None
     try:
-        if isinstance(driver, RemoteMeshDriver):
-            boot_res = driver.boot_device(
-                dev_name, preset=first_cell.preset, timeout=plan.timeout_seconds
-            )
-        else:
-            boot_res = driver.boot_device(dev_name, preset=first_cell.preset)
+        boot_res = call_driver_boot_device(
+            driver,
+            dev_name,
+            preset=first_cell.preset,
+            timeout=plan.timeout_seconds if isinstance(driver, RemoteMeshDriver) else None,
+            expected_uuid=ensured_uuid,
+            expected_device_path=ensured_device_path,
+        )
     except BaseException as boot_exc:
         started, _, _, _ = _reconcile_sweep_boot_ownership(
             driver,

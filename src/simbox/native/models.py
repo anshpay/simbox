@@ -249,7 +249,7 @@ def _open_x86sim_device_dir_fd_with_status(
     try:
         st_path = os.lstat(candidate)
     except OSError as exc:
-        if exc.errno in {errno.ENOENT, errno.ENOTDIR}:
+        if exc.errno == errno.ENOENT:
             return "absent", None, None
         return "invalid", None, None
     if not stat.S_ISDIR(st_path.st_mode):
@@ -263,7 +263,7 @@ def _open_x86sim_device_dir_fd_with_status(
     try:
         dir_fd = os.open(candidate, flags)
     except OSError as exc:
-        if exc.errno in {errno.ENOENT, errno.ENOTDIR}:
+        if exc.errno == errno.ENOENT:
             return "absent", None, None
         return "invalid", None, None
     try:
@@ -421,17 +421,21 @@ def read_x86sim_device_udid_from_path(
     return uid if status == "ok" else None
 
 
-def resolve_x86sim_device_uuid(dev: Any) -> str | None:
-    """Resolve a canonical lowercase simulator UUID from an x86sim device or mapping.
+def inspect_x86sim_device_identity(
+    dev: Any,
+) -> tuple[Literal["ok", "absent", "invalid"], str | None]:
+    """Inspect and resolve a canonical lowercase simulator UUID from one ``sim.env`` read.
 
-    Supports both explicit UUID fields (``udid``, ``uuid``, ``device_uuid``, ``id``, ``device_id``)
-    and x86sim v0.12.6 schema-1 folder IDs (``device-a64-<slug>``) whose canonical
-    ``SIMULATOR_UDID`` lives in ``<device.path>/sim.env``. Returns ``None`` on ambiguity,
-    invalid/conflicting ``sim.env`` or path evidence, or disagreement between explicit fields
-    and ``sim.env``.
+    Returns:
+    - ``("ok", uuid)`` when explicit UUID fields and/or ``<device.path>/sim.env`` agree on
+      exactly one canonical lowercase UUID.
+    - ``("absent", None)`` when no explicit UUID is present and ``sim.env``/path metadata is
+      genuinely absent.
+    - ``("invalid", None)`` when multiple explicit UUIDs disagree, path/``sim.env`` metadata is
+      invalid/corrupt/conflicting, or an explicit UUID disagrees with ``sim.env``.
     """
     if dev is None:
-        return None
+        return "absent", None
     explicit_uuids: set[str] = set()
     if isinstance(dev, Mapping):
         for key in ("udid", "uuid", "device_uuid", "id", "device_id"):
@@ -448,17 +452,32 @@ def resolve_x86sim_device_uuid(dev: Any) -> str | None:
         raw_path = getattr(dev, "path", None)
         raw_id = getattr(dev, "id", None)
     if len(explicit_uuids) > 1:
-        return None
+        return "invalid", None
     expected_id = raw_id if isinstance(raw_id, str) else None
     env_status, env_uid = inspect_x86sim_device_udid_from_path(raw_path, expected_id=expected_id)
     if env_status == "invalid":
-        return None
+        return "invalid", None
     if explicit_uuids:
         explicit_uid = next(iter(explicit_uuids))
         if env_status == "ok" and env_uid != explicit_uid:
-            return None
-        return explicit_uid
-    return env_uid if env_status == "ok" else None
+            return "invalid", None
+        return "ok", explicit_uid
+    if env_status == "ok" and env_uid is not None:
+        return "ok", env_uid
+    return "absent", None
+
+
+def resolve_x86sim_device_uuid(dev: Any) -> str | None:
+    """Resolve a canonical lowercase simulator UUID from an x86sim device or mapping.
+
+    Supports both explicit UUID fields (``udid``, ``uuid``, ``device_uuid``, ``id``, ``device_id``)
+    and x86sim v0.12.6 schema-1 folder IDs (``device-a64-<slug>``) whose canonical
+    ``SIMULATOR_UDID`` lives in ``<device.path>/sim.env``. Returns ``None`` on ambiguity,
+    invalid/conflicting ``sim.env`` or path evidence, or disagreement between explicit fields
+    and ``sim.env``.
+    """
+    status, uid = inspect_x86sim_device_identity(dev)
+    return uid if status == "ok" else None
 
 
 def _validate_timeout(

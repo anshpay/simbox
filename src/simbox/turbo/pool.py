@@ -772,6 +772,7 @@ def _match_unique_inventory_uuid(devices: Sequence[Any], device_name: str) -> st
     target_key = device_name.strip().lower()
     if not target_key:
         return None
+    normalized_entries: list[tuple[Any, Mapping[str, Any]]] = []
     matched_entries: list[tuple[Any, Mapping[str, Any]]] = []
     for item in devices:
         entry: Mapping[str, Any] | None = None
@@ -783,6 +784,7 @@ def _match_unique_inventory_uuid(devices: Sequence[Any], device_name: str) -> st
             entry = item
         if entry is None:
             continue
+        normalized_entries.append((item, entry))
         matched = False
         for key in ("name", "device", "device_name", "udid", "uuid", "device_uuid", "id"):
             val = entry.get(key)
@@ -797,8 +799,21 @@ def _match_unique_inventory_uuid(devices: Sequence[Any], device_name: str) -> st
             matched_entries.append((item, entry))
     if len(matched_entries) != 1:
         return None
-    _matched_item, matched_entry = matched_entries[0]
-    return resolve_x86sim_device_uuid(matched_entry)
+    matched_item, matched_entry = matched_entries[0]
+    resolved_target = resolve_x86sim_device_uuid(matched_entry)
+    if resolved_target is None:
+        return None
+    for other_item, other_entry in normalized_entries:
+        if other_item is matched_item and other_entry is matched_entry:
+            continue
+        if resolve_x86sim_device_uuid(other_entry) == resolved_target:
+            return None
+        other_explicit = _extract_canonical_uuids(
+            other_entry, keys=("udid", "uuid", "device_uuid", "id", "device_id")
+        )
+        if resolved_target in other_explicit:
+            return None
+    return resolved_target
 
 
 class TurboPoolMixin(TurboAutomationMixin):

@@ -2760,6 +2760,7 @@ def test_start_device_bounded_settle_fail_closed_and_slow_restart_readiness(
             raise AssertionError(f"Unexpected argv: {argv}")
 
         monkeypatch.setattr("simbox.native.models.run_bounded", _fake_run_bounded)
+        monkeypatch.setattr("simbox.fabric.drivers.linux_x86sim.has_usable_fuse", lambda: True)
         native = NativeSimulatorClient(binary_path=exe, paths=paths)
         if home_timeout != 180.0:
             return native.start_device("iphone18", wait_home=True, home_timeout=home_timeout), polls
@@ -2987,7 +2988,6 @@ def test_round68_native_sim_env_nonblock_bound_gpu_and_accepted_uuid(
     import simbox.native.client as native_client_mod
     from simbox.native import (
         inspect_x86sim_device_udid_from_path,
-        parsers,
         resolve_x86sim_device_uuid,
     )
 
@@ -3051,8 +3051,9 @@ def test_round68_native_sim_env_nonblock_bound_gpu_and_accepted_uuid(
     client = NativeSimulatorClient(binary_path=exe, paths=SimboxPaths(home=tmp_path / "home"))
     calls: list[list[str]] = []
 
-    def _fake_run(args: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
-        calls.append(list(args))
+    def _fake_run_bounded(argv: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        args = list(argv[1:])
+        calls.append(args)
         out = (
             json.dumps(
                 {
@@ -3070,16 +3071,9 @@ def test_round68_native_sim_env_nonblock_bound_gpu_and_accepted_uuid(
             if "gpu" in args and "set" not in args
             else ""
         )
-        return subprocess.CompletedProcess(args, 0, out, "")
+        return subprocess.CompletedProcess(argv, 0, out, "")
 
-    monkeypatch.setattr(client, "_run", _fake_run)
-    monkeypatch.setattr(
-        client,
-        "list_gpus",
-        lambda device, **_kw: parsers.parse_x86sim_gpu_json(
-            _fake_run(["--phone", device, "gpu", "list"]).stdout
-        ),
-    )
+    monkeypatch.setattr("simbox.native.models.run_bounded", _fake_run_bounded)
     monkeypatch.setattr(
         client,
         "list_devices",
@@ -3087,17 +3081,17 @@ def test_round68_native_sim_env_nonblock_bound_gpu_and_accepted_uuid(
             [] if mode == "empty" else [replace(dev, path="")] if mode == "no_path" else [dev]
         ),
     )
-    reads: list[str | None] = []
-    orig_resolve = native_client_mod.resolve_x86sim_device_uuid
+    reads: list[tuple[str, str | None]] = []
+    orig_inspect = native_client_mod.inspect_x86sim_device_identity
 
-    def _resolve_flip(x: Any) -> str | None:
-        res = orig_resolve(x)
+    def _inspect_flip(x: Any) -> tuple[str, str | None]:
+        res = orig_inspect(x)
         reads.append(res)
-        if mode == "flip" and len(reads) == 2:
+        if mode == "flip" and len(reads) == 1:
             (folder / "sim.env").write_text(f"SIMULATOR_UDID={udid_b}\n", encoding="utf-8")
         return res
 
-    monkeypatch.setattr(native_client_mod, "resolve_x86sim_device_uuid", _resolve_flip)
+    monkeypatch.setattr(native_client_mod, "inspect_x86sim_device_identity", _inspect_flip)
     boot_result: NativeBootResult | None = None
     try:
         boot_result = client.start_device(
@@ -3119,4 +3113,96 @@ def test_round68_native_sim_env_nonblock_bound_gpu_and_accepted_uuid(
     else:
         assert boot_result is not None
         expected_sel = "phone" if mode == "name" else str(folder)
-        assert len(calls) == 3 and all(call[1] == expected_sel for call in calls)
+        assert calls == [
+            ["--phone", expected_sel, "gpu", "set", "cpu"],
+            ["--phone", expected_sel, "gpu", "--json"],
+            ["start", expected_sel],
+        ]
+
+
+def test_round69_enotdir_path_is_invalid_and_single_sim_env_read_during_readiness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR R69 PRRT_kwDOWLcHvc7EE_FP & PRRT_kwDOWLcHvc7EE_FJ:
+    - ENOTDIR when traversing through a regular file returns ('invalid', None) rather than
+      'absent', preventing explicit-UUID fallback from accepting broken path evidence.
+    - Readiness polling reads sim.env once per observation so a concurrent rewrite cannot split
+      validation and UUID resolution."""
+    from dataclasses import replace
+    from typing import Any
+
+    from simbox.native import client as native_client_mod
+    from simbox.native.models import (
+        inspect_x86sim_device_identity,
+        inspect_x86sim_device_udid_from_path,
+        resolve_x86sim_device_uuid,
+    )
+
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+
+    # 1. ENOTDIR through a regular file is invalid, never absent.
+    blocker = tmp_path / "regular-file"
+    blocker.write_text("not-a-dir", encoding="utf-8")
+    enotdir_path = blocker / "device-a64-alpha"
+    assert inspect_x86sim_device_udid_from_path(enotdir_path) == ("invalid", None)
+    assert resolve_x86sim_device_uuid({"id": udid_a, "path": str(enotdir_path)}) is None
+    assert inspect_x86sim_device_identity({"id": udid_a, "path": str(enotdir_path)}) == (
+        "invalid",
+        None,
+    )
+
+    # 2. Single sim.env read during readiness polling rejects rewrite to B without returning A.
+    folder = tmp_path / "device-a64-single"
+    folder.mkdir()
+    (folder / "data").mkdir()
+    (folder / "sim.env").write_text(f"SIMULATOR_UDID={udid_a}\n", encoding="utf-8")
+    exe = tmp_path / "x86sim"
+    exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    exe.chmod(0o755)
+
+    dev = X86SimDevice(
+        id=folder.name,
+        name="phone",
+        model="iPhone 18 Pro",
+        os_version="27.2",
+        installed=True,
+        state="Running",
+        home=True,
+        responsive=True,
+        hung=False,
+        memory_mb=100.0,
+        gpu_memory_mb=10.0,
+        cpu_pct=1.0,
+        processes=5,
+        uptime_ms=1000,
+        path=str(folder),
+    )
+    client = NativeSimulatorClient(binary_path=exe, paths=SimboxPaths(home=tmp_path / "home"))
+    monkeypatch.setattr(
+        "simbox.native.models.run_bounded",
+        lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "ok\n", ""),
+    )
+    poll_count = [0]
+
+    def _list(**_kw: object) -> list[X86SimDevice]:
+        poll_count[0] += 1
+        if poll_count[0] == 1:
+            return [replace(dev, state="Running", home=True)]
+        return [replace(dev, state="Running", home=True)]
+
+    monkeypatch.setattr(client, "list_devices", _list)
+    env_reads = [0]
+    orig_inspect = native_client_mod.inspect_x86sim_device_identity
+
+    def _counting_inspect(item: Any) -> tuple[str, str | None]:
+        env_reads[0] += 1
+        if env_reads[0] == 1:
+            (folder / "sim.env").write_text(f"SIMULATOR_UDID={udid_b}\n", encoding="utf-8")
+        return orig_inspect(item)
+
+    monkeypatch.setattr(native_client_mod, "inspect_x86sim_device_identity", _counting_inspect)
+    res = client.start_device("phone", device_path=folder, wait_home=True, home_timeout=0.05)
+    assert res.reached_home is True
+    assert res.device_uuid == udid_b
+    assert env_reads[0] == 1

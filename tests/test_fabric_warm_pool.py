@@ -1100,7 +1100,8 @@ class TestWarmPoolLeaseProtectionAndSimlock:
         )
         assert acq1.ok is True
         assert acq1.transition == "acquired"
-        assert drv.calls == []
+        # Automatic acquisition with a driver revalidates live x86sim inventory without booting.
+        assert [call[0] for call in drv.calls] == ["list_devices"]
 
         # Re-entrant renewal by same owner succeeds.
         acq2 = acquire_warm_slot(
@@ -2799,6 +2800,7 @@ class TestWarmPoolRound2Regressions:
                 owner="agent-a",
                 ttl_seconds=5,
                 reentrant=True,
+                auto_warm=False,
                 driver=drv,
             )
             assert renew.ok is True and renew.slot is not None

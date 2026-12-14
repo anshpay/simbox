@@ -2287,7 +2287,6 @@ def test_round68_strict_sweep_backend_pins_and_unverified_cleanup_skip(
     simulator, and cleanup skips name-only simulator stops when boot returned no verified UUID."""
     from simbox.errors import FabricError
     from simbox.fabric.models import DeviceSpec, SimboxProjectSpec
-    from simbox.fabric.sweep import _cleanup_booted_devices
 
     paths = SimboxPaths(home=tmp_path / "simbox")
     drv = _FakeSweepDriver()
@@ -2317,11 +2316,172 @@ def test_round68_strict_sweep_backend_pins_and_unverified_cleanup_skip(
         assert report.ok is True
         assert any(call[0] == "boot" for call in drv.calls)
 
-    # Unverified name-only cleanup on UUID-addressed simulator backend skips stop and warns.
+    # Unverified name-only cleanup on UUID-addressed simulator backend skips stop and warns
+    # end-to-end through run_visual_sweep, while verified UUID cleanup still stops exclusively.
     if pin is None:
         unverified_drv = _FakeSweepDriver(boot_udid=None)
-        warnings = _cleanup_booted_devices(
-            {(unverified_drv.node_id, "phone"): (unverified_drv, "phone", False)}
+        unverified_manifest = unverified_drv.probe_capabilities()
+        unverified_plan = SweepPlan(
+            name="unverified-cleanup",
+            bundle_id="com.ex.app",
+            devices=("phone",),
+            appearances=("light",),
+            baselines_dir=tmp_path / "baselines-unv",
+            a11y_baselines_dir=tmp_path / "a11y-unv",
+            update_baselines=True,
+            audit_accessibility=False,
         )
+        unverified_report = run_visual_sweep(
+            paths,
+            unverified_plan,
+            spec=spec,
+            executors={unverified_manifest.node_id: (unverified_manifest, unverified_drv)},
+        )
+        assert unverified_report.ok is True
         assert unverified_drv.stop_calls == []
-        assert any("verified simulator UUID" in w for w in warnings)
+        assert any("verified simulator UUID" in w for w in unverified_report.cleanup_warnings)
+
+        verified_uuid = "11111111-aaaa-4bbb-8ccc-111111111111"
+        verified_drv = _FakeSweepDriver(boot_udid=verified_uuid)
+        verified_manifest = verified_drv.probe_capabilities()
+        verified_plan = SweepPlan(
+            name="verified-cleanup",
+            bundle_id="com.ex.app",
+            devices=("phone",),
+            appearances=("light",),
+            baselines_dir=tmp_path / "baselines-ver",
+            a11y_baselines_dir=tmp_path / "a11y-ver",
+            update_baselines=True,
+            audit_accessibility=False,
+        )
+        verified_report = run_visual_sweep(
+            paths,
+            verified_plan,
+            spec=spec,
+            executors={verified_manifest.node_id: (verified_manifest, verified_drv)},
+        )
+        assert verified_report.ok is True
+        assert verified_drv.stop_calls == [(verified_uuid, True, False)]
+        assert verified_report.cleanup_warnings == ()
+
+
+@pytest.mark.parametrize("source", ["inventory", "folder", "created", "uninitialized", "rewritten"])
+@pytest.mark.parametrize("replacement", [True, False])
+def test_round69_tart_oci_preset_preserved_and_sweep_pins_ensured_target(
+    tmp_path: Path, source: str, replacement: bool
+) -> None:
+    """CR R69 PRRT_kwDOWLcHvc7EE_E8 & ensure-to-boot pinning:
+    - Tart OCI presets survive SweepCell and expand_sweep_matrix while non-Tart rejects them.
+    - _setup_device_group binds expected_uuid and expected_device_path from ensure_device so
+      concurrent name reassignment or sim.env rewrites refuse before start_device."""
+    from unittest.mock import Mock
+
+    from simbox.fabric.artifacts import ArtifactStore
+    from simbox.fabric.drivers import LinuxX86SimDriver
+    from simbox.fabric.models import DeviceSpec, NodeCapabilityManifest, SimboxProjectSpec
+    from simbox.fabric.sweep import SweepCell, _setup_device_group
+    from simbox.native.client import NativeSimulatorClient
+    from simbox.native.models import X86SimDevice
+
+    if source == "inventory" and not replacement:
+        oci_ref = "ghcr.io/cirruslabs/macos-sequoia-base:latest"
+        tart_spec = SimboxProjectSpec(
+            project_name="tart-oci",
+            devices=(
+                DeviceSpec(
+                    name="mac-vm",
+                    platform="macos",
+                    preset=oci_ref,
+                    backend=BackendKind.MAC_TART_VM,
+                ),
+            ),
+        )
+        tart_plan = SweepPlan(
+            name="oci-sweep",
+            bundle_id="com.ex.app",
+            devices=("mac-vm",),
+            appearances=("light",),
+        )
+        cells = expand_sweep_matrix(tart_plan, spec=tart_spec)
+        assert len(cells) == 1
+        assert cells[0].preset == oci_ref
+        assert cells[0].preferred_backend is BackendKind.MAC_TART_VM
+        with pytest.raises(FabricError):
+            SweepCell(
+                cell_id="bad",
+                device="phone",
+                platform="ios",
+                preset=oci_ref,
+                preferred_backend=BackendKind.LINUX_X86SIM,
+            )
+
+    udid_a = "aaaaaaaa-1111-2222-3333-444444444444"
+    udid_b = "bbbbbbbb-1111-2222-3333-444444444444"
+    paths = SimboxPaths(home=tmp_path / "home")
+
+    def _dev(uid: str) -> X86SimDevice:
+        folder = tmp_path / f"device-a64-{uid[0]}"
+        folder.mkdir()
+        (folder / "data").mkdir()
+        (folder / "sim.env").write_text(f"SIMULATOR_UDID={uid}\n", encoding="utf-8")
+        return X86SimDevice(
+            id=uid if source == "inventory" else folder.name,
+            name="phone",
+            model="iPhone 18 Pro",
+            os_version="iOS 27.2",
+            installed=True,
+            state="Stopped",
+            home=False,
+            responsive=None,
+            hung=False,
+            memory_mb=0,
+            gpu_memory_mb=0,
+            cpu_pct=0,
+            processes=0,
+            uptime_ms=0,
+            path=str(folder),
+        )
+
+    dev_a, dev_b = _dev(udid_a), _dev(udid_b)
+    if source == "uninitialized":
+        (Path(dev_a.path) / "sim.env").unlink()
+    client = Mock(spec=NativeSimulatorClient)
+    client.create_device.return_value = {"name": "phone", "path": dev_a.path}
+
+    def _inv() -> list[X86SimDevice]:
+        if client.list_devices.call_count == 1:
+            return [] if source in {"created", "uninitialized"} else [dev_a]
+        if source == "rewritten" and replacement:
+            (Path(dev_a.path) / "sim.env").write_text(
+                f"SIMULATOR_UDID={udid_b}\n", encoding="utf-8"
+            )
+            return [dev_a]
+        return [dev_b if replacement else dev_a]
+
+    client.list_devices.side_effect = _inv
+    client.start_device.side_effect = FabricError("start boundary")
+    turbo = Mock(spec=["list_frozen_devices"])
+    turbo.list_frozen_devices.return_value = []
+    driver = LinuxX86SimDriver(paths=paths, client=client, turbo_client=turbo)
+    manifest = Mock(
+        spec=NodeCapabilityManifest,
+        backend=driver.backend,
+        node_id=driver.node_id,
+        provenance=driver.provenance,
+    )
+    err = _setup_device_group(
+        plan=SweepPlan(devices=("phone",), bundle_id="com.ex.app"),
+        manifest=manifest,
+        driver=driver,
+        first_cell=SweepCell("cell", "phone", "ios", "iphone-18-pro"),
+        resolved_artifact_id=None,
+        store=ArtifactStore(paths),
+        tmp_root=tmp_path,
+        booted_by_sweep={},
+    )
+    assert err
+    assert client.start_device.call_count == (0 if replacement else 1)
+    if not replacement:
+        kwargs = client.start_device.call_args.kwargs
+        assert kwargs["device_path"] == Path(dev_a.path)
+        assert kwargs.get("expected_uuid") == (None if source == "uninitialized" else udid_a)

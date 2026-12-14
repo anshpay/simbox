@@ -82,6 +82,7 @@ from simbox.native.models import (
     classify_gpu_vendor,
     coerce_finite_float,
     extract_x86sim_uuid,
+    inspect_x86sim_device_identity,
     inspect_x86sim_device_udid_from_path,
     resolve_x86sim_binary,
     resolve_x86sim_device_uuid,
@@ -769,17 +770,19 @@ class NativeSimulatorClient:
                 ]
                 if len(path_matches) != 1:
                     break
-                found_env_status, _found_env_uid = inspect_x86sim_device_udid_from_path(
-                    found.path, expected_id=found.id
-                )
-                if found_env_status == "invalid":
-                    break
-            found_uuid = resolve_x86sim_device_uuid(found)
+            found_identity_status, found_uuid = inspect_x86sim_device_identity(found)
+            if found_identity_status == "invalid" and (
+                validated_path is not None or clean_expected_uuid is not None
+            ):
+                break
             if clean_expected_uuid is not None:
-                if found_uuid != clean_expected_uuid:
+                if found_identity_status != "ok" or found_uuid != clean_expected_uuid:
                     break
                 uuid_matches = [
-                    d for d in devices if resolve_x86sim_device_uuid(d) == clean_expected_uuid
+                    d
+                    for d in devices
+                    if (found_uuid if d is found else resolve_x86sim_device_uuid(d))
+                    == clean_expected_uuid
                 ]
                 if len(uuid_matches) != 1:
                     break
