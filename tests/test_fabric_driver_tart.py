@@ -311,6 +311,7 @@ def _run_isolated_tart_recovery_subprocess(
         [
             sys.executable,
             "-I",
+            "-S",
             "-c",
             child_script,
             str(simbox_home),
@@ -8298,6 +8299,335 @@ class TestTartLifecycleAndRollback:
             vm_name="vm-r19-4",
             running=True,
             bin_dir_name="fake-tart-bin-r19-4",
+        )
+        assert child_out["ok"] is True
+        assert child_out["lt"] == "already_running"
+        assert live_proc.terminated is False
+        assert _read_sla_ledger(paths)["reservations"] == {}
+        assert not marker_path.exists()
+
+    def test_rollback_flock_fence_blocks_adoption_across_unbounded_host_sleep(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """CR R20 #1: non-expiring kernel `flock` rollback fence protects a rolling-back VM
+        against adoption, duplicate boot, and SLA eviction across a 10-hour host sleep."""
+        paths = SimboxPaths(home=tmp_path / "home-r20-1")
+        store = (tmp_path / "store-r20-1").resolve()
+        store.mkdir()
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+
+        # Controlled wall-clock `time.time()` to simulate a 10-hour host sleep!
+        wall_clock = [1_700_000_000.0]
+        monkeypatch.setattr(mac_tart_vm.time, "time", lambda: wall_clock[0])
+
+        vm_state = {"vm-r20-1": False, "vm-other-running": True, "vm-third": False}
+        stop_calls: list[list[str]] = []
+
+        def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            if argv[1] == "list":
+                return _completed(
+                    argv,
+                    stdout=_tart_list_payload(
+                        [
+                            {
+                                "Source": "local",
+                                "Name": name,
+                                "State": "running" if running else "stopped",
+                                "Running": running,
+                            }
+                            for name, running in vm_state.items()
+                        ]
+                    ),
+                )
+            if argv[1] == "ip":
+                return _completed(argv, stdout="192.168.64.111\n")
+            if argv[1] == "stop":
+                stop_calls.append(list(argv))
+                vm_state[argv[2]] = False
+                return _completed(argv, returncode=0)
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
+        driver_a = MacTartVmDriver(paths=paths, tart_home=store, poll_interval=0.005)
+        driver_b = MacTartVmDriver(paths=paths, tart_home=store, poll_interval=0.005)
+
+        proc_a = _FakePopen(["tart", "run", "vm-r20-1"])
+
+        def _spawn_a(argv: list[str], **_kw: Any) -> _FakePopen:
+            vm_state["vm-r20-1"] = True
+            return proc_a
+
+        monkeypatch.setattr(driver_a, "_spawn_tart_run", _spawn_a)
+
+        # Trigger release failure BEFORE Step A on lock call #3 so Boot A enters
+        # `_inspect_sla_reservation_state` -> acquires kernel `flock` rollback fence &
+        # marks `rolling_back=True` -> then pauses BEFORE `_cleanup_failed_boot`!
+        real_a_lock = driver_a._sla_lock
+        a_lock_calls = 0
+
+        @contextlib.contextmanager
+        def _fail_release_lock_once(*, timeout: float | None = None) -> Iterator[None]:
+            nonlocal a_lock_calls
+            a_lock_calls += 1
+            if a_lock_calls == 3:
+                raise FabricError("Simulated lock contention timeout before Step A")
+            with real_a_lock(timeout=timeout):
+                yield
+
+        monkeypatch.setattr(driver_a, "_sla_lock", _fail_release_lock_once)
+
+        entered_cleanup = threading.Event()
+        resume_cleanup = threading.Event()
+        real_cleanup = driver_a._cleanup_failed_boot
+
+        def _stall_before_cleanup(*args: Any, **kwargs: Any) -> bool:
+            entered_cleanup.set()
+            assert resume_cleanup.wait(timeout=5.0)
+            return real_cleanup(*args, **kwargs)
+
+        monkeypatch.setattr(driver_a, "_cleanup_failed_boot", _stall_before_cleanup)
+
+        res_a_holder: list[Any] = []
+        t_a = threading.Thread(
+            target=lambda: res_a_holder.append(driver_a.boot_device("vm-r20-1", boot_timeout=10.0))
+        )
+        t_a.start()
+        try:
+            assert entered_cleanup.wait(timeout=5.0)
+
+            # Simulate a 10-hour host sleep (36,000s past `expires_at`) while Boot A holds the
+            # rollback fence and has not yet terminated `proc_a`!
+            wall_clock[0] += 36_000.0
+            assert vm_state["vm-r20-1"] is True
+            assert proc_a.terminated is False
+
+            # `_load_and_reconcile_sla_ledger` MUST retain Boot A's `rolling_back` reservation
+            # regardless of wall-clock `expires_at` while the kernel fence is held!
+            res_key = driver_a._sla_reservation_key("vm-r20-1")
+            with driver_b._sla_lock(timeout=5.0):
+                active_after_sleep, _, _ = driver_b._load_and_reconcile_sla_ledger(
+                    now=wall_clock[0]
+                )
+            assert res_key in active_after_sleep
+            assert active_after_sleep[res_key].get("rolling_back") is True
+
+            # Boot B MUST be rejected with FabricError (NEVER adopting `already_running`!)
+            with pytest.raises(FabricError, match="active startup rollback in progress"):
+                driver_b.boot_device("vm-r20-1", boot_timeout=5.0)
+
+            # AND Boot A's `rolling_back` reservation MUST NOT be dropped from the 2-VM SLA cap
+            # despite being 10 hours past `expires_at` (`vm-other-running` + `vm-r20-1` = 2 VMs)!
+            with pytest.raises(FabricError, match="at most 2 concurrent macOS VMs"):
+                driver_b.boot_device("vm-third", boot_timeout=5.0)
+        finally:
+            # Resume Boot A: terminates & reaps `proc_a`, stops VM, clears reservation, frees fence!
+            resume_cleanup.set()
+            t_a.join(timeout=5.0)
+        assert len(res_a_holder) == 1
+        assert res_a_holder[0].ok is False
+        assert res_a_holder[0].data["release_outcome"] == "confirmed_not_published"
+        assert proc_a.terminated is True
+        assert ["/opt/homebrew/bin/tart", "stop", "vm-r20-1"] in stop_calls
+        assert _read_sla_ledger(paths)["reservations"] == {}
+
+        # Once Boot A finishes and releases the kernel fence, Boot C boots `vm-r20-1` cleanly!
+        proc_c = _FakePopen(["tart", "run", "vm-r20-1"])
+
+        def _spawn_c(argv: list[str], **_kw: Any) -> _FakePopen:
+            vm_state["vm-r20-1"] = True
+            return proc_c
+
+        monkeypatch.setattr(driver_b, "_spawn_tart_run", _spawn_c)
+        res_c = driver_b.boot_device("vm-r20-1", boot_timeout=10.0)
+        assert res_c.ok is True
+        assert res_c.data["lifecycle_transition"] == "started"
+        assert _read_sla_ledger(paths)["reservations"] == {}
+
+        # Defense-in-depth inverse control: if `_cleanup_failed_boot` is entered AFTER our
+        # reservation was lost with NO replacement reservation in `tart-sla.json`, it MUST NOT
+        # terminate a live `proc` or call `tart stop` (a sibling may have adopted the VM!).
+        stop_calls.clear()
+        orphan_live_proc = _FakePopen(["tart", "run", "vm-r20-1"])
+        lost_owner_id = "expired-lost-id-0123456789abcdef"
+        cleaned = driver_b._cleanup_failed_boot(
+            "/opt/homebrew/bin/tart",
+            "vm-r20-1",
+            orphan_live_proc,
+            prior_state="stopped",
+            running_confirmed=True,
+            reservation_token=lost_owner_id,
+            tart_home=store,
+        )
+        assert cleaned is False
+        assert orphan_live_proc.terminated is False
+        assert stop_calls == []
+
+    def test_pending_release_marker_rejects_non_string_handoff_stage_with_fabric_error(
+        self, tmp_path: Path
+    ) -> None:
+        """CR R20 #5: non-string `handoff_stage` (e.g. `[]`, `123`, `{}`) raises FabricError with
+        marker path and cleanup hint instead of TypeError; omitted/None legacy markers pass."""
+        paths = SimboxPaths(home=tmp_path / "home-r20-5")
+        store = (tmp_path / "store-r20-5").resolve()
+        store.mkdir()
+        driver = MacTartVmDriver(paths=paths, tart_home=store, poll_interval=0.005)
+        marker_dir = paths.home / "fabric" / "tart-pending-releases"
+        marker_dir.mkdir(mode=0o700, parents=True)
+
+        bad_token = "11223344556677889900aabbccddeeff"
+        bad_marker = marker_dir / f"{bad_token}.json"
+        for bad_stage in ([], {}, 123, True, "unknown_stage"):
+            bad_marker.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "token": bad_token,
+                        "handoff_stage": bad_stage,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.chmod(bad_marker, 0o600)
+            with pytest.raises(FabricError, match="Corrupt Tart pending-release marker") as exc:
+                driver._load_durable_pending_release_markers()
+            assert str(bad_marker) in str(exc.value)
+            assert exc.value.hint is not None and str(bad_marker) in exc.value.hint
+        bad_marker.unlink()
+
+        # Legacy markers omitting `handoff_stage` (or with explicit None) stay accepted!
+        legacy_token = "ffeeddccbbaa00998877665544332211"
+        legacy_marker = marker_dir / f"{legacy_token}.json"
+        for payload in (
+            {"schema_version": 1, "token": legacy_token},
+            {"schema_version": 1, "token": legacy_token, "handoff_stage": None},
+        ):
+            legacy_marker.write_text(json.dumps(payload), encoding="utf-8")
+            os.chmod(legacy_marker, 0o600)
+            assert driver._load_durable_pending_release_markers() == {legacy_token}
+
+    def test_wall_clock_jump_past_expiry_never_retires_marker_while_token_is_on_disk(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """CR R20 #6: a wall-clock jump filtering out a persisted reservation during readback or
+        drain MUST NEVER retire `<token>.json` until `tart-sla.json` no longer contains it."""
+        paths = SimboxPaths(home=tmp_path / "home-r20-6")
+        store = (tmp_path / "store-r20-6").resolve()
+        store.mkdir()
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+
+        # Controlled wall clock (`time.time`) separate from monotonic boot deadline!
+        base_wall = 1_700_000_000.0
+        wall_clock = [base_wall]
+        monkeypatch.setattr(mac_tart_vm.time, "time", lambda: wall_clock[0])
+
+        vm_running = False
+
+        def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            if argv[1] == "list":
+                return _completed(
+                    argv,
+                    stdout=_tart_list_payload(
+                        [
+                            {
+                                "Source": "local",
+                                "Name": "vm-r20-6",
+                                "State": "running" if vm_running else "stopped",
+                                "Running": vm_running,
+                            }
+                        ]
+                    ),
+                )
+            if argv[1] == "ip":
+                return _completed(argv, stdout="192.168.64.116\n")
+            if argv[1] == "stop":
+                raise AssertionError("Step B failure must NEVER call tart stop")
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
+        driver = MacTartVmDriver(paths=paths, tart_home=store, poll_interval=0.005)
+        live_proc = _FakePopen(["tart", "run", "vm-r20-6"])
+
+        def _fake_spawn(argv: list[str], **_kw: Any) -> _FakePopen:
+            nonlocal vm_running
+            vm_running = True
+            return live_proc
+
+        monkeypatch.setattr(driver, "_spawn_tart_run", _fake_spawn)
+
+        # Part A: Step A writes `<token>.json`, Step B fails pre-replace with ENOSPC, AND wall
+        # clock jumps +10 hours past `expires_at` right before readback!
+        real_atomic_write = mac_tart_vm.atomic_write_bytes
+        fail_step_b_once = True
+
+        def _fail_step_b_and_jump_clock(
+            path: Path, data: bytes, *, mode: int | None = None
+        ) -> None:
+            nonlocal fail_step_b_once
+            if fail_step_b_once and path.name == "tart-sla.json" and b'"reservations": {}' in data:
+                fail_step_b_once = False
+                wall_clock[0] = base_wall + 36_000.0  # Jump wall clock past `expires_at`!
+                raise OSError(errno.ENOSPC, "simulated Step B pre-replace ENOSPC")
+            real_atomic_write(path, data, mode=mode)
+
+        monkeypatch.setattr(mac_tart_vm, "atomic_write_bytes", _fail_step_b_and_jump_clock)
+        res = driver.boot_device("vm-r20-6", boot_timeout=10.0)
+        assert res.ok is False
+        assert res.data["published_live"] is True
+        assert res.data["release_outcome"] == "inconclusive"
+        assert live_proc.terminated is False
+
+        # Raw `tart-sla.json` STILL contains our token, AND `<token>.json` was NOT unlinked!
+        res_key = driver._sla_reservation_key("vm-r20-6")
+        raw_res = _read_sla_ledger(paths)["reservations"]
+        assert res_key in raw_res
+        stuck_token = str(raw_res[res_key]["token"])
+        marker_path = paths.home / "fabric" / "tart-pending-releases" / f"{stuck_token}.json"
+        assert marker_path.is_file()
+
+        # Part B: Even during `_finish_pending_release_tokens`, if wall clock is STILL past
+        # expiry (filtering `stuck_token` out of `active`) AND `_save_sla_ledger` fails, the
+        # marker MUST NOT be unlinked while `stuck_token` remains in raw `tart-sla.json`!
+        def _fail_ledger_write(path: Path, data: bytes, *, mode: int | None = None) -> None:
+            if path.name == "tart-sla.json":
+                raise OSError(errno.ENOSPC, "simulated ledger write failure during drain")
+            real_atomic_write(path, data, mode=mode)
+
+        monkeypatch.setattr(mac_tart_vm, "atomic_write_bytes", _fail_ledger_write)
+        with driver._sla_lock(timeout=5.0):
+            active, known, mut = driver._load_and_reconcile_sla_ledger(now=wall_clock[0])
+            assert active == {}  # Filtered out by wall-clock jump!
+            with pytest.raises(FabricError):
+                driver._finish_pending_release_tokens(active, known_stores=known, mutated=mut)
+        assert marker_path.is_file()
+        assert res_key in _read_sla_ledger(paths)["reservations"]
+
+        # Once wall clock is corrected (back to real time, before `expires_at`!) and I/O
+        # recovers, a genuinely fresh `-I -S` isolated CLI subprocess drains `<token>.json` and
+        # adopts `already_running`!
+        monkeypatch.setattr(mac_tart_vm, "atomic_write_bytes", real_atomic_write)
+        # Re-stamp `expires_at` relative to real wall clock so the child process sees it active!
+        real_now = time.time()
+        raw_doc = _read_sla_ledger(paths)
+        raw_doc["reservations"][res_key]["expires_at"] = real_now + 600.0
+        _write_sla_ledger(paths, raw_doc["reservations"])
+        with mac_tart_vm._PROCESS_PENDING_RELEASE_LOCK:
+            mac_tart_vm._PROCESS_PENDING_RELEASE_TOKENS.clear()
+
+        child_out = _run_isolated_tart_recovery_subprocess(
+            tmp_path,
+            simbox_home=paths.home,
+            tart_home=store,
+            vm_name="vm-r20-6",
+            running=True,
+            bin_dir_name="fake-tart-bin-r20-6",
         )
         assert child_out["ok"] is True
         assert child_out["lt"] == "already_running"

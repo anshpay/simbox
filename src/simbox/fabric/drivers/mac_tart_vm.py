@@ -1665,6 +1665,245 @@ class MacTartVmDriver:
         ):
             yield
 
+    def _vm_rollback_fence_path(
+        self,
+        tart_home: Path | None,
+        vm_name: str,
+        *,
+        store_fs_id: tuple[int, int] | None = None,
+    ) -> Path:
+        """Per-VM kernel ``flock`` fence file preventing adoption/boot during rollback."""
+        resolved = self._resolved_tart_home() if tart_home is None else tart_home
+        fs_id = store_fs_id if store_fs_id is not None else _stat_store_fs_identity(resolved)
+        store_id = (
+            f"fs:{fs_id[0]}:{fs_id[1]}"
+            if fs_id is not None
+            else _tart_store_key_for_path(str(resolved))
+        )
+        store_hash = hashlib.sha256(store_id.encode("utf-8")).hexdigest()[:24]
+        vm_hash = hashlib.sha256(vm_name.encode("utf-8")).hexdigest()[:24]
+        return self.paths.home / "fabric" / f"tart-rollback-{store_hash}-{vm_hash}.lock"
+
+    def _try_acquire_vm_rollback_fence(
+        self,
+        tart_home: Path | None,
+        vm_name: str,
+        *,
+        store_fs_id: tuple[int, int] | None = None,
+    ) -> int | None:
+        """Acquire non-blocking exclusive ``flock`` rollback fence for ``(store, vm_name)``.
+
+        Caller MUST hold :meth:`_sla_lock` so acquisition is serialized with non-blocking
+        probes in admission and reconciliation. Returns an ``O_CLOEXEC`` file descriptor
+        held until cleanup + reservation finalization complete, or ``None`` if another
+        rollback already holds the fence.
+        """
+        fence_path = self._vm_rollback_fence_path(tart_home, vm_name, store_fs_id=store_fs_id)
+        _ensure_private_directory(fence_path.parent)
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        fd = -1
+        try:
+            fd = os.open(fence_path, flags, 0o600)
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise FabricError(
+                    f"Refusing non-regular Tart rollback fence file {fence_path}",
+                    hint="Remove the unexpected non-regular lock file and retry.",
+                )
+            with contextlib.suppress(OSError):
+                os.fchmod(fd, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                os.close(fd)
+                fd = -1
+                return None
+            except OSError as exc:
+                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    os.close(fd)
+                    fd = -1
+                    return None
+                raise FabricError(
+                    f"Failed to lock Tart rollback fence {fence_path}: {exc}"
+                ) from exc
+            acquired_fd = fd
+            fd = -1
+            return acquired_fd
+        except FabricError:
+            raise
+        except OSError as exc:
+            raise FabricError(f"Failed to open Tart rollback fence {fence_path}: {exc}") from exc
+        finally:
+            if fd >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+
+    def _is_vm_rollback_fence_active(
+        self,
+        tart_home: Path | None,
+        vm_name: str,
+        *,
+        store_fs_id: tuple[int, int] | None = None,
+    ) -> bool:
+        """Return True iff another process/boot currently holds the kernel rollback fence.
+
+        Caller MUST hold :meth:`_sla_lock`. Uses ``LOCK_EX | LOCK_NB`` so it never blocks
+        and immediately detects kernel-enforced rollback ownership even across host sleep.
+        """
+        fence_path = self._vm_rollback_fence_path(tart_home, vm_name, store_fs_id=store_fs_id)
+        presence = _lstat_presence(fence_path)
+        if presence is False:
+            return False
+        if presence is None:
+            raise FabricError(
+                f"Failed to inspect Tart rollback fence {fence_path}",
+                hint=f"Check filesystem health and permissions on {fence_path} and retry.",
+            )
+        flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        fd = -1
+        try:
+            fd = os.open(fence_path, flags)
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise FabricError(
+                    f"Refusing non-regular Tart rollback fence file {fence_path}",
+                    hint="Remove the unexpected non-regular lock file and retry.",
+                )
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            except OSError as exc:
+                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    return True
+                raise FabricError(
+                    f"Failed to probe Tart rollback fence {fence_path}: {exc}"
+                ) from exc
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            return False
+        except FileNotFoundError:
+            return False
+        except FabricError:
+            raise
+        except OSError as exc:
+            raise FabricError(f"Failed to probe Tart rollback fence {fence_path}: {exc}") from exc
+        finally:
+            if fd >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+
+    @staticmethod
+    def _release_vm_rollback_fence(fd: int | None) -> None:
+        """Unlock and close a held rollback fence fd without unlinking its lock file."""
+        if fd is None or fd < 0:
+            return
+        try:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+    def _release_rollback_fences(self, rollback_fence: list[int]) -> None:
+        """Release and close every held rollback fence fd in ``rollback_fence``."""
+        while rollback_fence:
+            self._release_vm_rollback_fence(rollback_fence.pop())
+
+    def _is_reservation_rollback_fence_active(
+        self,
+        *,
+        entry_tart_home: str | None,
+        entry_vm_name: str,
+        entry_fs_id: tuple[int, int] | None,
+    ) -> bool:
+        """Probe rollback fence for a ledger reservation entry under ``_sla_lock``."""
+        if entry_tart_home is not None:
+            return self._is_vm_rollback_fence_active(
+                Path(entry_tart_home),
+                entry_vm_name,
+                store_fs_id=entry_fs_id,
+            )
+        try:
+            legacy_home = self._resolved_tart_home()
+        except FabricError:
+            return False
+        return self._is_vm_rollback_fence_active(legacy_home, entry_vm_name, store_fs_id=None)
+
+    def _ensure_no_active_rollback_fence(
+        self,
+        *,
+        admitted_tart_home: Path,
+        vm_name: str,
+        store_fs_id: tuple[int, int] | None,
+        active_reservations: Mapping[str, Mapping[str, Any]],
+        known_stores: Sequence[str],
+        mutated: bool,
+    ) -> None:
+        """Reject concurrent adopt/boot while a kernel rollback fence is active for ``vm_name``."""
+        if not self._is_vm_rollback_fence_active(
+            admitted_tart_home,
+            vm_name,
+            store_fs_id=store_fs_id,
+        ):
+            return
+        if mutated:
+            self._save_sla_ledger(active_reservations, known_stores=known_stores)
+        raise FabricError(
+            f"Tart VM {vm_name!r} has an active startup rollback in progress; "
+            "cannot adopt or boot concurrently",
+            hint="Wait for the in-flight rollback to finish before retrying.",
+        )
+
+    def _read_raw_sla_ledger_tokens(self) -> set[str]:
+        """Return all persisted reservation ``token`` strings WITHOUT expiry/PID filtering.
+
+        Caller MUST hold :meth:`_sla_lock`. Prevents retiring a durable handoff marker when
+        wall-clock jumps or liveness filters hide a token that is still written on disk.
+        """
+        ledger_path = self._sla_ledger_path
+        if not os.path.lexists(ledger_path):
+            return set()
+        if ledger_path.is_symlink():
+            raise FabricError(f"Refusing symlinked Tart SLA ledger file: {ledger_path}")
+        try:
+            raw_bytes = read_bounded_regular_bytes(ledger_path, _MAX_SLA_LEDGER_BYTES)
+        except FileNotFoundError:
+            return set()
+        except OSError as exc:
+            raise FabricError(f"Failed to read Tart SLA ledger {ledger_path}: {exc}") from exc
+        try:
+            doc = strict_json_loads(raw_bytes.decode("utf-8"))
+        except (
+            UnicodeDecodeError,
+            json.JSONDecodeError,
+            ValueError,
+            TypeError,
+            RecursionError,
+        ) as exc:
+            raise FabricError(
+                f"Corrupt Tart SLA ledger {ledger_path}: {exc}",
+                hint=f"Inspect or remove {ledger_path} when no Tart VM boots are in flight.",
+            ) from exc
+        if not isinstance(doc, Mapping):
+            raise FabricError(
+                f"Corrupt Tart SLA ledger {ledger_path}: expected JSON object",
+                hint=f"Inspect or remove {ledger_path} when no Tart VM boots are in flight.",
+            )
+        raw_reservations = doc.get("reservations", {})
+        if not isinstance(raw_reservations, Mapping):
+            raise FabricError(
+                f"Corrupt Tart SLA ledger {ledger_path}: 'reservations' must be a JSON object",
+                hint=f"Inspect or remove {ledger_path} when no Tart VM boots are in flight.",
+            )
+        tokens: set[str] = set()
+        for entry in raw_reservations.values():
+            if isinstance(entry, Mapping):
+                raw_token = entry.get("token")
+                if isinstance(raw_token, str) and raw_token:
+                    tokens.add(raw_token)
+        return tokens
+
     def _load_and_reconcile_sla_ledger(
         self,
         *,
@@ -1820,6 +2059,17 @@ class MacTartVmDriver:
                     f"reservation {key!r}",
                     hint=f"Inspect or remove {ledger_path} when no Tart VM boots are in flight.",
                 )
+            raw_rolling_back = entry.get("rolling_back")
+            if raw_rolling_back is None:
+                entry_rolling_back = False
+            elif isinstance(raw_rolling_back, bool):
+                entry_rolling_back = raw_rolling_back
+            else:
+                raise FabricError(
+                    f"Corrupt Tart SLA ledger {ledger_path}: invalid 'rolling_back' in "
+                    f"reservation {key!r}",
+                    hint=f"Inspect or remove {ledger_path} when no Tart VM boots are in flight.",
+                )
             raw_pid = entry.get("pid")
             raw_expires = entry.get("expires_at")
             raw_token = entry.get("token")
@@ -1835,12 +2085,32 @@ class MacTartVmDriver:
             except OverflowError:
                 mutated = True
                 continue
-            if not math.isfinite(expires_at) or expires_at <= now:
-                mutated = True
-                continue
             owner_alive = _is_pid_alive(raw_pid)
             child_alive = entry_child_pid is not None and _is_pid_alive(entry_child_pid)
-            if entry_cleanup_interrupted:
+            entry_fs_id: tuple[int, int] | None = None
+            if entry_tart_home is not None:
+                entry_fs_id = (
+                    parsed_fs_id
+                    if parsed_fs_id is not None
+                    else _stat_store_fs_identity(Path(entry_tart_home))
+                )
+            rollback_fence_held = (
+                self._is_reservation_rollback_fence_active(
+                    entry_tart_home=entry_tart_home,
+                    entry_vm_name=entry_vm_name,
+                    entry_fs_id=entry_fs_id,
+                )
+                if (entry_rolling_back and owner_alive)
+                else False
+            )
+            # Kernel-fenced active rollback stays protected regardless of wall-clock `expires_at`
+            # (survives arbitrarily long host sleep or scheduling stalls until `proc` is reaped).
+            if not math.isfinite(expires_at) or (not rollback_fence_held and expires_at <= now):
+                mutated = True
+                continue
+            if rollback_fence_held:
+                keep_alive = True
+            elif entry_cleanup_interrupted:
                 # Interrupted/uncertain rollback: retain ONLY while the detached child is alive
                 # (or while owner is alive when no child_pid was recorded), so a long-lived
                 # caller recovers immediately once `child_pid` exits.
@@ -1861,11 +2131,6 @@ class MacTartVmDriver:
                     if math.isfinite(parsed_acquired):
                         acquired_at = parsed_acquired
             if entry_tart_home is not None:
-                entry_fs_id = (
-                    parsed_fs_id
-                    if parsed_fs_id is not None
-                    else _stat_store_fs_identity(Path(entry_tart_home))
-                )
                 norm_key = _sla_reservation_key(
                     entry_tart_home,
                     entry_vm_name,
@@ -1888,6 +2153,10 @@ class MacTartVmDriver:
                     norm_entry["child_pid"] = entry_child_pid
                 if entry_cleanup_interrupted:
                     norm_entry["cleanup_interrupted"] = True
+                if entry_rolling_back and rollback_fence_held:
+                    norm_entry["rolling_back"] = True
+                elif entry_rolling_back:
+                    mutated = True
                 active[norm_key] = norm_entry
             else:
                 legacy_norm: dict[str, Any] = {
@@ -1901,6 +2170,10 @@ class MacTartVmDriver:
                     legacy_norm["child_pid"] = entry_child_pid
                 if entry_cleanup_interrupted:
                     legacy_norm["cleanup_interrupted"] = True
+                if entry_rolling_back and rollback_fence_held:
+                    legacy_norm["rolling_back"] = True
+                elif entry_rolling_back:
+                    mutated = True
                 active[key] = legacy_norm
 
         return active, known_stores, mutated
@@ -3424,7 +3697,10 @@ class MacTartVmDriver:
                 or doc.get("token") != stem
                 or (
                     doc.get("handoff_stage") is not None
-                    and doc.get("handoff_stage") not in _VALID_HANDOFF_STAGES
+                    and (
+                        not isinstance(doc.get("handoff_stage"), str)
+                        or doc.get("handoff_stage") not in _VALID_HANDOFF_STAGES
+                    )
                 )
             ):
                 raise FabricError(
@@ -3498,8 +3774,14 @@ class MacTartVmDriver:
                 store_fs_id=pinned_fs_id,
                 expected_token=expected_token,
             )
-            if matched_key is None and commit_deadline is not None:
-                # Token is already absent from `tart-sla.json` (already published/drained).
+            token_on_disk = matched_key is not None
+            if not token_on_disk and commit_deadline is not None:
+                # Confirm absence in RAW persisted `tart-sla.json` (without expiry/PID filtering)
+                # so a wall-clock jump cannot trick us into retiring a marker while our token is
+                # still persisted on disk.
+                token_on_disk = expected_token in self._read_raw_sla_ledger_tokens()
+            if not token_on_disk and commit_deadline is not None:
+                # Token is genuinely absent from persisted `tart-sla.json`.
                 self._remove_pending_release_marker(expected_token)
                 self._discard_pending_release_token(expected_token)
                 return None
@@ -3511,7 +3793,7 @@ class MacTartVmDriver:
             # point — we NEVER attempt to cancel/unlink `<token>.json` on Step B failure.
             step_a_warning: str | None = None
             wrote_marker = False
-            if commit_deadline is not None and matched_key is not None:
+            if commit_deadline is not None and token_on_disk:
                 marker_path = self._pending_release_marker_path(expected_token)
                 try:
                     self._write_pending_release_marker(
@@ -3543,15 +3825,21 @@ class MacTartVmDriver:
             if matched_key is not None:
                 active.pop(matched_key, None)
                 mutated = True
+            elif token_on_disk:
+                # Filtered out of `active` (e.g. wall-clock jump) but still persisted on disk:
+                # force saving the reconciled ledger so the raw token is removed from disk.
+                mutated = True
             if mutated:
                 try:
                     self._save_sla_ledger(active, known_stores=known_stores)
                 except (FabricError, OSError) as exc:
-                    if commit_deadline is not None or matched_key is not None:
+                    if commit_deadline is not None or token_on_disk:
                         try:
                             reloaded, _, _ = self._load_and_reconcile_sla_ledger(now=time.time())
+                            raw_tokens = self._read_raw_sla_ledger_tokens()
                             still_present = (
-                                self._find_sla_reservation_key(
+                                expected_token in raw_tokens
+                                or self._find_sla_reservation_key(
                                     reloaded,
                                     store=pinned_store,
                                     vm_name=vm_name,
@@ -3596,18 +3884,21 @@ class MacTartVmDriver:
         tart_home: Path,
         store_fs_id: tuple[int, int] | None,
         extend_lease_for_cleanup: bool = False,
+        rollback_fence_holder: list[int] | None = None,
     ) -> _ReleaseOutcome:
         """Classify ``expected_token`` presence in ``tart-sla.json`` and handoff marker.
 
         - ``"published"``: readback positively confirmed ``expected_token`` is absent from
-          ``tart-sla.json`` (pruning any orphaned marker file and in-memory token under lock).
+          persisted ``tart-sla.json`` (persisting the reconciled ledger first if expiry/PID
+          filtering hid an on-disk token, then pruning any orphaned marker & in-memory token).
         - ``"confirmed_not_published"``: readback positively found ``expected_token`` still held
           in ``tart-sla.json`` AND confirmed no durable ``<token>.json`` handoff marker exists,
-          optionally extending the lease AND atomically discarding any in-memory pending token
-          while STILL holding ``_sla_lock`` so no sibling boot can drain it before cleanup.
-        - ``"inconclusive"``: lock/readback failed OR a durable ``<token>.json`` marker exists
-          (or could not be confirmed absent), so another process may drain/adopt the VM and
-          live children MUST NOT be terminated.
+          optionally acquiring the kernel ``flock`` rollback fence + marking ``rolling_back``,
+          extending the lease, AND atomically discarding any in-memory pending token while STILL
+          holding ``_sla_lock`` so no sibling boot can drain or adopt the VM before cleanup.
+        - ``"inconclusive"``: lock/readback failed, rollback fence already held by another boot,
+          or a durable ``<token>.json`` marker exists (or could not be confirmed absent), so
+          another process may drain/adopt the VM and live children MUST NOT be terminated.
         """
         pinned_store = str(tart_home)
         pinned_fs_id = (
@@ -3617,6 +3908,7 @@ class MacTartVmDriver:
         lock_timeout = (
             cleanup_timeout if extend_lease_for_cleanup else min(self._sla_lock_timeout, 5.0)
         )
+        fence_fd: int | None = None
         try:
             with self._sla_lock(timeout=lock_timeout):
                 now = time.time()
@@ -3629,6 +3921,11 @@ class MacTartVmDriver:
                     expected_token=expected_token,
                 )
                 if matched_key is None:
+                    # Never retire `<token>.json` or report `"published"` while raw `tart-sla.json`
+                    # still contains `expected_token` unless we first persist the reconciled ledger.
+                    raw_tokens = self._read_raw_sla_ledger_tokens()
+                    if expected_token in raw_tokens:
+                        self._save_sla_ledger(active, known_stores=known_stores)
                     self._remove_pending_release_marker(expected_token)
                     self._discard_pending_release_token(expected_token)
                     return "published"
@@ -3638,16 +3935,36 @@ class MacTartVmDriver:
                     return "inconclusive"
                 if extend_lease_for_cleanup:
                     existing_res = active[matched_key]
+                    needs_save = False
+                    if rollback_fence_holder is not None:
+                        fence_fd = self._try_acquire_vm_rollback_fence(
+                            tart_home,
+                            vm_name,
+                            store_fs_id=pinned_fs_id,
+                        )
+                        if fence_fd is None:
+                            return "inconclusive"
+                        if existing_res.get("rolling_back") is not True:
+                            existing_res["rolling_back"] = True
+                            needs_save = True
                     min_cleanup_expiry = now + cleanup_timeout + 30.0
                     if float(existing_res["expires_at"]) < min_cleanup_expiry:
                         existing_res["expires_at"] = min_cleanup_expiry
+                        needs_save = True
+                    if needs_save:
                         self._save_sla_ledger(active, known_stores=known_stores)
                 # Atomically discard any in-memory pending token while STILL holding `_sla_lock`
                 # so no sibling boot in this process can drain the reservation before cleanup.
                 self._discard_pending_release_token(expected_token)
+                if fence_fd is not None and rollback_fence_holder is not None:
+                    rollback_fence_holder.append(fence_fd)
+                    fence_fd = None
                 return "confirmed_not_published"
         except (FabricError, OSError):
             return "inconclusive"
+        finally:
+            if fence_fd is not None:
+                self._release_vm_rollback_fence(fence_fd)
 
     def _update_sla_reservation_state(
         self,
@@ -3658,9 +3975,10 @@ class MacTartVmDriver:
         store_fs_id: tuple[int, int] | None,
         child_pid: int | None = None,
         cleanup_interrupted: bool | None = None,
+        rolling_back: bool | None = None,
         lock_timeout: float | None = None,
     ) -> None:
-        """Update ``child_pid`` / ``cleanup_interrupted`` ONLY on our own reservation token."""
+        """Update reservation metadata fields ONLY on our own reservation token."""
         if not expected_token:
             return
         pinned_store = str(tart_home)
@@ -3687,6 +4005,12 @@ class MacTartVmDriver:
                         entry["cleanup_interrupted"] = True
                     else:
                         entry.pop("cleanup_interrupted", None)
+                    mutated = True
+                if rolling_back is not None:
+                    if rolling_back:
+                        entry["rolling_back"] = True
+                    else:
+                        entry.pop("rolling_back", None)
                     mutated = True
             if mutated:
                 self._save_sla_ledger(active, known_stores=known_stores)
@@ -3786,17 +4110,21 @@ class MacTartVmDriver:
             if isinstance(entry_tok, str) and entry_tok in pending_tokens:
                 matched_keys.append(key)
                 matched_tokens.add(entry_tok)
-        absent_tokens = pending_tokens - matched_tokens
-        for tok in absent_tokens:
+        raw_tokens_on_disk = self._read_raw_sla_ledger_tokens()
+        absent_from_active = pending_tokens - matched_tokens
+        genuinely_absent_on_disk = absent_from_active - raw_tokens_on_disk
+        filtered_but_on_disk = absent_from_active & raw_tokens_on_disk
+        for tok in genuinely_absent_on_disk:
             if tok in durable_tokens:
                 self._remove_pending_release_marker(tok)
             self._discard_pending_release_token(tok)
-        if not matched_keys:
+        if not matched_keys and not filtered_but_on_disk:
             return mutated
         for key in matched_keys:
             active_reservations.pop(key, None)
+        # Persist reconciled ledger WITHOUT matched OR filtered-out tokens BEFORE retiring markers.
         self._save_sla_ledger(active_reservations, known_stores=known_stores)
-        for tok in matched_tokens:
+        for tok in matched_tokens | filtered_but_on_disk:
             if tok in durable_tokens:
                 self._remove_pending_release_marker(tok)
             self._discard_pending_release_token(tok)
@@ -3812,12 +4140,14 @@ class MacTartVmDriver:
         reservation_token: str | None,
         tart_home: Path,
         store_fs_id: tuple[int, int] | None,
+        rollback_fence_holder: list[int] | None = None,
     ) -> tuple[bool, bool, bool, _ReleaseOutcome | None, bool]:
         """Return ``(still_held, allow_finally, stop_veto, outcome, ownership_confirmed)``.
 
         Never trusts local ``reservation_held`` alone once release was attempted: always verifies
         under ``_sla_lock`` that ``reservation_token`` is still in ``tart-sla.json`` and no
-        durable handoff marker exists before permitting rollback or child termination.
+        durable handoff marker exists, and acquires the kernel ``flock`` rollback fence BEFORE
+        permitting rollback or child termination.
         """
         if not release_attempted:
             return reservation_held, True, False, None, False
@@ -3841,6 +4171,7 @@ class MacTartVmDriver:
             tart_home=tart_home,
             store_fs_id=store_fs_id,
             extend_lease_for_cleanup=True,
+            rollback_fence_holder=rollback_fence_holder,
         )
         if outcome == "confirmed_not_published":
             return True, True, False, outcome, True
@@ -3869,6 +4200,7 @@ class MacTartVmDriver:
         reservation_token: str | None,
         tart_home: Path,
         store_fs_id: tuple[int, int] | None,
+        rollback_fence_holder: list[int] | None = None,
     ) -> tuple[bool, bool, bool, _ReleaseOutcome | None, bool]:
         """Return ``(still_held, allow_finally, stop_veto, outcome, ownership_confirmed)``.
 
@@ -3891,6 +4223,7 @@ class MacTartVmDriver:
                 tart_home=tart_home,
                 store_fs_id=store_fs_id,
                 extend_lease_for_cleanup=True,
+                rollback_fence_holder=rollback_fence_holder,
             )
         if outcome == "confirmed_not_published":
             return reservation_held, True, False, outcome, True
@@ -4111,6 +4444,7 @@ class MacTartVmDriver:
             store_fs_id=admitted_store_fs_id,
             child_pid=child_pid,
             cleanup_interrupted=True,
+            rolling_back=False,
         )
 
     def _reap_finished_children(self) -> None:
@@ -4221,18 +4555,23 @@ class MacTartVmDriver:
         tart_home: Path | None = None,
         store_fs_id: tuple[int, int] | None = None,
         ownership_confirmed: bool = False,
+        rollback_fence_holder: list[int] | None = None,
     ) -> bool:
-        """Clean up a failed/interrupted boot with token-fenced ownership verification.
+        """Clean up a failed/interrupted boot with kernel-fenced ownership verification.
 
         Ownership fencing:
         - Pins every cleanup step to the admitted ``tart_home`` (never switching stores if
           ``TART_HOME`` changed mid-boot). If the admitted store disappeared or changed
           filesystem identity, ONLY this boot's child process handle is terminated.
-        - Before issuing any name-based ``tart stop <vm_name>``, verifies under
-          ``_sla_lock`` that ``tart-sla.json`` still holds this boot's
-          ``reservation_token``. If another boot replaced the reservation or ownership
-          cannot be confirmed, ONLY this boot's own child process handle is terminated —
-          a replacement boot of the same VM is never stopped by name.
+        - Acquires a non-expiring per-VM kernel ``fcntl.flock`` rollback fence under
+          ``_sla_lock`` while confirming our ``reservation_token`` (and marking
+          ``rolling_back=True`` in ``tart-sla.json``), so an unbounded host sleep or stall
+          between confirmation and ``proc.terminate()`` can NEVER let a sibling boot adopt
+          the VM as ``already_running`` while rollback is still pending.
+        - If our reservation token was replaced by another boot's startup reservation, ONLY
+          our own stale child handle is terminated (never invoking name-based ``tart stop``).
+          If NO reservation exists or ownership cannot be verified, a live child is NOT
+          terminated because a sibling boot may already depend on the running VM.
         - When ``prior_state == "suspended"``, NEVER invoke name-based ``tart stop`` even
           if Tart briefly reported ``Running: true`` after taking the VM lock (Tart 2.24.0
           acquires the lock before saved-state restoration completes, and ``tart stop``
@@ -4246,7 +4585,10 @@ class MacTartVmDriver:
         pinned_tart_home: Path | None = tart_home
         pinned_fs_id: tuple[int, int] | None = store_fs_id
         owns_reservation = ownership_confirmed and pinned_tart_home is not None
+        has_replacement_reservation = False
+        local_fence_fd: int | None = None
         if reservation_token and not owns_reservation:
+            acquired_fd: int | None = None
             try:
                 if pinned_tart_home is None:
                     pinned_tart_home = self._resolved_tart_home()
@@ -4271,43 +4613,107 @@ class MacTartVmDriver:
                             _lstat_presence(marker_path) if marker_path is not None else False
                         )
                         if marker_present is False:
-                            existing_res = active_reservations[matched_key]
-                            # Extend lease if close to expiry so no replacement boot can evict
-                            # our reservation before cleanup completes.
-                            min_cleanup_expiry = now + cleanup_timeout + 30.0
-                            if float(existing_res["expires_at"]) < min_cleanup_expiry:
-                                existing_res["expires_at"] = min_cleanup_expiry
-                                self._save_sla_ledger(
-                                    active_reservations,
-                                    known_stores=known_stores,
-                                )
-                            self._discard_pending_release_token(reservation_token)
-                            owns_reservation = True
+                            acquired_fd = self._try_acquire_vm_rollback_fence(
+                                pinned_tart_home,
+                                vm_name,
+                                store_fs_id=pinned_fs_id,
+                            )
+                            if acquired_fd is not None:
+                                existing_res = active_reservations[matched_key]
+                                needs_save = existing_res.get("rolling_back") is not True
+                                existing_res["rolling_back"] = True
+                                min_cleanup_expiry = now + cleanup_timeout + 30.0
+                                if float(existing_res["expires_at"]) < min_cleanup_expiry:
+                                    existing_res["expires_at"] = min_cleanup_expiry
+                                    needs_save = True
+                                if needs_save:
+                                    self._save_sla_ledger(
+                                        active_reservations,
+                                        known_stores=known_stores,
+                                    )
+                                self._discard_pending_release_token(reservation_token)
+                                if rollback_fence_holder is not None:
+                                    rollback_fence_holder.append(acquired_fd)
+                                else:
+                                    local_fence_fd = acquired_fd
+                                acquired_fd = None
+                                owns_reservation = True
+                    else:
+                        has_replacement_reservation = (
+                            self._find_sla_reservation_key(
+                                active_reservations,
+                                store=current_store,
+                                vm_name=vm_name,
+                                store_fs_id=pinned_fs_id,
+                                expected_token=None,
+                            )
+                            is not None
+                        )
             except (FabricError, OSError):
                 owns_reservation = False
+            finally:
+                if acquired_fd is not None:
+                    self._release_vm_rollback_fence(acquired_fd)
 
-        if not owns_reservation or pinned_tart_home is None:
-            # Never issue an unfenced name-based `tart stop` when we do not hold the
-            # active reservation token (a replacement boot of `vm_name` may own it).
-            if proc is not None:
-                return self._terminate_spawned_proc(proc)
-            return True
-
-        # Do not issue name-based `tart stop` if the admitted store vanished or changed identity.
         try:
-            self._verify_admitted_store_available(pinned_tart_home, pinned_fs_id)
-        except _TartBootFailure:
-            if proc is not None:
-                return self._terminate_spawned_proc(proc)
-            return False
+            if not owns_reservation or pinned_tart_home is None:
+                # Never issue an unfenced name-based `tart stop` when we do not hold the
+                # active reservation token. Terminate our own stale child ONLY if another boot
+                # holds a distinct replacement startup reservation (or our child already exited);
+                # when no reservation exists, a sibling boot may have adopted our live VM as
+                # `already_running`, so we MUST NOT kill a live child without ownership.
+                if proc is None or proc.poll() is not None:
+                    return True
+                if has_replacement_reservation:
+                    return self._terminate_spawned_proc(proc)
+                return False
 
-        if prior_state == "suspended":
-            # Preserve saved session on failed resume: terminate and reap ONLY our owned
-            # `tart run` child process and verify live inventory confirms `Running: false`
-            # without ever invoking name-based `tart stop` (which deletes saved state).
+            # Do not issue name-based `tart stop` if the admitted store vanished or changed
+            # identity; we still hold ownership & rollback fence for our own `proc`.
+            try:
+                self._verify_admitted_store_available(pinned_tart_home, pinned_fs_id)
+            except _TartBootFailure:
+                if proc is not None:
+                    return self._terminate_spawned_proc(proc)
+                return False
+
+            if prior_state == "suspended":
+                # Preserve saved session on failed resume: terminate and reap ONLY our owned
+                # `tart run` child process and verify live inventory confirms `Running: false`
+                # without ever invoking name-based `tart stop` (which deletes saved state).
+                proc_reaped = True
+                if proc is not None:
+                    proc_reaped = self._terminate_spawned_proc(proc)
+                try:
+                    vms = self._list_local_vms(
+                        tart_bin,
+                        timeout=cleanup_timeout,
+                        tart_home=pinned_tart_home,
+                    )
+                    vm = next((entry for entry in vms if entry["name"] == vm_name), None)
+                    confirmed_not_running = vm is None or vm["running"] is False
+                except (FabricError, OSError):
+                    confirmed_not_running = False
+                return proc_reaped and confirmed_not_running
+
+            stop_ok = False
+            try:
+                stop_proc = self._run_tool(
+                    [tart_bin, "stop", vm_name],
+                    timeout=cleanup_timeout,
+                    max_bytes=_MAX_TOOL_OUTPUT_BYTES,
+                    tart_home=pinned_tart_home,
+                )
+                stop_ok = stop_proc.returncode == 0
+            except (FabricError, OSError):
+                stop_ok = False
+
             proc_reaped = True
             if proc is not None:
                 proc_reaped = self._terminate_spawned_proc(proc)
+
+            if stop_ok and proc_reaped:
+                return True
             try:
                 vms = self._list_local_vms(
                     tart_bin,
@@ -4315,41 +4721,14 @@ class MacTartVmDriver:
                     tart_home=pinned_tart_home,
                 )
                 vm = next((entry for entry in vms if entry["name"] == vm_name), None)
-                confirmed_not_running = vm is None or vm["running"] is False
+                if vm is None or vm["running"] is False:
+                    return proc_reaped
             except (FabricError, OSError):
-                confirmed_not_running = False
-            return proc_reaped and confirmed_not_running
-
-        stop_ok = False
-        try:
-            stop_proc = self._run_tool(
-                [tart_bin, "stop", vm_name],
-                timeout=cleanup_timeout,
-                max_bytes=_MAX_TOOL_OUTPUT_BYTES,
-                tart_home=pinned_tart_home,
-            )
-            stop_ok = stop_proc.returncode == 0
-        except (FabricError, OSError):
-            stop_ok = False
-
-        proc_reaped = True
-        if proc is not None:
-            proc_reaped = self._terminate_spawned_proc(proc)
-
-        if stop_ok and proc_reaped:
-            return True
-        try:
-            vms = self._list_local_vms(
-                tart_bin,
-                timeout=cleanup_timeout,
-                tart_home=pinned_tart_home,
-            )
-            vm = next((entry for entry in vms if entry["name"] == vm_name), None)
-            if vm is None or vm["running"] is False:
-                return proc_reaped
-        except (FabricError, OSError):
-            pass
-        return False
+                pass
+            return False
+        finally:
+            if local_fence_fd is not None:
+                self._release_vm_rollback_fence(local_fence_fd)
 
     def probe_capabilities(
         self,
@@ -6022,6 +6401,18 @@ class MacTartVmDriver:
                     preserve_saved_state=prior_state == "suspended",
                 )
 
+                # Check non-expiring kernel rollback fence BEFORE checking `dup_res_key` or
+                # `existing["running"]` so an arbitrarily long stall / host sleep during another
+                # boot's rollback can NEVER allow concurrent adoption or duplicate boot.
+                self._ensure_no_active_rollback_fence(
+                    admitted_tart_home=admitted_tart_home,
+                    vm_name=clean_name,
+                    store_fs_id=admitted_store_fs_id,
+                    active_reservations=active_reservations,
+                    known_stores=known_stores,
+                    mutated=mutated,
+                )
+
                 # Check active startup reservation for THIS (store_identity, vm_name) BEFORE
                 # returning `already_running`, even when `tart list` already reports
                 # `Running: true` (an owning boot may still be waiting on `tart ip`).
@@ -6240,6 +6631,7 @@ class MacTartVmDriver:
         release_sync_warning: str | None = None
         log_path: Path | None = None
         cleanup_ok: bool | None = None
+        rollback_fence: list[int] = []
 
         try:
             try:
@@ -6458,6 +6850,7 @@ class MacTartVmDriver:
                     reservation_token=reservation_token,
                     tart_home=admitted_tart_home,
                     store_fs_id=admitted_store_fs_id,
+                    rollback_fence_holder=rollback_fence,
                 )
                 do_cleanup = spawned and not published_live
                 partial_boot = do_cleanup or (
@@ -6486,6 +6879,7 @@ class MacTartVmDriver:
                         tart_home=admitted_tart_home,
                         store_fs_id=admitted_store_fs_id,
                         ownership_confirmed=ownership_confirmed,
+                        rollback_fence_holder=rollback_fence,
                     )
                 return self._build_boot_failure_result(
                     boot_op_id=boot_op_id,
@@ -6521,6 +6915,7 @@ class MacTartVmDriver:
                     reservation_token=reservation_token,
                     tart_home=admitted_tart_home,
                     store_fs_id=admitted_store_fs_id,
+                    rollback_fence_holder=rollback_fence,
                 )
                 do_cleanup = spawned and not published_live
                 partial_boot = do_cleanup or (
@@ -6549,6 +6944,7 @@ class MacTartVmDriver:
                         tart_home=admitted_tart_home,
                         store_fs_id=admitted_store_fs_id,
                         ownership_confirmed=ownership_confirmed,
+                        rollback_fence_holder=rollback_fence,
                     )
                 self._update_boot_transition(
                     boot_op_id,
@@ -6565,19 +6961,22 @@ class MacTartVmDriver:
                 self._attach_exception_boot_context(exc, boot_op_id)
                 raise
         finally:
-            if allow_finally_finalize and reservation_held and reservation_token is not None:
-                with contextlib.suppress(FabricError, OSError):
-                    self._finalize_failed_boot_reservation(
-                        tart_bin=tart_bin,
-                        vm_name=clean_name,
-                        proc=proc,
-                        spawned=spawned,
-                        cleanup_ok=cleanup_ok,
-                        reservation_token=reservation_token,
-                        admitted_tart_home=admitted_tart_home,
-                        admitted_store_fs_id=admitted_store_fs_id,
-                    )
-                    reservation_held = False
+            try:
+                if allow_finally_finalize and reservation_held and reservation_token is not None:
+                    with contextlib.suppress(FabricError, OSError):
+                        self._finalize_failed_boot_reservation(
+                            tart_bin=tart_bin,
+                            vm_name=clean_name,
+                            proc=proc,
+                            spawned=spawned,
+                            cleanup_ok=cleanup_ok,
+                            reservation_token=reservation_token,
+                            admitted_tart_home=admitted_tart_home,
+                            admitted_store_fs_id=admitted_store_fs_id,
+                        )
+                        reservation_held = False
+            finally:
+                self._release_rollback_fences(rollback_fence)
 
     def suspend_device(
         self,
