@@ -1600,7 +1600,10 @@ class TestLinuxX86SimDriver:
 
         # 3. Post-thaw list_devices() raising KeyboardInterrupt still preserves transition.
         mock_client_int = MagicMock()
-        mock_client_int.list_devices.side_effect = KeyboardInterrupt("interrupted post-thaw")
+        mock_client_int.list_devices.side_effect = [
+            [_make_x86sim_device("iphone-1", state="running")],
+            KeyboardInterrupt("interrupted post-thaw"),
+        ]
         mock_turbo_int = MagicMock()
         mock_turbo_int.list_frozen_devices.return_value = [frozen_rec]
         mock_turbo_int.thaw_device.return_value = dict(live_thaw_res)
@@ -2116,9 +2119,8 @@ class TestLinuxX86SimDriver:
             "_find_dedicated_cgroup_freeze_file",
             lambda *_a, **_kw: paths.home / "cgroup.freeze",
         )
-        monkeypatch.setattr(
-            turbo_pool, "_write_cgroup_freeze_value", MagicMock(return_value=(10, 20))
-        )
+        write_mock = MagicMock(return_value=(10, 20))
+        monkeypatch.setattr(turbo_pool, "_write_cgroup_freeze_value", write_mock)
         assert turbo.freeze_device("phone").device_uuid == udid_a
 
         if other_uuid_mode != "none":
@@ -2136,10 +2138,16 @@ class TestLinuxX86SimDriver:
         remaining = [rec.device_uuid for rec in turbo.list_frozen_devices()]
         assert res.ok is (other_uuid_mode != "same")
         if other_uuid_mode == "same":
-            assert udid_a in remaining
+            assert write_mock.call_count == 1
+            assert (paths.native_freeze_dir / "phone.json").exists()
+            assert (paths.native_freeze_dir / "old.json").exists()
+            assert sorted(rec.device for rec in turbo.list_frozen_devices()) == ["old", "phone"]
+            assert remaining == [udid_a, udid_a]
         elif other_uuid_mode == "foreign":
+            assert write_mock.call_count == 2
             assert remaining == [udid_b]
         else:
+            assert write_mock.call_count == 2
             assert remaining == []
 
     @pytest.mark.parametrize(
@@ -2250,6 +2258,268 @@ class TestLinuxX86SimDriver:
             assert state_file.exists()
             assert cg_writes == []
             assert pid_calls == []
+
+    @pytest.mark.parametrize("after_state", ["Stopped", "gone", "Running"])
+    def test_boot_device_refreshes_inventory_after_zero_resume_thaw(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, after_state: str
+    ) -> None:
+        """CR R62 Inline #1: When thaw resumes zero processes, discard pre-thaw inventory
+        so fallback queries fresh live state instead of reporting stale already_running."""
+        from dataclasses import replace
+
+        from simbox.errors import SimboxError
+        from simbox.turbo import pool as turbo_pool
+
+        udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+        paths = _make_paths(tmp_path)
+        paths.native_freeze_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        dev_a = replace(_make_x86sim_device("phone", state="running", home=True), id=udid_a)
+        mock_client = MagicMock()
+        mock_client.list_devices.return_value = [dev_a]
+        mock_client.start_device.side_effect = SimboxError("start refused")
+        turbo = NativeTurboClient(paths=paths, list_devices_fn=mock_client.list_devices)
+
+        rec = FrozenDeviceRecord(
+            device="phone",
+            method="sigstop",
+            frozen_at="2026-12-14T00:00:00Z",
+            pids=((42424, 98765),),
+            device_uuid=udid_a,
+        )
+        state_file = paths.native_freeze_dir / "phone.json"
+        state_file.write_text(json.dumps(rec.to_dict()), encoding="utf-8")
+        monkeypatch.setattr(turbo_pool, "_open_verified_pidfd", lambda *_a, **_kw: None)
+
+        orig_thaw = turbo.thaw_device
+
+        def _wrapped_thaw(*args: Any, **kwargs: Any) -> Any:
+            out = orig_thaw(*args, **kwargs)
+            assert out["resumed_processes"] == 0
+            mock_client.list_devices.reset_mock()
+            mock_client.list_devices.return_value = (
+                []
+                if after_state == "gone"
+                else [replace(dev_a, state=after_state, home=(after_state == "Running"))]
+            )
+            return out
+
+        monkeypatch.setattr(turbo, "thaw_device", _wrapped_thaw)
+        driver = LinuxX86SimDriver(paths=paths, client=mock_client, turbo_client=turbo)
+        res = driver.boot_device("phone")
+        assert not state_file.exists()
+        assert mock_client.list_devices.called
+        assert res.ok is (after_state == "Running")
+        assert (res.data.get("lifecycle_transition") == "already_running") is res.ok
+
+    @pytest.mark.parametrize("path", ["exception", "result"])
+    @pytest.mark.parametrize("changed", [True, False])
+    def test_boot_device_uuid_mismatch_skips_name_rollback_ownership(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str, changed: bool
+    ) -> None:
+        """CR R62 Inline #2: Post-thaw UUID mismatch clears did_transition and partial_boot so
+        topology rollback never stops a replacement device holding the same display name."""
+        from dataclasses import replace
+        from types import SimpleNamespace
+
+        from simbox.fabric import topology
+        from simbox.turbo import pool as turbo_pool
+
+        udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+        udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+        paths = _make_paths(tmp_path)
+        dev_a = replace(_make_x86sim_device("phone", state="running"), id=udid_a)
+        mock_client = MagicMock()
+        mock_client.list_devices.return_value = [dev_a]
+        turbo = NativeTurboClient(paths=paths, list_devices_fn=mock_client.list_devices)
+        monkeypatch.setattr(
+            turbo, "ps", lambda *_a, **_kw: {"udid": udid_a, "processes": [{"linux_pid": 4242}]}
+        )
+        monkeypatch.setenv("SIMBOX_CGROUP_FREEZE_EXCLUSIVE", "1")
+        monkeypatch.setattr(turbo_pool, "_discover_device_pids", lambda *_a, **_kw: [(4242, 123)])
+        monkeypatch.setattr(
+            turbo_pool,
+            "_find_dedicated_cgroup_freeze_file",
+            lambda *_a, **_kw: paths.home / "cgroup.freeze",
+        )
+        monkeypatch.setattr(
+            turbo_pool, "_write_cgroup_freeze_value", MagicMock(return_value=(10, 20))
+        )
+        assert turbo.freeze_device("phone").device_uuid == udid_a
+
+        orig_thaw = turbo.thaw_device
+
+        def _wrapped_thaw(*args: Any, **kwargs: Any) -> Any:
+            out = orig_thaw(*args, **kwargs)
+            if changed:
+                mock_client.list_devices.return_value = [replace(dev_a, id=udid_b)]
+            return out
+
+        monkeypatch.setattr(turbo, "thaw_device", _wrapped_thaw)
+        driver = LinuxX86SimDriver(paths=paths, client=mock_client, turbo_client=turbo)
+        res = driver.boot_device("phone")
+        assert res.ok is (not changed)
+
+        targets: list[Any] = []
+        active: dict[Any, Any] = {}
+        tracker = topology._BootProvisionalTracker(
+            dev=SimpleNamespace(
+                name="phone", platform="ios", preset=None, runtime=None, paired_with=None
+            ),  # type: ignore[arg-type]
+            act=SimpleNamespace(node_id=res.node_id, backend=res.backend),  # type: ignore[arg-type]
+            route=None,
+            rollback_targets=targets,
+            active_devices_state=active,
+            executed_routes_by_device={},
+        )
+        tracker.set_rollback("phone")
+        tracker.set_active("phone")
+        if path == "exception":
+            tracker.reconcile_boot_exception(
+                driver=driver,
+                resolved_id="phone",
+                other_owners_by_name={},
+                other_owners_by_id={},
+                prior_owned_devices={},
+                clear_if_unknown=False,
+            )
+        else:
+            tracker.reconcile_post_boot_interrupt(
+                boot_res=res,
+                resolved_id="phone",
+                other_owners_by_name={},
+                other_owners_by_id={},
+                prior_owned_devices={},
+            )
+        if changed:
+            assert targets == []
+            assert active == {}
+            assert res.data["partial_boot"] is False
+            assert driver.last_boot_transition is not None
+            assert driver.last_boot_transition["did_transition"] is False
+        else:
+            assert targets and active
+
+    @pytest.mark.parametrize("kind", ["bound", "legacy", "legacy_extra"])
+    @pytest.mark.parametrize("change", [True, False])
+    def test_boot_device_rejects_post_thaw_uuid_change_for_legacy_records(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, change: bool
+    ) -> None:
+        """Direct boot preserves the unique pre-thaw live UUID for post-thaw validation even when
+        the freeze record is a legacy UUID-less record, refusing A->B identity changes."""
+        from dataclasses import replace
+
+        from simbox.turbo import pool as turbo_pool
+
+        udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+        udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+        udid_c = "33333333-aaaa-4bbb-8ccc-333333333333"
+        paths = _make_paths(tmp_path)
+        dev_a = replace(_make_x86sim_device("phone", state="running"), id=udid_a)
+        mock_client = MagicMock()
+        mock_client.list_devices.return_value = [dev_a]
+        turbo = NativeTurboClient(paths=paths, list_devices_fn=mock_client.list_devices)
+        monkeypatch.setattr(
+            turbo, "ps", lambda *_a, **_kw: {"udid": udid_a, "processes": [{"linux_pid": 4242}]}
+        )
+        monkeypatch.setenv("SIMBOX_CGROUP_FREEZE_EXCLUSIVE", "1")
+        monkeypatch.setattr(turbo_pool, "_discover_device_pids", lambda *_a, **_kw: [(4242, 123)])
+        monkeypatch.setattr(
+            turbo_pool,
+            "_find_dedicated_cgroup_freeze_file",
+            lambda *_a, **_kw: paths.home / "cgroup.freeze",
+        )
+        write_mock = MagicMock(return_value=(10, 20))
+        monkeypatch.setattr(turbo_pool, "_write_cgroup_freeze_value", write_mock)
+        assert turbo.freeze_device("phone").device_uuid == udid_a
+        state_file = paths.native_freeze_dir / "phone.json"
+        if kind != "bound":
+            doc = json.loads(state_file.read_text(encoding="utf-8"))
+            doc.pop("device_uuid", None)
+            state_file.write_text(json.dumps(doc), encoding="utf-8")
+        if kind == "legacy_extra":
+            other = FrozenDeviceRecord(
+                device="another",
+                method="sigstop",
+                frozen_at="2026-12-14T00:00:00Z",
+                pids=((42424, 98765),),
+                device_uuid=udid_c,
+            )
+            (paths.native_freeze_dir / "another.json").write_text(
+                json.dumps(other.to_dict()), encoding="utf-8"
+            )
+
+        orig_thaw = turbo.thaw_device
+
+        def _wrapped_thaw(*args: Any, **kwargs: Any) -> Any:
+            out = orig_thaw(*args, **kwargs)
+            if change:
+                mock_client.list_devices.return_value = [replace(dev_a, id=udid_b)]
+            return out
+
+        monkeypatch.setattr(turbo, "thaw_device", _wrapped_thaw)
+        driver = LinuxX86SimDriver(paths=paths, client=mock_client, turbo_client=turbo)
+        res = driver.boot_device("phone")
+        assert write_mock.call_count == 2
+        assert res.ok is (not change)
+
+    @pytest.mark.parametrize("other_uuid_same", [True, False])
+    def test_boot_device_refuses_duplicate_freeze_added_between_check_and_thaw(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, other_uuid_same: bool
+    ) -> None:
+        """A duplicate freeze record for the same UUID written under .freeze.lock between boot
+        enumeration and thaw is rejected before any cgroup write or file unlink."""
+        from dataclasses import replace
+
+        from simbox.turbo import pool as turbo_pool
+
+        udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+        udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+        other_uuid = udid_a if other_uuid_same else udid_b
+        paths = _make_paths(tmp_path)
+        dev_a = replace(_make_x86sim_device("phone", state="running"), id=udid_a)
+        mock_client = MagicMock()
+        mock_client.list_devices.return_value = [dev_a]
+        turbo = NativeTurboClient(paths=paths, list_devices_fn=mock_client.list_devices)
+        monkeypatch.setattr(
+            turbo, "ps", lambda *_a, **_kw: {"udid": udid_a, "processes": [{"linux_pid": 4242}]}
+        )
+        monkeypatch.setenv("SIMBOX_CGROUP_FREEZE_EXCLUSIVE", "1")
+        monkeypatch.setattr(turbo_pool, "_discover_device_pids", lambda *_a, **_kw: [(4242, 123)])
+        monkeypatch.setattr(
+            turbo_pool,
+            "_find_dedicated_cgroup_freeze_file",
+            lambda *_a, **_kw: paths.home / "cgroup.freeze",
+        )
+        write_mock = MagicMock(return_value=(10, 20))
+        monkeypatch.setattr(turbo_pool, "_write_cgroup_freeze_value", write_mock)
+        assert turbo.freeze_device("phone").device_uuid == udid_a
+
+        orig_thaw = turbo.thaw_device
+
+        def _interleave(*args: Any, **kwargs: Any) -> Any:
+            with monkeypatch.context() as mp:
+                mp.setattr(
+                    turbo,
+                    "ps",
+                    lambda *_a, **_kw: {"udid": other_uuid, "processes": [{"linux_pid": 4242}]},
+                )
+                mock_client.list_devices.return_value = [replace(dev_a, name="old", id=other_uuid)]
+                assert turbo.freeze_device("old").device_uuid == other_uuid
+                mock_client.list_devices.return_value = [dev_a]
+            return orig_thaw(*args, **kwargs)
+
+        monkeypatch.setattr(turbo, "thaw_device", _interleave)
+        driver = LinuxX86SimDriver(paths=paths, client=mock_client, turbo_client=turbo)
+        res = driver.boot_device("phone")
+        assert (paths.native_freeze_dir / "old.json").exists()
+        if other_uuid_same:
+            assert res.ok is False
+            assert write_mock.call_count == 2
+            assert (paths.native_freeze_dir / "phone.json").exists()
+        else:
+            assert res.ok is True
+            assert write_mock.call_count == 3
+            assert not (paths.native_freeze_dir / "phone.json").exists()
 
 
 # ---------------------------------------------------------------------------

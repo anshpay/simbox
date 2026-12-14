@@ -2029,8 +2029,6 @@ def test_thaw_device_expected_record_guards_unbound_cgroup_and_sigstop_targets(
     doc = expected.to_dict()
     if case == "cgroup_swapped_uuid":
         doc["device_uuid"] = udid_b
-        doc["cgroup_freeze_file"] = str(tmp_path / "cg-b" / "cgroup.freeze")
-        doc["cgroup_ino"] = 21
     elif case == "cgroup_swapped_target":
         doc["cgroup_freeze_file"] = str(tmp_path / "cg-b" / "cgroup.freeze")
         doc["cgroup_ino"] = 333
@@ -2072,3 +2070,136 @@ def test_thaw_device_expected_record_guards_unbound_cgroup_and_sigstop_targets(
         assert pid_calls == []
         assert state_file.exists()
         assert client.last_thaw_left_running is False
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["truncated", "empty", "invalid_pid", "encoding", "oversized", "vanished", "absent", "valid"],
+)
+def test_list_frozen_devices_strict_reports_invalid_records_and_skips_vanished(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    """CR R62 Inline #7: Strict listing raises IphoneBridgeError naming invalid/oversized/corrupt
+    records while skipping files that vanish (ENOENT) between scandir and open."""
+    import errno as errno_mod
+
+    from simbox.turbo import FrozenDeviceRecord
+
+    paths = SimboxPaths(home=tmp_path / "home")
+    client = NativeTurboClient(paths=paths)
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    if kind == "absent":
+        assert client.list_frozen_devices(strict=True) == []
+        return
+
+    paths.native_freeze_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    rec = FrozenDeviceRecord(
+        device="old",
+        method="sigstop",
+        frozen_at="2026-12-14T00:00:00Z",
+        pids=((42424, 98765),),
+        device_uuid=udid_a,
+    )
+    rec_path = paths.native_freeze_dir / "old.json"
+    raw = json.dumps(rec.to_dict()).encode("utf-8")
+    payload_by_kind = {
+        "truncated": b"{",
+        "empty": b"{}",
+        "invalid_pid": raw.replace(b"42424", b"0"),
+        "encoding": b"\xff",
+        "oversized": raw.ljust(131073, b" "),
+        "vanished": raw,
+        "valid": raw,
+    }
+    rec_path.write_bytes(payload_by_kind[kind])
+
+    real_open = os.open
+
+    def _vanish_open(target: Any, *args: Any, **kwargs: Any) -> Any:
+        if not isinstance(target, int) and Path(target) == rec_path:
+            raise FileNotFoundError(errno_mod.ENOENT, "vanished before open")
+        return real_open(target, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        if kind == "vanished":
+            mp.setattr(os, "open", _vanish_open)
+            assert client.list_frozen_devices(strict=True) == []
+            return
+        if kind == "valid":
+            assert len(client.list_frozen_devices(strict=True)) == 1
+            return
+        assert client.list_frozen_devices(strict=False) == []
+        with pytest.raises(IphoneBridgeError, match=r"old\.json"):
+            client.list_frozen_devices(strict=True)
+
+
+@pytest.mark.parametrize("sibling_mode", ["same_uuid", "foreign_uuid", "manual_recovery"])
+def test_thaw_device_reject_duplicate_for_uuid_blocks_in_lock_before_effects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sibling_mode: str
+) -> None:
+    """NativeTurboClient.thaw_device(..., reject_duplicate_for_uuid=...) rejects duplicate UUID
+    sibling records inside .freeze.lock before thaw effects while keeping manual recovery open."""
+    from simbox.turbo import FrozenDeviceRecord
+    from simbox.turbo import pool as turbo_pool
+
+    paths = SimboxPaths(home=tmp_path / "home")
+    paths.native_freeze_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+    rec_phone = FrozenDeviceRecord(
+        device="phone",
+        method="cgroup_v2",
+        frozen_at="2026-12-14T00:00:00Z",
+        cgroup_freeze_file=str(tmp_path / "cg-phone" / "cgroup.freeze"),
+        cgroup_dev=10,
+        cgroup_ino=20,
+        pids=(),
+        device_uuid=udid_a,
+    )
+    rec_old = FrozenDeviceRecord(
+        device="old",
+        method="cgroup_v2",
+        frozen_at="2026-12-14T00:00:00Z",
+        cgroup_freeze_file=str(tmp_path / "cg-old" / "cgroup.freeze"),
+        cgroup_dev=10,
+        cgroup_ino=21,
+        pids=(),
+        device_uuid=udid_b if sibling_mode == "foreign_uuid" else udid_a,
+    )
+    phone_file = paths.native_freeze_dir / "phone.json"
+    old_file = paths.native_freeze_dir / "old.json"
+    phone_file.write_text(json.dumps(rec_phone.to_dict()), encoding="utf-8")
+    old_file.write_text(json.dumps(rec_old.to_dict()), encoding="utf-8")
+
+    writes: list[str] = []
+    monkeypatch.setattr(
+        turbo_pool,
+        "_write_cgroup_freeze_value",
+        lambda path, val, **_kw: writes.append(f"{path}:{val}") or (10, 20),
+    )
+    client = NativeTurboClient(paths=paths)
+    if sibling_mode == "same_uuid":
+        with pytest.raises(IphoneBridgeError, match=r"old\.json"):
+            client.thaw_device(
+                "phone",
+                expected_uuid=udid_a,
+                expected_record=rec_phone,
+                reject_duplicate_for_uuid=udid_a,
+            )
+        assert writes == []
+        assert phone_file.exists() and old_file.exists()
+    elif sibling_mode == "foreign_uuid":
+        res = client.thaw_device(
+            "phone",
+            expected_uuid=udid_a,
+            expected_record=rec_phone,
+            reject_duplicate_for_uuid=udid_a,
+        )
+        assert res["cgroup_unfrozen"] is True
+        assert len(writes) == 1
+        assert not phone_file.exists() and old_file.exists()
+    else:
+        res = client.thaw_device("phone")
+        assert res["cgroup_unfrozen"] is True
+        assert len(writes) == 1
+        assert not phone_file.exists() and old_file.exists()

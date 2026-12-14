@@ -1143,6 +1143,26 @@ class LinuxX86SimDriver:
             return tuple(turbo_client.list_frozen_devices(strict=True))
         return tuple(turbo_client.list_frozen_devices())
 
+    def _resolve_expected_post_thaw_uuid(
+        self,
+        cached_devices: Sequence[Any] | None,
+        clean_name: str,
+        expected_thaw_uuid: str | None,
+    ) -> str | None:
+        """Resolve the unique UUID expected after thawing ``clean_name``."""
+        if expected_thaw_uuid is not None:
+            return expected_thaw_uuid
+        clean_uuid = _extract_x86sim_uuid(clean_name)
+        if cached_devices is None:
+            return clean_uuid
+        name_matches = [d for d in cached_devices if d.name == clean_name]
+        if len(name_matches) == 1:
+            return _device_uuid(name_matches[0])
+        if not name_matches and clean_uuid is not None:
+            uuid_matches = [d for d in cached_devices if _device_uuid(d) == clean_uuid]
+            return _device_uuid(uuid_matches[0]) if len(uuid_matches) == 1 else clean_uuid
+        return None
+
     def _check_freeze_before_boot_thaw(
         self,
         *,
@@ -1155,19 +1175,18 @@ class LinuxX86SimDriver:
     ) -> tuple[list[Any] | None, str | None, DriverActionResult | None]:
         """Verify freeze-record UUID agreement before calling ``thaw_device()``."""
         rec_uuid = _extract_x86sim_uuid(by_name_rec.device_uuid)
-        if rec_uuid is None and not any(
-            _extract_x86sim_uuid(rec.device_uuid) is not None for rec in frozen_records
-        ):
-            return None, None, None
         cached_devices = list(client.list_devices())
         clean_uuid = _extract_x86sim_uuid(clean_name)
-        live_target = next((d for d in cached_devices if d.name == clean_name), None)
-        if live_target is None and clean_uuid is not None:
-            live_target = next(
-                (d for d in cached_devices if _device_uuid(d) == clean_uuid),
-                None,
-            )
-        target_uuid = _device_uuid(live_target) if live_target is not None else clean_uuid
+        name_matches = [d for d in cached_devices if d.name == clean_name]
+        live_target = name_matches[0] if len(name_matches) == 1 else None
+        if live_target is None and not name_matches and clean_uuid is not None:
+            uuid_matches = [d for d in cached_devices if _device_uuid(d) == clean_uuid]
+            live_target = uuid_matches[0] if len(uuid_matches) == 1 else None
+        target_uuid = (
+            _device_uuid(live_target)
+            if live_target is not None
+            else (clean_uuid if not name_matches else None)
+        )
         if target_uuid is None:
             return cached_devices, rec_uuid, None
         other_target_rec = next(
@@ -1309,6 +1328,7 @@ class LinuxX86SimDriver:
         turbo_client: Any,
         *,
         expected_thaw_uuid: str | None,
+        expected_post_thaw_uuid: str | None = None,
         by_name_rec: FrozenDeviceRecord | None,
     ) -> dict[str, Any]:
         thaw_kwargs: dict[str, Any] = {}
@@ -1324,6 +1344,16 @@ class LinuxX86SimDriver:
             or _callable_accepts_explicit_kwarg(turbo_client.thaw_device, "expected_record")
         ):
             thaw_kwargs["expected_record"] = by_name_rec
+        if expected_post_thaw_uuid is not None and (
+            (
+                isinstance(turbo_client, NativeTurboClient)
+                and _callable_accepts_kwarg(turbo_client.thaw_device, "reject_duplicate_for_uuid")
+            )
+            or _callable_accepts_explicit_kwarg(
+                turbo_client.thaw_device, "reject_duplicate_for_uuid"
+            )
+        ):
+            thaw_kwargs["reject_duplicate_for_uuid"] = expected_post_thaw_uuid
         return thaw_kwargs
 
     def _select_name_freeze_for_boot(
@@ -1460,6 +1490,9 @@ class LinuxX86SimDriver:
                 )
                 if conflict_res is not None:
                     return conflict_res
+                expected_post_thaw_uuid = self._resolve_expected_post_thaw_uuid(
+                    cached_devices, clean_name, expected_thaw_uuid
+                )
                 attempted_name_thaw = True
                 prior_state = "frozen"
                 boot_transition["prior_state"] = "frozen"
@@ -1468,6 +1501,7 @@ class LinuxX86SimDriver:
                     thaw_kwargs = self._build_boot_thaw_kwargs(
                         turbo_client,
                         expected_thaw_uuid=expected_thaw_uuid,
+                        expected_post_thaw_uuid=expected_post_thaw_uuid,
                         by_name_rec=by_name_rec,
                     )
                     thaw_res = turbo_client.thaw_device(clean_name, **thaw_kwargs)
@@ -1488,9 +1522,13 @@ class LinuxX86SimDriver:
                         if post_dev is not None
                         else "absent"
                     )
-                    if expected_thaw_uuid is not None and post_dev is not None:
+                    if expected_post_thaw_uuid is not None and post_dev is not None:
                         post_uuid = _device_uuid(post_dev)
-                        if post_uuid != expected_thaw_uuid:
+                        if post_uuid != expected_post_thaw_uuid:
+                            # Do not record name-based rollback ownership when the name now maps
+                            # to a different UUID; otherwise rollback could stop the wrong device.
+                            did_transition = False
+                            boot_transition["did_transition"] = False
                             return DriverActionResult(
                                 ok=False,
                                 backend=self.backend,
@@ -1499,15 +1537,16 @@ class LinuxX86SimDriver:
                                 device=clean_name,
                                 detail=(
                                     f"Thawed x86sim device {clean_name!r} resolved to unexpected "
-                                    f"UUID {post_uuid!r} (expected {expected_thaw_uuid!r})"
+                                    f"UUID {post_uuid!r} (expected {expected_post_thaw_uuid!r})"
                                 ),
                                 duration_ms=self._duration_ms(started),
                                 data={
                                     "action": "thawed",
-                                    "lifecycle_transition": "partial_boot",
+                                    "lifecycle_transition": "identity_mismatch",
                                     "prior_state": "frozen",
-                                    "partial_boot": True,
-                                    "expected_uuid": expected_thaw_uuid,
+                                    "partial_boot": False,
+                                    "identity_mismatch": True,
+                                    "expected_uuid": expected_post_thaw_uuid,
                                     "actual_uuid": post_uuid,
                                     "thaw": sanitize_json_data(thaw_res),
                                     "device": sanitize_json_data(post_dev.to_dict()),
@@ -1519,7 +1558,7 @@ class LinuxX86SimDriver:
                         and not post_dev.hung
                         and post_dev.home
                     ):
-                        post_uuid = _device_uuid(post_dev) or expected_thaw_uuid
+                        post_uuid = _device_uuid(post_dev) or expected_post_thaw_uuid
                         post_remaining = (
                             self._list_frozen_records_for_boot()
                             if isinstance(turbo_client, NativeTurboClient)
@@ -1612,6 +1651,10 @@ class LinuxX86SimDriver:
                         )
                     did_transition = False
                     boot_transition["did_transition"] = False
+                else:
+                    # CR R62 Inline #1: Discard pre-thaw inventory when thaw resumed no processes
+                    # so fallback reads fresh live state instead of stale pre-thaw Running/home.
+                    cached_devices = None
                 # Freeze record was stale/retired, resumed zero processes, or device did not
                 # come back running; fall back cleanly to a normal cold boot.
                 thaw_fallback_payload = sanitize_json_data(thaw_res)

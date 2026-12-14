@@ -456,6 +456,57 @@ def _read_bounded_json_file(
                 os.close(fd)
 
 
+def _read_strict_freeze_json_file(path: Path, *, max_bytes: int) -> dict[str, Any] | None:
+    """Strictly read a freeze JSON file, distinguishing vanished files from invalid/unreadable ones.
+
+    Returns ``None`` only when the file disappeared (``ENOENT``/``ENOTDIR``) before open.
+    Raises :class:`IphoneBridgeError` naming ``path.name`` for any I/O error, non-regular file,
+    oversized payload, invalid UTF-8/JSON, or non-object JSON document.
+    """
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = -1
+    try:
+        fd = os.open(path, open_flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise IphoneBridgeError(f"Freeze record {path.name!r} is not a regular file")
+        if st.st_size > max_bytes:
+            raise IphoneBridgeError(
+                f"Freeze record {path.name!r} exceeds maximum size of {max_bytes} bytes"
+            )
+        chunks: list[bytes] = []
+        total = 0
+        while total <= max_bytes:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise IphoneBridgeError(
+                    f"Freeze record {path.name!r} exceeds maximum size of {max_bytes} bytes"
+                )
+            chunks.append(chunk)
+        parsed = _strict_json_loads(b"".join(chunks).decode("utf-8"))
+        if not isinstance(parsed, dict):
+            raise IphoneBridgeError(f"Invalid freeze record {path.name!r}: expected JSON object")
+        return parsed
+    except OSError as exc:
+        if exc.errno in {errno.ENOENT, errno.ENOTDIR}:
+            return None
+        raise IphoneBridgeError(f"Cannot read freeze record {path.name!r}: {exc}") from exc
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+        raise IphoneBridgeError(f"Invalid freeze record {path.name!r}: {exc}") from exc
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
 @contextlib.contextmanager
 def _dir_advisory_lock(directory: Path, lock_name: str) -> Iterator[None]:
     lock_path = directory / lock_name
@@ -1241,6 +1292,7 @@ validate_translator_kv = _validate_translator_kv
 validate_limit_kv = _validate_limit_kv
 read_bounded_sysfs_text = _read_bounded_sysfs_text
 read_bounded_json_file = _read_bounded_json_file
+read_strict_freeze_json_file = _read_strict_freeze_json_file
 dir_advisory_lock = _dir_advisory_lock
 read_pidfd_pid = _read_pidfd_pid
 open_verified_pidfd = _open_verified_pidfd

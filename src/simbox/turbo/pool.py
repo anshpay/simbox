@@ -44,6 +44,7 @@ from simbox.turbo.freeze import (
     open_dedicated_cgroup_handles,
     open_verified_pidfd,
     read_bounded_json_file,
+    read_strict_freeze_json_file,
     validate_non_flag_text,
     validate_safe_name,
     wait_cgroup_frozen,
@@ -68,6 +69,7 @@ _open_dedicated_cgroup_freeze_fd = open_dedicated_cgroup_freeze_fd
 _open_dedicated_cgroup_handles = open_dedicated_cgroup_handles
 _open_verified_pidfd = open_verified_pidfd
 _read_bounded_json_file = read_bounded_json_file
+_read_strict_freeze_json_file = read_strict_freeze_json_file
 _validate_device_name = validate_device_name
 _validate_model_name = validate_model_name
 _validate_non_neg_int = validate_non_neg_int
@@ -599,6 +601,7 @@ class TurboPoolMixin(TurboAutomationMixin):
         cgroup_root: Path | None = None,
         expected_uuid: str | None = None,
         expected_record: FrozenDeviceRecord | None = None,
+        reject_duplicate_for_uuid: str | None = None,
     ) -> dict[str, Any]:
         """Instantaneously wake a frozen native device (<300ms)."""
         self.last_thaw_left_running = False
@@ -612,6 +615,16 @@ class TurboPoolMixin(TurboAutomationMixin):
                     f"Invalid expected_uuid {expected_uuid!r}; expected canonical UUID"
                 )
             clean_expected_uuid = expected_uuid.strip().lower()
+        clean_dup_uuid: str | None = None
+        if reject_duplicate_for_uuid is not None:
+            if not isinstance(reject_duplicate_for_uuid, str) or not _CANONICAL_UUID_RE.match(
+                reject_duplicate_for_uuid.strip()
+            ):
+                raise IphoneBridgeError(
+                    f"Invalid reject_duplicate_for_uuid {reject_duplicate_for_uuid!r}; "
+                    "expected canonical UUID"
+                )
+            clean_dup_uuid = reject_duplicate_for_uuid.strip().lower()
         norm_expected_record: FrozenDeviceRecord | None = None
         if expected_record is not None:
             if not isinstance(expected_record, FrozenDeviceRecord):
@@ -667,6 +680,12 @@ class TurboPoolMixin(TurboAutomationMixin):
                         f"Freeze record for {clean_dev!r} changed before thaw; refusing thaw",
                         hint="Inspect 'simbox turbo frozen' before thawing manually.",
                     )
+            if clean_dup_uuid is not None:
+                self._check_no_duplicate_freeze_locked(
+                    clean_dev=clean_dev,
+                    state_filename=state_file.name,
+                    target_uuid=clean_dup_uuid,
+                )
             if record.method == "cgroup_v2":
                 if not record.cgroup_freeze_file:
                     raise IphoneBridgeError(
@@ -773,6 +792,51 @@ class TurboPoolMixin(TurboAutomationMixin):
             result["stale_record_retired"] = stale_record_retired
         return result
 
+    def _check_no_duplicate_freeze_locked(
+        self,
+        *,
+        clean_dev: str,
+        state_filename: str,
+        target_uuid: str,
+    ) -> None:
+        """Verify under ``.freeze.lock`` that no sibling freeze record claims ``target_uuid``."""
+        freeze_dir = self._paths.native_freeze_dir
+        try:
+            with os.scandir(freeze_dir) as entries:
+                sibling_names = sorted(
+                    entry.name
+                    for entry in entries
+                    if entry.name.endswith(".json") and entry.name != state_filename
+                )
+        except OSError as exc:
+            raise IphoneBridgeError(
+                f"Cannot scan freeze directory {freeze_dir} before thaw: {exc}"
+            ) from exc
+        for name in sibling_names:
+            sib_doc = _read_strict_freeze_json_file(
+                freeze_dir / name,
+                max_bytes=_MAX_FREEZE_STATE_BYTES,
+            )
+            if sib_doc is None:
+                continue
+            sib_rec = FrozenDeviceRecord.from_dict(sib_doc)
+            if sib_rec is None:
+                raise IphoneBridgeError(
+                    f"Invalid freeze record {name!r}: unusable freeze metadata; refusing thaw",
+                    hint="Inspect 'simbox turbo frozen' before thawing manually.",
+                )
+            sib_uuid = (
+                sib_rec.device_uuid.strip().lower()
+                if isinstance(sib_rec.device_uuid, str) and sib_rec.device_uuid.strip()
+                else None
+            )
+            if sib_uuid == target_uuid:
+                raise IphoneBridgeError(
+                    f"Refusing to thaw {clean_dev!r}: duplicate freeze record {name!r} "
+                    f"also claims UUID {target_uuid}",
+                    hint="Inspect 'simbox turbo frozen' and resolve duplicate records first.",
+                )
+
     def list_frozen_devices(self, *, strict: bool = False) -> list[FrozenDeviceRecord]:
         """List all currently recorded frozen native simulator devices.
 
@@ -803,19 +867,22 @@ class TurboPoolMixin(TurboAutomationMixin):
                         f"Cannot scan freeze directory {freeze_dir}: {exc}"
                     ) from exc
                 for name in json_names:
-                    try:
-                        doc = _read_bounded_json_file(
-                            freeze_dir / name,
-                            max_bytes=_MAX_FREEZE_STATE_BYTES,
-                            raise_on_io_error=True,
-                        )
-                    except OSError as exc:
-                        raise IphoneBridgeError(
-                            f"Cannot read freeze record {name!r}: {exc}"
-                        ) from exc
+                    doc = _read_strict_freeze_json_file(
+                        freeze_dir / name,
+                        max_bytes=_MAX_FREEZE_STATE_BYTES,
+                    )
+                    if doc is None:
+                        continue
                     rec = FrozenDeviceRecord.from_dict(doc)
-                    if rec is not None:
-                        records.append(rec)
+                    if rec is None:
+                        raise IphoneBridgeError(
+                            f"Invalid freeze record {name!r}: unusable freeze metadata",
+                            hint=(
+                                "Inspect or repair freeze records under native_freeze_dir "
+                                "before retrying."
+                            ),
+                        )
+                    records.append(rec)
             return records
 
         if not freeze_dir.is_dir():
