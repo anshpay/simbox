@@ -49,4 +49,6 @@ for f in src/simbox/guest/*.sh; do bash -O compat32 -n "$f"; done
 timeout 180s mypy src/simbox
 
 # Keep large hosts from paying for dozens of imports and coverage databases.
-timeout 600s python -m pytest -n auto --maxprocesses=8 --dist=worksteal -rs --tb=short "$@"
+# timeout runs pytest in a separate process group. Reading the terminal there
+# would suspend the test run with SIGTTIN, so give this batch job closed input.
+timeout 600s python -m pytest -n auto --maxprocesses=8 --dist=worksteal -rs --tb=short "$@" </dev/null
