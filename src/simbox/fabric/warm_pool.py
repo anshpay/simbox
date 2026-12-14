@@ -1318,7 +1318,7 @@ def _upsert_lease_grant(
         )
         if (
             slot.slot_id != granted_slot.slot_id
-            and slot.backend is granted_slot.backend
+            and slot.backend in _ALIAS_CAPABLE_BACKENDS
             and has_stale_sibling_state
             and not slot.is_actively_leased(now=now)
             and not _slot_aliases_have_multiple_uuids(slot.backend, slot.all_aliases())
@@ -7440,6 +7440,9 @@ def _cool_pool_device_impl(
                 and dispatched_uuid is not None
                 and dispatched_uuid in cur_slot_uuids
             )
+            backend_cool_completed = (
+                ok and final_state in _COOLED_STATES and cool_covered_all_stored_candidates
+            )
             final_slot = WarmPoolSlot(
                 slot_id=target_slot_id,
                 device_name=target_device_name,
@@ -7463,23 +7466,9 @@ def _cool_pool_device_impl(
                     )
                     or cur_slot.identity_unresolved
                 ),
-                cooling_pending=(
-                    False
-                    if (
-                        result_ok
-                        and final_state in _COOLED_STATES
-                        and cool_covered_all_stored_candidates
-                    )
-                    else cur_slot.cooling_pending
-                ),
+                cooling_pending=(False if backend_cool_completed else cur_slot.cooling_pending),
                 late_cool_eligible=(
-                    False
-                    if (
-                        result_ok
-                        and final_state in _COOLED_STATES
-                        and cool_covered_all_stored_candidates
-                    )
-                    else cur_slot.late_cool_eligible
+                    False if backend_cool_completed else cur_slot.late_cool_eligible
                 ),
                 last_released_lease_id=cur_slot.last_released_lease_id,
                 last_released_owner=cur_slot.last_released_owner,
@@ -7583,6 +7572,7 @@ def _select_slot_for_release(
     lease_id: str | None,
     owner: str | None,
     force: bool = False,
+    cool_after: bool = False,
 ) -> WarmPoolSlot | None:
     """Select the target slot among alias-matched rows using supplied credentials (R3 #8)."""
     if not matched_slots:
@@ -7601,6 +7591,10 @@ def _select_slot_for_release(
     if owner is not None:
         for slot in matched_slots:
             if _holds_lease(slot) and slot.lease_owner == owner:
+                return slot
+    if cool_after and lease_id is None and owner is not None and not force:
+        for slot in matched_slots:
+            if slot.cooling_pending and slot.last_released_owner == owner:
                 return slot
     for slot in matched_slots:
         if _holds_lease(slot):
@@ -7704,6 +7698,7 @@ def release_warm_slot(
             lease_id=clean_lease_id,
             owner=clean_owner,
             force=clean_force,
+            cool_after=clean_cool_after,
         )
 
         if existing is None or (

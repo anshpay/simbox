@@ -17075,3 +17075,299 @@ class TestWarmPoolRound27Regressions:
         stops = [c[1][0] for c in drv.calls if c[0] == "stop_device"]
         expected = [udid_a] if force and key in (None, "wpl-r51-force") else []
         assert stops == expected, (res.transition, stops)
+
+    @pytest.mark.parametrize("prior_pending", [False, True], ids=["late_eligible", "pending"])
+    def test_round52_cross_backend_lease_grant_retires_sibling_release_authority(
+        self, tmp_path: Path, prior_pending: bool
+    ) -> None:
+        """CR R52 #1: A replacement lease on another alias-capable backend for the same
+        unambiguous UUID retires stale release/cooling authority on sibling backends while
+        leaving other UUIDs untouched."""
+        paths = SimboxPaths(home=tmp_path / "home")
+        udid_a = "F1111111-AAAA-4BBB-8CCC-111111111111"
+        udid_b = "22222222-AAAA-4BBB-8CCC-222222222222"
+        mac_drv = _FakeDriver(
+            BackendKind.MAC_NATIVE,
+            provenance=HardwareProvenance.APPLE_HARDWARE,
+            devices={
+                udid_a: {"udid": udid_a, "name": "phone-a", "state": "Booted"},
+                udid_b: {"udid": udid_b, "name": "phone-b", "state": "Booted"},
+            },
+        )
+        x86_drv = _FakeDriver(
+            BackendKind.LINUX_X86SIM,
+            provenance=HardwareProvenance.LINUX_EMULATED,
+            devices={udid_a: {"udid": udid_a, "name": "phone-a", "state": "Running"}},
+        )
+        # Seed an already-warm linux-x86sim row for A and a distinct mac-native row for B.
+        acq_a = acquire_warm_slot(
+            paths, device_name=udid_a, backend=BackendKind.MAC_NATIVE, driver=mac_drv, owner="alice"
+        )
+        assert acq_a.ok and acq_a.slot is not None and acq_a.slot.lease_id is not None
+        lease_a = acq_a.slot.lease_id
+        acq_b = acquire_warm_slot(
+            paths, device_name=udid_b, backend=BackendKind.MAC_NATIVE, driver=mac_drv, owner="alice"
+        )
+        assert acq_b.ok and acq_b.slot is not None and acq_b.slot.lease_id is not None
+        lease_b = acq_b.slot.lease_id
+        assert (
+            release_warm_slot(
+                paths,
+                device_name=udid_b,
+                backend=BackendKind.MAC_NATIVE,
+                driver=mac_drv,
+                lease_id=lease_b,
+                cool_after=False,
+            ).ok
+            is True
+        )
+
+        # Release mac-native L1 on A either keep-warm (late_cool_eligible) or failed-cool (pending).
+        if prior_pending:
+            mac_drv.fail_cool = True
+        rel_a = release_warm_slot(
+            paths,
+            device_name=udid_a,
+            backend=BackendKind.MAC_NATIVE,
+            driver=mac_drv,
+            lease_id=lease_a,
+            cool_after=prior_pending,
+            allow_stop=True,
+        )
+        assert rel_a.data["released"] is True and rel_a.ok is (not prior_pending)
+        mac_drv.fail_cool = False
+
+        # Grant and release a replacement lease on linux-x86sim for the same UUID A.
+        acq_x86 = acquire_warm_slot(
+            paths,
+            device_name=udid_a,
+            backend=BackendKind.LINUX_X86SIM,
+            driver=x86_drv,
+            owner="bob",
+        )
+        assert acq_x86.ok and acq_x86.slot is not None and acq_x86.slot.lease_id is not None
+        # mac-native A's release authority must already be retired; B must stay intact.
+        mac_row_a = get_warm_pool_status(paths).get_slot(BackendKind.MAC_NATIVE, udid_a)
+        mac_row_b = get_warm_pool_status(paths).get_slot(BackendKind.MAC_NATIVE, udid_b)
+        assert mac_row_a is not None
+        assert mac_row_a.cooling_pending is False and mac_row_a.late_cool_eligible is False
+        assert mac_row_a.last_released_lease_id is None
+        assert mac_row_b is not None and mac_row_b.late_cool_eligible is True
+        assert mac_row_b.last_released_lease_id == lease_b
+
+        assert (
+            release_warm_slot(
+                paths,
+                device_name=udid_a,
+                backend=BackendKind.LINUX_X86SIM,
+                driver=x86_drv,
+                lease_id=acq_x86.slot.lease_id,
+                cool_after=False,
+            ).ok
+            is True
+        )
+        mac_drv.calls.clear()
+        stale = release_warm_slot(
+            paths,
+            device_name=udid_a,
+            backend=BackendKind.MAC_NATIVE,
+            driver=mac_drv,
+            lease_id=lease_a,
+            cool_after=True,
+            allow_stop=True,
+        )
+        assert stale.ok is True and stale.transition == "noop"
+        assert [c[1][0] for c in mac_drv.calls if c[0] == "stop_device"] == []
+
+    @pytest.mark.parametrize("backend_stop_ok", [True, False], ids=["stop_ok", "stop_failed"])
+    @pytest.mark.parametrize("direct_cool", [False, True], ids=["release_cool", "direct_cool"])
+    def test_round52_guard_lost_retires_cooling_markers_only_when_backend_stop_succeeded(
+        self, tmp_path: Path, backend_stop_ok: bool, direct_cool: bool
+    ) -> None:
+        """CR R52 #2: When post-stop guard verification reports ``guard_lost``, retire
+        ``cooling_pending`` and ``late_cool_eligible`` iff the backend stop succeeded and
+        covered the target, while keeping failed stops retryable."""
+        paths = SimboxPaths(home=tmp_path / "home")
+        backend = BackendKind.ANDROID
+
+        class _GuardLosingAndroidDriver(_FakeDriver):
+            def __init__(self) -> None:
+                super().__init__(backend, provenance=HardwareProvenance.ANDROID_HOST)
+                self.inject_loss = False
+
+            def stop_device(
+                self,
+                device_name: str,
+                *,
+                dry_run: bool = False,
+                expected_serials: Collection[str] | None = None,
+            ) -> DriverActionResult:
+                if self.inject_loss:
+                    self.inject_loss = False
+                    for lease in list_simlock_leases(paths=paths):
+                        release_simlock_lease(
+                            resource=lease.resource,
+                            lease_id=lease.lease_id,
+                            force=True,
+                            paths=paths,
+                        )
+                return super().stop_device(
+                    device_name, dry_run=dry_run, expected_serials=expected_serials
+                )
+
+        drv = _GuardLosingAndroidDriver()
+        acq = acquire_warm_slot(
+            paths, device_name="pixel9", backend=backend, driver=drv, owner="alice"
+        )
+        assert acq.ok and acq.slot is not None and acq.slot.lease_id is not None
+        lid = acq.slot.lease_id
+
+        if direct_cool:
+            assert (
+                release_warm_slot(
+                    paths,
+                    device_name="pixel9",
+                    backend=backend,
+                    driver=drv,
+                    lease_id=lid,
+                    cool_after=False,
+                ).ok
+                is True
+            )
+            drv.inject_loss = True
+            drv.fail_cool = not backend_stop_ok
+            res = cool_pool_device(paths, device_name="pixel9", backend=backend, driver=drv)
+        else:
+            drv.inject_loss = True
+            drv.fail_cool = not backend_stop_ok
+            res = release_warm_slot(
+                paths,
+                device_name="pixel9",
+                backend=backend,
+                driver=drv,
+                lease_id=lid,
+                cool_after=True,
+            )
+
+        assert res.ok is False
+        cool_payload = res.data["cool_result"] if not direct_cool else res.to_dict()
+        assert cool_payload["transition"] == "guard_lost"
+        assert cool_payload["data"]["guard_exclusivity_lost"] is True
+        assert cool_payload["data"]["backend_cool_ok"] is backend_stop_ok
+
+        row = get_warm_pool_status(paths).get_slot(backend, "pixel9")
+        assert row is not None and row.last_error is not None
+        if backend_stop_ok:
+            assert row.cooling_pending is False and row.late_cool_eligible is False
+        elif direct_cool:
+            assert row.late_cool_eligible is True
+        else:
+            assert row.cooling_pending is True
+
+        # Device restarts externally before reconcile records it stopped, then reconcile saves warm.
+        drv.fail_cool = False
+        drv.devices["pixel9"] = {"name": "pixel9", "state": "Running"}
+        reconcile_warm_pool(paths, drivers={backend: drv})
+        drv.calls.clear()
+        retry = release_warm_slot(
+            paths,
+            device_name="pixel9",
+            backend=backend,
+            driver=drv,
+            lease_id=lid,
+            cool_after=True,
+        )
+        stops = [c[1][0] for c in drv.calls if c[0] == "stop_device"]
+        if backend_stop_ok:
+            assert retry.ok is True and retry.transition == "noop" and stops == []
+        else:
+            assert retry.ok is True and stops == ["pixel9"]
+
+    @pytest.mark.parametrize(
+        "case",
+        [
+            "own_pending",
+            "own_pending_no_cool",
+            "other_owner",
+            "legacy_unowned",
+            "wrong_id",
+            "force_active",
+        ],
+    )
+    def test_round52_owner_only_retry_selects_own_pending_cooldown_over_foreign_lease(
+        self, tmp_path: Path, case: str
+    ) -> None:
+        """CR R52 #3: Owner-only cooling retries by shared name select an explicitly
+        owner-matched pending sibling ahead of a foreign active lease, while preserving
+        ``owner_mismatch`` (including ``cool_after=False``), ``lease_mismatch``, legacy
+        unattributed safety, and ``force=True`` active release."""
+        paths = SimboxPaths(home=tmp_path / "home")
+        udid_a = "F1111111-AAAA-4BBB-8CCC-111111111111"
+        udid_b = "22222222-AAAA-4BBB-8CCC-222222222222"
+        backend = BackendKind.MAC_NATIVE
+        foreign_row = WarmPoolSlot(
+            slot_id=canonical_slot_id(backend, "phone"),
+            device_name="phone",
+            backend=backend,
+            state="leased",
+            lease_owner="bob",
+            lease_id="wpl-bob-active",
+            lease_expires_at=(datetime.now(UTC) + timedelta(hours=1)).isoformat(),
+            aliases=("phone", udid_b),
+            updated_at=utc_now_iso(),
+        )
+        pending_owner = None if case == "legacy_unowned" else "alice"
+        pending_row = WarmPoolSlot(
+            slot_id=canonical_slot_id(backend, udid_a),
+            device_name=udid_a,
+            backend=backend,
+            state="warm",
+            aliases=(udid_a, "phone"),
+            cooling_pending=True,
+            last_released_lease_id="wpl-alice-pend",
+            last_released_owner=pending_owner,
+            updated_at=utc_now_iso(),
+        )
+        state_path = warm_pool_state_path(paths)
+        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        state_path.write_text(
+            json.dumps(
+                WarmPoolSnapshot(
+                    slots=(foreign_row, pending_row), updated_at=utc_now_iso()
+                ).to_dict()
+            ),
+            encoding="utf-8",
+        )
+        state_path.chmod(0o600)
+
+        drv = _FakeDriver(
+            backend,
+            provenance=HardwareProvenance.APPLE_HARDWARE,
+            devices={
+                udid_a: {"udid": udid_a, "name": "phone-old", "state": "Booted"},
+                udid_b: {"udid": udid_b, "name": "phone", "state": "Booted"},
+            },
+        )
+        caller_owner = "charlie" if case == "other_owner" else "alice"
+        res = release_warm_slot(
+            paths,
+            device_name="phone",
+            backend=backend,
+            driver=drv,
+            owner=caller_owner,
+            lease_id="wpl-wrong" if case == "wrong_id" else None,
+            force=(case == "force_active"),
+            cool_after=(case != "own_pending_no_cool"),
+            allow_stop=True,
+        )
+        stops = [c[1][0] for c in drv.calls if c[0] == "stop_device"]
+        if case == "own_pending":
+            assert res.ok is True and stops == [udid_a]
+            bob_after = get_warm_pool_status(paths).get_slot(backend, "phone")
+            assert bob_after is not None and bob_after.lease_owner == "bob"
+        elif case == "force_active":
+            assert res.ok is True and res.data["released"] is True and stops == [udid_b]
+        elif case == "wrong_id":
+            assert res.ok is False and res.transition == "lease_mismatch" and stops == []
+        else:
+            assert res.ok is False and res.transition == "owner_mismatch" and stops == []
