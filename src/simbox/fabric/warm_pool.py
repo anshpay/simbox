@@ -1272,13 +1272,36 @@ def _upsert_slot(
     )
 
 
+def _extract_backend_confirmed_uuid(data: Mapping[str, Any] | None) -> str | None:
+    """Return the unique canonical UUID explicitly confirmed by backend result ``data``."""
+    if not isinstance(data, Mapping):
+        return None
+    found: set[str] = set()
+    mappings: list[Mapping[str, Any]] = [data]
+    nested_record = data.get("record")
+    if isinstance(nested_record, Mapping):
+        mappings.append(nested_record)
+    for mapping in mappings:
+        for key in ("udid", "uuid", "device_uuid"):
+            raw = mapping.get(key)
+            if isinstance(raw, str) and _is_uuid(raw):
+                extracted = _extract_uuid(raw)
+                if extracted is not None:
+                    found.add(extracted)
+    if len(found) != 1:
+        return None
+    return next(iter(found))
+
+
 def _retire_completed_cool_siblings(
     snapshot: WarmPoolSnapshot,
     completed_slot: WarmPoolSlot,
     *,
     backend_stop_ok: bool,
     final_state: str,
+    selected_op: str,
     dispatched_uuid: str | None,
+    backend_data: Mapping[str, Any] | None,
     now: datetime,
     now_iso: str,
 ) -> WarmPoolSnapshot:
@@ -1293,10 +1316,12 @@ def _retire_completed_cool_siblings(
     stopped_uuid: str | None = None
     if backend in _UUID_SIMULATOR_BACKENDS:
         stopped_uuid = dispatched_uuid
-    elif not completed_slot.identity_unresolved and not _slot_aliases_have_multiple_uuids(
-        backend, completed_slot.all_aliases()
-    ):
-        stopped_uuid = completed_slot.canonical_uuid()
+    elif backend is BackendKind.LINUX_X86SIM:
+        confirmed_uuid = _extract_backend_confirmed_uuid(backend_data)
+        if confirmed_uuid is not None:
+            stopped_uuid = confirmed_uuid
+        elif selected_op == "stop":
+            stopped_uuid = dispatched_uuid
     if stopped_uuid is None:
         return snapshot
     updated_slots: list[WarmPoolSlot] = []
@@ -1316,6 +1341,7 @@ def _retire_completed_cool_siblings(
                     slot,
                     cooling_pending=False,
                     late_cool_eligible=False,
+                    last_error=None if slot.cooling_pending else slot.last_error,
                     revision=slot.revision + 1,
                     updated_at=now_iso,
                 )
@@ -7490,7 +7516,7 @@ def _cool_pool_device_impl(
             )
             dispatched_uuid = (
                 _extract_uuid(dispatch_device_name)
-                if clean_backend in _UUID_SIMULATOR_BACKENDS
+                if clean_backend in _ALIAS_CAPABLE_BACKENDS
                 else None
             )
             cool_covered_all_stored_candidates = clean_backend not in _UUID_SIMULATOR_BACKENDS or (
@@ -7543,7 +7569,9 @@ def _cool_pool_device_impl(
                 final_slot,
                 backend_stop_ok=ok,
                 final_state=final_state,
+                selected_op=selected_op,
                 dispatched_uuid=dispatched_uuid,
+                backend_data=extra_data,
                 now=verify_now,
                 now_iso=final_slot.updated_at,
             )
@@ -7639,13 +7667,20 @@ def _owner_matches_released_slot(
 def _find_ambiguous_pending_retries(
     matched_slots: Sequence[WarmPoolSlot],
     *,
+    backend: BackendKind,
     lease_id: str | None,
     owner: str | None,
     force: bool,
     cool_after: bool,
+    allow_stop: bool,
 ) -> list[WarmPoolSlot]:
     """Return matching pending-cooldown rows when an ID-less retry is ambiguous (>1 row)."""
-    if not cool_after or lease_id is not None or not matched_slots:
+    if (
+        not cool_after
+        or lease_id is not None
+        or not matched_slots
+        or (backend is BackendKind.MAC_NATIVE and not allow_stop)
+    ):
         return []
 
     def _holds_lease(slot: WarmPoolSlot) -> bool:
@@ -7661,6 +7696,14 @@ def _find_ambiguous_pending_retries(
             s for s in matched_slots if s.cooling_pending and s.last_released_owner == owner
         ]
     else:
+        if owner is not None and not force:
+            owned_pending = [
+                s for s in matched_slots if s.cooling_pending and s.last_released_owner == owner
+            ]
+            if len(owned_pending) == 1:
+                return []
+            if len(owned_pending) > 1:
+                return owned_pending
         candidates = [
             s
             for s in matched_slots
@@ -7676,6 +7719,7 @@ def _select_slot_for_release(
     owner: str | None,
     force: bool = False,
     cool_after: bool = False,
+    allow_keep_warm_multi_pending: bool = False,
 ) -> WarmPoolSlot | None:
     """Select the target slot among alias-matched rows using supplied credentials (R3 #8)."""
     if not matched_slots:
@@ -7699,9 +7743,9 @@ def _select_slot_for_release(
         owned_pending = [
             slot
             for slot in matched_slots
-            if slot.cooling_pending and slot.last_released_owner == owner
+            if not _holds_lease(slot) and slot.cooling_pending and slot.last_released_owner == owner
         ]
-        if len(owned_pending) == 1:
+        if len(owned_pending) == 1 or (owned_pending and allow_keep_warm_multi_pending):
             return owned_pending[0]
     for slot in matched_slots:
         if _holds_lease(slot):
@@ -7709,11 +7753,12 @@ def _select_slot_for_release(
     pending_matches = [
         slot
         for slot in matched_slots
-        if slot.cooling_pending
+        if not _holds_lease(slot)
+        and slot.cooling_pending
         and (lease_id is None or slot.last_released_lease_id == lease_id)
         and _owner_matches_released_slot(slot, owner=owner, force=force)
     ]
-    if len(pending_matches) == 1:
+    if len(pending_matches) == 1 or (pending_matches and allow_keep_warm_multi_pending):
         return pending_matches[0]
     return matched_slots[0]
 
@@ -7804,10 +7849,12 @@ def release_warm_slot(
             )
         ambiguous_pending = _find_ambiguous_pending_retries(
             matched_slots,
+            backend=clean_backend,
             lease_id=clean_lease_id,
             owner=clean_owner,
             force=clean_force,
             cool_after=clean_cool_after,
+            allow_stop=clean_allow_stop,
         )
         if ambiguous_pending:
             matching_ids = sorted(s.slot_id for s in ambiguous_pending)
@@ -7847,6 +7894,11 @@ def release_warm_slot(
             owner=clean_owner,
             force=clean_force,
             cool_after=clean_cool_after,
+            allow_keep_warm_multi_pending=(
+                clean_cool_after
+                and clean_backend is BackendKind.MAC_NATIVE
+                and not clean_allow_stop
+            ),
         )
 
         if existing is None or (

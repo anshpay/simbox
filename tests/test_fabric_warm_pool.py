@@ -17390,7 +17390,6 @@ class TestWarmPoolRound27Regressions:
         paths = SimboxPaths(home=tmp_path / "home")
         udid_a = "F1111111-AAAA-4BBB-8CCC-111111111111"
         udid_b = "22222222-AAAA-4BBB-8CCC-222222222222"
-        udid_u = "33333333-AAAA-4BBB-8CCC-333333333333"
         backend = BackendKind.MAC_NATIVE
         primary_row = WarmPoolSlot(
             slot_id=canonical_slot_id(backend, "phone"),
@@ -17411,6 +17410,7 @@ class TestWarmPoolRound27Regressions:
             last_released_lease_id="wpl-r53-a",
             last_released_owner="alice",
             last_released_uuid=udid_a,
+            last_error="previous cooldown error",
             updated_at=utc_now_iso(),
         )
         sibling_b = WarmPoolSlot(
@@ -17425,9 +17425,10 @@ class TestWarmPoolRound27Regressions:
             last_released_uuid=udid_b,
             updated_at=utc_now_iso(),
         )
+        # Sole UUID matches udid_a on LINUX_X86SIM so only identity_unresolved prevents retirement.
         unresolved_a = WarmPoolSlot(
-            slot_id=canonical_slot_id(BackendKind.LINUX_X86SIM, udid_u),
-            device_name=udid_u,
+            slot_id=canonical_slot_id(BackendKind.LINUX_X86SIM, udid_a),
+            device_name=udid_a,
             backend=BackendKind.LINUX_X86SIM,
             state="warm",
             aliases=(udid_a,),
@@ -17466,7 +17467,7 @@ class TestWarmPoolRound27Regressions:
         snap = get_warm_pool_status(paths)
         row_a = snap.get_slot(backend, udid_a)
         row_b = snap.get_slot(backend, udid_b)
-        row_u = snap.get_slot(BackendKind.LINUX_X86SIM, udid_u)
+        row_u = snap.get_slot(BackendKind.LINUX_X86SIM, udid_a)
         assert row_a is not None and row_b is not None and row_u is not None
         # Other UUID and unresolved sibling are NEVER modified.
         assert row_b.cooling_pending is True
@@ -17474,8 +17475,14 @@ class TestWarmPoolRound27Regressions:
         if fail_stop:
             assert row_a.cooling_pending is (sibling_mode == "pending")
             assert row_a.late_cool_eligible is (sibling_mode == "late_eligible")
+            assert row_a.last_error == "previous cooldown error"
         else:
             assert row_a.cooling_pending is False and row_a.late_cool_eligible is False
+            # CR R54 #2: Clear stale error on pending retirement, keep error on late-only rows.
+            if sibling_mode == "pending":
+                assert row_a.last_error is None
+            else:
+                assert row_a.last_error == "previous cooldown error"
 
         # Restart A and retry the original lease ID: retired sibling must NOT stop A again.
         drv.fail_cool = False
@@ -17708,3 +17715,276 @@ class TestWarmPoolRound27Regressions:
         assert res.data["cool_completed"] is backend_stop_ok
         assert res.data["cool_failed"] is (not backend_stop_ok)
         assert ("cool_pool_device()" in res.detail) is (not backend_stop_ok)
+
+    @pytest.mark.parametrize(
+        "freeze_mode",
+        [
+            "no_uuid",
+            "echo_device_name",
+            "echo_record_device",
+            "conflict",
+            "replaced_uuid_b",
+            "confirmed_uuid_a",
+        ],
+    )
+    def test_round54_x86sim_name_freeze_retires_sibling_only_for_confirmed_uuid(
+        self, tmp_path: Path, freeze_mode: str
+    ) -> None:
+        """CR R54 #1: An x86sim display-name freeze retires sibling cooldowns ONLY when the
+        backend freeze result explicitly confirms a single UUID via udid/uuid/device_uuid;
+        echoed device names, conflicting UUIDs, or unconfirmed freezes leave A retryable."""
+        paths = SimboxPaths(home=tmp_path / "home")
+        udid_a = "F1111111-AAAA-4BBB-8CCC-111111111111"
+        udid_b = "22222222-AAAA-4BBB-8CCC-222222222222"
+
+        class _X86FreezeDriver(_FakeDriver):
+            def __init__(self, mode: str) -> None:
+                super().__init__(
+                    BackendKind.LINUX_X86SIM,
+                    provenance=HardwareProvenance.LINUX_EMULATED,
+                    devices={"phone": {"name": "phone", "udid": udid_a, "state": "Running"}},
+                )
+                self._mode = mode
+
+            def freeze_device(self, device_name: str) -> DriverActionResult:
+                self.calls.append(("freeze_device", (device_name,), {}))
+                payload: dict[str, Any] = {"method": "cgroup-v2"}
+                if self._mode == "confirmed_uuid_a":
+                    payload["udid"] = udid_a
+                elif self._mode == "replaced_uuid_b":
+                    payload["udid"] = udid_b
+                elif self._mode == "echo_device_name":
+                    payload["device_name"] = udid_a
+                elif self._mode == "echo_record_device":
+                    payload["record"] = {"device": udid_a, "method": "cgroup-v2"}
+                elif self._mode == "conflict":
+                    payload["udid"] = udid_a
+                    payload["uuid"] = udid_b
+                return DriverActionResult(
+                    ok=True,
+                    backend=BackendKind.LINUX_X86SIM,
+                    node_id="local",
+                    action="freeze-device",
+                    device=device_name,
+                    detail=f"Frozen {device_name}",
+                    duration_ms=1.0,
+                    data=payload,
+                )
+
+        x86_row = WarmPoolSlot(
+            slot_id=canonical_slot_id(BackendKind.LINUX_X86SIM, "phone"),
+            device_name="phone",
+            backend=BackendKind.LINUX_X86SIM,
+            state="warm",
+            aliases=("phone", udid_a),
+            updated_at=utc_now_iso(),
+        )
+        mac_a = WarmPoolSlot(
+            slot_id=canonical_slot_id(BackendKind.MAC_NATIVE, udid_a),
+            device_name=udid_a,
+            backend=BackendKind.MAC_NATIVE,
+            state="warm",
+            aliases=(udid_a, "phone"),
+            cooling_pending=True,
+            last_released_lease_id="wpl-r54-a",
+            last_released_owner="alice",
+            last_released_uuid=udid_a,
+            last_error="previous stop failure",
+            updated_at=utc_now_iso(),
+        )
+        mac_b = WarmPoolSlot(
+            slot_id=canonical_slot_id(BackendKind.MAC_NATIVE, udid_b),
+            device_name=udid_b,
+            backend=BackendKind.MAC_NATIVE,
+            state="warm",
+            aliases=(udid_b,),
+            cooling_pending=True,
+            last_released_lease_id="wpl-r54-b",
+            last_released_owner="alice",
+            last_released_uuid=udid_b,
+            updated_at=utc_now_iso(),
+        )
+        state_path = warm_pool_state_path(paths)
+        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        state_path.write_text(
+            json.dumps(
+                WarmPoolSnapshot(slots=(x86_row, mac_a, mac_b), updated_at=utc_now_iso()).to_dict()
+            ),
+            encoding="utf-8",
+        )
+        state_path.chmod(0o600)
+
+        x86_drv = _X86FreezeDriver(freeze_mode)
+        cool_res = cool_pool_device(
+            paths, device_name="phone", backend=BackendKind.LINUX_X86SIM, driver=x86_drv
+        )
+        assert cool_res.ok is True
+
+        snap = get_warm_pool_status(paths)
+        a_after = snap.get_slot(BackendKind.MAC_NATIVE, udid_a)
+        b_after = snap.get_slot(BackendKind.MAC_NATIVE, udid_b)
+        assert a_after is not None and b_after is not None
+        if freeze_mode == "confirmed_uuid_a":
+            assert a_after.cooling_pending is False and a_after.last_error is None
+            assert b_after.cooling_pending is True
+        elif freeze_mode == "replaced_uuid_b":
+            assert a_after.cooling_pending is True
+            assert b_after.cooling_pending is False
+        else:
+            assert a_after.cooling_pending is True
+            assert b_after.cooling_pending is True
+
+    @pytest.mark.parametrize("reverse", [False, True])
+    def test_round54_unique_explicit_owner_precedes_ownerless_legacy_pending_row(
+        self, tmp_path: Path, reverse: bool
+    ) -> None:
+        """CR R54 #3: One explicitly owner-matched pending row alongside an ownerless legacy
+        pending row resolves cleanly to the owner's row without false ambiguity refusal."""
+        paths = SimboxPaths(home=tmp_path / "home")
+        udid_a = "F1111111-AAAA-4BBB-8CCC-111111111111"
+        udid_b = "22222222-AAAA-4BBB-8CCC-222222222222"
+        backend = BackendKind.MAC_NATIVE
+        owned_row = WarmPoolSlot(
+            slot_id=canonical_slot_id(backend, udid_a),
+            device_name=udid_a,
+            backend=backend,
+            state="warm",
+            aliases=(udid_a, "phone"),
+            cooling_pending=True,
+            last_released_lease_id="wpl-r54-owned",
+            last_released_owner="alice",
+            updated_at=utc_now_iso(),
+        )
+        legacy_row = WarmPoolSlot(
+            slot_id=canonical_slot_id(backend, udid_b),
+            device_name=udid_b,
+            backend=backend,
+            state="warm",
+            aliases=(udid_b, "phone"),
+            cooling_pending=True,
+            last_released_lease_id=None,
+            last_released_owner=None,
+            updated_at=utc_now_iso(),
+        )
+        rows = (legacy_row, owned_row) if reverse else (owned_row, legacy_row)
+        state_path = warm_pool_state_path(paths)
+        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        state_path.write_text(
+            json.dumps(WarmPoolSnapshot(slots=rows, updated_at=utc_now_iso()).to_dict()),
+            encoding="utf-8",
+        )
+        state_path.chmod(0o600)
+
+        drv = _FakeDriver(
+            backend,
+            provenance=HardwareProvenance.APPLE_HARDWARE,
+            devices={
+                udid_a: {"udid": udid_a, "name": "phone-a", "state": "Booted"},
+                udid_b: {"udid": udid_b, "name": "phone-b", "state": "Booted"},
+            },
+        )
+        res = release_warm_slot(
+            paths,
+            device_name="phone",
+            backend=backend,
+            driver=drv,
+            owner="alice",
+            cool_after=True,
+            allow_stop=True,
+        )
+        assert res.ok is True
+        assert [c[1][0] for c in drv.calls if c[0] == "stop_device"] == [udid_a]
+        snap_after = get_warm_pool_status(paths)
+        leg_after = snap_after.get_slot(backend, udid_b)
+        assert leg_after is not None and leg_after.cooling_pending is True
+
+    @pytest.mark.parametrize("reverse", [False, True])
+    @pytest.mark.parametrize("with_foreign", [False, True])
+    def test_round54_mac_native_keep_warm_no_stop_bypasses_pending_ambiguity_refusal(
+        self, tmp_path: Path, reverse: bool, with_foreign: bool
+    ) -> None:
+        """CR R54 additional comment: With two matching pending rows on mac-native (even alongside
+        a foreign active lease), ``allow_stop=False`` preserves the non-destructive ``keep_warm``
+        no-op, while ``allow_stop=True`` still refuses with ``identity_unresolved``."""
+        paths = SimboxPaths(home=tmp_path / "home")
+        udid_a = "F1111111-AAAA-4BBB-8CCC-111111111111"
+        udid_b = "22222222-AAAA-4BBB-8CCC-222222222222"
+        udid_c = "33333333-AAAA-4BBB-8CCC-333333333333"
+        backend = BackendKind.MAC_NATIVE
+        pairs = (
+            ((udid_b, "wpl-r54-kw-b"), (udid_a, "wpl-r54-kw-a"))
+            if reverse
+            else ((udid_a, "wpl-r54-kw-a"), (udid_b, "wpl-r54-kw-b"))
+        )
+        rows = [
+            WarmPoolSlot(
+                slot_id=canonical_slot_id(backend, uid),
+                device_name=uid,
+                backend=backend,
+                state="warm",
+                aliases=(uid, "phone"),
+                cooling_pending=True,
+                last_released_lease_id=lid,
+                last_released_owner="alice",
+                updated_at=utc_now_iso(),
+            )
+            for uid, lid in pairs
+        ]
+        if with_foreign:
+            rows.insert(
+                0,
+                WarmPoolSlot(
+                    slot_id=canonical_slot_id(backend, udid_c),
+                    device_name=udid_c,
+                    backend=backend,
+                    state="leased",
+                    lease_owner="bob",
+                    lease_id="wpl-r54-kw-bob",
+                    lease_expires_at=(datetime.now(UTC) + timedelta(hours=1)).isoformat(),
+                    aliases=(udid_c, "phone"),
+                    updated_at=utc_now_iso(),
+                ),
+            )
+        state_path = warm_pool_state_path(paths)
+        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        state_path.write_text(
+            json.dumps(WarmPoolSnapshot(slots=tuple(rows), updated_at=utc_now_iso()).to_dict()),
+            encoding="utf-8",
+        )
+        state_path.chmod(0o600)
+        before_bytes = state_path.read_bytes()
+
+        drv = _FakeDriver(
+            backend,
+            provenance=HardwareProvenance.APPLE_HARDWARE,
+            devices={
+                udid_a: {"udid": udid_a, "name": "phone-a", "state": "Booted"},
+                udid_b: {"udid": udid_b, "name": "phone-b", "state": "Booted"},
+                udid_c: {"udid": udid_c, "name": "phone", "state": "Booted"},
+            },
+        )
+        keep_res = release_warm_slot(
+            paths,
+            device_name="phone",
+            backend=backend,
+            driver=drv,
+            owner="alice",
+            cool_after=True,
+            allow_stop=False,
+        )
+        assert keep_res.ok is True and keep_res.transition == "noop"
+        assert [c[1][0] for c in drv.calls if c[0] == "stop_device"] == []
+        assert state_path.read_bytes() == before_bytes
+
+        stop_res = release_warm_slot(
+            paths,
+            device_name="phone",
+            backend=backend,
+            driver=drv,
+            owner="alice",
+            cool_after=True,
+            allow_stop=True,
+        )
+        assert stop_res.ok is False and stop_res.transition == "identity_unresolved"
+        assert [c[1][0] for c in drv.calls if c[0] == "stop_device"] == []
+        assert state_path.read_bytes() == before_bytes
