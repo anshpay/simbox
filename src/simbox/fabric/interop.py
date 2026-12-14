@@ -695,8 +695,35 @@ def _assert_canonical_lease_file_not_foreign_locked(
     )
 
 
+@dataclass(frozen=True)
+class _HeldCoolingBarrierInfo:
+    """Observed metadata for an actively held in-flight cooling barrier."""
+
+    op_id: str
+    lease_id: str | None
+    barrier_token: str | None = None
+    ino_key: tuple[int, int] | None = None
+    created_ns: int | None = None
+    created_mono_ns: int | None = None
+
+
+@dataclass(frozen=True)
+class _PendingBarrierOverride:
+    """Retryable forced barrier override state bound to one exact held barrier."""
+
+    canon_key: str
+    lease_id: str
+    op_id: str | None
+    barrier_token: str | None
+    ino_key: tuple[int, int] | None
+    recorded_at_ns: int
+    recorded_mono_ns: int | None = None
+
+
 _ACTIVE_COOL_BARRIERS_LOCK = threading.Lock()
-_ACTIVE_COOL_BARRIERS: dict[tuple[int, int], tuple[str, str]] = {}
+_ACTIVE_COOL_BARRIERS: dict[tuple[int, int], tuple[str, str, str, int, int]] = {}
+_PENDING_BARRIER_OVERRIDES_LOCK = threading.Lock()
+_PENDING_BARRIER_OVERRIDES: dict[tuple[str, str], _PendingBarrierOverride] = {}
 
 
 def _cooling_barrier_path(leases_dir: Path, canonical_key: str) -> Path:
@@ -717,7 +744,166 @@ def _cooling_barrier_broken_path(leases_dir: Path, lease_id: str) -> Path:
     return leases_dir / f".cool-barrier-broken-{digest}"
 
 
-def _is_barrier_force_broken(leases_dir: Path, lease_id: str) -> bool:
+def _pending_barrier_override_dir_key(leases_dir: Path) -> str:
+    try:
+        st = os.stat(leases_dir)
+        return f"{st.st_dev}:{st.st_ino}"
+    except OSError:
+        return str(leases_dir.resolve())
+
+
+def _pending_barrier_override_path(leases_dir: Path, lease_id: str) -> Path:
+    """Return the non-``.json`` retry-intent path bound to one retired ``lease_id``."""
+    digest = hashlib.sha256(lease_id.encode("utf-8")).hexdigest()[:24]
+    return leases_dir / f".cool-barrier-retry-{digest}"
+
+
+def _record_pending_barrier_override_locked(
+    leases_dir: Path,
+    pending: _PendingBarrierOverride,
+) -> None:
+    """Record a failed forced barrier override in memory and best-effort on disk for retry."""
+    dir_key = _pending_barrier_override_dir_key(leases_dir)
+    with _PENDING_BARRIER_OVERRIDES_LOCK:
+        _PENDING_BARRIER_OVERRIDES[(dir_key, pending.lease_id)] = pending
+    payload: dict[str, Any] = {
+        "canon_key": pending.canon_key,
+        "lease_id": pending.lease_id,
+        "op_id": pending.op_id,
+        "barrier_token": pending.barrier_token,
+        "ino_key": list(pending.ino_key) if pending.ino_key is not None else None,
+        "recorded_at_ns": pending.recorded_at_ns,
+    }
+    with contextlib.suppress(OSError, SimboxError):
+        atomic_write_json(
+            _pending_barrier_override_path(leases_dir, pending.lease_id),
+            payload,
+            mode=0o600,
+        )
+
+
+def _load_pending_barrier_override_locked(
+    leases_dir: Path,
+    lease_id: str,
+) -> _PendingBarrierOverride | None:
+    """Load a retryable failed forced barrier override for ``lease_id`` if one exists."""
+    dir_key = _pending_barrier_override_dir_key(leases_dir)
+    with _PENDING_BARRIER_OVERRIDES_LOCK:
+        mem = _PENDING_BARRIER_OVERRIDES.get((dir_key, lease_id))
+    if mem is not None:
+        return mem
+    retry_path = _pending_barrier_override_path(leases_dir, lease_id)
+    try:
+        raw = read_bounded_regular_bytes(retry_path, 4096)
+    except (FileNotFoundError, OSError, SimboxError):
+        return None
+    try:
+        parsed = strict_json_loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, OverflowError, RecursionError):
+        return None
+    if not isinstance(parsed, Mapping):
+        return None
+    canon_key = parsed.get("canon_key")
+    stored_lid = parsed.get("lease_id")
+    raw_op = parsed.get("op_id")
+    raw_tok = parsed.get("barrier_token")
+    raw_ino = parsed.get("ino_key")
+    raw_rec_ns = parsed.get("recorded_at_ns")
+    if (
+        not isinstance(canon_key, str)
+        or not canon_key
+        or stored_lid != lease_id
+        or not isinstance(raw_rec_ns, int)
+        or isinstance(raw_rec_ns, bool)
+    ):
+        return None
+    ino_key: tuple[int, int] | None = None
+    if (
+        isinstance(raw_ino, list)
+        and len(raw_ino) == 2
+        and all(isinstance(v, int) and not isinstance(v, bool) for v in raw_ino)
+    ):
+        ino_key = (raw_ino[0], raw_ino[1])
+    return _PendingBarrierOverride(
+        canon_key=canon_key,
+        lease_id=lease_id,
+        op_id=raw_op if isinstance(raw_op, str) else None,
+        barrier_token=raw_tok if isinstance(raw_tok, str) and raw_tok else None,
+        ino_key=ino_key,
+        recorded_at_ns=raw_rec_ns,
+        recorded_mono_ns=None,
+    )
+
+
+def _clear_pending_barrier_override(
+    leases_dir: Path,
+    lease_id: str,
+    *,
+    only_token: str | None = None,
+) -> None:
+    """Clear in-memory and on-disk pending override retry state for ``lease_id``."""
+    if not lease_id:
+        return
+    dir_key = _pending_barrier_override_dir_key(leases_dir)
+    should_unlink = True
+    with _PENDING_BARRIER_OVERRIDES_LOCK:
+        existing = _PENDING_BARRIER_OVERRIDES.get((dir_key, lease_id))
+        if existing is not None:
+            if only_token is None or existing.barrier_token in (None, only_token):
+                _PENDING_BARRIER_OVERRIDES.pop((dir_key, lease_id), None)
+            else:
+                should_unlink = False
+    if not should_unlink:
+        return
+    retry_path = _pending_barrier_override_path(leases_dir, lease_id)
+    if only_token is not None:
+        try:
+            raw = read_bounded_regular_bytes(retry_path, 4096)
+            parsed = strict_json_loads(raw.decode("utf-8"))
+            if isinstance(parsed, Mapping):
+                stored_tok = parsed.get("barrier_token")
+                if isinstance(stored_tok, str) and stored_tok and stored_tok != only_token:
+                    return
+        except (FileNotFoundError, OSError, SimboxError, UnicodeDecodeError, ValueError):
+            pass
+    with contextlib.suppress(OSError):
+        retry_path.unlink(missing_ok=True)
+
+
+def _pending_override_matches_barrier(
+    pending: _PendingBarrierOverride,
+    cur: _HeldCoolingBarrierInfo,
+) -> bool:
+    """Return True only when ``cur`` is the exact same barrier instance recorded in ``pending``."""
+    if cur.lease_id != pending.lease_id:
+        return False
+    if pending.barrier_token is not None:
+        return cur.barrier_token == pending.barrier_token and cur.op_id == pending.op_id
+    if pending.op_id is not None:
+        if cur.barrier_token is not None:
+            return False
+        if cur.op_id != pending.op_id:
+            return False
+        return not (
+            pending.ino_key is not None
+            and cur.ino_key is not None
+            and cur.ino_key != pending.ino_key
+        )
+    # Attempt 1 failed while reading barrier metadata; only match a barrier predating Attempt 1.
+    if (
+        pending.recorded_mono_ns is not None
+        and cur.created_mono_ns is not None
+        and cur.created_mono_ns > pending.recorded_mono_ns
+    ):
+        return False
+    if cur.created_ns is not None and cur.created_ns > pending.recorded_at_ns:
+        return False
+    return not (
+        pending.ino_key is not None and cur.ino_key is not None and cur.ino_key != pending.ino_key
+    )
+
+
+def _is_barrier_force_broken(leases_dir: Path, lease_id: str | None) -> bool:
     if not lease_id:
         return False
     marker = _cooling_barrier_broken_path(leases_dir, lease_id)
@@ -732,7 +918,12 @@ def _is_barrier_force_broken(leases_dir: Path, lease_id: str) -> bool:
 
 def _write_cooling_barrier_broken_locked(leases_dir: Path, lease_id: str) -> None:
     marker = _cooling_barrier_broken_path(leases_dir, lease_id)
-    base_flags = os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    base_flags = (
+        os.O_WRONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     created_new = False
     try:
         fd = os.open(marker, base_flags | os.O_CREAT | os.O_EXCL, 0o600)
@@ -771,6 +962,69 @@ def _write_cooling_barrier_broken_locked(leases_dir: Path, lease_id: str) -> Non
         ) from exc
 
 
+def _raise_barrier_override_failure(
+    clean_resource: str,
+    released_lease_ids: set[str],
+    failures: Sequence[str],
+    *,
+    indeterminate: bool,
+) -> None:
+    ids_desc = ", ".join(sorted(released_lease_ids))
+    retry_id = sorted(released_lease_ids)[0]
+    if indeterminate:
+        raise FabricError(
+            f"Released simlock lease(s) ({ids_desc}) for {clean_resource!r}, "
+            f"but cooling barrier override outcome is indeterminate: {'; '.join(failures)}",
+            hint=(
+                "Re-check barrier/lease state; once storage/metadata recovers, retry with "
+                f"'simbox interop simlock release {clean_resource} --lease-id {retry_id} --force' "
+                "or wait for the in-flight cooling stop to complete."
+            ),
+        )
+    raise FabricError(
+        f"Released simlock lease(s) ({ids_desc}) for {clean_resource!r}, "
+        f"but failed to override active cooling barrier: {'; '.join(failures)}",
+        hint=(
+            "Acquisition remains blocked until the in-flight cooling stop completes or you retry "
+            f"with 'simbox interop simlock release {clean_resource} --lease-id {retry_id} --force' "
+            "after storage/permissions recover."
+        ),
+    )
+
+
+def _apply_barrier_override_for_info_locked(
+    leases_dir: Path,
+    canon_key: str,
+    info: _HeldCoolingBarrierInfo,
+    *,
+    lease_id: str,
+) -> tuple[bool, bool, str | None]:
+    """Attempt to override one matched barrier and verify acquisition is unblocked.
+
+    Returns ``(overridden, indeterminate, failure_message)``.
+    """
+    try:
+        _write_cooling_barrier_broken_locked(leases_dir, lease_id)
+    except _TombstoneWriteError as exc:
+        if exc.rollback_confirmed:
+            return (False, False, f"{canon_key} ({lease_id}): {exc}")
+        return (
+            False,
+            True,
+            f"{canon_key} ({lease_id}): rollback durability unconfirmed ({exc})",
+        )
+    except OSError as exc:
+        return (False, False, f"{canon_key} ({lease_id}): {exc}")
+    try:
+        still_held = _is_cooling_barrier_held_locked(leases_dir, canon_key)
+    except FabricError as exc:
+        return (False, True, f"{canon_key} ({lease_id}): {exc}")
+    if still_held:
+        return (False, False, f"{canon_key} ({lease_id}): barrier still blocks acquisition")
+    _clear_pending_barrier_override(leases_dir, lease_id, only_token=info.barrier_token)
+    return (True, False, None)
+
+
 def _mark_cooling_barrier_force_broken_locked(
     leases_dir: Path,
     clean_resource: str,
@@ -781,8 +1035,9 @@ def _mark_cooling_barrier_force_broken_locked(
 
     Returns ``True`` when a matching cooling barrier was overridden and confirmed no longer
     blocking, or ``False`` when no matching barrier was held. Raises :class:`FabricError`
-    (explicitly noting the lease was released while barrier override failed) if writing the
-    override marker fails or if the barrier still blocks acquisition afterward.
+    (explicitly noting the lease was released while barrier override failed or is indeterminate)
+    if inspecting the barrier fails, its identity metadata is unreadable, writing the override
+    marker fails, or the barrier still blocks acquisition afterward.
     """
     if not released_lease_ids:
         return False
@@ -802,57 +1057,156 @@ def _mark_cooling_barrier_force_broken_locked(
         except FabricError as exc:
             indeterminate = True
             failures.append(f"{canon_key}: {exc}")
+            rec_ns = time.time_ns()
+            rec_mono = time.monotonic_ns()
+            for lid in sorted(released_lease_ids):
+                _record_pending_barrier_override_locked(
+                    leases_dir,
+                    _PendingBarrierOverride(
+                        canon_key=canon_key,
+                        lease_id=lid,
+                        op_id=None,
+                        barrier_token=None,
+                        ino_key=None,
+                        recorded_at_ns=rec_ns,
+                        recorded_mono_ns=rec_mono,
+                    ),
+                )
             continue
         if info is None:
             continue
-        _op_id, barrier_lease_id = info
-        if barrier_lease_id and barrier_lease_id in released_lease_ids:
-            try:
-                _write_cooling_barrier_broken_locked(leases_dir, barrier_lease_id)
-            except _TombstoneWriteError as exc:
-                if exc.rollback_confirmed:
-                    failures.append(f"{canon_key} ({barrier_lease_id}): {exc}")
-                else:
-                    indeterminate = True
-                    failures.append(
-                        f"{canon_key} ({barrier_lease_id}): rollback durability unconfirmed ({exc})"
-                    )
-                continue
-            except OSError as exc:
-                failures.append(f"{canon_key} ({barrier_lease_id}): {exc}")
-                continue
-            try:
-                still_held = _is_cooling_barrier_held_locked(leases_dir, canon_key)
-            except FabricError as exc:
-                indeterminate = True
-                failures.append(f"{canon_key} ({barrier_lease_id}): {exc}")
-                continue
-            if still_held:
-                failures.append(
-                    f"{canon_key} ({barrier_lease_id}): barrier still blocks acquisition"
-                )
-            else:
-                overridden = True
-    if failures:
-        ids_desc = ", ".join(sorted(released_lease_ids))
-        if indeterminate:
-            raise FabricError(
-                f"Released simlock lease(s) ({ids_desc}) for {clean_resource!r}, "
-                f"but cooling barrier override outcome is indeterminate: {'; '.join(failures)}",
-                hint=(
-                    "Re-check barrier/lease state and wait for the in-flight cooling stop to "
-                    "complete before retrying acquisition."
-                ),
+        if info.lease_id is None:
+            indeterminate = True
+            failures.append(
+                f"{canon_key}: held cooling barrier metadata is unreadable or missing lease_id"
             )
-        raise FabricError(
-            f"Released simlock lease(s) ({ids_desc}) for {clean_resource!r}, "
-            f"but failed to override active cooling barrier: {'; '.join(failures)}",
-            hint=(
-                "Acquisition remains blocked until the in-flight cooling stop completes or "
-                "storage/permissions recover."
-            ),
+            rec_ns = time.time_ns()
+            rec_mono = time.monotonic_ns()
+            for lid in sorted(released_lease_ids):
+                _record_pending_barrier_override_locked(
+                    leases_dir,
+                    _PendingBarrierOverride(
+                        canon_key=canon_key,
+                        lease_id=lid,
+                        op_id=None,
+                        barrier_token=None,
+                        ino_key=info.ino_key,
+                        recorded_at_ns=rec_ns,
+                        recorded_mono_ns=rec_mono,
+                    ),
+                )
+            continue
+        if info.lease_id in released_lease_ids:
+            did_override, is_indet, fail_msg = _apply_barrier_override_for_info_locked(
+                leases_dir,
+                canon_key,
+                info,
+                lease_id=info.lease_id,
+            )
+            if did_override:
+                overridden = True
+            else:
+                if is_indet:
+                    indeterminate = True
+                if fail_msg is not None:
+                    failures.append(fail_msg)
+                _record_pending_barrier_override_locked(
+                    leases_dir,
+                    _PendingBarrierOverride(
+                        canon_key=canon_key,
+                        lease_id=info.lease_id,
+                        op_id=info.op_id,
+                        barrier_token=info.barrier_token,
+                        ino_key=info.ino_key,
+                        recorded_at_ns=time.time_ns(),
+                        recorded_mono_ns=time.monotonic_ns(),
+                    ),
+                )
+    if failures:
+        _raise_barrier_override_failure(
+            clean_resource, released_lease_ids, failures, indeterminate=indeterminate
         )
     return overridden
+
+
+def _try_retry_forced_barrier_override_locked(
+    leases_dir: Path,
+    clean_resource: str,
+    clean_lease_id: str,
+    *,
+    clean_owner: str | None = None,
+) -> dict[str, Any] | None:
+    """Complete a previously failed forced barrier override for ``clean_lease_id`` if still held.
+
+    Matches strictly against the exact barrier instance recorded on the failed forced release so a
+    stale retry can never override a replacement cooling barrier.
+    """
+    pending = _load_pending_barrier_override_locked(leases_dir, clean_lease_id)
+    if pending is None:
+        return None
+    canon_key = canonical_simlock_resource_key(clean_resource)
+    # Match either the requested resource key or the recorded key if they alias the same inode.
+    probe_key = canon_key
+    if pending.canon_key != canon_key:
+        if _is_same_directory_entry_spelling(
+            _cooling_barrier_path(leases_dir, canon_key),
+            _cooling_barrier_path(leases_dir, pending.canon_key),
+        ):
+            probe_key = pending.canon_key
+        else:
+            return None
+    try:
+        info = _get_held_cooling_barrier_info_locked(leases_dir, probe_key)
+    except FabricError as exc:
+        _raise_barrier_override_failure(
+            clean_resource,
+            {clean_lease_id},
+            [f"{probe_key}: {exc}"],
+            indeterminate=True,
+        )
+    if info is None:
+        _clear_pending_barrier_override(
+            leases_dir, clean_lease_id, only_token=pending.barrier_token
+        )
+        return None
+    if info.lease_id is None:
+        _raise_barrier_override_failure(
+            clean_resource,
+            {clean_lease_id},
+            [f"{probe_key}: held cooling barrier metadata is unreadable or missing lease_id"],
+            indeterminate=True,
+        )
+    if not _pending_override_matches_barrier(pending, info):
+        _clear_pending_barrier_override(
+            leases_dir, clean_lease_id, only_token=pending.barrier_token
+        )
+        return None
+    did_override, is_indet, fail_msg = _apply_barrier_override_for_info_locked(
+        leases_dir,
+        probe_key,
+        info,
+        lease_id=clean_lease_id,
+    )
+    if not did_override:
+        _raise_barrier_override_failure(
+            clean_resource,
+            {clean_lease_id},
+            [fail_msg or f"{probe_key} ({clean_lease_id}): override failed"],
+            indeterminate=is_indet,
+        )
+    return {
+        "ok": True,
+        "released": True,
+        "resource": clean_resource,
+        "lease_id": clean_lease_id,
+        "owner": clean_owner or "",
+        "backend_mode": "builtin",
+        "cooling_barrier_overridden": True,
+        "detail": (
+            f"Completed forced cooling barrier override for retired simlock lease "
+            f"{clean_lease_id} on {clean_resource}."
+        ),
+    }
 
 
 class SimlockCoolingBarrier:
@@ -863,8 +1217,8 @@ class SimlockCoolingBarrier:
     on :meth:`release` or OS process termination (via kernel ``flock`` cleanup).
     """
 
-    def __init__(self, handles: Sequence[tuple[int, tuple[int, int], Path, str, str]]) -> None:
-        self._handles: list[tuple[int, tuple[int, int], Path, str, str]] = list(handles)
+    def __init__(self, handles: Sequence[tuple[int, tuple[int, int], Path, str, str, str]]) -> None:
+        self._handles: list[tuple[int, tuple[int, int], Path, str, str, str]] = list(handles)
         self._lock = threading.Lock()
 
     def release(self) -> None:
@@ -872,7 +1226,7 @@ class SimlockCoolingBarrier:
         with self._lock:
             handles = self._handles
             self._handles = []
-        for fd, ino_key, leases_dir, _op_id, lease_id in reversed(handles):
+        for fd, ino_key, leases_dir, _op_id, lease_id, barrier_token in reversed(handles):
             with contextlib.suppress(OSError):
                 fcntl.flock(fd, fcntl.LOCK_UN)
             with contextlib.suppress(OSError):
@@ -882,6 +1236,7 @@ class SimlockCoolingBarrier:
             if lease_id:
                 with contextlib.suppress(OSError):
                     _cooling_barrier_broken_path(leases_dir, lease_id).unlink(missing_ok=True)
+                _clear_pending_barrier_override(leases_dir, lease_id, only_token=barrier_token)
 
     def __enter__(self) -> SimlockCoolingBarrier:
         return self
@@ -892,11 +1247,14 @@ class SimlockCoolingBarrier:
 
 def _get_held_cooling_barrier_info_locked(
     leases_dir: Path, canonical_key: str
-) -> tuple[str, str] | None:
-    """Return ``(op_id, lease_id)`` if an unbroken cooling barrier is held, else ``None``.
+) -> _HeldCoolingBarrierInfo | None:
+    """Return held barrier metadata if an unbroken cooling barrier is held, else ``None``.
 
     Must be called while holding ``_simlock_dir_lock(leases_dir)``. Fails closed (raises
-    :class:`FabricError`) on unexpected I/O or non-regular lock file errors.
+    :class:`FabricError`) on unexpected I/O or non-regular lock file errors. When another process
+    holds the lock and its metadata cannot be read or lacks a valid ``lease_id``, returns a
+    :class:`_HeldCoolingBarrierInfo` with ``lease_id=None`` so force-override treats it as
+    indeterminate rather than skippable.
     """
     barrier_path = _cooling_barrier_path(leases_dir, canonical_key)
     try:
@@ -917,11 +1275,23 @@ def _get_held_cooling_barrier_info_locked(
     with _ACTIVE_COOL_BARRIERS_LOCK:
         mem_info = _ACTIVE_COOL_BARRIERS.get(ino_key)
     if mem_info is not None:
-        mem_op_id, mem_lease_id = mem_info
-        if _is_barrier_force_broken(leases_dir, mem_lease_id):
+        mem_op_id, mem_lease_id, mem_token, mem_created_ns, mem_created_mono_ns = mem_info
+        if mem_lease_id and _is_barrier_force_broken(leases_dir, mem_lease_id):
             return None
-        return (mem_op_id, mem_lease_id)
-    open_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        return _HeldCoolingBarrierInfo(
+            op_id=mem_op_id,
+            lease_id=mem_lease_id or None,
+            barrier_token=mem_token,
+            ino_key=ino_key,
+            created_ns=mem_created_ns,
+            created_mono_ns=mem_created_mono_ns,
+        )
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     try:
         fd = os.open(barrier_path, open_flags)
     except FileNotFoundError:
@@ -932,17 +1302,21 @@ def _get_held_cooling_barrier_info_locked(
             hint="Verify storage health/permissions and retry.",
         ) from exc
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        fd_st = os.fstat(fd)
+        if not stat.S_ISREG(fd_st.st_mode):
             raise FabricError(
                 f"Refusing non-regular cooling barrier file at {barrier_path}",
                 hint="Remove the unexpected non-regular entry in the simlock leases directory.",
             )
+        fd_ino_key = (fd_st.st_dev, fd_st.st_ino)
         try:
             fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except OSError as exc:
             if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
                 op_id = ""
-                lease_id = ""
+                lease_id: str | None = None
+                barrier_token: str | None = None
+                created_ns: int | None = None
                 try:
                     chunks: list[bytes] = []
                     remaining = 4096
@@ -957,15 +1331,27 @@ def _get_held_cooling_barrier_info_locked(
                     if isinstance(parsed, Mapping):
                         raw_op = parsed.get("op_id")
                         raw_lid = parsed.get("lease_id")
+                        raw_tok = parsed.get("barrier_token")
+                        raw_cns = parsed.get("created_ns")
                         if isinstance(raw_op, str):
                             op_id = raw_op
-                        if isinstance(raw_lid, str):
+                        if isinstance(raw_lid, str) and raw_lid:
                             lease_id = raw_lid
+                        if isinstance(raw_tok, str) and raw_tok:
+                            barrier_token = raw_tok
+                        if isinstance(raw_cns, int) and not isinstance(raw_cns, bool):
+                            created_ns = raw_cns
                 except (OSError, UnicodeDecodeError, ValueError, OverflowError, RecursionError):
-                    pass
-                if _is_barrier_force_broken(leases_dir, lease_id):
+                    lease_id = None
+                if lease_id is not None and _is_barrier_force_broken(leases_dir, lease_id):
                     return None
-                return (op_id, lease_id)
+                return _HeldCoolingBarrierInfo(
+                    op_id=op_id,
+                    lease_id=lease_id,
+                    barrier_token=barrier_token,
+                    ino_key=fd_ino_key,
+                    created_ns=created_ns,
+                )
             raise FabricError(
                 f"Failed to probe cooling barrier for {canonical_key!r}: {exc}",
                 hint="Verify filesystem flock support/permissions and retry.",
@@ -1085,9 +1471,15 @@ def acquire_simlock_cooling_barrier(
         return SimlockCoolingBarrier(())
 
     leases_dir = _simlock_leases_dir(paths)
-    acquired: list[tuple[int, tuple[int, int], Path, str, str]] = []
+    acquired: list[tuple[int, tuple[int, int], Path, str, str, str]] = []
     acquired_inos: set[tuple[int, int]] = set()
-    open_flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    open_flags = (
+        os.O_RDWR
+        | os.O_CREAT
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     try:
         with _simlock_dir_lock(leases_dir, timeout_seconds=clean_timeout):
             if expected_owner is not None:
@@ -1099,6 +1491,9 @@ def acquire_simlock_cooling_barrier(
                 )
             for _orig_res, key in canon_entries:
                 lid = canon_lease_ids.get(key, "")
+                barrier_token = secrets.token_hex(12)
+                created_ns = time.time_ns()
+                created_mono_ns = time.monotonic_ns()
                 barrier_path = _cooling_barrier_path(leases_dir, key)
                 try:
                     fd = os.open(barrier_path, open_flags, 0o600)
@@ -1136,7 +1531,14 @@ def acquire_simlock_cooling_barrier(
                             f"Failed to lock cooling barrier for {key!r}: {exc}",
                             hint="Verify filesystem flock support/permissions and retry.",
                         ) from exc
-                    payload = json.dumps({"op_id": clean_op_id, "lease_id": lid}).encode("utf-8")
+                    payload = json.dumps(
+                        {
+                            "op_id": clean_op_id,
+                            "lease_id": lid,
+                            "barrier_token": barrier_token,
+                            "created_ns": created_ns,
+                        }
+                    ).encode("utf-8")
                     os.ftruncate(fd, 0)
                     os.lseek(fd, 0, os.SEEK_SET)
                     written = 0
@@ -1145,14 +1547,21 @@ def acquire_simlock_cooling_barrier(
                     if lid:
                         with contextlib.suppress(OSError):
                             _cooling_barrier_broken_path(leases_dir, lid).unlink(missing_ok=True)
+                        _clear_pending_barrier_override(leases_dir, lid)
                 except BaseException:
                     with contextlib.suppress(OSError):
                         os.close(fd)
                     raise
                 with _ACTIVE_COOL_BARRIERS_LOCK:
-                    _ACTIVE_COOL_BARRIERS[ino_key] = (clean_op_id, lid)
+                    _ACTIVE_COOL_BARRIERS[ino_key] = (
+                        clean_op_id,
+                        lid,
+                        barrier_token,
+                        created_ns,
+                        created_mono_ns,
+                    )
                 acquired_inos.add(ino_key)
-                acquired.append((fd, ino_key, leases_dir, clean_op_id, lid))
+                acquired.append((fd, ino_key, leases_dir, clean_op_id, lid, barrier_token))
     except BaseException:
         SimlockCoolingBarrier(acquired).release()
         raise
@@ -1191,7 +1600,7 @@ def find_held_simlock_cooling_barriers(
         for orig, key in pairs:
             info = _get_held_cooling_barrier_info_locked(leases_dir, key)
             if info is not None:
-                held[orig] = info[0]
+                held[orig] = info.op_id
     return held
 
 
@@ -1255,7 +1664,12 @@ def _write_released_tombstone_locked(
     :class:`_TombstoneWriteError` indicating whether rollback durability was confirmed.
     """
     tomb = _released_tombstone_path(leases_dir, lease_id)
-    base_flags = os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    base_flags = (
+        os.O_WRONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+    )
     created_new = False
     try:
         tomb_fd = os.open(tomb, base_flags | os.O_CREAT | os.O_EXCL, 0o600)
@@ -2415,6 +2829,7 @@ def acquire_simlock_lease(
                     ),
                 )
 
+        prior_active_lease: SimlockLease | None = None
         if active_matches:
             # CodeRabbit R28 #3: Refuse reentrant renewal when matching files carry distinct
             # active lease IDs (even with matching owner string!) without mutating any record.
@@ -2430,8 +2845,9 @@ def acquire_simlock_lease(
                         "--lease-id <lease_id>' or pass '--force'."
                     ),
                 )
-            # Matches are ordered canonical-first; all active matches share this single lease_id.
-            existing = active_matches[0][1]
+            # Matches are ordered canonical-first; if only legacy copies exist, pick the latest
+            # active expiry so renewal rollback preserves the exact prior authoritative deadline.
+            existing = _select_authoritative_prior_lease(lease_file, active_matches)
             if clean_expected_lease_id is not None and existing.lease_id != clean_expected_lease_id:
                 raise FabricError(
                     f"Cannot renew simlock lease {clean_expected_lease_id!r} for "
@@ -2439,6 +2855,7 @@ def acquire_simlock_lease(
                     "is no longer held",
                     hint="Acquire a fresh lease instead of renewing a superseded lease ID.",
                 )
+            prior_active_lease = existing
             lease_id = existing.lease_id
             if process_scoped is None and clean_owner_pid is None:
                 effective_process_scoped = existing.process_scoped
@@ -2521,20 +2938,83 @@ def acquire_simlock_lease(
             published_lease_id=lease.lease_id,
             tombstoned_ids=tombstoned_builtin_ids,
         )
-        # CodeRabbit R39 #2: Re-check expiry AFTER write and cleanup while still holding the
-        # registry lock (matching the external path) so a lease that expired during publication
-        # is never returned as active.
+        # CodeRabbit R39 #2 & R40 #4: Re-check expiry AFTER write and cleanup while still holding
+        # the registry lock so an expired fresh grant is rejected and an expired renewal restores
+        # the prior authoritative lease if it is still active (or reports indeterminate renewal).
         if datetime.now(UTC) >= grant_exp:
-            if not _any_other_lease_file_has_id(leases_dir, lease.lease_id, exclude=lease_file):
-                with contextlib.suppress(OSError):
-                    lease_file.unlink(missing_ok=True)
-                with contextlib.suppress(OSError):
-                    fsync_dir(leases_dir)
-            raise FabricError(
-                "Built-in simlock lease expired before publication completed",
-                hint="Increase --ttl or retry lease acquisition.",
+            _handle_expired_builtin_publish_locked(
+                leases_dir,
+                lease_file,
+                clean_resource,
+                lease=lease,
+                prior_active_lease=prior_active_lease,
             )
         return lease
+
+
+def _select_authoritative_prior_lease(
+    lease_file: Path,
+    active_matches: Sequence[tuple[Path, SimlockLease]],
+) -> SimlockLease:
+    """Return the authoritative active record from canonical or legacy-only ``active_matches``."""
+    for match_path, match_lease in active_matches:
+        if match_path == lease_file:
+            return match_lease
+    best_lease = active_matches[0][1]
+    best_exp = _parse_iso_utc(best_lease.expires_at)
+    for _match_path, candidate in active_matches[1:]:
+        cand_exp = _parse_iso_utc(candidate.expires_at)
+        if cand_exp is not None and (best_exp is None or cand_exp > best_exp):
+            best_lease = candidate
+            best_exp = cand_exp
+    return best_lease
+
+
+def _handle_expired_builtin_publish_locked(
+    leases_dir: Path,
+    lease_file: Path,
+    clean_resource: str,
+    *,
+    lease: SimlockLease,
+    prior_active_lease: SimlockLease | None,
+) -> None:
+    """Clean up an expired fresh grant or restore a still-active prior lease on failed renewal."""
+    post_now = datetime.now(UTC)
+    if prior_active_lease is not None:
+        prior_exp = _parse_iso_utc(prior_active_lease.expires_at)
+        prior_pid_dead = prior_active_lease.process_scoped and _is_local_pid_dead(
+            prior_active_lease.pid, prior_active_lease.hostname
+        )
+        if prior_exp is not None and post_now < prior_exp and not prior_pid_dead:
+            try:
+                atomic_write_json(lease_file, prior_active_lease.to_dict(), mode=0o600)
+                _fsync_dir_strict(leases_dir)
+            except (OSError, SimboxError) as rb_exc:
+                raise FabricError(
+                    f"Indeterminate built-in simlock lease renewal for {clean_resource!r}: "
+                    "renewal expired before publication completed and restoring prior active "
+                    f"lease {prior_active_lease.lease_id!r} could not be confirmed ({rb_exc})",
+                    hint=(
+                        "Inspect lease status with 'simbox interop simlock list' and re-acquire "
+                        "or release as needed."
+                    ),
+                ) from rb_exc
+            if datetime.now(UTC) < prior_exp:
+                raise FabricError(
+                    f"Built-in simlock lease renewal for {clean_resource!r} expired before "
+                    f"publication completed (prior active lease {prior_active_lease.lease_id!r} "
+                    f"preserved until {prior_active_lease.expires_at})",
+                    hint="Increase --ttl or retry lease renewal.",
+                )
+    if not _any_other_lease_file_has_id(leases_dir, lease.lease_id, exclude=lease_file):
+        with contextlib.suppress(OSError):
+            lease_file.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            fsync_dir(leases_dir)
+    raise FabricError(
+        "Built-in simlock lease expired before publication completed",
+        hint="Increase --ttl or retry lease acquisition.",
+    )
 
 
 def _build_local_release_result(
@@ -2586,11 +3066,20 @@ def _try_verified_builtin_release_fallback_locked(
     surviving legacy copy of that exact ID is discarded once reads recover, and leaves all
     unreadable files untouched.
     """
-    if clean_lease_id is None or clean_owner is None:
+    if clean_lease_id is None:
         return None
     canon_key = canonical_simlock_resource_key(clean_resource)
     canon_file = coord_leases_dir / f"{canon_key}.json"
     c_status, c_lease, _c_err = _read_lease_file_status(canon_file, now)
+    if c_status == "absent" and force:
+        return _try_retry_forced_barrier_override_locked(
+            coord_leases_dir,
+            clean_resource,
+            clean_lease_id,
+            clean_owner=clean_owner,
+        )
+    if clean_owner is None:
+        return None
     if not (
         c_status == "ok"
         and c_lease is not None
@@ -2737,6 +3226,15 @@ def release_simlock_lease(
                             parsed_matches[0][1],
                         )
                         local_mismatch = active_first
+                    if force and not any(ml.active for _mp, ml in parsed_matches):
+                        retry_result = _try_retry_forced_barrier_override_locked(
+                            coord_leases_dir,
+                            clean_resource,
+                            clean_lease_id,
+                            clean_owner=clean_owner,
+                        )
+                        if retry_result is not None:
+                            return retry_result
                 else:
                     # Enforce prefer_builtin external protection & owner check across ALL matched
                     # records BEFORE unlinking any file!

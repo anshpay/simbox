@@ -5712,6 +5712,99 @@ def test_simlock_round36_hardlink_retirement_strict_dirsync_and_release_order(
     finally:
         ov_b.release()
 
+    # (10a) CR R40 nitpick: Marker-write failure during VERIFIED FALLBACK release (unrelated `.json`
+    #       returning EIO during the scan) MUST also report lease retirement + barrier override
+    #       failure, keep the barrier blocking after reads recover, and allow retry after recovery!
+    fb_ov_uuid = "66666666-dddd-4bbb-8ccc-666666666666"
+    fb_ov_dir = paths_ov.home / "interop" / "leases"
+    fb_ov_unrel = fb_ov_dir / "zzzz-fallback-override-unrel.json"
+    fb_ov_g = acquire_simlock_lease(
+        paths_ov,
+        fb_ov_uuid,
+        owner="simbox-cool-fbov",
+        ttl_seconds=300,
+        reentrant=True,
+        process_scoped=True,
+        prefer_builtin=True,
+    )
+    fb_ov_b = interop_mod.acquire_simlock_cooling_barrier(
+        paths_ov,
+        (fb_ov_uuid,),
+        op_id="wpop-fbov",
+        lease_ids={fb_ov_uuid: fb_ov_g.lease_id},
+        expected_owner="simbox-cool-fbov",
+    )
+    fb_ov_unrel.write_text('{"lease_id":"lease-other"}', encoding="utf-8")
+    os.chmod(fb_ov_unrel, 0o600)
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                interop_mod,
+                "read_bounded_regular_bytes",
+                lambda p, m: (
+                    (_ for _ in ()).throw(OSError(errno.EIO, "fbov unrel eio"))
+                    if p == fb_ov_unrel
+                    else real_read_bytes(p, m)
+                ),
+            )
+            mp.setattr(
+                interop_mod,
+                "_write_cooling_barrier_broken_locked",
+                lambda d, lid: (_ for _ in ()).throw(OSError(errno.EIO, "fbov marker eio")),
+            )
+            with pytest.raises(
+                FabricError,
+                match=r"Released simlock lease.*failed to override active cooling barrier",
+            ):
+                release_simlock_lease(
+                    paths_ov,
+                    fb_ov_uuid,
+                    lease_id=fb_ov_g.lease_id,
+                    owner="simbox-cool-fbov",
+                    force=True,
+                    prefer_builtin=True,
+                )
+        # Restore reads: lease is retired, barrier STILL blocks acquisition!
+        fb_ov_unrel.unlink(missing_ok=True)
+        assert list_simlock_leases(paths_ov) == ()
+        assert interop_mod.is_simlock_cooling_barrier_held(paths_ov, fb_ov_uuid) is True
+        with pytest.raises(FabricError, match="in-flight cooling stop"):
+            acquire_simlock_lease(
+                paths_ov,
+                fb_ov_uuid,
+                owner="blocked-after-fbov",
+                ttl_seconds=60,
+                prefer_builtin=True,
+            )
+        # Retry while unrelated record still fails (fallback retry path) completes override!
+        fb_ov_unrel.write_text('{"lease_id":"lease-other"}', encoding="utf-8")
+        os.chmod(fb_ov_unrel, 0o600)
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                interop_mod,
+                "read_bounded_regular_bytes",
+                lambda p, m: (
+                    (_ for _ in ()).throw(OSError(errno.EIO, "fbov unrel eio"))
+                    if p == fb_ov_unrel
+                    else real_read_bytes(p, m)
+                ),
+            )
+            retried_fb = release_simlock_lease(
+                paths_ov,
+                fb_ov_uuid,
+                lease_id=fb_ov_g.lease_id,
+                owner="simbox-cool-fbov",
+                force=True,
+                prefer_builtin=True,
+            )
+        assert retried_fb["released"] is True
+        assert retried_fb.get("cooling_barrier_overridden") is True
+        fb_ov_unrel.unlink(missing_ok=True)
+        assert interop_mod.is_simlock_cooling_barrier_held(paths_ov, fb_ov_uuid) is False
+    finally:
+        fb_ov_unrel.unlink(missing_ok=True)
+        fb_ov_b.release()
+
     # (10b) Post-creation `os.fsync` EIO on the force-override marker MUST roll back the newly
     #       created marker so the barrier remains active (confirmed), AND persistent dir-sync EIO
     #       during rollback MUST report an indeterminate override outcome!
@@ -5861,3 +5954,324 @@ def test_simlock_round36_hardlink_retirement_strict_dirsync_and_release_order(
                 paths_ttl, ttl_res, owner="ttl-owner-slow", ttl_seconds=5, prefer_builtin=True
             )
     assert list_simlock_leases(paths_ttl) == ()
+
+
+def test_simlock_round40_nonblocking_override_retry_metadata_and_renewal_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify CR R40 fixes for FIFO markers, override retry, unreadable metadata, and renewal."""
+    import errno
+    import fcntl
+
+    import simbox.fabric.interop as interop_mod
+
+    # 1. CR R40 #1: Existing FIFO marker (with no reader) is rejected immediately via O_NONBLOCK
+    #    without hanging, while an existing regular marker file continues to work.
+    fifo_dir = tmp_path / "r40-fifo"
+    fifo_dir.mkdir(parents=True)
+    if hasattr(os, "mkfifo"):
+        marker = interop_mod._cooling_barrier_broken_path(fifo_dir, "lease-fifo-1")
+        os.mkfifo(marker)
+        child_script = (
+            "from pathlib import Path\n"
+            "import sys\n"
+            "from simbox.fabric import interop\n"
+            "try:\n"
+            "    interop._write_cooling_barrier_broken_locked(Path(sys.argv[1]), 'lease-fifo-1')\n"
+            "except OSError:\n"
+            "    sys.exit(0)\n"
+            "sys.exit(1)\n"
+        )
+        env = dict(os.environ, PYTHONPATH=str(Path(interop_mod.__file__).parents[2]))
+        proc = subprocess.run(
+            [sys.executable, "-c", child_script, str(fifo_dir)],
+            env=env,
+            timeout=3,
+            check=False,
+        )
+        assert proc.returncode == 0
+        assert marker.is_fifo()
+        marker.unlink()
+        marker.touch()
+        interop_mod._write_cooling_barrier_broken_locked(fifo_dir, "lease-fifo-1")
+        assert marker.is_file()
+        assert stat.S_IMODE(marker.stat().st_mode) == 0o600
+
+        tomb_fifo = interop_mod._released_tombstone_path(fifo_dir, "lease-fifo-tomb")
+        os.mkfifo(tomb_fifo)
+        with pytest.raises(OSError, match=r".+") as tomb_exc:
+            interop_mod._write_released_tombstone_locked(fifo_dir, "lease-fifo-tomb")
+        assert tomb_exc.value.errno in (errno.ENXIO, errno.EINVAL)
+        assert tomb_fifo.is_fifo()
+        tomb_fifo.unlink()
+
+    # 2. CR R40 #2: Retryable forced barrier override tied to retired lease ID + exact barrier
+    #    instance (works in-process and cross-process, leaves force=False and replacement barriers
+    #    untouched).
+    paths_retry = SimboxPaths(home=tmp_path / "r40-retry")
+    retry_res = "77777777-aaaa-4bbb-8ccc-777777777777"
+    g1 = acquire_simlock_lease(
+        paths_retry, retry_res, owner="alice", ttl_seconds=300, prefer_builtin=True
+    )
+    real_os_open = os.open
+
+    def _fail_broken_marker_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        if flags & os.O_CREAT and ".cool-barrier-broken-" in str(path):
+            raise OSError(errno.EIO, "marker create eio")
+        return real_os_open(path, flags, *args, **kwargs)
+
+    with interop_mod.acquire_simlock_cooling_barrier(
+        paths_retry,
+        (retry_res,),
+        op_id="op-r40-1",
+        lease_ids={retry_res: g1.lease_id},
+        expected_owner="alice",
+    ):
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "open", _fail_broken_marker_open)
+            with pytest.raises(FabricError, match="failed to override active cooling barrier"):
+                release_simlock_lease(
+                    paths_retry,
+                    retry_res,
+                    lease_id=g1.lease_id,
+                    owner="alice",
+                    force=True,
+                    prefer_builtin=True,
+                )
+        assert list_simlock_leases(paths_retry) == ()
+        assert interop_mod.is_simlock_cooling_barrier_held(paths_retry, retry_res) is True
+        # Non-force retry MUST NOT override the barrier.
+        non_force = release_simlock_lease(
+            paths_retry,
+            retry_res,
+            lease_id=g1.lease_id,
+            owner="alice",
+            force=False,
+            prefer_builtin=True,
+        )
+        assert non_force["released"] is False
+        assert interop_mod.is_simlock_cooling_barrier_held(paths_retry, retry_res) is True
+        # Clear in-memory cache to verify cross-process disk-backed retry matches exact barrier!
+        with interop_mod._PENDING_BARRIER_OVERRIDES_LOCK:
+            interop_mod._PENDING_BARRIER_OVERRIDES.clear()
+        retried = release_simlock_lease(
+            paths_retry,
+            retry_res,
+            lease_id=g1.lease_id,
+            owner="alice",
+            force=True,
+            prefer_builtin=True,
+        )
+        assert retried["released"] is True
+        assert retried.get("cooling_barrier_overridden") is True
+        assert interop_mod.is_simlock_cooling_barrier_held(paths_retry, retry_res) is False
+        after = acquire_simlock_lease(
+            paths_retry, retry_res, owner="bob", ttl_seconds=60, prefer_builtin=True
+        )
+        assert after.active is True and after.owner == "bob"
+        release_simlock_lease(
+            paths_retry, retry_res, lease_id=after.lease_id, owner="bob", prefer_builtin=True
+        )
+
+    # (2b) Replacement barrier (even reusing the same lease_id under a new op_id, or with a
+    #      leftover disk retry file from a crashed prior barrier) MUST NOT be overridden!
+    paths_rep = SimboxPaths(home=tmp_path / "r40-retry-replacement")
+    g2 = acquire_simlock_lease(
+        paths_rep, retry_res, owner="alice", ttl_seconds=300, prefer_builtin=True
+    )
+    with interop_mod.acquire_simlock_cooling_barrier(
+        paths_rep,
+        (retry_res,),
+        op_id="op-r40-old",
+        lease_ids={retry_res: g2.lease_id},
+        expected_owner="alice",
+    ):
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "open", _fail_broken_marker_open)
+            with pytest.raises(FabricError, match="failed to override active cooling barrier"):
+                release_simlock_lease(
+                    paths_rep,
+                    retry_res,
+                    lease_id=g2.lease_id,
+                    owner="alice",
+                    force=True,
+                    prefer_builtin=True,
+                )
+        retry_path = interop_mod._pending_barrier_override_path(
+            paths_rep.home / "interop" / "leases", g2.lease_id
+        )
+        saved_retry_bytes = retry_path.read_bytes()
+    with interop_mod.acquire_simlock_cooling_barrier(
+        paths_rep,
+        (retry_res,),
+        op_id="op-r40-new",
+        lease_ids={retry_res: g2.lease_id},
+    ):
+        # Even if a crashed prior barrier left its retry file behind on disk, token/op mismatch
+        # MUST refuse to lift the replacement barrier!
+        retry_path.write_bytes(saved_retry_bytes)
+        stale_res = release_simlock_lease(
+            paths_rep,
+            retry_res,
+            lease_id=g2.lease_id,
+            owner="alice",
+            force=True,
+            prefer_builtin=True,
+        )
+        assert stale_res["released"] is False
+        assert not stale_res.get("cooling_barrier_overridden")
+        assert interop_mod.is_simlock_cooling_barrier_held(paths_rep, retry_res) is True
+
+    # 3. CR R40 #3: Unreadable / missing held-barrier metadata reports indeterminate override while
+    #    readable nonmatching barrier metadata is left untouched without error.
+    for idx, payload_bytes in enumerate(
+        (b"not-json", b"{}", b'{"op_id":"op-foreign","lease_id":"lease-other"}')
+    ):
+        paths_meta = SimboxPaths(home=tmp_path / f"r40-meta-{idx}")
+        meta_guard = acquire_simlock_lease(
+            paths_meta, retry_res, owner="alice", ttl_seconds=300, prefer_builtin=True
+        )
+        b_path = interop_mod._cooling_barrier_path(
+            paths_meta.home / "interop" / "leases",
+            interop_mod.canonical_simlock_resource_key(retry_res),
+        )
+        b_path.write_bytes(payload_bytes)
+        with b_path.open("rb") as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                if b"lease-other" in payload_bytes:
+                    rel_ok = release_simlock_lease(
+                        paths_meta,
+                        retry_res,
+                        lease_id=meta_guard.lease_id,
+                        owner="alice",
+                        force=True,
+                        prefer_builtin=True,
+                    )
+                    assert rel_ok["released"] is True
+                    assert not rel_ok.get("cooling_barrier_overridden")
+                else:
+                    with pytest.raises(FabricError, match="indeterminate"):
+                        release_simlock_lease(
+                            paths_meta,
+                            retry_res,
+                            lease_id=meta_guard.lease_id,
+                            owner="alice",
+                            force=True,
+                            prefer_builtin=True,
+                        )
+                assert interop_mod.is_simlock_cooling_barrier_held(paths_meta, retry_res) is True
+                with pytest.raises(FabricError, match="in-flight cooling stop"):
+                    acquire_simlock_lease(
+                        paths_meta, retry_res, owner="bob", ttl_seconds=60, prefer_builtin=True
+                    )
+            finally:
+                fcntl.flock(stream, fcntl.LOCK_UN)
+
+    # 4. CR R40 #4: Preserve an active built-in lease (canonical OR legacy.json-only) when a
+    #    renewal expires before publication completes, reject expired renewals when the prior lease
+    #    also expired, and report indeterminate renewal when rollback cannot be confirmed.
+    clock = [datetime(2026, 6, 2, 12, 0, 0, tzinfo=UTC)]
+
+    class _ClockDatetime(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:
+            return clock[0] if tz is None else clock[0].astimezone(tz)
+
+    monkeypatch.setattr(interop_mod, "datetime", _ClockDatetime)
+    real_atomic = interop_mod.atomic_write_json
+
+    for legacy_only in (False, True):
+        for delay_sec in (1, 10, 610):
+            clock[0] = datetime(2026, 6, 2, 12, 0, 0, tzinfo=UTC)
+            paths_ren = SimboxPaths(home=tmp_path / f"r40-ren-{legacy_only}-{delay_sec}")
+            orig = acquire_simlock_lease(
+                paths_ren, retry_res, owner="alice", ttl_seconds=600, prefer_builtin=True
+            )
+            leases_dir = paths_ren.home / "interop" / "leases"
+            if legacy_only:
+                next(leases_dir.glob("*.json")).rename(leases_dir / "legacy.json")
+
+            def _publish_with_delay(
+                path: Path,
+                payload: Any,
+                *,
+                mode: int = 0o600,
+                _delay: int = delay_sec,
+            ) -> None:
+                real_atomic(path, payload, mode=mode)
+                if isinstance(payload, dict) and payload.get("ttl_seconds") == 5:
+                    clock[0] = clock[0] + timedelta(seconds=_delay)
+
+            with monkeypatch.context() as mp:
+                mp.setattr(interop_mod, "atomic_write_json", _publish_with_delay)
+                if delay_sec < 5:
+                    renewed = acquire_simlock_lease(
+                        paths_ren,
+                        retry_res,
+                        owner="alice",
+                        ttl_seconds=5,
+                        reentrant=True,
+                        expected_lease_id=orig.lease_id,
+                        prefer_builtin=True,
+                    )
+                    assert renewed.lease_id == orig.lease_id and renewed.ttl_seconds == 5
+                    continue
+                with pytest.raises(FabricError, match="expired before publication completed"):
+                    acquire_simlock_lease(
+                        paths_ren,
+                        retry_res,
+                        owner="alice",
+                        ttl_seconds=5,
+                        reentrant=True,
+                        expected_lease_id=orig.lease_id,
+                        prefer_builtin=True,
+                    )
+            listed = list_simlock_leases(paths_ren)
+            if delay_sec > 600:
+                assert listed == ()
+            else:
+                assert [(le.lease_id, le.expires_at, le.owner) for le in listed] == [
+                    (orig.lease_id, orig.expires_at, "alice")
+                ]
+                with pytest.raises(FabricError, match="already leased by 'alice'"):
+                    acquire_simlock_lease(
+                        paths_ren, retry_res, owner="bob", ttl_seconds=60, prefer_builtin=True
+                    )
+
+    # (4b) Rollback dir-sync failure reports indeterminate renewal!
+    clock[0] = datetime(2026, 6, 2, 12, 0, 0, tzinfo=UTC)
+    paths_indet = SimboxPaths(home=tmp_path / "r40-ren-indet")
+    orig_indet = acquire_simlock_lease(
+        paths_indet, retry_res, owner="alice", ttl_seconds=600, prefer_builtin=True
+    )
+    real_strict_r40 = interop_mod._fsync_dir_strict
+    wrote_short = [False]
+
+    def _publish_slow_then_fail_sync(path: Path, payload: Any, *, mode: int = 0o600) -> None:
+        real_atomic(path, payload, mode=mode)
+        if isinstance(payload, dict) and payload.get("ttl_seconds") == 5:
+            wrote_short[0] = True
+            clock[0] = clock[0] + timedelta(seconds=10)
+
+    def _fail_rollback_dir_sync(directory: Path) -> None:
+        if wrote_short[0]:
+            raise OSError(errno.EIO, "rollback sync eio")
+        real_strict_r40(directory)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(interop_mod, "atomic_write_json", _publish_slow_then_fail_sync)
+        mp.setattr(interop_mod, "_fsync_dir_strict", _fail_rollback_dir_sync)
+        with pytest.raises(
+            FabricError,
+            match=r"Indeterminate built-in simlock lease renewal.*could not be confirmed",
+        ):
+            acquire_simlock_lease(
+                paths_indet,
+                retry_res,
+                owner="alice",
+                ttl_seconds=5,
+                reentrant=True,
+                expected_lease_id=orig_indet.lease_id,
+                prefer_builtin=True,
+            )
