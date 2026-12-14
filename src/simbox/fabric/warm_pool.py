@@ -1272,10 +1272,10 @@ def _upsert_slot(
     )
 
 
-def _extract_backend_confirmed_uuid(data: Mapping[str, Any] | None) -> str | None:
-    """Return the unique canonical UUID explicitly confirmed by backend result ``data``."""
+def _extract_backend_confirmed_uuids(data: Mapping[str, Any] | None) -> frozenset[str]:
+    """Return all canonical UUIDs explicitly confirmed by backend result ``data``."""
     if not isinstance(data, Mapping):
-        return None
+        return frozenset()
     found: set[str] = set()
     mappings: list[Mapping[str, Any]] = [data]
     nested_record = data.get("record")
@@ -1288,9 +1288,94 @@ def _extract_backend_confirmed_uuid(data: Mapping[str, Any] | None) -> str | Non
                 extracted = _extract_uuid(raw)
                 if extracted is not None:
                     found.add(extracted)
-    if len(found) != 1:
-        return None
-    return next(iter(found))
+    return frozenset(found)
+
+
+def _should_preserve_pending_cool_aliases(
+    backend: BackendKind,
+    existing_slot: WarmPoolSlot | None,
+    *,
+    pre_cool_slot_uuids: frozenset[str],
+    final_persistent_uuids: frozenset[str],
+) -> bool:
+    """Preserve original stored UUID candidates across cooling reservation when needed."""
+    if existing_slot is None:
+        return False
+    if backend in _UUID_SIMULATOR_BACKENDS:
+        return (existing_slot.cooling_pending or len(pre_cool_slot_uuids) > 1) and (
+            not pre_cool_slot_uuids or not pre_cool_slot_uuids.issubset(final_persistent_uuids)
+        )
+    if backend is BackendKind.LINUX_X86SIM:
+        return (
+            bool(pre_cool_slot_uuids)
+            and (
+                existing_slot.cooling_pending
+                or existing_slot.late_cool_eligible
+                or len(pre_cool_slot_uuids) > 1
+            )
+            and not pre_cool_slot_uuids.issubset(final_persistent_uuids)
+        )
+    return False
+
+
+def _cool_covered_primary_slot(
+    *,
+    backend: BackendKind,
+    selected_op: str,
+    pre_cool_slot_uuids: frozenset[str],
+    cur_slot_uuids: frozenset[str],
+    last_released_uuid: str | None,
+    has_pending_release_cool: bool,
+    dispatched_uuid: str | None,
+    backend_data: Mapping[str, Any] | None,
+) -> bool:
+    """Return True only when the cooling operation covered the primary row's target identity."""
+    if backend in _UUID_SIMULATOR_BACKENDS:
+        return (
+            len(pre_cool_slot_uuids) == 1
+            and len(cur_slot_uuids) == 1
+            and pre_cool_slot_uuids == cur_slot_uuids
+            and dispatched_uuid is not None
+            and dispatched_uuid in cur_slot_uuids
+        )
+    if backend is BackendKind.LINUX_X86SIM:
+        bound_uuids = set(pre_cool_slot_uuids) | set(cur_slot_uuids)
+        if has_pending_release_cool and last_released_uuid is not None:
+            extracted = _extract_uuid(last_released_uuid)
+            if extracted is not None:
+                bound_uuids.add(extracted)
+        confirmed_uuids = _extract_backend_confirmed_uuids(backend_data)
+        if not bound_uuids:
+            return len(confirmed_uuids) <= 1
+        if len(confirmed_uuids) == 1:
+            effective_uuid: str | None = next(iter(confirmed_uuids))
+        elif not confirmed_uuids and selected_op == "stop":
+            effective_uuid = dispatched_uuid
+        else:
+            effective_uuid = None
+        return (
+            len(bound_uuids) == 1 and effective_uuid is not None and effective_uuid in bound_uuids
+        )
+    return True
+
+
+def _resolve_cool_committed_state(
+    *,
+    backend: BackendKind,
+    previous_state: str,
+    final_state: str,
+    backend_stop_ok: bool,
+    cool_covered_primary: bool,
+) -> str:
+    """Avoid committing a UUID-bound x86sim slot as cooled when its UUID was not confirmed."""
+    if (
+        backend is BackendKind.LINUX_X86SIM
+        and backend_stop_ok
+        and final_state in _COOLED_STATES
+        and not cool_covered_primary
+    ):
+        return previous_state
+    return final_state
 
 
 def _retire_completed_cool_siblings(
@@ -1317,10 +1402,10 @@ def _retire_completed_cool_siblings(
     if backend in _UUID_SIMULATOR_BACKENDS:
         stopped_uuid = dispatched_uuid
     elif backend is BackendKind.LINUX_X86SIM:
-        confirmed_uuid = _extract_backend_confirmed_uuid(backend_data)
-        if confirmed_uuid is not None:
-            stopped_uuid = confirmed_uuid
-        elif selected_op == "stop":
+        confirmed_uuids = _extract_backend_confirmed_uuids(backend_data)
+        if len(confirmed_uuids) == 1:
+            stopped_uuid = next(iter(confirmed_uuids))
+        elif not confirmed_uuids and selected_op == "stop":
             stopped_uuid = dispatched_uuid
     if stopped_uuid is None:
         return snapshot
@@ -7069,7 +7154,7 @@ def _cool_pool_device_impl(
                         for a in existing_slot.all_aliases()
                         if (u := _extract_uuid(a)) is not None
                     )
-                    if (existing_slot is not None and clean_backend in _UUID_SIMULATOR_BACKENDS)
+                    if (existing_slot is not None and clean_backend in _ALIAS_CAPABLE_BACKENDS)
                     else frozenset()
                 )
                 final_persistent_uuids = (
@@ -7078,21 +7163,16 @@ def _cool_pool_device_impl(
                         for a in (target_device_name, *final_persistent)
                         if (u := _extract_uuid(a)) is not None
                     )
-                    if clean_backend in _UUID_SIMULATOR_BACKENDS
+                    if clean_backend in _ALIAS_CAPABLE_BACKENDS
                     else frozenset()
                 )
-                # CodeRabbit R20 #3 & R21 #2: While cooling_pending is active or multiple UUID
-                # candidates are stored on a UUID-capable simulator slot, preserve ALL original
-                # stored UUID candidates (and keep UUID-less rows unanchored) across reservation
-                # and final commit!
-                preserve_pending_cool_aliases = (
-                    clean_backend in _UUID_SIMULATOR_BACKENDS
-                    and existing_slot is not None
-                    and (existing_slot.cooling_pending or len(pre_cool_slot_uuids) > 1)
-                    and (
-                        not pre_cool_slot_uuids
-                        or not pre_cool_slot_uuids.issubset(final_persistent_uuids)
-                    )
+                # CodeRabbit R20 #3, R21 #2 & R55 #1: Preserve original stored UUID candidates
+                # across reservation and final commit while a UUID-bound cooldown is pending.
+                preserve_pending_cool_aliases = _should_preserve_pending_cool_aliases(
+                    clean_backend,
+                    existing_slot,
+                    pre_cool_slot_uuids=pre_cool_slot_uuids,
+                    final_persistent_uuids=final_persistent_uuids,
                 )
                 pending_aliases = (
                     existing_slot.aliases
@@ -7502,16 +7582,15 @@ def _cool_pool_device_impl(
                     warnings=(warn, *result_warnings),
                     data={"pending_op_id": my_op_id, **out_data},
                 )
-            # CodeRabbit R20 #3: On UUID-capable simulator backends, clear cooling_pending ONLY
-            # when the stop covered the row's sole stored UUID candidate (never clearing a
-            # multi-UUID or unanchored UUID-less cooldown after stopping just one UUID!).
+            # CodeRabbit R20 #3 & R55 #1: Clear UUID-bound cooldown markers ONLY when the
+            # backend cooling operation confirmed the primary row's sole target UUID.
             cur_slot_uuids = (
                 frozenset(
                     u
                     for a in (target_device_name, *cur_slot.aliases)
                     if (u := _extract_uuid(a)) is not None
                 )
-                if clean_backend in _UUID_SIMULATOR_BACKENDS
+                if clean_backend in _ALIAS_CAPABLE_BACKENDS
                 else frozenset()
             )
             dispatched_uuid = (
@@ -7519,15 +7598,25 @@ def _cool_pool_device_impl(
                 if clean_backend in _ALIAS_CAPABLE_BACKENDS
                 else None
             )
-            cool_covered_all_stored_candidates = clean_backend not in _UUID_SIMULATOR_BACKENDS or (
-                len(pre_cool_slot_uuids) == 1
-                and len(cur_slot_uuids) == 1
-                and pre_cool_slot_uuids == cur_slot_uuids
-                and dispatched_uuid is not None
-                and dispatched_uuid in cur_slot_uuids
+            cool_covered_all_stored_candidates = _cool_covered_primary_slot(
+                backend=clean_backend,
+                selected_op=selected_op,
+                pre_cool_slot_uuids=pre_cool_slot_uuids,
+                cur_slot_uuids=cur_slot_uuids,
+                last_released_uuid=cur_slot.last_released_uuid,
+                has_pending_release_cool=cur_slot.cooling_pending or cur_slot.late_cool_eligible,
+                dispatched_uuid=dispatched_uuid,
+                backend_data=extra_data,
             )
             backend_cool_completed = (
                 ok and final_state in _COOLED_STATES and cool_covered_all_stored_candidates
+            )
+            committed_state = _resolve_cool_committed_state(
+                backend=clean_backend,
+                previous_state=previous_state,
+                final_state=final_state,
+                backend_stop_ok=ok,
+                cool_covered_primary=cool_covered_all_stored_candidates,
             )
             out_data["cooling_completed"] = backend_cool_completed
             final_slot = WarmPoolSlot(
@@ -7535,7 +7624,7 @@ def _cool_pool_device_impl(
                 device_name=target_device_name,
                 backend=clean_backend,
                 preset=cur_slot.preset,
-                state=final_state,
+                state=committed_state,
                 lease_owner=None,
                 lease_id=None,
                 lease_expires_at=None,
@@ -7667,20 +7756,13 @@ def _owner_matches_released_slot(
 def _find_ambiguous_pending_retries(
     matched_slots: Sequence[WarmPoolSlot],
     *,
-    backend: BackendKind,
     lease_id: str | None,
     owner: str | None,
     force: bool,
     cool_after: bool,
-    allow_stop: bool,
 ) -> list[WarmPoolSlot]:
     """Return matching pending-cooldown rows when an ID-less retry is ambiguous (>1 row)."""
-    if (
-        not cool_after
-        or lease_id is not None
-        or not matched_slots
-        or (backend is BackendKind.MAC_NATIVE and not allow_stop)
-    ):
+    if not cool_after or lease_id is not None or not matched_slots:
         return []
 
     def _holds_lease(slot: WarmPoolSlot) -> bool:
@@ -7719,7 +7801,6 @@ def _select_slot_for_release(
     owner: str | None,
     force: bool = False,
     cool_after: bool = False,
-    allow_keep_warm_multi_pending: bool = False,
 ) -> WarmPoolSlot | None:
     """Select the target slot among alias-matched rows using supplied credentials (R3 #8)."""
     if not matched_slots:
@@ -7745,7 +7826,7 @@ def _select_slot_for_release(
             for slot in matched_slots
             if not _holds_lease(slot) and slot.cooling_pending and slot.last_released_owner == owner
         ]
-        if len(owned_pending) == 1 or (owned_pending and allow_keep_warm_multi_pending):
+        if len(owned_pending) == 1:
             return owned_pending[0]
     for slot in matched_slots:
         if _holds_lease(slot):
@@ -7758,7 +7839,7 @@ def _select_slot_for_release(
         and (lease_id is None or slot.last_released_lease_id == lease_id)
         and _owner_matches_released_slot(slot, owner=owner, force=force)
     ]
-    if len(pending_matches) == 1 or (pending_matches and allow_keep_warm_multi_pending):
+    if len(pending_matches) == 1:
         return pending_matches[0]
     return matched_slots[0]
 
@@ -7849,15 +7930,38 @@ def release_warm_slot(
             )
         ambiguous_pending = _find_ambiguous_pending_retries(
             matched_slots,
-            backend=clean_backend,
             lease_id=clean_lease_id,
             owner=clean_owner,
             force=clean_force,
             cool_after=clean_cool_after,
-            allow_stop=clean_allow_stop,
         )
         if ambiguous_pending:
             matching_ids = sorted(s.slot_id for s in ambiguous_pending)
+            if clean_backend is BackendKind.MAC_NATIVE and not clean_allow_stop:
+                return WarmPoolActionResult(
+                    ok=True,
+                    action="release",
+                    slot_id=slot_id,
+                    device_name=clean_name,
+                    backend=clean_backend,
+                    state="warm",
+                    previous_state="warm",
+                    transition="noop",
+                    detail=(
+                        f"No warm pool lease held for {clean_name!r}; keeping "
+                        f"{len(matching_ids)} matching mac-native simulator(s) warm "
+                        "(allow_stop=False)."
+                    ),
+                    slot=None,
+                    duration_ms=_duration_ms(started),
+                    data={
+                        "released": False,
+                        "kept_warm": True,
+                        "dispatched": False,
+                        "ambiguous_pending": True,
+                        "matching_slot_ids": matching_ids,
+                    },
+                )
             warn = sanitize_warning(
                 f"Ambiguous pending cooling retry for {clean_name!r}: "
                 f"{len(matching_ids)} pending rows match."
@@ -7894,11 +7998,6 @@ def release_warm_slot(
             owner=clean_owner,
             force=clean_force,
             cool_after=clean_cool_after,
-            allow_keep_warm_multi_pending=(
-                clean_cool_after
-                and clean_backend is BackendKind.MAC_NATIVE
-                and not clean_allow_stop
-            ),
         )
 
         if existing is None or (
@@ -8199,6 +8298,17 @@ def release_warm_slot(
                 f"and skipped cooling: {cool_res.detail}"
                 if released_now
                 else f"Skipped cooling for {target_slot_id!r}: {cool_res.detail}"
+            )
+        elif cool_res.ok and not cool_completed and not cool_res.data.get("kept_warm"):
+            raw_detail = (
+                f"Released lease {prev_lease_id or 'none'} for {target_slot_id!r}; "
+                f"cooling target identity was not confirmed ({cool_res.detail}); "
+                "cooldown remains retryable."
+                if released_now
+                else (
+                    f"Lease already released for {target_slot_id!r}; cooling target "
+                    f"identity was not confirmed ({cool_res.detail}); cooldown remains retryable."
+                )
             )
         elif cool_res.ok:
             raw_detail = (
