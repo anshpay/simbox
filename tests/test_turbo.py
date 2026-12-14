@@ -1677,19 +1677,26 @@ def test_dev_extended_wrappers_and_validation(
 
 @pytest.mark.parametrize("cgroup", [True, False], ids=["cgroup", "sigstop"])
 @pytest.mark.parametrize("failure", [KeyboardInterrupt, RuntimeError])
+@pytest.mark.parametrize("rollback_fails", [True, False])
 def test_freeze_rolls_back_interrupted_identity_probe(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     cgroup: bool,
     failure: type[BaseException],
+    rollback_fails: bool,
 ) -> None:
     """An exception after freezing must not strand a device without a thaw record."""
     paths = SimboxPaths(tmp_path / "simbox-home")
     events: list[str] = []
     cg_file = tmp_path / "cgroup.freeze"
+    state_file = paths.native_freeze_dir / "phone.json"
+    block_thaw = rollback_fails
+    observed: list[dict[str, Any]] = []
 
     def inventory() -> list[dict[str, str]]:
         if events:
+            if state_file.exists():
+                observed.append(json.loads(state_file.read_text(encoding="utf-8")))
             raise failure("post-freeze inventory")
         return [{"id": "11111111-aaaa-4bbb-8ccc-111111111111", "name": "phone"}]
 
@@ -1698,10 +1705,14 @@ def test_freeze_rolls_back_interrupted_identity_probe(
         if value == "0":
             assert kwargs["expected_identity"] == (41, 52)
         events.append(value)
+        if value == "0" and block_thaw:
+            raise IphoneBridgeError("unfreeze failed")
         return 41, 52
 
     def send_signal(fd: int, sig: int) -> None:
         events.append(signal.Signals(sig).name)
+        if sig == signal.SIGCONT and block_thaw:
+            raise PermissionError("resume failed")
 
     client = NativeTurboClient(paths=paths, list_devices_fn=inventory)
     monkeypatch.setattr(client, "ps", lambda *_a, **_kw: {"processes": [{"linux_pid": 42424}]})
@@ -1721,4 +1732,64 @@ def test_freeze_rolls_back_interrupted_identity_probe(
     with pytest.raises(failure, match="post-freeze inventory"):
         client.freeze_device("phone", exclusive_cgroup=cgroup)
     assert events == (["1", "0"] if cgroup else ["SIGSTOP", "SIGCONT"])
-    assert not (paths.native_freeze_dir / "phone.json").exists()
+    if rollback_fails:
+        assert state_file.is_file()
+        assert json.loads(state_file.read_text(encoding="utf-8")) == observed[0]
+        block_thaw = False
+        result = client.thaw_device("phone")
+        if cgroup:
+            assert result["cgroup_unfrozen"] is True
+        else:
+            assert result["resumed_processes"] == 1
+    assert not state_file.exists()
+    assert len(observed) == 1
+    assert observed[0].get("device_uuid") is None
+    assert observed[0]["pids"] == [{"pid": 42424, "starttime": 98765}]
+
+
+@pytest.mark.parametrize("fail_write", [1, 2])
+@pytest.mark.parametrize("partial", [True, False])
+def test_freeze_metadata_write_failure_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_write: int, partial: bool
+) -> None:
+    """A partial rollback keeps the original process identities available to thaw."""
+    from simbox.turbo import pool as turbo_pool
+
+    paths = SimboxPaths(tmp_path / "simbox-home")
+    state_file = paths.native_freeze_dir / "phone.json"
+    uid = "11111111-aaaa-4bbb-8ccc-111111111111"
+    client = NativeTurboClient(paths=paths, list_devices_fn=lambda: [{"id": uid, "name": "phone"}])
+    original_write = turbo_pool.atomic_write_json
+    writes = 0
+    resumes = 0
+
+    def write(path: Path, payload: Any) -> None:
+        nonlocal writes
+        writes += 1
+        if writes == fail_write:
+            raise OSError("metadata failure")
+        original_write(path, payload)
+
+    def send_signal(fd: int, sig: int) -> None:
+        nonlocal resumes
+        if sig == signal.SIGCONT:
+            resumes += 1
+            if partial and resumes == 1:
+                raise PermissionError("first resume failed")
+
+    pids = [(42424, 98765), (42425, 98766)]
+    monkeypatch.setattr(client, "ps", lambda *_a, **_kw: {"processes": []})
+    monkeypatch.setattr(turbo_pool, "_discover_device_pids", lambda *_a, **_kw: pids)
+    monkeypatch.setattr(
+        turbo_pool, "_open_verified_pidfd", lambda *_a, **_kw: os.open(os.devnull, os.O_RDONLY)
+    )
+    monkeypatch.setattr(signal, "pidfd_send_signal", send_signal, raising=False)
+    monkeypatch.setattr(turbo_pool, "atomic_write_json", write)
+    with pytest.raises(IphoneBridgeError, match="metadata failure"):
+        client.freeze_device("phone", exclusive_cgroup=False)
+    assert resumes == 2
+    if partial:
+        (record,) = client.list_frozen_devices()
+        assert record.pids == tuple(pids) and record.device_uuid is None
+        assert client.thaw_device("phone")["resumed_processes"] == 2
+    assert not state_file.exists()

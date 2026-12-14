@@ -18003,11 +18003,24 @@ class TestWarmPoolRound27Regressions:
         )
         assert keep_res.ok is True and keep_res.transition == "noop"
         assert keep_res.slot is None and keep_res.device_name == "phone"
-        assert keep_res.state != "warm" and keep_res.previous_state is None
+        assert keep_res.state == "unknown" and keep_res.previous_state is None
         assert keep_res.data.get("kept_warm") is False
         assert keep_res.data.get("no_stop_policy") is True
+        assert keep_res.data.get("readiness_observed") is False
         assert "keeping" not in keep_res.detail.lower()
-        assert WarmPoolActionResult.from_dict(keep_res.to_dict()).state == keep_res.state
+        assert WarmPoolActionResult.from_dict(keep_res.to_dict()).state == "unknown"
+        from simbox.cli.fabric import _format_warm_pool_action
+
+        rendered = _format_warm_pool_action(keep_res)
+        assert "-> unknown" in rendered and "-> cold" not in rendered and "-> warm" not in rendered
+        with pytest.raises(FabricError):
+            WarmPoolSlot(
+                slot_id=canonical_slot_id(backend, udid_a),
+                device_name=udid_a,
+                backend=backend,
+                state="unknown",
+                updated_at=utc_now_iso(),
+            )
         assert drv.calls == []
         assert state_path.read_bytes() == before_bytes
 
@@ -18386,7 +18399,22 @@ class TestWarmPoolRound27Regressions:
             assert "device_uuid" not in disk_doc
             assert res.ok is False and res.data.get("cool_failed") is True
             assert res.data.get("cool_completed") is False
+            assert res.data.get("manual_recovery_required") is True
             assert after.state == "cold" and after.cooling_pending is True
+            retry = release_warm_slot(
+                paths,
+                device_name="phone",
+                backend=BackendKind.LINUX_X86SIM,
+                driver=driver,
+                lease_id="wpl-r56-builtin",
+                cool_after=True,
+            )
+            assert retry.ok is False and retry.data.get("manual_recovery_required") is True
+            assert sent_signals == [int(signal_mod.SIGSTOP)]
+            for outcome_res in (res, retry):
+                guidance = " ".join((outcome_res.detail, *outcome_res.warnings)).lower()
+                assert "thaw" in guidance and "manual" in guidance
+                assert "retryable" not in guidance and "retry cool_pool_device" not in guidance
 
     @pytest.mark.parametrize("state", ["cold", "warm", "frozen"])
     @pytest.mark.parametrize("active", [False, True])
@@ -18504,3 +18532,118 @@ class TestWarmPoolRound27Regressions:
         assert acq.ok is False
         x86_post_acq = get_warm_pool_status(paths_x86).get_slot(BackendKind.LINUX_X86SIM, "phone")
         assert x86_post_acq is not None and x86_post_acq.lease_id is None
+
+    @pytest.mark.parametrize("marker", ["none", "pending", "late"])
+    def test_round57_unconfirmed_direct_cool_omits_pending_wording_without_release_markers(
+        self, tmp_path: Path, marker: str
+    ) -> None:
+        """CR R57 #1: Direct unconfirmed x86sim cooling omits pending/retryable wording from
+        detail, warnings, and saved ``last_error`` when no release cooldown marker exists."""
+        paths = SimboxPaths(home=tmp_path / "home")
+        udid_a = "f1111111-aaaa-4bbb-8ccc-111111111111"
+        row = WarmPoolSlot(
+            slot_id=canonical_slot_id(BackendKind.LINUX_X86SIM, "phone"),
+            device_name="phone",
+            backend=BackendKind.LINUX_X86SIM,
+            state="warm",
+            aliases=("phone", udid_a),
+            cooling_pending=(marker == "pending"),
+            late_cool_eligible=(marker == "late"),
+            last_released_lease_id=None if marker == "none" else "wpl-r57-marker",
+            updated_at=utc_now_iso(),
+        )
+        state_path = warm_pool_state_path(paths)
+        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        state_path.write_text(
+            json.dumps(WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()).to_dict()),
+            encoding="utf-8",
+        )
+        state_path.chmod(0o600)
+        drv = _FakeX86SimDriverWithThaw(
+            devices={"phone": {"name": "phone", "udid": udid_a, "state": "Running"}}
+        )
+        res = cool_pool_device(
+            paths, device_name="phone", backend=BackendKind.LINUX_X86SIM, driver=drv
+        )
+        assert res.ok is False and res.data.get("identity_unconfirmed") is True
+        saved = get_warm_pool_status(paths).get_slot(BackendKind.LINUX_X86SIM, "phone")
+        assert saved is not None and saved.last_error is not None
+        assert (saved.cooling_pending, saved.late_cool_eligible) == (
+            row.cooling_pending,
+            row.late_cool_eligible,
+        )
+        for text in (res.detail, " ".join(res.warnings), saved.last_error):
+            lower = text.lower()
+            assert "uuid" in lower
+            if marker == "none":
+                assert "pending" not in lower and "retryable" not in lower
+            else:
+                assert "pending" in lower and "retryable" not in lower
+
+    @pytest.mark.parametrize("mode", ["confirmed_a", "rebound_b", "unverified_none", "absent"])
+    def test_round57_reconcile_requires_matching_uuid_on_x86sim_freeze_record(
+        self, tmp_path: Path, mode: str
+    ) -> None:
+        """Reconciliation treats a persisted x86sim freeze record as frozen completion for a
+        UUID-bound row ONLY when ``record.device_uuid`` matches the live UUID; mismatched records
+        belong to another UUID and UUID-less records invalidate cached readiness without clearing
+        ``cooling_pending``."""
+        from simbox.turbo.freeze import FrozenDeviceRecord
+
+        paths = SimboxPaths(home=tmp_path / "home")
+        udid_a = "f1111111-aaaa-4bbb-8ccc-111111111111"
+        udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+        row = WarmPoolSlot(
+            slot_id=canonical_slot_id(BackendKind.LINUX_X86SIM, "phone"),
+            device_name="phone",
+            backend=BackendKind.LINUX_X86SIM,
+            state="warm",
+            aliases=("phone", udid_a),
+            cooling_pending=True,
+            last_released_lease_id="wpl-r57-rec",
+            last_released_owner="alice",
+            updated_at=utc_now_iso(),
+        )
+        state_path = warm_pool_state_path(paths)
+        state_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        state_path.write_text(
+            json.dumps(WarmPoolSnapshot(slots=(row,), updated_at=utc_now_iso()).to_dict()),
+            encoding="utf-8",
+        )
+        state_path.chmod(0o600)
+
+        if mode != "absent":
+            paths.native_freeze_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            rec_uuid = {"confirmed_a": udid_a, "rebound_b": udid_b}.get(mode)
+            rec = FrozenDeviceRecord(
+                device="phone",
+                method="sigstop",
+                frozen_at=utc_now_iso(),
+                pids=((42424, 98765),),
+                device_uuid=rec_uuid,
+            )
+            (paths.native_freeze_dir / "phone.json").write_text(
+                json.dumps(rec.to_dict()), encoding="utf-8"
+            )
+
+        drv = _FakeX86SimDriverWithThaw(
+            devices={"phone": {"name": "phone", "udid": udid_a, "state": "Running"}}
+        )
+        reconcile_warm_pool(paths, drivers={BackendKind.LINUX_X86SIM: drv})
+        after = get_warm_pool_status(paths).get_slot(BackendKind.LINUX_X86SIM, "phone")
+        assert after is not None
+        if mode == "confirmed_a":
+            assert after.state == "frozen" and after.cooling_pending is False
+        elif mode == "unverified_none":
+            assert after.state == "cold" and after.cooling_pending is True
+            acq = acquire_warm_slot(
+                paths,
+                device_name="phone",
+                backend=BackendKind.LINUX_X86SIM,
+                driver=drv,
+                owner="bob",
+                auto_warm=False,
+            )
+            assert acq.ok is False
+        else:
+            assert after.state == "warm" and after.cooling_pending is True

@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from simbox.core.fs import fsync_dir
 from simbox.errors import HostCheckError, IphoneBridgeError, SimboxError
 from simbox.native import (
     NativeSimulatorClient,
@@ -480,16 +481,21 @@ class TurboPoolMixin(TurboAutomationMixin):
                     cgroup_freeze_file=None,
                     pids=tuple(stopped),
                 )
-            # The device is already paused. Keep the recovery record available for rollback
-            # if the inventory query is interrupted before the record reaches disk.
+            # A post-freeze inventory read can fail or be interrupted. Persist a usable
+            # thaw record first, without claiming a UUID that has not yet been verified.
+            saved = False
             try:
+                atomic_write_json(state_file, record.to_dict())
+                saved = True
                 if pre_freeze_uuid is not None:
                     observed_uuid = self._probe_device_uuid(clean_dev, timeout=clean_timeout)
                     if observed_uuid == pre_freeze_uuid:
                         record = replace(record, device_uuid=observed_uuid)
-                atomic_write_json(state_file, record.to_dict())
+                        atomic_write_json(state_file, record.to_dict())
             except BaseException as exc:
-                self._thaw_record_best_effort(record, proc_root=proc_root, cgroup_root=cgroup_root)
+                self._rollback_freeze(
+                    record, state_file, saved=saved, proc_root=proc_root, cgroup_root=cgroup_root
+                )
                 if isinstance(exc, OSError):
                     raise IphoneBridgeError(
                         f"Failed to save freeze metadata for {clean_dev!r}: {exc}"
@@ -497,21 +503,60 @@ class TurboPoolMixin(TurboAutomationMixin):
                 raise
         return record
 
+    def _rollback_freeze(
+        self,
+        record: FrozenDeviceRecord,
+        state_file: Path,
+        *,
+        saved: bool,
+        proc_root: Path | None,
+        cgroup_root: Path | None,
+    ) -> None:
+        """Keep recovery metadata under the freeze lock unless rollback is confirmed."""
+        restored = self._thaw_record_best_effort(
+            record, proc_root=proc_root, cgroup_root=cgroup_root
+        )
+        if restored:
+            # An atomic write can be interrupted after rename but before it returns.
+            if (
+                saved
+                or _read_bounded_json_file(state_file, max_bytes=_MAX_FREEZE_STATE_BYTES)
+                == record.to_dict()
+            ):
+                try:
+                    state_file.unlink(missing_ok=True)
+                    fsync_dir(state_file.parent)
+                except OSError as exc:
+                    logger.warning("Failed to remove freeze state file %s: %s", state_file, exc)
+            return
+        if not saved:
+            # Retry the initial write if storage failed and the device is still paused.
+            try:
+                atomic_write_json(state_file, record.to_dict())
+            except OSError as exc:
+                logger.error("Freeze rollback and recovery write to %s failed: %s", state_file, exc)
+                return
+        logger.warning(
+            "Freeze rollback incomplete. Recovery record at %s for 'simbox turbo thaw %s'.",
+            state_file,
+            record.device,
+        )
+
     def _thaw_record_best_effort(
         self,
         record: FrozenDeviceRecord,
         *,
         proc_root: Path | None = None,
         cgroup_root: Path | None = None,
-    ) -> int:
-        resumed = 0
+    ) -> bool:
+        """Return True only when the cgroup or every recorded PID was released."""
         if record.method == "cgroup_v2" and record.cgroup_freeze_file:
             expected_id = (
                 (record.cgroup_dev, record.cgroup_ino)
                 if record.cgroup_dev is not None and record.cgroup_ino is not None
                 else None
             )
-            with contextlib.suppress(IphoneBridgeError, OSError):
+            try:
                 _write_cgroup_freeze_value(
                     Path(record.cgroup_freeze_file),
                     "0",
@@ -519,24 +564,30 @@ class TurboPoolMixin(TurboAutomationMixin):
                     cgroup_root=cgroup_root,
                     expected_identity=expected_id,
                 )
-            return 0
+            except _CgroupGoneError:
+                return True
+            except (SimboxError, OSError):
+                return False
+            return True
         my_uid = os.geteuid()
+        restored = True
         for pid, starttime in record.pids:
             pidfd: int | None = None
             try:
                 pidfd = _open_verified_pidfd(pid, my_uid, starttime, proc_root=proc_root)
                 if pidfd is None:
+                    restored = False
                     continue
-                with contextlib.suppress(OSError):
-                    signal.pidfd_send_signal(pidfd, signal.SIGCONT)
-                    resumed += 1
-            except OSError:
+                signal.pidfd_send_signal(pidfd, signal.SIGCONT)
+            except ProcessLookupError:
                 continue
+            except OSError:
+                restored = False
             finally:
                 if pidfd is not None and pidfd >= 0:
                     with contextlib.suppress(OSError):
                         os.close(pidfd)
-        return resumed
+        return restored
 
     def thaw_device(
         self,
