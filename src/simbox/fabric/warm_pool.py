@@ -2356,7 +2356,7 @@ def _entry_live_state_with_freeze_info(
     if raw_state is None and isinstance(entry.get("running"), bool):
         raw_state = "running" if entry["running"] else "stopped"
     normalized = _normalize_live_device_state(raw_state, frozen=is_frozen_entry)
-    if backend is BackendKind.LINUX_X86SIM and normalized != "frozen":
+    if backend is BackendKind.LINUX_X86SIM:
         entry_uuid = _extract_entry_identity(entry, backend=backend)[1]
         expected_uuids = frozenset({entry_uuid}) if entry_uuid is not None else frozenset()
         confirmed, unverified, confirmed_name, confirmed_basename = _check_x86sim_freeze_records(
@@ -2368,7 +2368,19 @@ def _entry_live_state_with_freeze_info(
             prior_freeze_record_basename=prior_freeze_record_basename,
         )
         if normalized == "cold":
-            return "cold", unverified, None, None
+            return (
+                "cold",
+                unverified,
+                confirmed_name if confirmed else None,
+                confirmed_basename if confirmed else None,
+            )
+        if normalized == "frozen":
+            return (
+                "frozen",
+                unverified,
+                confirmed_name if confirmed else None,
+                confirmed_basename if confirmed else None,
+            )
         if confirmed:
             return "frozen", False, confirmed_name, confirmed_basename
         if unverified:
@@ -6984,7 +6996,7 @@ def _warm_or_acquire_slot(
                 )
                 committed_freeze_record_name = (
                     post_freeze_name
-                    if post_already_running_frozen and post_freeze_name is not None
+                    if post_already_running_frozen and post_freeze_basename is not None
                     else cur_slot.freeze_record_name
                 )
                 committed_freeze_record_basename = (
@@ -9086,9 +9098,7 @@ def _cool_pool_device_impl(
                     )
                     else (
                         cur_slot.freeze_record_name
-                        if (
-                            clean_backend is BackendKind.LINUX_X86SIM and not backend_cool_completed
-                        )
+                        if clean_backend is BackendKind.LINUX_X86SIM
                         else None
                     )
                 ),
@@ -9102,9 +9112,7 @@ def _cool_pool_device_impl(
                     )
                     else (
                         cur_slot.freeze_record_basename
-                        if (
-                            clean_backend is BackendKind.LINUX_X86SIM and not backend_cool_completed
-                        )
+                        if clean_backend is BackendKind.LINUX_X86SIM
                         else None
                     )
                 ),
@@ -9978,11 +9986,17 @@ def _next_reconciled_freeze_refs(
     probe: _LiveDeviceProbe,
 ) -> tuple[str | None, str | None]:
     """Compute persisted ``(freeze_record_name, freeze_record_basename)`` after reconciliation."""
-    keep_prior = slot.backend is BackendKind.LINUX_X86SIM and probe.unverified_freeze_record
+    keep_prior = slot.backend is BackendKind.LINUX_X86SIM and (
+        probe.unverified_freeze_record or probe.ambiguous_display_name
+    )
     next_name = (
         probe.verified_freeze_record_name
         if probe.verified_freeze_record_name is not None
-        else (slot.freeze_record_name if keep_prior else None)
+        else (
+            None
+            if probe.verified_freeze_record_basename is not None
+            else (slot.freeze_record_name if keep_prior else None)
+        )
     )
     next_basename = (
         probe.verified_freeze_record_basename

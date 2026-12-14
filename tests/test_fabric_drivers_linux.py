@@ -2142,6 +2142,115 @@ class TestLinuxX86SimDriver:
         else:
             assert remaining == []
 
+    @pytest.mark.parametrize(
+        "mode",
+        [
+            "cgroup_unchanged",
+            "cgroup_copied",
+            "cgroup_swap_to_b",
+            "cgroup_swap_other_unbound",
+            "sigstop_unchanged",
+            "sigstop_copied",
+            "sigstop_swap_pid",
+            "sigstop_swap_starttime",
+        ],
+    )
+    def test_boot_device_rejects_legacy_record_swap_under_freeze_lock(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+    ) -> None:
+        """Direct boot_device binds the observed unbound FrozenDeviceRecord inside .freeze.lock,
+        refusing swaps to UUID B or another unbound cgroup/SIGSTOP target before any thaw effect."""
+        import fcntl
+        import signal as signal_mod
+        from dataclasses import replace
+
+        from simbox.turbo import pool as turbo_pool
+
+        udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+        udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+        paths = _make_paths(tmp_path)
+        paths.native_freeze_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        dev_a = replace(_make_x86sim_device("phone", state="running"), id=udid_a)
+        mock_client = MagicMock()
+        mock_client.list_devices.return_value = [dev_a]
+        turbo = NativeTurboClient(paths=paths, list_devices_fn=mock_client.list_devices)
+
+        orig_cg = str(tmp_path / "cg-a" / "cgroup.freeze")
+        other_cg = str(tmp_path / "cg-b" / "cgroup.freeze")
+        state_file = paths.native_freeze_dir / "phone.json"
+        if mode.startswith("cgroup_"):
+            initial_rec = FrozenDeviceRecord(
+                device="phone",
+                method="cgroup_v2",
+                frozen_at="2026-12-14T00:00:00Z",
+                cgroup_freeze_file=orig_cg,
+                cgroup_dev=10,
+                cgroup_ino=20,
+                pids=(),
+                device_uuid=None,
+            )
+        else:
+            initial_rec = FrozenDeviceRecord(
+                device="phone",
+                method="sigstop",
+                frozen_at="2026-12-14T00:00:00Z",
+                cgroup_freeze_file=None,
+                pids=((42424, 98765),),
+                device_uuid=None,
+            )
+        state_file.write_text(json.dumps(initial_rec.to_dict()), encoding="utf-8")
+
+        cg_writes: list[str] = []
+        pid_calls: list[tuple[int, int]] = []
+        monkeypatch.setattr(
+            turbo_pool,
+            "_write_cgroup_freeze_value",
+            lambda path, val, **_kw: cg_writes.append(str(path)) or (10, 20),
+        )
+
+        def _fake_pidfd(pid: int, _uid: int, st: int, **_kw: Any) -> int:
+            pid_calls.append((pid, st))
+            return os.open(os.devnull, os.O_RDONLY)
+
+        monkeypatch.setattr(turbo_pool, "_open_verified_pidfd", _fake_pidfd)
+        monkeypatch.setattr(signal_mod, "pidfd_send_signal", lambda *_a, **_kw: None, raising=False)
+
+        orig_thaw = turbo.thaw_device
+
+        def _interpose(*args: Any, **kwargs: Any) -> Any:
+            if not mode.endswith("_unchanged"):
+                with (paths.native_freeze_dir / ".freeze.lock").open("a+") as fh:
+                    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    doc = json.loads(state_file.read_text(encoding="utf-8"))
+                    if mode == "cgroup_swap_to_b":
+                        doc.update(device_uuid=udid_b, cgroup_freeze_file=other_cg, cgroup_ino=21)
+                    elif mode == "cgroup_swap_other_unbound":
+                        doc.update(cgroup_freeze_file=other_cg, cgroup_ino=333)
+                    elif mode == "sigstop_swap_pid":
+                        doc["pids"][0]["pid"] += 1
+                    elif mode == "sigstop_swap_starttime":
+                        doc["pids"][0]["starttime"] += 1
+                    state_file.write_text(json.dumps(doc), encoding="utf-8")
+            return orig_thaw(*args, **kwargs)
+
+        monkeypatch.setattr(turbo, "thaw_device", _interpose)
+        driver = LinuxX86SimDriver(paths=paths, client=mock_client, turbo_client=turbo)
+        res = driver.boot_device("phone")
+
+        expect_ok = mode.endswith(("_unchanged", "_copied"))
+        assert res.ok is expect_ok
+        assert other_cg not in cg_writes
+        if expect_ok:
+            assert not state_file.exists()
+            if mode.startswith("cgroup_"):
+                assert cg_writes == [orig_cg]
+            else:
+                assert pid_calls == [(42424, 98765)]
+        else:
+            assert state_file.exists()
+            assert cg_writes == []
+            assert pid_calls == []
+
 
 # ---------------------------------------------------------------------------
 # LinuxKvmVmDriver

@@ -1974,3 +1974,101 @@ def test_list_frozen_devices_strict_distinguishes_absent_dir_from_io_errors(
             mp.setattr(os, "open", _deny_open)
         with pytest.raises(IphoneBridgeError):
             client.list_frozen_devices(strict=True)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "cgroup_unchanged",
+        "cgroup_copied",
+        "cgroup_swapped_uuid",
+        "cgroup_swapped_target",
+        "sigstop_unchanged",
+        "sigstop_copied",
+        "sigstop_swapped_pid",
+        "sigstop_swapped_starttime",
+    ],
+)
+def test_thaw_device_expected_record_guards_unbound_cgroup_and_sigstop_targets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """NativeTurboClient.thaw_device(..., expected_record=...) compares full target identity
+    (UUID, cgroup path/dev/ino, and SIGSTOP PID/starttime pairs) inside .freeze.lock before
+    performing any cgroup write, signal, or freeze-file unlink."""
+    import signal as signal_mod
+
+    from simbox.turbo import FrozenDeviceRecord
+    from simbox.turbo import pool as turbo_pool
+
+    paths = SimboxPaths(home=tmp_path / "home")
+    paths.native_freeze_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+    state_file = paths.native_freeze_dir / "phone.json"
+
+    if case.startswith("cgroup_"):
+        expected = FrozenDeviceRecord(
+            device="phone",
+            method="cgroup_v2",
+            frozen_at="2026-12-14T00:00:00Z",
+            cgroup_freeze_file=str(tmp_path / "cg-a" / "cgroup.freeze"),
+            cgroup_dev=10,
+            cgroup_ino=20,
+            pids=(),
+            device_uuid=None,
+        )
+    else:
+        expected = FrozenDeviceRecord(
+            device="phone",
+            method="sigstop",
+            frozen_at="2026-12-14T00:00:00Z",
+            cgroup_freeze_file=None,
+            pids=((42424, 98765),),
+            device_uuid=None,
+        )
+
+    doc = expected.to_dict()
+    if case == "cgroup_swapped_uuid":
+        doc["device_uuid"] = udid_b
+        doc["cgroup_freeze_file"] = str(tmp_path / "cg-b" / "cgroup.freeze")
+        doc["cgroup_ino"] = 21
+    elif case == "cgroup_swapped_target":
+        doc["cgroup_freeze_file"] = str(tmp_path / "cg-b" / "cgroup.freeze")
+        doc["cgroup_ino"] = 333
+    elif case == "sigstop_swapped_pid":
+        doc["pids"][0]["pid"] = 42425
+    elif case == "sigstop_swapped_starttime":
+        doc["pids"][0]["starttime"] = 98766
+    state_file.write_text(json.dumps(doc), encoding="utf-8")
+
+    cg_writes: list[str] = []
+    pid_calls: list[tuple[int, int]] = []
+    monkeypatch.setattr(
+        turbo_pool,
+        "_write_cgroup_freeze_value",
+        lambda path, val, **_kw: cg_writes.append(f"{path}:{val}") or (10, 20),
+    )
+
+    def _fake_pidfd(pid: int, _uid: int, st: int, **_kw: Any) -> int:
+        pid_calls.append((pid, st))
+        return os.open(os.devnull, os.O_RDONLY)
+
+    monkeypatch.setattr(turbo_pool, "_open_verified_pidfd", _fake_pidfd)
+    monkeypatch.setattr(signal_mod, "pidfd_send_signal", lambda *_a, **_kw: None, raising=False)
+
+    client = NativeTurboClient(paths=paths)
+    expect_ok = case.endswith(("_unchanged", "_copied"))
+    if expect_ok:
+        res = client.thaw_device("phone", expected_record=expected)
+        assert res["device"] == "phone"
+        assert not state_file.exists()
+        if case.startswith("cgroup_"):
+            assert len(cg_writes) == 1
+        else:
+            assert pid_calls == [(42424, 98765)]
+    else:
+        with pytest.raises(IphoneBridgeError, match="changed before thaw"):
+            client.thaw_device("phone", expected_record=expected)
+        assert cg_writes == []
+        assert pid_calls == []
+        assert state_file.exists()
+        assert client.last_thaw_left_running is False

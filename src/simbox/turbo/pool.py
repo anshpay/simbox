@@ -598,6 +598,7 @@ class TurboPoolMixin(TurboAutomationMixin):
         proc_root: Path | None = None,
         cgroup_root: Path | None = None,
         expected_uuid: str | None = None,
+        expected_record: FrozenDeviceRecord | None = None,
     ) -> dict[str, Any]:
         """Instantaneously wake a frozen native device (<300ms)."""
         self.last_thaw_left_running = False
@@ -611,6 +612,22 @@ class TurboPoolMixin(TurboAutomationMixin):
                     f"Invalid expected_uuid {expected_uuid!r}; expected canonical UUID"
                 )
             clean_expected_uuid = expected_uuid.strip().lower()
+        norm_expected_record: FrozenDeviceRecord | None = None
+        if expected_record is not None:
+            if not isinstance(expected_record, FrozenDeviceRecord):
+                raise IphoneBridgeError(
+                    "Invalid expected_record: expected FrozenDeviceRecord, "
+                    f"got {type(expected_record).__name__}"
+                )
+            norm_expected_record = replace(
+                expected_record,
+                device_uuid=(
+                    expected_record.device_uuid.strip().lower()
+                    if isinstance(expected_record.device_uuid, str)
+                    and expected_record.device_uuid.strip()
+                    else None
+                ),
+            )
         t0 = time.monotonic()
         state_file = self._paths.native_freeze_dir / f"{clean_dev}.json"
         cgroup_unfrozen: bool | None = None
@@ -634,6 +651,20 @@ class TurboPoolMixin(TurboAutomationMixin):
                     raise IphoneBridgeError(
                         f"Freeze record for {clean_dev!r} belongs to UUID {actual_uuid!r}, "
                         f"not expected UUID {clean_expected_uuid!r}; refusing thaw",
+                        hint="Inspect 'simbox turbo frozen' before thawing manually.",
+                    )
+            if norm_expected_record is not None:
+                norm_actual_record = replace(
+                    record,
+                    device_uuid=(
+                        record.device_uuid.strip().lower()
+                        if isinstance(record.device_uuid, str) and record.device_uuid.strip()
+                        else None
+                    ),
+                )
+                if norm_actual_record != norm_expected_record:
+                    raise IphoneBridgeError(
+                        f"Freeze record for {clean_dev!r} changed before thaw; refusing thaw",
                         hint="Inspect 'simbox turbo frozen' before thawing manually.",
                     )
             if record.method == "cgroup_v2":

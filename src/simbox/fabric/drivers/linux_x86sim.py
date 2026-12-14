@@ -352,6 +352,22 @@ def _callable_accepts_kwarg(fn: Any, kwarg: str) -> bool:
     return False
 
 
+def _callable_accepts_explicit_kwarg(fn: Any, kwarg: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return any(
+        param.name == kwarg
+        and param.kind
+        in {
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        }
+        for param in sig.parameters.values()
+    )
+
+
 def _thaw_result_indicates_live_resume(thaw_res: object) -> bool:
     """Return True only when a ``thaw_device()`` result proves live processes were resumed."""
     if not isinstance(thaw_res, Mapping):
@@ -1288,6 +1304,95 @@ class LinuxX86SimDriver:
             },
         )
 
+    def _build_boot_thaw_kwargs(
+        self,
+        turbo_client: Any,
+        *,
+        expected_thaw_uuid: str | None,
+        by_name_rec: FrozenDeviceRecord | None,
+    ) -> dict[str, Any]:
+        thaw_kwargs: dict[str, Any] = {}
+        if expected_thaw_uuid is not None and _callable_accepts_kwarg(
+            turbo_client.thaw_device, "expected_uuid"
+        ):
+            thaw_kwargs["expected_uuid"] = expected_thaw_uuid
+        if by_name_rec is not None and (
+            (
+                isinstance(turbo_client, NativeTurboClient)
+                and _callable_accepts_kwarg(turbo_client.thaw_device, "expected_record")
+            )
+            or _callable_accepts_explicit_kwarg(turbo_client.thaw_device, "expected_record")
+        ):
+            thaw_kwargs["expected_record"] = by_name_rec
+        return thaw_kwargs
+
+    def _select_name_freeze_for_boot(
+        self,
+        *,
+        clean_name: str,
+        frozen_records: tuple[FrozenDeviceRecord, ...],
+        started: float,
+        boot_transition: dict[str, Any],
+    ) -> tuple[FrozenDeviceRecord | None, DriverActionResult | None]:
+        """Select a unique freeze record for ``clean_name`` or refuse ambiguous/corrupt metadata."""
+        by_name_matches = [rec for rec in frozen_records if rec.device == clean_name]
+        if len(by_name_matches) > 1:
+            boot_transition["prior_state"] = "frozen"
+            boot_transition["did_transition"] = False
+            return (
+                None,
+                DriverActionResult(
+                    ok=False,
+                    backend=self.backend,
+                    node_id=self._node_id,
+                    action="boot-device",
+                    device=clean_name,
+                    detail=(
+                        f"Refusing to thaw x86sim device {clean_name!r}: multiple freeze "
+                        "records claim this device; resolve duplicate freeze records first."
+                    ),
+                    duration_ms=self._duration_ms(started),
+                    data={
+                        "action": "freeze_conflict",
+                        "lifecycle_transition": "noop",
+                        "prior_state": "frozen",
+                        "partial_boot": False,
+                    },
+                ),
+            )
+        if by_name_matches:
+            return by_name_matches[0], None
+        if self._turbo_client_override is None or isinstance(
+            self._turbo_client_override, NativeTurboClient
+        ):
+            freeze_file = self.paths.native_freeze_dir / f"{clean_name}.json"
+            if os.path.lexists(freeze_file):
+                boot_transition["prior_state"] = "unknown"
+                boot_transition["did_transition"] = False
+                return (
+                    None,
+                    DriverActionResult(
+                        ok=False,
+                        backend=self.backend,
+                        node_id=self._node_id,
+                        action="boot-device",
+                        device=clean_name,
+                        detail=(
+                            f"Refusing to thaw x86sim device {clean_name!r}: freeze record "
+                            "is unreadable or changed concurrently; inspect 'simbox turbo "
+                            "frozen' first."
+                        ),
+                        duration_ms=self._duration_ms(started),
+                        data={
+                            "action": "freeze_conflict",
+                            "lifecycle_transition": "noop",
+                            "prior_state": "unknown",
+                            "partial_boot": False,
+                        },
+                    ),
+                )
+        return None, None
+
     def boot_device(
         self, device_name: str, *, preset: str | None = None, dry_run: bool = False
     ) -> DriverActionResult:
@@ -1332,40 +1437,40 @@ class LinuxX86SimDriver:
             client = self._get_client()
             cached_devices: list[Any] | None = None
             frozen_records = self._list_frozen_records_for_boot()
-            by_name_rec = next((rec for rec in frozen_records if rec.device == clean_name), None)
-            has_name_freeze = by_name_rec is not None or (
-                self._turbo_client_override is None and self._is_device_frozen(clean_name)
+            by_name_rec, select_conflict_res = self._select_name_freeze_for_boot(
+                clean_name=clean_name,
+                frozen_records=frozen_records,
+                started=started,
+                boot_transition=boot_transition,
             )
+            if select_conflict_res is not None:
+                return select_conflict_res
             attempted_name_thaw = False
 
-            if has_name_freeze:
-                expected_thaw_uuid: str | None = None
-                if by_name_rec is not None:
-                    cached_devices, expected_thaw_uuid, conflict_res = (
-                        self._check_freeze_before_boot_thaw(
-                            clean_name=clean_name,
-                            by_name_rec=by_name_rec,
-                            frozen_records=frozen_records,
-                            client=client,
-                            started=started,
-                            boot_transition=boot_transition,
-                        )
+            if by_name_rec is not None:
+                cached_devices, expected_thaw_uuid, conflict_res = (
+                    self._check_freeze_before_boot_thaw(
+                        clean_name=clean_name,
+                        by_name_rec=by_name_rec,
+                        frozen_records=frozen_records,
+                        client=client,
+                        started=started,
+                        boot_transition=boot_transition,
                     )
-                    if conflict_res is not None:
-                        return conflict_res
+                )
+                if conflict_res is not None:
+                    return conflict_res
                 attempted_name_thaw = True
                 prior_state = "frozen"
                 boot_transition["prior_state"] = "frozen"
                 turbo_client = self._get_turbo_client()
                 try:
-                    if expected_thaw_uuid is not None and _callable_accepts_kwarg(
-                        turbo_client.thaw_device, "expected_uuid"
-                    ):
-                        thaw_res = turbo_client.thaw_device(
-                            clean_name, expected_uuid=expected_thaw_uuid
-                        )
-                    else:
-                        thaw_res = turbo_client.thaw_device(clean_name)
+                    thaw_kwargs = self._build_boot_thaw_kwargs(
+                        turbo_client,
+                        expected_thaw_uuid=expected_thaw_uuid,
+                        by_name_rec=by_name_rec,
+                    )
+                    thaw_res = turbo_client.thaw_device(clean_name, **thaw_kwargs)
                 except BaseException:
                     raw_left_running = getattr(turbo_client, "last_thaw_left_running", None)
                     left_running = raw_left_running if isinstance(raw_left_running, bool) else None
@@ -1420,17 +1525,22 @@ class LinuxX86SimDriver:
                             if isinstance(turbo_client, NativeTurboClient)
                             else tuple(rec for rec in frozen_records if rec is not by_name_rec)
                         )
-                        still_frozen = (
-                            next(
-                                (
-                                    rec
-                                    for rec in post_remaining
-                                    if _extract_x86sim_uuid(rec.device_uuid) == post_uuid
-                                ),
-                                None,
-                            )
-                            if post_uuid is not None
-                            else None
+                        still_frozen = next(
+                            (
+                                rec
+                                for rec in post_remaining
+                                if (
+                                    (
+                                        post_uuid is not None
+                                        and _extract_x86sim_uuid(rec.device_uuid) == post_uuid
+                                    )
+                                    or (
+                                        rec.device == clean_name
+                                        and _extract_x86sim_uuid(rec.device_uuid) is None
+                                    )
+                                )
+                            ),
+                            None,
                         )
                         if still_frozen is not None:
                             return DriverActionResult(
