@@ -54,22 +54,22 @@ jobs:
             mypy-${{ runner.os }}-py${{ matrix.python-version }}-${{ steps.install-deps.outputs.mypy-version }}-${{ hashFiles('pyproject.toml') }}-
 
       - name: Ruff lint
-        run: ruff check .
+        run: ruff check --output-format=github .
 
       - name: Ruff format check
         run: ruff format --check .
 
       - name: Mypy static type check
-        run: mypy src/simbox
+        run: mypy --show-error-codes src/simbox
 
       - name: Pytest (with PEP 669 coverage on Python 3.14)
         env:
           PY_VERSION: ${{ matrix.python-version }}
         run: |
           if [[ "$PY_VERSION" == "3.14" ]]; then
-            pytest -n auto --maxprocesses=8 --dist=worksteal --cov=simbox --cov-report=term-missing
+            pytest -n auto --maxprocesses=8 --dist=worksteal --tb=short --durations=15 --cov=simbox --cov-report=term-missing
           else
-            pytest -n auto --maxprocesses=8 --dist=worksteal
+            pytest -n auto --maxprocesses=8 --dist=worksteal --tb=short --durations=15
           fi
 
   shell-lint:

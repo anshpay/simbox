@@ -147,6 +147,7 @@ def _isolate_host_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iter
             "SIMBOX_DEFAULT_PRESET",
             "SIMBOX_GPU",
             "SIMBOX_MAX_UPLOAD_MB",
+            "SIMBOX_WORKER_OFFLINE_SECONDS",
             "FLY_APP_NAME",
             "FLY_MACHINE_ID",
             "RAILWAY_ENVIRONMENT",
@@ -199,6 +200,28 @@ _HEAVY_TEST_FILES: frozenset[str] = frozenset(
 _ARCH_TEST_FILE = "test_architecture.py"
 _SCHEDULE_BUCKETS = 16
 _WORKSTEAL_BALANCE_KEY = "simbox_worksteal_balance"
+# Serpentine bucket order across 4-worker (0,4,8,12) and 8-worker (2,6,10,14) slices so
+# the slowest real-time subprocess/timeout tests start at t=0 on distinct workers and never
+# stack on Worker 0.
+_SLOW_BUCKET_ORDER: tuple[int, ...] = (0, 4, 8, 12, 14, 10, 6, 2, 15, 11, 7, 3, 1, 5, 9, 13)
+_SLOW_TEST_WEIGHTS: dict[str, float] = {
+    "test_wave5_watchdog_uses_wall_clock_seconds_not_sleep_count": 6.1,
+    "test_debloat_script_round4_hardening_under_compat32": 4.9,
+    "test_debloat_script_round2_hardening_under_compat32": 3.6,
+    "test_wave5_install_app_compat32_timeout_and_cleanup": 3.3,
+    "test_wrap_guest_timeout_compat32_kill_on_stall": 2.6,
+    "test_debloat_script_wave4_spawn_timeout": 2.5,
+    "test_debloat_script_wave4_nested_grandchild_timeout": 2.5,
+    "test_debloat_script_wave4_headless_timeout_and_macos27_daemons": 2.5,
+    "test_wrap_guest_timeout_compat32_nested_grandchild": 2.5,
+    "test_cli_host_turbo_and_dev_full_dispatch": 2.5,
+    "test_coderabbit_fixes_booted_ambiguity_lone_udid_preflight_budget_and_bootstrap_timeout": 2.4,
+    "test_debloat_script_round3_hardening_under_compat32": 2.0,
+    "test_wrap_guest_timeout_compat32_bad_tmpdir": 2.0,
+    "test_run_stream_stdin_real_subprocess_no_deadlock_early_exit_and_timeout": 1.7,
+    "test_debloat_script_wave2_sim_daemons_xcode_and_sshd_rollback_under_compat32": 1.6,
+    "test_debloat_watchdog_zero_orphan_sleeps_exit_125_and_mktemp_signal_cleanup": 1.5,
+}
 
 
 @pytest.hookimpl(optionalhook=True)
@@ -226,20 +249,28 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     )
     if not worksteal_active or len(items) < _SCHEDULE_BUCKETS * 2:
         return
+    slow: list[tuple[float, str, pytest.Item]] = []
     heavy: list[pytest.Item] = []
     arch: list[pytest.Item] = []
     fast: list[pytest.Item] = []
     for item in items:
         name = item.path.name
+        base_name = getattr(item, "originalname", item.name)
+        weight = _SLOW_TEST_WEIGHTS.get(base_name)
         if name == _ARCH_TEST_FILE:
             arch.append(item)
+        elif weight is not None:
+            slow.append((weight, item.nodeid, item))
         elif name in _HEAVY_TEST_FILES:
             heavy.append(item)
         else:
             fast.append(item)
-    if not heavy and not arch:
+    if not slow and not heavy and not arch:
         return
     buckets: list[list[pytest.Item]] = [[] for _ in range(_SCHEDULE_BUCKETS)]
+    slow.sort(key=lambda entry: (-entry[0], entry[1]))
+    for idx, (_weight, _nodeid, item) in enumerate(slow):
+        buckets[_SLOW_BUCKET_ORDER[idx % _SCHEDULE_BUCKETS]].append(item)
     for idx, item in enumerate(heavy):
         buckets[idx % _SCHEDULE_BUCKETS].append(item)
     # Keep all architecture AST tests contiguous in the last bucket so one worker

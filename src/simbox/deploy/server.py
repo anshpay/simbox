@@ -374,7 +374,11 @@ class SimboxDeployServer(http.server.ThreadingHTTPServer):
         self.config = config
         self.manager = manager
         self.auth = _AuthManager(auth_token)
-        self.relay = Relay(paths.home) if self.auth.enabled else None
+        self.relay = (
+            Relay(paths.home, offline_seconds=config.worker_offline_seconds)
+            if self.auth.enabled
+            else None
+        )
         self.trusted_proxy_networks = tuple(
             normalize_trusted_proxy_network(cidr) for cidr in config.trusted_proxies
         )

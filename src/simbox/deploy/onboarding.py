@@ -661,7 +661,9 @@ class OnboardingManager:
         self._worker_threads: list[threading.Thread] = []
         self._active_transfer_sockets: set[socket.socket] = set()
         self._native_cache: tuple[float, dict[str, Any]] | None = None
+        self._native_cache_gen: int = 0
         self.stop_event = threading.Event()
+        self.state_event = threading.Event()
 
     @staticmethod
     def _shutdown_transfer_socket_locked(sock: socket.socket) -> None:
@@ -689,6 +691,7 @@ class OnboardingManager:
         """Signal in-flight BYO transfers to abort immediately and run their staging cleanup."""
         with self._lock:
             self.stop_event.set()
+            self.state_event.set()
             for sock in list(self._active_transfer_sockets):
                 self._shutdown_transfer_socket_locked(sock)
 
@@ -697,6 +700,7 @@ class OnboardingManager:
         deadline = time.monotonic() + max(0.0, timeout)
         with self._lock:
             self.stop_event.set()
+            self.state_event.set()
             threads = list(self._worker_threads)
         for thread in threads:
             rem = deadline - time.monotonic()
@@ -714,11 +718,15 @@ class OnboardingManager:
         with self._lock:
             self._capabilities = refreshed
             self._native_cache = None
+            self._native_cache_gen += 1
+            self.state_event.set()
         return refreshed
 
     def invalidate_state_cache(self) -> None:
         with self._lock:
             self._native_cache = None
+            self._native_cache_gen += 1
+            self.state_event.set()
 
     def reserve_upload_slot(self) -> None:
         """Reserve single-flight execution slot BEFORE streaming upload bytes to disk."""
@@ -777,6 +785,7 @@ class OnboardingManager:
         now = time.monotonic()
         with self._lock:
             cached = self._native_cache
+            cache_gen = self._native_cache_gen
         if cached is not None and (now - cached[0]) < _NATIVE_STATE_CACHE_TTL:
             refreshed = dict(cached[1])
             refreshed["upstream_running"] = check_tcp_loopback_open(self.config.upstream_port)
@@ -799,7 +808,8 @@ class OnboardingManager:
         }
         if not status.installed:
             with self._lock:
-                self._native_cache = (now, dict(state))
+                if self._native_cache_gen == cache_gen:
+                    self._native_cache = (now, dict(state))
             return state
 
         client = NativeSimulatorClient(paths=self.paths, env_overrides=self._native_env())
@@ -825,7 +835,8 @@ class OnboardingManager:
             state["devices"] = [dev.to_dict() for dev in client.list_devices(timeout=15.0)]
 
         with self._lock:
-            self._native_cache = (time.monotonic(), dict(state))
+            if self._native_cache_gen == cache_gen:
+                self._native_cache = (time.monotonic(), dict(state))
         return state
 
     def snapshot_state(self) -> dict[str, Any]:
@@ -898,6 +909,8 @@ class OnboardingManager:
                     self._last_job = job
                     self._active_job = None
                     self._native_cache = None
+                    self._native_cache_gen += 1
+                    self.state_event.set()
             except Exception as exc:  # pragma: no cover - defensive fallback
                 logger.exception("Unexpected error in deploy job %s", job.kind)
                 with self._lock:
@@ -907,6 +920,8 @@ class OnboardingManager:
                     self._last_job = job
                     self._active_job = None
                     self._native_cache = None
+                    self._native_cache_gen += 1
+                    self.state_event.set()
             else:
                 with self._lock:
                     job.status = "succeeded"
@@ -915,6 +930,8 @@ class OnboardingManager:
                     self._last_job = job
                     self._active_job = None
                     self._native_cache = None
+                    self._native_cache_gen += 1
+                    self.state_event.set()
 
         thread = threading.Thread(target=_runner, name=f"simbox-job-{kind}", daemon=True)
         with self._lock:

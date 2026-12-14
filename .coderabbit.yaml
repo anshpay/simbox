@@ -23,6 +23,22 @@ reviews:
   abort_on_close: true
   path_filters:
     - "!docs/assets/**"
+  path_instructions:
+    - path: "src/simbox/guest/*.sh"
+      instructions: >
+        Prioritize macOS Bash 3.2 compatibility, bounded execution, signal-safe cleanup,
+        and idempotent rollback/recovery.
+    - path: ".github/workflows/*.yml"
+      instructions: >
+        Check least-privilege permissions, SHA-pinned actions, required branch-ruleset
+        check names, cache key isolation, and tested-artifact publishing integrity.
+    - path: "src/simbox/deploy/*.py"
+      instructions: >
+        Prioritize authentication boundaries, bounded resource use, concurrency correctness,
+        clean shutdown, and restricted CPU-only cloud compatibility.
+
+  slop_detection:
+    enabled: false
 
   auto_review:
     enabled: true
@@ -58,10 +74,24 @@ reviews:
       enabled: false
     pylint:
       enabled: false
+    # Trim heavy prose/JVM checks and duplicate SAST (semgrep, gitleaks, actionlint, zizmor,
+    # hadolint, yamllint, markdownlint, ast-grep, checkov, trivy, osvScanner, trufflehog stay on).
+    languagetool:
+      enabled: false
+    vale:
+      enabled: false
+    opengrep:
+      enabled: false
 
 knowledge_base:
   web_search:
     enabled: false
+  jira:
+    usage: "disabled"
+  linear:
+    usage: "disabled"
+  mcp:
+    usage: "disabled"
   code_guidelines:
     enabled: true
     filePatterns:

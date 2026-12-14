@@ -797,7 +797,7 @@ Connected Ports:
             with pytest.raises(IphoneBridgeError, match="Invalid display selector"):
                 validate_display_selector(bad)
 
-    def test_wrap_guest_timeout_compat32_success_and_kill_on_stall(self, tmp_path: Path) -> None:
+    def test_wrap_guest_timeout_compat32_validation_and_fast_commands(self) -> None:
         from simbox.iphone import _wrap_guest_timeout
 
         # Validation rejects invalid inputs.
@@ -831,6 +831,9 @@ Connected Ports:
             check=False,
         )
         assert proc_rc.returncode == 7
+
+    def test_wrap_guest_timeout_compat32_kill_on_stall(self, tmp_path: Path) -> None:
+        from simbox.iphone import _wrap_guest_timeout
 
         # Stalled multi-level grandchild ignoring SIGTERM is SIGKILLed promptly (<5s)
         # with unconditional leaf PID verification and returns 124 cleanly.
@@ -867,6 +870,9 @@ Connected Ports:
         else:
             pytest.fail(f"Stalled grandchild PID {leaf_pid} still present after 5s")
 
+    def test_wrap_guest_timeout_compat32_nested_grandchild(self) -> None:
+        from simbox.iphone import _wrap_guest_timeout
+
         # Multi-level grandchild `sh -c "sh -c 'sleep 8; echo leaked'"` is recursively killed
         # in ~1-3s (NOT 8s!) and never leaks output or holds stdout/stderr FDs open.
         nested_cmd = "sh -c \"sh -c 'sleep 8; echo leaked'\""
@@ -883,6 +889,9 @@ Connected Ports:
         assert proc_nested.returncode == 124
         assert "leaked" not in proc_nested.stdout
         assert elapsed_nested < 5.0, f"nested grandchild hung for {elapsed_nested:.2f}s"
+
+    def test_wrap_guest_timeout_compat32_bad_tmpdir(self, tmp_path: Path) -> None:
+        from simbox.iphone import _wrap_guest_timeout
 
         # Bad TMPDIR falls back to /tmp and still returns exit 124 on timeout.
         env_bad_tmp = dict(os.environ)

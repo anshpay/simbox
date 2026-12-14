@@ -141,20 +141,26 @@ jobs:
           cache-to: ${{ github.event_name == 'push' && format('type=gha,mode=max,scope={0}', matrix.target) || '' }}
 
       - name: Cache Playwright Chromium headless shell
+        id: pw-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
-          key: ms-playwright-${{ runner.os }}-ubuntu24.04-1.56.0
+          key: ms-playwright-${{ runner.os }}-${{ runner.arch }}-ubuntu24.04-1.56.0
 
       - name: Test restricted container, browser onboarding and volume replacement
         env:
           IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
+          PW_CACHE_HIT: ${{ steps.pw-cache.outputs.cache-hit }}
         run: |
           uv venv --python "$(command -v python3)" "$RUNNER_TEMP/pw-venv"
           uv pip install --python "$RUNNER_TEMP/pw-venv/bin/python" playwright==1.56.0
           pw_py="$RUNNER_TEMP/pw-venv/bin/python"
           probe_cmd='from playwright.sync_api import sync_playwright; p = sync_playwright().start(); b = p.chromium.launch(); b.close(); p.stop()'
-          if ! "$pw_py" -c "$probe_cmd" >/dev/null 2>&1; then
+          if [[ "$PW_CACHE_HIT" == "true" ]]; then
+            if ! "$pw_py" -c "$probe_cmd" >/dev/null 2>&1; then
+              "$pw_py" -m playwright install --with-deps chromium --only-shell
+            fi
+          else
             "$pw_py" -m playwright install chromium --only-shell
             if ! "$pw_py" -c "$probe_cmd" >/dev/null 2>&1; then
               "$pw_py" -m playwright install --with-deps chromium --only-shell

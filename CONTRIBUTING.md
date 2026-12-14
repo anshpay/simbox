@@ -16,16 +16,34 @@ pip install -e ".[dev]"
 
 ## Running Checks
 
-Before opening a pull request, run linting, formatting, type checking, guest shell verification, and the full test suite:
+Install `shellcheck` alongside the Python development dependencies (`pip install -e ".[dev]"` or `uv pip install -e ".[dev]"`). `./scripts/check-local.sh` runs Ruff lint, Ruff format, `mypy`, `shellcheck`, Bash 3.2 syntax checks, and pytest from your active virtual environment or `.venv`:
 
 ```bash
-ruff check .
-ruff format --check .
-mypy src/simbox
-shellcheck src/simbox/guest/*.sh
-for f in src/simbox/guest/*.sh; do bash -O compat32 -n "$f" || exit 1; done
-pytest -n auto
+# Fast inner loop while editing: runs only tests impacted by branch/uncommitted changes
+./scripts/check-local.sh changed
+
+# Re-run only previously failed pytest tests after fixing an error
+./scripts/check-local.sh failed
+
+# Focus on specific test files (skips xdist startup for 1-2 small suites)
+./scripts/check-local.sh tests/test_remote_worker.py tests/test_cli_ux.py
+
+# Full test suite without coverage
+./scripts/check-local.sh fast
+
+# Complete verification with coverage (default when no argument is given)
+./scripts/check-local.sh full
 ```
+
+For stacked PRs targeting a non-`main` base branch, pass `SIMBOX_BASE_REF=<base-branch> ./scripts/check-local.sh changed`.
+
+Before pushing a larger batch of edits, you can optionally run a local CodeRabbit pre-push check to catch issues before opening or updating a PR:
+
+```bash
+coderabbit review --agent --gate major --uncommitted --include-untracked
+```
+
+GitHub Actions still runs Python 3.12 through 3.14, packaging (`wheel-smoke`), shell checks, and `cloud-compatibility` on every PR.
 
 ## Cloud compatibility
 

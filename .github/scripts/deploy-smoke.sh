@@ -27,8 +27,8 @@ wait_for_healthz() {
 
 for port in 8081 9897; do
   container=$("$engine" run -d --cap-drop ALL --memory 512m \
-    -e "PORT=$port" -e SIMBOX_AUTO_TOKEN=1 -p "127.0.0.1::$port" \
-    -v "$volume:/data" "$image")
+    -e "PORT=$port" -e SIMBOX_AUTO_TOKEN=1 -e SIMBOX_WORKER_OFFLINE_SECONDS=3 \
+    -p "127.0.0.1::$port" -v "$volume:/data" "$image")
   url="http://$("$engine" port "$container" "$port/tcp")"
   wait_for_healthz "$url"
   if [[ "$port" == 8081 ]]; then

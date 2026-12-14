@@ -119,28 +119,48 @@ def execute(manager: OnboardingManager, data: dict[str, Any]) -> dict[str, Any]:
     return {"ok": True}
 
 
+_INITIAL_REPORT_WAIT_SECONDS = 0.35
+
+
 def serve(manager: OnboardingManager, origin: str, key: str) -> None:
+    report_lock = threading.Lock()
+    ready_event = threading.Event()
+    raw_state_event = getattr(manager, "state_event", None)
+    state_event = raw_state_event if isinstance(raw_state_event, threading.Event) else None
     report: dict[str, Any] = {}
 
     def refresh() -> None:
         nonlocal report
         while not manager.stop_event.is_set():
+            # Clear before probing so completions arriving mid-probe wake the next pass.
+            if state_event is not None:
+                state_event.clear()
             try:
-                report = summary(manager)
+                fresh = summary(manager)
             except (SimboxError, OSError, ValueError):
-                report = {"simulator": "check-failed"}
-            if manager.stop_event.wait(3):
+                fresh = {"simulator": "check-failed"}
+            with report_lock:
+                report = fresh
+            ready_event.set()
+            if manager.stop_event.is_set():
+                return
+            if state_event is not None:
+                state_event.wait(3)
+            elif manager.stop_event.wait(3):
                 return
 
     conn = connection(origin)
     reporter = threading.Thread(target=refresh, daemon=True)
     reporter.start()
+    ready_event.wait(_INITIAL_REPORT_WAIT_SECONDS)
     reply: dict[str, Any] = {}
     delay = 1
     try:
         while not manager.stop_event.is_set():
+            with report_lock:
+                current_report = dict(report)
             try:
-                message = exchange(conn, "poll", key, {"report": report, **reply})
+                message = exchange(conn, "poll", key, {"report": current_report, **reply})
                 delay = 1
                 reply = {}
             except Rejected:

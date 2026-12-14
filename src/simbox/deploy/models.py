@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import math
 import os
 import re
 import urllib.parse
@@ -33,6 +34,9 @@ MIN_MAX_UPLOAD_MB = 16
 MAX_MAX_UPLOAD_MB = 16_384  # 16 GiB (supports full Xcode.xip uploads if operator opts in)
 MIN_AUTH_TOKEN_LEN = 12
 MAX_AUTH_TOKEN_LEN = 512
+DEFAULT_WORKER_OFFLINE_SECONDS = 15.0
+MIN_WORKER_OFFLINE_SECONDS = 2.0
+MAX_WORKER_OFFLINE_SECONDS = 300.0
 
 VALID_DEV_BOOTSTRAP_MODES: frozenset[str] = frozenset({"no-xcode"})
 VALID_DEPLOY_MODES: frozenset[str] = frozenset({"full", "native", "dev-only"})
@@ -91,6 +95,75 @@ def parse_int_env(
         maximum=maximum,
         error_cls=HostCheckError,
     )
+
+
+def validate_worker_offline_seconds(
+    value: object,
+    *,
+    label: str = "worker_offline_seconds",
+) -> float:
+    """Validate a finite numeric worker offline timeout within [2, 300] seconds."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise HostCheckError(
+            f"{label} must be a finite number between {MIN_WORKER_OFFLINE_SECONDS:g} "
+            f"and {MAX_WORKER_OFFLINE_SECONDS:g}, got {value!r}"
+        )
+    try:
+        numeric = float(value)
+    except OverflowError as exc:
+        raise HostCheckError(
+            f"{label} must be between {MIN_WORKER_OFFLINE_SECONDS:g} "
+            f"and {MAX_WORKER_OFFLINE_SECONDS:g}, got overflow value"
+        ) from exc
+    if (
+        not math.isfinite(numeric)
+        or numeric < MIN_WORKER_OFFLINE_SECONDS
+        or numeric > MAX_WORKER_OFFLINE_SECONDS
+    ):
+        raise HostCheckError(
+            f"{label} must be between {MIN_WORKER_OFFLINE_SECONDS:g} "
+            f"and {MAX_WORKER_OFFLINE_SECONDS:g}, got {value!r}"
+        )
+    return numeric
+
+
+def parse_float_env(
+    raw: str | None,
+    *,
+    default: float,
+    minimum: float,
+    maximum: float,
+    label: str,
+) -> float:
+    """Parse a strict finite ASCII float environment variable within [minimum, maximum]."""
+    if raw is None:
+        return default
+    if not raw.isascii() or has_control_chars(raw):
+        raise HostCheckError(
+            f"Invalid number for {label}: {raw!r}",
+            hint=f"Expected a finite number between {minimum:g} and {maximum:g}.",
+        )
+    text = raw.strip()
+    if not text:
+        return default
+    if len(text) > 32:
+        raise HostCheckError(
+            f"Invalid number for {label}: {raw!r}",
+            hint=f"Expected a finite number between {minimum:g} and {maximum:g}.",
+        )
+    try:
+        value = float(text)
+    except (ValueError, OverflowError) as exc:
+        raise HostCheckError(
+            f"Invalid number for {label}: {raw!r}",
+            hint=f"Expected a finite number between {minimum:g} and {maximum:g}.",
+        ) from exc
+    if not math.isfinite(value) or value < minimum or value > maximum:
+        raise HostCheckError(
+            f"{label} must be between {minimum:g} and {maximum:g}, got {raw!r}",
+            hint=f"Set {label} to a finite number between {minimum:g} and {maximum:g}.",
+        )
+    return value
 
 
 def validate_listen_host(host: str) -> str:
@@ -318,6 +391,7 @@ class DeployConfig:
     default_preset: str = DEFAULT_DEVICE_PRESET
     gpu: str = "auto"
     max_upload_bytes: int = DEFAULT_MAX_UPLOAD_MB * 1024 * 1024
+    worker_offline_seconds: float = DEFAULT_WORKER_OFFLINE_SECONDS
 
     def to_safe_dict(self) -> dict[str, Any]:
         """Serialize configuration with secrets redacted."""
@@ -337,6 +411,7 @@ class DeployConfig:
             "default_preset": self.default_preset,
             "gpu": self.gpu,
             "max_upload_mb": self.max_upload_bytes // (1024 * 1024),
+            "worker_offline_seconds": self.worker_offline_seconds,
         }
 
     @classmethod
@@ -361,6 +436,7 @@ class DeployConfig:
         default_preset: str | None = None,
         gpu: str | None = None,
         max_upload_mb: int | None = None,
+        worker_offline_seconds: float | None = None,
     ) -> DeployConfig:
         """Build a validated DeployConfig using precedence: CLI args > env > defaults."""
         source = os.environ if env is None else env
@@ -551,6 +627,19 @@ class DeployConfig:
                 label="SIMBOX_MAX_UPLOAD_MB",
             )
 
+        if worker_offline_seconds is not None:
+            resolved_worker_offline_seconds = validate_worker_offline_seconds(
+                worker_offline_seconds, label="worker_offline_seconds"
+            )
+        else:
+            resolved_worker_offline_seconds = parse_float_env(
+                source.get("SIMBOX_WORKER_OFFLINE_SECONDS"),
+                default=DEFAULT_WORKER_OFFLINE_SECONDS,
+                minimum=MIN_WORKER_OFFLINE_SECONDS,
+                maximum=MAX_WORKER_OFFLINE_SECONDS,
+                label="SIMBOX_WORKER_OFFLINE_SECONDS",
+            )
+
         return cls(
             host=resolved_host,
             port=resolved_port,
@@ -569,6 +658,7 @@ class DeployConfig:
             default_preset=resolved_preset,
             gpu=resolved_gpu,
             max_upload_bytes=resolved_upload_mb * 1024 * 1024,
+            worker_offline_seconds=resolved_worker_offline_seconds,
         )
 
 
