@@ -3435,8 +3435,8 @@ def _retire_builtin_matches_and_override_locked(
         )
         if override_prefix and isinstance(unlink_exc, (FabricError, OSError)):
             raise FabricError(
-                f"{override_prefix}retiring remaining local simlock lease {rep.lease_id!r} "
-                f"on {clean_resource!r} failed: {unlink_exc}",
+                f"{override_prefix}local simlock lease cleanup for {clean_resource!r} "
+                f"was incomplete: {unlink_exc}",
                 hint=(
                     unlink_exc.hint
                     if isinstance(unlink_exc, FabricError)

@@ -7551,7 +7551,12 @@ def test_simlock_round45_case_variant_and_external_override_reporting(
 
         def _timeout_subprocess_run(argv: Sequence[str], **kw: Any) -> Any:
             seen_timeout_cmds.append(list(argv))
-            raise subprocess.TimeoutExpired(cmd=list(argv), timeout=float(kw.get("timeout", 10.0)))
+            raise subprocess.TimeoutExpired(
+                cmd=list(argv),
+                timeout=float(kw.get("timeout", 10.0)),
+                output=b"partial-stdout\n",
+                stderr=b"partial-stderr\n",
+            )
 
         with monkeypatch.context() as mp:
             mp.setattr(
@@ -7573,6 +7578,10 @@ def test_simlock_round45_case_variant_and_external_override_reporting(
                 release_simlock_lease(paths_p3b, res_serial, force=True, prefer_builtin=False)
         msg_p3b = str(exc_p3b.value)
         assert seen_timeout_cmds == [["/fake/simlock", "release", "lease-externalz00045"]]
+        assert exc_p3b.value.cmd == ("/fake/simlock", "release", "lease-externalz00045")
+        assert exc_p3b.value.returncode is None
+        assert exc_p3b.value.stdout == "partial-stdout\n"
+        assert exc_p3b.value.stderr == "partial-stderr\n"
         assert "Cooling barrier override completed" in msg_p3b
         assert "lease-builtina000045" in msg_p3b
         assert "lease-externalz00045" in msg_p3b
@@ -7696,19 +7705,19 @@ def test_simlock_round45_case_variant_and_external_override_reporting(
         assert "lease-builtina000045" in msg_p3d
         assert "Released simlock lease(s) (lease-externalz00045)" in msg_p3d
         assert "post-unlink barrier probe EIO" in msg_p3d
-        assert "retiring remaining local simlock lease" not in msg_p3d
-        assert "releasing remaining local simlock lease" not in msg_p3d
+        assert "was incomplete" not in msg_p3d
         assert interop_mod.is_simlock_cooling_barrier_held(paths_p3d, res_serial) is False
 
-    # (3e) Control for CR R46 #2: When unlinking Z ITSELF fails after overriding A (Z stays on
-    #      disk), the error accurately reports A's completed override and that retiring Z failed.
+    # (3e) CR R47 #1: In a multi-record local cleanup (active legacy B chosen as `rep` + expired
+    #      canonical Z), after overriding A, unlinking B succeeds and unlinking Z fails. The error
+    #      MUST report incomplete local cleanup without misattributing the failure to `rep` (B)!
     paths_p3e, dir_p3e = _setup_retired_guard_a_with_external_z(
-        tmp_path / "r46-local-unlink-fail", z_active=False
+        tmp_path / "r47-local-batch-unlink-fail", z_active=False
     )
     with interop_mod.acquire_simlock_cooling_barrier(
         paths_p3e,
         (res_serial,),
-        op_id="op-r46-p3e",
+        op_id="op-r47-p3e",
         lease_ids={res_serial: "lease-builtina000045"},
     ):
 
@@ -7722,24 +7731,44 @@ def test_simlock_round45_case_variant_and_external_override_reporting(
             with pytest.raises(OSError, match="sync eio p3e first"):
                 release_simlock_lease(paths_p3e, res_serial, force=True, prefer_builtin=True)
 
-        def _fail_sync_p3e_retry(directory: Path) -> None:
-            if (
-                directory == dir_p3e
-                and not interop_mod._pending_barrier_override_path(
-                    dir_p3e, "lease-builtina000045"
-                ).exists()
-            ):
-                raise OSError(errno.EIO, "sync eio before unlinking Z")
-            real_strict(directory)
+        # Add active legacy built-in lease B (selected as `rep`) alongside expired canonical Z.
+        legacy_b = dir_p3e / "legacy-builtin-b.json"
+        legacy_b.write_text(
+            json.dumps(
+                {
+                    "lease_id": "lease-builtinb000047",
+                    "resource": res_serial,
+                    "owner": "bob",
+                    "acquired_at": now_iso,
+                    "expires_at": exp_iso,
+                    "ttl_seconds": 300,
+                    "backend_mode": "builtin",
+                    "active": True,
+                    "expired": False,
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.chmod(legacy_b, 0o600)
+        canon_z = dir_p3e / f"{res_serial}.json"
+        real_path_unlink = Path.unlink
+
+        def _fail_unlink_z(self: Path, missing_ok: bool = False) -> None:
+            if self == canon_z:
+                raise OSError(errno.EIO, "unlink Z eio", str(self))
+            real_path_unlink(self, missing_ok=missing_ok)
 
         with monkeypatch.context() as mp:
-            mp.setattr(interop_mod, "_fsync_dir_strict", _fail_sync_p3e_retry)
+            mp.setattr(Path, "unlink", _fail_unlink_z)
             with pytest.raises(FabricError) as exc_p3e:
                 release_simlock_lease(paths_p3e, res_serial, force=True, prefer_builtin=True)
         msg_p3e = str(exc_p3e.value)
-        assert (dir_p3e / f"{res_serial}.json").exists()
+        assert not legacy_b.exists()
+        assert canon_z.exists()
         assert "Cooling barrier override completed" in msg_p3e
         assert "lease-builtina000045" in msg_p3e
-        assert "retiring remaining local simlock lease 'lease-externalz00045'" in msg_p3e
-        assert "sync eio before unlinking Z" in msg_p3e
+        assert f"local simlock lease cleanup for {res_serial!r} was incomplete" in msg_p3e
+        assert "unlink Z eio" in msg_p3e
+        assert f"{res_serial}.json" in msg_p3e
+        assert "lease-builtinb000047" not in msg_p3e
         assert interop_mod.is_simlock_cooling_barrier_held(paths_p3e, res_serial) is False
