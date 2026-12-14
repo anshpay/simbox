@@ -2609,11 +2609,15 @@ class MacTartVmDriver:
         *,
         store_fs_id: _StoreFsIdArg = _UNSET_STORE_FS_ID,
         attempt_id: str | None = None,
-    ) -> bool:
+    ) -> tuple[Literal["invoking", "dispatch", "unknown"], bool, str | None]:
         """Atomically downgrade a ``dispatch`` marker to ``invoking`` when recovery is permitted.
 
-        Returns True if ``invoking`` was durably persisted via atomic replacement + strict dir
-        sync; False if disk writes failed (leaving the fail-closed ``dispatch`` marker intact).
+        Returns ``(visible_state, durable, persist_error)``:
+        - ``("invoking", True, None)`` when both atomic replacement and strict directory sync
+          succeeded.
+        - On failure, reads back the on-disk marker under the held suspend lock and verifies its
+          ``attempt_id`` so callers distinguish a visible-but-unsynced ``"invoking"`` marker from
+          an intact ``"dispatch"`` marker or an unreadable/unconfirmed ``"unknown"`` state.
         """
         try:
             self._write_vm_suspend_pending(
@@ -2623,9 +2627,22 @@ class MacTartVmDriver:
                 state="invoking",
                 attempt_id=attempt_id,
             )
-            return True
-        except (FabricError, OSError):
-            return False
+            return ("invoking", True, None)
+        except (FabricError, OSError) as exc:
+            err_msg = str(exc)
+            try:
+                read_state, read_aid = self._read_vm_suspend_pending_info(
+                    tart_home,
+                    vm_name,
+                    store_fs_id=store_fs_id,
+                )
+            except (FabricError, OSError):
+                return ("unknown", False, err_msg)
+            if read_state in ("invoking", "dispatch") and (
+                attempt_id is None or read_aid == attempt_id
+            ):
+                return (read_state, False, err_msg)
+            return ("unknown", False, err_msg)
 
     def _clear_vm_suspend_pending(
         self,
@@ -5603,6 +5620,14 @@ class MacTartVmDriver:
             return False
 
         try:
+            obs_key = _store_observation_key(tart_home, store_fs_id)
+
+            def _invalidate_vm_observation() -> None:
+                if observed_store_vms_out is not None:
+                    prev_vms, prev_inv = observed_store_vms_out.get(obs_key, (None, set()))
+                    prev_inv.add(vm_name)
+                    observed_store_vms_out[obs_key] = (prev_vms, prev_inv)
+
             try:
                 self._verify_admitted_store_available(tart_home, store_fs_id)
             except _TartBootFailure:
@@ -5612,16 +5637,22 @@ class MacTartVmDriver:
                 ):
                     return False
                 if proc is not None:
+                    if proc.poll() is not None:
+                        return True
+                    _invalidate_vm_observation()
                     return self._terminate_spawned_proc(proc, deadline=deadline)
                 if child_pid is None:
                     return False
-                return self._terminate_verified_child_pid(
+                child_status = self._terminate_verified_child_pid_checked(
                     child_pid=child_pid,
                     child_fingerprint=child_fingerprint,
                     vm_name=vm_name,
                     deadline=deadline,
                     max_step_timeout=max_step_timeout,
                 )
+                if child_status != "already_gone":
+                    _invalidate_vm_observation()
+                return child_status != "failed"
 
             if not tart_bin:
                 return False
@@ -5629,7 +5660,6 @@ class MacTartVmDriver:
             pre_timeout = self._remaining_step_timeout(deadline, max_step_timeout)
             if pre_timeout is None:
                 return False
-            obs_key = _store_observation_key(tart_home, store_fs_id)
             try:
                 pre_vms = self._list_local_vms(tart_bin, timeout=pre_timeout, tart_home=tart_home)
                 self._verify_admitted_store_available(tart_home, store_fs_id)
@@ -5644,12 +5674,6 @@ class MacTartVmDriver:
                 prev_inv.discard(vm_name)
                 observed_store_vms_out[obs_key] = (pre_vms, prev_inv)
             live_vm = next((entry for entry in pre_vms if entry["name"] == vm_name), None)
-
-            def _invalidate_vm_observation() -> None:
-                if observed_store_vms_out is not None:
-                    prev_vms, prev_inv = observed_store_vms_out.get(obs_key, (None, set()))
-                    prev_inv.add(vm_name)
-                    observed_store_vms_out[obs_key] = (prev_vms, prev_inv)
 
             def _confirm_vm_not_running_post_action() -> bool:
                 if self._remaining_step_timeout(deadline, max_step_timeout) is None:
@@ -9894,15 +9918,15 @@ class MacTartVmDriver:
         if proc.returncode < 0:
             # Signal termination (`-SIGTERM`, `-SIGKILL`, etc.): `tart suspend` may already have
             # delivered SIGUSR1 before dying, but did NOT exit 0 -> downgrade `dispatch` ->
-            # `invoking` (or preserve fail-closed `dispatch` if downgrade fails).
-            downgraded = self._downgrade_vm_suspend_to_invoking(
-                pinned_tart_home,
-                clean_name,
-                store_fs_id=pinned_fs_id,
-                attempt_id=attempt_id,
-            )
-            sig_marker_state: Literal["dispatch", "invoking"] = (
-                "invoking" if downgraded else "dispatch"
+            # `invoking`. If downgrade persistence fails, readback under lock distinguishes a
+            # visible-but-unsynced `invoking` marker from intact `dispatch` or `unknown`.
+            sig_marker_state, sig_marker_durable, sig_persist_err = (
+                self._downgrade_vm_suspend_to_invoking(
+                    pinned_tart_home,
+                    clean_name,
+                    store_fs_id=pinned_fs_id,
+                    attempt_id=attempt_id,
+                )
             )
             marker_path = self._vm_suspend_pending_path(
                 pinned_tart_home, clean_name, store_fs_id=pinned_fs_id
@@ -9914,10 +9938,22 @@ class MacTartVmDriver:
             )
             if detail:
                 msg = f"{msg}: {detail}"
+            sig_data: dict[str, Any] = {
+                "device_id": clean_name,
+                "prior_state": prior_state,
+                "returncode": proc.returncode,
+                "signal_terminated": True,
+                "marker_state": sig_marker_state,
+                "marker_persisted": sig_marker_durable,
+                "suspend_marker_path": str(marker_path),
+                "lifecycle_transition": "unknown",
+            }
+            if sig_persist_err is not None:
+                sig_data["marker_persist_error"] = sanitize_detail(sig_persist_err)
             return (
-                sig_marker_state,
+                "invoking" if sig_marker_state == "invoking" else "dispatch",
                 attempt_id,
-                None,
+                sig_persist_err,
                 DriverActionResult(
                     ok=False,
                     backend=self.backend,
@@ -9926,15 +9962,7 @@ class MacTartVmDriver:
                     device=clean_name,
                     detail=sanitize_detail(msg),
                     duration_ms=self._duration_ms(started),
-                    data={
-                        "device_id": clean_name,
-                        "prior_state": prior_state,
-                        "returncode": proc.returncode,
-                        "signal_terminated": True,
-                        "marker_state": sig_marker_state,
-                        "suspend_marker_path": str(marker_path),
-                        "lifecycle_transition": "unknown",
-                    },
+                    data=sig_data,
                 ),
             )
 

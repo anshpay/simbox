@@ -15623,3 +15623,93 @@ class TestWarmPoolRound27Regressions:
             assert res.transition == "refused_simlock"
             assert boots == []
             assert saved is None or saved.lease_owner is None
+
+    def test_round34_cool_releases_verified_guard_despite_unrelated_simlock_eio(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """CR R34 #1: if an unrelated `.json` file in `interop/leases/` starts returning `EIO`
+        while `cool_pool_device` is running `stop_device`, cooling STILL cleans up its positively
+        identified UUID guard so another owner is not blocked once reads recover."""
+        import errno
+
+        from simbox.fabric import interop as interop_mod
+
+        backend = BackendKind.MAC_NATIVE
+        uuid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+        paths = SimboxPaths(home=tmp_path / "r34-cool-guard-eio")
+        leases_dir = paths.home / "interop" / "leases"
+        leases_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        unrelated_file = leases_dir / "unrelated-simlock.json"
+        unrelated_file.write_text('{"lease_id":"lease-unrelated"}', encoding="utf-8")
+        os.chmod(unrelated_file, 0o600)
+
+        now = utc_now_iso()
+        sf = warm_pool_state_path(paths)
+        sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        sf.write_text(
+            json.dumps(
+                WarmPoolSnapshot(
+                    slots=(
+                        WarmPoolSlot(
+                            slot_id=canonical_slot_id(backend, uuid_a),
+                            device_name=uuid_a,
+                            backend=backend,
+                            state="warm",
+                            aliases=(uuid_a, "sim-a"),
+                            updated_at=now,
+                        ),
+                    ),
+                    updated_at=now,
+                ).to_dict()
+            ),
+            encoding="utf-8",
+        )
+        os.chmod(sf, 0o600)
+
+        inject_eio = False
+        real_read = interop_mod.read_bounded_regular_bytes
+
+        def _flaky_read(path: Path, max_bytes: int) -> bytes:
+            if inject_eio and path == unrelated_file:
+                raise OSError(errno.EIO, "unrelated simlock EIO during stop")
+            return real_read(path, max_bytes)
+
+        class _InjectEioOnStopDriver(_FakeDriver):
+            def stop_device(self, device_name: str, *, dry_run: bool = False) -> DriverActionResult:
+                nonlocal inject_eio
+                inject_eio = True
+                return super().stop_device(device_name, dry_run=dry_run)
+
+        drv = _InjectEioOnStopDriver(
+            backend,
+            provenance=HardwareProvenance.APPLE_HARDWARE,
+            devices={uuid_a: {"name": "sim-a", "udid": uuid_a, "state": "Booted"}},
+        )
+        with monkeypatch.context() as mp:
+            mp.setattr(interop_mod, "read_bounded_regular_bytes", _flaky_read)
+            res = cool_pool_device(
+                paths,
+                device_name=uuid_a,
+                backend=backend,
+                driver=drv,
+                allow_stop=True,
+            )
+        assert inject_eio is True
+        # Post-stop guard verification fails closed on the unrelated EIO, AND cleanup MUST still
+        # release the positively identified UUID guard while leaving `unrelated_file` untouched!
+        assert res.data["backend_cool_ok"] is True
+        assert res.data["guard_exclusivity_lost"] is True
+        assert not (leases_dir / f"{uuid_a}.json").exists()
+        assert unrelated_file.is_file()
+        assert list_simlock_leases(paths) == ()
+        # Once reads recover, another owner can immediately acquire the simulator cleanly!
+        acq = acquire_warm_slot(
+            paths,
+            device_name=uuid_a,
+            backend=backend,
+            owner="owner-next",
+            driver=drv,
+        )
+        assert acq.ok is True
+        assert acq.slot is not None
+        assert acq.slot.lease_owner == "owner-next"

@@ -618,6 +618,29 @@ def _find_matching_simlock_lease_files_locked(
         elif status == "corrupt" and stem_matches:
             matches.append((entry, None))
     matches.sort(key=lambda item: (item[0].name != canonical_file.name, item[0].name))
+    # CodeRabbit R34 #2: When the canonical record exists and parsed cleanly, its state is
+    # authoritative over any surviving non-canonical legacy duplicate carrying the exact same
+    # `(lease_id, backend_mode)` so a shorter renewal can never be extended by an un-unlinked
+    # older copy. Distinct lease IDs stay untouched and still block conflicting grants/renewals.
+    canon_lease = next(
+        (ml for mp, ml in matches if mp == canonical_file and ml is not None),
+        None,
+    )
+    if canon_lease is not None:
+        matches = [
+            (
+                mp,
+                canon_lease
+                if (
+                    mp != canonical_file
+                    and ml is not None
+                    and ml.lease_id == canon_lease.lease_id
+                    and ml.backend_mode == canon_lease.backend_mode
+                )
+                else ml,
+            )
+            for mp, ml in matches
+        ]
     return canonical_file, matches
 
 
@@ -672,6 +695,57 @@ def _assert_canonical_lease_file_not_foreign_locked(
 def _released_tombstone_path(leases_dir: Path, lease_id: str) -> Path:
     digest = hashlib.sha256(lease_id.encode("utf-8")).hexdigest()[:24]
     return leases_dir / f".released-{digest}"
+
+
+def _write_released_tombstone_locked(leases_dir: Path, lease_id: str) -> None:
+    """Persist an ID-scoped ``0o600`` tombstone to purge surviving duplicates of ``lease_id``."""
+    tomb = _released_tombstone_path(leases_dir, lease_id)
+    tomb_flags = (
+        os.O_CREAT | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    )
+    tomb_fd = os.open(tomb, tomb_flags, 0o600)
+    try:
+        os.fsync(tomb_fd)
+    finally:
+        os.close(tomb_fd)
+    fsync_dir(leases_dir)
+
+
+def _cleanup_alternate_lease_files_locked(
+    leases_dir: Path,
+    canonical_file: Path,
+    matches: Sequence[tuple[Path, SimlockLease | None]],
+    *,
+    published_lease_id: str,
+) -> None:
+    """Remove distinct non-canonical legacy lease files after publishing ``canonical_file``.
+
+    Uses :func:`_is_distinct_lstat_file` so an ``lstat`` failure can never unlink the freshly
+    published canonical entry on a case-insensitive filesystem. If an older superseded lease ID
+    could not be confirmed distinct and unlinked, writes an ID-scoped tombstone so the superseded
+    record can never resurface later.
+    """
+    removed_alt = False
+    for alt_path, alt_lease in matches:
+        if alt_path == canonical_file:
+            continue
+        if _is_distinct_lstat_file(alt_path, canonical_file):
+            try:
+                alt_path.unlink(missing_ok=True)
+                removed_alt = True
+                continue
+            except OSError:
+                pass
+        if (
+            alt_lease is not None
+            and alt_lease.lease_id != published_lease_id
+            and not _same_lstat_file(alt_path, canonical_file)
+        ):
+            with contextlib.suppress(OSError):
+                _write_released_tombstone_locked(leases_dir, alt_lease.lease_id)
+    if removed_alt:
+        with contextlib.suppress(OSError):
+            fsync_dir(leases_dir)
 
 
 def _any_other_lease_file_has_id(leases_dir: Path, lease_id: str, *, exclude: Path) -> bool:
@@ -1511,17 +1585,12 @@ def acquire_simlock_lease(
                                 hint="Increase --ttl or retry lease acquisition.",
                             )
                         atomic_write_json(coord_file, ext_lease.to_dict(), mode=0o600)
-                        removed_alt = False
-                        for alt_path, _alt_lease in matches_after:
-                            if alt_path != coord_file and _is_distinct_lstat_file(
-                                alt_path, coord_file
-                            ):
-                                with contextlib.suppress(OSError):
-                                    alt_path.unlink(missing_ok=True)
-                                    removed_alt = True
-                        if removed_alt:
-                            with contextlib.suppress(OSError):
-                                fsync_dir(coord_dir)
+                        _cleanup_alternate_lease_files_locked(
+                            coord_dir,
+                            coord_file,
+                            matches_after,
+                            published_lease_id=ext_lease.lease_id,
+                        )
                         # CodeRabbit R30 #2: Re-check deadline AFTER write/cleanup while still
                         # holding the directory lock so an already-expired grant is never published!
                         if datetime.now(UTC) >= commit_exp:
@@ -1675,15 +1744,12 @@ def acquire_simlock_lease(
         # Unlink any alternate-spelling legacy files ONLY AFTER the canonical file is durable,
         # checking (st_dev, st_ino) so case-insensitive filesystems (macOS APFS) never unlink
         # the freshly written lease via an alternate-case path to the same directory entry!
-        removed_alt = False
-        for alt_path, _alt_lease in matches:
-            if alt_path != lease_file and _is_distinct_lstat_file(alt_path, lease_file):
-                with contextlib.suppress(OSError):
-                    alt_path.unlink(missing_ok=True)
-                    removed_alt = True
-        if removed_alt:
-            with contextlib.suppress(OSError):
-                fsync_dir(leases_dir)
+        _cleanup_alternate_lease_files_locked(
+            leases_dir,
+            lease_file,
+            matches,
+            published_lease_id=lease.lease_id,
+        )
         return lease
 
 
@@ -1720,9 +1786,43 @@ def release_simlock_lease(
         coord_leases_dir = _simlock_leases_dir(paths)
         with _simlock_dir_lock(coord_leases_dir, timeout_seconds=clean_timeout):
             now = datetime.now(UTC)
-            _canonical_file, matches = _find_matching_simlock_lease_files_locked(
-                coord_leases_dir, clean_resource, now
-            )
+            try:
+                _canonical_file, matches = _find_matching_simlock_lease_files_locked(
+                    coord_leases_dir, clean_resource, now
+                )
+            except FabricError:
+                # CodeRabbit R34 #1: Keep the full directory scan fail-closed for new grants, but
+                # allow positively identified built-in guard cleanup (resource + lease_id + owner)
+                # to verify and remove ONLY its canonical record when an unrelated `.json` entry
+                # returns `EIO`; leave all unreadable aliases untouched.
+                if prefer_builtin and clean_lease_id is not None and clean_owner is not None:
+                    canon_key = canonical_simlock_resource_key(clean_resource)
+                    canon_file = coord_leases_dir / f"{canon_key}.json"
+                    c_status, c_lease, _c_err = _read_lease_file_status(canon_file, now)
+                    if (
+                        c_status == "ok"
+                        and c_lease is not None
+                        and c_lease.backend_mode == "builtin"
+                        and canonical_simlock_resource_key(c_lease.resource) == canon_key
+                        and c_lease.lease_id == clean_lease_id
+                        and c_lease.owner == clean_owner
+                    ):
+                        canon_file.unlink(missing_ok=True)
+                        with contextlib.suppress(OSError):
+                            fsync_dir(coord_leases_dir)
+                        return {
+                            "ok": True,
+                            "released": True,
+                            "resource": clean_resource,
+                            "lease_id": c_lease.lease_id,
+                            "owner": c_lease.owner,
+                            "backend_mode": "builtin",
+                            "detail": (
+                                f"Released built-in simlock lease {c_lease.lease_id} "
+                                f"for {clean_resource}."
+                            ),
+                        }
+                raise
             parsed_matches = [
                 (match_path, match_lease)
                 for match_path, match_lease in matches
@@ -1964,22 +2064,10 @@ def release_simlock_lease(
                     # External release already succeeded; record an ID-scoped tombstone (0o600)
                     # so subsequent locked reads immediately unblock this resource without
                     # re-running external release or ever affecting a newer lease ID.
-                    tomb = _released_tombstone_path(
-                        coord_leases_dir, tracked_external_lease.lease_id
-                    )
-                    tomb_flags = (
-                        os.O_CREAT
-                        | os.O_WRONLY
-                        | getattr(os, "O_NOFOLLOW", 0)
-                        | getattr(os, "O_CLOEXEC", 0)
-                    )
                     try:
-                        tomb_fd = os.open(tomb, tomb_flags, 0o600)
-                        try:
-                            os.fsync(tomb_fd)
-                        finally:
-                            os.close(tomb_fd)
-                        fsync_dir(coord_leases_dir)
+                        _write_released_tombstone_locked(
+                            coord_leases_dir, tracked_external_lease.lease_id
+                        )
                     except OSError as tomb_exc:
                         raise FabricError(
                             f"External simlock lease {clean_lease_id} was released, but local "
@@ -2039,6 +2127,7 @@ def list_simlock_leases(
     found: list[SimlockLease] = []
     with _simlock_dir_lock(leases_dir):
         now = datetime.now(UTC)
+        parsed_entries: list[tuple[Path, SimlockLease]] = []
         for entry in sorted(leases_dir.iterdir(), key=lambda p: p.name):
             if not entry.name.endswith(".json"):
                 continue
@@ -2049,6 +2138,25 @@ def list_simlock_leases(
                     hint="Verify storage health/permissions and retry.",
                 )
             if status != "ok" or lease is None:
+                continue
+            parsed_entries.append((entry, lease))
+        # CodeRabbit R34 #2: Canonical records are authoritative over surviving non-canonical
+        # legacy duplicates carrying the exact same `(canonical_key, lease_id, backend_mode)`.
+        canonical_keys: set[tuple[str, str, str]] = {
+            (
+                canonical_simlock_resource_key(lease.resource),
+                lease.lease_id,
+                lease.backend_mode,
+            )
+            for entry, lease in parsed_entries
+            if entry.name == f"{canonical_simlock_resource_key(lease.resource)}.json"
+        }
+        for entry, lease in parsed_entries:
+            canon_key = canonical_simlock_resource_key(lease.resource)
+            if (
+                entry.name != f"{canon_key}.json"
+                and (canon_key, lease.lease_id, lease.backend_mode) in canonical_keys
+            ):
                 continue
             if lease.expired and not include_expired:
                 continue

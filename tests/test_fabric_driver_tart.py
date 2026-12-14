@@ -16833,6 +16833,26 @@ class TestTartLifecycleAndRollback:
         assert suspend_calls_d == 1
         assert marker_d.is_file()
 
+        # Same-state attempt-ID isolation control (CR R34 nitpick): replacing attempt A's marker
+        # with a `dispatch` marker for attempt B MUST report `dispatch` (NOT cached `accepted`)
+        # and MUST NOT rewrite attempt B's marker as `accepted`!
+        drv_d._write_vm_suspend_pending(
+            store_d, vm_d, state="dispatch", attempt_id="attempt-b-dispatch-id"
+        )
+        list_calls_d = 0
+        clock_d[0] = 5150.0
+        with monkeypatch.context() as mp:
+            mp.setattr(mac_tart_vm.time, "monotonic", lambda: clock_d[0])
+            mp.setattr(mac_tart_vm, "run_bounded", _fake_run_d)
+            same_state_b = drv_d.suspend_device(vm_d, timeout=10.0)
+        assert same_state_b.ok is False
+        assert same_state_b.data["marker_state"] == "dispatch"
+        assert "marker_persisted" not in same_state_b.data
+        assert suspend_calls_d == 1
+        same_state_doc = json.loads(marker_d.read_text(encoding="utf-8"))
+        assert same_state_doc["state"] == "dispatch"
+        assert same_state_doc["attempt_id"] == "attempt-b-dispatch-id"
+
         # Simulate Process B replacing attempt A's marker at the SAME path with an `invoking`
         # marker carrying a DIFFERENT `attempt_id`: retry MUST follow attempt B's unconfirmed
         # policy (refusing resend by default and exposing `invoking`, NOT treating B as accepted
@@ -17399,13 +17419,15 @@ class TestTartLifecycleAndRollback:
                 known_stores=[str(store_other)],
             )
         list_calls_other = 0
+        seen_tart_homes: list[str] = []
 
         def _fake_run_other(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
             nonlocal list_calls_other
             if argv[1] == "list":
                 list_calls_other += 1
                 env = kw.get("env") or {}
-                th = env.get("TART_HOME", "")
+                th = str(env.get("TART_HOME", ""))
+                seen_tart_homes.append(th)
                 running = Path(th) == store_other
                 return _completed(
                     argv,
@@ -17428,6 +17450,7 @@ class TestTartLifecycleAndRollback:
         assert res_target.ok is True
         assert res_target.data["already_stopped"] is True
         assert list_calls_other == 2
+        assert seen_tart_homes == [str(store_target), str(store_other)]
 
         # (b) Recovery observes VM running, reaps its owned child, and follow-up `tart list` fails
         #     with `EIO` -> `stop_device()` returns unconfirmed (`state='unknown'`,
@@ -17836,6 +17859,11 @@ class TestTartLifecycleAndRollback:
             if directory == marker_2.parent:
                 dir_sync_calls += 1
                 if dir_sync_calls == 1:
+                    # CR R34 outside-diff #4: prove `dispatch` actually replaced `invoking` on
+                    # disk BEFORE injecting the directory-sync failure so restoration is exercised!
+                    pre_sync_doc = json.loads(marker_2.read_text(encoding="utf-8"))
+                    assert pre_sync_doc["state"] == "dispatch"
+                    assert pre_sync_doc["attempt_id"] != "prior-inv-attempt-1"
                     raise OSError(errno.EIO, "first dir sync EIO after dispatch replace")
             real_fsync_dir(directory)
 
@@ -17871,6 +17899,228 @@ class TestTartLifecycleAndRollback:
         assert ok_2.ok is True
         assert suspend_calls_2 == 1
         assert not marker_2.exists()
+
+    def test_round34_signal_downgrade_readback_and_store_error_recovery_invalidation(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """CR R34 outside-diff #1 & #2:
+        1. Signal-termination downgrade failure reads back the marker under lock to report visible
+           state (`invoking`, `dispatch`, or `unknown`) separately from durability
+           (`marker_persisted=False`).
+        2. When a transient store-verification failure sends recovery through the early termination
+           branch, acting on a live child invalidates the target's stop observation so
+           `stop_device()` returns unconfirmed (`state='unknown'`) even if store I/O recovers
+           before housekeeping's final store check."""
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+
+        # 1a. Signal termination: `invoking` write replaces `dispatch`, THEN dir sync fails ->
+        #     reports `marker_state == "invoking"` AND `marker_persisted is False`!
+        paths_1a = SimboxPaths(home=tmp_path / "home-r34-sig-visible")
+        store_1a = (tmp_path / "store-r34-sig-visible").resolve()
+        store_1a.mkdir()
+        vm_1a = "vm-r34-sig-visible"
+        drv_1a = MacTartVmDriver(paths=paths_1a, tart_home=store_1a, poll_interval=0.005)
+        marker_1a = drv_1a._vm_suspend_pending_path(store_1a, vm_1a)
+        real_fsync_dir = mac_tart_vm._fsync_dir_strict
+        fail_sync_1a = False
+
+        def _run_1a(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            nonlocal fail_sync_1a
+            if argv[1] == "list":
+                return _completed(
+                    argv,
+                    stdout=_tart_list_payload(
+                        [{"Source": "local", "Name": vm_1a, "State": "running", "Running": True}]
+                    ),
+                )
+            if argv[1] == "suspend":
+                fail_sync_1a = True
+                return _completed(argv, returncode=-signal.SIGTERM, stderr="killed")
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        def _sync_1a(directory: Path) -> None:
+            if fail_sync_1a and directory == marker_1a.parent:
+                raise OSError(errno.EIO, "invoking dir sync EIO")
+            real_fsync_dir(directory)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(mac_tart_vm, "run_bounded", _run_1a)
+            mp.setattr(mac_tart_vm, "_fsync_dir_strict", _sync_1a)
+            res_1a = drv_1a.suspend_device(vm_1a, timeout=5.0)
+        assert res_1a.ok is False
+        assert res_1a.data["marker_state"] == "invoking"
+        assert res_1a.data["marker_persisted"] is False
+        assert "invoking dir sync EIO" in res_1a.data["marker_persist_error"]
+        assert json.loads(marker_1a.read_text(encoding="utf-8"))["state"] == "invoking"
+
+        # 1b. Signal termination: `invoking` atomic write fails BEFORE replacement -> readback
+        #     confirms `dispatch` remains intact -> `marker_state == "dispatch"`,
+        #     `marker_persisted is False`!
+        paths_1b = SimboxPaths(home=tmp_path / "home-r34-sig-dispatch")
+        store_1b = (tmp_path / "store-r34-sig-dispatch").resolve()
+        store_1b.mkdir()
+        vm_1b = "vm-r34-sig-dispatch"
+        drv_1b = MacTartVmDriver(paths=paths_1b, tart_home=store_1b, poll_interval=0.005)
+        marker_1b = drv_1b._vm_suspend_pending_path(store_1b, vm_1b)
+        real_atomic = mac_tart_vm.atomic_write_bytes
+
+        def _run_sig(vm_target: str) -> Callable[..., subprocess.CompletedProcess[str]]:
+            def _r(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+                if argv[1] == "list":
+                    return _completed(
+                        argv,
+                        stdout=_tart_list_payload(
+                            [
+                                {
+                                    "Source": "local",
+                                    "Name": vm_target,
+                                    "State": "running",
+                                    "Running": True,
+                                }
+                            ]
+                        ),
+                    )
+                if argv[1] == "suspend":
+                    return _completed(argv, returncode=-signal.SIGTERM, stderr="killed")
+                raise AssertionError(f"Unexpected cmd: {argv}")
+
+            return _r
+
+        with monkeypatch.context() as mp:
+            mp.setattr(mac_tart_vm, "run_bounded", _run_sig(vm_1b))
+            mp.setattr(
+                mac_tart_vm,
+                "atomic_write_bytes",
+                lambda p, d, mode=0o600: (
+                    (_ for _ in ()).throw(OSError(errno.ENOSPC, "invoking enospc"))
+                    if p == marker_1b and b'"invoking"' in d
+                    else real_atomic(p, d, mode=mode)
+                ),
+            )
+            res_1b = drv_1b.suspend_device(vm_1b, timeout=5.0)
+        assert res_1b.ok is False
+        assert res_1b.data["marker_state"] == "dispatch"
+        assert res_1b.data["marker_persisted"] is False
+        assert json.loads(marker_1b.read_text(encoding="utf-8"))["state"] == "dispatch"
+
+        # 1c. Signal termination: `invoking` write fails AND readback fails -> reports
+        #     `marker_state == "unknown"` and `marker_persisted is False`!
+        paths_1c = SimboxPaths(home=tmp_path / "home-r34-sig-unknown")
+        store_1c = (tmp_path / "store-r34-sig-unknown").resolve()
+        store_1c.mkdir()
+        vm_1c = "vm-r34-sig-unknown"
+        drv_1c = MacTartVmDriver(paths=paths_1c, tart_home=store_1c, poll_interval=0.005)
+        marker_1c = drv_1c._vm_suspend_pending_path(store_1c, vm_1c)
+        real_read_info = drv_1c._read_vm_suspend_pending_info
+        fail_readback = False
+
+        def _flaky_read_info(
+            th: Path | None, name: str, *, store_fs_id: Any = mac_tart_vm._UNSET_STORE_FS_ID
+        ) -> tuple[Any, str | None]:
+            if fail_readback:
+                return ("error", None)
+            return real_read_info(th, name, store_fs_id=store_fs_id)
+
+        def _fail_invoking_and_readback(p: Path, d: bytes, *, mode: int = 0o600) -> None:
+            nonlocal fail_readback
+            if p == marker_1c and b'"invoking"' in d:
+                fail_readback = True
+                raise OSError(errno.EIO, "invoking write EIO")
+            real_atomic(p, d, mode=mode)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(mac_tart_vm, "run_bounded", _run_sig(vm_1c))
+            mp.setattr(mac_tart_vm, "atomic_write_bytes", _fail_invoking_and_readback)
+            mp.setattr(drv_1c, "_read_vm_suspend_pending_info", _flaky_read_info)
+            res_1c = drv_1c.suspend_device(vm_1c, timeout=5.0)
+        assert res_1c.ok is False
+        assert res_1c.data["marker_state"] == "unknown"
+        assert res_1c.data["marker_persisted"] is False
+
+        # 2. CR R34 outside-diff #2: Transient store check error sends recovery into early
+        #    termination branch with a live `proc` whose termination fails -> invalidates stop
+        #    observation so `stop_device()` returns `ok=False, state="unknown"` even after store
+        #    checks recover!
+        paths_2 = SimboxPaths(home=tmp_path / "home-r34-store-err-inv")
+        store_2 = (tmp_path / "store-r34-store-err-inv").resolve()
+        store_2.mkdir()
+        fs_2 = mac_tart_vm._stat_store_fs_identity(store_2)
+        assert fs_2 is not None
+        vm_2 = "vm-r34-store-err-inv"
+        drv_2 = MacTartVmDriver(paths=paths_2, tart_home=store_2, poll_interval=0.005)
+        tok_2 = "55556666777788889999aaaabbbbcccc"
+        now_s = time.time()
+        key_2 = mac_tart_vm._sla_reservation_key(str(store_2), vm_2, store_fs_id=fs_2)
+        with drv_2._sla_lock():
+            drv_2._save_sla_ledger(
+                {
+                    key_2: {
+                        "tart_home": str(store_2),
+                        "vm_name": vm_2,
+                        "pid": os.getpid(),
+                        "token": tok_2,
+                        "prior_state": "stopped",
+                        "acquired_at": now_s - 5.0,
+                        "expires_at": now_s + 300.0,
+                        "store_dev": fs_2[0],
+                        "store_ino": fs_2[1],
+                        "cleanup_retry_needed": True,
+                    }
+                },
+                known_stores=[str(store_2)],
+            )
+        live_proc_2 = _FakePopen(["tart", "run", vm_2])
+        drv_2._record_pending_failed_cleanup(
+            tok_2,
+            vm_name=vm_2,
+            tart_home=store_2,
+            store_fs_id=fs_2,
+            prior_state="stopped",
+            proc=live_proc_2,
+            tart_bin="/opt/homebrew/bin/tart",
+        )
+        real_verify = drv_2._verify_admitted_store_available
+        verify_calls = 0
+        term_calls = 0
+
+        def _transient_store_fail(th: Path, expected_fs_id: tuple[int, int] | None) -> None:
+            nonlocal verify_calls
+            verify_calls += 1
+            # 1st call: initial stop_device post-list verify (succeeds)
+            # 2nd call: inside `_execute_fenced_recovery_cleanup` -> transient failure!
+            # 3rd call: `_run_stop_housekeeping` final store check -> succeeds!
+            if verify_calls == 2:
+                raise mac_tart_vm._TartBootFailure("transient store EIO during recovery")
+            real_verify(th, expected_fs_id)
+
+        def _fail_term(*_a: Any, **_kw: Any) -> bool:
+            nonlocal term_calls
+            term_calls += 1
+            return False
+
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                mac_tart_vm,
+                "run_bounded",
+                lambda argv, **_kw: _completed(
+                    argv,
+                    stdout=_tart_list_payload(
+                        [{"Source": "local", "Name": vm_2, "State": "stopped", "Running": False}]
+                    ),
+                ),
+            )
+            mp.setattr(drv_2, "_verify_admitted_store_available", _transient_store_fail)
+            mp.setattr(drv_2, "_terminate_spawned_proc", _fail_term)
+            res_2 = drv_2.stop_device(vm_2)
+        assert verify_calls == 3
+        assert term_calls == 1
+        assert res_2.ok is False
+        assert res_2.data["state"] == "unknown"
+        assert res_2.data["lifecycle_transition"] == "unknown"
 
 
 # ---------------------------------------------------------------------------

@@ -4575,7 +4575,7 @@ def test_simlock_round33_lstat_cleanup_unreadable_alias_and_release_tombstone(
     rel_dir = paths_rel.home / "interop" / "leases"
     rel_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     rel_canon = rel_dir / "emulator-5556.json"
-    rel_alt = rel_dir / "EMULATOR-5556.json"
+    rel_alt = rel_dir / "legacy-release-copy.json"
     rel_other = rel_dir / "custom-keep-other.json"
     shared_record = json.dumps(
         {
@@ -4649,3 +4649,182 @@ def test_simlock_round33_lstat_cleanup_unreadable_alias_and_release_tombstone(
     assert not rel_alt.exists()
     assert not tomb_path.exists()
     assert rel_other.is_file()
+
+
+def test_simlock_round34_verified_guard_cleanup_and_canonical_shorter_renewal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR R34 #1 & #2:
+    1. An unrelated unreadable `.json` file still blocks new grants (`acquire_simlock_lease`),
+       but does NOT prevent releasing a positively identified built-in guard (`resource`,
+       `lease_id`, `owner`), while leaving unreadable aliases untouched and still failing closed
+       when credentials do not match.
+    2. Shortening a renewal from a legacy uppercase record (`EMULATOR-5556.json`) onto the
+       canonical record (`emulator-5556.json`) makes the canonical deadline authoritative even if
+       post-write `lstat` fails leaving the older copy on disk; after the shorter deadline passes,
+       both `list_simlock_leases` and a new owner's `acquire_simlock_lease` see it expired, and
+       an ID-scoped tombstone prevents the superseded legacy copy from resurfacing if cleanup
+       fails again."""
+    import errno
+
+    from simbox.fabric import interop as interop_mod
+
+    clock = [datetime(2026, 6, 1, 19, 0, 0, tzinfo=UTC)]
+
+    class _ClockDatetime(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:
+            return clock[0]
+
+    monkeypatch.setattr("simbox.fabric.interop.datetime", _ClockDatetime)
+
+    # 1. CR R34 #1: Verified built-in guard release succeeds despite unrelated `.json` EIO.
+    paths_g = SimboxPaths(home=tmp_path / "r34-guard-cleanup")
+    guard_uuid = "11111111-aaaa-4bbb-8ccc-111111111111"
+    guard = acquire_simlock_lease(
+        paths_g,
+        guard_uuid,
+        owner="simbox-cool-op1",
+        ttl_seconds=300,
+        process_scoped=True,
+        prefer_builtin=True,
+    )
+    leases_g = paths_g.home / "interop" / "leases"
+    unrelated_eio = leases_g / "unrelated-record.json"
+    unrelated_eio.write_text('{"lease_id":"lease-other"}', encoding="utf-8")
+    os.chmod(unrelated_eio, 0o600)
+    guard_file = leases_g / f"{guard_uuid}.json"
+    assert guard_file.is_file()
+
+    real_read_bytes = interop_mod.read_bounded_regular_bytes
+
+    def _eio_on_unrelated(path: Path, max_bytes: int) -> bytes:
+        if path == unrelated_eio:
+            raise OSError(errno.EIO, "unrelated EIO")
+        return real_read_bytes(path, max_bytes)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(interop_mod, "read_bounded_regular_bytes", _eio_on_unrelated)
+        # New grant MUST still fail closed on the unreadable file.
+        with pytest.raises(FabricError, match="Failed to read simlock lease file"):
+            acquire_simlock_lease(
+                paths_g, guard_uuid, owner="other-owner", ttl_seconds=60, prefer_builtin=True
+            )
+        # Uncredentialed / wrong-owner / wrong-id release MUST still fail closed.
+        with pytest.raises(FabricError, match="Failed to read simlock lease file"):
+            release_simlock_lease(
+                paths_g,
+                guard_uuid,
+                lease_id=guard.lease_id,
+                owner="wrong-owner",
+                prefer_builtin=True,
+            )
+        with pytest.raises(FabricError, match="Failed to read simlock lease file"):
+            release_simlock_lease(
+                paths_g,
+                guard_uuid,
+                owner="simbox-cool-op1",
+                prefer_builtin=True,
+            )
+        assert guard_file.is_file()
+        # Positively identified guard cleanup (resource + lease_id + owner) succeeds and leaves
+        # `unrelated_eio` untouched!
+        rel = release_simlock_lease(
+            paths_g,
+            guard_uuid,
+            lease_id=guard.lease_id,
+            owner="simbox-cool-op1",
+            prefer_builtin=True,
+        )
+    assert rel["ok"] is True
+    assert rel["released"] is True
+    assert not guard_file.exists()
+    assert unrelated_eio.is_file()
+
+    # 2. CR R34 #2: Canonical shorter renewal supersedes surviving older legacy duplicate.
+    paths_ren = SimboxPaths(home=tmp_path / "r34-shorter-renewal")
+    ren_dir = paths_ren.home / "interop" / "leases"
+    ren_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    legacy_copy = ren_dir / "legacy-emulator-5556.json"
+    canon_copy = ren_dir / "emulator-5556.json"
+    now_iso = clock[0].isoformat().replace("+00:00", "Z")
+    ten_min_iso = (clock[0] + timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
+    legacy_copy.write_text(
+        json.dumps(
+            {
+                "lease_id": "lease-shorten-r34",
+                "resource": "emulator-5556",
+                "owner": "owner-1",
+                "acquired_at": now_iso,
+                "expires_at": ten_min_iso,
+                "ttl_seconds": 600,
+                "backend_mode": "builtin",
+                "pid": None,
+                "hostname": "host-a",
+                "process_scoped": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.chmod(legacy_copy, 0o600)
+
+    real_lstat_id = interop_mod._lstat_file_identity
+    real_atomic_write_json = interop_mod.atomic_write_json
+    wrote_canon = False
+
+    def _track_canon_write(path: Path, payload: Any, *, mode: int = 0o600) -> None:
+        nonlocal wrote_canon
+        real_atomic_write_json(path, payload, mode=mode)
+        if path == canon_copy:
+            wrote_canon = True
+
+    def _fail_legacy_lstat(path: Path) -> tuple[int, int] | None:
+        if wrote_canon and path == legacy_copy:
+            return None
+        return real_lstat_id(path)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(interop_mod, "atomic_write_json", _track_canon_write)
+        mp.setattr(interop_mod, "_lstat_file_identity", _fail_legacy_lstat)
+        renewed = acquire_simlock_lease(
+            paths_ren,
+            "emulator-5556",
+            owner="owner-1",
+            ttl_seconds=60,
+            reentrant=True,
+            prefer_builtin=True,
+        )
+    assert renewed.lease_id == "lease-shorten-r34"
+    assert canon_copy.is_file()
+    assert legacy_copy.is_file()
+
+    # Advance 90 seconds (past renewed 60s TTL, still well before old 10m deadline):
+    # - `list_simlock_leases` sees the canonical 60s deadline as authoritative -> empty!
+    # - New owner `"owner-2"` acquires cleanly even if `lstat` fails on `legacy_copy` again;
+    #   the ID-scoped tombstone for `"lease-shorten-r34"` guarantees the legacy copy cannot
+    #   resurface once `lstat` recovers!
+    clock[0] = clock[0] + timedelta(seconds=90)
+    assert list_simlock_leases(paths_ren) == ()
+
+    wrote_canon = False
+    with monkeypatch.context() as mp:
+        mp.setattr(interop_mod, "atomic_write_json", _track_canon_write)
+        mp.setattr(interop_mod, "_lstat_file_identity", _fail_legacy_lstat)
+        next_owner = acquire_simlock_lease(
+            paths_ren,
+            "emulator-5556",
+            owner="owner-2",
+            ttl_seconds=120,
+            prefer_builtin=True,
+        )
+    assert next_owner.active is True
+    assert next_owner.owner == "owner-2"
+    assert next_owner.lease_id != "lease-shorten-r34"
+    tomb_old = interop_mod._released_tombstone_path(ren_dir, "lease-shorten-r34")
+    assert tomb_old.is_file()
+    # Once `lstat` recovers, reading cleans up the tombstoned legacy copy without touching owner-2!
+    active_after = list_simlock_leases(paths_ren)
+    assert len(active_after) == 1
+    assert active_after[0].lease_id == next_owner.lease_id
+    assert not legacy_copy.exists()
+    assert not tomb_old.exists()

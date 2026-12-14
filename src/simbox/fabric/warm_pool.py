@@ -2099,6 +2099,8 @@ def _release_cool_simlock_guards(
     paths: SimboxPaths,
     guard_resources: Sequence[str],
     owner: str,
+    *,
+    lease_ids: Mapping[str, str] | None = None,
 ) -> None:
     """Release built-in simlock cooling guard leases cleanly without masking primary errors."""
     for res_slug in reversed(guard_resources):
@@ -2106,6 +2108,7 @@ def _release_cool_simlock_guards(
             release_simlock_lease(
                 paths,
                 res_slug,
+                lease_id=lease_ids.get(res_slug) if lease_ids is not None else None,
                 owner=owner,
                 prefer_builtin=True,
             )
@@ -6545,7 +6548,15 @@ def _cool_pool_device_impl(
                         if parsed_exp is not None:
                             initial_guard_deadlines[res_slug] = parsed_exp
                 except (SimboxError, OSError) as exc:
-                    _release_cool_simlock_guards(clean_paths, acquired_guard_resources, guard_owner)
+                    _release_cool_simlock_guards(
+                        clean_paths,
+                        acquired_guard_resources,
+                        guard_owner,
+                        lease_ids={
+                            guard_lease.resource: guard_lease.lease_id
+                            for guard_lease in acquired_guard_leases
+                        },
+                    )
                     acquired_guard_resources.clear()
                     warn = sanitize_warning(
                         f"Refusing to cool {target_device_name!r}: simlock guard rejected ({exc})."
@@ -6729,7 +6740,15 @@ def _cool_pool_device_impl(
                     last_error=pre_detail,
                 )
                 _save_snapshot_locked(clean_paths, _upsert_slot(abort_snap, saved_slot))
-            _release_cool_simlock_guards(clean_paths, acquired_guard_resources, guard_owner)
+            _release_cool_simlock_guards(
+                clean_paths,
+                acquired_guard_resources,
+                guard_owner,
+                lease_ids={
+                    guard_lease.resource: guard_lease.lease_id
+                    for guard_lease in acquired_guard_leases
+                },
+            )
             acquired_guard_resources.clear()
             pre_warnings = tuple(
                 sanitize_warning(f"Cooling guard pre-dispatch check failed: {msg}")
@@ -6760,7 +6779,15 @@ def _cool_pool_device_impl(
                 pre_snap = _load_snapshot_locked(clean_paths)
                 pre_slot = pre_snap.get_slot(clean_backend, target_device_name)
                 if pre_slot is None or pre_slot.pending_op_id != my_op_id:
-                    _release_cool_simlock_guards(clean_paths, acquired_guard_resources, guard_owner)
+                    _release_cool_simlock_guards(
+                        clean_paths,
+                        acquired_guard_resources,
+                        guard_owner,
+                        lease_ids={
+                            guard_lease.resource: guard_lease.lease_id
+                            for guard_lease in acquired_guard_leases
+                        },
+                    )
                     acquired_guard_resources.clear()
                     warn = sanitize_warning(
                         f"Cool reservation {my_op_id!r} for {target_slot_id!r} was superseded "
@@ -6934,7 +6961,15 @@ def _cool_pool_device_impl(
             cur_slot = current_snapshot.get_slot(clean_backend, target_device_name)
             if cur_slot is None or cur_slot.pending_op_id != my_op_id:
                 if acquired_guard_resources:
-                    _release_cool_simlock_guards(clean_paths, acquired_guard_resources, guard_owner)
+                    _release_cool_simlock_guards(
+                        clean_paths,
+                        acquired_guard_resources,
+                        guard_owner,
+                        lease_ids={
+                            guard_lease.resource: guard_lease.lease_id
+                            for guard_lease in acquired_guard_leases
+                        },
+                    )
                     acquired_guard_resources.clear()
                 warn = sanitize_warning(
                     f"Cool reservation {my_op_id!r} for {target_slot_id!r} was superseded."
@@ -7021,13 +7056,29 @@ def _cool_pool_device_impl(
             # Release ONLY guards still owned by guard_owner (never force-releasing another
             # owner's replacement lease!) before dropping warm_pool_lock.
             if acquired_guard_resources:
-                _release_cool_simlock_guards(clean_paths, acquired_guard_resources, guard_owner)
+                _release_cool_simlock_guards(
+                    clean_paths,
+                    acquired_guard_resources,
+                    guard_owner,
+                    lease_ids={
+                        guard_lease.resource: guard_lease.lease_id
+                        for guard_lease in acquired_guard_leases
+                    },
+                )
                 acquired_guard_resources.clear()
     finally:
         if heartbeat is not None:
             heartbeat.stop()
         if acquired_guard_resources:
-            _release_cool_simlock_guards(clean_paths, acquired_guard_resources, guard_owner)
+            _release_cool_simlock_guards(
+                clean_paths,
+                acquired_guard_resources,
+                guard_owner,
+                lease_ids={
+                    guard_lease.resource: guard_lease.lease_id
+                    for guard_lease in acquired_guard_leases
+                },
+            )
         if reserved:
             _unregister_local_op(my_op_id)
 
