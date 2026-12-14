@@ -2627,8 +2627,9 @@ class TestBoundedOutputAndResolutionHardening:
         assert _SAMPLE_UDID_2 in (failure.value.hint or "")
         assert ["/usr/bin/xcrun", "simctl", "delete", _SAMPLE_UDID_2] in calls
 
+    @pytest.mark.parametrize("shutdown_ok", [True, False])
     def test_apply_topology_timed_out_boot_of_newly_created_simulator_triggers_rollback(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shutdown_ok: bool
     ) -> None:
         which_map = {
             "xcrun": "/usr/bin/xcrun",
@@ -2663,6 +2664,8 @@ class TestBoundedOutputAndResolutionHardening:
                 booted = True
                 raise subprocess.TimeoutExpired(argv, timeout=30.0)
             if argv == ["/usr/bin/xcrun", "simctl", "shutdown", _SAMPLE_UDID]:
+                if not shutdown_ok:
+                    return _completed(argv, returncode=1, stderr="simulator still running")
                 booted = False
                 return _completed(argv, returncode=0)
             raise AssertionError(f"Unexpected cmd: {argv}")
@@ -2692,5 +2695,12 @@ class TestBoundedOutputAndResolutionHardening:
         res = apply_topology(spec, paths=paths, registry=registry, record_provenance=False)
         assert res.ok is False
         assert ["/usr/bin/xcrun", "simctl", "boot", _SAMPLE_UDID] in calls
-        # Newly created simulator MUST be rolled back via shutdown on timed-out boot!
-        assert ["/usr/bin/xcrun", "simctl", "shutdown", _SAMPLE_UDID] in calls
+        shutdowns = [args for args in calls if args[2:3] == ["shutdown"]]
+        assert shutdowns == [["/usr/bin/xcrun", "simctl", "shutdown", _SAMPLE_UDID]]
+        projects = load_topology_state(paths).get("projects", {})
+        if shutdown_ok:
+            assert "fresh-mac-timeout" not in projects
+        else:
+            project = projects["fresh-mac-timeout"]
+            assert project["status"] == "degraded"
+            assert [item["device_id"] for item in project["devices"]] == [_SAMPLE_UDID]
