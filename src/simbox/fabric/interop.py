@@ -883,11 +883,25 @@ def _load_pending_barrier_override_locked(
     leases_dir: Path,
     lease_id: str,
 ) -> _PendingBarrierOverride | None:
-    """Load the disk-authoritative forced barrier override intent for ``lease_id`` if present."""
+    """Load the disk-authoritative forced barrier override intent for ``lease_id`` if present.
+
+    Returns ``None`` when the intent file is absent (or confirmed structurally invalid/corrupt),
+    and raises retryable :class:`FabricError` on unexpected I/O failures (such as ``EIO``) while
+    leaving the intent file untouched so the caller can retry once reads recover.
+    """
     retry_path = _pending_barrier_override_path(leases_dir, lease_id)
     try:
         raw = read_bounded_regular_bytes(retry_path, _PENDING_BARRIER_OVERRIDE_MAX_BYTES)
-    except (FileNotFoundError, OSError, SimboxError):
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.EINVAL, errno.EFBIG):
+            return None
+        raise FabricError(
+            f"Failed to read pending cooling barrier override intent for {lease_id!r}: {exc}",
+            hint="Verify storage health/permissions and retry.",
+        ) from exc
+    except SimboxError:
         return None
     try:
         parsed = strict_json_loads(raw.decode("utf-8"))
@@ -945,7 +959,12 @@ def _clear_pending_barrier_override(
                 stored_tok = parsed.get("barrier_token")
                 if isinstance(stored_tok, str) and stored_tok and stored_tok != only_token:
                     return
-        except (FileNotFoundError, OSError, SimboxError, UnicodeDecodeError, ValueError):
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            if exc.errno not in (errno.ELOOP, errno.EINVAL, errno.EFBIG):
+                return
+        except (SimboxError, UnicodeDecodeError, ValueError):
             pass
     with contextlib.suppress(OSError):
         retry_path.unlink(missing_ok=True)
@@ -1298,6 +1317,42 @@ def _try_retry_forced_barrier_override_locked(
     }
 
 
+def _try_retry_resource_forced_barrier_override_locked(
+    leases_dir: Path,
+    clean_resource: str,
+    resources: Sequence[str],
+    *,
+    clean_owner: str | None = None,
+) -> dict[str, Any] | None:
+    """Resume any verified pending forced barrier override on a resource-wide forced release.
+
+    Called only after a full directory scan confirmed no remaining lease files for the held
+    barrier's lease ID, so a previously recorded override intent can complete even when the
+    operator repeats the resource-wide ``--force`` command without knowing the retired lease ID.
+    """
+    checked_keys: set[str] = set()
+    resumed_result: dict[str, Any] | None = None
+    for res in resources:
+        if not res:
+            continue
+        canon_key = canonical_simlock_resource_key(res)
+        if canon_key in checked_keys:
+            continue
+        checked_keys.add(canon_key)
+        info = _get_held_cooling_barrier_info_locked(leases_dir, canon_key, include_broken=True)
+        if info is None or info.lease_id is None:
+            continue
+        retry_res = _try_retry_forced_barrier_override_locked(
+            leases_dir,
+            clean_resource,
+            info.lease_id,
+            clean_owner=clean_owner,
+        )
+        if retry_res is not None:
+            resumed_result = retry_res
+    return resumed_result
+
+
 class SimlockCoolingBarrier:
     """Process- and flock-scoped in-flight cooling barrier for simlock resources.
 
@@ -1316,16 +1371,21 @@ class SimlockCoolingBarrier:
             handles = self._handles
             self._handles = []
         for fd, ino_key, leases_dir, _op_id, lease_id, barrier_token in reversed(handles):
-            with contextlib.suppress(OSError):
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            with contextlib.suppress(OSError):
-                os.close(fd)
-            with _ACTIVE_COOL_BARRIERS_LOCK:
-                _ACTIVE_COOL_BARRIERS.pop(ino_key, None)
+            # CodeRabbit R43 #2: Clean up this barrier's override marker, token-matched pending
+            # intent, and in-memory active entry BEFORE releasing flock so a stale release can
+            # never unlink a replacement barrier's override marker or shadow its on-disk metadata.
             if lease_id:
                 with contextlib.suppress(OSError):
                     _cooling_barrier_broken_path(leases_dir, lease_id).unlink(missing_ok=True)
                 _clear_pending_barrier_override(leases_dir, lease_id, only_token=barrier_token)
+            with _ACTIVE_COOL_BARRIERS_LOCK:
+                cur_entry = _ACTIVE_COOL_BARRIERS.get(ino_key)
+                if cur_entry is not None and cur_entry[2] == barrier_token:
+                    _ACTIVE_COOL_BARRIERS.pop(ino_key, None)
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                os.close(fd)
 
     def __enter__(self) -> SimlockCoolingBarrier:
         return self
@@ -3312,6 +3372,7 @@ def _retire_builtin_matches_and_override_locked(
     force: bool,
     now: datetime,
     stale_unparsed: Sequence[Path] = (),
+    resume_pending_resource_overrides: bool = False,
 ) -> dict[str, Any]:
     """Persist any matching barrier override intent, unlink leases, then apply barrier override."""
     resources = (clean_resource, *(ml.resource for _mp, ml in matched_entries))
@@ -3346,6 +3407,15 @@ def _retire_builtin_matches_and_override_locked(
         if force
         else False
     )
+    if force and resume_pending_resource_overrides and not barrier_overridden:
+        resumed = _try_retry_resource_forced_barrier_override_locked(
+            coord_leases_dir,
+            clean_resource,
+            resources,
+            clean_owner=rep.owner,
+        )
+        if resumed is not None:
+            barrier_overridden = True
     return _build_local_release_result(
         clean_resource,
         rep,
@@ -3547,12 +3617,23 @@ def release_simlock_lease(
                         force=force,
                         now=now,
                         stale_unparsed=stale_unparsed,
+                        resume_pending_resource_overrides=True,
                     )
-            elif stale_unparsed:
-                for stale_path in stale_unparsed:
-                    stale_path.unlink(missing_ok=True)
-                with contextlib.suppress(OSError):
-                    fsync_dir(coord_leases_dir)
+            else:
+                if stale_unparsed:
+                    for stale_path in stale_unparsed:
+                        stale_path.unlink(missing_ok=True)
+                    with contextlib.suppress(OSError):
+                        fsync_dir(coord_leases_dir)
+                if force:
+                    retry_result = _try_retry_resource_forced_barrier_override_locked(
+                        coord_leases_dir,
+                        clean_resource,
+                        (clean_resource,),
+                        clean_owner=clean_owner,
+                    )
+                    if retry_result is not None:
+                        return retry_result
 
     fallback_note: str | None = None
     simlock_bin = None if prefer_builtin else shutil.which("simlock")

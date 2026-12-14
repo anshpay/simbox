@@ -6852,16 +6852,19 @@ def test_simlock_round41_intent_prepersist_hint_unsynced_marker_and_payload_limi
                 release_simlock_lease(paths_part, res_serial, force=True, prefer_builtin=True)
         # Guard A's intent MUST still exist on disk because Guard A was already unlinked!
         assert interop_mod._pending_barrier_override_path(part_dir, "lease-guarda00000001").exists()
-        # After storage recovers, retrying Guard A by ID completes its barrier override!
+        # CR R43 #3: Repeating the EXACT SAME resource-wide command (WITHOUT passing Guard A's
+        # retired lease_id!) MUST retire Z, resume Guard A's pending override, and lift the barrier!
         part_done = release_simlock_lease(
             paths_part,
             res_serial,
-            lease_id="lease-guarda00000001",
             force=True,
             prefer_builtin=True,
         )
         assert part_done["released"] is True and part_done.get("cooling_barrier_overridden") is True
         assert interop_mod.is_simlock_cooling_barrier_held(paths_part, res_serial) is False
+        assert not interop_mod._pending_barrier_override_path(
+            part_dir, "lease-guarda00000001"
+        ).exists()
 
     # (7b) Fallback indeterminate tombstone (sync + rollback unlink both fail) MUST preserve the
     #      prepared intent so retry can confirm retirement and finish the override after recovery!
@@ -6939,3 +6942,108 @@ def test_simlock_round41_intent_prepersist_hint_unsynced_marker_and_payload_limi
         assert fbi_done["released"] is True and fbi_done.get("cooling_barrier_overridden") is True
         fbi_unrel.unlink(missing_ok=True)
         assert interop_mod.is_simlock_cooling_barrier_held(paths_fb_indet, res_uuid) is False
+
+    # 8. CR R43 #1, #2, #3:
+    #    (8a) EIO reading the pending retry intent file raises retryable FabricError (never
+    #         returning released=False) and preserves the intent so retry succeeds after recovery.
+    #    (8b) Resource-wide forced release with NO remaining lease files also resumes a matching
+    #         pending intent, while leaving an unrelated barrier without an intent untouched.
+    #    (8c) SimlockCoolingBarrier.release() cleans up its marker and active entry BEFORE
+    #         unlocking flock, so a stale release can never delete a newer barrier's marker.
+    paths_r43 = SimboxPaths(home=tmp_path / "r43-eio-and-release-order")
+    g_r43 = acquire_simlock_lease(
+        paths_r43, res_uuid, owner="alice", ttl_seconds=300, prefer_builtin=True
+    )
+    r43_dir = paths_r43.home / "interop" / "leases"
+    r43_retry = interop_mod._pending_barrier_override_path(r43_dir, g_r43.lease_id)
+    r43_marker = interop_mod._cooling_barrier_broken_path(r43_dir, g_r43.lease_id)
+    b_r43 = interop_mod.acquire_simlock_cooling_barrier(
+        paths_r43,
+        (res_uuid,),
+        op_id="op-r43-1",
+        lease_ids={res_uuid: g_r43.lease_id},
+        expected_owner="alice",
+    )
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                interop_mod,
+                "_write_cooling_barrier_broken_locked",
+                lambda d, lid: (_ for _ in ()).throw(OSError(errno.EIO, "marker eio")),
+            )
+            with pytest.raises(FabricError, match="failed to override active cooling barrier"):
+                release_simlock_lease(
+                    paths_r43,
+                    res_uuid,
+                    lease_id=g_r43.lease_id,
+                    owner="alice",
+                    force=True,
+                    prefer_builtin=True,
+                )
+        assert r43_retry.exists()
+        # (8a) EIO reading the retry intent file MUST fail with retryable FabricError & keep file!
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                interop_mod,
+                "read_bounded_regular_bytes",
+                lambda p, m: (
+                    (_ for _ in ()).throw(OSError(errno.EIO, "retry intent eio"))
+                    if p == r43_retry
+                    else real_read_bytes(p, m)
+                ),
+            )
+            with pytest.raises(
+                FabricError, match="Failed to read pending cooling barrier override intent"
+            ):
+                release_simlock_lease(
+                    paths_r43,
+                    res_uuid,
+                    lease_id=g_r43.lease_id,
+                    owner="alice",
+                    force=True,
+                    prefer_builtin=True,
+                )
+        assert r43_retry.exists()
+        assert interop_mod.is_simlock_cooling_barrier_held(paths_r43, res_uuid) is True
+        # (8b) Resource-wide forced release (no lease_id, no lease files left) finishes override!
+        resumed_rw = release_simlock_lease(paths_r43, res_uuid, force=True, prefer_builtin=True)
+        assert resumed_rw["released"] is True
+        assert resumed_rw.get("cooling_barrier_overridden") is True
+        assert r43_marker.exists()
+        # (8c) Verify release() unlinks marker & clears active entry BEFORE flock(LOCK_UN)!
+        import fcntl
+
+        real_flock = fcntl.flock
+        unlock_observations: list[tuple[bool, bool]] = []
+        r43_b_path = interop_mod._cooling_barrier_path(
+            r43_dir, interop_mod.canonical_simlock_resource_key(res_uuid)
+        )
+        r43_st = os.lstat(r43_b_path)
+        r43_ino = (r43_st.st_dev, r43_st.st_ino)
+
+        def _spy_flock(fd: int, op: int) -> None:
+            if op == fcntl.LOCK_UN:
+                with interop_mod._ACTIVE_COOL_BARRIERS_LOCK:
+                    still_in_mem = r43_ino in interop_mod._ACTIVE_COOL_BARRIERS
+                unlock_observations.append((r43_marker.exists(), still_in_mem))
+            real_flock(fd, op)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(interop_mod.fcntl, "flock", _spy_flock)
+            b_r43.release()
+        assert unlock_observations == [(False, False)]
+    finally:
+        b_r43.release()
+
+    # Control: resource-wide forced release with NO lease files and NO pending intent MUST NOT
+    # override an active unrelated cooling barrier!
+    with interop_mod.acquire_simlock_cooling_barrier(
+        paths_r43,
+        (res_uuid,),
+        op_id="op-r43-unintended",
+        lease_ids={res_uuid: "lease-unrelated000001"},
+    ):
+        no_intent = release_simlock_lease(paths_r43, res_uuid, force=True, prefer_builtin=True)
+        assert no_intent["released"] is False
+        assert not no_intent.get("cooling_barrier_overridden")
+        assert interop_mod.is_simlock_cooling_barrier_held(paths_r43, res_uuid) is True
