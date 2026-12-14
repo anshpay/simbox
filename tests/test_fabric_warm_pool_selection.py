@@ -156,3 +156,97 @@ def test_cooling_by_live_display_name_dispatches_uuid(tmp_path: Path) -> None:
     )
     assert result.ok, result.detail
     assert driver.stops == [LIVE]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("force", [False, True])
+@pytest.mark.parametrize("kind", ["historical", "active", "mixed"])
+def test_duplicate_lease_id_never_selects_by_row_order(
+    tmp_path: Path,
+    reverse: bool,
+    force: bool,
+    kind: str,
+) -> None:
+    from dataclasses import replace
+
+    def claim(uid: str, active: bool) -> WarmPoolSlot:
+        row = pending(uid, "alice")
+        if active:
+            return replace(
+                row,
+                state="leased",
+                lease_owner="alice",
+                lease_id="dup",
+                last_released_owner=None,
+                last_released_lease_id=None,
+                last_released_uuid=None,
+                cooling_pending=False,
+            )
+        return replace(row, last_released_lease_id="dup")
+
+    paths = SimboxPaths(home=tmp_path)
+    rows = (claim(FIRST, kind != "historical"), claim(SECOND, kind == "active"))
+    state = warm_pool_state_path(paths)
+    state.parent.mkdir(parents=True, mode=0o700)
+    snapshot = WarmPoolSnapshot(slots=rows[::-1] if reverse else rows)
+    atomic_write_json(state, snapshot.to_dict(), mode=0o600)
+    before = state.read_bytes()
+    driver = RecordingDriver()
+    result = release_warm_slot(
+        paths,
+        device_name="phone",
+        backend=BACKEND,
+        driver=driver,
+        owner="alice",
+        lease_id="dup",
+        force=force,
+        cool_after=True,
+        allow_stop=True,
+    )
+    assert not driver.stops
+    assert state.read_bytes() == before
+    assert not result.ok and result.transition == "identity_unresolved"
+    assert result.data["matching_slot_ids"] == sorted(row.slot_id for row in rows)
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_pending_retry_matches_last_released_selector_after_alias_removal(
+    tmp_path: Path, force: bool
+) -> None:
+    """T12: Both normal and forced lease-ID retries match a pending slot via
+    ``last_released_selector`` even after the display name was removed from ``aliases``."""
+    from dataclasses import replace
+
+    paths = SimboxPaths(home=tmp_path / "box")
+    live = WarmPoolSlot(
+        slot_id=canonical_slot_id(BACKEND, "phone"),
+        device_name="phone",
+        backend=BACKEND,
+        state="leased",
+        aliases=("phone", LIVE),
+        lease_owner="bob",
+        lease_id="wpl-live",
+        lease_expires_at="2099-01-01T00:00:00Z",
+    )
+    second = replace(pending(SECOND, "alice"), aliases=(SECOND,), last_released_selector="phone")
+    rows = (live, pending(FIRST, "alice"), second)
+    state = warm_pool_state_path(paths)
+    state.parent.mkdir(parents=True, mode=0o700)
+    atomic_write_json(state, WarmPoolSnapshot(slots=rows).to_dict(), mode=0o600)
+
+    driver = RecordingDriver()
+    result = release_warm_slot(
+        paths,
+        device_name="phone",
+        backend=BACKEND,
+        driver=driver,
+        owner="alice",
+        lease_id=second.last_released_lease_id,
+        force=force,
+        cool_after=True,
+        allow_stop=True,
+    )
+    assert result.ok, result.detail
+    assert result.slot_id == second.slot_id
+    assert driver.stops == [SECOND]
+    assert get_warm_pool_status(paths).get_slot_by_id(live.slot_id) == live

@@ -45,6 +45,7 @@ from simbox.fabric.models import (
     HardwareProvenance,
     NodeCapabilityManifest,
     NodeStatus,
+    is_uuid_identifier,
     validate_fabric_slug,
     validate_tart_oci_ref,
 )
@@ -1525,6 +1526,39 @@ def _forbids_stop_rollback(record: Mapping[str, Any]) -> bool:
     )
 
 
+def _is_rollback_unauthorized(record: Mapping[str, Any]) -> bool:
+    """Return True when a driver explicitly withholds stop-rollback authority."""
+    if record.get("rollback_unauthorized") is True:
+        return True
+    nested = record.get("boot_transition")
+    return isinstance(nested, Mapping) and nested.get("rollback_unauthorized") is True
+
+
+def extract_verified_boot_uuid(
+    driver: SimboxDriver,
+    *,
+    boot_res: DriverActionResult | None = None,
+    boot_exc: BaseException | None = None,
+) -> str | None:
+    """Extract a canonical UUID reported by a boot result or transition record, if any."""
+    candidates: list[object] = []
+    if boot_res is not None and isinstance(boot_res.data, Mapping):
+        candidates.extend((boot_res.data.get("udid"), boot_res.data.get("device_uuid")))
+    transition_rec = resolve_boot_transition_record(
+        driver,
+        boot_res=boot_res,
+        boot_exc=boot_exc,
+    )
+    if isinstance(transition_rec, Mapping):
+        candidates.extend((transition_rec.get("udid"), transition_rec.get("device_uuid")))
+    for raw in candidates:
+        if isinstance(raw, str):
+            cleaned = raw.strip()
+            if cleaned and is_uuid_identifier(cleaned):
+                return cleaned.lower()
+    return None
+
+
 def reconcile_boot_ownership(
     driver: SimboxDriver,
     *,
@@ -1537,6 +1571,8 @@ def reconcile_boot_ownership(
     Returns ``(started_by_us, already_booted, boot_uncertain, ownership_unknown)``.
     """
     is_failed_or_exc = boot_exc is not None or (boot_res is not None and not boot_res.ok)
+    if boot_res is not None and _is_rollback_unauthorized(boot_res.data):
+        return (False, False, False, False)
     if boot_res is not None and not boot_res.ok and _forbids_stop_rollback(boot_res.data):
         return (False, False, False, False)
     transition_rec = resolve_boot_transition_record(
@@ -1545,6 +1581,8 @@ def reconcile_boot_ownership(
         boot_exc=boot_exc,
     )
     if isinstance(transition_rec, Mapping):
+        if _is_rollback_unauthorized(transition_rec):
+            return (False, False, False, False)
         if is_failed_or_exc and _forbids_stop_rollback(transition_rec):
             return (False, False, False, False)
         if "did_transition" in transition_rec:
@@ -2456,7 +2494,7 @@ def call_driver_stop_device(
     by_uuid: bool | None = None,
     allow_ambiguous_cli: bool | None = None,
 ) -> DriverActionResult:
-    """Invoke ``driver.stop_device``, forwarding optional selector/safety kwargs when declared."""
+    """Preserve x86sim selector and cleanup restrictions through forwarding drivers."""
     stop_fn = driver.stop_device
     kwargs: dict[str, Any] = {}
     if dry_run is not None:
@@ -2465,12 +2503,27 @@ def call_driver_stop_device(
         sig = inspect.signature(stop_fn)
     except (TypeError, ValueError):
         sig = None
+    x86sim = getattr(driver, "backend", None) is BackendKind.LINUX_X86SIM
     if sig is not None:
         params = sig.parameters
-        if by_uuid is not None and "by_uuid" in params:
-            kwargs["by_uuid"] = by_uuid
-        if allow_ambiguous_cli is not None and "allow_ambiguous_cli" in params:
-            kwargs["allow_ambiguous_cli"] = allow_ambiguous_cli
+        forwarding = x86sim and any(
+            param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+        )
+        for key, value in (("by_uuid", by_uuid), ("allow_ambiguous_cli", allow_ambiguous_cli)):
+            param = params.get(key)
+            named = param is not None and param.kind in (
+                inspect.Parameter.KEYWORD_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            )
+            if value is not None and (named or forwarding):
+                kwargs[key] = value
+    # Older mesh workers only accept a plain string. Dropping the restriction
+    # would turn unattended cleanup into an explicit name-first CLI stop.
+    if allow_ambiguous_cli is False and x86sim and "allow_ambiguous_cli" not in kwargs:
+        raise FabricError(
+            f"Refusing unattended x86sim stop for {target_id!r}: the driver cannot "
+            "enforce an identity-exclusive stop. Inspect the device and stop it explicitly."
+        )
     res: DriverActionResult = stop_fn(target_id, **kwargs)
     return res
 
@@ -2498,6 +2551,7 @@ __all__ = [
     "copy_contained_regular_files",
     "decode_plist_defaults",
     "encode_plist_defaults",
+    "extract_verified_boot_uuid",
     "host_cpu_cores",
     "host_memory_gb",
     "merge_labels",

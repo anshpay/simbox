@@ -39,6 +39,7 @@ from simbox.fabric.protocol import (
     DriverRegistry,
     SimboxDriver,
     call_driver_stop_device,
+    extract_verified_boot_uuid,
     reconcile_boot_ownership,
     sanitize_detail,
     sanitize_json_data,
@@ -485,6 +486,7 @@ def _run_verify_on_node(
         )
 
     outcome_run: NodeVerifyRun | None = None
+    verified_boot_uuid: str | None = None
     try:
         # 1. Ensure device
         spec = DeviceSpec(
@@ -520,6 +522,9 @@ def _run_verify_on_node(
             else:
                 boot_res = driver.boot_device(plan.device_name, preset=plan.preset)
         except BaseException as boot_exc:
+            verified_boot_uuid = extract_verified_boot_uuid(
+                driver, boot_res=None, boot_exc=boot_exc
+            )
             (
                 started_by_us,
                 already_booted,
@@ -545,6 +550,7 @@ def _run_verify_on_node(
                 return outcome_run
             raise
 
+        verified_boot_uuid = extract_verified_boot_uuid(driver, boot_res=boot_res)
         (
             started_by_us,
             already_booted,
@@ -746,8 +752,12 @@ def _run_verify_on_node(
             cleanup_action = "skipped_keep_running"
         elif started_by_us:
             try:
+                stop_target = verified_boot_uuid or plan.device_name
                 stop_res = call_driver_stop_device(
-                    driver, plan.device_name, allow_ambiguous_cli=False
+                    driver,
+                    stop_target,
+                    by_uuid=(verified_boot_uuid is not None),
+                    allow_ambiguous_cli=False,
                 )
                 if stop_res.ok:
                     cleanup_action = "stopped"

@@ -55,7 +55,11 @@ class Driver:
         return {"ok": True}
 
     def stop_device(
-        self, device_name: str, *, expected_serials: Collection[str] | None = None
+        self,
+        device_name: str,
+        *,
+        allow_ambiguous_cli: bool = True,
+        expected_serials: Collection[str] | None = None,
     ) -> dict[str, bool]:
         self.stops.append(device_name)
         if not self.fail_stop:

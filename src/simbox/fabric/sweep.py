@@ -46,6 +46,7 @@ from simbox.fabric.models import (
     SimboxProjectSpec,
     StepKind,
     SweepAxisSpec,
+    is_uuid_identifier,
     validate_fabric_slug,
 )
 from simbox.fabric.protocol import (
@@ -54,6 +55,7 @@ from simbox.fabric.protocol import (
     SimboxDriver,
     SweepCapableDriver,
     call_driver_stop_device,
+    extract_verified_boot_uuid,
     reconcile_boot_ownership,
     sanitize_detail,
     sanitize_json_data,
@@ -1622,7 +1624,10 @@ def _setup_device_group(
             created_by_ensure=created_by_ensure,
         )
         if started:
-            booted_by_sweep[(node_id, dev_name)] = (driver, dev_name)
+            stop_target = (
+                extract_verified_boot_uuid(driver, boot_res=None, boot_exc=boot_exc) or dev_name
+            )
+            booted_by_sweep[(node_id, dev_name)] = (driver, stop_target)
         if isinstance(boot_exc, (SimboxError, OSError, ValueError)):
             return _err_text(boot_exc)
         raise
@@ -1634,7 +1639,8 @@ def _setup_device_group(
         created_by_ensure=created_by_ensure,
     )
     if started:
-        booted_by_sweep[(node_id, dev_name)] = (driver, dev_name)
+        stop_target = extract_verified_boot_uuid(driver, boot_res=boot_res) or dev_name
+        booted_by_sweep[(node_id, dev_name)] = (driver, stop_target)
     if not boot_res.ok:
         return boot_res.detail or f"boot_device failed for {dev_name!r} on {node_id}"
 
@@ -2247,7 +2253,10 @@ def _cleanup_booted_devices(
     warnings: list[str] = []
     for (node_id, dev_name), (driver, target_name) in booted_by_sweep.items():
         try:
-            stop_res = call_driver_stop_device(driver, target_name, allow_ambiguous_cli=False)
+            stop_by_uuid = target_name != dev_name and is_uuid_identifier(target_name)
+            stop_res = call_driver_stop_device(
+                driver, target_name, by_uuid=stop_by_uuid, allow_ambiguous_cli=False
+            )
             if not stop_res.ok:
                 warnings.append(
                     sanitize_warning(f"Failed to stop {dev_name!r} on {node_id}: {stop_res.detail}")

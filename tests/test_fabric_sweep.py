@@ -165,7 +165,7 @@ class _FakeSweepDriver:
             ok=True, action="terminate-app", node_id=self.node_id, backend=self.backend, device=name
         )
 
-    def stop_device(self, name: str) -> DriverActionResult:
+    def stop_device(self, name: str, *, allow_ambiguous_cli: bool = True) -> DriverActionResult:
         self.calls.append(("stop", name))
         return DriverActionResult(
             ok=self.stop_ok,

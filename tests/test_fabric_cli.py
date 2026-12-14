@@ -140,7 +140,9 @@ class _FakeDriver:
             detail=f"Booted {device_name} ({preset or 'default'})",
         )
 
-    def stop_device(self, device_name: str, *, dry_run: bool = False) -> DriverActionResult:
+    def stop_device(
+        self, device_name: str, *, allow_ambiguous_cli: bool = True, dry_run: bool = False
+    ) -> DriverActionResult:
         self.calls.append(("stop", device_name, dry_run))
         if self._fail_stop:
             return DriverActionResult(

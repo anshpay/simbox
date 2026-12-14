@@ -2073,10 +2073,8 @@ def _rollback_and_persist_apply_state(
                     continue
                 try:
                     rb_driver, _ = bound_local_drivers[(node_id, backend)]
-                    rb_by_uuid = (
-                        True
-                        if (stop_target_id != dev_name and is_uuid_identifier(stop_target_id))
-                        else None
+                    rb_by_uuid = bool(
+                        stop_target_id != dev_name and is_uuid_identifier(stop_target_id)
                     )
                     rb_res = call_driver_stop_device(
                         rb_driver,
@@ -3487,11 +3485,13 @@ def teardown_topology(
                 driver, _ = bound_local_drivers[(node_id, backend)]
 
                 try:
-                    stop_by_uuid = (
-                        True if (target_id != dev_name and is_uuid_identifier(target_id)) else None
-                    )
+                    stop_by_uuid = bool(target_id != dev_name and is_uuid_identifier(target_id))
                     stop_res = call_driver_stop_device(
-                        driver, target_id, dry_run=dry_run, by_uuid=stop_by_uuid
+                        driver,
+                        target_id,
+                        dry_run=dry_run,
+                        by_uuid=stop_by_uuid,
+                        allow_ambiguous_cli=False,
                     )
                 except (SimboxError, OSError) as exc:
                     err_msg = _sanitize_error_message(

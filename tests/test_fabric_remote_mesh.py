@@ -831,3 +831,61 @@ class TestRemoteMeshDriverAndManifestCollection:
         ):
             assert name in fabric_pkg.__all__
             assert hasattr(fabric_pkg, name)
+
+
+@pytest.mark.parametrize("backend", [BackendKind.LINUX_X86SIM, BackendKind.MAC_NATIVE])
+def test_sweep_cleanup_respects_remote_selector_capabilities(
+    monkeypatch: pytest.MonkeyPatch, backend: BackendKind
+) -> None:
+    from simbox.fabric.mesh_protocol import MeshJobResult
+    from simbox.fabric.sweep import _cleanup_booted_devices
+
+    client = RemoteMeshClient("https://mesh.example.com", "fixture")
+    driver = RemoteMeshDriver(
+        client,
+        node_id="test-worker",
+        backend=backend,
+        provenance=HardwareProvenance.LINUX_EMULATED
+        if backend is BackendKind.LINUX_X86SIM
+        else HardwareProvenance.APPLE_HARDWARE,
+    )
+    jobs: list[MeshJobRequest] = []
+
+    def submit(job: MeshJobRequest) -> MeshJobResult:
+        jobs.append(job)
+        return MeshJobResult(ok=True, op=job.op)
+
+    monkeypatch.setattr(client, "submit_job", submit)
+    target = "aaaaaaaa-1111-2222-3333-444444444444"
+    warnings = _cleanup_booted_devices({(driver.node_id, "phone"): (driver, target)})
+    if backend is BackendKind.LINUX_X86SIM:
+        assert not jobs
+        assert len(warnings) == 1 and "unattended" in warnings[0]
+        # A deliberate operator request remains available on the original wire protocol.
+        assert driver.stop_device("phone").ok
+        assert jobs[0].params["device_name"] == "phone"
+    else:
+        assert not warnings
+        assert jobs[0].params["device_name"] == target
+    assert len(jobs) == 1
+
+
+@pytest.mark.parametrize("by_uuid", [False, True])
+def test_x86sim_forwarder_preserves_stop_intent(by_uuid: bool) -> None:
+    from simbox.fabric.protocol import call_driver_stop_device
+
+    class Forwarder:
+        backend = BackendKind.LINUX_X86SIM
+
+        def stop_device(self, target_id: str, **kwargs: bool) -> object:
+            assert target_id == "aaaaaaaa-1111-2222-3333-444444444444"
+            assert kwargs == {"by_uuid": by_uuid, "allow_ambiguous_cli": False}
+            raise FabricError("simulated refusal")
+
+    with pytest.raises(FabricError, match="simulated refusal"):
+        call_driver_stop_device(
+            Forwarder(),
+            "aaaaaaaa-1111-2222-3333-444444444444",
+            by_uuid=by_uuid,
+            allow_ambiguous_cli=False,
+        )

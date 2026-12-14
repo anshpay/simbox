@@ -201,7 +201,9 @@ class _FakeDriver:
             data={"preset": preset, "dry_run": dry_run, **extra_data},
         )
 
-    def stop_device(self, device_name: str, *, dry_run: bool = False) -> DriverActionResult:
+    def stop_device(
+        self, device_name: str, *, allow_ambiguous_cli: bool = True, dry_run: bool = False
+    ) -> DriverActionResult:
         self.calls.append(("stop_device", (device_name, dry_run)))
         if device_name in self._fail_stop:
             return DriverActionResult(
@@ -322,7 +324,9 @@ class _FakeDriverNoPairing:
     ) -> DriverActionResult:
         return self._inner.boot_device(device_name, preset=preset, dry_run=dry_run)
 
-    def stop_device(self, device_name: str, *, dry_run: bool = False) -> DriverActionResult:
+    def stop_device(
+        self, device_name: str, *, allow_ambiguous_cli: bool = True, dry_run: bool = False
+    ) -> DriverActionResult:
         return self._inner.stop_device(device_name, dry_run=dry_run)
 
     def install_app(
@@ -4345,7 +4349,9 @@ class TestCodeRabbitTopologyFixes:
                 super().__init__(*args, **kwargs)
                 self._interrupt_stop_devices = interrupt_stop_devices
 
-            def stop_device(self, device_name: str, *, dry_run: bool = False) -> DriverActionResult:
+            def stop_device(
+                self, device_name: str, *, allow_ambiguous_cli: bool = True, dry_run: bool = False
+            ) -> DriverActionResult:
                 self.calls.append(("stop_device", (device_name, dry_run)))
                 if device_name in self._interrupt_stop_devices:
                     raise KeyboardInterrupt(f"second ctrl-c stopping {device_name}")
@@ -5449,7 +5455,9 @@ class TestAstraReviewFixes:
                     },
                 )
 
-            def stop_device(self, device_name: str, *, dry_run: bool = False) -> DriverActionResult:
+            def stop_device(
+                self, device_name: str, *, allow_ambiguous_cli: bool = True, dry_run: bool = False
+            ) -> DriverActionResult:
                 _ = dry_run
                 stopped.append(device_name)
                 return super().stop_device(device_name)

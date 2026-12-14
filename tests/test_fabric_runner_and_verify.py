@@ -188,7 +188,9 @@ class _StubVerifyDriver:
             data=dict(self.boot_data),
         )
 
-    def stop_device(self, device_name: str, *, dry_run: bool = False) -> DriverActionResult:
+    def stop_device(
+        self, device_name: str, *, allow_ambiguous_cli: bool = True, dry_run: bool = False
+    ) -> DriverActionResult:
         self.calls.append("stop")
         return DriverActionResult(
             ok=True,

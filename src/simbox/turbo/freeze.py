@@ -711,9 +711,9 @@ def _is_trusted_repaired_empty_record(freeze_dir: Path, state_file: Path) -> boo
     return False
 
 
-def _read_bounded_json_file(
+def _read_bounded_json_with_bytes(
     path: Path, *, max_bytes: int, raise_on_io_error: bool = False
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], bytes | None]:
     open_flags = (
         os.O_RDONLY
         | getattr(os, "O_NOFOLLOW", 0)
@@ -727,9 +727,9 @@ def _read_bounded_json_file(
         if not stat.S_ISREG(st.st_mode):
             if raise_on_io_error:
                 raise IphoneBridgeError(f"Freeze record {path.name!r} is not a regular file")
-            return {}
+            return {}, None
         if st.st_size > max_bytes:
-            return {}
+            return {}, None
         chunks: list[bytes] = []
         total = 0
         while total <= max_bytes:
@@ -738,26 +738,38 @@ def _read_bounded_json_file(
                 break
             total += len(chunk)
             if total > max_bytes:
-                return {}
+                return {}, None
             chunks.append(chunk)
-        raw_text = b"".join(chunks).decode("utf-8")
+        raw_bytes = b"".join(chunks)
+        raw_text = raw_bytes.decode("utf-8")
         _check_json_nesting_depth(raw_text)
         parsed = _strict_json_loads(raw_text)
-        return parsed if isinstance(parsed, dict) else {}
+        return (parsed, raw_bytes) if isinstance(parsed, dict) else ({}, None)
     except OSError as exc:
         if raise_on_io_error and exc.errno not in {errno.ENOENT, errno.ENOTDIR}:
             raise
-        return {}
+        return {}, None
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
-        return {}
+        return {}, None
     finally:
         if fd >= 0:
             with contextlib.suppress(OSError):
                 os.close(fd)
 
 
-def _read_strict_freeze_json_file(path: Path, *, max_bytes: int) -> dict[str, Any] | None:
-    """Strictly read a freeze JSON file, distinguishing vanished files from invalid/unreadable ones.
+def _read_bounded_json_file(
+    path: Path, *, max_bytes: int, raise_on_io_error: bool = False
+) -> dict[str, Any]:
+    doc, _raw = _read_bounded_json_with_bytes(
+        path, max_bytes=max_bytes, raise_on_io_error=raise_on_io_error
+    )
+    return doc
+
+
+def _read_strict_freeze_json_with_bytes(
+    path: Path, *, max_bytes: int
+) -> tuple[dict[str, Any], bytes] | None:
+    """Strictly read a freeze JSON file and its raw bytes in a single bounded open/read.
 
     Returns ``None`` only when the file disappeared (``ENOENT``/``ENOTDIR``) before open.
     Raises :class:`IphoneBridgeError` naming ``path.name`` for any I/O error, non-regular file,
@@ -792,12 +804,13 @@ def _read_strict_freeze_json_file(path: Path, *, max_bytes: int) -> dict[str, An
                     f"Freeze record {path.name!r} exceeds maximum size of {max_bytes} bytes"
                 )
             chunks.append(chunk)
-        raw_text = b"".join(chunks).decode("utf-8")
+        raw_bytes = b"".join(chunks)
+        raw_text = raw_bytes.decode("utf-8")
         _check_json_nesting_depth(raw_text)
         parsed = _strict_json_loads(raw_text)
         if not isinstance(parsed, dict):
             raise IphoneBridgeError(f"Invalid freeze record {path.name!r}: expected JSON object")
-        return parsed
+        return parsed, raw_bytes
     except OSError as exc:
         if exc.errno in {errno.ENOENT, errno.ENOTDIR}:
             return None
@@ -808,6 +821,12 @@ def _read_strict_freeze_json_file(path: Path, *, max_bytes: int) -> dict[str, An
         if fd >= 0:
             with contextlib.suppress(OSError):
                 os.close(fd)
+
+
+def _read_strict_freeze_json_file(path: Path, *, max_bytes: int) -> dict[str, Any] | None:
+    """Strictly read a freeze JSON file, distinguishing vanished from invalid/unreadable files."""
+    res = _read_strict_freeze_json_with_bytes(path, max_bytes=max_bytes)
+    return res[0] if res is not None else None
 
 
 @contextlib.contextmanager
@@ -1627,7 +1646,9 @@ validate_translator_kv = _validate_translator_kv
 validate_limit_kv = _validate_limit_kv
 read_bounded_sysfs_text = _read_bounded_sysfs_text
 read_bounded_json_file = _read_bounded_json_file
+read_bounded_json_with_bytes = _read_bounded_json_with_bytes
 read_strict_freeze_json_file = _read_strict_freeze_json_file
+read_strict_freeze_json_with_bytes = _read_strict_freeze_json_with_bytes
 check_json_nesting_depth = _check_json_nesting_depth
 is_thawed_tombstone = _is_thawed_tombstone
 thaw_intent_filename = _thaw_intent_filename

@@ -2738,15 +2738,16 @@ def test_round65_thaw_intent_requires_durable_file_and_dir_fsync(
     state_file.write_text(json.dumps(rec.to_dict()), encoding="utf-8")
 
     real_fsync = os.fsync
-    seen: list[tuple[str, bool]] = []
-    at_unfreeze: list[tuple[str, bool]] = []
+    seen: list[tuple[str, tuple[int, int], bool]] = []
+    at_unfreeze: list[tuple[str, tuple[int, int], bool]] = []
     writes: list[str] = []
 
     def _faulty_sync(fd: int) -> None:
         st = os.fstat(fd)
         kind = "directory" if stat.S_ISDIR(st.st_mode) else "file"
+        dev_ino = (st.st_dev, st.st_ino)
         should_fail = fault in {"both", kind} or (fault == "primary" and not seen)
-        seen.append((kind, not should_fail))
+        seen.append((kind, dev_ino, not should_fail))
         if should_fail:
             raise OSError(errno.EIO, "simulated sync failure")
         real_fsync(fd)
@@ -2769,7 +2770,18 @@ def test_round65_thaw_intent_requires_durable_file_and_dir_fsync(
     if fault in {"none", "primary"}:
         assert writes == ["0"]
         assert not state_file.exists()
-        assert {kind for kind, ok in at_unfreeze if ok} == {"file", "directory"}
+        synced_kinds = {kind for kind, _id, ok in at_unfreeze if ok}
+        assert synced_kinds == {"file", "directory"}
+        synced_dirs = {dev_ino for kind, dev_ino, ok in at_unfreeze if ok and kind == "directory"}
+        if fault == "none":
+            freeze_st = paths.native_freeze_dir.stat()
+            assert (freeze_st.st_dev, freeze_st.st_ino) in synced_dirs
+        else:
+            fb_dir = paths.native_freeze_dir.parent / turbo_pool.THAW_INTENT_FALLBACK_DIRNAME
+            fb_st = fb_dir.stat()
+            parent_st = fb_dir.parent.stat()
+            assert (fb_st.st_dev, fb_st.st_ino) in synced_dirs
+            assert (parent_st.st_dev, parent_st.st_ino) in synced_dirs
     else:
         assert writes == []
         assert state_file.exists()
@@ -3074,3 +3086,302 @@ def test_round65_repaired_empty_record_allows_sibling_and_rejects_arbitrary(
         if mode in {"tombstone", "repair"}:
             with pytest.raises(IphoneBridgeError, match="already thawed"):
                 client.thaw_device("phone")
+
+
+@pytest.mark.parametrize("mode", ["denied", "recovers", "primary_ok"])
+def test_round66_fallback_parent_sync_required_on_every_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """CR R66 F4d: Retry after failed fallback-parent fsync must still sync fallback.parent."""
+    import errno
+
+    from simbox.turbo import FrozenDeviceRecord
+    from simbox.turbo import pool as turbo_pool
+    from simbox.turbo.freeze import thaw_intent_paths
+
+    paths = SimboxPaths(home=tmp_path / "home")
+    paths.native_freeze_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    rec = FrozenDeviceRecord(
+        device="phone",
+        method="cgroup_v2",
+        frozen_at="2026-12-14T00:00:00Z",
+        cgroup_freeze_file=str(tmp_path / "cg" / "cgroup.freeze"),
+        cgroup_dev=10,
+        cgroup_ino=20,
+        pids=(),
+        device_uuid=udid_a,
+    )
+    (paths.native_freeze_dir / "phone.json").write_text(json.dumps(rec.to_dict()), encoding="utf-8")
+    writes: list[str] = []
+    monkeypatch.setattr(
+        turbo_pool,
+        "_write_cgroup_freeze_value",
+        lambda _p, val, **_kw: writes.append(val) or (10, 20),
+    )
+
+    primary, fallback = thaw_intent_paths(paths.native_freeze_dir, "phone")
+    real_sync = turbo_pool.fsync_dir_strict
+    seen: list[str] = []
+
+    def _check_sync(path: Path) -> None:
+        seen.append(path.name)
+        if path == primary.parent and mode != "primary_ok":
+            raise OSError(errno.EIO, "primary unavailable")
+        if path == fallback.parent.parent and (mode == "denied" or seen.count(path.name) == 1):
+            raise OSError(errno.EIO, "fallback parent unavailable")
+        real_sync(path)
+
+    monkeypatch.setattr(turbo_pool, "fsync_dir_strict", _check_sync)
+    client = NativeTurboClient(paths=paths)
+    for _ in range(2):
+        try:
+            client.thaw_device("phone")
+        except IphoneBridgeError:
+            continue
+        break
+
+    if mode == "denied":
+        assert writes == []
+    else:
+        assert writes == ["0"]
+        if mode == "recovers":
+            assert seen.count(fallback.parent.parent.name) == 2
+
+
+def test_round66_retry_dir_sync_failure_preserves_existing_intent_and_copy_keeps_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR R66 F4a/F4b: Failed directory fsync on retry must not unlink an existing thaw intent,
+    and completing thaw while an identical sibling copy remains must keep the thaw intent."""
+    import errno
+    import stat
+
+    from simbox.turbo import FrozenDeviceRecord
+    from simbox.turbo import pool as turbo_pool
+    from simbox.turbo.freeze import thaw_intent_paths
+
+    paths = SimboxPaths(home=tmp_path / "home")
+    paths.native_freeze_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    rec = FrozenDeviceRecord(
+        device="phone",
+        method="cgroup_v2",
+        frozen_at="2026-12-14T00:00:00Z",
+        cgroup_freeze_file=str(tmp_path / "cg" / "cgroup.freeze"),
+        cgroup_dev=10,
+        cgroup_ino=20,
+        pids=(),
+        device_uuid=udid_a,
+    )
+    state_file = paths.native_freeze_dir / "phone.json"
+    state_file.write_text(json.dumps(rec.to_dict()), encoding="utf-8")
+    monkeypatch.setattr(turbo_pool, "_write_cgroup_freeze_value", lambda *_a, **_kw: (10, 20))
+
+    orig_unlink = Path.unlink
+
+    def _interrupt_unlink(self_path: Path, *args: object, **kwargs: object) -> None:
+        if self_path == state_file:
+            raise KeyboardInterrupt("interrupted")
+        orig_unlink(self_path, *args, **kwargs)  # type: ignore[arg-type]
+
+    client = NativeTurboClient(paths=paths)
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "unlink", _interrupt_unlink)
+        with pytest.raises(KeyboardInterrupt):
+            client.thaw_device("phone")
+    primary, _fallback = thaw_intent_paths(paths.native_freeze_dir, "phone")
+    assert primary.exists()
+
+    real_fsync = os.fsync
+
+    def _fail_dir_sync(fd: int) -> None:
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise OSError(errno.EIO, "dir sync failed")
+        real_fsync(fd)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "fsync", _fail_dir_sync)
+        with pytest.raises(IphoneBridgeError):
+            client.thaw_device("phone")
+    assert primary.exists()
+
+    # Copy surviving sibling: completing thaw unlinks phone.json but retains the intent for backup.
+    backup_file = paths.native_freeze_dir / "backup.json"
+    backup_file.write_bytes(state_file.read_bytes())
+    client.thaw_device("phone")
+    assert not state_file.exists()
+    assert backup_file.exists()
+    assert primary.exists()
+    listed = client.list_frozen_devices(strict=True)
+    assert len(listed) == 1 and listed[0].thaw_recovery_needed is True
+
+
+@pytest.mark.parametrize("mode", ["direct", "rollback"])
+@pytest.mark.parametrize("fault", [True, False])
+def test_round66_post_unlink_dir_sync_required_before_clearing_intent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, fault: bool
+) -> None:
+    """CR R66 F4g: Both direct thaw and freeze rollback must durably fsync the freeze directory
+    after unlinking the state file before removing the thaw-intent guard."""
+    import errno
+
+    from simbox.turbo import pool as turbo_pool
+    from simbox.turbo.freeze import thaw_intent_paths
+
+    paths = SimboxPaths(home=tmp_path / "home")
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    client = NativeTurboClient(
+        paths=paths,
+        list_devices_fn=lambda: [{"name": "phone", "id": udid_a}],
+    )
+    monkeypatch.setenv("SIMBOX_CGROUP_FREEZE_EXCLUSIVE", "1")
+    monkeypatch.setattr(turbo_pool, "_discover_device_pids", lambda *_a, **_kw: [(4242, 123)])
+    monkeypatch.setattr(
+        turbo_pool,
+        "_find_dedicated_cgroup_freeze_file",
+        lambda *_a, **_kw: paths.home / "cgroup.freeze",
+    )
+    monkeypatch.setattr(turbo_pool, "_write_cgroup_freeze_value", lambda *_a, **_kw: (10, 20))
+    monkeypatch.setattr(
+        client, "ps", lambda *_a, **_kw: {"udid": udid_a, "processes": [{"linux_pid": 4242}]}
+    )
+
+    state_file = paths.native_freeze_dir / "phone.json"
+    primary, fallback = thaw_intent_paths(paths.native_freeze_dir, "phone")
+    if mode == "direct":
+        client.freeze_device("phone")
+
+    orig_publish = turbo_pool._atomic_write_intent_file
+    orig_save = turbo_pool.atomic_write_json
+    orig_sync = os.fsync
+    failed_syncs: list[Path] = []
+
+    def _force_fallback(path: Path, payload: object) -> None:
+        if path == primary:
+            raise OSError(errno.EIO, "primary unavailable")
+        orig_publish(path, payload)  # type: ignore[arg-type]
+
+    def _fail_after_save(path: Path, payload: dict[str, object]) -> None:
+        orig_save(path, payload)
+        if payload.get("device_uuid") == udid_a:
+            raise OSError(errno.EIO, "post-save failure")
+
+    freeze_st = paths.native_freeze_dir.stat() if paths.native_freeze_dir.exists() else None
+
+    def _fail_post_unlink_sync(fd: int) -> None:
+        nonlocal freeze_st
+        if freeze_st is None and paths.native_freeze_dir.exists():
+            freeze_st = paths.native_freeze_dir.stat()
+        st = os.fstat(fd)
+        if (
+            freeze_st is not None
+            and (st.st_dev, st.st_ino) == (freeze_st.st_dev, freeze_st.st_ino)
+            and not state_file.exists()
+            and fallback.exists()
+            and fault
+        ):
+            failed_syncs.append(paths.native_freeze_dir)
+            raise OSError(errno.EIO, "post-unlink dir sync failed")
+        orig_sync(fd)
+
+    monkeypatch.setattr(turbo_pool, "_atomic_write_intent_file", _force_fallback)
+    monkeypatch.setattr(turbo_pool, "atomic_write_json", _fail_after_save)
+    monkeypatch.setattr(os, "fsync", _fail_post_unlink_sync)
+
+    err: str | None = None
+    try:
+        if mode == "direct":
+            client.thaw_device("phone")
+        else:
+            client.freeze_device("phone")
+    except (OSError, IphoneBridgeError) as exc:
+        err = str(exc)
+
+    assert bool(failed_syncs) is fault
+    assert fallback.exists() is fault
+    if mode == "direct":
+        assert bool(err) is fault
+
+
+@pytest.mark.parametrize("mode", ["fallback_lstat_eio", "digest_single_read"])
+def test_round66_listing_fails_closed_on_fallback_stat_and_uses_single_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """CR R66 F4e: Listing marks thaw_recovery_needed=True on fallback-dir lstat EIO and hashes
+    legacy digest-only thaw intents from the same single read without reopening the freeze file."""
+    import errno
+
+    from simbox.turbo import FrozenDeviceRecord
+    from simbox.turbo import pool as turbo_pool
+    from simbox.turbo.freeze import thaw_intent_paths
+
+    paths = SimboxPaths(home=tmp_path / "home")
+    paths.native_freeze_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    rec = FrozenDeviceRecord(
+        device="phone",
+        method="cgroup_v2",
+        frozen_at="2026-12-14T00:00:00Z",
+        cgroup_freeze_file=str(tmp_path / "cg" / "cgroup.freeze"),
+        cgroup_dev=10,
+        cgroup_ino=20,
+        pids=(),
+        device_uuid=udid_a,
+    )
+    state_file = paths.native_freeze_dir / "phone.json"
+    state_file.write_text(json.dumps(rec.to_dict()), encoding="utf-8")
+    monkeypatch.setattr(turbo_pool, "_write_cgroup_freeze_value", lambda *_a, **_kw: (10, 20))
+
+    primary, fallback = thaw_intent_paths(paths.native_freeze_dir, "phone")
+    orig_unlink = Path.unlink
+    orig_publish = turbo_pool._atomic_write_intent_file
+
+    def _interrupt_unlink(self_path: Path, *args: object, **kwargs: object) -> None:
+        if self_path == state_file:
+            raise KeyboardInterrupt("interrupted")
+        orig_unlink(self_path, *args, **kwargs)  # type: ignore[arg-type]
+
+    client = NativeTurboClient(paths=paths)
+    with monkeypatch.context() as mp:
+        if mode == "fallback_lstat_eio":
+            mp.setattr(
+                turbo_pool,
+                "_atomic_write_intent_file",
+                lambda p, payload: (
+                    (_ for _ in ()).throw(OSError(errno.EIO, "primary"))
+                    if p == primary
+                    else orig_publish(p, payload)
+                ),
+            )
+        mp.setattr(Path, "unlink", _interrupt_unlink)
+        with pytest.raises(KeyboardInterrupt):
+            client.thaw_device("phone")
+
+    if mode == "fallback_lstat_eio":
+        assert fallback.exists()
+        orig_lstat = os.lstat
+
+        def _fail_fb_lstat(path: object, *args: object, **kwargs: object) -> os.stat_result:
+            if path == fallback.parent:
+                raise OSError(errno.EIO, "lstat failed")
+            return orig_lstat(path, *args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(os, "lstat", _fail_fb_lstat)
+    else:
+        assert primary.exists()
+        intent_doc = json.loads(primary.read_text(encoding="utf-8"))
+        intent_doc.pop("record_fingerprint", None)
+        primary.write_text(json.dumps(intent_doc), encoding="utf-8")
+        orig_read = turbo_pool.read_regular_file_bytes_bounded
+
+        def _forbid_second_read(path: Path, *args: object, **kwargs: object) -> bytes | None:
+            if path == state_file:
+                raise OSError(errno.EIO, "unexpected second read")
+            return orig_read(path, *args, **kwargs)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(turbo_pool, "read_regular_file_bytes_bounded", _forbid_second_read)
+
+    for strict in (False, True):
+        listed = client.list_frozen_devices(strict=strict)
+        assert len(listed) == 1 and listed[0].thaw_recovery_needed is True

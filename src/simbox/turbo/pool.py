@@ -56,8 +56,10 @@ from simbox.turbo.freeze import (
     open_verified_pidfd,
     parse_thaw_intent,
     read_bounded_json_file,
+    read_bounded_json_with_bytes,
     read_regular_file_bytes_bounded,
     read_strict_freeze_json_file,
+    read_strict_freeze_json_with_bytes,
     thaw_intent_paths,
     thaw_repair_marker_paths,
     validate_non_flag_text,
@@ -84,7 +86,9 @@ _open_dedicated_cgroup_freeze_fd = open_dedicated_cgroup_freeze_fd
 _open_dedicated_cgroup_handles = open_dedicated_cgroup_handles
 _open_verified_pidfd = open_verified_pidfd
 _read_bounded_json_file = read_bounded_json_file
+_read_bounded_json_with_bytes = read_bounded_json_with_bytes
 _read_strict_freeze_json_file = read_strict_freeze_json_file
+_read_strict_freeze_json_with_bytes = read_strict_freeze_json_with_bytes
 _validate_device_name = validate_device_name
 _validate_model_name = validate_model_name
 _validate_non_neg_int = validate_non_neg_int
@@ -112,6 +116,11 @@ def _atomic_write_intent_file(target: Path, payload: Mapping[str, Any]) -> None:
     created = False
     replaced = False
     try:
+        os.lstat(target)
+        had_existing = True
+    except OSError as exc:
+        had_existing = exc.errno not in {errno.ENOENT, errno.ENOTDIR}
+    try:
         fd = os.open(tmp_path, open_flags, 0o600)
         created = True
         view = memoryview(data)
@@ -128,7 +137,7 @@ def _atomic_write_intent_file(target: Path, payload: Mapping[str, Any]) -> None:
         replaced = True
         fsync_dir_strict(target.parent)
     except OSError:
-        if replaced:
+        if replaced and not had_existing:
             with contextlib.suppress(OSError):
                 target.unlink(missing_ok=True)
         raise
@@ -158,10 +167,8 @@ def _write_durable_marker_with_fallback(
         first_exc = exc
     try:
         fallback_dir = fallback.parent
-        created_dir = not fallback_dir.exists()
         fallback_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if created_dir:
-            fsync_dir_strict(fallback_dir.parent)
+        fsync_dir_strict(fallback_dir.parent)
         _atomic_write_intent_file(fallback, payload)
         return fallback
     except OSError as fallback_exc:
@@ -298,9 +305,13 @@ def _record_has_active_or_unreadable_thaw_intent(
     fallback_dir = freeze_dir.parent / THAW_INTENT_FALLBACK_DIRNAME
     try:
         fb_st = os.lstat(fallback_dir)
-    except OSError:
+    except OSError as exc:
+        if exc.errno not in {errno.ENOENT, errno.ENOTDIR}:
+            return True
         fb_st = None
-    if fb_st is not None and stat.S_ISDIR(fb_st.st_mode):
+    if fb_st is not None:
+        if not stat.S_ISDIR(fb_st.st_mode):
+            return True
         scan_dirs.append(fallback_dir)
     for scan_dir in scan_dirs:
         try:
@@ -430,11 +441,57 @@ def _invalidate_freeze_state_file_in_place(
                 os.close(fd)
 
 
+def _has_surviving_equivalent_freeze_copy(
+    freeze_dir: Path,
+    *,
+    exclude_name: str,
+    record_fp: str | None,
+    record_sha256: str | None,
+) -> bool:
+    """Return True if another freeze file matches the thawed record (or if scanning fails)."""
+    if record_fp is None and record_sha256 is None:
+        return False
+    try:
+        with os.scandir(freeze_dir) as entries:
+            sibling_names = [
+                entry.name
+                for entry in entries
+                if entry.name.endswith(".json") and entry.name != exclude_name
+            ]
+    except OSError:
+        return True
+    for name in sibling_names:
+        sib_path = freeze_dir / name
+        try:
+            sib_raw = read_regular_file_bytes_bounded(sib_path, max_bytes=_MAX_FREEZE_STATE_BYTES)
+        except (SimboxError, OSError):
+            return True
+        if sib_raw is None:
+            continue
+        if record_sha256 is not None and hash_freeze_record_bytes(sib_raw) == record_sha256:
+            return True
+        if record_fp is not None:
+            try:
+                raw_text = sib_raw.decode("utf-8")
+                check_json_nesting_depth(raw_text)
+                parsed_doc = strict_json_loads(raw_text)
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
+                continue
+            if isinstance(parsed_doc, dict):
+                sib_rec = FrozenDeviceRecord.from_dict(parsed_doc)
+                if sib_rec is not None and freeze_record_fingerprint(sib_rec) == record_fp:
+                    return True
+    return False
+
+
 def _finalize_in_place_invalidation(
     freeze_dir: Path,
     clean_dev: str,
     state_file: Path,
     intent_path: Path | None,
+    *,
+    record_fp: str | None = None,
+    record_sha256: str | None = None,
 ) -> tuple[Literal["confirmed", "uncertain", "intact"], OSError | None]:
     """Run in-place invalidation and retire thaw intent only when durable completion is proven."""
     try:
@@ -445,7 +502,13 @@ def _finalize_in_place_invalidation(
     err: OSError | None = raw_res[1]
     dev_ino: tuple[int, int] | None = raw_res[2] if len(raw_res) > 2 else None
     if status in {"tombstone_confirmed", "confirmed"}:
-        _clear_thaw_intent(freeze_dir, clean_dev, intent_path)
+        if not _has_surviving_equivalent_freeze_copy(
+            freeze_dir,
+            exclude_name=state_file.name,
+            record_fp=record_fp,
+            record_sha256=record_sha256,
+        ):
+            _clear_thaw_intent(freeze_dir, clean_dev, intent_path)
         return "confirmed", None
     if status == "truncated_confirmed":
         if dev_ino is not None:
@@ -457,7 +520,13 @@ def _finalize_in_place_invalidation(
                 state_ino=dev_ino[1],
             )
             if marker is not None:
-                _clear_thaw_intent(freeze_dir, clean_dev, intent_path)
+                if not _has_surviving_equivalent_freeze_copy(
+                    freeze_dir,
+                    exclude_name=state_file.name,
+                    record_fp=record_fp,
+                    record_sha256=record_sha256,
+                ):
+                    _clear_thaw_intent(freeze_dir, clean_dev, intent_path)
                 return "confirmed", None
         return "uncertain", OSError(
             errno.EIO, f"Could not durably record empty-truncation repair for {state_file}"
@@ -1012,13 +1081,17 @@ class TurboPoolMixin(TurboAutomationMixin):
             ):
                 try:
                     state_file.unlink(missing_ok=True)
-                    with contextlib.suppress(OSError):
-                        fsync_dir(state_file.parent)
-                    _clear_thaw_intent(state_file.parent, record.device, intent_path)
                 except OSError as exc:
                     logger.warning("Failed to remove freeze state file %s: %s", state_file, exc)
                     inv_status, inv_exc = _finalize_in_place_invalidation(
-                        state_file.parent, record.device, state_file, intent_path
+                        state_file.parent,
+                        record.device,
+                        state_file,
+                        intent_path,
+                        record_fp=freeze_record_fingerprint(record),
+                        record_sha256=(
+                            hash_freeze_record_bytes(raw_state) if raw_state is not None else None
+                        ),
                     )
                     if inv_status == "confirmed":
                         logger.warning(
@@ -1054,6 +1127,34 @@ class TurboPoolMixin(TurboAutomationMixin):
                             inv_exc,
                             guard_note,
                         )
+                else:
+                    try:
+                        fsync_dir_strict(state_file.parent)
+                    except OSError as sync_exc:
+                        guard_note = (
+                            "keeping thaw-intent guard on disk"
+                            if intent_path is not None
+                            else "no thaw-intent guard was recorded"
+                        )
+                        logger.warning(
+                            "Freeze rollback unlinked %s, but confirming directory removal "
+                            "durability failed (%s); %s",
+                            state_file,
+                            sync_exc,
+                            guard_note,
+                        )
+                    else:
+                        if not _has_surviving_equivalent_freeze_copy(
+                            state_file.parent,
+                            exclude_name=state_file.name,
+                            record_fp=freeze_record_fingerprint(record),
+                            record_sha256=(
+                                hash_freeze_record_bytes(raw_state)
+                                if raw_state is not None
+                                else None
+                            ),
+                        ):
+                            _clear_thaw_intent(state_file.parent, record.device, intent_path)
             else:
                 _clear_thaw_intent(state_file.parent, record.device, intent_path)
             return
@@ -1339,7 +1440,12 @@ class TurboPoolMixin(TurboAutomationMixin):
             except OSError as unlink_exc:
                 logger.warning("Failed to remove freeze state file %s: %s", state_file, unlink_exc)
                 inv_status, invalidate_exc = _finalize_in_place_invalidation(
-                    freeze_dir, clean_dev, state_file, intent_path
+                    freeze_dir,
+                    clean_dev,
+                    state_file,
+                    intent_path,
+                    record_fp=record_fp,
+                    record_sha256=record_sha256,
                 )
                 if inv_status == "confirmed":
                     raise IphoneBridgeError(
@@ -1398,9 +1504,25 @@ class TurboPoolMixin(TurboAutomationMixin):
                     f"and in-place clearing failed ({invalidate_exc}); {status_note}",
                     hint=f"Fix permissions on {state_file} and inspect 'simbox turbo frozen'.",
                 ) from unlink_exc
-            with contextlib.suppress(OSError):
-                fsync_dir(state_file.parent)
-            _clear_thaw_intent(freeze_dir, clean_dev, intent_path)
+            try:
+                fsync_dir_strict(state_file.parent)
+            except OSError as sync_exc:
+                raise IphoneBridgeError(
+                    f"Thawed native device {clean_dev!r} and unlinked freeze state file "
+                    f"{state_file}, but confirming directory removal durability failed "
+                    f"({sync_exc}); keeping thaw-intent guard on disk",
+                    hint=(
+                        f"Verify {state_file} is removed and inspect 'simbox turbo frozen' "
+                        "before retrying."
+                    ),
+                ) from sync_exc
+            if not _has_surviving_equivalent_freeze_copy(
+                freeze_dir,
+                exclude_name=state_file.name,
+                record_fp=record_fp,
+                record_sha256=record_sha256,
+            ):
+                _clear_thaw_intent(freeze_dir, clean_dev, intent_path)
         elapsed_ms = (time.monotonic() - t0) * 1000.0
         result: dict[str, Any] = {
             "device": clean_dev,
@@ -1497,12 +1619,13 @@ class TurboPoolMixin(TurboAutomationMixin):
                     rec_path = freeze_dir / name
                     if is_trusted_repaired_empty_record(freeze_dir, rec_path):
                         continue
-                    doc = _read_strict_freeze_json_file(
+                    strict_res = _read_strict_freeze_json_with_bytes(
                         rec_path,
                         max_bytes=_MAX_FREEZE_STATE_BYTES,
                     )
-                    if doc is None:
+                    if strict_res is None:
                         continue
+                    doc, rec_raw = strict_res
                     rec = FrozenDeviceRecord.from_dict(doc)
                     if rec is None:
                         if is_thawed_tombstone(doc, expected_filename=name):
@@ -1514,12 +1637,6 @@ class TurboPoolMixin(TurboAutomationMixin):
                                 "before retrying."
                             ),
                         )
-                    try:
-                        rec_raw = read_regular_file_bytes_bounded(
-                            rec_path, max_bytes=_MAX_FREEZE_STATE_BYTES
-                        )
-                    except (SimboxError, OSError):
-                        rec_raw = None
                     if _record_has_active_or_unreadable_thaw_intent(
                         freeze_dir, rec_path, rec, rec_raw
                     ):
@@ -1538,16 +1655,14 @@ class TurboPoolMixin(TurboAutomationMixin):
             for path in candidates:
                 if is_trusted_repaired_empty_record(freeze_dir, path):
                     continue
-                doc = _read_bounded_json_file(path, max_bytes=_MAX_FREEZE_STATE_BYTES)
+                doc, rec_raw_opt = _read_bounded_json_with_bytes(
+                    path, max_bytes=_MAX_FREEZE_STATE_BYTES
+                )
                 rec = FrozenDeviceRecord.from_dict(doc)
                 if rec is not None:
-                    try:
-                        rec_raw = read_regular_file_bytes_bounded(
-                            path, max_bytes=_MAX_FREEZE_STATE_BYTES
-                        )
-                    except (SimboxError, OSError):
-                        rec_raw = None
-                    if _record_has_active_or_unreadable_thaw_intent(freeze_dir, path, rec, rec_raw):
+                    if _record_has_active_or_unreadable_thaw_intent(
+                        freeze_dir, path, rec, rec_raw_opt
+                    ):
                         rec = replace(rec, thaw_recovery_needed=True)
                     records.append(rec)
         return records
