@@ -262,8 +262,9 @@ def _run_isolated_tart_recovery_subprocess(
     vm_name: str,
     running: bool = True,
     bin_dir_name: str = "fake-tart-bin",
+    assert_active_token: str | None = None,
 ) -> dict[str, Any]:
-    """Run ``MacTartVmDriver.boot_device`` in an isolated ``python -I`` subprocess."""
+    """Run ``MacTartVmDriver.boot_device`` in an isolated ``python -I -S`` subprocess."""
     fake_bin = tmp_path / bin_dir_name
     fake_bin.mkdir(exist_ok=True)
     fake_tart = fake_bin / "tart"
@@ -293,7 +294,7 @@ def _run_isolated_tart_recovery_subprocess(
         "HOME": str(tmp_path),
     }
     child_script = (
-        "import json, sys\n"
+        "import json, sys, time\n"
         "from pathlib import Path\n"
         "sys.path.insert(0, sys.argv[4])\n"
         "from simbox.paths import SimboxPaths\n"
@@ -303,6 +304,15 @@ def _run_isolated_tart_recovery_subprocess(
         "    tart_home=Path(sys.argv[2]),\n"
         "    poll_interval=0.005,\n"
         ")\n"
+        "expected_tok = sys.argv[5]\n"
+        "if expected_tok:\n"
+        "    with drv._sla_lock(timeout=5.0):\n"
+        "        now = time.time()\n"
+        "        active, _, _ = drv._load_and_reconcile_sla_ledger(now=now)\n"
+        "    matched = [e for e in active.values() if e.get('token') == expected_tok]\n"
+        "    assert matched and float(matched[0]['expires_at']) > now, (\n"
+        "        f'expected unexpired active token {expected_tok!r}, got {active!r} at {now}'\n"
+        "    )\n"
         "res = drv.boot_device(sys.argv[3], boot_timeout=10.0)\n"
         "out = {'ok': res.ok, 'lt': res.data.get('lifecycle_transition'), 'detail': res.detail}\n"
         "print(json.dumps(out))\n"
@@ -318,6 +328,7 @@ def _run_isolated_tart_recovery_subprocess(
             str(tart_home),
             vm_name,
             src_root,
+            assert_active_token or "",
         ],
         env=child_env,
         capture_output=True,
@@ -8416,13 +8427,21 @@ class TestTartLifecycleAndRollback:
             assert active_after_sleep[res_key].get("rolling_back") is True
 
             # Boot B MUST be rejected with FabricError (NEVER adopting `already_running`!)
+            # while inventory reports Boot A as running.
             with pytest.raises(FabricError, match="active startup rollback in progress"):
                 driver_b.boot_device("vm-r20-1", boot_timeout=5.0)
 
-            # AND Boot A's `rolling_back` reservation MUST NOT be dropped from the 2-VM SLA cap
-            # despite being 10 hours past `expires_at` (`vm-other-running` + `vm-r20-1` = 2 VMs)!
-            with pytest.raises(FabricError, match="at most 2 concurrent macOS VMs"):
-                driver_b.boot_device("vm-third", boot_timeout=5.0)
+            # CR R21 #6: Make the 2-VM SLA cap assertion depend strictly on Boot A's
+            # `rolling_back` reservation (NOT live `tart list`!): report Boot A as stopped
+            # (`running: False`) so ONLY 1 other VM (`vm-other-running`) is running in inventory
+            # while Boot A's child and rollback fence stay live, then assert the 3rd boot is
+            # still rejected at the 2-VM cap!
+            vm_state["vm-r20-1"] = False
+            try:
+                with pytest.raises(FabricError, match="at most 2 concurrent macOS VMs"):
+                    driver_b.boot_device("vm-third", boot_timeout=5.0)
+            finally:
+                vm_state["vm-r20-1"] = True
         finally:
             # Resume Boot A: terminates & reaps `proc_a`, stops VM, clears reservation, frees fence!
             resume_cleanup.set()
@@ -8524,6 +8543,9 @@ class TestTartLifecycleAndRollback:
         )
 
         # Controlled wall clock (`time.time`) separate from monotonic boot deadline!
+        # CR R21 #5: capture unpatched `real_time_fn` BEFORE monkeypatching `time.time` so the
+        # fresh-process control stamps `expires_at` against real wall time (unexpired!).
+        real_time_fn = time.time
         base_wall = 1_700_000_000.0
         wall_clock = [base_wall]
         monkeypatch.setattr(mac_tart_vm.time, "time", lambda: wall_clock[0])
@@ -8610,11 +8632,10 @@ class TestTartLifecycleAndRollback:
         assert res_key in _read_sla_ledger(paths)["reservations"]
 
         # Once wall clock is corrected (back to real time, before `expires_at`!) and I/O
-        # recovers, a genuinely fresh `-I -S` isolated CLI subprocess drains `<token>.json` and
-        # adopts `already_running`!
+        # recovers, a genuinely fresh `-I -S` isolated CLI subprocess verifies the reservation is
+        # UNEXPIRED & active before draining `<token>.json` and adopting `already_running`!
         monkeypatch.setattr(mac_tart_vm, "atomic_write_bytes", real_atomic_write)
-        # Re-stamp `expires_at` relative to real wall clock so the child process sees it active!
-        real_now = time.time()
+        real_now = real_time_fn()
         raw_doc = _read_sla_ledger(paths)
         raw_doc["reservations"][res_key]["expires_at"] = real_now + 600.0
         _write_sla_ledger(paths, raw_doc["reservations"])
@@ -8628,12 +8649,679 @@ class TestTartLifecycleAndRollback:
             vm_name="vm-r20-6",
             running=True,
             bin_dir_name="fake-tart-bin-r20-6",
+            assert_active_token=stuck_token,
         )
         assert child_out["ok"] is True
         assert child_out["lt"] == "already_running"
         assert live_proc.terminated is False
         assert _read_sla_ledger(paths)["reservations"] == {}
         assert not marker_path.exists()
+
+    def test_cleanup_lost_or_unverified_ownership_propagates_stop_veto_to_topology(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """CR R21 #1: when cleanup cannot prove reservation ownership, propagate stop veto
+        (`published_live=True`) to DriverActionResult, transition ledger, and topology so
+        name-based `stop_device()` never kills an adopted or replaced VM."""
+        from simbox.fabric.protocol import _forbids_stop_rollback
+
+        tart_home = (tmp_path / "tart-home-r21-1").resolve()
+        (tart_home / "vms").mkdir(parents=True)
+        _write_fake_tart_vm_config(tart_home, "vm-r21-1")
+        paths = SimboxPaths(home=tmp_path / "home-r21-1")
+        monkeypatch.setattr(mac_tart_vm.sys, "platform", "darwin")
+        monkeypatch.setattr(mac_tart_vm, "normalize_host_arch", lambda: "arm64")
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: {
+                "sysctl": "/usr/sbin/sysctl",
+                "tart": "/opt/homebrew/bin/tart",
+            }.get(name),
+        )
+
+        real_time_fn = time.time
+        wall_clock = [real_time_fn()]
+        monkeypatch.setattr(mac_tart_vm.time, "time", lambda: wall_clock[0])
+
+        # (a) Expired reservation + sibling `already_running` adoption during IP wait + IP failure
+        #     -> cleanup declines killing live `proc_a`, sets `published_live=True`, and topology
+        #     NEVER invokes `stop_device()`!
+        vm_running = False
+        seen_cmds: list[list[str]] = []
+        driver_a = MacTartVmDriver(paths=paths, tart_home=tart_home, poll_interval=0.005)
+        driver_b = MacTartVmDriver(paths=paths, tart_home=tart_home, poll_interval=0.005)
+        sibling_adopted = False
+
+        def _fake_run_a(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            nonlocal sibling_adopted
+            seen_cmds.append(list(argv))
+            resp = _sysctl_response(argv)
+            if resp is not None:
+                return resp
+            if argv[1] == "--version":
+                return _completed(argv, stdout="2.24.0\n")
+            if argv[1] == "list":
+                return _completed(
+                    argv,
+                    stdout=_tart_list_payload(
+                        [
+                            {
+                                "Source": "local",
+                                "Name": "vm-r21-1",
+                                "State": "running" if vm_running else "stopped",
+                                "Running": vm_running,
+                            }
+                        ]
+                    ),
+                )
+            if argv[1] == "ip":
+                # Wall clock jumps past Boot A's expiry; Boot B adopts `already_running`!
+                wall_clock[0] += 36_000.0
+                res_b = driver_b.boot_device("vm-r21-1", boot_timeout=5.0)
+                assert res_b.ok is True
+                assert res_b.data["lifecycle_transition"] == "already_running"
+                sibling_adopted = True
+                return _completed(argv, returncode=1, stderr="simulated IP failure after stall")
+            if argv[1] == "stop":
+                raise AssertionError(
+                    "lost-ownership rollback MUST NOT invoke tart stop on adopted VM!"
+                )
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run_a)
+        proc_a = _FakePopen(["tart", "run", "vm-r21-1"])
+
+        def _spawn_a(argv: list[str], **_kw: Any) -> _FakePopen:
+            nonlocal vm_running
+            vm_running = True
+            return proc_a
+
+        monkeypatch.setattr(driver_a, "_spawn_tart_run", _spawn_a)
+        stop_device_calls: list[str] = []
+        monkeypatch.setattr(
+            driver_a,
+            "stop_device",
+            lambda name, **_kw: stop_device_calls.append(name),
+        )
+
+        # Verify direct `boot_device` AND full `apply_topology` veto `stop_device()`!
+        res_a = driver_a.boot_device("vm-r21-1", boot_timeout=10.0)
+        assert sibling_adopted is True
+        assert res_a.ok is False
+        assert proc_a.terminated is False
+        assert res_a.data["published_live"] is True
+        assert res_a.data["boot_transition"]["published_live"] is True
+        assert driver_a.last_boot_transition is not None
+        assert driver_a.last_boot_transition["published_live"] is True
+        assert _forbids_stop_rollback(res_a.data) is True
+        assert _forbids_stop_rollback(driver_a.last_boot_transition) is True
+        assert reconcile_boot_ownership(
+            driver_a,
+            boot_res=res_a,
+            boot_exc=None,
+            created_by_ensure=False,
+        ) == (False, False, False, False)
+        assert all(cmd[1] != "stop" for cmd in seen_cmds)
+
+        # Full `apply_topology` end-to-end check on the same lost-ownership flow!
+        vm_running = False
+        sibling_adopted = False
+        seen_cmds.clear()
+        stop_device_calls.clear()
+        proc_a_topo = _FakePopen(["tart", "run", "vm-r21-1"])
+
+        def _spawn_a_topo(argv: list[str], **_kw: Any) -> _FakePopen:
+            nonlocal vm_running
+            vm_running = True
+            return proc_a_topo
+
+        monkeypatch.setattr(driver_a, "_spawn_tart_run", _spawn_a_topo)
+        registry = DriverRegistry()
+        registry.register(driver_a)
+        spec = SimboxProjectSpec(
+            project_name="tart-r21-1-proj",
+            devices=(
+                DeviceSpec(
+                    name="vm-r21-1",
+                    platform="macos",
+                    preset="macos-26-base",
+                    backend=BackendKind.MAC_TART_VM,
+                ),
+            ),
+        )
+        topo_res = apply_topology(spec, paths=paths, registry=registry, record_provenance=False)
+        assert topo_res.ok is False
+        assert proc_a_topo.terminated is False
+        assert stop_device_calls == []
+        assert all(cmd[1] != "stop" for cmd in seen_cmds)
+
+        # (b) Unverified ownership (ledger OSError during cleanup) -> same veto!
+        paths_b = SimboxPaths(home=tmp_path / "home-r21-1b")
+        driver_eio = MacTartVmDriver(paths=paths_b, tart_home=tart_home, poll_interval=0.005)
+        vm_running_b = False
+        seen_b: list[list[str]] = []
+
+        def _fake_run_b(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            seen_b.append(list(argv))
+            if argv[1] == "list":
+                return _completed(
+                    argv,
+                    stdout=_tart_list_payload(
+                        [
+                            {
+                                "Source": "local",
+                                "Name": "vm-r21-1",
+                                "State": "running" if vm_running_b else "stopped",
+                                "Running": vm_running_b,
+                            }
+                        ]
+                    ),
+                )
+            if argv[1] == "ip":
+                return _completed(argv, returncode=1, stderr="simulated IP failure")
+            if argv[1] == "stop":
+                raise AssertionError("unverified-ownership cleanup MUST NOT call tart stop")
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run_b)
+        proc_b = _FakePopen(["tart", "run", "vm-r21-1"])
+
+        def _spawn_b(argv: list[str], **_kw: Any) -> _FakePopen:
+            nonlocal vm_running_b
+            vm_running_b = True
+            return proc_b
+
+        monkeypatch.setattr(driver_eio, "_spawn_tart_run", _spawn_b)
+        real_reconcile_b = driver_eio._load_and_reconcile_sla_ledger
+        reconcile_calls_b = 0
+
+        def _fail_reconcile_in_cleanup(
+            *, now: float
+        ) -> tuple[dict[str, dict[str, Any]], list[str], bool]:
+            nonlocal reconcile_calls_b
+            reconcile_calls_b += 1
+            # Call 1 = admission, Call 2 = post-spawn child_pid, Call 3 = cleanup ownership check!
+            if reconcile_calls_b == 3:
+                raise OSError(errno.EIO, "simulated ledger EIO during cleanup ownership check")
+            return real_reconcile_b(now=now)
+
+        monkeypatch.setattr(
+            driver_eio, "_load_and_reconcile_sla_ledger", _fail_reconcile_in_cleanup
+        )
+        res_eio = driver_eio.boot_device("vm-r21-1", boot_timeout=10.0)
+        assert res_eio.ok is False
+        assert proc_b.terminated is False
+        assert res_eio.data["published_live"] is True
+        assert res_eio.data["boot_transition"]["published_live"] is True
+        assert reconcile_boot_ownership(
+            driver_eio,
+            boot_res=res_eio,
+            boot_exc=None,
+            created_by_ensure=False,
+        ) == (False, False, False, False)
+        assert all(cmd[1] != "stop" for cmd in seen_b)
+
+        # (c) Inverse control: still-owned token runs fenced cleanup normally with NO false veto!
+        paths_c = SimboxPaths(home=tmp_path / "home-r21-1c")
+        driver_owned = MacTartVmDriver(paths=paths_c, tart_home=tart_home, poll_interval=0.005)
+        vm_running_c = False
+        seen_c: list[list[str]] = []
+
+        def _fake_run_c(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            nonlocal vm_running_c
+            seen_c.append(list(argv))
+            if argv[1] == "list":
+                return _completed(
+                    argv,
+                    stdout=_tart_list_payload(
+                        [
+                            {
+                                "Source": "local",
+                                "Name": "vm-r21-1",
+                                "State": "running" if vm_running_c else "stopped",
+                                "Running": vm_running_c,
+                            }
+                        ]
+                    ),
+                )
+            if argv[1] == "ip":
+                return _completed(argv, returncode=1, stderr="simulated IP failure")
+            if argv[1] == "stop":
+                vm_running_c = False
+                return _completed(argv, returncode=0)
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run_c)
+        proc_c = _FakePopen(["tart", "run", "vm-r21-1"])
+
+        def _spawn_c(argv: list[str], **_kw: Any) -> _FakePopen:
+            nonlocal vm_running_c
+            vm_running_c = True
+            return proc_c
+
+        monkeypatch.setattr(driver_owned, "_spawn_tart_run", _spawn_c)
+        res_owned = driver_owned.boot_device("vm-r21-1", boot_timeout=10.0)
+        assert res_owned.ok is False
+        assert proc_c.terminated is True
+        assert ["/opt/homebrew/bin/tart", "stop", "vm-r21-1"] in seen_c
+        assert res_owned.data["published_live"] is False
+        assert res_owned.data["cleanup_succeeded"] is True
+        assert _forbids_stop_rollback(res_owned.data) is False
+        assert _read_sla_ledger(paths_c)["reservations"] == {}
+
+        # (d) BaseException (`KeyboardInterrupt`) path with lost ownership propagates stop veto!
+        paths_d = SimboxPaths(home=tmp_path / "home-r21-1d")
+        driver_ki = MacTartVmDriver(paths=paths_d, tart_home=tart_home, poll_interval=0.005)
+        driver_ki_sib = MacTartVmDriver(paths=paths_d, tart_home=tart_home, poll_interval=0.005)
+        vm_running_d = False
+        seen_d: list[list[str]] = []
+
+        def _fake_run_d(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            seen_d.append(list(argv))
+            if argv[1] == "list":
+                return _completed(
+                    argv,
+                    stdout=_tart_list_payload(
+                        [
+                            {
+                                "Source": "local",
+                                "Name": "vm-r21-1",
+                                "State": "running" if vm_running_d else "stopped",
+                                "Running": vm_running_d,
+                            }
+                        ]
+                    ),
+                )
+            if argv[1] == "ip":
+                wall_clock[0] += 36_000.0
+                res_sib = driver_ki_sib.boot_device("vm-r21-1", boot_timeout=5.0)
+                assert res_sib.ok is True
+                assert res_sib.data["lifecycle_transition"] == "already_running"
+                raise KeyboardInterrupt("interrupted after sibling adopted vm")
+            if argv[1] == "stop":
+                raise AssertionError("BaseException lost-ownership cleanup MUST NOT call tart stop")
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run_d)
+        proc_d = _FakePopen(["tart", "run", "vm-r21-1"])
+
+        def _spawn_d(argv: list[str], **_kw: Any) -> _FakePopen:
+            nonlocal vm_running_d
+            vm_running_d = True
+            return proc_d
+
+        monkeypatch.setattr(driver_ki, "_spawn_tart_run", _spawn_d)
+        with pytest.raises(KeyboardInterrupt, match="interrupted after sibling adopted vm") as ki:
+            driver_ki.boot_device("vm-r21-1", boot_timeout=10.0)
+        assert proc_d.terminated is False
+        assert all(cmd[1] != "stop" for cmd in seen_d)
+        tr_d = getattr(ki.value, "boot_transition", {})
+        assert tr_d["published_live"] is True
+        assert _forbids_stop_rollback(tr_d) is True
+        assert reconcile_boot_ownership(
+            driver_ki,
+            boot_res=None,
+            boot_exc=ki.value,
+            created_by_ensure=False,
+        ) == (False, False, False, False)
+
+    def test_raw_ledger_lstat_eio_treated_as_inconclusive_preserving_marker(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """CR R21 #2: `os.lstat` raising EIO on `tart-sla.json` during raw readback or ledger load
+        MUST raise FabricError (inconclusive) and preserve `<token>.json`, never looking empty."""
+        paths = SimboxPaths(home=tmp_path / "home-r21-2")
+        store = (tmp_path / "store-r21-2").resolve()
+        store.mkdir()
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+
+        vm_running = False
+
+        def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            if argv[1] == "list":
+                return _completed(
+                    argv,
+                    stdout=_tart_list_payload(
+                        [
+                            {
+                                "Source": "local",
+                                "Name": "vm-r21-2",
+                                "State": "running" if vm_running else "stopped",
+                                "Running": vm_running,
+                            }
+                        ]
+                    ),
+                )
+            if argv[1] == "ip":
+                return _completed(argv, stdout="192.168.64.122\n")
+            if argv[1] == "stop":
+                raise AssertionError("EIO readback failure must NEVER invoke tart stop")
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
+        driver = MacTartVmDriver(paths=paths, tart_home=store, poll_interval=0.005)
+        live_proc = _FakePopen(["tart", "run", "vm-r21-2"])
+
+        def _fake_spawn(argv: list[str], **_kw: Any) -> _FakePopen:
+            nonlocal vm_running
+            vm_running = True
+            return live_proc
+
+        monkeypatch.setattr(driver, "_spawn_tart_run", _fake_spawn)
+
+        real_atomic_write = mac_tart_vm.atomic_write_bytes
+        real_lstat = os.lstat
+        fail_step_b = True
+        inject_lstat_eio = False
+
+        def _fail_step_b_and_arm_lstat_eio(
+            path: Path, data: bytes, *, mode: int | None = None
+        ) -> None:
+            nonlocal fail_step_b, inject_lstat_eio
+            if fail_step_b and path.name == "tart-sla.json" and b'"reservations": {}' in data:
+                fail_step_b = False
+                inject_lstat_eio = True
+                raise OSError(errno.ENOSPC, "simulated Step B pre-replace ENOSPC")
+            real_atomic_write(path, data, mode=mode)
+
+        def _lstat_with_eio(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+            if inject_lstat_eio and Path(path).name == "tart-sla.json":
+                raise OSError(errno.EIO, "simulated lstat EIO on tart-sla.json")
+            return real_lstat(path, *args, **kwargs)
+
+        monkeypatch.setattr(mac_tart_vm, "atomic_write_bytes", _fail_step_b_and_arm_lstat_eio)
+        monkeypatch.setattr(mac_tart_vm.os, "lstat", _lstat_with_eio)
+
+        res = driver.boot_device("vm-r21-2", boot_timeout=10.0)
+        assert res.ok is False
+        assert res.data["published_live"] is True
+        assert res.data["release_outcome"] == "inconclusive"
+        assert live_proc.terminated is False
+
+        # Directly verify BOTH `_read_raw_sla_ledger_tokens` AND `_load_and_reconcile_sla_ledger`
+        # raise FabricError (NEVER returning empty set / empty dict) while `os.lstat` raises EIO!
+        with driver._sla_lock(timeout=5.0):
+            with pytest.raises(FabricError, match="Failed to inspect Tart SLA ledger"):
+                driver._read_raw_sla_ledger_tokens()
+            with pytest.raises(FabricError, match="Failed to inspect Tart SLA ledger"):
+                driver._load_and_reconcile_sla_ledger(now=time.time())
+
+        # Restore lstat & write; verify `<token>.json` was preserved and retry recovers cleanly!
+        inject_lstat_eio = False
+        monkeypatch.setattr(mac_tart_vm.os, "lstat", real_lstat)
+        monkeypatch.setattr(mac_tart_vm, "atomic_write_bytes", real_atomic_write)
+        res_key = driver._sla_reservation_key("vm-r21-2")
+        stuck_token = str(_read_sla_ledger(paths)["reservations"][res_key]["token"])
+        marker_path = paths.home / "fabric" / "tart-pending-releases" / f"{stuck_token}.json"
+        assert marker_path.is_file()
+
+        res_retry = driver.boot_device("vm-r21-2", boot_timeout=10.0)
+        assert res_retry.ok is True
+        assert res_retry.data["lifecycle_transition"] == "already_running"
+        assert live_proc.terminated is False
+        assert _read_sla_ledger(paths)["reservations"] == {}
+        assert not marker_path.exists()
+
+    @pytest.mark.parametrize("subcase", ["deadline_expired", "child_exited"])
+    def test_pre_step_a_rechecks_deadline_and_child_liveness_after_raw_ledger_read(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, subcase: str
+    ) -> None:
+        """CR R21 #3: after `_read_raw_sla_ledger_tokens()` runs on an expiry-filtered token,
+        recheck BOTH startup deadline AND `proc.poll()` before entering Step A."""
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+
+        paths = SimboxPaths(home=tmp_path / f"home-r21-3-{subcase}")
+        store = (tmp_path / f"store-r21-3-{subcase}").resolve()
+        store.mkdir()
+
+        mono_clock = [5000.0]
+        wall_clock = [1_700_000_000.0]
+        monkeypatch.setattr(mac_tart_vm.time, "monotonic", lambda: mono_clock[0])
+        monkeypatch.setattr(mac_tart_vm.time, "time", lambda: wall_clock[0])
+
+        vm_running = False
+
+        def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            nonlocal vm_running
+            if argv[1] == "list":
+                return _completed(
+                    argv,
+                    stdout=_tart_list_payload(
+                        [
+                            {
+                                "Source": "local",
+                                "Name": "vm-r21-3",
+                                "State": "running" if vm_running else "stopped",
+                                "Running": vm_running,
+                            }
+                        ]
+                    ),
+                )
+            if argv[1] == "ip":
+                # Advance wall clock past `expires_at` so `_load_and_reconcile_sla_ledger`
+                # filters the token out and triggers `_read_raw_sla_ledger_tokens()`, while
+                # keeping monotonic clock BEFORE the 10.0s boot deadline!
+                wall_clock[0] += 36_000.0
+                mono_clock[0] = 5009.0
+                return _completed(argv, stdout="192.168.64.123\n")
+            if argv[1] == "stop":
+                vm_running = False
+                return _completed(argv, returncode=0)
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run)
+        driver = MacTartVmDriver(paths=paths, tart_home=store, poll_interval=0.005)
+        child_proc = _FakePopen(["tart", "run", "vm-r21-3"])
+
+        def _fake_spawn(argv: list[str], **_kw: Any) -> _FakePopen:
+            nonlocal vm_running
+            vm_running = True
+            return child_proc
+
+        monkeypatch.setattr(driver, "_spawn_tart_run", _fake_spawn)
+
+        real_raw_tokens = driver._read_raw_sla_ledger_tokens
+        raw_read_fired = False
+
+        def _slow_or_exit_raw_read() -> set[str]:
+            nonlocal raw_read_fired
+            tokens = real_raw_tokens()
+            if not raw_read_fired:
+                raw_read_fired = True
+                if subcase == "deadline_expired":
+                    mono_clock[0] = 5011.0  # Crosses 5010.0 deadline DURING raw read!
+                else:
+                    child_proc._returncode = 1  # Child exits DURING raw read!
+            return tokens
+
+        step_a_called = False
+        real_write_marker = driver._write_pending_release_marker
+
+        def _spy_write_marker(*args: Any, **kwargs: Any) -> Path:
+            nonlocal step_a_called
+            step_a_called = True
+            return real_write_marker(*args, **kwargs)
+
+        monkeypatch.setattr(driver, "_read_raw_sla_ledger_tokens", _slow_or_exit_raw_read)
+        monkeypatch.setattr(driver, "_write_pending_release_marker", _spy_write_marker)
+
+        res = driver.boot_device("vm-r21-3", boot_timeout=10.0)
+        assert raw_read_fired is True
+        assert step_a_called is False
+        assert res.ok is False
+        marker_dir = paths.home / "fabric" / "tart-pending-releases"
+        assert not marker_dir.exists() or list(marker_dir.glob("*.json")) == []
+        if subcase == "deadline_expired":
+            assert "Timed out before releasing SLA reservation" in res.detail
+        else:
+            assert "exited with status 1 before releasing SLA reservation" in res.detail
+
+    def test_readback_marker_retirement_requires_strict_ledger_dir_fsync(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """CR R21 #4: retiring a marker based on readback alone (drain, release readback, and
+        inspection paths) MUST strictly fsync the ledger directory first; if dir sync fails, the
+        marker is retained until a subsequent strict sync succeeds."""
+        real_fsync_strict = mac_tart_vm._fsync_dir_strict
+        real_atomic_write = mac_tart_vm.atomic_write_bytes
+
+        # (a) Drain path (`_finish_pending_release_tokens`, `genuinely_absent_on_disk`):
+        paths_a = SimboxPaths(home=tmp_path / "home-r21-4a")
+        store_a = (tmp_path / "store-r21-4a").resolve()
+        store_a.mkdir()
+        drv_a = MacTartVmDriver(paths=paths_a, tart_home=store_a, poll_interval=0.005)
+        tok_a = "aaaa1111bbbb2222cccc3333dddd4444"
+        marker_a = drv_a._write_pending_release_marker(
+            tok_a,
+            vm_name="vm-r21-4a",
+            tart_home=str(store_a),
+            store_fs_id=mac_tart_vm._stat_store_fs_identity(store_a),
+            handoff_stage="step_a_commit",
+        )
+        _write_sla_ledger(paths_a, {})
+        fabric_dir_a = paths_a.home / "fabric"
+
+        def _fail_fabric_sync_a(directory: Path) -> None:
+            if directory == fabric_dir_a:
+                raise OSError(errno.EIO, "simulated ledger dir fsync EIO in drain")
+            real_fsync_strict(directory)
+
+        monkeypatch.setattr(mac_tart_vm, "_fsync_dir_strict", _fail_fabric_sync_a)
+        with drv_a._sla_lock(timeout=5.0):
+            act, known, mut = drv_a._load_and_reconcile_sla_ledger(now=time.time())
+            drv_a._finish_pending_release_tokens(act, known_stores=known, mutated=mut)
+        assert marker_a.is_file()  # Retained when ledger-dir sync fails!
+
+        monkeypatch.setattr(mac_tart_vm, "_fsync_dir_strict", real_fsync_strict)
+        with drv_a._sla_lock(timeout=5.0):
+            act, known, mut = drv_a._load_and_reconcile_sla_ledger(now=time.time())
+            drv_a._finish_pending_release_tokens(act, known_stores=known, mutated=mut)
+        assert not marker_a.exists()  # Retired once ledger-dir sync succeeds!
+
+        # (b) Release readback path (`_release_sla_reservation`, Step B post-replace dir sync fails
+        #     persistently): publication succeeds with warning AND retains `<token>.json` until
+        #     strict ledger-dir fsync succeeds!
+        paths_b = SimboxPaths(home=tmp_path / "home-r21-4b")
+        store_b = (tmp_path / "store-r21-4b").resolve()
+        store_b.mkdir()
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+        vm_running_b = False
+
+        def _fake_run_b(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            if argv[1] == "list":
+                return _completed(
+                    argv,
+                    stdout=_tart_list_payload(
+                        [
+                            {
+                                "Source": "local",
+                                "Name": "vm-r21-4b",
+                                "State": "running" if vm_running_b else "stopped",
+                                "Running": vm_running_b,
+                            }
+                        ]
+                    ),
+                )
+            if argv[1] == "ip":
+                return _completed(argv, stdout="192.168.64.124\n")
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        monkeypatch.setattr(mac_tart_vm, "run_bounded", _fake_run_b)
+        drv_b = MacTartVmDriver(paths=paths_b, tart_home=store_b, poll_interval=0.005)
+        proc_b = _FakePopen(["tart", "run", "vm-r21-4b"])
+
+        def _spawn_b(argv: list[str], **_kw: Any) -> _FakePopen:
+            nonlocal vm_running_b
+            vm_running_b = True
+            return proc_b
+
+        monkeypatch.setattr(drv_b, "_spawn_tart_run", _spawn_b)
+        fail_b_sync = False
+        fabric_dir_b = paths_b.home / "fabric"
+
+        def _arm_persistent_sync_eio(path: Path, data: bytes, *, mode: int | None = None) -> None:
+            nonlocal fail_b_sync
+            real_atomic_write(path, data, mode=mode)
+            if path.name == "tart-sla.json" and b'"reservations": {}' in data:
+                fail_b_sync = True
+
+        def _persistent_sync_eio(directory: Path) -> None:
+            if fail_b_sync and directory == fabric_dir_b:
+                raise OSError(errno.EIO, "persistent ledger dir fsync EIO")
+            real_fsync_strict(directory)
+
+        monkeypatch.setattr(mac_tart_vm, "atomic_write_bytes", _arm_persistent_sync_eio)
+        monkeypatch.setattr(mac_tart_vm, "_fsync_dir_strict", _persistent_sync_eio)
+        res_b = drv_b.boot_device("vm-r21-4b", boot_timeout=10.0)
+        assert res_b.ok is True
+        assert "release_sync_warning" in res_b.data
+        assert proc_b.terminated is False
+        marker_dir_b = paths_b.home / "fabric" / "tart-pending-releases"
+        markers_b = list(marker_dir_b.glob("*.json"))
+        assert len(markers_b) == 1  # Retained on persistent dir-sync failure!
+
+        # Once strict ledger-dir fsync recovers, next drain retires the retained marker!
+        fail_b_sync = False
+        monkeypatch.setattr(mac_tart_vm, "atomic_write_bytes", real_atomic_write)
+        monkeypatch.setattr(mac_tart_vm, "_fsync_dir_strict", real_fsync_strict)
+        with drv_b._sla_lock(timeout=5.0):
+            act, known, mut = drv_b._load_and_reconcile_sla_ledger(now=time.time())
+            drv_b._finish_pending_release_tokens(act, known_stores=known, mutated=mut)
+        assert list(marker_dir_b.glob("*.json")) == []
+
+        # (c) Inspection path (`_inspect_sla_reservation_state`, token absent on readback alone):
+        paths_c = SimboxPaths(home=tmp_path / "home-r21-4c")
+        store_c = (tmp_path / "store-r21-4c").resolve()
+        store_c.mkdir()
+        drv_c = MacTartVmDriver(paths=paths_c, tart_home=store_c, poll_interval=0.005)
+        tok_c = "1111aaaa2222bbbb3333cccc4444dddd"
+        marker_c = drv_c._write_pending_release_marker(
+            tok_c,
+            vm_name="vm-r21-4c",
+            tart_home=str(store_c),
+            store_fs_id=mac_tart_vm._stat_store_fs_identity(store_c),
+            handoff_stage="step_a_commit",
+        )
+        _write_sla_ledger(paths_c, {})
+        fabric_dir_c = paths_c.home / "fabric"
+
+        def _fail_fabric_sync_c(directory: Path) -> None:
+            if directory == fabric_dir_c:
+                raise OSError(errno.EIO, "simulated ledger dir fsync EIO in inspect")
+            real_fsync_strict(directory)
+
+        monkeypatch.setattr(mac_tart_vm, "_fsync_dir_strict", _fail_fabric_sync_c)
+        out_fail = drv_c._inspect_sla_reservation_state(
+            "vm-r21-4c",
+            expected_token=tok_c,
+            tart_home=store_c,
+            store_fs_id=mac_tart_vm._stat_store_fs_identity(store_c),
+        )
+        assert out_fail == "published"
+        assert marker_c.is_file()  # Retained when strict ledger-dir fsync fails!
+
+        monkeypatch.setattr(mac_tart_vm, "_fsync_dir_strict", real_fsync_strict)
+        out_ok = drv_c._inspect_sla_reservation_state(
+            "vm-r21-4c",
+            expected_token=tok_c,
+            tart_home=store_c,
+            store_fs_id=mac_tart_vm._stat_store_fs_identity(store_c),
+        )
+        assert out_ok == "published"
+        assert not marker_c.exists()  # Retired once strict ledger-dir fsync succeeds!
 
     def test_second_keyboard_interrupt_during_release_readback_preserves_stop_veto_in_topology(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
