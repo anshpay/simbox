@@ -15771,12 +15771,39 @@ class TestWarmPoolRound27Regressions:
         )
         os.chmod(sf, 0o600)
 
+        initial_expiry = clock[0] + timedelta(seconds=wp_mod._COOL_GUARD_TTL_SECONDS)
+        heartbeat_attempted = threading.Event()
+        heartbeat_saw_expected_id = False
+        heartbeat_raised = False
+        real_acquire_simlock = wp_mod.acquire_simlock_lease
+
+        def _spy_acquire_simlock(*args: Any, **kwargs: Any) -> Any:
+            nonlocal heartbeat_saw_expected_id, heartbeat_raised
+            is_post_expiry_hb = (
+                kwargs.get("expected_lease_id") is not None and clock[0] > initial_expiry
+            )
+            if is_post_expiry_hb:
+                heartbeat_saw_expected_id = True
+            try:
+                return real_acquire_simlock(*args, **kwargs)
+            except BaseException:
+                if is_post_expiry_hb:
+                    heartbeat_raised = True
+                raise
+            finally:
+                if is_post_expiry_hb:
+                    heartbeat_attempted.set()
+
+        monkeypatch.setattr(wp_mod, "acquire_simlock_lease", _spy_acquire_simlock)
+
         class _ExpireGuardOnStopDriver(_FakeDriver):
             def stop_device(self, device_name: str, *, dry_run: bool = False) -> DriverActionResult:
-                # Advance clock past the cooling guard TTL while stop is in flight so heartbeat
-                # runs after G1 has expired!
+                # Advance clock past the cooling guard TTL while stop is in flight and wait
+                # deterministically for `_CoolGuardHeartbeat` to attempt strict renewal!
                 clock[0] = clock[0] + timedelta(seconds=wp_mod._COOL_GUARD_TTL_SECONDS + 30)
-                time.sleep(0.05)
+                assert heartbeat_attempted.wait(timeout=5.0), (
+                    "Expected cooling heartbeat to attempt strict renewal after guard expiry"
+                )
                 return super().stop_device(device_name, dry_run=dry_run)
 
         drv = _ExpireGuardOnStopDriver(
@@ -15791,6 +15818,8 @@ class TestWarmPoolRound27Regressions:
             driver=drv,
             allow_stop=True,
         )
+        assert heartbeat_saw_expected_id is True
+        assert heartbeat_raised is True
         assert res.ok is False
         assert res.data["guard_exclusivity_lost"] is True
         # No orphan guard G2 was minted by heartbeat or final verification!

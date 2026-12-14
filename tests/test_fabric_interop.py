@@ -4976,3 +4976,212 @@ def test_simlock_round34_verified_guard_cleanup_and_canonical_shorter_renewal(
             expected_lease_id=exp_first.lease_id,
         )
     assert list_simlock_leases(paths_exp) == ()
+
+
+def test_simlock_round36_hardlink_retirement_strict_dirsync_and_release_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR R36 #1-#4 & oversight release-order invariants:
+    1. Distinct hard links sharing an inode are retired (tombstoned/unlinked) before publishing a
+       different lease ID rather than skipped via `_same_lstat_file`.
+    2. Strict directory sync errors propagate on tombstone creation and pre-publish unlink sync,
+       leaving canonical records intact when retirement cannot be made durable.
+    3. Failed directory sync after lease-file purge retains the tombstone instead of unlinking it.
+    4. Ordinary built-in release (both exact-ID and owner-only) unlinks alternate legacy copies
+       BEFORE removing the canonical record so a failed alternate unlink never restores an older
+       longer deadline."""
+    import errno
+    import socket
+
+    from simbox.fabric import interop as interop_mod
+
+    clock = [datetime(2026, 6, 1, 22, 0, 0, tzinfo=UTC)]
+
+    class _ClockDatetime(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:
+            return clock[0]
+
+    monkeypatch.setattr("simbox.fabric.interop.datetime", _ClockDatetime)
+    now_iso = clock[0].isoformat().replace("+00:00", "Z")
+    future_iso = (clock[0] + timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
+
+    # 1. Distinct hard links (simulated filesystem-independently via two iterdir entries sharing
+    #    inode) for an expired dead-PID process-scoped lease MUST be retired (tombstoned) before
+    #    publishing a different lease ID!
+    paths_hl = SimboxPaths(home=tmp_path / "r36-hardlink-retire")
+    hl_dir = paths_hl.home / "interop" / "leases"
+    hl_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    hl_canon = hl_dir / "emulator-5556.json"
+    hl_alt = hl_dir / "EMULATOR-5556.json"
+    hl_canon.write_text(
+        json.dumps(
+            {
+                "lease_id": "lease-hl-deadpid",
+                "resource": "emulator-5556",
+                "owner": "dead-owner",
+                "acquired_at": now_iso,
+                "expires_at": future_iso,
+                "ttl_seconds": 600,
+                "backend_mode": "builtin",
+                "pid": 9999999,
+                "hostname": socket.gethostname(),
+                "process_scoped": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.chmod(hl_canon, 0o600)
+    os.link(hl_canon, hl_alt)
+    real_read_bytes = interop_mod.read_bounded_regular_bytes
+    real_unlink = Path.unlink
+    tomb_existed_before_write = False
+    real_atomic_write_json = interop_mod.atomic_write_json
+    hl_tomb = interop_mod._released_tombstone_path(hl_dir, "lease-hl-deadpid")
+
+    def _track_hl_write(path: Path, payload: Any, *, mode: int = 0o600) -> None:
+        nonlocal tomb_existed_before_write
+        if path == hl_canon:
+            tomb_existed_before_write = hl_tomb.is_file()
+        real_atomic_write_json(path, payload, mode=mode)
+
+    def _deny_hl_alt_unlink(path: Path, *args: Any, **kwargs: Any) -> None:
+        if path == hl_alt:
+            raise OSError(errno.EIO, "hardlink cleanup EIO")
+        real_unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(interop_mod, "_is_local_pid_dead", lambda pid, host: pid == 9999999)
+        mp.setattr(interop_mod, "atomic_write_json", _track_hl_write)
+        mp.setattr(Path, "unlink", _deny_hl_alt_unlink)
+        hl_new = acquire_simlock_lease(
+            paths_hl, "emulator-5556", owner="owner-new", ttl_seconds=120, prefer_builtin=True
+        )
+    assert hl_new.lease_id != "lease-hl-deadpid"
+    assert tomb_existed_before_write is True
+    assert hl_alt.is_file()
+    assert hl_tomb.is_file()
+    # Once storage recovers, reading the surviving hard link purges it and its tombstone!
+    assert [le.lease_id for le in list_simlock_leases(paths_hl)] == [hl_new.lease_id]
+    assert not hl_alt.exists()
+    assert not hl_tomb.exists()
+
+    # 2. Strict dir-sync failure on fallback release tombstone leaves canonical record intact;
+    #    and strict dir-sync failure during read-time purge retains the tombstone!
+    paths_sync = SimboxPaths(home=tmp_path / "r36-strict-sync")
+    sync_uuid = "11111111-aaaa-4bbb-8ccc-111111111111"
+    sync_lease = acquire_simlock_lease(
+        paths_sync,
+        sync_uuid,
+        owner="simbox-cool-sync",
+        ttl_seconds=300,
+        prefer_builtin=True,
+    )
+    sync_dir = paths_sync.home / "interop" / "leases"
+    sync_canon = sync_dir / f"{sync_uuid}.json"
+    sync_unrel = sync_dir / "unrelated-sync-eio.json"
+    sync_unrel.write_text('{"lease_id":"lease-other"}', encoding="utf-8")
+    os.chmod(sync_unrel, 0o600)
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            interop_mod,
+            "read_bounded_regular_bytes",
+            lambda p, m: (
+                (_ for _ in ()).throw(OSError(errno.EIO, "unrel eio"))
+                if p == sync_unrel
+                else real_read_bytes(p, m)
+            ),
+        )
+        mp.setattr(
+            interop_mod,
+            "_fsync_dir_strict",
+            lambda d: (_ for _ in ()).throw(OSError(errno.EIO, "dir sync eio")),
+        )
+        with pytest.raises(FabricError, match="Failed to retire simlock lease"):
+            release_simlock_lease(
+                paths_sync,
+                sync_uuid,
+                lease_id=sync_lease.lease_id,
+                owner="simbox-cool-sync",
+                prefer_builtin=True,
+            )
+    assert sync_canon.is_file()
+
+    # 3. Read-time purge retains tombstone if `_fsync_dir_strict` fails after unlinking lease file!
+    paths_purge = SimboxPaths(home=tmp_path / "r36-purge-sync")
+    purge_dir = paths_purge.home / "interop" / "leases"
+    purge_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    purge_lease = acquire_simlock_lease(
+        paths_purge, "emulator-5562", owner="owner-p", ttl_seconds=300, prefer_builtin=True
+    )
+    purge_file = purge_dir / "emulator-5562.json"
+    interop_mod._write_released_tombstone_locked(purge_dir, purge_lease.lease_id)
+    purge_tomb = interop_mod._released_tombstone_path(purge_dir, purge_lease.lease_id)
+    assert purge_tomb.is_file()
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            interop_mod,
+            "_fsync_dir_strict",
+            lambda d: (_ for _ in ()).throw(OSError(errno.EIO, "purge dir sync eio")),
+        )
+        status, parsed, _err = interop_mod._read_lease_file_status(purge_file, clock[0])
+    assert status == "absent" and parsed is None
+    assert not purge_file.exists()
+    # Tombstone MUST remain because dir sync covering `purge_file.unlink()` failed!
+    assert purge_tomb.is_file()
+
+    # 4. CR R36 #4 & oversight release-order: both exact-ID and owner-only built-in release unlink
+    #    non-canonical duplicates BEFORE the canonical record, so a failed legacy unlink preserves
+    #    canonical's 60s deadline and never reverts to the legacy 600s deadline at +90s!
+    for by_id in (True, False):
+        clock[0] = datetime(2026, 6, 1, 22, 0, 0, tzinfo=UTC)
+        paths_ord = SimboxPaths(home=tmp_path / f"r36-release-order-{by_id}")
+        initial = acquire_simlock_lease(
+            paths_ord, "emulator-5556", owner="one", ttl_seconds=600, prefer_builtin=True
+        )
+        ord_canon = paths_ord.home / "interop" / "leases" / "emulator-5556.json"
+        ord_legacy = ord_canon.with_name("legacy-copy.json")
+        ord_canon.rename(ord_legacy)
+        real_unlink = Path.unlink
+
+        def _flaky_unlink(
+            path: Path,
+            *args: Any,
+            _target: Path = ord_legacy,
+            _real: Any = real_unlink,
+            **kwargs: Any,
+        ) -> None:
+            if path == _target:
+                raise OSError(errno.EIO, "legacy unlink EIO")
+            _real(path, *args, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(Path, "unlink", _flaky_unlink)
+            renewed = acquire_simlock_lease(
+                paths_ord,
+                "emulator-5556",
+                owner="one",
+                ttl_seconds=60,
+                reentrant=True,
+                prefer_builtin=True,
+            )
+            assert renewed.lease_id == initial.lease_id
+            assert ord_canon.is_file() and ord_legacy.is_file()
+            with pytest.raises(OSError, match="legacy unlink EIO"):
+                release_simlock_lease(
+                    paths_ord,
+                    "emulator-5556",
+                    lease_id=renewed.lease_id if by_id else None,
+                    owner="one",
+                    prefer_builtin=True,
+                )
+        # Canonical 60s record MUST survive the failed legacy unlink!
+        assert ord_canon.is_file()
+        assert json.loads(ord_canon.read_text(encoding="utf-8"))["ttl_seconds"] == 60
+        clock[0] = clock[0] + timedelta(seconds=90)
+        assert list_simlock_leases(paths_ord) == ()
+        granted = acquire_simlock_lease(
+            paths_ord, "emulator-5556", owner="two", ttl_seconds=60, prefer_builtin=True
+        )
+        assert granted.active is True and granted.owner == "two"
+        assert not ord_legacy.exists()

@@ -697,6 +697,21 @@ def _released_tombstone_path(leases_dir: Path, lease_id: str) -> Path:
     return leases_dir / f".released-{digest}"
 
 
+def _fsync_dir_strict(directory: Path) -> None:
+    """Sync ``directory`` to disk and propagate any open or ``fsync`` ``OSError``."""
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    dir_fd = os.open(directory, flags)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
 def _write_released_tombstone_locked(leases_dir: Path, lease_id: str) -> None:
     """Persist an ID-scoped ``0o600`` tombstone to purge surviving duplicates of ``lease_id``."""
     tomb = _released_tombstone_path(leases_dir, lease_id)
@@ -708,7 +723,7 @@ def _write_released_tombstone_locked(leases_dir: Path, lease_id: str) -> None:
         os.fsync(tomb_fd)
     finally:
         os.close(tomb_fd)
-    fsync_dir(leases_dir)
+    _fsync_dir_strict(leases_dir)
 
 
 def _validate_expected_lease_id(
@@ -761,7 +776,7 @@ def _retire_superseded_alternates_before_publish_locked(
                 continue
             except OSError:
                 pass
-        if _same_lstat_file(alt_path, canonical_file):
+        if _is_same_directory_entry_spelling(alt_path, canonical_file):
             continue
         try:
             _write_released_tombstone_locked(leases_dir, alt_lease.lease_id)
@@ -774,7 +789,7 @@ def _retire_superseded_alternates_before_publish_locked(
             ) from exc
     if removed_alt:
         try:
-            fsync_dir(leases_dir)
+            _fsync_dir_strict(leases_dir)
         except OSError as sync_exc:
             for old_id in sorted(unlinked_ids - tombstoned_ids):
                 try:
@@ -801,7 +816,7 @@ def _cleanup_alternate_lease_files_locked(
 
     Uses :func:`_is_distinct_lstat_file` so an ``lstat`` failure can never unlink the freshly
     published canonical entry on a case-insensitive filesystem. Cleans up any pre-publish
-    migration tombstone once all surviving copies of that superseded ID are confirmed removed.
+    migration tombstone ONLY after a strict directory sync confirms the alternate's deletion.
     """
     removed_alt = False
     for alt_path, _alt_lease in matches:
@@ -811,16 +826,70 @@ def _cleanup_alternate_lease_files_locked(
             with contextlib.suppress(OSError):
                 alt_path.unlink(missing_ok=True)
                 removed_alt = True
-    if removed_alt:
-        with contextlib.suppress(OSError):
-            fsync_dir(leases_dir)
-        for old_id in sorted(set(tombstoned_ids)):
-            if old_id != published_lease_id and not _any_other_lease_file_has_id(
-                leases_dir, old_id, exclude=canonical_file
-            ):
-                with contextlib.suppress(OSError):
-                    _released_tombstone_path(leases_dir, old_id).unlink(missing_ok=True)
-                    fsync_dir(leases_dir)
+    if removed_alt or tombstoned_ids:
+        dir_synced = False
+        try:
+            _fsync_dir_strict(leases_dir)
+            dir_synced = True
+        except OSError:
+            dir_synced = False
+        if dir_synced:
+            for old_id in sorted(set(tombstoned_ids)):
+                if old_id != published_lease_id and not _any_other_lease_file_has_id(
+                    leases_dir, old_id, exclude=canonical_file
+                ):
+                    with contextlib.suppress(OSError):
+                        _released_tombstone_path(leases_dir, old_id).unlink(missing_ok=True)
+                        _fsync_dir_strict(leases_dir)
+
+
+def _unlink_released_lease_files_locked(
+    leases_dir: Path,
+    canonical_file: Path,
+    matched_entries: Sequence[tuple[Path, SimlockLease]],
+    *,
+    stale_unparsed: Sequence[Path] = (),
+) -> None:
+    """Unlink alternate lease copies BEFORE removing the authoritative canonical record.
+
+    Removes confirmed distinct-inode duplicates first and syncs the directory before touching
+    same-inode aliases (hard links or case-insensitive spellings) or ``canonical_file`` itself.
+    This preserves ``canonical_file`` (and its authoritative shorter renewal deadline) if
+    unlinking or syncing any older duplicate fails.
+    """
+    distinct_alt_paths: list[Path] = []
+    other_non_canon_paths: list[Path] = []
+    exact_canon_paths: list[Path] = []
+    seen: set[Path] = set()
+    for path in [*(mp for mp, _ml in matched_entries), *stale_unparsed]:
+        if path in seen:
+            continue
+        seen.add(path)
+        if path == canonical_file or _is_same_directory_entry_spelling(path, canonical_file):
+            exact_canon_paths.append(path)
+        elif _is_distinct_lstat_file(path, canonical_file):
+            distinct_alt_paths.append(path)
+        else:
+            other_non_canon_paths.append(path)
+
+    removed_distinct = False
+    for alt_path in distinct_alt_paths:
+        alt_path.unlink(missing_ok=True)
+        removed_distinct = True
+    if removed_distinct and (other_non_canon_paths or exact_canon_paths):
+        _fsync_dir_strict(leases_dir)
+
+    removed_other = False
+    for other_path in other_non_canon_paths:
+        other_path.unlink(missing_ok=True)
+        removed_other = True
+    if removed_other and exact_canon_paths:
+        _fsync_dir_strict(leases_dir)
+
+    for canon_path in exact_canon_paths:
+        canon_path.unlink(missing_ok=True)
+    with contextlib.suppress(OSError):
+        fsync_dir(leases_dir)
 
 
 def _any_other_lease_file_has_id(leases_dir: Path, lease_id: str, *, exclude: Path) -> bool:
@@ -901,17 +970,19 @@ def _read_lease_file_status(
         return ("corrupt", None, None)
     tomb = _released_tombstone_path(lease_path.parent, lease_id)
     if tomb.is_file() and not tomb.is_symlink():
-        removed_lease = False
+        removed_and_synced = False
         try:
             lease_path.unlink(missing_ok=True)
-            removed_lease = True
+            _fsync_dir_strict(lease_path.parent)
+            removed_and_synced = True
         except OSError:
-            removed_lease = False
-        if removed_lease and not _any_other_lease_file_has_id(
+            removed_and_synced = False
+        if removed_and_synced and not _any_other_lease_file_has_id(
             lease_path.parent, str(lease_id), exclude=lease_path
         ):
             with contextlib.suppress(OSError):
                 tomb.unlink(missing_ok=True)
+                _fsync_dir_strict(lease_path.parent)
         return ("absent", None, None)
     if isinstance(ttl, bool) or not isinstance(ttl, int) or ttl < 1:
         return ("corrupt", None, None)
@@ -1950,7 +2021,7 @@ def release_simlock_lease(
         with _simlock_dir_lock(coord_leases_dir, timeout_seconds=clean_timeout):
             now = datetime.now(UTC)
             try:
-                _canonical_file, matches = _find_matching_simlock_lease_files_locked(
+                canonical_file, matches = _find_matching_simlock_lease_files_locked(
                     coord_leases_dir, clean_resource, now
                 )
             except FabricError:
@@ -2033,10 +2104,11 @@ def release_simlock_lease(
                         tracked_external_lease = ext_id_matches[0][1]
                         tracked_external_paths = [mp for mp, _ml in ext_id_matches]
                     else:
-                        for match_path, _match_lease in id_matches:
-                            match_path.unlink(missing_ok=True)
-                        with contextlib.suppress(OSError):
-                            fsync_dir(coord_leases_dir)
+                        _unlink_released_lease_files_locked(
+                            coord_leases_dir,
+                            canonical_file,
+                            id_matches,
+                        )
                         rep = id_matches[0][1]
                         if rep.backend_mode == "external":
                             return {
@@ -2108,12 +2180,12 @@ def release_simlock_lease(
                     ]
                     clean_lease_id = chosen_ext.lease_id
                 else:
-                    for match_path, _match_lease in parsed_matches:
-                        match_path.unlink(missing_ok=True)
-                    for stale_path in stale_unparsed:
-                        stale_path.unlink(missing_ok=True)
-                    with contextlib.suppress(OSError):
-                        fsync_dir(coord_leases_dir)
+                    _unlink_released_lease_files_locked(
+                        coord_leases_dir,
+                        canonical_file,
+                        parsed_matches,
+                        stale_unparsed=stale_unparsed,
+                    )
                     rep = next(
                         (ml for _mp, ml in parsed_matches if ml.active),
                         parsed_matches[0][1],
