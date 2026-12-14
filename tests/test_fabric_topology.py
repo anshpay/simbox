@@ -5955,3 +5955,55 @@ def test_round69_topology_state_conflict_x86sim_uuid_rollback_and_ensure_binding
         kwargs = client.start_device.call_args.kwargs
         assert kwargs["device_path"] == Path(dev_a.path)
         assert kwargs.get("expected_uuid") == (None if source == "uninitialized" else udid_a)
+
+
+@pytest.mark.parametrize("case", ["unconfirmed_interrupt", "partial_verified", "partial_conflict"])
+def test_round70_topology_rollback_requires_transition_or_non_running_ensure(
+    tmp_path: Path, case: str
+) -> None:
+    """CR R70 PRRT_kwDOWLcHvc7EGyJx: if ensure_device reported a UUID without confirming non-running
+    state and boot_device raises KeyboardInterrupt before transitioning, topology skips automatic
+    stop and keeps degraded state; partial boot with verified UUID rolls back unless conflicted."""
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+    paths = SimboxPaths(home=tmp_path / "home")
+    drv = _FakeDriver(
+        BackendKind.LINUX_X86SIM,
+        HardwareProvenance.LINUX_EMULATED,
+        ensure_data_by_device={"phone": {"udid": udid_a}},
+    )
+
+    def _boot(device_name: str, **_kw: Any) -> DriverActionResult:
+        del device_name
+        if case == "unconfirmed_interrupt":
+            raise KeyboardInterrupt
+        return DriverActionResult(
+            ok=False,
+            action="boot-device",
+            node_id=drv._effective_result_node_id,
+            backend=BackendKind.LINUX_X86SIM,
+            data={
+                "partial_boot": True,
+                "lifecycle_transition": "started",
+                "udid": udid_a,
+                "device_uuid": udid_b if case == "partial_conflict" else udid_a,
+            },
+        )
+
+    drv.boot_device = _boot  # type: ignore[method-assign]
+    reg = DriverRegistry()
+    reg.register(drv)
+    spec = SimboxProjectSpec(
+        project_name="r70-rollback",
+        devices=(DeviceSpec(name="phone", platform="ios", preset="iphone-18-pro"),),
+    )
+    if case == "unconfirmed_interrupt":
+        with pytest.raises(KeyboardInterrupt):
+            apply_topology(spec, paths=paths, registry=reg)
+        assert drv.stop_calls == []
+    else:
+        res = apply_topology(spec, paths=paths, registry=reg)
+        assert not res.ok
+        assert drv.stop_calls == (
+            [(udid_a, True, False, False)] if case == "partial_verified" else []
+        )

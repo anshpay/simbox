@@ -2485,3 +2485,149 @@ def test_round69_tart_oci_preset_preserved_and_sweep_pins_ensured_target(
         kwargs = client.start_device.call_args.kwargs
         assert kwargs["device_path"] == Path(dev_a.path)
         assert kwargs.get("expected_uuid") == (None if source == "uninitialized" else udid_a)
+
+
+def test_round70_tart_oci_plan_ensure_boot_conflicts_and_mesh_pins(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R70 4921609230, PRRT_kwDOWLcHvc7EGyJh, PRRT_kwDOWLcHvc7EGyJo, F1:
+    - sweep_plan_from_spec preserves Tart OCI presets on fallback cells while rejecting non-Tart.
+    - Conflicting ensure/boot/transition UUIDs block boot dispatch and cleanup stop.
+    - RemoteMeshDriver + execute_mesh_job propagate expected_uuid and expected_device_path."""
+    from dataclasses import replace
+
+    from simbox.deploy.mesh_worker import execute_mesh_job
+    from simbox.fabric.drivers.remote_mesh import RemoteMeshClient, RemoteMeshDriver
+    from simbox.fabric.models import DeviceSpec, SimboxProjectSpec, SweepAxisSpec
+    from simbox.fabric.sweep import expand_sweep_matrix, sweep_plan_from_spec
+
+    oci = "ghcr.io/cirruslabs/macos-sequoia-xcode:latest"
+    tart_spec = SimboxProjectSpec(
+        project_name="tart-proj",
+        devices=(
+            DeviceSpec(
+                name="mac-vm", platform="macos", preset=oci, backend=BackendKind.MAC_TART_VM
+            ),
+        ),
+        sweeps=(SweepAxisSpec(name="smoke"),),
+    )
+    plan_from_spec = sweep_plan_from_spec(tart_spec, bundle_id="com.ex.app")
+    assert plan_from_spec.preset == oci
+    assert plan_from_spec.preset_backend is BackendKind.MAC_TART_VM
+    cells = expand_sweep_matrix(
+        replace(plan_from_spec, devices=("other-vm",)),
+        spec=tart_spec,
+    )
+    assert cells[0].preset == oci
+    assert cells[0].preferred_backend is BackendKind.MAC_TART_VM
+
+    with pytest.raises(FabricError, match="Invalid preset"):
+        SweepPlan(
+            preset=oci, bundle_id="com.ex.app", preferred_backends=(BackendKind.LINUX_X86SIM,)
+        )
+
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+    paths = SimboxPaths(home=tmp_path / "box")
+
+    # Conflicting ensure UUIDs abort before boot_device.
+    drv_ens = _FakeSweepDriver(boot_udid=udid_a)
+    orig_ens = drv_ens.ensure_device
+    drv_ens.ensure_device = lambda spec: replace(  # type: ignore[method-assign]
+        orig_ens(spec), data={"created": False, "udid": udid_a, "device_uuid": udid_b}
+    )
+    boot_calls: list[str] = []
+    orig_boot = drv_ens.boot_device
+
+    def _track_boot(name: str, **_kw: Any) -> DriverActionResult:
+        boot_calls.append(name)
+        return orig_boot(name)
+
+    drv_ens.boot_device = _track_boot  # type: ignore[method-assign]
+    res_ens = run_visual_sweep(
+        paths,
+        SweepPlan(
+            name="ens-conflict",
+            bundle_id="com.ex.app",
+            devices=("phone",),
+            appearances=("light",),
+            baselines_dir=tmp_path / "b1",
+            a11y_baselines_dir=tmp_path / "a1",
+            update_baselines=True,
+            audit_accessibility=False,
+        ),
+        executors={drv_ens.node_id: (drv_ens.probe_capabilities(), drv_ens)},
+    )
+    assert not res_ens.ok
+    assert boot_calls == []
+    assert drv_ens.stop_calls == []
+
+    # Conflicting boot/transition UUIDs veto cleanup stop.
+    drv_boot = _FakeSweepDriver(boot_udid=udid_a)
+    orig_boot2 = drv_boot.boot_device
+    drv_boot.boot_device = lambda name, **_kw: replace(  # type: ignore[method-assign]
+        orig_boot2(name),
+        data={
+            "did_transition": True,
+            "boot_op_id": "op-1",
+            "udid": udid_a,
+            "boot_transition": {"op_id": "op-1", "did_transition": True, "device_uuid": udid_b},
+        },
+    )
+    run_visual_sweep(
+        paths,
+        SweepPlan(
+            name="boot-conflict",
+            bundle_id="com.ex.app",
+            devices=("phone",),
+            appearances=("light",),
+            baselines_dir=tmp_path / "b2",
+            a11y_baselines_dir=tmp_path / "a2",
+            update_baselines=True,
+            audit_accessibility=False,
+        ),
+        executors={drv_boot.node_id: (drv_boot.probe_capabilities(), drv_boot)},
+    )
+    assert drv_boot.stop_calls == []
+
+    # RemoteMeshDriver + execute_mesh_job propagate expected_uuid and expected_device_path.
+    seen_pins: list[tuple[str | None, str | None]] = []
+
+    class _PinLocalDriver(_FakeSweepDriver):
+        def boot_device(
+            self,
+            name: str,
+            *,
+            preset: str | None = None,
+            dry_run: bool = False,
+            expected_uuid: str | None = None,
+            expected_device_path: str | None = None,
+        ) -> DriverActionResult:
+            del dry_run
+            seen_pins.append((expected_uuid, expected_device_path))
+            return super().boot_device(name, preset=preset)
+
+    local_drv = _PinLocalDriver(boot_udid=udid_a)
+    folder = tmp_path / "device-a64-mesh"
+    folder.mkdir()
+
+    mesh_client = RemoteMeshClient("http://127.0.0.1:9999", "tok-r70")
+    mesh_work = tmp_path / "mesh-work"
+    mesh_work.mkdir()
+    monkeypatch.setattr(
+        mesh_client,
+        "submit_job",
+        lambda req: execute_mesh_job(
+            local_drv, req, work_dir=mesh_work, node_id="remote-linux", paths=paths
+        ),
+    )
+    remote = RemoteMeshDriver(
+        mesh_client,
+        node_id="remote-linux",
+        backend=BackendKind.LINUX_X86SIM,
+        provenance=HardwareProvenance.LINUX_EMULATED,
+        enrollment_id="0123456789abcdef0123456789abcdef",
+    )
+    remote_res = remote.boot_device("phone", expected_uuid=udid_a, expected_device_path=str(folder))
+    assert remote_res.ok is True
+    assert seen_pins == [(udid_a, str(folder))]

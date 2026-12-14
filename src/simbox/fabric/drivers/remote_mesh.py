@@ -67,6 +67,7 @@ from simbox.fabric.models import (
     validate_fabric_slug,
 )
 from simbox.fabric.protocol import (
+    is_uuid_identifier,
     merge_labels,
     sanitize_detail,
     sanitize_json_data,
@@ -1051,6 +1052,8 @@ class RemoteMeshDriver:
         dry_run: bool = False,
         op_id: str | None = None,
         timeout: float = DEFAULT_MESH_JOB_TIMEOUT_SECONDS,
+        expected_uuid: str | None = None,
+        expected_device_path: Path | str | None = None,
     ) -> DriverActionResult:
         clean_name = validate_driver_device_name(device_name)
         clean_preset = (
@@ -1064,6 +1067,21 @@ class RemoteMeshDriver:
         if not isinstance(dry_run, bool):
             raise FabricError(f"dry_run must be a bool, got {type(dry_run).__name__}")
         clean_timeout = validate_mesh_timeout(timeout, field_name="timeout")
+        params: dict[str, Any] = {
+            "device_name": clean_name,
+            "preset": clean_preset,
+            "dry_run": dry_run,
+        }
+        if expected_uuid is not None:
+            if not isinstance(expected_uuid, str) or not is_uuid_identifier(expected_uuid.strip()):
+                raise FabricError(
+                    f"Invalid expected_uuid for remote boot_device: {expected_uuid!r}"
+                )
+            params["expected_uuid"] = expected_uuid.strip().lower()
+        if expected_device_path is not None:
+            params["expected_device_path"] = str(
+                validate_driver_path(expected_device_path, "expected_device_path")
+            )
         effective_op_id = self._resolve_op_id(op_id)
         started = time.monotonic()
         res = self._client.submit_job(
@@ -1072,7 +1090,7 @@ class RemoteMeshDriver:
                 enrollment_id=self._enrollment_id,
                 op="boot_device",
                 op_id=effective_op_id,
-                params={"device_name": clean_name, "preset": clean_preset, "dry_run": dry_run},
+                params=params,
                 timeout_seconds=clean_timeout,
             )
         )

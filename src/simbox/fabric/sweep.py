@@ -56,9 +56,9 @@ from simbox.fabric.protocol import (
     SweepCapableDriver,
     call_driver_boot_device,
     call_driver_stop_device,
-    extract_verified_boot_uuid,
     extract_verified_result_device_path,
     extract_verified_result_uuid,
+    reconcile_boot_cleanup,
     reconcile_boot_ownership,
     sanitize_detail,
     sanitize_json_data,
@@ -302,6 +302,7 @@ class SweepPlan:
     dry_run: bool = False
     target_node_id: str | None = None
     preferred_backends: tuple[BackendKind, ...] = ()
+    preset_backend: BackendKind | None = None
     required_labels: tuple[str, ...] = ()
     trace_out: Path | None = None
     always_write_trace: bool = False
@@ -323,7 +324,19 @@ class SweepPlan:
         )
         clean_devices = _dedupe_tuple(tuple(validate_driver_device_name(d) for d in self.devices))
         clean_plat = validate_fabric_slug(self.platform, "SweepPlan.platform")
-        clean_preset = validate_driver_preset(self.preset)
+        clean_preset_backend: BackendKind | None = None
+        if self.preset_backend is not None:
+            if not isinstance(self.preset_backend, BackendKind):
+                raise FabricError(
+                    "SweepPlan.preset_backend must be a BackendKind or None, "
+                    f"got {type(self.preset_backend).__name__}"
+                )
+            clean_preset_backend = self.preset_backend
+        allow_plan_oci_preset = clean_preset_backend is BackendKind.MAC_TART_VM or (
+            bool(self.preferred_backends)
+            and all(b is BackendKind.MAC_TART_VM for b in self.preferred_backends)
+        )
+        clean_preset = validate_driver_preset(self.preset, allow_oci_ref=allow_plan_oci_preset)
         clean_runtime: str | None = None
         if self.runtime is not None:
             if (
@@ -519,6 +532,7 @@ class SweepPlan:
         object.__setattr__(self, "min_touch_target_pt", clean_touch_min)
         object.__setattr__(self, "settle_seconds", clean_settle)
         object.__setattr__(self, "target_node_id", clean_target)
+        object.__setattr__(self, "preset_backend", clean_preset_backend)
         object.__setattr__(self, "required_labels", clean_labels)
         object.__setattr__(self, "timeout_seconds", clean_timeout)
 
@@ -849,6 +863,9 @@ def sweep_plan_from_spec(
         dry_run=dry_run,
         target_node_id=target_node_id,
         preferred_backends=preferred_backends,
+        preset_backend=(
+            first_dev.backend if default_preset is None and first_dev is not None else None
+        ),
         required_labels=required_labels,
         trace_out=trace_out,
         always_write_trace=always_write_trace,
@@ -924,7 +941,11 @@ def expand_sweep_matrix(
             runtime = dspec.runtime
         else:
             runtime = plan.runtime
-        preferred_backend = dspec.backend if dspec is not None else None
+        preferred_backend = (
+            dspec.backend
+            if dspec is not None
+            else (plan.preset_backend if plan.preset_backend is BackendKind.MAC_TART_VM else None)
+        )
         for posture in postures:
             for appearance in appearances:
                 for dynamic_type in dynamic_types:
@@ -1644,28 +1665,26 @@ def _setup_device_group(
             expected_device_path=ensured_device_path,
         )
     except BaseException as boot_exc:
-        started, _, _, _ = _reconcile_sweep_boot_ownership(
+        started, _, _, _, verified_uuid = reconcile_boot_cleanup(
             driver,
             boot_res=None,
             boot_exc=boot_exc,
             created_by_ensure=created_by_ensure,
         )
         if started:
-            verified_uuid = extract_verified_boot_uuid(driver, boot_res=None, boot_exc=boot_exc)
             stop_target = verified_uuid or dev_name
             booted_by_sweep[(node_id, dev_name)] = (driver, stop_target, verified_uuid is not None)
         if isinstance(boot_exc, (SimboxError, OSError, ValueError)):
             return _err_text(boot_exc)
         raise
 
-    started, _, _, _ = _reconcile_sweep_boot_ownership(
+    started, _, _, _, verified_uuid = reconcile_boot_cleanup(
         driver,
         boot_res=boot_res,
         boot_exc=None,
         created_by_ensure=created_by_ensure,
     )
     if started:
-        verified_uuid = extract_verified_boot_uuid(driver, boot_res=boot_res)
         stop_target = verified_uuid or dev_name
         booted_by_sweep[(node_id, dev_name)] = (driver, stop_target, verified_uuid is not None)
     if not boot_res.ok:

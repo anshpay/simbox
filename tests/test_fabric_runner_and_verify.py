@@ -125,9 +125,12 @@ class _StubVerifyDriver:
     ) -> None:
         self._manifest = manifest
         self.png_bytes = png_bytes if png_bytes is not None else _solid_png(4, 4, (10, 20, 30, 255))
-        self.boot_data = (
-            dict(boot_data) if boot_data is not None else {"lifecycle_transition": "started"}
-        )
+        if boot_data is not None:
+            self.boot_data = dict(boot_data)
+        else:
+            self.boot_data = {"lifecycle_transition": "started"}
+            if manifest.backend in {BackendKind.LINUX_X86SIM, BackendKind.MAC_NATIVE}:
+                self.boot_data["udid"] = "11111111-aaaa-4bbb-8ccc-111111111111"
         self.boot_ok = boot_ok
         self.boot_exc = boot_exc
         self.boot_transition_on_exc = boot_transition_on_exc
@@ -605,7 +608,11 @@ class TestDifferentialVerifyAndReplay:
         d_partial = _StubVerifyDriver(
             n2,
             boot_ok=False,
-            boot_data={"partial_boot": True, "lifecycle_transition": "partial_boot"},
+            boot_data={
+                "partial_boot": True,
+                "lifecycle_transition": "partial_boot",
+                "udid": "22222222-aaaa-4bbb-8ccc-222222222222",
+            },
         )
         res_infra = run_differential_verify(
             paths,
@@ -919,7 +926,11 @@ class TestWorkflowCliAndLazyImports:
         d_boot_ki = _StubVerifyDriver(
             n1,
             boot_exc=KeyboardInterrupt(),
-            boot_transition_on_exc={"did_transition": True, "prior_state": "stopped"},
+            boot_transition_on_exc={
+                "did_transition": True,
+                "prior_state": "stopped",
+                "udid": "11111111-aaaa-4bbb-8ccc-111111111111",
+            },
         )
         with pytest.raises(KeyboardInterrupt):
             run_differential_verify(
@@ -1278,7 +1289,11 @@ class TestWorkflowCliAndLazyImports:
                 self, device_name: str, *, preset: str | None = None, dry_run: bool = False
             ) -> DriverActionResult:
                 self.calls.append("boot")
-                self.last_boot_transition = {"did_transition": True, "prior_state": "stopped"}
+                self.last_boot_transition = {
+                    "did_transition": True,
+                    "prior_state": "stopped",
+                    "udid": "11111111-aaaa-4bbb-8ccc-111111111111",
+                }
                 return DriverActionResult(
                     ok=False,
                     backend=self.backend,
@@ -1692,3 +1707,82 @@ def test_round69_verify_pins_ensured_uuid_and_device_path_before_boot(
         kwargs = client.start_device.call_args.kwargs
         assert kwargs["device_path"] == Path(dev_a.path)
         assert kwargs.get("expected_uuid") == (None if source == "uninitialized" else udid_a)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "stable",
+        "rotate",
+        "foreign",
+        "embedded_foreign",
+        "missing_uuid",
+        "did_transition_false",
+        "cleanup_succeeded",
+        "uuid_conflict",
+        "matching_last",
+        "stale_last",
+    ],
+)
+def test_round70_verify_op_scoped_transition_ledger_and_conflict_vetoes(
+    tmp_path: Path, case: str
+) -> None:
+    """R70 PRRT_kwDOWLcHvc7EGyJo & single-read ledger: verify reads boot transition once, rejects
+    foreign/embedded op_id and UUID conflicts, preserves cleanup vetoes, and never falls back to
+    plain-name stop on Linux/Mac simulators when no verified UUID is present."""
+    from simbox.fabric import verify as verify_mod
+
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+    manifest = _manifest(
+        "worker", backend=BackendKind.LINUX_X86SIM, provenance=HardwareProvenance.LINUX_EMULATED
+    )
+    reads: list[str] = []
+
+    class _LedgerDriver(_StubVerifyDriver):
+        def get_boot_transition(self, op_id: str) -> dict[str, Any] | None:
+            reads.append(op_id)
+            if case in {"matching_last", "stale_last", "missing_uuid", "embedded_foreign"}:
+                return None
+            uid = udid_b if case == "foreign" or (case == "rotate" and len(reads) > 1) else udid_a
+            return {
+                "op_id": "other-op" if case == "foreign" else op_id,
+                "udid": uid,
+                "did_transition": True,
+            }
+
+        def boot_device(
+            self, device_name: str, *, preset: str | None = None, dry_run: bool = False
+        ) -> DriverActionResult:
+            self.last_boot_transition = {
+                "op_id": "current" if case == "matching_last" else "other-op",
+                "udid": udid_a,
+                "did_transition": True,
+            }
+            return super().boot_device(device_name, preset=preset, dry_run=dry_run)
+
+    data: dict[str, Any] = {
+        "boot_op_id": "current",
+        "lifecycle_transition": "started",
+        "did_transition": case != "did_transition_false",
+    }
+    if case == "embedded_foreign":
+        data["boot_transition"] = {"op_id": "other-op", "udid": udid_b, "did_transition": True}
+    if case == "cleanup_succeeded":
+        data["cleanup_succeeded"] = True
+    if case == "uuid_conflict":
+        data["device_uuid"] = udid_b
+
+    drv = _LedgerDriver(manifest, boot_data=data)
+    verify_mod._run_verify_on_node(
+        drv,
+        manifest,
+        plan=VerifyPlan("phone", "com.ex.app"),
+        store=ArtifactStore(SimboxPaths(home=tmp_path / "box")),
+        resolved_artifact_id=None,
+        run_id="r70-ledger",
+    )
+    assert len(reads) <= 1
+    assert drv.stop_calls == (
+        [(udid_a, True, False)] if case in {"stable", "rotate", "matching_last"} else []
+    )

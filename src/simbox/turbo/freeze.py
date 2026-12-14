@@ -401,6 +401,7 @@ def _read_bounded_sysfs_text(
     *,
     max_bytes: int = 16384,
     raise_on_io_error: bool = False,
+    raise_on_enoent: bool = False,
 ) -> str | None:
     open_flags = (
         os.O_RDONLY
@@ -421,6 +422,8 @@ def _read_bounded_sysfs_text(
             total += len(chunk)
         return b"".join(chunks).decode("utf-8", errors="replace").strip()
     except OSError as exc:
+        if raise_on_enoent and exc.errno in {errno.ENOENT, errno.ESRCH}:
+            raise
         if raise_on_io_error and exc.errno not in {errno.ENOENT, errno.ESRCH}:
             raise
         return None
@@ -1119,18 +1122,33 @@ def _read_pidfd_pid(
     proc_root: Path | None = None,
     raise_on_io_error: bool = False,
 ) -> int | None:
-    """Read the numeric PID bound to an open pidfd via procfs fdinfo, or None if reaped/absent."""
+    """Read the numeric PID bound to an open pidfd via procfs fdinfo, or None if reaped.
+
+    When ``raise_on_io_error=True``, disappearing ``fdinfo`` (``ENOENT``), missing ``Pid:``
+    lines, and malformed ``Pid:`` values raise ``OSError`` instead of masquerading as a
+    confirmed reaped process (``Pid: -1``).
+    """
     root = proc_root if proc_root is not None else _PROC_ROOT
     fdinfo_path = root / "self" / "fdinfo" / str(pidfd)
     text = _read_bounded_sysfs_text(
-        fdinfo_path, max_bytes=4096, raise_on_io_error=raise_on_io_error
+        fdinfo_path,
+        max_bytes=4096,
+        raise_on_io_error=raise_on_io_error,
+        raise_on_enoent=raise_on_io_error,
     )
     if text is None:
         return None
     for line in text.splitlines():
         if line.startswith("Pid:"):
             tok = line.partition(":")[2].strip()
-            return _parse_bounded_ascii_int(tok, min_val=1, max_val=_MAX_LINUX_PID)
+            if tok == "-1":
+                return None
+            parsed = _parse_bounded_ascii_int(tok, min_val=1, max_val=_MAX_LINUX_PID)
+            if parsed is None and raise_on_io_error:
+                raise OSError(errno.EIO, f"Malformed Pid field in {fdinfo_path}: {tok!r}")
+            return parsed
+    if raise_on_io_error:
+        raise OSError(errno.EIO, f"Missing Pid field in {fdinfo_path}")
     return None
 
 
@@ -1201,7 +1219,11 @@ def _read_proc_uid_and_starttime(
         max_bytes=4096,
         raise_on_io_error=raise_on_io_error,
     )
+    if status_txt is None or stat_txt is None:
+        return None
     if not status_txt or not stat_txt:
+        if raise_on_io_error:
+            raise OSError(errno.EIO, f"Empty procfs status or stat for PID {pid}")
         return None
     uid_val: int | None = None
     for line in status_txt.splitlines():
@@ -1211,17 +1233,25 @@ def _read_proc_uid_and_starttime(
                 uid_val = _parse_bounded_ascii_int(parts[1], min_val=0, max_val=(1 << 32) - 1)
             break
     if uid_val is None:
+        if raise_on_io_error:
+            raise OSError(errno.EIO, f"Missing or malformed Uid field in /proc/{pid}/status")
         return None
     # /proc/<pid>/stat format: "<pid> (<comm>) <state> <field4> ... <field22=starttime>"
     rparen = stat_txt.rfind(")")
     if rparen < 0:
+        if raise_on_io_error:
+            raise OSError(errno.EIO, f"Malformed /proc/{pid}/stat (missing closing parenthesis)")
         return None
     after = stat_txt[rparen + 1 :].split()
     # Field 3 is after[0] (state), so field 22 (starttime) is after[19].
     if len(after) < 20:
+        if raise_on_io_error:
+            raise OSError(errno.EIO, f"Truncated /proc/{pid}/stat for PID {pid}")
         return None
     start_ticks = _parse_bounded_ascii_int(after[19], min_val=0, max_val=_MAX_STARTTIME_TICKS)
     if start_ticks is None:
+        if raise_on_io_error:
+            raise OSError(errno.EIO, f"Malformed starttime field in /proc/{pid}/stat")
         return None
     return uid_val, start_ticks
 

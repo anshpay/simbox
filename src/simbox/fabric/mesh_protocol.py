@@ -36,6 +36,7 @@ from simbox.fabric.models import (
     validate_fabric_slug,
 )
 from simbox.fabric.protocol import (
+    is_uuid_identifier,
     merge_labels,
     sanitize_detail,
     sanitize_json_data,
@@ -43,6 +44,7 @@ from simbox.fabric.protocol import (
     validate_driver_device_name,
     validate_driver_label,
     validate_driver_launch_args,
+    validate_driver_path,
     validate_driver_preset,
 )
 
@@ -848,7 +850,7 @@ def _validate_mesh_op_params(op: str, raw_params: object) -> dict[str, Any]:
         return {"spec": spec.to_dict(), "dry_run": dry_run}
 
     if op == "boot_device":
-        allowed = {"device_name", "preset", "dry_run"}
+        allowed = {"device_name", "preset", "dry_run", "expected_uuid", "expected_device_path"}
         extra = keys - allowed
         if extra or "device_name" not in raw_params:
             raise FabricError(f"Invalid params for 'boot_device': {sorted(keys)}")
@@ -860,7 +862,22 @@ def _validate_mesh_op_params(op: str, raw_params: object) -> dict[str, Any]:
             else None
         )
         dry_run = _validate_bool_param(raw_params.get("dry_run", False), "dry_run")
-        return {"device_name": dev, "preset": preset, "dry_run": dry_run}
+        out_boot: dict[str, Any] = {"device_name": dev, "preset": preset, "dry_run": dry_run}
+        expected_uuid_raw = raw_params.get("expected_uuid")
+        if expected_uuid_raw is not None:
+            if not isinstance(expected_uuid_raw, str) or not is_uuid_identifier(
+                expected_uuid_raw.strip()
+            ):
+                raise FabricError(
+                    f"Invalid 'expected_uuid' for 'boot_device': {expected_uuid_raw!r}"
+                )
+            out_boot["expected_uuid"] = expected_uuid_raw.strip().lower()
+        expected_path_raw = raw_params.get("expected_device_path")
+        if expected_path_raw is not None:
+            out_boot["expected_device_path"] = str(
+                validate_driver_path(expected_path_raw, "expected_device_path")
+            )
+        return out_boot
 
     if op == "stop_device":
         allowed = {"device_name", "dry_run"}

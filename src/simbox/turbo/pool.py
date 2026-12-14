@@ -23,6 +23,7 @@ from simbox.core.validate import strict_json_loads
 from simbox.errors import HostCheckError, IphoneBridgeError, SimboxError
 from simbox.native import (
     NativeSimulatorClient,
+    extract_x86sim_uuid,
     resolve_x86sim_device_uuid,
     validate_device_name,
     validate_model_name,
@@ -1012,11 +1013,19 @@ class TurboPoolMixin(TurboAutomationMixin):
         proc_root: Path | None = None,
         cgroup_root: Path | None = None,
         exclusive_cgroup: bool | None = None,
+        expected_uuid: str | None = None,
         timeout: float = 30.0,
     ) -> FrozenDeviceRecord:
         """Freeze a running Linux-native device at 0% CPU for instant <300ms wake."""
         clean_dev = _validate_device_name(device)
         clean_timeout = _validate_timeout(timeout)
+        clean_expected_uuid: str | None = None
+        if expected_uuid is not None:
+            clean_expected_uuid = extract_x86sim_uuid(expected_uuid)
+            if clean_expected_uuid is None:
+                raise HostCheckError(
+                    f"Invalid expected_uuid for native device {clean_dev!r}: {expected_uuid!r}"
+                )
         state_file = self._paths.native_freeze_dir / f"{clean_dev}.json"
         allow_cgroup_freeze = (
             exclusive_cgroup
@@ -1036,6 +1045,11 @@ class TurboPoolMixin(TurboAutomationMixin):
             # under .freeze.lock so device_uuid is recorded ONLY when the same unique canonical
             # UUID is verified before ps/discovery and immediately after freezing (CR R56 #1).
             pre_freeze_uuid = self._probe_device_uuid(clean_dev, timeout=clean_timeout)
+            if clean_expected_uuid is not None and pre_freeze_uuid != clean_expected_uuid:
+                raise IphoneBridgeError(
+                    f"Refusing to freeze native device {clean_dev!r}: live inventory resolved "
+                    f"UUID {pre_freeze_uuid!r} (expected {clean_expected_uuid!r})."
+                )
 
             ps_pids: list[int] = []
             ps_uuids: frozenset[str] = frozenset()
@@ -1057,6 +1071,16 @@ class TurboPoolMixin(TurboAutomationMixin):
                                 ps_pids.append(val)
             except SimboxError:
                 pass
+
+            if (
+                clean_expected_uuid is not None
+                and ps_uuids
+                and ps_uuids != frozenset({clean_expected_uuid})
+            ):
+                raise IphoneBridgeError(
+                    f"Refusing to freeze native device {clean_dev!r}: process report claimed "
+                    f"UUID(s) {sorted(ps_uuids)!r} (expected {clean_expected_uuid!r})."
+                )
 
             if len(ps_uuids) > 1 or (
                 len(ps_uuids) == 1
@@ -1081,6 +1105,14 @@ class TurboPoolMixin(TurboAutomationMixin):
                 if allow_cgroup_freeze
                 else None
             )
+            if clean_expected_uuid is not None:
+                recheck_uuid = self._probe_device_uuid(clean_dev, timeout=clean_timeout)
+                if recheck_uuid != clean_expected_uuid:
+                    raise IphoneBridgeError(
+                        f"Refusing to freeze native device {clean_dev!r}: live inventory "
+                        f"changed to UUID {recheck_uuid!r} before freeze effect "
+                        f"(expected {clean_expected_uuid!r})."
+                    )
             now_iso = datetime.now(UTC).isoformat()
             allowed_pid_set = frozenset(p for p, _ in pids)
 
@@ -1148,9 +1180,32 @@ class TurboPoolMixin(TurboAutomationMixin):
                                 raise
                             stopped_handles.append((pid, starttime, pidfd))
                     except BaseException as exc:
-                        for _spid, _stime, spidfd in stopped_handles:
-                            with contextlib.suppress(OSError):
+                        unresumed: list[tuple[int, int]] = []
+                        for spid, stime, spidfd in stopped_handles:
+                            try:
                                 signal.pidfd_send_signal(spidfd, signal.SIGCONT)
+                            except ProcessLookupError:
+                                pass
+                            except OSError:
+                                unresumed.append((spid, stime))
+                        if unresumed:
+                            recovery_record = FrozenDeviceRecord(
+                                device=clean_dev,
+                                method="sigstop",
+                                frozen_at=now_iso,
+                                cgroup_freeze_file=None,
+                                pids=tuple(unresumed),
+                                device_uuid=None,
+                            )
+                            try:
+                                atomic_write_json(state_file, recovery_record.to_dict())
+                            except OSError as save_exc:
+                                logger.warning(
+                                    "Failed to save early SIGSTOP recovery record %s for %r: %s",
+                                    state_file,
+                                    clean_dev,
+                                    save_exc,
+                                )
                         if isinstance(exc, OSError):
                             raise IphoneBridgeError(
                                 f"Failed to freeze native device {clean_dev!r}: {exc}"

@@ -1444,6 +1444,11 @@ def _has_boot_transition_evidence(rec: Mapping[str, Any]) -> bool:
     )
 
 
+def _op_id_conflicts(rec: Mapping[str, Any], expected_op_id: str) -> bool:
+    raw_op = rec.get("op_id")
+    return raw_op is not None and (not isinstance(raw_op, str) or raw_op != expected_op_id)
+
+
 def resolve_boot_transition_record(
     driver: SimboxDriver,
     *,
@@ -1453,24 +1458,32 @@ def resolve_boot_transition_record(
     """Resolve the authoritative boot transition record for a specific boot operation.
 
     Prefers operation-scoped transition evidence carried on ``boot_exc`` or ``boot_res``
-    (embedded ``boot_transition`` dict, ``driver.get_boot_transition(boot_op_id)``, or
-    inline ``did_transition`` in ``boot_res.data``) over the driver's shared
-    ``last_boot_transition`` attribute so concurrent boots never misattribute ownership
-    across operations. Never borrows another operation's ``last_boot_transition`` when an
-    explicit ``boot_op_id`` is present; preserves legacy fallback to
-    ``driver.last_boot_transition`` when no operation-scoped metadata is carried.
+    (embedded ``boot_transition`` dict, ``driver.get_boot_transition(boot_op_id)``, matching
+    ``driver.last_boot_transition``, or inline ``did_transition`` in ``boot_res.data``) so
+    concurrent boots never misattribute ownership across operations. Rejects foreign
+    operation IDs on embedded or looked-up transition records, never borrows another
+    operation's ``last_boot_transition`` when an explicit ``boot_op_id`` is present, and
+    preserves legacy fallback to ``driver.last_boot_transition`` when no operation-scoped
+    metadata is carried.
     """
     if boot_exc is not None:
+        raw_exc_op_id = getattr(boot_exc, "boot_op_id", None)
+        exc_op_id = raw_exc_op_id if isinstance(raw_exc_op_id, str) and raw_exc_op_id else None
         exc_rec = getattr(boot_exc, "boot_transition", None)
-        if isinstance(exc_rec, Mapping) and _has_boot_transition_evidence(exc_rec):
-            return exc_rec
-        exc_op_id = getattr(boot_exc, "boot_op_id", None)
-        if isinstance(exc_op_id, str) and exc_op_id:
+        if isinstance(exc_rec, Mapping):
+            if exc_op_id is not None and _op_id_conflicts(exc_rec, exc_op_id):
+                return {"did_transition": None, "_op_id_conflict": True}
+            if _has_boot_transition_evidence(exc_rec):
+                return exc_rec
+        if exc_op_id is not None:
             get_fn = getattr(driver, "get_boot_transition", None)
             if callable(get_fn):
                 looked_up = get_fn(exc_op_id)
-                if isinstance(looked_up, Mapping) and _has_boot_transition_evidence(looked_up):
-                    return looked_up
+                if isinstance(looked_up, Mapping):
+                    if _op_id_conflicts(looked_up, exc_op_id):
+                        return {"did_transition": None, "_op_id_conflict": True}
+                    if _has_boot_transition_evidence(looked_up):
+                        return looked_up
             shared = getattr(driver, "last_boot_transition", None)
             if (
                 isinstance(shared, Mapping)
@@ -1482,18 +1495,23 @@ def resolve_boot_transition_record(
 
     if boot_res is not None:
         res_data = boot_res.data
+        raw_res_op_id = res_data.get("boot_op_id")
+        res_op_id = raw_res_op_id if isinstance(raw_res_op_id, str) and raw_res_op_id else None
         res_rec = res_data.get("boot_transition")
-        if isinstance(res_rec, Mapping) and _has_boot_transition_evidence(res_rec):
-            return res_rec
-        res_op_id = res_data.get("boot_op_id")
-        if isinstance(res_op_id, str) and res_op_id:
+        if isinstance(res_rec, Mapping):
+            if res_op_id is not None and _op_id_conflicts(res_rec, res_op_id):
+                return {"did_transition": None, "_op_id_conflict": True}
+            if _has_boot_transition_evidence(res_rec):
+                return res_rec
+        if res_op_id is not None:
             get_fn = getattr(driver, "get_boot_transition", None)
             if callable(get_fn):
                 looked_up = get_fn(res_op_id)
-                if isinstance(looked_up, Mapping) and _has_boot_transition_evidence(looked_up):
-                    return looked_up
-            if "did_transition" in res_data:
-                return res_data
+                if isinstance(looked_up, Mapping):
+                    if _op_id_conflicts(looked_up, res_op_id):
+                        return {"did_transition": None, "_op_id_conflict": True}
+                    if _has_boot_transition_evidence(looked_up):
+                        return looked_up
             shared = getattr(driver, "last_boot_transition", None)
             if (
                 isinstance(shared, Mapping)
@@ -1501,6 +1519,8 @@ def resolve_boot_transition_record(
                 and _has_boot_transition_evidence(shared)
             ):
                 return shared
+            if "did_transition" in res_data:
+                return res_data
             return None
         if "did_transition" in res_data:
             return res_data
@@ -1535,7 +1555,7 @@ def _is_rollback_unauthorized(record: Mapping[str, Any]) -> bool:
 
 
 def extract_verified_result_uuid(res: DriverActionResult | None) -> str | None:
-    """Extract a canonical lowercase UUID from a driver result if explicit fields agree."""
+    """Extract a canonical lowercase UUID from a driver result; reject conflicting fields."""
     if res is None or not isinstance(res.data, Mapping):
         return None
     found: set[str] = set()
@@ -1545,6 +1565,11 @@ def extract_verified_result_uuid(res: DriverActionResult | None) -> str | None:
             cleaned = raw.strip()
             if cleaned and is_uuid_identifier(cleaned):
                 found.add(cleaned.lower())
+    if len(found) > 1:
+        raise FabricError(
+            f"Driver result for {res.action!r} reported conflicting device UUIDs: "
+            f"{', '.join(sorted(found))}"
+        )
     if len(found) == 1:
         return next(iter(found))
     return None
@@ -1562,92 +1587,130 @@ def extract_verified_result_device_path(res: DriverActionResult | None) -> str |
     return None
 
 
+def _collect_boot_uuids_from_records(
+    *,
+    boot_res: DriverActionResult | None = None,
+    transition_rec: Mapping[str, Any] | None = None,
+) -> set[str]:
+    """Collect all canonical lowercase UUIDs from ``boot_res`` and a resolved transition record."""
+    found: set[str] = set()
+    sources: list[Mapping[str, Any]] = []
+    if boot_res is not None and isinstance(boot_res.data, Mapping):
+        sources.append(boot_res.data)
+    if isinstance(transition_rec, Mapping):
+        sources.append(transition_rec)
+    for src in sources:
+        for key in ("udid", "device_uuid", "device_id"):
+            raw = src.get(key)
+            if isinstance(raw, str):
+                cleaned = raw.strip()
+                if cleaned and is_uuid_identifier(cleaned):
+                    found.add(cleaned.lower())
+    return found
+
+
 def extract_verified_boot_uuid(
     driver: SimboxDriver,
     *,
     boot_res: DriverActionResult | None = None,
     boot_exc: BaseException | None = None,
 ) -> str | None:
-    """Extract a canonical UUID reported by a boot result or transition record, if any."""
-    candidates: list[object] = []
-    if boot_res is not None and isinstance(boot_res.data, Mapping):
-        candidates.extend((boot_res.data.get("udid"), boot_res.data.get("device_uuid")))
+    """Extract a canonical UUID only when ``boot_res`` and its scoped transition record agree."""
     transition_rec = resolve_boot_transition_record(
         driver,
         boot_res=boot_res,
         boot_exc=boot_exc,
     )
-    if isinstance(transition_rec, Mapping):
-        candidates.extend((transition_rec.get("udid"), transition_rec.get("device_uuid")))
-    for raw in candidates:
-        if isinstance(raw, str):
-            cleaned = raw.strip()
-            if cleaned and is_uuid_identifier(cleaned):
-                return cleaned.lower()
+    if isinstance(transition_rec, Mapping) and transition_rec.get("_op_id_conflict") is True:
+        return None
+    found = _collect_boot_uuids_from_records(boot_res=boot_res, transition_rec=transition_rec)
+    if len(found) == 1:
+        return next(iter(found))
     return None
 
 
-def reconcile_boot_ownership(
+def reconcile_boot_cleanup(
     driver: SimboxDriver,
     *,
     boot_res: DriverActionResult | None,
     boot_exc: BaseException | None,
     created_by_ensure: bool,
-) -> tuple[bool, bool, bool, bool]:
-    """Reconcile boot ownership via one authoritative ledger for normal returns and exceptions.
+) -> tuple[bool, bool, bool, bool, str | None]:
+    """Reconcile boot ownership and verified cleanup UUID from a single transition read.
 
-    Returns ``(started_by_us, already_booted, boot_uncertain, ownership_unknown)``.
+    Returns ``(started_by_us, already_booted, boot_uncertain, ownership_unknown, verified_uuid)``.
     """
     is_failed_or_exc = boot_exc is not None or (boot_res is not None and not boot_res.ok)
-    if boot_res is not None and _is_rollback_unauthorized(boot_res.data):
-        return (False, False, False, False)
-    if boot_res is not None and not boot_res.ok and _forbids_stop_rollback(boot_res.data):
-        return (False, False, False, False)
+    if boot_res is not None and isinstance(boot_res.data, Mapping):
+        if _is_rollback_unauthorized(boot_res.data):
+            return (False, False, False, False, None)
+        if not boot_res.ok and _forbids_stop_rollback(boot_res.data):
+            return (False, False, False, False, None)
+        if boot_res.data.get("cleanup_succeeded") is True:
+            return (False, False, False, False, None)
+        if boot_res.data.get("did_transition") is False:
+            res_prior = boot_res.data.get("prior_state")
+            if res_prior == "running":
+                return (False, True, False, False, None)
+            if not (
+                (created_by_ensure or res_prior == "absent")
+                and boot_res.data.get("attempted") is True
+            ):
+                return (False, False, False, False, None)
+
     transition_rec = resolve_boot_transition_record(
         driver,
         boot_res=boot_res,
         boot_exc=boot_exc,
     )
+    if isinstance(transition_rec, Mapping) and transition_rec.get("_op_id_conflict") is True:
+        return (False, False, True, False, None)
+
+    found_uuids = _collect_boot_uuids_from_records(boot_res=boot_res, transition_rec=transition_rec)
+    if len(found_uuids) > 1:
+        return (False, False, True, False, None)
+    verified_uuid = next(iter(found_uuids)) if len(found_uuids) == 1 else None
+
     if isinstance(transition_rec, Mapping):
         if _is_rollback_unauthorized(transition_rec):
-            return (False, False, False, False)
+            return (False, False, False, False, None)
         if is_failed_or_exc and _forbids_stop_rollback(transition_rec):
-            return (False, False, False, False)
+            return (False, False, False, False, None)
         if "did_transition" in transition_rec:
             did_trans = transition_rec.get("did_transition")
             attempted = transition_rec.get("attempted") is True
             cleaned_up = transition_rec.get("cleanup_succeeded") is True
             prior_state = transition_rec.get("prior_state")
             if did_trans is True:
-                return (not cleaned_up, False, False, False)
+                return (not cleaned_up, False, False, False, verified_uuid)
             if did_trans is False:
                 if prior_state == "running":
-                    return (False, True, False, False)
+                    return (False, True, False, False, None)
                 if (created_by_ensure or prior_state == "absent") and attempted and not cleaned_up:
-                    return (True, False, False, False)
-                return (False, False, False, False)
-            return (False, False, True, False)
+                    return (True, False, False, False, verified_uuid)
+                return (False, False, False, False, None)
+            return (False, False, True, False, None)
         if transition_rec.get("already_booted") is True:
-            return (False, True, False, False)
+            return (False, True, False, False, None)
         if transition_rec.get("started_by_us") is True:
-            return (True, False, False, False)
+            return (True, False, False, False, verified_uuid)
 
     if boot_exc is not None:
         outcome = getattr(boot_exc, "outcome", None)
         code = getattr(boot_exc, "code", None)
         if outcome is not None or code is not None:
             uncertain = outcome == "uncertain" or code in ("wait_timeout", "transport_error")
-            return (False, False, uncertain, False)
-        return (False, False, True, False)
+            return (False, False, uncertain, False, None)
+        return (False, False, True, False, None)
 
     if boot_res is None:
-        return (False, False, True, False)
+        return (False, False, True, False, None)
 
     if not boot_res.ok and _forbids_stop_rollback(boot_res.data):
-        return (False, False, False, False)
+        return (False, False, False, False, None)
 
     if boot_res.data.get("outcome") == "uncertain":
-        return (False, False, True, False)
+        return (False, False, True, False, None)
 
     transition = boot_res.data.get("lifecycle_transition")
     has_already_flag = "already_booted" in boot_res.data
@@ -1663,14 +1726,34 @@ def reconcile_boot_ownership(
         cleaned_up = boot_res.data.get("cleanup_succeeded") is True or (
             isinstance(bt, Mapping) and bt.get("cleanup_succeeded") is True
         )
-        return (not cleaned_up, False, False, False)
+        return (not cleaned_up, False, False, False, verified_uuid)
     if already_booted:
-        return (False, True, False, False)
+        return (False, True, False, False, None)
     if boot_res.ok:
         if explicit_started or created_by_ensure:
-            return (True, False, False, False)
-        return (False, False, False, True)
-    return (False, False, False, False)
+            return (True, False, False, False, verified_uuid)
+        return (False, False, False, True, None)
+    return (False, False, False, False, None)
+
+
+def reconcile_boot_ownership(
+    driver: SimboxDriver,
+    *,
+    boot_res: DriverActionResult | None,
+    boot_exc: BaseException | None,
+    created_by_ensure: bool,
+) -> tuple[bool, bool, bool, bool]:
+    """Reconcile boot ownership via one authoritative ledger for normal returns and exceptions.
+
+    Returns ``(started_by_us, already_booted, boot_uncertain, ownership_unknown)``.
+    """
+    started, already, uncertain, unknown, _verified_uuid = reconcile_boot_cleanup(
+        driver,
+        boot_res=boot_res,
+        boot_exc=boot_exc,
+        created_by_ensure=created_by_ensure,
+    )
+    return (started, already, uncertain, unknown)
 
 
 _JSON_CYCLE_PLACEHOLDER = "[cycle]"
@@ -2514,29 +2597,42 @@ def probe_driver_defensively(
             _release_driver_probe(driver_key)
 
 
-def _driver_boot_declares_kwarg(driver: Any, kwarg: str) -> bool:
-    """Return True iff ``driver.boot_device`` explicitly declares ``kwarg``."""
-    boot_fn = getattr(driver, "boot_device", None)
+def _boot_callable_accepts_kwarg(
+    boot_fn: Any, kwarg: str, *, allow_var_keyword: bool = False
+) -> bool:
+    """Return True iff ``boot_fn`` accepts ``kwarg`` (or ``**kwargs`` when allowed)."""
     if not callable(boot_fn):
         return False
     try:
         sig = inspect.signature(boot_fn)
     except (TypeError, ValueError):
         return False
-    param = sig.parameters.get(kwarg)
-    return param is not None and param.kind in (
+    params = sig.parameters
+    param = params.get(kwarg)
+    if param is not None and param.kind in (
         inspect.Parameter.KEYWORD_ONLY,
         inspect.Parameter.POSITIONAL_OR_KEYWORD,
+    ):
+        return True
+    return allow_var_keyword and any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
     )
 
 
+def _driver_boot_declares_kwarg(driver: Any, kwarg: str) -> bool:
+    """Return True iff ``driver.boot_device`` accepts ``kwarg`` (including x86sim forwarders)."""
+    boot_fn = getattr(driver, "boot_device", None)
+    x86sim = getattr(driver, "backend", None) is BackendKind.LINUX_X86SIM
+    return _boot_callable_accepts_kwarg(boot_fn, kwarg, allow_var_keyword=x86sim)
+
+
 def driver_boot_declares_expected_uuid(driver: Any) -> bool:
-    """Return True iff ``driver.boot_device`` explicitly declares ``expected_uuid``."""
+    """Return True iff ``driver.boot_device`` accepts ``expected_uuid``."""
     return _driver_boot_declares_kwarg(driver, "expected_uuid")
 
 
 def driver_boot_declares_expected_device_path(driver: Any) -> bool:
-    """Return True iff ``driver.boot_device`` explicitly declares ``expected_device_path``."""
+    """Return True iff ``driver.boot_device`` accepts ``expected_device_path``."""
     return _driver_boot_declares_kwarg(driver, "expected_device_path")
 
 
@@ -2549,19 +2645,43 @@ def call_driver_boot_device(
     timeout: float | None = None,
     expected_uuid: str | None = None,
     expected_device_path: Path | str | None = None,
+    boot_fn: Any = None,
 ) -> DriverActionResult:
-    """Invoke ``driver.boot_device`` preserving target identity pins when supported."""
-    boot_fn = driver.boot_device
+    """Invoke ``driver.boot_device`` preserving target identity pins (fail-closed on x86sim)."""
+    captured_boot_fn = driver.boot_device if boot_fn is None else boot_fn
     kwargs: dict[str, Any] = {"preset": preset}
     if dry_run is not None:
         kwargs["dry_run"] = dry_run
     if timeout is not None:
         kwargs["timeout"] = timeout
-    if expected_uuid is not None and driver_boot_declares_expected_uuid(driver):
-        kwargs["expected_uuid"] = expected_uuid
-    if expected_device_path is not None and driver_boot_declares_expected_device_path(driver):
-        kwargs["expected_device_path"] = expected_device_path
-    res: DriverActionResult = boot_fn(target_id, **kwargs)
+    try:
+        sig = inspect.signature(captured_boot_fn)
+    except (TypeError, ValueError):
+        sig = None
+    x86sim = getattr(driver, "backend", None) is BackendKind.LINUX_X86SIM
+    params = sig.parameters if sig is not None else {}
+    forwarding = x86sim and any(
+        param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+    )
+    for key, value in (
+        ("expected_uuid", expected_uuid),
+        ("expected_device_path", expected_device_path),
+    ):
+        if value is None:
+            continue
+        param = params.get(key)
+        named = param is not None and param.kind in (
+            inspect.Parameter.KEYWORD_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        )
+        if named or forwarding:
+            kwargs[key] = value
+        elif x86sim:
+            raise FabricError(
+                f"Refusing unbound x86sim boot for {target_id!r}: the driver cannot "
+                f"enforce {key!r} target identity pinning."
+            )
+    res: DriverActionResult = captured_boot_fn(target_id, **kwargs)
     return res
 
 
@@ -2642,6 +2762,7 @@ __all__ = [
     "normalize_host_arch",
     "normalize_host_os",
     "probe_driver_defensively",
+    "reconcile_boot_cleanup",
     "reconcile_boot_ownership",
     "resolve_boot_transition_record",
     "restore_contained_regular_files",

@@ -94,7 +94,13 @@ def test_conflict_cannot_grant_dispatch_or_retire_evidence(
                     original,
                     state="cold",
                     revision=original.revision + 1,
+                    inventory_generation=original.inventory_generation + 1,
                     updated_at=observed.slots[0].updated_at,
+                )
+            else:
+                original = replace(
+                    original,
+                    inventory_generation=original.inventory_generation + 1,
                 )
             assert observed.slots == (original,)
             assert any("identity" in message for message in observed.warnings)
@@ -461,7 +467,11 @@ def test_round69_body_overflow_placeholder_alias_cap_explicit_selector_and_list_
     drv_ph = _driver(ph_dev_dir, "folder")
     drv_ph.list_devices.return_value[0]["device_uuid"] = "unknown"
     reconciled_ph = reconcile_warm_pool(p_ph, drivers={LINUX: drv_ph}).slots[0]
-    assert reconciled_ph.cooling_pending is True and reconciled_ph.canonical_uuid() == A
+    assert (
+        reconciled_ph.cooling_pending is True
+        and reconciled_ph.canonical_uuid() == A
+        and "renamed" in reconciled_ph.aliases
+    )
 
     # 3. 32-alias unresolved slot against conflicting inventory returns refused_identity cleanly.
     p_cap32 = SimboxPaths(home=tmp_path / "cap32")
@@ -581,3 +591,117 @@ def test_round69_same_owner_auto_renewal_requires_live_x86sim_readiness(
         assert res.ok and saved.lease_generation == 10
     else:
         assert not res.ok and saved.lease_generation == 9
+
+
+@pytest.mark.parametrize("second_kind", ["stopped", "absent", "conflict"])
+def test_round70_overlapping_x86sim_reconcile_advances_inventory_generation(
+    tmp_path: Path, second_kind: str
+) -> None:
+    """R70 ordering: an older x86sim Running inventory observation that completes after a newer
+    cold/absent/conflict reconcile cannot restore warm state or grant a cache-only lease."""
+    paths = SimboxPaths(home=tmp_path / "box")
+    slot = WarmPoolSlot(
+        canonical_slot_id(LINUX, "phone"),
+        "phone",
+        LINUX,
+        aliases=("phone", A),
+        state="cold",
+    )
+    state_file = warm_pool_state_path(paths)
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(state_file, WarmPoolSnapshot(slots=(slot,)).to_dict(), mode=0o600)
+
+    def _second_entry() -> list[dict[str, object]]:
+        if second_kind == "absent":
+            return []
+        if second_kind == "conflict":
+            return [{"name": "phone", "id": A, "udid": A, "device_uuid": B, "state": "Running"}]
+        return [{"name": "phone", "id": A, "udid": A, "state": "Stopped"}]
+
+    inner_driver = Mock(spec=["list_devices"])
+    inner_driver.list_devices.side_effect = _second_entry
+    calls = [0]
+
+    def _stale_outer_list() -> list[dict[str, object]]:
+        calls[0] += 1
+        if calls[0] == 1:
+            reconcile_warm_pool(paths, drivers={LINUX: inner_driver})
+            return [{"name": "phone", "id": A, "udid": A, "state": "Running", "home": True}]
+        return _second_entry()
+
+    outer_driver = Mock(spec=["list_devices"])
+    outer_driver.list_devices.side_effect = _stale_outer_list
+
+    reconcile_warm_pool(paths, drivers={LINUX: outer_driver})
+    saved = get_warm_pool_status(paths).slots[0]
+    assert saved.state == "cold"
+    assert saved.inventory_generation >= 1
+    cache_only = acquire_warm_slot(
+        paths, device_name="phone", backend=LINUX, owner="bob", auto_warm=False
+    )
+    assert not cache_only.ok
+
+
+@pytest.mark.parametrize("shape", ["top_unready", "transition_conflict", "nested_bad_path"])
+def test_round70_action_data_readiness_and_path_veto_plus_overflow_preservation(
+    tmp_path: Path, shape: str
+) -> None:
+    """R70 97af4aad, 8d53518c, F4, b5cffbc9:
+    - Top-level/boot_transition/nested unready flags or conflicting device_path veto boot grant.
+    - tracked_freeze_records_overflow survives release and failed cool without clearing."""
+    from simbox.fabric.models import DriverActionResult
+    from simbox.fabric.warm_pool import release_warm_slot
+
+    paths = SimboxPaths(home=tmp_path / "box")
+    bad_folder = tmp_path / "device-a64-b"
+    bad_folder.mkdir()
+    (bad_folder / "data").mkdir()
+    (bad_folder / "sim.env").write_text(f"SIMULATOR_UDID={B}\n", encoding="utf-8")
+
+    slot = WarmPoolSlot(
+        canonical_slot_id(LINUX, "phone"),
+        "phone",
+        LINUX,
+        aliases=("phone", A),
+        state="leased",
+        lease_owner="alice",
+        lease_id="wpl-overflow",
+        lease_generation=3,
+        lease_expires_at="2099-01-01T00:00:00Z",
+        tracked_freeze_records_overflow=True,
+    )
+    state_file = warm_pool_state_path(paths)
+    state_file.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(state_file, WarmPoolSnapshot(slots=(slot,)).to_dict(), mode=0o600)
+
+    rel = release_warm_slot(
+        paths, device_name="phone", backend=LINUX, owner="alice", lease_id="wpl-overflow"
+    )
+    assert rel.ok
+    assert get_warm_pool_status(paths).slots[0].tracked_freeze_records_overflow is True
+
+    # Acquire with contradictory or unready boot result must refuse grant and keep overflow.
+    driver = Mock(spec=["list_devices", "boot_device"])
+    driver.list_devices.return_value = [{"name": "phone", "id": A, "state": "Stopped"}]
+    boot_data: dict[str, object] = {"udid": A, "lifecycle_transition": "started"}
+    if shape == "top_unready":
+        boot_data["reached_home"] = False
+    elif shape == "transition_conflict":
+        boot_data["boot_transition"] = {"udid": B, "did_transition": True}
+    else:
+        boot_data["device_path"] = str(bad_folder)
+    driver.boot_device.return_value = DriverActionResult(
+        ok=True,
+        node_id="local",
+        backend=LINUX,
+        action="boot-device",
+        device="phone",
+        data=boot_data,
+    )
+    acq = acquire_warm_slot(
+        paths, device_name="phone", backend=LINUX, driver=driver, owner="bob", auto_warm=True
+    )
+    assert not acq.ok
+    after = get_warm_pool_status(paths).slots[0]
+    assert after.lease_owner is None
+    assert after.tracked_freeze_records_overflow is True

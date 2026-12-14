@@ -342,6 +342,24 @@ def _device_uuid(dev: Any) -> str | None:
     return resolve_x86sim_device_uuid(dev)
 
 
+def _explicit_claims_uuid(dev: Any, target_uuid: str) -> bool:
+    if dev is None:
+        return False
+    if isinstance(dev, Mapping):
+        return any(
+            _extract_x86sim_uuid(dev.get(k)) == target_uuid
+            for k in ("udid", "uuid", "device_uuid", "id", "device_id")
+        )
+    return any(
+        _extract_x86sim_uuid(getattr(dev, k, None)) == target_uuid
+        for k in ("udid", "uuid", "device_uuid", "id", "device_id")
+    )
+
+
+def _row_claims_uuid(dev: Any, target_uuid: str) -> bool:
+    return _explicit_claims_uuid(dev, target_uuid) or _device_uuid(dev) == target_uuid
+
+
 def _device_path(dev: Any) -> Path | None:
     if dev is None:
         return None
@@ -1441,6 +1459,27 @@ class LinuxX86SimDriver:
                         f"Freeze record for x86sim device {clean_name!r} changed or was retired "
                         "before fallback guard publication; refusing to overwrite current guard."
                     )
+                (
+                    existing_active,
+                    existing_damaged,
+                    existing_expected_uuid,
+                    existing_start_authorized,
+                    _existing_token,
+                ) = self._inspect_fallback_refusal_guard(clean_name)
+                if require_freeze_record is not None and existing_active:
+                    if existing_damaged:
+                        raise FabricError(
+                            f"Existing fallback refusal guard for x86sim device {clean_name!r} "
+                            "is damaged; refusing to overwrite it."
+                        )
+                    if existing_expected_uuid != expected_uuid or (
+                        not existing_start_authorized and start_authorized
+                    ):
+                        raise FabricError(
+                            f"Existing fallback refusal guard for x86sim device {clean_name!r} "
+                            f"restricts expected UUID {existing_expected_uuid!r}; refusing to "
+                            f"replace it with {expected_uuid!r}."
+                        )
                 atomic_write_json(
                     guard_path,
                     {
@@ -1966,8 +2005,8 @@ class LinuxX86SimDriver:
     ) -> tuple[Any | None, DriverActionResult | None]:
         """Confirm fresh unique identity and readiness under `.freeze.lock` before guard clear."""
         recheck_devices = list(client.list_devices())
-        recheck_matches = [d for d in recheck_devices if d.name == clean_name]
-        if len(recheck_matches) != 1:
+        recheck_match_indices = [i for i, d in enumerate(recheck_devices) if d.name == clean_name]
+        if len(recheck_match_indices) != 1:
             boot_transition["did_transition"] = False
             boot_transition["rollback_unauthorized"] = True
             boot_transition.pop("udid", None)
@@ -1987,7 +2026,7 @@ class LinuxX86SimDriver:
                     data={
                         "action": "already_running",
                         "lifecycle_transition": "identity_mismatch",
-                        "prior_state": "absent" if not recheck_matches else "unknown",
+                        "prior_state": "absent" if not recheck_match_indices else "unknown",
                         "partial_boot": False,
                         "identity_mismatch": True,
                         "rollback_unauthorized": True,
@@ -1995,7 +2034,8 @@ class LinuxX86SimDriver:
                     },
                 ),
             )
-        cand_dev = recheck_matches[0]
+        cand_idx = recheck_match_indices[0]
+        cand_dev = recheck_devices[cand_idx]
         cand_state = _normalize_x86sim_state(cand_dev.state)
         cand_path = _device_path(cand_dev)
         if isinstance(client, NativeSimulatorClient):
@@ -2005,13 +2045,26 @@ class LinuxX86SimDriver:
             cand_uuid = _device_uuid(cand_dev)
             identity_bad = False
         uuid_mismatch = expected_ready_uuid is not None and cand_uuid != expected_ready_uuid
-        uuid_dup = (
-            cand_uuid is not None
-            and sum(1 for d in recheck_devices if _device_uuid(d) == cand_uuid) != 1
+        uuid_dup = cand_uuid is not None and (
+            1
+            + sum(
+                1
+                for i, d in enumerate(recheck_devices)
+                if i != cand_idx and _row_claims_uuid(d, cand_uuid)
+            )
+            != 1
         )
         path_bad = expected_device_path is not None and (
             cand_path != expected_device_path
-            or sum(1 for d in recheck_devices if _device_path(d) == expected_device_path) != 1
+            or (
+                (1 if cand_path == expected_device_path else 0)
+                + sum(
+                    1
+                    for i, d in enumerate(recheck_devices)
+                    if i != cand_idx and _device_path(d) == expected_device_path
+                )
+            )
+            != 1
         )
         if identity_bad or uuid_mismatch or uuid_dup or path_bad:
             boot_transition["did_transition"] = False
@@ -2208,12 +2261,13 @@ class LinuxX86SimDriver:
                     observed_guard_token is not None
                     or thaw_fallback
                     or expected_post_thaw_uuid is not None
+                    or expected_device_path_guard is not None
                 ):
                     fresh_dev, fresh_fail = self._recheck_already_running_ready_locked(
                         client=client,
                         clean_name=clean_name,
                         expected_ready_uuid=expected_post_thaw_uuid or existing_uuid,
-                        expected_device_path=expected_device_path,
+                        expected_device_path=expected_device_path_guard or expected_device_path,
                         started=started,
                         boot_transition=boot_transition,
                     )
@@ -2331,6 +2385,7 @@ class LinuxX86SimDriver:
         frozen_records: tuple[FrozenDeviceRecord, ...],
         by_name_rec: FrozenDeviceRecord,
         expected_post_thaw_uuid: str | None,
+        expected_device_path: Path | None = None,
         verified_boot_uuid: str | None,
         active_guard_token: str | None,
         thaw_res: Any,
@@ -2340,8 +2395,11 @@ class LinuxX86SimDriver:
         """Confirm final post-thaw clearance, ownership, and readiness under `.freeze.lock`."""
         post_uuid = verified_boot_uuid or expected_post_thaw_uuid
         post_path = _device_path(post_dev)
+        required_path = expected_device_path if expected_device_path is not None else post_path
         final_dev: Any = None
-        recheck_identity_failed = False
+        recheck_identity_failed = (
+            expected_device_path is not None and post_path != expected_device_path
+        )
         recheck_unready_reasons: list[str] = []
         recheck_final_state = "absent"
         with self._turbo_freeze_lock():
@@ -2357,35 +2415,47 @@ class LinuxX86SimDriver:
                 ),
                 None,
             )
-            if still_frozen is None:
+            if still_frozen is None and not recheck_identity_failed:
                 recheck_devices = list(client.list_devices())
-                recheck_name_matches = [d for d in recheck_devices if d.name == clean_name]
-                if len(recheck_name_matches) != 1:
+                recheck_match_indices = [
+                    i for i, d in enumerate(recheck_devices) if d.name == clean_name
+                ]
+                if len(recheck_match_indices) != 1:
                     recheck_identity_failed = True
                 else:
-                    cand_dev = recheck_name_matches[0]
-                    cand_uuid = _device_uuid(cand_dev)
+                    cand_idx = recheck_match_indices[0]
+                    cand_dev = recheck_devices[cand_idx]
                     cand_path = _device_path(cand_dev)
+                    if isinstance(client, NativeSimulatorClient):
+                        cand_id_status, cand_uuid = inspect_x86sim_device_identity(cand_dev)
+                        native_env_bad = cand_id_status == "invalid"
+                    else:
+                        cand_uuid = _device_uuid(cand_dev)
+                        native_env_bad = False
                     cand_state = _normalize_x86sim_state(cand_dev.state)
                     uuid_mismatch = (
                         expected_post_thaw_uuid is not None and cand_uuid != expected_post_thaw_uuid
                     )
-                    uuid_dup = (
-                        cand_uuid is not None
-                        and sum(1 for d in recheck_devices if _device_uuid(d) == cand_uuid) != 1
+                    uuid_dup = cand_uuid is not None and (
+                        1
+                        + sum(
+                            1
+                            for i, d in enumerate(recheck_devices)
+                            if i != cand_idx and _row_claims_uuid(d, cand_uuid)
+                        )
+                        != 1
                     )
-                    path_bad = post_path is not None and (
-                        cand_path != post_path
-                        or sum(1 for d in recheck_devices if _device_path(d) == post_path) != 1
-                    )
-                    native_env_bad = (
-                        isinstance(client, NativeSimulatorClient)
-                        and cand_path is not None
-                        and inspect_x86sim_device_udid_from_path(
-                            cand_dev.path,
-                            expected_id=(cand_dev.id if isinstance(cand_dev.id, str) else None),
-                        )[0]
-                        == "invalid"
+                    path_bad = required_path is not None and (
+                        cand_path != required_path
+                        or (
+                            (1 if cand_path == required_path else 0)
+                            + sum(
+                                1
+                                for i, d in enumerate(recheck_devices)
+                                if i != cand_idx and _device_path(d) == required_path
+                            )
+                        )
+                        != 1
                     )
                     if uuid_mismatch or uuid_dup or path_bad or native_env_bad:
                         recheck_identity_failed = True
@@ -2600,13 +2670,31 @@ class LinuxX86SimDriver:
         else:
             actual_path = _device_path(existing)
             actual_uuid = _device_uuid(existing)
+        existing_indices = [i for i, d in enumerate(devices) if d.name == clean_name]
+        existing_idx = existing_indices[0] if len(existing_indices) == 1 else None
         uuid_mismatch = clean_expected_uuid is not None and (
             actual_uuid != clean_expected_uuid
-            or sum(1 for d in devices if _device_uuid(d) == clean_expected_uuid) != 1
+            or (
+                (1 if actual_uuid == clean_expected_uuid else 0)
+                + sum(
+                    1
+                    for i, d in enumerate(devices)
+                    if i != existing_idx and _row_claims_uuid(d, clean_expected_uuid)
+                )
+            )
+            != 1
         )
         path_mismatch = clean_expected_path is not None and (
             actual_path != clean_expected_path
-            or sum(1 for d in devices if _device_path(d) == clean_expected_path) != 1
+            or (
+                (1 if actual_path == clean_expected_path else 0)
+                + sum(
+                    1
+                    for i, d in enumerate(devices)
+                    if i != existing_idx and _device_path(d) == clean_expected_path
+                )
+            )
+            != 1
         )
         if uuid_mismatch or path_mismatch:
             boot_transition["did_transition"] = False
@@ -2687,25 +2775,40 @@ class LinuxX86SimDriver:
         boot_transition: dict[str, Any],
     ) -> tuple[Any, DriverActionResult | None]:
         """Select a unique candidate device for ``clean_name`` or refuse ambiguous inventory."""
-        name_matches = [d for d in devices if d.name == clean_name]
-        candidate_dev = name_matches[0] if len(name_matches) == 1 else None
-        candidate_uuid = _device_uuid(candidate_dev) if candidate_dev is not None else None
-        candidate_path = _device_path(candidate_dev) if candidate_dev is not None else None
+        name_match_indices = [i for i, d in enumerate(devices) if d.name == clean_name]
+        candidate_idx = name_match_indices[0] if len(name_match_indices) == 1 else None
+        candidate_dev = devices[candidate_idx] if candidate_idx is not None else None
+        row_uuids = [_device_uuid(d) for d in devices]
+        row_paths = [_device_path(d) for d in devices]
+        candidate_uuid = row_uuids[candidate_idx] if candidate_idx is not None else None
+        candidate_path = row_paths[candidate_idx] if candidate_idx is not None else None
         expected_uuid_matches = (
-            [d for d in devices if _device_uuid(d) == expected_post_thaw_uuid]
+            [
+                d
+                for i, d in enumerate(devices)
+                if row_uuids[i] == expected_post_thaw_uuid
+                or (i != candidate_idx and _explicit_claims_uuid(d, expected_post_thaw_uuid))
+            ]
             if expected_post_thaw_uuid is not None
             else []
         )
-        candidate_uuid_dup = (
-            candidate_uuid is not None
-            and sum(1 for d in devices if _device_uuid(d) == candidate_uuid) > 1
+        candidate_uuid_dup = candidate_uuid is not None and (
+            1
+            + sum(
+                1
+                for i, d in enumerate(devices)
+                if i != candidate_idx
+                and (row_uuids[i] == candidate_uuid or _explicit_claims_uuid(d, candidate_uuid))
+            )
+            > 1
         )
-        candidate_path_dup = (
-            candidate_path is not None
-            and sum(1 for d in devices if _device_path(d) == candidate_path) > 1
+        candidate_path_dup = candidate_path is not None and (
+            1
+            + sum(1 for i, p in enumerate(row_paths) if i != candidate_idx and p == candidate_path)
+            > 1
         )
         if (
-            len(name_matches) > 1
+            len(name_match_indices) > 1
             or len(expected_uuid_matches) > 1
             or candidate_uuid_dup
             or candidate_path_dup
@@ -2851,6 +2954,110 @@ class LinuxX86SimDriver:
                 None,
             )
 
+    def _validate_frozen_boot_target(
+        self,
+        *,
+        clean_name: str,
+        cached_devices: list[Any] | None,
+        expected_post_thaw_uuid: str | None,
+        clean_expected_uuid: str | None,
+        has_expected_path: bool,
+        clean_expected_path: Path | None,
+        started: float,
+        boot_transition: dict[str, Any],
+    ) -> tuple[str | None, DriverActionResult | None]:
+        """Validate caller path/UUID pins against the pre-thaw frozen inventory."""
+        if has_expected_path:
+            frozen_devices = cached_devices or ()
+            frozen_name_indices = [i for i, d in enumerate(frozen_devices) if d.name == clean_name]
+            frozen_live_dev = (
+                frozen_devices[frozen_name_indices[0]] if len(frozen_name_indices) == 1 else None
+            )
+            frozen_live_path = (
+                _device_path(frozen_live_dev) if frozen_live_dev is not None else None
+            )
+            frozen_path_ok = (
+                clean_expected_path is not None
+                and frozen_live_dev is not None
+                and frozen_live_path == clean_expected_path
+                and (
+                    1
+                    + sum(
+                        1
+                        for i, d in enumerate(frozen_devices)
+                        if i != frozen_name_indices[0] and _device_path(d) == clean_expected_path
+                    )
+                )
+                == 1
+            )
+            if not frozen_path_ok:
+                boot_transition["did_transition"] = False
+                boot_transition["rollback_unauthorized"] = True
+                actual_path_str = str(frozen_live_path) if frozen_live_path else None
+                expected_path_str = str(clean_expected_path) if clean_expected_path else None
+                return (
+                    expected_post_thaw_uuid,
+                    DriverActionResult(
+                        ok=False,
+                        backend=self.backend,
+                        node_id=self._node_id,
+                        action="boot-device",
+                        device=clean_name,
+                        detail=(
+                            f"Refusing to thaw x86sim device {clean_name!r}: live device path "
+                            f"{actual_path_str!r} disagrees with requested path "
+                            f"{expected_path_str!r}."
+                        ),
+                        duration_ms=self._duration_ms(started),
+                        data={
+                            "action": "identity_mismatch",
+                            "lifecycle_transition": "identity_mismatch",
+                            "prior_state": "frozen",
+                            "partial_boot": False,
+                            "identity_mismatch": True,
+                            "rollback_unauthorized": True,
+                            "expected_device_path": expected_path_str,
+                            "actual_device_path": actual_path_str,
+                        },
+                    ),
+                )
+        if clean_expected_uuid is not None:
+            if (
+                expected_post_thaw_uuid is not None
+                and expected_post_thaw_uuid != clean_expected_uuid
+            ):
+                boot_transition["did_transition"] = False
+                boot_transition["rollback_unauthorized"] = True
+                return (
+                    expected_post_thaw_uuid,
+                    DriverActionResult(
+                        ok=False,
+                        backend=self.backend,
+                        node_id=self._node_id,
+                        action="boot-device",
+                        device=clean_name,
+                        detail=(
+                            f"Refusing to thaw x86sim device {clean_name!r}: freeze target "
+                            f"UUID {expected_post_thaw_uuid!r} disagrees with requested "
+                            f"UUID {clean_expected_uuid!r}."
+                        ),
+                        duration_ms=self._duration_ms(started),
+                        data={
+                            "action": "identity_mismatch",
+                            "lifecycle_transition": "identity_mismatch",
+                            "prior_state": "frozen",
+                            "partial_boot": False,
+                            "identity_mismatch": True,
+                            "rollback_unauthorized": True,
+                            "expected_uuid": clean_expected_uuid,
+                            "actual_uuid": expected_post_thaw_uuid,
+                        },
+                    ),
+                )
+            if expected_post_thaw_uuid is None:
+                expected_post_thaw_uuid = clean_expected_uuid
+        return expected_post_thaw_uuid, None
+
     def boot_device(
         self,
         device_name: str,
@@ -2943,38 +3150,18 @@ class LinuxX86SimDriver:
                 expected_post_thaw_uuid = self._resolve_expected_post_thaw_uuid(
                     cached_devices, clean_name, expected_thaw_uuid
                 )
-                if clean_expected_uuid is not None:
-                    if (
-                        expected_post_thaw_uuid is not None
-                        and expected_post_thaw_uuid != clean_expected_uuid
-                    ):
-                        boot_transition["did_transition"] = False
-                        boot_transition["rollback_unauthorized"] = True
-                        return DriverActionResult(
-                            ok=False,
-                            backend=self.backend,
-                            node_id=self._node_id,
-                            action="boot-device",
-                            device=clean_name,
-                            detail=(
-                                f"Refusing to thaw x86sim device {clean_name!r}: freeze target "
-                                f"UUID {expected_post_thaw_uuid!r} disagrees with requested "
-                                f"UUID {clean_expected_uuid!r}."
-                            ),
-                            duration_ms=self._duration_ms(started),
-                            data={
-                                "action": "identity_mismatch",
-                                "lifecycle_transition": "identity_mismatch",
-                                "prior_state": "frozen",
-                                "partial_boot": False,
-                                "identity_mismatch": True,
-                                "rollback_unauthorized": True,
-                                "expected_uuid": clean_expected_uuid,
-                                "actual_uuid": expected_post_thaw_uuid,
-                            },
-                        )
-                    if expected_post_thaw_uuid is None:
-                        expected_post_thaw_uuid = clean_expected_uuid
+                expected_post_thaw_uuid, frozen_pin_mismatch = self._validate_frozen_boot_target(
+                    clean_name=clean_name,
+                    cached_devices=cached_devices,
+                    expected_post_thaw_uuid=expected_post_thaw_uuid,
+                    clean_expected_uuid=clean_expected_uuid,
+                    has_expected_path=has_expected_path,
+                    clean_expected_path=clean_expected_path,
+                    started=started,
+                    boot_transition=boot_transition,
+                )
+                if frozen_pin_mismatch is not None:
+                    return frozen_pin_mismatch
                 authorized_fallback_uuid = expected_thaw_uuid
                 prior_state = "frozen"
                 boot_transition["prior_state"] = "frozen"
@@ -3083,6 +3270,7 @@ class LinuxX86SimDriver:
                             frozen_records=frozen_records,
                             by_name_rec=by_name_rec,
                             expected_post_thaw_uuid=expected_post_thaw_uuid,
+                            expected_device_path=clean_expected_path,
                             verified_boot_uuid=verified_boot_uuid,
                             active_guard_token=active_guard_token,
                             thaw_res=thaw_res,
@@ -3226,16 +3414,97 @@ class LinuxX86SimDriver:
                             existing, clean_name, context="existing"
                         )
                     )
+                    if (
+                        clean_expected_uuid is not None
+                        and validated_native_uuid != clean_expected_uuid
+                    ) or (
+                        clean_expected_path is not None
+                        and target_device_path != clean_expected_path
+                    ):
+                        did_transition = False
+                        verified_boot_uuid = None
+                        boot_transition["did_transition"] = False
+                        boot_transition["rollback_unauthorized"] = True
+                        boot_transition.pop("udid", None)
+                        return DriverActionResult(
+                            ok=False,
+                            backend=self.backend,
+                            node_id=self._node_id,
+                            action="boot-device",
+                            device=clean_name,
+                            detail=(
+                                f"Refusing to start x86sim device {clean_name!r}: pre-start "
+                                f"folder verification resolved UUID {validated_native_uuid!r} / "
+                                f"path {str(target_device_path) if target_device_path else None!r} "
+                                f"(expected UUID {clean_expected_uuid!r} / path "
+                                f"{str(clean_expected_path) if clean_expected_path else None!r})."
+                            ),
+                            duration_ms=self._duration_ms(started),
+                            data={
+                                "action": "identity_mismatch",
+                                "lifecycle_transition": "identity_mismatch",
+                                "prior_state": prior_state,
+                                "partial_boot": False,
+                                "identity_mismatch": True,
+                                "rollback_unauthorized": True,
+                                "expected_uuid": clean_expected_uuid,
+                                "actual_uuid": validated_native_uuid,
+                                "device": sanitize_json_data(existing.to_dict()),
+                            },
+                        )
                     expected_start_uuid = (
-                        authorized_fallback_uuid if is_thaw_fallback else validated_native_uuid
+                        authorized_fallback_uuid
+                        if is_thaw_fallback
+                        else (clean_expected_uuid or validated_native_uuid)
                     )
                     if expected_start_uuid is None:
                         boot_transition["rollback_unauthorized"] = True
                 else:
-                    expected_start_uuid = (
-                        authorized_fallback_uuid if is_thaw_fallback else _device_uuid(existing)
-                    )
+                    observed_existing_uuid = _device_uuid(existing)
                     target_device_path = _device_path(existing)
+                    if (
+                        clean_expected_uuid is not None
+                        and observed_existing_uuid != clean_expected_uuid
+                    ) or (
+                        clean_expected_path is not None
+                        and target_device_path != clean_expected_path
+                    ):
+                        did_transition = False
+                        verified_boot_uuid = None
+                        boot_transition["did_transition"] = False
+                        boot_transition["rollback_unauthorized"] = True
+                        boot_transition.pop("udid", None)
+                        return DriverActionResult(
+                            ok=False,
+                            backend=self.backend,
+                            node_id=self._node_id,
+                            action="boot-device",
+                            device=clean_name,
+                            detail=(
+                                f"Refusing to start x86sim device {clean_name!r}: pre-start "
+                                f"target resolved UUID {observed_existing_uuid!r} / path "
+                                f"{str(target_device_path) if target_device_path else None!r} "
+                                f"(expected UUID {clean_expected_uuid!r} / path "
+                                f"{str(clean_expected_path) if clean_expected_path else None!r})."
+                            ),
+                            duration_ms=self._duration_ms(started),
+                            data={
+                                "action": "identity_mismatch",
+                                "lifecycle_transition": "identity_mismatch",
+                                "prior_state": prior_state,
+                                "partial_boot": False,
+                                "identity_mismatch": True,
+                                "rollback_unauthorized": True,
+                                "expected_uuid": clean_expected_uuid,
+                                "actual_uuid": observed_existing_uuid,
+                                "device": sanitize_json_data(existing.to_dict()),
+                            },
+                        )
+                    expected_start_uuid = (
+                        authorized_fallback_uuid
+                        if is_thaw_fallback
+                        else (clean_expected_uuid or observed_existing_uuid)
+                    )
             elif clean_preset is not None and not is_thaw_fallback:
                 created, collision_res = self._create_device_locked(
                     client=client,
@@ -4210,11 +4479,24 @@ class LinuxX86SimDriver:
                 },
             )
 
-    def freeze_device(self, device_name: str, *, dry_run: bool = False) -> DriverActionResult:
+    def freeze_device(
+        self,
+        device_name: str,
+        *,
+        dry_run: bool = False,
+        expected_uuid: str | None = None,
+    ) -> DriverActionResult:
         """Freeze a running x86sim device at 0% CPU via ``NativeTurboClient``."""
         clean_name = validate_driver_device_name(device_name)
         if not isinstance(dry_run, bool):
             raise FabricError(f"dry_run must be a bool, got {type(dry_run).__name__}")
+        clean_expected_uuid: str | None = None
+        if expected_uuid is not None:
+            clean_expected_uuid = _extract_x86sim_uuid(expected_uuid)
+            if clean_expected_uuid is None:
+                raise FabricError(
+                    f"Invalid expected_uuid for x86sim freeze {clean_name!r}: {expected_uuid!r}"
+                )
 
         started = time.monotonic()
         if dry_run:
@@ -4230,7 +4512,17 @@ class LinuxX86SimDriver:
             )
 
         try:
-            record = self._get_turbo_client().freeze_device(clean_name)
+            turbo_client = self._get_turbo_client()
+            freeze_fn = turbo_client.freeze_device
+            if clean_expected_uuid is not None:
+                if not _callable_accepts_kwarg(freeze_fn, "expected_uuid"):
+                    raise FabricError(
+                        f"Refusing unbound x86sim freeze for {clean_name!r}: turbo client "
+                        "cannot enforce expected_uuid."
+                    )
+                record = freeze_fn(clean_name, expected_uuid=clean_expected_uuid)
+            else:
+                record = freeze_fn(clean_name)
             return DriverActionResult(
                 ok=True,
                 backend=self.backend,

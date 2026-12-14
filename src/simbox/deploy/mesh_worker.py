@@ -94,6 +94,7 @@ from simbox.fabric.models import (
 from simbox.fabric.protocol import (
     DriverRegistry,
     SimboxDriver,
+    call_driver_boot_device,
     host_cpu_cores,
     host_memory_gb,
     merge_labels,
@@ -1577,8 +1578,13 @@ def execute_mesh_job(
         if op == "boot_device":
             return _from_action(
                 op,
-                driver.boot_device(
-                    params["device_name"], preset=params.get("preset"), dry_run=params["dry_run"]
+                call_driver_boot_device(
+                    driver,
+                    params["device_name"],
+                    preset=params.get("preset"),
+                    dry_run=params["dry_run"],
+                    expected_uuid=params.get("expected_uuid"),
+                    expected_device_path=params.get("expected_device_path"),
                 ),
             )
         if op == "stop_device":

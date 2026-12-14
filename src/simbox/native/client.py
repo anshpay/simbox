@@ -778,11 +778,21 @@ class NativeSimulatorClient:
             if clean_expected_uuid is not None:
                 if found_identity_status != "ok" or found_uuid != clean_expected_uuid:
                     break
+
+                def _sibling_claims_uuid(dev_obj: Any, target_uuid: str) -> bool:
+                    for attr in ("udid", "uuid", "device_uuid", "id", "device_id"):
+                        if extract_x86sim_uuid(getattr(dev_obj, attr, None)) == target_uuid:
+                            return True
+                    return resolve_x86sim_device_uuid(dev_obj) == target_uuid
+
                 uuid_matches = [
                     d
                     for d in devices
-                    if (found_uuid if d is found else resolve_x86sim_device_uuid(d))
-                    == clean_expected_uuid
+                    if (
+                        found_uuid == clean_expected_uuid
+                        if d is found
+                        else _sibling_claims_uuid(d, clean_expected_uuid)
+                    )
                 ]
                 if len(uuid_matches) != 1:
                     break

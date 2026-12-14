@@ -9041,3 +9041,101 @@ def test_round69_refusal_guard_constraints_lock_serialization_and_in_place_settl
             "phone", observed_guard_token=token, require_freeze_record=rec_a
         )
         assert driver._fallback_refusal_guard_path("phone").exists()
+
+
+@pytest.mark.parametrize(
+    "case", ["cold_rewritten", "cold_deleted", "frozen_path_mismatch", "guard_conflict"]
+)
+def test_round70_x86sim_driver_cold_frozen_pins_and_guard_protection(
+    tmp_path: Path, case: str
+) -> None:
+    """R70 d1b67365, de0fde3c, 32ffc6b7:
+    - Cold start keeps expected UUID/path pinned if sim.env is rewritten or deleted mid-boot.
+    - Frozen boot enforces expected_device_path before guard write and thaw_device.
+    - Guard publication with require_freeze_record refuses replacing a guard for another UUID."""
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+    from dataclasses import replace
+
+    paths = SimboxPaths(home=tmp_path / "home")
+    paths.native_freeze_dir.mkdir(parents=True, exist_ok=True)
+
+    folder_a = tmp_path / "device-a64-a"
+    folder_a.mkdir()
+    (folder_a / "data").mkdir()
+    (folder_a / "sim.env").write_text(f"SIMULATOR_UDID={udid_a}\n", encoding="utf-8")
+
+    folder_b = tmp_path / "device-a64-b"
+    folder_b.mkdir()
+    (folder_b / "data").mkdir()
+    (folder_b / "sim.env").write_text(f"SIMULATOR_UDID={udid_b}\n", encoding="utf-8")
+
+    if case in {"cold_rewritten", "cold_deleted"}:
+        dev_a = replace(
+            _make_x86sim_device("phone", state="Stopped", home=False),
+            id=folder_a.name,
+            path=str(folder_a),
+        )
+        client = MagicMock(spec=NativeSimulatorClient)
+        client.list_devices.return_value = [dev_a]
+        turbo = MagicMock(spec=["list_frozen_devices"])
+        turbo.list_frozen_devices.return_value = []
+        driver = LinuxX86SimDriver(paths=paths, client=client, turbo_client=turbo)
+        orig_validate = driver._validate_native_folder_before_start
+
+        def _mutate_before_second_check(
+            dev: Any, name: str, *, context: str
+        ) -> tuple[Path, str | None]:
+            if case == "cold_rewritten":
+                (folder_a / "sim.env").write_text(f"SIMULATOR_UDID={udid_b}\n", encoding="utf-8")
+            else:
+                (folder_a / "sim.env").unlink()
+            return orig_validate(dev, name, context=context)
+
+        driver._validate_native_folder_before_start = (  # type: ignore[method-assign]
+            _mutate_before_second_check
+        )
+        res = driver.boot_device("phone", expected_uuid=udid_a, expected_device_path=folder_a)
+        assert not res.ok
+        client.start_device.assert_not_called()
+        return
+
+    rec_a = FrozenDeviceRecord(
+        device="phone",
+        method="sigstop",
+        frozen_at="2026-12-14T00:00:00Z",
+        pids=((4242, 777),),
+        device_uuid=udid_a,
+    )
+    (paths.native_freeze_dir / "phone.json").write_text(
+        json.dumps(rec_a.to_dict()), encoding="utf-8"
+    )
+    if case == "frozen_path_mismatch":
+        dev_a_other_path = replace(
+            _make_x86sim_device("phone", state="Stopped", home=False),
+            id=udid_a,
+            path=str(folder_b),
+        )
+        client = MagicMock(spec=["list_devices", "start_device"])
+        client.list_devices.return_value = [dev_a_other_path]
+        turbo = MagicMock(spec=NativeTurboClient)
+        turbo.list_frozen_devices.return_value = [rec_a]
+        driver = LinuxX86SimDriver(paths=paths, client=client, turbo_client=turbo)
+        res = driver.boot_device("phone", expected_device_path=folder_a)
+        assert not res.ok
+        assert res.data.get("identity_mismatch") is True
+        turbo.thaw_device.assert_not_called()
+        client.start_device.assert_not_called()
+        return
+
+    # guard_conflict: active guard for B cannot be overwritten by freeze-record guard for A
+    client = MagicMock(spec=["list_devices", "start_device"])
+    turbo = NativeTurboClient(paths=paths, list_devices_fn=lambda: [])
+    driver = LinuxX86SimDriver(paths=paths, client=client, turbo_client=turbo)
+    driver._record_fallback_refusal_guard("phone", udid_b)
+    with pytest.raises(FabricError, match="refusing to replace"):
+        driver._record_fallback_refusal_guard(
+            "phone", udid_a, strict=True, require_freeze_record=rec_a
+        )
+    doc = json.loads(driver._fallback_refusal_guard_path("phone").read_text(encoding="utf-8"))
+    assert doc["expected_uuid"] == udid_b

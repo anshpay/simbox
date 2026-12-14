@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import fcntl
+import inspect
 import json
 import math
 import os
@@ -44,8 +45,6 @@ from simbox.fabric.protocol import (
     SimboxDriver,
     call_driver_boot_device,
     call_driver_stop_device,
-    driver_boot_declares_expected_device_path,
-    driver_boot_declares_expected_uuid,
     extract_verified_result_device_path,
     merge_labels,
     resolve_boot_transition_record,
@@ -1780,6 +1779,27 @@ def _is_ensure_already_running(result: DriverActionResult) -> bool:
     return isinstance(raw_state, str) and raw_state.strip().lower() in {"booted", "running"}
 
 
+def _is_ensure_confirmed_not_running(result: DriverActionResult) -> bool:
+    """Return True iff ``ensure_device`` affirmatively reports non-running or newly created."""
+    if _is_ensure_already_running(result):
+        return False
+    data = result.data if isinstance(result.data, dict) else {}
+    if data.get("created") is True:
+        return True
+    for key in ("state", "prior_state"):
+        raw = data.get(key)
+        if isinstance(raw, str) and raw.strip().lower() in {
+            "shutdown",
+            "stopped",
+            "absent",
+            "frozen",
+            "paused",
+            "creating",
+        }:
+            return True
+    return False
+
+
 def _is_partial_boot_result(result: DriverActionResult) -> bool:
     data = result.data if isinstance(result.data, dict) else {}
     if _is_prior_running(data):
@@ -2133,6 +2153,7 @@ def _rollback_and_persist_apply_state(
     state_loaded: bool,
     state_publication_attempted: bool,
     record_errors: bool,
+    unconfirmed_rollback_keys: Collection[_DeviceRecordKey] = (),
 ) -> None:
     """Run best-effort rollback, non-duplicating provenance append, and degraded state save."""
     rollback_keys = {
@@ -2161,11 +2182,18 @@ def _rollback_and_persist_apply_state(
                         rb_by_uuid = bool(
                             stop_target_id != dev_name and is_uuid_identifier(stop_target_id)
                         )
-                    if backend is BackendKind.LINUX_X86SIM and not rb_by_uuid:
+                    if backend is BackendKind.LINUX_X86SIM and (
+                        not rb_by_uuid or target_key in unconfirmed_rollback_keys
+                    ):
                         if record_errors:
+                            reason = (
+                                "missing verified simulator UUID provenance"
+                                if not rb_by_uuid
+                                else "missing confirmed boot transition evidence"
+                            )
                             rb_err = _sanitize_error_message(
                                 f"Skipped automatic rollback stop for x86sim device {dev_name!r} "
-                                f"on {node_id}: missing verified simulator UUID provenance"
+                                f"on {node_id}: {reason}"
                             )
                             results.append(
                                 DriverActionResult(
@@ -2350,6 +2378,7 @@ class _BootProvisionalTracker:
         rollback_targets: list[tuple[str, str, BackendKind, str]],
         active_devices_state: dict[_DeviceRecordKey, dict[str, Any]],
         executed_routes_by_device: dict[str, RouteDecision],
+        unconfirmed_rollback_keys: set[_DeviceRecordKey] | None = None,
     ) -> None:
         self._dev = dev
         self._act = act
@@ -2357,12 +2386,15 @@ class _BootProvisionalTracker:
         self._rollback_targets = rollback_targets
         self._active_devices_state = active_devices_state
         self._executed_routes_by_device = executed_routes_by_device
+        self._unconfirmed_rollback_keys = unconfirmed_rollback_keys
         self._had_prior_route = dev.name in executed_routes_by_device
         self._rollback_key: _DeviceRecordKey | None = None
         self._active_key: _DeviceRecordKey | None = None
 
     def remove_rollback(self) -> None:
         if self._rollback_key is not None:
+            if self._unconfirmed_rollback_keys is not None:
+                self._unconfirmed_rollback_keys.discard(self._rollback_key)
             for idx in range(len(self._rollback_targets) - 1, -1, -1):
                 r_name, r_id, r_backend, r_node = self._rollback_targets[idx]
                 if (
@@ -2373,10 +2405,17 @@ class _BootProvisionalTracker:
                     break
             self._rollback_key = None
 
-    def set_rollback(self, target_id: str) -> None:
+    def set_rollback(self, target_id: str, *, confirmed: bool = True) -> None:
         new_key = _make_device_record_key(
             self._dev.name, self._act.node_id, self._act.backend.value, target_id
         )
+        if self._unconfirmed_rollback_keys is not None:
+            if self._rollback_key is not None:
+                self._unconfirmed_rollback_keys.discard(self._rollback_key)
+            if confirmed:
+                self._unconfirmed_rollback_keys.discard(new_key)
+            else:
+                self._unconfirmed_rollback_keys.add(new_key)
         if self._rollback_key is not None:
             for idx in range(len(self._rollback_targets) - 1, -1, -1):
                 r_name, r_id, r_backend, r_node = self._rollback_targets[idx]
@@ -2444,6 +2483,10 @@ class _BootProvisionalTracker:
             boot_exc=boot_exc,
         )
         if isinstance(transition, Mapping):
+            if transition.get("_op_id_conflict") is True:
+                self.remove_rollback()
+                self.remove_active()
+                return
             if _forbids_stop_rollback(transition) or _is_rollback_unauthorized(transition):
                 self.remove_rollback()
                 self.remove_active()
@@ -2597,6 +2640,7 @@ def _execute_apply_boot_step(
     rollback_targets: list[tuple[str, str, BackendKind, str]],
     results: list[DriverActionResult],
     errors: list[str],
+    unconfirmed_rollback_keys: set[_DeviceRecordKey] | None = None,
 ) -> bool:
     """Execute ensure + ownership verification + boot for one device; return True on success."""
     try:
@@ -2674,36 +2718,55 @@ def _execute_apply_boot_step(
         rollback_targets=rollback_targets,
         active_devices_state=active_devices_state,
         executed_routes_by_device=executed_routes_by_device,
+        unconfirmed_rollback_keys=unconfirmed_rollback_keys,
     )
 
     _init_driver_last_boot_transition(driver, resolved_id)
     created_by_ensure = ensure_res.data.get("created") is True
+    provisional_confirmed = _is_ensure_confirmed_not_running(ensure_res)
 
     boot_res: DriverActionResult | None = None
     post_boot_finalized = False
     try:
         try:
             if not _is_ensure_already_running(ensure_res):
-                provisional.set_rollback(resolved_id)
+                provisional.set_rollback(resolved_id, confirmed=provisional_confirmed)
                 if can_write_provisional_active:
                     provisional.set_active(
                         resolved_id, state="degraded", verified_uuid=resolved_is_verified_uuid
                     )
-            if act.backend is BackendKind.LINUX_X86SIM and (
-                (resolved_is_verified_uuid and driver_boot_declares_expected_uuid(driver))
-                or (
+            if act.backend is BackendKind.LINUX_X86SIM:
+                captured_boot_fn = driver.boot_device
+                try:
+                    boot_sig = inspect.signature(captured_boot_fn)
+                except (TypeError, ValueError):
+                    boot_sig = None
+                boot_params = boot_sig.parameters if boot_sig is not None else {}
+                x86sim_forwarding = any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in boot_params.values()
+                )
+                accepts_uuid_pin = x86sim_forwarding or (
+                    (uuid_p := boot_params.get("expected_uuid")) is not None
+                    and uuid_p.kind
+                    in (
+                        inspect.Parameter.KEYWORD_ONLY,
+                        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    )
+                )
+                if (resolved_is_verified_uuid and accepts_uuid_pin) or (
                     ensure_device_path is not None
-                    and driver_boot_declares_expected_device_path(driver)
-                )
-            ):
-                boot_res = call_driver_boot_device(
-                    driver,
-                    dev.name,
-                    preset=dev.preset,
-                    dry_run=False,
-                    expected_uuid=(resolved_id if resolved_is_verified_uuid else None),
-                    expected_device_path=ensure_device_path,
-                )
+                ):
+                    boot_res = call_driver_boot_device(
+                        driver,
+                        dev.name,
+                        preset=dev.preset,
+                        dry_run=False,
+                        expected_uuid=(resolved_id if resolved_is_verified_uuid else None),
+                        expected_device_path=ensure_device_path,
+                        boot_fn=captured_boot_fn,
+                    )
+                else:
+                    boot_res = captured_boot_fn(resolved_id, preset=dev.preset, dry_run=False)
             else:
                 boot_res = driver.boot_device(resolved_id, preset=dev.preset, dry_run=False)
         except (SimboxError, OSError) as exc:
@@ -3167,6 +3230,7 @@ def apply_topology(
     results: list[DriverActionResult] = []
     errors: list[str] = []
     rollback_targets: list[tuple[str, str, BackendKind, str]] = []
+    unconfirmed_rollback_keys: set[_DeviceRecordKey] = set()
     active_devices_state: dict[_DeviceRecordKey, dict[str, Any]] = {}
     resolved_device_ids: dict[str, str] = {}
     executed_routes_by_device: dict[str, RouteDecision] = {}
@@ -3246,6 +3310,7 @@ def apply_topology(
                     rollback_targets=rollback_targets,
                     results=results,
                     errors=errors,
+                    unconfirmed_rollback_keys=unconfirmed_rollback_keys,
                 )
                 if not ok_step:
                     break
@@ -3331,6 +3396,7 @@ def apply_topology(
                 state_loaded=state_loaded,
                 state_publication_attempted=state_publication_attempted,
                 record_errors=True,
+                unconfirmed_rollback_keys=unconfirmed_rollback_keys,
             )
     except BaseException:
         if not rollback_started:
@@ -3354,6 +3420,7 @@ def apply_topology(
                 state_loaded=state_loaded,
                 state_publication_attempted=state_publication_attempted,
                 record_errors=False,
+                unconfirmed_rollback_keys=unconfirmed_rollback_keys,
             )
         raise
     finally:

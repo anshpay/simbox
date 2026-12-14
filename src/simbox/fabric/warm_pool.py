@@ -3110,45 +3110,56 @@ def _inspect_action_data_identity(
                 claimed_uuids.add(uid)
         return True
 
+    def _has_unready_claim(mapping: Mapping[str, Any]) -> bool:
+        if mapping.get("reached_home") is False:
+            return True
+        if mapping.get("home") is False or mapping.get("hung") is True:
+            return True
+        for st_key in ("state", "status"):
+            raw_st = mapping.get(st_key)
+            if raw_st is not None and _normalize_live_device_state(raw_st) != "running":
+                return True
+        return False
+
+    def _inspect_path_fields(mapping: Mapping[str, Any]) -> bool:
+        raw_id = mapping.get("id")
+        expected_id = raw_id if isinstance(raw_id, str) else None
+        for path_key in ("device_path", "path"):
+            raw_p = mapping.get(path_key)
+            if raw_p is None or (isinstance(raw_p, str) and not raw_p.strip()):
+                continue
+            p_status, p_uid = inspect_x86sim_device_udid_from_path(raw_p, expected_id=expected_id)
+            if p_status == "invalid":
+                return False
+            if p_status == "ok" and p_uid is not None:
+                claimed_uuids.add(p_uid)
+        return True
+
     _record_op_id(data.get("boot_op_id"))
     # Only treat top-level `op_id` as a boot-transition op ID when inline transition fields
     # (`did_transition`) are present; a mesh envelope `op_id` is separate from driver boot ops.
     if "did_transition" in data:
         _record_op_id(data.get("op_id"))
-    if not _collect_strict_uuid_fields(data):
+    if not _collect_strict_uuid_fields(data) or not _inspect_path_fields(data):
+        return (), True
+    if check_readiness and _has_unready_claim(data):
         return (), True
 
     raw_bt = data.get("boot_transition")
     if isinstance(raw_bt, Mapping):
         _record_op_id(raw_bt.get("op_id"))
-        if not _collect_strict_uuid_fields(raw_bt):
+        if not _collect_strict_uuid_fields(raw_bt) or not _inspect_path_fields(raw_bt):
+            return (), True
+        if check_readiness and _has_unready_claim(raw_bt):
             return (), True
 
     raw_boot = data.get("boot")
     if isinstance(raw_boot, Mapping):
         _record_op_id(raw_boot.get("op_id"))
-        if not _collect_strict_uuid_fields(raw_boot):
+        if not _collect_strict_uuid_fields(raw_boot) or not _inspect_path_fields(raw_boot):
             return (), True
-        if check_readiness:
-            if raw_boot.get("reached_home") is False:
-                return (), True
-            if raw_boot.get("home") is False or raw_boot.get("hung") is True:
-                return (), True
-            for st_key in ("state", "status"):
-                raw_st = raw_boot.get(st_key)
-                if raw_st is not None and _normalize_live_device_state(raw_st) != "running":
-                    return (), True
-        for path_key in ("device_path", "path"):
-            raw_bpath = raw_boot.get(path_key)
-            if raw_bpath is not None and (not isinstance(raw_bpath, str) or raw_bpath.strip()):
-                raw_bid = raw_boot.get("id")
-                b_status, b_uid = inspect_x86sim_device_udid_from_path(
-                    raw_bpath, expected_id=raw_bid if isinstance(raw_bid, str) else None
-                )
-                if b_status == "invalid":
-                    return (), True
-                if b_status == "ok" and b_uid is not None:
-                    claimed_uuids.add(b_uid)
+        if check_readiness and _has_unready_claim(raw_boot):
+            return (), True
 
     if len(op_ids) > 1:
         return (), True
@@ -3157,17 +3168,10 @@ def _inspect_action_data_identity(
     for nested_key in ("device", "vm", "simulator"):
         nested = data.get(nested_key)
         if isinstance(nested, Mapping):
-            if not _collect_strict_uuid_fields(nested):
+            if not _collect_strict_uuid_fields(nested) or not _inspect_path_fields(nested):
                 return (), True
-            if check_readiness:
-                if nested.get("home") is False or nested.get("hung") is True:
-                    return (), True
-                if nested.get("reached_home") is False:
-                    return (), True
-                for st_key in ("state", "status"):
-                    raw_st = nested.get(st_key)
-                    if raw_st is not None and _normalize_live_device_state(raw_st) != "running":
-                        return (), True
+            if check_readiness and _has_unready_claim(nested):
+                return (), True
             mappings_to_check.append(nested)
 
     for mapping in mappings_to_check:
@@ -3226,21 +3230,32 @@ def _inventory_entry(item: Mapping[str, Any], backend: BackendKind) -> _Inventor
         if isinstance(value := row.get(key), str) and (uid := _extract_uuid(value.strip()))
     }
     raw_id = row.get("id")
-    env_status, folder_uid = inspect_x86sim_device_udid_from_path(
-        row.get("path"), expected_id=raw_id if isinstance(raw_id, str) else None
-    )
-    if env_status == "ok" and folder_uid is not None:
-        claims.add(folder_uid)
+    expected_id = raw_id if isinstance(raw_id, str) else None
+    env_status: str = "absent"
+    folder_uid: str | None = None
+    path_values = [
+        val
+        for key in ("path", "device_path")
+        if (val := row.get(key)) is not None and (not isinstance(val, str) or val.strip())
+    ]
+    for raw_p in path_values:
+        st_p, uid_p = inspect_x86sim_device_udid_from_path(raw_p, expected_id=expected_id)
+        if st_p == "invalid":
+            env_status = "invalid"
+        elif st_p == "ok" and uid_p is not None:
+            claims.add(uid_p)
+            if env_status != "invalid":
+                env_status = "ok"
+                folder_uid = uid_p
     names = {
         _normalize_alias_key(value.strip(), backend=backend)
         for key in _NAME_ENTRY_KEYS
         if isinstance(value := row.get(key), str) and value.strip()
     }
     is_schema1_folder = isinstance(raw_id, str) and raw_id.startswith("device-a64-")
+    primary_path = row.get("path") if row.get("path") is not None else row.get("device_path")
     validated_folder = (
-        validate_x86sim_device_path(row.get("path"), expected_id=raw_id)
-        if is_schema1_folder
-        else None
+        validate_x86sim_device_path(primary_path, expected_id=raw_id) if is_schema1_folder else None
     )
     unverified_folder = is_schema1_folder and (
         validated_folder is None or (env_status != "ok" and bool(claims))
@@ -3589,6 +3604,7 @@ def _check_x86sim_cached_grant_freeze(
             confirmed=False,
             unverified=True,
             tracked_basenames=slot.tracked_freeze_record_basenames,
+            overflow=slot.tracked_freeze_records_overflow,
         )
     idx = _build_x86sim_freeze_index(paths)
     check_names = _merge_aliases(
@@ -5652,6 +5668,7 @@ def _execute_backend_cool(
     driver: Any,
     previous_state: str,
     expected_android_serials: frozenset[str] | None = None,
+    expected_x86sim_uuid: str | None = None,
 ) -> tuple[bool, str, str, str, tuple[str, ...], dict[str, Any]]:
     """Execute the pre-selected backend cooling operation.
 
@@ -5668,7 +5685,22 @@ def _execute_backend_cool(
     Returns ``(ok, final_state, transition, detail, warnings, data)``.
     """
     if op_kind == "freeze":
-        raw = driver.freeze_device(device_name)
+        freeze_fn = driver.freeze_device
+        pass_expected_uuid = False
+        if expected_x86sim_uuid is not None:
+            try:
+                freeze_param = inspect.signature(freeze_fn).parameters.get("expected_uuid")
+                pass_expected_uuid = freeze_param is not None and freeze_param.kind in (
+                    inspect.Parameter.KEYWORD_ONLY,
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                )
+            except (TypeError, ValueError):
+                pass_expected_uuid = False
+        raw = (
+            freeze_fn(device_name, expected_uuid=expected_x86sim_uuid)
+            if pass_expected_uuid
+            else freeze_fn(device_name)
+        )
         ok, detail, data = _interpret_driver_outcome(
             raw,
             default_ok_detail=f"Frozen x86sim device {device_name!r}",
@@ -5684,7 +5716,12 @@ def _execute_backend_cool(
         )
 
     if op_kind == "turbo_freeze":
-        record = NativeTurboClient(paths=paths).freeze_device(device_name)
+        turbo_client = NativeTurboClient(paths=paths)
+        record = (
+            turbo_client.freeze_device(device_name, expected_uuid=expected_x86sim_uuid)
+            if expected_x86sim_uuid is not None
+            else turbo_client.freeze_device(device_name)
+        )
         return (
             True,
             "frozen",
@@ -6776,6 +6813,15 @@ def _evaluate_warm_or_acquire_locked(
         or len({_extract_uuid(a) for a in slot.all_aliases() if _is_uuid(a)}) > 1
         for slot in active_leased_slots
     )
+    has_pending_ambiguous_cool = clean_backend is not BackendKind.ANDROID and any(
+        (slot.cooling_pending or slot.late_cool_eligible)
+        and (
+            slot.identity_unresolved
+            or len({_extract_uuid(a) for a in slot.all_aliases() if _is_uuid(a)}) > 1
+        )
+        for slot in matched_slots
+    )
+    preserve_ambiguous_candidates = has_active_ambiguous_lease or has_pending_ambiguous_cool
     merged_persistent = _merge_aliases(
         persistent_aliases,
         *(
@@ -6786,12 +6832,12 @@ def _evaluate_warm_or_acquire_locked(
         backend=clean_backend,
         preserve_primary=primary_key_name,
         exclude_keys=ambiguous_names,
-        preferred_uuid=None if has_active_ambiguous_lease else inventory_confirmed_uuid,
-        strict_priority_limit=not (defer_priority_error or has_active_ambiguous_lease),
+        preferred_uuid=None if preserve_ambiguous_candidates else inventory_confirmed_uuid,
+        strict_priority_limit=not (defer_priority_error or preserve_ambiguous_candidates),
         prune_other_uuids=(
             slot_has_unresolved_identity
             and inventory_confirmed_uuid is not None
-            and not has_active_ambiguous_lease
+            and not preserve_ambiguous_candidates
         ),
     )
     # CodeRabbit R10 #2: If an active lease exists and merging could not retain EVERY stored
@@ -7329,7 +7375,7 @@ def _evaluate_warm_or_acquire_locked(
         # stale pre-probe serials after any matched slot's revision or inventory_generation changed
         # while unlocked!
         if (
-            clean_backend is BackendKind.ANDROID
+            clean_backend in {BackendKind.ANDROID, BackendKind.LINUX_X86SIM}
             and allow_fast_grant
             and not matched_revisions_fresh
             and matched_slots
@@ -7340,9 +7386,9 @@ def _evaluate_warm_or_acquire_locked(
                 else (primary_slot if primary_slot is not None else matched_slots[0])
             )
             warn = sanitize_warning(
-                f"Slot {stale_slot.slot_id!r} changed during live Android inventory probe "
-                "(revision or inventory generation mismatch); refusing grant/reservation from "
-                "stale serials."
+                f"Slot {stale_slot.slot_id!r} changed during live {clean_backend.value} "
+                "inventory probe (revision or inventory generation mismatch); refusing "
+                "grant/reservation from stale inventory."
             )
             return (
                 WarmPoolActionResult(
@@ -7356,8 +7402,8 @@ def _evaluate_warm_or_acquire_locked(
                     transition="stale_inventory",
                     detail=sanitize_detail(
                         f"Refusing to {action} {stale_slot.slot_id!r}: slot revision or inventory "
-                        "generation changed during live Android inventory probe; retry with fresh "
-                        "inventory."
+                        f"generation changed during live {clean_backend.value} inventory probe; "
+                        "retry with fresh inventory."
                     ),
                     slot=stale_slot,
                     duration_ms=_duration_ms(started),
@@ -7648,6 +7694,69 @@ def _evaluate_warm_or_acquire_locked(
                     merged_persistent,
                     merged_guard,
                 )
+
+    if (
+        clean_owner is None
+        and clean_backend in {BackendKind.ANDROID, BackendKind.LINUX_X86SIM}
+        and allow_fast_grant
+        and matched_slots
+    ):
+        warm_revisions_fresh = (
+            pre_probe_revisions is None
+            or all(pre_probe_revisions.get(s.slot_id) == s.revision for s in matched_slots)
+        ) and (
+            pre_probe_inventory_generations is None
+            or all(
+                pre_probe_inventory_generations.get(s.slot_id) == s.inventory_generation
+                for s in matched_slots
+            )
+        )
+        if not warm_revisions_fresh:
+            stale_slot = primary_slot if primary_slot is not None else matched_slots[0]
+            warn = sanitize_warning(
+                f"Slot {stale_slot.slot_id!r} changed during live {clean_backend.value} "
+                "inventory probe (revision or inventory generation mismatch); refusing "
+                "warm reservation from stale inventory."
+            )
+            return (
+                WarmPoolActionResult(
+                    ok=False,
+                    action=action,
+                    slot_id=stale_slot.slot_id,
+                    device_name=stale_slot.device_name,
+                    backend=clean_backend,
+                    state=stale_slot.state,
+                    previous_state=stale_slot.state,
+                    transition="stale_inventory",
+                    detail=sanitize_detail(
+                        f"Refusing to {action} {stale_slot.slot_id!r}: slot revision or inventory "
+                        f"generation changed during live {clean_backend.value} inventory probe; "
+                        "retry with fresh inventory."
+                    ),
+                    slot=stale_slot,
+                    duration_ms=_duration_ms(started),
+                    warnings=(warn,),
+                    data={
+                        "stale_inventory": True,
+                        "retryable": True,
+                        "pre_probe_revision": (
+                            pre_probe_revisions.get(stale_slot.slot_id)
+                            if pre_probe_revisions is not None
+                            else None
+                        ),
+                        "current_revision": stale_slot.revision,
+                        "pre_probe_inventory_generation": (
+                            pre_probe_inventory_generations.get(stale_slot.slot_id)
+                            if pre_probe_inventory_generations is not None
+                            else None
+                        ),
+                        "current_inventory_generation": stale_slot.inventory_generation,
+                    },
+                ),
+                stale_slot,
+                merged_persistent,
+                merged_guard,
+            )
 
     # Prefer an existing active leased row as reservation target for same-owner warm requests too!
     selected_slot = renewable_slots[0] if renewable_slots else primary_slot
@@ -8280,8 +8389,15 @@ def _warm_or_acquire_slot(
                     existing_slot.tracked_freeze_record_owners if existing_slot is not None else ()
                 ),
                 tracked_freeze_records_overflow=(
-                    existing_slot.tracked_freeze_records_overflow
-                    if existing_slot is not None
+                    bool(
+                        (
+                            existing_slot.tracked_freeze_records_overflow
+                            if existing_slot is not None
+                            else False
+                        )
+                        or probe.tracked_freeze_records_overflow
+                    )
+                    if clean_backend is BackendKind.LINUX_X86SIM
                     else False
                 ),
             )
@@ -8538,6 +8654,18 @@ def _warm_or_acquire_slot(
                 or (None if cur_slot.identity_unresolved else probe.canonical_uuid)
                 or cur_slot.canonical_uuid()
             )
+            cur_pending_ambiguous_cool = (
+                clean_backend is not BackendKind.ANDROID
+                and (cur_slot.cooling_pending or cur_slot.late_cool_eligible)
+                and (cur_slot.identity_unresolved or len(cur_stored_uuids) > 1)
+            )
+            can_prune_pending_cool = (
+                ok
+                and not boot_identity_mismatch
+                and action == "acquire"
+                and clean_owner is not None
+                and clean_ttl is not None
+            )
             alias_overflow_error: str | None = None
             if cur_active_legacy_unanchored_sim or boot_identity_mismatch:
                 merged_post_persistent = cur_slot.aliases
@@ -8549,11 +8677,19 @@ def _warm_or_acquire_slot(
                         backend=clean_backend,
                         preserve_primary=target_device_name,
                         exclude_keys=probe.ambiguous_names,
-                        preferred_uuid=(None if cur_active_ambiguous_lease else resolved_post_uuid),
+                        preferred_uuid=(
+                            None
+                            if (
+                                cur_active_ambiguous_lease
+                                or (cur_pending_ambiguous_cool and not can_prune_pending_cool)
+                            )
+                            else resolved_post_uuid
+                        ),
                         prune_other_uuids=(
                             cur_slot.identity_unresolved
                             and confirmed_post_uuid is not None
                             and not cur_active_ambiguous_lease
+                            and (not cur_pending_ambiguous_cool or can_prune_pending_cool)
                         ),
                     )
                 except FabricError as alias_exc:
@@ -9235,6 +9371,16 @@ def _warm_or_acquire_slot(
             keep_release = committed_lease_gen == cur_slot.lease_generation and (
                 not result_ok or cur_slot.lease_generation != reserved_lease_generation
             )
+            final_post_aliases = (
+                cur_slot.aliases
+                if (keep_release and cur_pending_ambiguous_cool)
+                else merged_post_persistent
+            )
+            final_post_unresolved = (
+                cur_slot.identity_unresolved
+                if (keep_release and cur_pending_ambiguous_cool)
+                else next_identity_unresolved
+            )
             final_slot = WarmPoolSlot(
                 slot_id=target_slot_id,
                 device_name=target_device_name,
@@ -9257,8 +9403,8 @@ def _warm_or_acquire_slot(
                 last_released_owner=cur_slot.last_released_owner if keep_release else None,
                 last_released_uuid=cur_slot.last_released_uuid if keep_release else None,
                 last_released_selector=cur_slot.last_released_selector if keep_release else None,
-                aliases=merged_post_persistent,
-                identity_unresolved=next_identity_unresolved,
+                aliases=final_post_aliases,
+                identity_unresolved=final_post_unresolved,
                 freeze_record_name=(None if result_ok else committed_freeze_record_name),
                 freeze_record_basename=(None if result_ok else committed_freeze_record_basename),
                 tracked_freeze_record_basenames=(
@@ -9805,7 +9951,7 @@ def cool_pool_device(
     )
 
 
-def _next_cool_freeze_refs(
+def _next_cool_freeze_refs_with_overflow(
     cur_slot: WarmPoolSlot,
     *,
     clean_backend: BackendKind,
@@ -9813,19 +9959,20 @@ def _next_cool_freeze_refs(
     dispatch_device_name: str,
     dispatched_uuid: str | None,
     confirmed_uuid: str | None = None,
-) -> tuple[str | None, str | None, tuple[str, ...], tuple[tuple[str, str], ...]]:
-    """Compute persisted x86sim freeze refs and per-basename UUID owners after cool."""
+) -> tuple[str | None, str | None, tuple[str, ...], tuple[tuple[str, str], ...], bool]:
+    """Compute persisted x86sim freeze refs, per-basename UUID owners, and overflow after cool."""
     if clean_backend is not BackendKind.LINUX_X86SIM:
-        return None, None, (), ()
+        return None, None, (), (), False
     if not cool_froze_x86sim:
         return (
             cur_slot.freeze_record_name,
             cur_slot.freeze_record_basename,
             cur_slot.tracked_freeze_record_basenames,
             cur_slot.tracked_freeze_record_owners,
+            cur_slot.tracked_freeze_records_overflow,
         )
     new_basename = _valid_freeze_record_basename(f"{dispatch_device_name}.json")
-    next_tracked = _merge_tracked_freeze_basenames(
+    next_tracked, merge_overflow = _merge_tracked_freeze_basenames(
         cur_slot.tracked_freeze_record_basenames,
         (
             f"{cur_slot.freeze_record_name}.json"
@@ -9834,7 +9981,7 @@ def _next_cool_freeze_refs(
             cur_slot.freeze_record_basename,
             new_basename,
         ),
-    )[0]
+    )
     effective_owner_uuid = confirmed_uuid if confirmed_uuid is not None else dispatched_uuid
     new_owner: dict[str, str | None] = (
         {new_basename: effective_owner_uuid}
@@ -9846,7 +9993,29 @@ def _next_cool_freeze_refs(
         dict(cur_slot.tracked_freeze_record_owners),
         new_owner,
     )
-    return dispatch_device_name, new_basename, next_tracked, next_owners
+    next_overflow = bool(cur_slot.tracked_freeze_records_overflow or merge_overflow)
+    return dispatch_device_name, new_basename, next_tracked, next_owners, next_overflow
+
+
+def _next_cool_freeze_refs(
+    cur_slot: WarmPoolSlot,
+    *,
+    clean_backend: BackendKind,
+    cool_froze_x86sim: bool,
+    dispatch_device_name: str,
+    dispatched_uuid: str | None,
+    confirmed_uuid: str | None = None,
+) -> tuple[str | None, str | None, tuple[str, ...], tuple[tuple[str, str], ...]]:
+    """Compute persisted x86sim freeze references and per-basename UUID owners after cool."""
+    name, basename, tracked, owners, _overflow = _next_cool_freeze_refs_with_overflow(
+        cur_slot,
+        clean_backend=clean_backend,
+        cool_froze_x86sim=cool_froze_x86sim,
+        dispatch_device_name=dispatch_device_name,
+        dispatched_uuid=dispatched_uuid,
+        confirmed_uuid=confirmed_uuid,
+    )
+    return name, basename, tracked, owners
 
 
 def _cool_pool_device_impl(
@@ -9933,6 +10102,11 @@ def _cool_pool_device_impl(
             return stale
         baseline_revisions: dict[str, int] = {
             s.slot_id: s.revision for s in initial_snap.slots if s.backend is clean_backend
+        }
+        baseline_inventory_generations: dict[str, int] = {
+            s.slot_id: s.inventory_generation
+            for s in initial_snap.slots
+            if s.backend is clean_backend
         }
         refusal, initial_slot, _known_persistent, known_guard = _evaluate_cool_guards_locked(
             clean_paths,
@@ -10181,11 +10355,21 @@ def _cool_pool_device_impl(
                 # revision; fail closed if the slot keeps mutating past the retry bound.
                 slot_changed_since_probe = existing_slot is not None and (
                     baseline_revisions.get(existing_slot.slot_id) != existing_slot.revision
+                    or baseline_inventory_generations.get(existing_slot.slot_id)
+                    != existing_slot.inventory_generation
                 )
                 if slot_changed_since_probe:
-                    if probe_attempt < _MAX_COOL_PROBE_RETRIES:
+                    if (
+                        clean_backend is not BackendKind.LINUX_X86SIM
+                        and probe_attempt < _MAX_COOL_PROBE_RETRIES
+                    ):
                         baseline_revisions = {
                             s.slot_id: s.revision
+                            for s in snapshot.slots
+                            if s.backend is clean_backend
+                        }
+                        baseline_inventory_generations = {
+                            s.slot_id: s.inventory_generation
                             for s in snapshot.slots
                             if s.backend is clean_backend
                         }
@@ -10650,6 +10834,18 @@ def _cool_pool_device_impl(
                         if existing_slot is not None
                         else ()
                     ),
+                    tracked_freeze_records_overflow=(
+                        bool(
+                            (
+                                existing_slot.tracked_freeze_records_overflow
+                                if existing_slot is not None
+                                else False
+                            )
+                            or probe.tracked_freeze_records_overflow
+                        )
+                        if clean_backend is BackendKind.LINUX_X86SIM
+                        else False
+                    ),
                 )
                 _register_local_op(my_op_id)
                 reserved = True
@@ -10720,6 +10916,7 @@ def _cool_pool_device_impl(
                     freeze_record_basename=abort_slot.freeze_record_basename,
                     tracked_freeze_record_basenames=abort_slot.tracked_freeze_record_basenames,
                     tracked_freeze_record_owners=abort_slot.tracked_freeze_record_owners,
+                    tracked_freeze_records_overflow=abort_slot.tracked_freeze_records_overflow,
                     updated_at=utc_now_iso(),
                     last_error=pre_detail,
                 )
@@ -10873,6 +11070,13 @@ def _cool_pool_device_impl(
         # final validated_android_serials frozenset (never None) so stop binds strictly to the
         # verified instance(s) and refuses any replacement emulator under the same AVD name.
         effective_cool_prev = pre_dispatch_state_override or fallback_prev
+        expected_cool_x86sim_uuid: str | None = None
+        if clean_backend is BackendKind.LINUX_X86SIM:
+            expected_cool_x86sim_uuid = (
+                probe.inventory_confirmed_uuid
+                or (next(iter(pre_cool_slot_uuids)) if len(pre_cool_slot_uuids) == 1 else None)
+                or direct_uuid
+            )
         try:
             ok, final_state, transition, detail, warnings, extra_data = _execute_backend_cool(
                 clean_paths,
@@ -10884,6 +11088,7 @@ def _cool_pool_device_impl(
                 expected_android_serials=(
                     validated_android_serials if clean_backend is BackendKind.ANDROID else None
                 ),
+                expected_x86sim_uuid=expected_cool_x86sim_uuid,
             )
         except (SimboxError, OSError) as exc:
             ok = False
@@ -11089,7 +11294,8 @@ def _cool_pool_device_impl(
                 next_cool_freeze_basename,
                 next_cool_tracked_basenames,
                 next_cool_tracked_owners,
-            ) = _next_cool_freeze_refs(
+                next_cool_tracked_overflow,
+            ) = _next_cool_freeze_refs_with_overflow(
                 cur_slot,
                 clean_backend=clean_backend,
                 cool_froze_x86sim=cool_froze_x86sim,
@@ -11132,6 +11338,7 @@ def _cool_pool_device_impl(
                 freeze_record_basename=next_cool_freeze_basename,
                 tracked_freeze_record_basenames=next_cool_tracked_basenames,
                 tracked_freeze_record_owners=next_cool_tracked_owners,
+                tracked_freeze_records_overflow=next_cool_tracked_overflow,
                 updated_at=utc_now_iso(),
                 last_error=None if result_ok else result_detail,
             )
@@ -11707,6 +11914,7 @@ def release_warm_slot(
                 freeze_record_basename=existing.freeze_record_basename,
                 tracked_freeze_record_basenames=existing.tracked_freeze_record_basenames,
                 tracked_freeze_record_owners=existing.tracked_freeze_record_owners,
+                tracked_freeze_records_overflow=existing.tracked_freeze_records_overflow,
                 updated_at=utc_now_iso(),
                 last_error=existing.last_error,
             )
@@ -12293,16 +12501,32 @@ def reconcile_warm_pool(
                     accumulated_warnings.append(
                         sanitize_warning(f"Cannot reconcile {slot.slot_id!r}: {probe.probe_error}")
                     )
-                    # Invalidate cached readiness without retiring any generation,
-                    # holder, pending operation, or tracked recovery evidence.
+                    # Invalidate cached readiness without retiring any lease generation,
+                    # holder, pending operation, or tracked recovery evidence; advance
+                    # inventory_generation so older overlapping probes cannot overwrite
+                    # this conflict observation.
+                    bump_conflict_gen = slot.backend in {
+                        BackendKind.ANDROID,
+                        BackendKind.LINUX_X86SIM,
+                    }
+                    next_conflict_gen = (
+                        slot.inventory_generation + 1
+                        if bump_conflict_gen
+                        else slot.inventory_generation
+                    )
                     if slot.state in {"warm", "leased"}:
                         slot = replace(
                             slot,
                             state="cold",
                             revision=slot.revision + 1,
+                            inventory_generation=next_conflict_gen,
                             updated_at=now.astimezone(UTC).isoformat(),
                         )
                         changed = True
+                    elif bump_conflict_gen:
+                        slot = replace(slot, inventory_generation=next_conflict_gen)
+                    if bump_conflict_gen:
+                        inventory_generation_bumped = True
                     reconciled_slots.append(slot)
                     continue
                 live_state = probe.live_state
@@ -12604,12 +12828,13 @@ def reconcile_warm_pool(
                     or slot.tracked_freeze_records_overflow != next_tracked_freeze_overflow
                     or android_confirmed_ambiguous
                 )
-                android_inventory_observed = (
-                    slot.backend is BackendKind.ANDROID and probe.probe_error is None
+                inventory_observed = (
+                    slot.backend in {BackendKind.ANDROID, BackendKind.LINUX_X86SIM}
+                    and probe.probe_error is None
                 )
                 next_inventory_generation = (
                     slot.inventory_generation + 1
-                    if android_inventory_observed
+                    if inventory_observed
                     else slot.inventory_generation
                 )
                 updated_slot = WarmPoolSlot(

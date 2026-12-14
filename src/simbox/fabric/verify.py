@@ -40,9 +40,9 @@ from simbox.fabric.protocol import (
     SimboxDriver,
     call_driver_boot_device,
     call_driver_stop_device,
-    extract_verified_boot_uuid,
     extract_verified_result_device_path,
     extract_verified_result_uuid,
+    reconcile_boot_cleanup,
     reconcile_boot_ownership,
     sanitize_detail,
     sanitize_json_data,
@@ -529,15 +529,13 @@ def _run_verify_on_node(
                 expected_device_path=ensured_device_path,
             )
         except BaseException as boot_exc:
-            verified_boot_uuid = extract_verified_boot_uuid(
-                driver, boot_res=None, boot_exc=boot_exc
-            )
             (
                 started_by_us,
                 already_booted,
                 boot_uncertain,
                 ownership_unknown,
-            ) = _reconcile_boot_ownership(
+                verified_boot_uuid,
+            ) = reconcile_boot_cleanup(
                 driver,
                 boot_res=None,
                 boot_exc=boot_exc,
@@ -557,13 +555,13 @@ def _run_verify_on_node(
                 return outcome_run
             raise
 
-        verified_boot_uuid = extract_verified_boot_uuid(driver, boot_res=boot_res)
         (
             started_by_us,
             already_booted,
             boot_uncertain,
             ownership_unknown,
-        ) = _reconcile_boot_ownership(
+            verified_boot_uuid,
+        ) = reconcile_boot_cleanup(
             driver,
             boot_res=boot_res,
             boot_exc=None,
@@ -758,28 +756,38 @@ def _run_verify_on_node(
         elif plan.keep_running:
             cleanup_action = "skipped_keep_running"
         elif started_by_us:
-            try:
-                stop_target = verified_boot_uuid or plan.device_name
-                stop_res = call_driver_stop_device(
-                    driver,
-                    stop_target,
-                    by_uuid=(verified_boot_uuid is not None),
-                    allow_ambiguous_cli=False,
+            if verified_boot_uuid is None and getattr(driver, "backend", None) in {
+                BackendKind.LINUX_X86SIM,
+                BackendKind.MAC_NATIVE,
+            }:
+                cleanup_action = "skipped_unverified_identity"
+                warnings.append(
+                    f"Skipping cleanup stop for {plan.device_name!r} on {manifest.node_id!r}: "
+                    "boot did not confirm a verified simulator UUID."
                 )
-                if stop_res.ok:
-                    cleanup_action = "stopped"
-                else:
+            else:
+                try:
+                    stop_target = verified_boot_uuid or plan.device_name
+                    stop_res = call_driver_stop_device(
+                        driver,
+                        stop_target,
+                        by_uuid=(verified_boot_uuid is not None),
+                        allow_ambiguous_cli=False,
+                    )
+                    if stop_res.ok:
+                        cleanup_action = "stopped"
+                    else:
+                        cleanup_action = "stop_failed"
+                        warnings.append(
+                            f"Failed stopping device {plan.device_name!r} on {manifest.node_id!r}: "
+                            f"{stop_res.detail}"
+                        )
+                except (SimboxError, OSError, ValueError, RuntimeError) as stop_exc:
                     cleanup_action = "stop_failed"
                     warnings.append(
-                        f"Failed stopping device {plan.device_name!r} on {manifest.node_id!r}: "
-                        f"{stop_res.detail}"
+                        f"Exception stopping device {plan.device_name!r} on {manifest.node_id!r}: "
+                        f"{stop_exc}"
                     )
-            except (SimboxError, OSError, ValueError, RuntimeError) as stop_exc:
-                cleanup_action = "stop_failed"
-                warnings.append(
-                    f"Exception stopping device {plan.device_name!r} on {manifest.node_id!r}: "
-                    f"{stop_exc}"
-                )
         if outcome_run is not None:
             object.__setattr__(outcome_run, "cleanup_action", cleanup_action)
             object.__setattr__(outcome_run, "warnings", tuple(warnings))

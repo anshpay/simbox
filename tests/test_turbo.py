@@ -3708,16 +3708,20 @@ def test_round69_duplicate_uuid_blocks_enrichment_and_proc_io_errors_preserve_re
     (pid_dir / "stat").write_text(
         f"4242 (sim) T 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 {stat_start} 0\n", encoding="utf-8"
     )
-    (fdinfo_dir / "99").write_text("Pid:\t4242\n", encoding="utf-8")
     if fault_target == "gone":
         (pid_dir / "status").unlink()
         (pid_dir / "stat").unlink()
 
-    monkeypatch.setattr(turbo_freeze, "_PROC_ROOT", fake_proc)
-    monkeypatch.setattr(turbo_freeze.os, "pidfd_open", lambda pid, flags=0: 99, raising=False)
-    monkeypatch.setattr(turbo_freeze.os, "close", lambda fd: None)
-
     orig_open = turbo_freeze.os.open
+
+    def _fake_pidfd_open(pid: int, flags: int = 0) -> int:
+        del flags
+        fd = orig_open(os.devnull, os.O_RDONLY)
+        (fdinfo_dir / str(fd)).write_text(f"Pid:\t{pid}\n", encoding="utf-8")
+        return fd
+
+    monkeypatch.setattr(turbo_freeze, "_PROC_ROOT", fake_proc)
+    monkeypatch.setattr(turbo_freeze.os, "pidfd_open", _fake_pidfd_open, raising=False)
 
     def _faulting_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
         s = str(path)
@@ -3752,3 +3756,199 @@ def test_round69_duplicate_uuid_blocks_enrichment_and_proc_io_errors_preserve_re
         else:
             assert signals_sent == []
             assert res["resumed_processes"] == 0
+
+
+def test_round70_early_sigstop_rollback_failure_saves_uuid_free_recovery_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R70 f03eb2a8: if early SIGSTOP rollback fails to resume an already-stopped process,
+    persist a UUID-free recovery record so later thaw/reconciliation still sees the stopped PID."""
+    import errno as _errno
+    import signal as _signal
+
+    from simbox.turbo import pool as turbo_pool
+
+    paths = SimboxPaths(home=tmp_path / "home")
+    monkeypatch.setattr(
+        turbo_pool,
+        "_discover_device_pids",
+        lambda _name, **_kw: [(4242, 777), (4243, 888)],
+    )
+    fd_to_pid: dict[int, int] = {}
+
+    def _fake_open_pidfd(pid: int, _uid: int, _st: int, **_kw: Any) -> int:
+        fd = os.open(os.devnull, os.O_RDONLY)
+        fd_to_pid[fd] = pid
+        return fd
+
+    monkeypatch.setattr(turbo_pool, "_open_verified_pidfd", _fake_open_pidfd)
+
+    def _send_sig(fd: int, sig: int, *_a: Any) -> None:
+        pid = fd_to_pid[fd]
+        if pid == 4242 and sig == _signal.SIGSTOP:
+            return
+        if pid == 4243 and sig == _signal.SIGSTOP:
+            raise PermissionError(_errno.EPERM, "stop denied")
+        if pid == 4242 and sig == _signal.SIGCONT:
+            raise PermissionError(_errno.EPERM, "rollback cont denied")
+
+    monkeypatch.setattr(_signal, "pidfd_send_signal", _send_sig, raising=False)
+    client = NativeTurboClient(paths=paths, list_devices_fn=lambda: [])
+    monkeypatch.setattr(client, "ps", lambda *_a, **_kw: {})
+    with pytest.raises(IphoneBridgeError):
+        client.freeze_device("phone", exclusive_cgroup=False)
+    rec_path = paths.native_freeze_dir / "phone.json"
+    assert rec_path.exists()
+    saved = json.loads(rec_path.read_text(encoding="utf-8"))
+    assert saved.get("device_uuid") is None
+    assert saved["pids"] == [{"pid": 4242, "starttime": 777}]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "empty_status",
+        "malformed_stat",
+        "truncated_status",
+        "no_pid_fdinfo",
+        "pidfd_enoent",
+        "confirmed_reaped",
+        "confirmed_reused",
+    ],
+)
+def test_round70_procfs_inconclusive_reads_fail_closed_and_preserve_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """R70 F5: malformed, truncated, or disappearing procfs/fdinfo reads during pidfd thaw
+    fail closed without deleting the freeze record, while confirmed reaped/reused exits cleanly."""
+    import signal as _signal
+
+    from simbox.turbo import freeze as turbo_freeze
+    from simbox.turbo.freeze import FrozenDeviceRecord
+
+    paths = SimboxPaths(home=tmp_path / "home")
+    paths.native_freeze_dir.mkdir(parents=True, exist_ok=True)
+    state_file = paths.native_freeze_dir / "phone.json"
+    rec = FrozenDeviceRecord(
+        device="phone",
+        method="sigstop",
+        frozen_at="2026-12-14T00:00:00Z",
+        pids=((4242, 777),),
+        device_uuid="11111111-aaaa-4bbb-8ccc-111111111111",
+    )
+    state_file.write_text(json.dumps(rec.to_dict()), encoding="utf-8")
+
+    fake_proc = tmp_path / "proc"
+    pid_dir = fake_proc / "4242"
+    fdinfo_dir = fake_proc / "self" / "fdinfo"
+    pid_dir.mkdir(parents=True)
+    fdinfo_dir.mkdir(parents=True)
+    my_uid = os.getuid()
+    status_text = f"Uid:\t{my_uid}\t{my_uid}\t{my_uid}\t{my_uid}\n"
+    stat_start = 999 if case == "confirmed_reused" else 777
+    stat_text = f"4242 (sim) T 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 {stat_start} 0\n"
+    if case == "empty_status":
+        status_text = ""
+    elif case == "malformed_stat":
+        stat_text = "4242 (sim) T 1 2\n"
+    elif case == "truncated_status":
+        status_text = "x" * 70000
+    (pid_dir / "status").write_text(status_text, encoding="utf-8")
+    (pid_dir / "stat").write_text(stat_text, encoding="utf-8")
+
+    orig_open = turbo_freeze.os.open
+
+    def _fake_pidfd_open(pid: int, flags: int = 0) -> int:
+        del flags
+        fd = orig_open(os.devnull, os.O_RDONLY)
+        if case == "no_pid_fdinfo":
+            (fdinfo_dir / str(fd)).write_text("pos:\t0\n", encoding="utf-8")
+        elif case == "confirmed_reaped":
+            (fdinfo_dir / str(fd)).write_text("Pid:\t-1\n", encoding="utf-8")
+        elif case != "pidfd_enoent":
+            (fdinfo_dir / str(fd)).write_text(f"Pid:\t{pid}\n", encoding="utf-8")
+        return fd
+
+    monkeypatch.setattr(turbo_freeze, "_PROC_ROOT", fake_proc)
+    monkeypatch.setattr(turbo_freeze.os, "pidfd_open", _fake_pidfd_open, raising=False)
+    signals_sent: list[tuple[int, int]] = []
+    monkeypatch.setattr(
+        _signal,
+        "pidfd_send_signal",
+        lambda fd, sig, *_a: signals_sent.append((fd, int(sig))),
+        raising=False,
+    )
+
+    client = NativeTurboClient(paths=paths, list_devices_fn=lambda: [])
+    if case in {"confirmed_reaped", "confirmed_reused"}:
+        res = client.thaw_device("phone")
+        assert res["resumed_processes"] == 0
+        assert signals_sent == []
+    else:
+        with pytest.raises(IphoneBridgeError):
+            client.thaw_device("phone")
+        assert signals_sent == []
+        assert state_file.exists()
+
+
+@pytest.mark.parametrize("mode", ["match", "swap_before", "swap_during", "missing"])
+def test_round70_freeze_device_expected_uuid_enforces_target_before_signal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """R70 F1c: NativeTurboClient.freeze_device(..., expected_uuid=A) refuses swapped or missing
+    targets before sending SIGSTOP or mutating cgroup.freeze."""
+    import signal as _signal
+
+    from simbox.turbo import pool as turbo_pool
+
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+    paths = SimboxPaths(home=tmp_path / "home")
+    folder_a = tmp_path / "device-a64-a"
+    folder_a.mkdir()
+    (folder_a / "data").mkdir()
+    (folder_a / "sim.env").write_text(f"SIMULATOR_UDID={udid_a}\n", encoding="utf-8")
+    folder_b = tmp_path / "device-a64-b"
+    folder_b.mkdir()
+    (folder_b / "data").mkdir()
+    (folder_b / "sim.env").write_text(f"SIMULATOR_UDID={udid_b}\n", encoding="utf-8")
+    monkeypatch.setattr(turbo_pool, "_discover_device_pids", lambda _name, **_kw: [(4242, 777)])
+    monkeypatch.setattr(
+        turbo_pool,
+        "_open_verified_pidfd",
+        lambda _pid, _uid, _st, **_kw: os.open(os.devnull, os.O_RDONLY),
+    )
+    list_calls = [0]
+
+    def _list() -> list[Any]:
+        list_calls[0] += 1
+        if mode == "missing":
+            return []
+        if mode == "swap_before":
+            return [
+                {"name": "phone", "id": folder_b.name, "path": str(folder_b), "state": "Running"}
+            ]
+        if mode == "swap_during" and list_calls[0] >= 2:
+            return [
+                {"name": "phone", "id": folder_b.name, "path": str(folder_b), "state": "Running"}
+            ]
+        return [{"name": "phone", "id": folder_a.name, "path": str(folder_a), "state": "Running"}]
+
+    signals: list[tuple[int, int]] = []
+    monkeypatch.setattr(
+        _signal,
+        "pidfd_send_signal",
+        lambda fd, sig, *_a: signals.append((fd, int(sig))),
+        raising=False,
+    )
+    client = NativeTurboClient(paths=paths, list_devices_fn=_list)
+    monkeypatch.setattr(client, "ps", lambda *_a, **_kw: {})
+    if mode == "match":
+        rec = client.freeze_device("phone", expected_uuid=udid_a, exclusive_cgroup=False)
+        assert rec.device_uuid == udid_a
+        assert len(signals) == 1
+    else:
+        with pytest.raises(IphoneBridgeError):
+            client.freeze_device("phone", expected_uuid=udid_a, exclusive_cgroup=False)
+        assert signals == []
+        assert not (paths.native_freeze_dir / "phone.json").exists()
