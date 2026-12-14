@@ -222,8 +222,10 @@ def _is_android_transient_serial(value: str) -> bool:
     return _ANDROID_TRANSIENT_SERIAL_RE.match(value) is not None
 
 
-def _normalize_alias_key(alias: str) -> str:
-    if _is_uuid(alias) or _is_android_transient_serial(alias):
+def _normalize_alias_key(alias: str, *, backend: BackendKind | None = None) -> str:
+    if _is_uuid(alias):
+        return alias.lower()
+    if backend is BackendKind.ANDROID and _is_android_transient_serial(alias):
         return alias.lower()
     return alias
 
@@ -240,7 +242,9 @@ def _merge_aliases(
 ) -> tuple[str, ...]:
     merged: list[str] = []
     seen: set[str] = set()
-    primary_key = _normalize_alias_key(preserve_primary) if preserve_primary else None
+    primary_key = (
+        _normalize_alias_key(preserve_primary, backend=backend) if preserve_primary else None
+    )
     for group in groups:
         for item in group:
             if not isinstance(item, str):
@@ -254,7 +258,7 @@ def _merge_aliases(
                 or len(cleaned) > _MAX_ALIAS_LENGTH
             ):
                 continue
-            key = _normalize_alias_key(cleaned)
+            key = _normalize_alias_key(cleaned, backend=backend)
             if (
                 backend is BackendKind.ANDROID
                 and _is_android_transient_serial(cleaned)
@@ -276,7 +280,10 @@ def _merge_aliases(
         merged = [
             val
             for val in merged
-            if (primary_key is not None and _normalize_alias_key(val) == primary_key)
+            if (
+                primary_key is not None
+                and _normalize_alias_key(val, backend=backend) == primary_key
+            )
             or not _is_uuid(val)
             or _extract_uuid(val) == norm_pref
         ]
@@ -289,7 +296,7 @@ def _merge_aliases(
     # mutation with FabricError instead of silently discarding a UUID alias!
     priority_indices: set[int] = set()
     for idx, val in enumerate(merged):
-        key = _normalize_alias_key(val)
+        key = _normalize_alias_key(val, backend=backend)
         if (primary_key is not None and key == primary_key) or (
             backend is not BackendKind.ANDROID and _is_uuid(val)
         ):
@@ -306,7 +313,7 @@ def _merge_aliases(
         if has_pref_in_merged:
             narrowed: set[int] = set()
             for idx, val in enumerate(merged):
-                key = _normalize_alias_key(val)
+                key = _normalize_alias_key(val, backend=backend)
                 if (primary_key is not None and key == primary_key) or (
                     _extract_uuid(val) == norm_pref
                 ):
@@ -932,7 +939,7 @@ def _find_matching_slots(
             continue
         if backend is BackendKind.ANDROID and _is_android_transient_serial(alias):
             continue
-        target_keys.add(_normalize_alias_key(alias))
+        target_keys.add(_normalize_alias_key(alias, backend=backend))
     if not target_keys:
         return []
     exact_matches: list[WarmPoolSlot] = []
@@ -944,13 +951,13 @@ def _find_matching_slots(
         slot_uuid = slot.canonical_uuid()
         if target_uuid is not None and slot_uuid is not None and target_uuid != slot_uuid:
             continue
-        if _normalize_alias_key(slot.device_name) in target_keys:
+        if _normalize_alias_key(slot.device_name, backend=backend) in target_keys:
             exact_matches.append(slot)
             continue
         for stored_alias in slot.aliases:
             if backend is BackendKind.ANDROID and _is_android_transient_serial(stored_alias):
                 continue
-            if _normalize_alias_key(stored_alias) in target_keys:
+            if _normalize_alias_key(stored_alias, backend=backend) in target_keys:
                 alias_matches.append(slot)
                 break
     return [*exact_matches, *alias_matches]
@@ -1374,7 +1381,7 @@ def _extract_aliases_from_action_data(
         if raw_uuid is not None:
             collected.append(raw_uuid)
         for name in names:
-            if _normalize_alias_key(name) not in ambiguous_names:
+            if _normalize_alias_key(name, backend=backend) not in ambiguous_names:
                 collected.append(name)
 
     _collect_from_mapping(data)
@@ -1561,10 +1568,12 @@ def _probe_live_device(
         parsed_entries.append((entry, raw_uuid, norm_uuid, names))
         distinct_id = norm_uuid or f"__entry_{idx}"
         for name in names:
-            name_to_ids.setdefault(_normalize_alias_key(name), set()).add(distinct_id)
+            name_to_ids.setdefault(_normalize_alias_key(name, backend=backend), set()).add(
+                distinct_id
+            )
 
     ambiguous_names = frozenset(k for k, ids in name_to_ids.items() if len(ids) > 1)
-    search_keys = {_normalize_alias_key(t) for t in search_terms}
+    search_keys = {_normalize_alias_key(t, backend=backend) for t in search_terms}
 
     # CodeRabbit R3 #1, R10 #1, R23 #3 & R24 #2:
     # - When the caller explicitly requests a UUID (direct_uuid is not None, non-Android), ALWAYS
@@ -1598,19 +1607,19 @@ def _probe_live_device(
             if nuuid is not None and nuuid in search_keys:
                 matched.append(item)
                 continue
-            if any(_normalize_alias_key(n) in search_keys for n in names):
+            if any(_normalize_alias_key(n, backend=backend) in search_keys for n in names):
                 matched.append(item)
 
     # Detect whether caller addressed a mutable display name that now belongs to a DIFFERENT
     # UUID in live inventory (CodeRabbit R4 #2).
     name_reassigned_to_other_uuid = False
     if direct_uuid is None and search_uuids and backend is not BackendKind.ANDROID:
-        dev_key = _normalize_alias_key(device_name)
+        dev_key = _normalize_alias_key(device_name, backend=backend)
         for _entry, _ruuid, nuuid, names in parsed_entries:
             if (
                 nuuid is not None
                 and nuuid not in search_uuids
-                and any(_normalize_alias_key(n) == dev_key for n in names)
+                and any(_normalize_alias_key(n, backend=backend) == dev_key for n in names)
             ):
                 name_reassigned_to_other_uuid = True
                 break
@@ -1676,9 +1685,9 @@ def _probe_live_device(
         # display name still checks leases on the current bearer without contaminating state!
         reused_name_ids: list[str] = []
         if direct_uuid is None and search_uuids and backend is not BackendKind.ANDROID:
-            dev_key = _normalize_alias_key(device_name)
+            dev_key = _normalize_alias_key(device_name, backend=backend)
             for _entry, ruuid, _nuuid, names in parsed_entries:
-                if any(_normalize_alias_key(n) == dev_key for n in names):
+                if any(_normalize_alias_key(n, backend=backend) == dev_key for n in names):
                     if ruuid is not None:
                         reused_name_ids.append(ruuid)
                     reused_name_ids.extend(names)
@@ -1731,7 +1740,10 @@ def _probe_live_device(
         )
         effective_ambiguous_names = (
             ambiguous_names
-            | {_normalize_alias_key(device_name), *(_normalize_alias_key(n) for n in names)}
+            | {
+                _normalize_alias_key(device_name, backend=backend),
+                *(_normalize_alias_key(n, backend=backend) for n in names),
+            }
             if android_row_ambiguous
             else ambiguous_names
         )
@@ -1739,7 +1751,7 @@ def _probe_live_device(
         if raw_uuid is not None:
             safe_persistent.append(raw_uuid)
         for name in names:
-            if _normalize_alias_key(name) not in effective_ambiguous_names:
+            if _normalize_alias_key(name, backend=backend) not in effective_ambiguous_names:
                 safe_persistent.append(name)
         persistent_aliases = _merge_aliases(
             safe_persistent,
@@ -1860,12 +1872,20 @@ def _interpret_driver_outcome(
     return True, default_ok_detail, {}
 
 
-def _normalize_simlock_resource_key(resource: str) -> str:
+def _normalize_simlock_resource_key(
+    resource: str,
+    *,
+    backend: BackendKind | None = None,
+) -> str:
     if ":" in resource:
         prefix, suffix = resource.split(":", 1)
-        norm_prefix = prefix.lower() if prefix.lower() in _BACKEND_VALUES else prefix
-        return f"{norm_prefix}:{_normalize_alias_key(suffix)}"
-    return _normalize_alias_key(resource)
+        prefix_lower = prefix.lower()
+        if prefix_lower in _BACKEND_VALUES:
+            return (
+                f"{prefix_lower}:{_normalize_alias_key(suffix, backend=BackendKind(prefix_lower))}"
+            )
+        return f"{prefix}:{_normalize_alias_key(suffix, backend=backend)}"
+    return _normalize_alias_key(resource, backend=backend)
 
 
 def _list_active_simlock_leases(paths: SimboxPaths, *, now: datetime) -> tuple[SimlockLease, ...]:
@@ -1901,13 +1921,13 @@ def _find_active_simlock_leases(
             continue
         if backend is BackendKind.ANDROID and _is_android_transient_serial(alias):
             continue
-        norm = _normalize_alias_key(alias)
+        norm = _normalize_alias_key(alias, backend=backend)
         candidate_keys.add(norm)
         candidate_keys.add(f"{backend.value}:{norm}")
     for live_alias in extra_live_aliases:
         if not isinstance(live_alias, str) or not live_alias:
             continue
-        norm = _normalize_alias_key(live_alias)
+        norm = _normalize_alias_key(live_alias, backend=backend)
         candidate_keys.add(norm)
         candidate_keys.add(f"{backend.value}:{norm}")
     if not candidate_keys:
@@ -1917,7 +1937,7 @@ def _find_active_simlock_leases(
     )
     matched: list[SimlockLease] = []
     for lease in leases:
-        if _normalize_simlock_resource_key(lease.resource) in candidate_keys:
+        if _normalize_simlock_resource_key(lease.resource, backend=backend) in candidate_keys:
             matched.append(lease)
     return tuple(matched)
 
@@ -1935,7 +1955,7 @@ def _is_distinct_uuid_cool_guard(
         return False
     if not lease.owner.startswith(_COOL_GUARD_OWNER_PREFIX):
         return False
-    res_key = _normalize_simlock_resource_key(lease.resource)
+    res_key = _normalize_simlock_resource_key(lease.resource, backend=backend)
     if ":" in res_key:
         res_key = res_key.split(":", 1)[1]
     if res_key not in ambiguous_names:
@@ -1958,7 +1978,7 @@ def _cool_guard_slug_resources(
 ) -> tuple[str, ...]:
     """Return sorted deduplicated valid fabric slugs for built-in simlock cool guarding."""
     slugs: list[str] = []
-    seen_exact: set[str] = set()
+    seen_canonical: set[str] = set()
 
     def _add_slug(raw_alias: object, *, allow_android_serial: bool) -> None:
         if not isinstance(raw_alias, str) or not raw_alias:
@@ -1973,15 +1993,20 @@ def _cool_guard_slug_resources(
             clean = validate_fabric_slug(raw_alias, "resource")
         except FabricError:
             return
-        candidates = (
-            (clean, clean.lower())
-            if (_is_uuid(clean) or _is_android_transient_serial(clean)) and clean.lower() != clean
-            else (clean,)
-        )
-        for cand in candidates:
-            if cand not in seen_exact:
-                seen_exact.add(cand)
-                slugs.append(cand)
+        # CodeRabbit R27 #1: interop.py maps UUIDs (all backends) and emulator-<digits> serials
+        # to a single lowercase canonical lock file; emit the single canonical slug for UUIDs and
+        # Android serials and deduplicate by canonical simlock key so cooling never acquires,
+        # verifies, or releases the same atomic lock file twice under alternate spellings!
+        is_uuid = _is_uuid(clean)
+        is_serial = _is_android_transient_serial(clean)
+        simlock_key = clean.lower() if (is_uuid or is_serial) else clean
+        if simlock_key in seen_canonical:
+            return
+        seen_canonical.add(simlock_key)
+        if is_uuid or (backend is BackendKind.ANDROID and is_serial):
+            slugs.append(clean.lower())
+        else:
+            slugs.append(clean)
 
     for alias in aliases:
         _add_slug(alias, allow_android_serial=False)
@@ -3337,7 +3362,9 @@ def _evaluate_warm_or_acquire_locked(
         and sum(
             1
             for a in merged_guard
-            if _normalize_alias_key(a) == _normalize_alias_key(primary_key_name) or _is_uuid(a)
+            if _normalize_alias_key(a, backend=clean_backend)
+            == _normalize_alias_key(primary_key_name, backend=clean_backend)
+            or _is_uuid(a)
         )
         > _MAX_ALIASES_PER_SLOT
     )
@@ -4500,7 +4527,8 @@ def _warm_or_acquire_slot(
                     (
                         a
                         for a in final_persistent
-                        if _normalize_alias_key(a) != _normalize_alias_key(clean_name)
+                        if _normalize_alias_key(a, backend=clean_backend)
+                        != _normalize_alias_key(clean_name, backend=clean_backend)
                     ),
                     backend=clean_backend,
                     preserve_primary=target_device_name,
@@ -4717,12 +4745,14 @@ def _warm_or_acquire_slot(
             and post_android_serials
         ):
             merged_post_live_ephemeral = tuple(
-                dict.fromkeys(_normalize_alias_key(s) for s in post_android_serials)
+                dict.fromkeys(
+                    _normalize_alias_key(s, backend=clean_backend) for s in post_android_serials
+                )
             )
         else:
             merged_post_live_ephemeral = tuple(
                 dict.fromkeys(
-                    _normalize_alias_key(s)
+                    _normalize_alias_key(s, backend=clean_backend)
                     for s in (
                         *probe.live_ephemeral_aliases,
                         *post_live_ephemeral,
@@ -6335,7 +6365,8 @@ def _cool_pool_device_impl(
                         (
                             a
                             for a in final_persistent
-                            if _normalize_alias_key(a) != _normalize_alias_key(clean_name)
+                            if _normalize_alias_key(a, backend=clean_backend)
+                            != _normalize_alias_key(clean_name, backend=clean_backend)
                         ),
                         backend=clean_backend,
                         preserve_primary=target_device_name,
@@ -6377,7 +6408,8 @@ def _cool_pool_device_impl(
                     tuple(
                         a
                         for a in final_guard
-                        if _normalize_alias_key(a) != _normalize_alias_key(clean_name)
+                        if _normalize_alias_key(a, backend=clean_backend)
+                        != _normalize_alias_key(clean_name, backend=clean_backend)
                     )
                     if exclude_reassigned_name
                     else final_guard

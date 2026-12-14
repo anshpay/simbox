@@ -14882,3 +14882,312 @@ class TestWarmPoolRound26Regressions:
         assert res_ok.slot is not None
         assert res_ok.slot.lease_owner == "ci-a"
         assert res_ok.slot.identity_unresolved is False
+
+
+class TestWarmPoolRound27Regressions:
+    def test_android_cooling_guard_blocks_mixed_case_direct_simlock_and_respects_legacy_file(
+        self, tmp_path: Path
+    ) -> None:
+        """CodeRabbit R27 #1: Cooling guard & direct built-in simlock contend on one serial key."""
+        now_iso = utc_now_iso()
+        future_iso = (datetime.now(UTC) + timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
+
+        # 1. End-to-end Android cooling on emulator-5556 blocks concurrent EMULATOR-5556 and
+        # Emulator-5556 direct built-in simlock grants during in-flight stop, allows emulator-5558
+        # concurrently, stores only one canonical emulator-5556.json, and unblocks after cool!
+        paths = SimboxPaths(home=tmp_path / "simbox-r27-cool-serial-guard")
+        in_flight_checked = False
+
+        class _InFlightContentionAndroidDriver(_FakeDriver):
+            def __init__(self, target_paths: SimboxPaths) -> None:
+                super().__init__(
+                    BackendKind.ANDROID,
+                    provenance=HardwareProvenance.ANDROID_HOST,
+                    devices={
+                        "pixel9": {
+                            "name": "pixel9",
+                            "state": "running",
+                            "serial": "EMULATOR-5556",
+                        }
+                    },
+                )
+                self._target_paths = target_paths
+
+            def stop_device(
+                self,
+                device_name: str,
+                *,
+                dry_run: bool = False,
+                expected_serials: Collection[str] | None = None,
+            ) -> DriverActionResult:
+                nonlocal in_flight_checked
+                leases_dir = self._target_paths.home / "interop" / "leases"
+                # Cooling guard uses canonical emulator-5556.json (no duplicate uppercase file).
+                assert (leases_dir / "emulator-5556.json").is_file()
+                assert not (leases_dir / "EMULATOR-5556.json").exists()
+                with pytest.raises(FabricError, match="already leased"):
+                    acquire_simlock_lease(
+                        self._target_paths,
+                        "EMULATOR-5556",
+                        owner="foreign-ci",
+                        ttl_seconds=60,
+                        prefer_builtin=True,
+                    )
+                with pytest.raises(FabricError, match="already leased"):
+                    acquire_simlock_lease(
+                        self._target_paths,
+                        "Emulator-5556",
+                        owner="foreign-ci",
+                        ttl_seconds=60,
+                        prefer_builtin=True,
+                    )
+                # Distinct serial emulator-5558 remains completely independent during cooling!
+                other = acquire_simlock_lease(
+                    self._target_paths,
+                    "emulator-5558",
+                    owner="foreign-ci",
+                    ttl_seconds=60,
+                    prefer_builtin=True,
+                )
+                assert other.active is True
+                in_flight_checked = True
+                return super().stop_device(
+                    device_name,
+                    dry_run=dry_run,
+                    expected_serials=expected_serials,
+                )
+
+        drv = _InFlightContentionAndroidDriver(paths)
+        res_cool = cool_pool_device(
+            paths,
+            device_name="pixel9",
+            backend=BackendKind.ANDROID,
+            driver=drv,
+        )
+        assert in_flight_checked is True
+        assert res_cool.ok is True
+        assert res_cool.state == "cold"
+
+        # Once cooling completes and releases its guard, direct EMULATOR-5556 grant succeeds!
+        post_lease = acquire_simlock_lease(
+            paths,
+            "EMULATOR-5556",
+            owner="foreign-ci",
+            ttl_seconds=60,
+            prefer_builtin=True,
+        )
+        assert post_lease.active is True
+
+        # 2. Pre-existing legacy EMULATOR-5556.json on disk blocks Android cooling of emulator-5556!
+        paths_legacy = SimboxPaths(home=tmp_path / "simbox-r27-legacy-cool-block")
+        legacy_dir = paths_legacy.home / "interop" / "leases"
+        legacy_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        legacy_file = legacy_dir / "EMULATOR-5556.json"
+        legacy_file.write_text(
+            json.dumps(
+                {
+                    "lease_id": "lease-legacy-r27",
+                    "resource": "EMULATOR-5556",
+                    "owner": "foreign-ci",
+                    "acquired_at": now_iso,
+                    "expires_at": future_iso,
+                    "ttl_seconds": 600,
+                    "backend_mode": "builtin",
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.chmod(legacy_file, 0o600)
+
+        drv_legacy = _FakeDriver(
+            BackendKind.ANDROID,
+            provenance=HardwareProvenance.ANDROID_HOST,
+            devices={"pixel9": {"name": "pixel9", "state": "running", "serial": "emulator-5556"}},
+        )
+        res_legacy = cool_pool_device(
+            paths_legacy,
+            device_name="pixel9",
+            backend=BackendKind.ANDROID,
+            driver=drv_legacy,
+        )
+        assert res_legacy.ok is False
+        assert res_legacy.transition == "refused_simlock"
+        assert [c for c in drv_legacy.calls if c[0] == "stop_device"] == []
+
+    def test_non_android_emulator_named_slots_stay_case_sensitive_while_uuids_fold(
+        self, tmp_path: Path
+    ) -> None:
+        """CodeRabbit R27 #2: Only Android folds emulator-<digits>; non-Android names stay exact."""
+        now_iso = utc_now_iso()
+        paths = SimboxPaths(home=tmp_path / "simbox-r27-non-android-case")
+        warm_upper = WarmPoolSlot(
+            slot_id=canonical_slot_id(BackendKind.LINUX_KVM_VM, "EMULATOR-5556"),
+            device_name="EMULATOR-5556",
+            backend=BackendKind.LINUX_KVM_VM,
+            state="warm",
+            revision=2,
+            aliases=("EMULATOR-5556",),
+            updated_at=now_iso,
+        )
+        cold_lower = WarmPoolSlot(
+            slot_id=canonical_slot_id(BackendKind.LINUX_KVM_VM, "emulator-5556"),
+            device_name="emulator-5556",
+            backend=BackendKind.LINUX_KVM_VM,
+            state="cold",
+            revision=1,
+            aliases=("emulator-5556",),
+            updated_at=now_iso,
+        )
+        snap = WarmPoolSnapshot(slots=(warm_upper, cold_lower), updated_at=now_iso)
+        sf = warm_pool_state_path(paths)
+        sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        sf.write_text(json.dumps(snap.to_dict()), encoding="utf-8")
+        os.chmod(sf, 0o600)
+
+        # (a) Cached acquire without driver for "emulator-5556" on LINUX_KVM_VM MUST NOT lease
+        # the warm "EMULATOR-5556" slot!
+        res_no_drv = acquire_warm_slot(
+            paths,
+            device_name="emulator-5556",
+            backend=BackendKind.LINUX_KVM_VM,
+            owner="ci-a",
+            auto_warm=False,
+            registry=DriverRegistry(),
+        )
+        assert res_no_drv.ok is False
+        assert res_no_drv.transition == "not_warm"
+        assert res_no_drv.slot_id == canonical_slot_id(BackendKind.LINUX_KVM_VM, "emulator-5556")
+        upper_after = get_warm_pool_status(paths).get_slot(
+            BackendKind.LINUX_KVM_VM, "EMULATOR-5556"
+        )
+        assert upper_after is not None
+        assert upper_after.state == "warm"
+        assert upper_after.lease_owner is None
+
+        # (b) With live driver reporting EMULATOR-5556 running and emulator-5556 stopped,
+        # requesting "emulator-5556" still refuses with not_warm and leaves EMULATOR-5556 warm!
+        kvm_drv = _FakeDriver(
+            BackendKind.LINUX_KVM_VM,
+            provenance=HardwareProvenance.LINUX_KVM,
+            devices={
+                "EMULATOR-5556": {"name": "EMULATOR-5556", "state": "running"},
+                "emulator-5556": {"name": "emulator-5556", "state": "stopped"},
+            },
+        )
+        res_with_drv = acquire_warm_slot(
+            paths,
+            device_name="emulator-5556",
+            backend=BackendKind.LINUX_KVM_VM,
+            owner="ci-a",
+            auto_warm=False,
+            driver=kvm_drv,
+        )
+        assert res_with_drv.ok is False
+        assert res_with_drv.transition == "not_warm"
+        assert res_with_drv.slot_id == canonical_slot_id(BackendKind.LINUX_KVM_VM, "emulator-5556")
+
+        # (c) Exact request for "EMULATOR-5556" selects and leases the warm EMULATOR-5556 slot!
+        res_exact = acquire_warm_slot(
+            paths,
+            device_name="EMULATOR-5556",
+            backend=BackendKind.LINUX_KVM_VM,
+            owner="ci-a",
+            auto_warm=False,
+            driver=kvm_drv,
+        )
+        assert res_exact.ok is True
+        assert res_exact.transition == "acquired"
+        assert res_exact.slot_id == canonical_slot_id(BackendKind.LINUX_KVM_VM, "EMULATOR-5556")
+        assert res_exact.slot is not None
+        assert res_exact.slot.lease_owner == "ci-a"
+
+        # (d) Backend-qualified simlock on linux-kvm-vm:EMULATOR-5556 stays case-sensitive and
+        # does NOT block linux-kvm-vm:emulator-5556!
+        paths_qual = SimboxPaths(home=tmp_path / "simbox-r27-non-android-qual-simlock")
+        future_iso = (datetime.now(UTC) + timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
+        leases_dir = paths_qual.home / "interop" / "leases"
+        leases_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        qual_file = leases_dir / "kvm-upper.json"
+        qual_file.write_text(
+            json.dumps(
+                {
+                    "lease_id": "lease-kvm-upper",
+                    "resource": "linux-kvm-vm:EMULATOR-5556",
+                    "owner": "foreign-ci",
+                    "acquired_at": now_iso,
+                    "expires_at": future_iso,
+                    "ttl_seconds": 600,
+                    "backend_mode": "builtin",
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.chmod(qual_file, 0o600)
+        snap_q = WarmPoolSnapshot(
+            slots=(
+                WarmPoolSlot(
+                    slot_id=canonical_slot_id(BackendKind.LINUX_KVM_VM, "emulator-5556"),
+                    device_name="emulator-5556",
+                    backend=BackendKind.LINUX_KVM_VM,
+                    state="warm",
+                    revision=1,
+                    aliases=("emulator-5556",),
+                    updated_at=now_iso,
+                ),
+            ),
+            updated_at=now_iso,
+        )
+        sf_q = warm_pool_state_path(paths_qual)
+        sf_q.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        sf_q.write_text(json.dumps(snap_q.to_dict()), encoding="utf-8")
+        os.chmod(sf_q, 0o600)
+        res_q = acquire_warm_slot(
+            paths_qual,
+            device_name="emulator-5556",
+            backend=BackendKind.LINUX_KVM_VM,
+            owner="ci-a",
+            auto_warm=False,
+            registry=DriverRegistry(),
+        )
+        assert res_q.ok is True
+        assert res_q.transition == "acquired"
+
+        # (e) UUID matching remains case-insensitive on non-Android backends (e.g. MAC_NATIVE)!
+        uuid_lower = "cccccccc-2727-4727-8727-cccccccccccc"
+        uuid_upper = uuid_lower.upper()
+        paths_uuid = SimboxPaths(home=tmp_path / "simbox-r27-uuid-case-mac")
+        snap_u = WarmPoolSnapshot(
+            slots=(
+                WarmPoolSlot(
+                    slot_id=canonical_slot_id(BackendKind.MAC_NATIVE, uuid_lower),
+                    device_name=uuid_lower,
+                    backend=BackendKind.MAC_NATIVE,
+                    state="warm",
+                    revision=1,
+                    aliases=(uuid_lower, "sim-c"),
+                    updated_at=now_iso,
+                ),
+            ),
+            updated_at=now_iso,
+        )
+        sf_u = warm_pool_state_path(paths_uuid)
+        sf_u.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        sf_u.write_text(json.dumps(snap_u.to_dict()), encoding="utf-8")
+        os.chmod(sf_u, 0o600)
+        mac_drv = _FakeDriver(
+            BackendKind.MAC_NATIVE,
+            provenance=HardwareProvenance.APPLE_HARDWARE,
+            devices={uuid_lower: {"name": "sim-c", "udid": uuid_lower, "state": "Booted"}},
+        )
+        res_u = acquire_warm_slot(
+            paths_uuid,
+            device_name=uuid_upper,
+            backend=BackendKind.MAC_NATIVE,
+            owner="ci-a",
+            auto_warm=False,
+            driver=mac_drv,
+        )
+        assert res_u.ok is True
+        assert res_u.transition == "acquired"
+        assert res_u.slot is not None
+        assert res_u.slot.canonical_uuid() == uuid_lower

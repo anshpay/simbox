@@ -181,8 +181,10 @@ _YAML_KEY_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_.-]*)\s*:\s*(.*)$")
 _SWIFT_PKG_NAME_STRICT_RE = re.compile(r'name\s*:\s*"([^"\r\n]{1,128})"')
 _LEASE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{3,63}\Z")
 _UUID_RE = re.compile(
-    r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\Z"
+    r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\Z",
+    re.ASCII,
 )
+_ANDROID_TRANSIENT_SERIAL_RE = re.compile(r"^emulator-[0-9]+\Z", re.ASCII | re.IGNORECASE)
 _SIMLOCK_SUBCMD_LEASE_RE = re.compile(r"(?m)^[ \t]*(?:simlock[ \t]+)?lease(?=[ \t]|$)")
 _SIMLOCK_SUBCMD_RELEASE_RE = re.compile(r"(?m)^[ \t]*(?:simlock[ \t]+)?release(?=[ \t]|$)")
 _SIMLOCK_TEXT_LEASE_ID_RE = re.compile(
@@ -502,6 +504,92 @@ def _parse_iso_utc(raw: str) -> datetime | None:
     if dt.tzinfo is None:
         return None
     return dt.astimezone(UTC)
+
+
+def _is_case_insensitive_simlock_key(resource: str) -> bool:
+    """Return True for UUIDs and Android ``emulator-<digits>`` serials."""
+    return (
+        _UUID_RE.match(resource) is not None
+        or _ANDROID_TRANSIENT_SERIAL_RE.match(resource) is not None
+    )
+
+
+def _canonical_simlock_lease_key(resource: str) -> str:
+    """Return the canonical storage key for a slug simlock resource (CodeRabbit R27 #1).
+
+    UUIDs and Android ``emulator-<digits>`` serials fold to lowercase so alternate spellings
+    (e.g. ``emulator-5556`` vs ``EMULATOR-5556`` or mixed-case UUIDs) contend on the exact same
+    atomic lease file on case-sensitive filesystems. Ordinary slugs (``Pixel9`` vs ``pixel9``)
+    remain exact case-sensitive and distinct.
+    """
+    if _is_case_insensitive_simlock_key(resource):
+        return resource.lower()
+    return resource
+
+
+def _lstat_file_identity(path: Path) -> tuple[int, int] | None:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+def _same_lstat_file(path_a: Path, path_b: Path) -> bool:
+    id_a = _lstat_file_identity(path_a)
+    id_b = _lstat_file_identity(path_b)
+    return id_a is not None and id_b is not None and id_a == id_b
+
+
+def _find_matching_simlock_lease_files_locked(
+    leases_dir: Path,
+    resource: str,
+    now: datetime,
+) -> tuple[Path, list[tuple[Path, SimlockLease | None]]]:
+    """Find the canonical lease file and ALL matching lease records under ``_simlock_dir_lock``.
+
+    Uses an O(1) direct check for ordinary case-sensitive slugs and scans regular non-symlink
+    ``.json`` files in ``leases_dir`` for case-insensitive keys (UUIDs / Android serials) so
+    pre-existing alternate-spelling legacy files participate in contention, renewal, and release.
+    Deduplicates by ``(st_dev, st_ino)`` so case-insensitive filesystems (macOS APFS) never treat
+    two case-variant paths to the same inode as distinct files.
+    """
+    canonical_key = _canonical_simlock_lease_key(resource)
+    canonical_file = leases_dir / f"{canonical_key}.json"
+    if not _is_case_insensitive_simlock_key(resource):
+        if canonical_file.is_file() and not canonical_file.is_symlink():
+            return canonical_file, [(canonical_file, _read_lease_file(canonical_file, now))]
+        return canonical_file, []
+
+    matches: list[tuple[Path, SimlockLease | None]] = []
+    seen_paths: set[Path] = set()
+    seen_inodes: set[tuple[int, int]] = set()
+    if canonical_file.is_file() and not canonical_file.is_symlink():
+        seen_paths.add(canonical_file)
+        canon_id = _lstat_file_identity(canonical_file)
+        if canon_id is not None:
+            seen_inodes.add(canon_id)
+        matches.append((canonical_file, _read_lease_file(canonical_file, now)))
+    for entry in sorted(leases_dir.iterdir(), key=lambda p: p.name):
+        if entry in seen_paths or not entry.name.endswith(".json"):
+            continue
+        if not entry.is_file() or entry.is_symlink():
+            continue
+        entry_id = _lstat_file_identity(entry)
+        if entry_id is not None and entry_id in seen_inodes:
+            continue
+        stem = entry.name[:-5]
+        stem_matches = _canonical_simlock_lease_key(stem) == canonical_key
+        lease = _read_lease_file(entry, now)
+        resource_matches = (
+            lease is not None and _canonical_simlock_lease_key(lease.resource) == canonical_key
+        )
+        if stem_matches or resource_matches:
+            seen_paths.add(entry)
+            if entry_id is not None:
+                seen_inodes.add(entry_id)
+            matches.append((entry, lease))
+    return canonical_file, matches
 
 
 def _released_tombstone_path(leases_dir: Path, lease_id: str) -> Path:
@@ -1078,10 +1166,17 @@ def acquire_simlock_lease(
             coord_file: Path | None = None
             if is_slug:
                 coord_dir = _simlock_leases_dir(paths)
-                coord_file = coord_dir / f"{clean_resource}.json"
                 with _simlock_dir_lock(coord_dir, timeout_seconds=clean_timeout):
-                    existing = _read_lease_file(coord_file, datetime.now(UTC))
-                    if existing is not None and existing.active:
+                    coord_file, matches_pre = _find_matching_simlock_lease_files_locked(
+                        coord_dir, clean_resource, datetime.now(UTC)
+                    )
+                    active_pre = [
+                        lease
+                        for _match_path, lease in matches_pre
+                        if lease is not None and lease.active
+                    ]
+                    if active_pre:
+                        existing = active_pre[0]
                         raise FabricError(
                             f"Resource {clean_resource!r} is already leased via "
                             f"{existing.backend_mode} simlock by {existing.owner!r} "
@@ -1173,8 +1268,16 @@ def acquire_simlock_lease(
                 try:
                     with _simlock_dir_lock(coord_dir, timeout_seconds=clean_timeout):
                         commit_now = datetime.now(UTC)
-                        existing_after = _read_lease_file(coord_file, commit_now)
-                        if existing_after is not None and existing_after.active:
+                        coord_file, matches_after = _find_matching_simlock_lease_files_locked(
+                            coord_dir, clean_resource, commit_now
+                        )
+                        active_after = [
+                            lease
+                            for _match_path, lease in matches_after
+                            if lease is not None and lease.active
+                        ]
+                        if active_after:
+                            existing_after = active_after[0]
                             raise FabricError(
                                 f"Resource {clean_resource!r} was concurrently leased via "
                                 f"{existing_after.backend_mode} simlock by "
@@ -1191,6 +1294,17 @@ def acquire_simlock_lease(
                             missing_ok=True
                         )
                         atomic_write_json(coord_file, ext_lease.to_dict(), mode=0o600)
+                        removed_alt = False
+                        for alt_path, _alt_lease in matches_after:
+                            if alt_path != coord_file and not _same_lstat_file(
+                                alt_path, coord_file
+                            ):
+                                with contextlib.suppress(OSError):
+                                    alt_path.unlink(missing_ok=True)
+                                    removed_alt = True
+                        if removed_alt:
+                            with contextlib.suppress(OSError):
+                                fsync_dir(coord_dir)
                 except BaseException:
                     with contextlib.suppress(SimboxError, OSError):
                         run_argv(
@@ -1228,31 +1342,43 @@ def acquire_simlock_lease(
         )
 
     leases_dir = _simlock_leases_dir(paths)
-    lease_file = leases_dir / f"{clean_resource}.json"
     with _simlock_dir_lock(leases_dir, timeout_seconds=clean_timeout):
         now = datetime.now(UTC)
-        existing = _read_lease_file(lease_file, now)
-        if existing is not None and existing.active:
-            if existing.backend_mode != "builtin":
+        lease_file, matches = _find_matching_simlock_lease_files_locked(
+            leases_dir, clean_resource, now
+        )
+        active_matches = [
+            (match_path, active_lease)
+            for match_path, active_lease in matches
+            if active_lease is not None and active_lease.active
+        ]
+        # CodeRabbit R27 #1: Inspect ALL active matching records across canonical and legacy
+        # alternate-spelling files BEFORE granting; fail closed if ANY record conflicts!
+        for _match_path, active_lease in active_matches:
+            if active_lease.backend_mode != "builtin":
                 raise FabricError(
-                    f"Resource {clean_resource!r} is already leased via {existing.backend_mode} "
-                    f"simlock by {existing.owner!r} "
-                    f"(lease_id={existing.lease_id}, expires_at={existing.expires_at})",
+                    f"Resource {clean_resource!r} is already leased via "
+                    f"{active_lease.backend_mode} simlock by {active_lease.owner!r} "
+                    f"(lease_id={active_lease.lease_id}, expires_at={active_lease.expires_at})",
                     hint=(
-                        f"Wait until {existing.expires_at} or release it first with "
+                        f"Wait until {active_lease.expires_at} or release it first with "
                         f"'simbox interop simlock release {clean_resource} "
-                        f"--lease-id {existing.lease_id}'."
+                        f"--lease-id {active_lease.lease_id}'."
                     ),
                 )
-            if not (reentrant and existing.owner == clean_owner):
+            if not (reentrant and active_lease.owner == clean_owner):
                 raise FabricError(
-                    f"Resource {clean_resource!r} is already leased by {existing.owner!r} "
-                    f"(lease_id={existing.lease_id}, expires_at={existing.expires_at})",
+                    f"Resource {clean_resource!r} is already leased by {active_lease.owner!r} "
+                    f"(lease_id={active_lease.lease_id}, expires_at={active_lease.expires_at})",
                     hint=(
-                        f"Wait until {existing.expires_at} or run "
+                        f"Wait until {active_lease.expires_at} or run "
                         f"'simbox interop simlock release {clean_resource} --force'."
                     ),
                 )
+
+        if active_matches:
+            # Matches are ordered canonical-first so an active canonical lease_id is preferred.
+            existing = active_matches[0][1]
             lease_id = existing.lease_id
             if process_scoped is None and clean_owner_pid is None:
                 effective_process_scoped = existing.process_scoped
@@ -1298,6 +1424,18 @@ def acquire_simlock_lease(
             detail=detail,
         )
         atomic_write_json(lease_file, lease.to_dict(), mode=0o600)
+        # Unlink any alternate-spelling legacy files ONLY AFTER the canonical file is durable,
+        # checking (st_dev, st_ino) so case-insensitive filesystems (macOS APFS) never unlink
+        # the freshly written lease via an alternate-case path to the same directory entry!
+        removed_alt = False
+        for alt_path, _alt_lease in matches:
+            if alt_path != lease_file and not _same_lstat_file(alt_path, lease_file):
+                with contextlib.suppress(OSError):
+                    alt_path.unlink(missing_ok=True)
+                    removed_alt = True
+        if removed_alt:
+            with contextlib.suppress(OSError):
+                fsync_dir(leases_dir)
         return lease
 
 
@@ -1328,88 +1466,197 @@ def release_simlock_lease(
 
     local_mismatch: SimlockLease | None = None
     tracked_external_lease: SimlockLease | None = None
+    tracked_external_paths: list[Path] = []
     coord_leases_dir: Path | None = None
-    coord_lease_file: Path | None = None
     if is_slug:
         coord_leases_dir = _simlock_leases_dir(paths)
-        coord_lease_file = coord_leases_dir / f"{clean_resource}.json"
         with _simlock_dir_lock(coord_leases_dir, timeout_seconds=clean_timeout):
             now = datetime.now(UTC)
-            existing = _read_lease_file(coord_lease_file, now)
-            if existing is not None:
-                if existing.backend_mode == "external":
+            _canonical_file, matches = _find_matching_simlock_lease_files_locked(
+                coord_leases_dir, clean_resource, now
+            )
+            parsed_matches = [
+                (match_path, match_lease)
+                for match_path, match_lease in matches
+                if match_lease is not None
+            ]
+            stale_unparsed = [
+                match_path for match_path, match_lease in matches if match_lease is None
+            ]
+
+            if clean_lease_id is not None:
+                id_matches = [
+                    (match_path, match_lease)
+                    for match_path, match_lease in parsed_matches
+                    if match_lease.lease_id == clean_lease_id
+                ]
+                if not id_matches:
                     if prefer_builtin:
-                        if existing.active:
+                        for _match_path, match_lease in parsed_matches:
+                            if match_lease.backend_mode == "external" and match_lease.active:
+                                raise FabricError(
+                                    f"Resource {clean_resource!r} is held by an active external "
+                                    f"simlock lease {match_lease.lease_id!r}; cannot release with "
+                                    "--builtin",
+                                    hint=(
+                                        "Omit --builtin to release the external lease via the "
+                                        "external simlock CLI."
+                                    ),
+                                )
+                    if parsed_matches:
+                        active_first = next(
+                            (ml for _mp, ml in parsed_matches if ml.active),
+                            parsed_matches[0][1],
+                        )
+                        local_mismatch = active_first
+                else:
+                    # Enforce prefer_builtin external protection & owner check across ALL matched
+                    # records BEFORE unlinking any file!
+                    if prefer_builtin:
+                        for _match_path, match_lease in id_matches:
+                            if match_lease.backend_mode == "external" and match_lease.active:
+                                raise FabricError(
+                                    f"Resource {clean_resource!r} is held by an active external "
+                                    f"simlock lease {match_lease.lease_id!r}; cannot release with "
+                                    "--builtin",
+                                    hint=(
+                                        "Omit --builtin to release the external lease via the "
+                                        "external simlock CLI."
+                                    ),
+                                )
+                    for _match_path, match_lease in id_matches:
+                        if (
+                            not force
+                            and match_lease.active
+                            and clean_owner is not None
+                            and match_lease.owner != clean_owner
+                        ):
+                            raise FabricError(
+                                f"Lease owner mismatch for {clean_resource!r}: held by "
+                                f"{match_lease.owner!r}, not {clean_owner!r}",
+                                hint="Pass the matching --owner or use --force.",
+                            )
+                    ext_id_matches = [
+                        (mp, ml) for mp, ml in id_matches if ml.backend_mode == "external"
+                    ]
+                    if ext_id_matches and not prefer_builtin:
+                        tracked_external_lease = ext_id_matches[0][1]
+                        tracked_external_paths = [mp for mp, _ml in ext_id_matches]
+                    else:
+                        for match_path, _match_lease in id_matches:
+                            match_path.unlink(missing_ok=True)
+                        with contextlib.suppress(OSError):
+                            fsync_dir(coord_leases_dir)
+                        rep = id_matches[0][1]
+                        if rep.backend_mode == "external":
+                            return {
+                                "ok": True,
+                                "released": True,
+                                "resource": clean_resource,
+                                "lease_id": rep.lease_id,
+                                "owner": rep.owner,
+                                "backend_mode": "external",
+                                "detail": (
+                                    f"Cleaned up expired external simlock record "
+                                    f"{rep.lease_id} for {clean_resource}."
+                                ),
+                            }
+                        return {
+                            "ok": True,
+                            "released": True,
+                            "resource": clean_resource,
+                            "lease_id": rep.lease_id,
+                            "owner": rep.owner,
+                            "backend_mode": "builtin",
+                            "detail": (
+                                f"Released built-in simlock lease {rep.lease_id} "
+                                f"for {clean_resource}."
+                            ),
+                        }
+            elif parsed_matches:
+                # Enforce prefer_builtin external protection & owner check across ALL matching
+                # active files BEFORE unlinking anything!
+                if prefer_builtin:
+                    for _match_path, match_lease in parsed_matches:
+                        if match_lease.backend_mode == "external" and match_lease.active:
                             raise FabricError(
                                 f"Resource {clean_resource!r} is held by an active external "
-                                f"simlock lease {existing.lease_id!r}; cannot release with "
+                                f"simlock lease {match_lease.lease_id!r}; cannot release with "
                                 "--builtin",
                                 hint=(
                                     "Omit --builtin to release the external lease via the "
                                     "external simlock CLI."
                                 ),
                             )
-                        if clean_lease_id is not None and existing.lease_id != clean_lease_id:
-                            local_mismatch = existing
-                        else:
-                            coord_lease_file.unlink(missing_ok=True)
-                            return {
-                                "ok": True,
-                                "released": True,
-                                "resource": clean_resource,
-                                "lease_id": existing.lease_id,
-                                "owner": existing.owner,
-                                "backend_mode": "external",
-                                "detail": (
-                                    f"Cleaned up expired external simlock record "
-                                    f"{existing.lease_id} for {clean_resource}."
-                                ),
-                            }
-                    else:
-                        if clean_lease_id is None or existing.lease_id == clean_lease_id:
-                            if (
-                                not force
-                                and existing.active
-                                and clean_owner is not None
-                                and existing.owner != clean_owner
-                            ):
-                                raise FabricError(
-                                    f"Lease owner mismatch for {clean_resource!r}: held by "
-                                    f"{existing.owner!r}, not {clean_owner!r}",
-                                    hint="Pass the matching --owner or use --force.",
-                                )
-                            tracked_external_lease = existing
-                            if clean_lease_id is None:
-                                clean_lease_id = existing.lease_id
-                elif clean_lease_id is not None and existing.lease_id != clean_lease_id:
-                    local_mismatch = existing
-                else:
+                for _match_path, match_lease in parsed_matches:
                     if (
                         not force
-                        and existing.active
+                        and match_lease.active
                         and clean_owner is not None
-                        and existing.owner != clean_owner
+                        and match_lease.owner != clean_owner
                     ):
                         raise FabricError(
                             f"Lease owner mismatch for {clean_resource!r}: held by "
-                            f"{existing.owner!r}, not {clean_owner!r}",
+                            f"{match_lease.owner!r}, not {clean_owner!r}",
                             hint="Pass the matching --owner or use --force.",
                         )
-                    coord_lease_file.unlink(missing_ok=True)
+
+                ext_matches = [
+                    (mp, ml) for mp, ml in parsed_matches if ml.backend_mode == "external"
+                ]
+                active_ext = [(mp, ml) for mp, ml in ext_matches if ml.active]
+                active_builtin = [
+                    (mp, ml)
+                    for mp, ml in parsed_matches
+                    if ml.backend_mode == "builtin" and ml.active
+                ]
+                if not prefer_builtin and (active_ext or (ext_matches and not active_builtin)):
+                    chosen_ext = active_ext[0][1] if active_ext else ext_matches[0][1]
+                    tracked_external_lease = chosen_ext
+                    tracked_external_paths = [
+                        mp for mp, ml in ext_matches if ml.lease_id == chosen_ext.lease_id
+                    ]
+                    clean_lease_id = chosen_ext.lease_id
+                else:
+                    for match_path, _match_lease in parsed_matches:
+                        match_path.unlink(missing_ok=True)
+                    for stale_path in stale_unparsed:
+                        stale_path.unlink(missing_ok=True)
+                    with contextlib.suppress(OSError):
+                        fsync_dir(coord_leases_dir)
+                    rep = next(
+                        (ml for _mp, ml in parsed_matches if ml.active),
+                        parsed_matches[0][1],
+                    )
+                    if rep.backend_mode == "external":
+                        return {
+                            "ok": True,
+                            "released": True,
+                            "resource": clean_resource,
+                            "lease_id": rep.lease_id,
+                            "owner": rep.owner,
+                            "backend_mode": "external",
+                            "detail": (
+                                f"Cleaned up expired external simlock record "
+                                f"{rep.lease_id} for {clean_resource}."
+                            ),
+                        }
                     return {
                         "ok": True,
                         "released": True,
                         "resource": clean_resource,
-                        "lease_id": existing.lease_id,
-                        "owner": existing.owner,
+                        "lease_id": rep.lease_id,
+                        "owner": rep.owner,
                         "backend_mode": "builtin",
                         "detail": (
-                            f"Released built-in simlock lease {existing.lease_id} "
-                            f"for {clean_resource}."
+                            f"Released built-in simlock lease {rep.lease_id} for {clean_resource}."
                         ),
                     }
-            elif clean_lease_id is None:
-                coord_lease_file.unlink(missing_ok=True)
+            elif stale_unparsed:
+                for stale_path in stale_unparsed:
+                    stale_path.unlink(missing_ok=True)
+                with contextlib.suppress(OSError):
+                    fsync_dir(coord_leases_dir)
 
     fallback_note: str | None = None
     simlock_bin = None if prefer_builtin else shutil.which("simlock")
@@ -1436,13 +1683,20 @@ def release_simlock_lease(
             if (
                 tracked_external_lease is not None
                 and coord_leases_dir is not None
-                and coord_lease_file is not None
+                and tracked_external_paths
             ):
                 try:
                     with _simlock_dir_lock(coord_leases_dir, timeout_seconds=clean_timeout):
-                        cur = _read_lease_file(coord_lease_file, datetime.now(UTC))
-                        if cur is not None and cur.lease_id == tracked_external_lease.lease_id:
-                            coord_lease_file.unlink(missing_ok=True)
+                        cleanup_now = datetime.now(UTC)
+                        removed_ext = False
+                        for ext_path in tracked_external_paths:
+                            cur = _read_lease_file(ext_path, cleanup_now)
+                            if cur is not None and cur.lease_id == tracked_external_lease.lease_id:
+                                ext_path.unlink(missing_ok=True)
+                                removed_ext = True
+                        if removed_ext:
+                            with contextlib.suppress(OSError):
+                                fsync_dir(coord_leases_dir)
                 except (FabricError, OSError):
                     # External release already succeeded; record an ID-scoped tombstone (0o600)
                     # so subsequent locked reads immediately unblock this resource without

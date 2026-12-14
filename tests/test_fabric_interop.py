@@ -3058,3 +3058,261 @@ def test_simlock_grace_only_with_timeout_flag_lock_expiry_recheck_and_tombstone_
     assert _read_lease_file(lease_json, datetime.now(UTC)) is None
     assert not lease_json.exists()
     assert not tomb_path.exists()
+
+
+def test_simlock_canonical_case_insensitive_android_serial_and_uuid_keys(
+    tmp_path: Path,
+) -> None:
+    """CodeRabbit R27 #1: Android serials and UUIDs contend on one canonical lowercase key."""
+    now = datetime.now(UTC)
+    now_iso = now.isoformat().replace("+00:00", "Z")
+    future_iso = (now + timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
+
+    def _write_legacy_lease_file(
+        leases_dir: Path,
+        filename: str,
+        *,
+        lease_id: str,
+        resource: str,
+        owner: str,
+        backend_mode: str = "builtin",
+        expires_at: str = future_iso,
+    ) -> Path:
+        leases_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path = leases_dir / filename
+        path.write_text(
+            json.dumps(
+                {
+                    "lease_id": lease_id,
+                    "resource": resource,
+                    "owner": owner,
+                    "acquired_at": now_iso,
+                    "expires_at": expires_at,
+                    "ttl_seconds": 600,
+                    "backend_mode": backend_mode,
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.chmod(path, 0o600)
+        return path
+
+    # 1. Atomic contention between emulator-5556, EMULATOR-5556, and Emulator-5556.
+    paths = SimboxPaths(home=tmp_path / "canonical-serial")
+    leases_dir = paths.home / "interop" / "leases"
+    l1 = acquire_simlock_lease(
+        paths, "emulator-5556", owner="owner-a", ttl_seconds=60, prefer_builtin=True
+    )
+    assert (leases_dir / "emulator-5556.json").is_file()
+    assert not (leases_dir / "EMULATOR-5556.json").exists()
+
+    with pytest.raises(FabricError, match="already leased by 'owner-a'"):
+        acquire_simlock_lease(
+            paths, "EMULATOR-5556", owner="owner-b", ttl_seconds=60, prefer_builtin=True
+        )
+    with pytest.raises(FabricError, match="already leased by 'owner-a'"):
+        acquire_simlock_lease(
+            paths,
+            "Emulator-5556",
+            owner="owner-a",
+            ttl_seconds=60,
+            reentrant=False,
+            prefer_builtin=True,
+        )
+
+    l1_renewed = acquire_simlock_lease(
+        paths,
+        "EMULATOR-5556",
+        owner="owner-a",
+        ttl_seconds=120,
+        reentrant=True,
+        prefer_builtin=True,
+    )
+    assert l1_renewed.lease_id == l1.lease_id
+    assert l1_renewed.resource == "EMULATOR-5556"
+    assert sorted(p.name for p in leases_dir.glob("*.json")) == ["emulator-5556.json"]
+
+    with pytest.raises(FabricError, match="owner mismatch"):
+        release_simlock_lease(paths, "Emulator-5556", owner="owner-b", prefer_builtin=True)
+    assert (leases_dir / "emulator-5556.json").is_file()
+
+    rel = release_simlock_lease(paths, "Emulator-5556", owner="owner-a", prefer_builtin=True)
+    assert rel["released"] is True
+    assert rel["lease_id"] == l1.lease_id
+    assert not (leases_dir / "emulator-5556.json").exists()
+
+    l2 = acquire_simlock_lease(
+        paths, "EMULATOR-5556", owner="owner-b", ttl_seconds=60, prefer_builtin=True
+    )
+    assert l2.owner == "owner-b"
+    assert sorted(p.name for p in leases_dir.glob("*.json")) == ["emulator-5556.json"]
+
+    # 2. Pre-existing legacy alternate-case lease file (EMULATOR-5556.json) already on disk.
+    paths_legacy = SimboxPaths(home=tmp_path / "legacy-serial")
+    legacy_dir = paths_legacy.home / "interop" / "leases"
+    legacy_file = _write_legacy_lease_file(
+        legacy_dir,
+        "EMULATOR-5556.json",
+        lease_id="lease-legacy-upper",
+        resource="EMULATOR-5556",
+        owner="legacy-owner",
+    )
+    with pytest.raises(FabricError, match="already leased by 'legacy-owner'"):
+        acquire_simlock_lease(
+            paths_legacy, "emulator-5556", owner="other-owner", ttl_seconds=60, prefer_builtin=True
+        )
+    assert legacy_file.is_file()
+
+    migrated = acquire_simlock_lease(
+        paths_legacy,
+        "emulator-5556",
+        owner="legacy-owner",
+        ttl_seconds=120,
+        reentrant=True,
+        prefer_builtin=True,
+    )
+    assert migrated.lease_id == "lease-legacy-upper"
+    assert (legacy_dir / "emulator-5556.json").is_file()
+    assert not legacy_file.exists()
+
+    # Release directly against a seeded legacy alternate-case file.
+    paths_legacy_rel = SimboxPaths(home=tmp_path / "legacy-release")
+    legacy_rel_dir = paths_legacy_rel.home / "interop" / "leases"
+    legacy_rel_file = _write_legacy_lease_file(
+        legacy_rel_dir,
+        "EMULATOR-5556.json",
+        lease_id="lease-legacy-rel",
+        resource="EMULATOR-5556",
+        owner="legacy-owner",
+    )
+    rel_legacy = release_simlock_lease(
+        paths_legacy_rel, "emulator-5556", owner="legacy-owner", prefer_builtin=True
+    )
+    assert rel_legacy["released"] is True
+    assert rel_legacy["lease_id"] == "lease-legacy-rel"
+    assert not legacy_rel_file.exists()
+
+    # Fail closed if TWO legacy files exist and one belongs to a foreign owner.
+    paths_dual = SimboxPaths(home=tmp_path / "dual-legacy")
+    dual_dir = paths_dual.home / "interop" / "leases"
+    f_owner_a = _write_legacy_lease_file(
+        dual_dir,
+        "emulator-5556.json",
+        lease_id="lease-owner-a",
+        resource="emulator-5556",
+        owner="owner-a",
+    )
+    f_foreign_b = _write_legacy_lease_file(
+        dual_dir,
+        "EMULATOR-5556.json",
+        lease_id="lease-foreign-b",
+        resource="EMULATOR-5556",
+        owner="foreign-b",
+    )
+    with pytest.raises(FabricError, match="already leased by 'foreign-b'"):
+        acquire_simlock_lease(
+            paths_dual,
+            "emulator-5556",
+            owner="owner-a",
+            ttl_seconds=60,
+            reentrant=True,
+            prefer_builtin=True,
+        )
+    assert f_owner_a.is_file() and f_foreign_b.is_file()
+
+    with pytest.raises(FabricError, match="owner mismatch"):
+        release_simlock_lease(paths_dual, "emulator-5556", owner="owner-a", prefer_builtin=True)
+    assert f_owner_a.is_file() and f_foreign_b.is_file()
+
+    # Scoped release by exact lease_id removes ONLY the matching record!
+    rel_scoped = release_simlock_lease(
+        paths_dual,
+        "emulator-5556",
+        lease_id="lease-owner-a",
+        owner="owner-a",
+        prefer_builtin=True,
+    )
+    assert rel_scoped["released"] is True
+    assert rel_scoped["lease_id"] == "lease-owner-a"
+    assert not f_owner_a.exists()
+    assert f_foreign_b.is_file()
+
+    # 3. Distinct serials and ordinary case-sensitive slugs stay independent; UUIDs contend.
+    paths_iso = SimboxPaths(home=tmp_path / "independence")
+    iso_dir = paths_iso.home / "interop" / "leases"
+    s5556 = acquire_simlock_lease(
+        paths_iso, "emulator-5556", owner="owner-a", ttl_seconds=60, prefer_builtin=True
+    )
+    s5558 = acquire_simlock_lease(
+        paths_iso, "emulator-5558", owner="owner-b", ttl_seconds=60, prefer_builtin=True
+    )
+    assert s5556.lease_id != s5558.lease_id
+
+    cap_slug = acquire_simlock_lease(
+        paths_iso, "Pixel9", owner="owner-a", ttl_seconds=60, prefer_builtin=True
+    )
+    low_slug = acquire_simlock_lease(
+        paths_iso, "pixel9", owner="owner-b", ttl_seconds=60, prefer_builtin=True
+    )
+    assert cap_slug.lease_id != low_slug.lease_id
+    assert (iso_dir / "Pixel9.json").is_file()
+    assert (iso_dir / "pixel9.json").is_file()
+
+    upper_uuid = "AAAAAAAA-1111-4222-8333-AAAAAAAAAAAA"
+    lower_uuid = upper_uuid.lower()
+    u_lease = acquire_simlock_lease(
+        paths_iso, upper_uuid, owner="owner-a", ttl_seconds=60, prefer_builtin=True
+    )
+    assert (iso_dir / f"{lower_uuid}.json").is_file()
+    assert not (iso_dir / f"{upper_uuid}.json").exists()
+    with pytest.raises(FabricError, match="already leased by 'owner-a'"):
+        acquire_simlock_lease(
+            paths_iso, lower_uuid, owner="owner-b", ttl_seconds=60, prefer_builtin=True
+        )
+    u_renewed = acquire_simlock_lease(
+        paths_iso,
+        lower_uuid,
+        owner="owner-a",
+        ttl_seconds=120,
+        reentrant=True,
+        prefer_builtin=True,
+    )
+    assert u_renewed.lease_id == u_lease.lease_id
+    u_rel = release_simlock_lease(paths_iso, upper_uuid, owner="owner-a", prefer_builtin=True)
+    assert u_rel["released"] is True
+    assert not (iso_dir / f"{lower_uuid}.json").exists()
+
+    # 4. Same-inode deduplication & cleanup safety (simulates macOS case-insensitive APFS):
+    #    hardlinking EMULATOR-5556.json and emulator-5556.json to the same inode must deduplicate
+    #    during lookup and must NEVER unlink the freshly written canonical lease file!
+    from simbox.fabric import interop as interop_mod
+
+    paths_apfs = SimboxPaths(home=tmp_path / "apfs-same-inode")
+    apfs_dir = paths_apfs.home / "interop" / "leases"
+    canon_apfs = _write_legacy_lease_file(
+        apfs_dir,
+        "emulator-5556.json",
+        lease_id="lease-apfs-1",
+        resource="emulator-5556",
+        owner="owner-a",
+    )
+    upper_apfs = apfs_dir / "EMULATOR-5556.json"
+    os.link(canon_apfs, upper_apfs)
+    _cf, dedup_matches = interop_mod._find_matching_simlock_lease_files_locked(
+        apfs_dir, "emulator-5556", datetime.now(UTC)
+    )
+    assert len(dedup_matches) == 1
+    assert dedup_matches[0][0] == canon_apfs
+    assert interop_mod._same_lstat_file(canon_apfs, upper_apfs) is True
+    # Clean up hardlink so normal case-sensitive renew works cleanly too.
+    upper_apfs.unlink()
+    renewed_apfs = acquire_simlock_lease(
+        paths_apfs,
+        "EMULATOR-5556",
+        owner="owner-a",
+        ttl_seconds=120,
+        reentrant=True,
+        prefer_builtin=True,
+    )
+    assert renewed_apfs.lease_id == "lease-apfs-1"
+    assert canon_apfs.is_file()

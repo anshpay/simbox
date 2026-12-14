@@ -236,6 +236,10 @@ class _TartBootFailure(Exception):
     """Internal sentinel for Tart VM boot/readiness failure requiring rollback."""
 
 
+class _TartLockTimeoutError(FabricError):
+    """Internal sentinel raised when a per-VM advisory lock acquisition times out."""
+
+
 class _TartInconclusiveReleaseError(_TartBootFailure):
     """Raised when release ledger write failed AND readback could not confirm token retention."""
 
@@ -255,6 +259,7 @@ _VALID_HANDOFF_STAGES = frozenset(
 _VALID_RESERVATION_PRIOR_STATES = frozenset({"stopped", "suspended", "running", "unknown"})
 _MAX_HOME_SYNC_FILE_BYTES = 16 * 1024
 _MAX_PENDING_RELEASE_MARKER_BYTES = 16 * 1024
+_MAX_SUSPEND_PENDING_BYTES = 16 * 1024
 _PROCESS_PENDING_RELEASE_LOCK = threading.Lock()
 _PROCESS_PENDING_RELEASE_TOKENS: dict[tuple[str, str], None] = {}
 _PROCESS_PENDING_CLEANUP_LOCK = threading.Lock()
@@ -1975,14 +1980,14 @@ class MacTartVmDriver:
         ):
             yield
 
-    def _vm_rollback_fence_path(
+    def _vm_lock_stem(
         self,
         tart_home: Path | None,
         vm_name: str,
         *,
         store_fs_id: tuple[int, int] | None = None,
-    ) -> Path:
-        """Per-VM kernel ``flock`` fence file preventing adoption/boot during rollback."""
+    ) -> str:
+        """Stable ``<store_hash>-<vm_hash>`` stem shared by per-VM rollback and suspend locks."""
         resolved = self._resolved_tart_home() if tart_home is None else tart_home
         fs_id = store_fs_id if store_fs_id is not None else _stat_store_fs_identity(resolved)
         store_id = (
@@ -1992,7 +1997,296 @@ class MacTartVmDriver:
         )
         store_hash = hashlib.sha256(store_id.encode("utf-8")).hexdigest()[:24]
         vm_hash = hashlib.sha256(vm_name.encode("utf-8")).hexdigest()[:24]
-        return self.paths.home / "fabric" / f"tart-rollback-{store_hash}-{vm_hash}.lock"
+        return f"{store_hash}-{vm_hash}"
+
+    def _vm_rollback_fence_path(
+        self,
+        tart_home: Path | None,
+        vm_name: str,
+        *,
+        store_fs_id: tuple[int, int] | None = None,
+    ) -> Path:
+        """Per-VM kernel ``flock`` fence file preventing adoption/boot during rollback."""
+        stem = self._vm_lock_stem(tart_home, vm_name, store_fs_id=store_fs_id)
+        return self.paths.home / "fabric" / f"tart-rollback-{stem}.lock"
+
+    def _vm_suspend_lock_path(
+        self,
+        tart_home: Path | None,
+        vm_name: str,
+        *,
+        store_fs_id: tuple[int, int] | None = None,
+    ) -> Path:
+        """Per-VM kernel ``flock`` lock serializing ``suspend_device`` and rollback termination."""
+        stem = self._vm_lock_stem(tart_home, vm_name, store_fs_id=store_fs_id)
+        return self.paths.home / "fabric" / f"tart-suspend-{stem}.lock"
+
+    def _vm_suspend_pending_path(
+        self,
+        tart_home: Path | None,
+        vm_name: str,
+        *,
+        store_fs_id: tuple[int, int] | None = None,
+    ) -> Path:
+        """Crash-safe per-VM durable marker indicating an in-flight asynchronous suspend save."""
+        stem = self._vm_lock_stem(tart_home, vm_name, store_fs_id=store_fs_id)
+        return self.paths.home / "fabric" / f"tart-suspend-{stem}.json"
+
+    @contextlib.contextmanager
+    def _vm_suspend_lock(
+        self,
+        tart_home: Path | None,
+        vm_name: str,
+        *,
+        store_fs_id: tuple[int, int] | None = None,
+        timeout: float,
+    ) -> Iterator[bool]:
+        """Acquire cross-process ``fcntl.flock`` on per-VM ``tart-suspend-*.lock``.
+
+        Deadlock-free invariant: callers MUST NEVER acquire ``_sla_lock`` while holding this lock.
+        Yields ``waited`` (``True`` iff an initial ``LOCK_NB`` attempt contended and waited for
+        another holder). Raises ``_TartLockTimeoutError`` on timeout and ``FabricError`` on
+        non-regular, symlinked, or inaccessible lock files.
+        """
+        lock_path = self._vm_suspend_lock_path(tart_home, vm_name, store_fs_id=store_fs_id)
+        self._record_missing_home_ancestors()
+        _ensure_private_directory(lock_path.parent)
+        self._persist_pending_home_ancestors()
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        fd = -1
+        acquired = False
+        waited = False
+        try:
+            fd = os.open(lock_path, flags, 0o600)
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise FabricError(
+                    f"Refusing non-regular Tart suspend lock file {lock_path}",
+                    hint="Remove the unexpected non-regular lock file and retry.",
+                )
+            with contextlib.suppress(OSError):
+                os.fchmod(fd, 0o600)
+
+            wait_deadline = time.monotonic() + max(0.0, timeout)
+            backoff = 0.01
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    acquired = True
+                    break
+                except BlockingIOError:
+                    waited = True
+                    rem = wait_deadline - time.monotonic()
+                    if rem <= 0.0:
+                        raise _TartLockTimeoutError(
+                            f"Timed out after {timeout:g}s acquiring Tart suspend lock {lock_path}",
+                            hint="Wait for concurrent Tart suspend or rollback to complete.",
+                        ) from None
+                    time.sleep(min(backoff, rem))
+                    backoff = min(backoff * 2.0, 0.05)
+                except OSError as exc:
+                    if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                        waited = True
+                        rem = wait_deadline - time.monotonic()
+                        if rem <= 0.0:
+                            raise _TartLockTimeoutError(
+                                f"Timed out after {timeout:g}s acquiring Tart suspend lock "
+                                f"{lock_path}",
+                                hint="Wait for concurrent Tart suspend or rollback to complete.",
+                            ) from exc
+                        time.sleep(min(backoff, rem))
+                        backoff = min(backoff * 2.0, 0.05)
+                        continue
+                    raise FabricError(
+                        f"Failed to lock Tart suspend lock file {lock_path}: {exc}"
+                    ) from exc
+        except FabricError:
+            if fd >= 0:
+                if acquired:
+                    with contextlib.suppress(OSError):
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+            raise
+        except OSError as exc:
+            if fd >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+            raise FabricError(f"Failed to open Tart suspend lock file {lock_path}: {exc}") from exc
+        except BaseException:
+            if fd >= 0:
+                if acquired:
+                    with contextlib.suppress(OSError):
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+            raise
+
+        try:
+            yield waited
+        finally:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+    def _try_acquire_vm_suspend_lock_nb(
+        self,
+        tart_home: Path | None,
+        vm_name: str,
+        *,
+        store_fs_id: tuple[int, int] | None = None,
+    ) -> int | None:
+        """Acquire non-blocking ``LOCK_EX | LOCK_NB`` on per-VM ``tart-suspend-*.lock``.
+
+        Safe to call while holding ``_sla_lock`` because it NEVER blocks. Returns an
+        ``O_CLOEXEC`` file descriptor or ``None`` if contended; raises ``FabricError`` on
+        symlinked, non-regular, or inaccessible lock files.
+        """
+        lock_path = self._vm_suspend_lock_path(tart_home, vm_name, store_fs_id=store_fs_id)
+        _ensure_private_directory(lock_path.parent)
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        fd = -1
+        try:
+            fd = os.open(lock_path, flags, 0o600)
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise FabricError(
+                    f"Refusing non-regular Tart suspend lock file {lock_path}",
+                    hint="Remove the unexpected non-regular lock file and retry.",
+                )
+            with contextlib.suppress(OSError):
+                os.fchmod(fd, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                os.close(fd)
+                fd = -1
+                return None
+            except OSError as exc:
+                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    os.close(fd)
+                    fd = -1
+                    return None
+                raise FabricError(f"Failed to lock Tart suspend lock {lock_path}: {exc}") from exc
+            acquired_fd = fd
+            fd = -1
+            return acquired_fd
+        except FabricError:
+            raise
+        except OSError as exc:
+            raise FabricError(f"Failed to open Tart suspend lock {lock_path}: {exc}") from exc
+        finally:
+            if fd >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+
+    @staticmethod
+    def _release_vm_suspend_lock(fd: int | None) -> None:
+        """Unlock and close a held non-blocking suspend lock fd without unlinking its file."""
+        if fd is None or fd < 0:
+            return
+        try:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+    def _has_vm_suspend_pending(
+        self,
+        tart_home: Path | None,
+        vm_name: str,
+        *,
+        store_fs_id: tuple[int, int] | None = None,
+    ) -> bool | None:
+        """Return True if a regular suspend marker exists, False if absent, None on error."""
+        marker_path = self._vm_suspend_pending_path(tart_home, vm_name, store_fs_id=store_fs_id)
+        try:
+            st = os.lstat(marker_path)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return None
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            return None
+        return True
+
+    def _write_vm_suspend_pending(
+        self,
+        tart_home: Path | None,
+        vm_name: str,
+        *,
+        store_fs_id: tuple[int, int] | None = None,
+        state: Literal["invoking", "accepted"],
+    ) -> Path:
+        """Durably write per-VM pending-suspend marker via atomic temp+replace + strict dir sync."""
+        marker_path = self._vm_suspend_pending_path(tart_home, vm_name, store_fs_id=store_fs_id)
+        self._record_missing_home_ancestors()
+        _ensure_private_directory(marker_path.parent)
+        self._persist_pending_home_ancestors()
+        try:
+            st = os.lstat(marker_path)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise FabricError(
+                f"Failed to inspect Tart suspend marker {marker_path}: {exc}"
+            ) from exc
+        else:
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                raise FabricError(
+                    f"Refusing non-regular or symlinked Tart suspend marker {marker_path}",
+                    hint="Remove the unexpected suspend marker path and retry.",
+                )
+        resolved = self._resolved_tart_home() if tart_home is None else tart_home
+        payload = _serialize_bounded_json(
+            {
+                "schema_version": 1,
+                "vm_name": vm_name,
+                "tart_home": str(resolved),
+                "state": state,
+                "updated_at": time.time(),
+            },
+            max_bytes=_MAX_SUSPEND_PENDING_BYTES,
+            label=f"Tart suspend marker {marker_path}",
+        )
+        try:
+            atomic_write_bytes(marker_path, payload, mode=0o600)
+            _fsync_dir_strict(marker_path.parent)
+        except OSError as exc:
+            raise FabricError(
+                f"Failed to persist Tart suspend marker {marker_path}: {exc}"
+            ) from exc
+        return marker_path
+
+    def _clear_vm_suspend_pending(
+        self,
+        tart_home: Path | None,
+        vm_name: str,
+        *,
+        store_fs_id: tuple[int, int] | None = None,
+    ) -> None:
+        """Remove a per-VM pending-suspend marker without following symlinks."""
+        marker_path = self._vm_suspend_pending_path(tart_home, vm_name, store_fs_id=store_fs_id)
+        try:
+            st = os.lstat(marker_path)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            raise FabricError(
+                f"Failed to inspect Tart suspend marker {marker_path}: {exc}"
+            ) from exc
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise FabricError(
+                f"Refusing non-regular or symlinked Tart suspend marker {marker_path}",
+                hint="Remove the unexpected suspend marker path and retry.",
+            )
+        try:
+            marker_path.unlink(missing_ok=True)
+            _fsync_dir_strict(marker_path.parent)
+        except OSError as exc:
+            raise FabricError(f"Failed to clear Tart suspend marker {marker_path}: {exc}") from exc
 
     def _try_acquire_vm_rollback_fence(
         self,
@@ -4913,81 +5207,122 @@ class MacTartVmDriver:
         replacement now owns the VM), retires ONLY our old token without signaling the replacement.
         """
         _ = prior_state  # Deferred rollback never calls name-based `tart stop` regardless of state.
+        suspend_fd: int | None = None
         try:
-            self._verify_admitted_store_available(tart_home, store_fs_id)
-        except _TartBootFailure:
-            if proc is not None:
-                return self._terminate_spawned_proc(proc, deadline=deadline)
-            if child_pid is None:
+            suspend_fd = self._try_acquire_vm_suspend_lock_nb(
+                tart_home,
+                vm_name,
+                store_fs_id=store_fs_id,
+            )
+        except FabricError:
+            return False
+        if suspend_fd is None:
+            return False
+
+        try:
+            try:
+                self._verify_admitted_store_available(tart_home, store_fs_id)
+            except _TartBootFailure:
+                if (
+                    self._has_vm_suspend_pending(tart_home, vm_name, store_fs_id=store_fs_id)
+                    is not False
+                ):
+                    return False
+                if proc is not None:
+                    return self._terminate_spawned_proc(proc, deadline=deadline)
+                if child_pid is None:
+                    return False
+                return self._terminate_verified_child_pid(
+                    child_pid=child_pid,
+                    child_fingerprint=child_fingerprint,
+                    vm_name=vm_name,
+                    deadline=deadline,
+                    max_step_timeout=max_step_timeout,
+                )
+
+            if not tart_bin:
                 return False
-            return self._terminate_verified_child_pid(
-                child_pid=child_pid,
-                child_fingerprint=child_fingerprint,
-                vm_name=vm_name,
-                deadline=deadline,
-                max_step_timeout=max_step_timeout,
-            )
 
-        if not tart_bin:
-            return False
+            pre_timeout = self._remaining_step_timeout(deadline, max_step_timeout)
+            if pre_timeout is None:
+                return False
+            try:
+                pre_vms = self._list_local_vms(tart_bin, timeout=pre_timeout, tart_home=tart_home)
+            except (FabricError, OSError):
+                return False
+            live_vm = next((entry for entry in pre_vms if entry["name"] == vm_name), None)
 
-        pre_timeout = self._remaining_step_timeout(deadline, max_step_timeout)
-        if pre_timeout is None:
-            return False
-        try:
-            pre_vms = self._list_local_vms(tart_bin, timeout=pre_timeout, tart_home=tart_home)
-        except (FabricError, OSError):
-            return False
-        live_vm = next((entry for entry in pre_vms if entry["name"] == vm_name), None)
+            # If VM is absent or already not running (stopped or suspended): clear any stale
+            # pending-suspend marker cleanly, then reap/verify owned child only (never `tart stop`).
+            if live_vm is None or live_vm["running"] is False:
+                with contextlib.suppress(FabricError, OSError):
+                    self._clear_vm_suspend_pending(tart_home, vm_name, store_fs_id=store_fs_id)
+                if proc is not None:
+                    if (
+                        live_vm is not None
+                        and str(live_vm.get("state", "")).lower() == "suspended"
+                        and proc.poll() is None
+                        and self._wait_for_clean_proc_exit(
+                            proc,
+                            deadline=deadline,
+                            max_wait=0.25,
+                        )
+                    ):
+                        return True
+                    return self._terminate_spawned_proc(proc, deadline=deadline)
+                return self._terminate_verified_child_pid(
+                    child_pid=child_pid,
+                    child_fingerprint=child_fingerprint,
+                    vm_name=vm_name,
+                    deadline=deadline,
+                    max_step_timeout=max_step_timeout,
+                )
 
-        # If VM is absent or already not running (stopped or suspended): reap/verify owned child
-        # only and never call `tart stop`.
-        if live_vm is None or live_vm["running"] is False:
+            # VM is still running: refuse to signal while a pending-suspend save is in flight
+            # (or if the marker cannot be inspected cleanly -> fail closed, keep retry record).
+            if (
+                self._has_vm_suspend_pending(tart_home, vm_name, store_fs_id=store_fs_id)
+                is not False
+            ):
+                return False
+
+            # VM is currently running and no suspend is in flight: terminate ONLY our owned child
+            # handle or fingerprint-verified child PID (never name-based `tart stop`!). If our
+            # failed child was ALREADY positively confirmed gone BEFORE any signal AND past startup
+            # expiry, an external replacement now owns the VM -> retire ONLY our old token!
             if proc is not None:
-                return self._terminate_spawned_proc(proc, deadline=deadline)
-            return self._terminate_verified_child_pid(
-                child_pid=child_pid,
-                child_fingerprint=child_fingerprint,
-                vm_name=vm_name,
-                deadline=deadline,
-                max_step_timeout=max_step_timeout,
-            )
-
-        # VM is currently running: terminate ONLY our owned child handle or fingerprint-verified
-        # child PID (never name-based `tart stop`!). If our failed child was ALREADY positively
-        # confirmed gone BEFORE any signal AND past startup expiry, an external replacement now
-        # owns the VM -> retire ONLY our old token without signaling the replacement!
-        if proc is not None:
-            if proc.poll() is not None:
-                if past_startup_expiry:
-                    return True
-                proc_reaped = True
+                if proc.poll() is not None:
+                    if past_startup_expiry:
+                        return True
+                    proc_reaped = True
+                else:
+                    proc_reaped = self._terminate_spawned_proc(proc, deadline=deadline)
             else:
-                proc_reaped = self._terminate_spawned_proc(proc, deadline=deadline)
-        else:
-            if child_pid is None:
+                if child_pid is None:
+                    return False
+                child_status = self._terminate_verified_child_pid_checked(
+                    child_pid=child_pid,
+                    child_fingerprint=child_fingerprint,
+                    vm_name=vm_name,
+                    deadline=deadline,
+                    max_step_timeout=max_step_timeout,
+                )
+                if child_status == "already_gone" and past_startup_expiry:
+                    return True
+                proc_reaped = child_status in ("already_gone", "terminated")
+            if not proc_reaped:
                 return False
-            child_status = self._terminate_verified_child_pid_checked(
-                child_pid=child_pid,
-                child_fingerprint=child_fingerprint,
-                vm_name=vm_name,
-                deadline=deadline,
-                max_step_timeout=max_step_timeout,
-            )
-            if child_status == "already_gone" and past_startup_expiry:
-                return True
-            proc_reaped = child_status in ("already_gone", "terminated")
-        if not proc_reaped:
-            return False
-        confirm_timeout = self._remaining_step_timeout(deadline, max_step_timeout)
-        if confirm_timeout is None:
-            return False
-        try:
-            vms = self._list_local_vms(tart_bin, timeout=confirm_timeout, tart_home=tart_home)
-            vm = next((entry for entry in vms if entry["name"] == vm_name), None)
-            return vm is None or vm["running"] is False
-        except (FabricError, OSError):
-            return False
+            confirm_timeout = self._remaining_step_timeout(deadline, max_step_timeout)
+            if confirm_timeout is None:
+                return False
+            try:
+                vms = self._list_local_vms(tart_bin, timeout=confirm_timeout, tart_home=tart_home)
+                vm = next((entry for entry in vms if entry["name"] == vm_name), None)
+                return vm is None or vm["running"] is False
+            except (FabricError, OSError):
+                return False
+        finally:
+            self._release_vm_suspend_lock(suspend_fd)
 
     def _recover_pending_failed_cleanups(
         self,
@@ -5677,6 +6012,292 @@ class MacTartVmDriver:
                 proc.wait(timeout=kill_wait)
         return proc.poll() is not None
 
+    def _wait_for_clean_proc_exit(
+        self,
+        proc: subprocess.Popen[bytes] | None,
+        *,
+        deadline: float | None,
+        max_wait: float = 2.0,
+    ) -> bool:
+        """Wait for ``proc`` to exit cleanly without sending ``SIGTERM`` or ``SIGKILL``."""
+        if proc is None or proc.poll() is not None:
+            return True
+        wait_timeout = self._remaining_step_timeout(deadline, max_wait)
+        if wait_timeout is None:
+            return proc.poll() is not None
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+            proc.wait(timeout=wait_timeout)
+        return proc.poll() is not None
+
+    def _wait_for_pending_suspend_save(
+        self,
+        *,
+        tart_bin: str,
+        vm_name: str,
+        tart_home: Path,
+        store_fs_id: tuple[int, int] | None,
+        proc: subprocess.Popen[bytes] | None,
+        deadline: float,
+        max_step_timeout: float,
+    ) -> bool:
+        """Poll until an in-flight suspend save confirms ``Running: false`` without signaling.
+
+        Caller MUST hold ``tart-suspend.lock``. Leaves ``suspend_pending`` on disk if ``deadline``
+        expires while the VM is still running; clears ``suspend_pending`` and waits cleanly for
+        ``proc`` once ``Running: false`` is observed.
+        """
+        while True:
+            step_timeout = self._remaining_step_timeout(deadline, max_step_timeout)
+            if step_timeout is None:
+                return False
+            try:
+                vms = self._list_local_vms(
+                    tart_bin,
+                    timeout=step_timeout,
+                    tart_home=tart_home,
+                )
+            except (FabricError, OSError):
+                return False
+            vm = next((entry for entry in vms if entry["name"] == vm_name), None)
+            if vm is None or vm["running"] is False:
+                with contextlib.suppress(FabricError, OSError):
+                    self._clear_vm_suspend_pending(tart_home, vm_name, store_fs_id=store_fs_id)
+                return self._wait_for_clean_proc_exit(proc, deadline=deadline)
+            rem_after = deadline - time.monotonic()
+            if rem_after <= 0.0:
+                return False
+            time.sleep(min(self._poll_interval, rem_after))
+
+    def _terminate_unowned_proc_under_suspend_guard(
+        self,
+        *,
+        tart_bin: str,
+        vm_name: str,
+        proc: subprocess.Popen[bytes],
+        tart_home: Path,
+        store_fs_id: tuple[int, int] | None,
+        cleanup_deadline: float,
+        cleanup_timeout: float,
+        check_live_if_waited: bool,
+    ) -> bool:
+        """Terminate an unowned/store-swapped child only when no suspend save is active."""
+        if proc.poll() is not None:
+            return True
+        rem_lock = cleanup_deadline - time.monotonic()
+        if rem_lock <= 0.0:
+            return False
+        try:
+            with self._vm_suspend_lock(
+                tart_home,
+                vm_name,
+                store_fs_id=store_fs_id,
+                timeout=rem_lock,
+            ) as waited:
+                if (
+                    self._has_vm_suspend_pending(
+                        tart_home,
+                        vm_name,
+                        store_fs_id=store_fs_id,
+                    )
+                    is not False
+                ):
+                    return False
+                if waited and check_live_if_waited and proc.poll() is None:
+                    pre_timeout = self._remaining_step_timeout(cleanup_deadline, cleanup_timeout)
+                    if pre_timeout is None:
+                        return False
+                    try:
+                        pre_vms = self._list_local_vms(
+                            tart_bin,
+                            timeout=pre_timeout,
+                            tart_home=tart_home,
+                        )
+                    except (FabricError, OSError):
+                        return False
+                    pre_vm = next((entry for entry in pre_vms if entry["name"] == vm_name), None)
+                    if pre_vm is None or pre_vm["running"] is False:
+                        return self._wait_for_clean_proc_exit(proc, deadline=cleanup_deadline)
+                return self._terminate_spawned_proc(proc, deadline=cleanup_deadline)
+        except (FabricError, OSError):
+            return False
+
+    def _cleanup_owned_boot_under_suspend_lock(
+        self,
+        *,
+        tart_bin: str,
+        vm_name: str,
+        proc: subprocess.Popen[bytes] | None,
+        tart_home: Path,
+        store_fs_id: tuple[int, int] | None,
+        cleanup_deadline: float,
+        cleanup_timeout: float,
+    ) -> bool:
+        """Terminate owned boot child and confirm ``Running: false`` under ``tart-suspend.lock``.
+
+        Never sends ``SIGTERM``/``SIGKILL`` while a concurrent ``suspend_device()`` holds
+        ``tart-suspend.lock`` or while a durable ``suspend_pending`` marker exists (or cannot
+        be inspected). In the normal uncontended case (``waited is False`` and
+        ``suspend_pending is False``), adds zero extra ``tart list`` calls.
+        """
+        rem_lock = cleanup_deadline - time.monotonic()
+        if rem_lock <= 0.0:
+            return False
+        try:
+            with self._vm_suspend_lock(
+                tart_home,
+                vm_name,
+                store_fs_id=store_fs_id,
+                timeout=rem_lock,
+            ) as waited:
+                suspend_pending = self._has_vm_suspend_pending(
+                    tart_home,
+                    vm_name,
+                    store_fs_id=store_fs_id,
+                )
+                if suspend_pending is None:
+                    return False
+                if suspend_pending is True:
+                    return self._wait_for_pending_suspend_save(
+                        tart_bin=tart_bin,
+                        vm_name=vm_name,
+                        tart_home=tart_home,
+                        store_fs_id=store_fs_id,
+                        proc=proc,
+                        deadline=cleanup_deadline,
+                        max_step_timeout=cleanup_timeout,
+                    )
+                if waited and proc is not None and proc.poll() is None:
+                    pre_timeout = self._remaining_step_timeout(cleanup_deadline, cleanup_timeout)
+                    if pre_timeout is None:
+                        return False
+                    try:
+                        pre_vms = self._list_local_vms(
+                            tart_bin,
+                            timeout=pre_timeout,
+                            tart_home=tart_home,
+                        )
+                    except (FabricError, OSError):
+                        return False
+                    pre_vm = next((entry for entry in pre_vms if entry["name"] == vm_name), None)
+                    if pre_vm is None or pre_vm["running"] is False:
+                        return self._wait_for_clean_proc_exit(proc, deadline=cleanup_deadline)
+
+                proc_reaped = (
+                    True
+                    if proc is None
+                    else self._terminate_spawned_proc(proc, deadline=cleanup_deadline)
+                )
+                confirm_timeout = self._remaining_step_timeout(cleanup_deadline, cleanup_timeout)
+                if confirm_timeout is None:
+                    return False
+                try:
+                    vms = self._list_local_vms(
+                        tart_bin,
+                        timeout=confirm_timeout,
+                        tart_home=tart_home,
+                    )
+                    vm = next((entry for entry in vms if entry["name"] == vm_name), None)
+                    confirmed_not_running = vm is None or vm["running"] is False
+                except (FabricError, OSError):
+                    confirmed_not_running = False
+                return proc_reaped and confirmed_not_running
+        except (FabricError, OSError):
+            return False
+
+    def _check_and_clear_pending_suspend_before_spawn(
+        self,
+        *,
+        tart_bin: str,
+        vm_name: str,
+        tart_home: Path,
+        store_fs_id: tuple[int, int] | None,
+        deadline: float,
+    ) -> None:
+        """Clear a stale ``suspend_pending`` marker before spawning, or fail closed if active."""
+        marker_path = self._vm_suspend_pending_path(tart_home, vm_name, store_fs_id=store_fs_id)
+        if _lstat_presence(marker_path) is False:
+            return
+        rem_lock = deadline - time.monotonic()
+        if rem_lock <= 0.0:
+            raise _TartBootFailure(
+                f"Timed out waiting to clear pending suspend state for Tart VM {vm_name!r}"
+            )
+        try:
+            with self._vm_suspend_lock(
+                tart_home,
+                vm_name,
+                store_fs_id=store_fs_id,
+                timeout=rem_lock,
+            ):
+                self._verify_admitted_store_available(tart_home, store_fs_id)
+                pending = self._has_vm_suspend_pending(
+                    tart_home,
+                    vm_name,
+                    store_fs_id=store_fs_id,
+                )
+                if pending is None:
+                    raise _TartBootFailure(
+                        f"Refusing to boot Tart VM {vm_name!r}: suspend marker {marker_path} "
+                        "is unreadable or not a regular file"
+                    )
+                rem_list = self._remaining_step_timeout(deadline, self._tart_timeout)
+                if rem_list is None:
+                    raise _TartBootFailure(
+                        f"Timed out verifying VM state before booting Tart VM {vm_name!r}"
+                    )
+                vms = self._list_local_vms(tart_bin, timeout=rem_list, tart_home=tart_home)
+                vm = next((entry for entry in vms if entry["name"] == vm_name), None)
+                if vm is not None and vm["running"] is True:
+                    raise _TartBootFailure(
+                        f"Cannot boot Tart VM {vm_name!r} while a suspend save is still running"
+                    )
+                if pending is True:
+                    self._clear_vm_suspend_pending(tart_home, vm_name, store_fs_id=store_fs_id)
+        except _TartBootFailure:
+            raise
+        except (FabricError, OSError) as exc:
+            raise _TartBootFailure(
+                f"Failed to reconcile pending suspend state before booting Tart VM {vm_name!r}: "
+                f"{exc}"
+            ) from exc
+
+    def _clear_stale_suspend_pending_after_not_running(
+        self,
+        *,
+        tart_bin: str,
+        vm_name: str,
+        tart_home: Path,
+        store_fs_id: tuple[int, int] | None,
+        timeout: float,
+    ) -> None:
+        """Best-effort clear a stale suspend marker after confirming ``Running: false``."""
+        marker_path = self._vm_suspend_pending_path(tart_home, vm_name, store_fs_id=store_fs_id)
+        if _lstat_presence(marker_path) is False:
+            return
+        deadline = time.monotonic() + max(0.0, timeout)
+        with contextlib.suppress(FabricError, OSError):
+            rem_lock = deadline - time.monotonic()
+            if rem_lock <= 0.0:
+                return
+            with self._vm_suspend_lock(
+                tart_home,
+                vm_name,
+                store_fs_id=store_fs_id,
+                timeout=rem_lock,
+            ):
+                if (
+                    self._has_vm_suspend_pending(tart_home, vm_name, store_fs_id=store_fs_id)
+                    is not True
+                ):
+                    return
+                rem_list = self._remaining_step_timeout(deadline, self._tart_timeout)
+                if rem_list is None:
+                    return
+                vms = self._list_local_vms(tart_bin, timeout=rem_list, tart_home=tart_home)
+                vm = next((entry for entry in vms if entry["name"] == vm_name), None)
+                if vm is None or vm["running"] is False:
+                    self._clear_vm_suspend_pending(tart_home, vm_name, store_fs_id=store_fs_id)
+
     def _cleanup_failed_boot(
         self,
         tart_bin: str,
@@ -5725,6 +6346,7 @@ class MacTartVmDriver:
           saved session remains intact.
         """
         cleanup_timeout = min(self._tart_timeout, _DEFAULT_STOP_CONFIRM_TIMEOUT)
+        cleanup_deadline = time.monotonic() + cleanup_timeout
         _ = (prior_state, running_confirmed)
 
         def _mark_stop_veto() -> None:
@@ -5752,7 +6374,10 @@ class MacTartVmDriver:
                     if pinned_fs_id is None:
                         pinned_fs_id = _stat_store_fs_identity(pinned_tart_home)
                     current_store = str(pinned_tart_home)
-                    with self._sla_lock(timeout=cleanup_timeout):
+                    rem_sla = self._remaining_step_timeout(cleanup_deadline, cleanup_timeout)
+                    if rem_sla is None:
+                        raise FabricError("Cleanup deadline expired before acquiring Tart SLA lock")
+                    with self._sla_lock(timeout=rem_sla):
                         now = time.time()
                         active_reservations, known_stores, _ = self._load_and_reconcile_sla_ledger(
                             now=now
@@ -5838,8 +6463,17 @@ class MacTartVmDriver:
                 _mark_stop_veto()
                 if proc is None or proc.poll() is not None:
                     return True
-                if has_replacement_reservation:
-                    return self._terminate_spawned_proc(proc)
+                if has_replacement_reservation and pinned_tart_home is not None:
+                    return self._terminate_unowned_proc_under_suspend_guard(
+                        tart_bin=tart_bin,
+                        vm_name=vm_name,
+                        proc=proc,
+                        tart_home=pinned_tart_home,
+                        store_fs_id=pinned_fs_id,
+                        cleanup_deadline=cleanup_deadline,
+                        cleanup_timeout=cleanup_timeout,
+                        check_live_if_waited=True,
+                    )
                 return False
 
             # Do not issue name-based `tart stop` if the admitted store vanished or changed
@@ -5850,25 +6484,30 @@ class MacTartVmDriver:
                 ownership_positively_lost = True
                 _mark_stop_veto()
                 if proc is not None:
-                    return self._terminate_spawned_proc(proc)
+                    return self._terminate_unowned_proc_under_suspend_guard(
+                        tart_bin=tart_bin,
+                        vm_name=vm_name,
+                        proc=proc,
+                        tart_home=pinned_tart_home,
+                        store_fs_id=pinned_fs_id,
+                        cleanup_deadline=cleanup_deadline,
+                        cleanup_timeout=cleanup_timeout,
+                        check_live_if_waited=False,
+                    )
                 return False
 
             # Never invoke name-based `tart stop` during boot rollback (even when `prior_state ==
-            # "stopped"`): a concurrent `suspend_device()` can save suspended state and exit
-            # `tart run` before cleanup runs, and `tart stop` discards saved state. Terminate and
-            # reap ONLY our owned `proc` handle, then confirm live inventory shows `Running: false`.
-            proc_reaped = True if proc is None else self._terminate_spawned_proc(proc)
-            try:
-                vms = self._list_local_vms(
-                    tart_bin,
-                    timeout=cleanup_timeout,
-                    tart_home=pinned_tart_home,
-                )
-                vm = next((entry for entry in vms if entry["name"] == vm_name), None)
-                confirmed_not_running = vm is None or vm["running"] is False
-            except (FabricError, OSError):
-                confirmed_not_running = False
-            if proc_reaped and confirmed_not_running:
+            # "stopped"`), and never signal `proc` while a concurrent `suspend_device()` holds
+            # `tart-suspend.lock` or while a durable `suspend_pending` marker is active.
+            if self._cleanup_owned_boot_under_suspend_lock(
+                tart_bin=tart_bin,
+                vm_name=vm_name,
+                proc=proc,
+                tart_home=pinned_tart_home,
+                store_fs_id=pinned_fs_id,
+                cleanup_deadline=cleanup_deadline,
+                cleanup_timeout=cleanup_timeout,
+            ):
                 return True
             _mark_retry_eligible()
             return False
@@ -7918,6 +8557,13 @@ class MacTartVmDriver:
                         f"for Tart VM {clean_name!r}"
                     )
                 self._verify_admitted_store_available(admitted_tart_home, admitted_store_fs_id)
+                self._check_and_clear_pending_suspend_before_spawn(
+                    tart_bin=tart_bin,
+                    vm_name=clean_name,
+                    tart_home=admitted_tart_home,
+                    store_fs_id=admitted_store_fs_id,
+                    deadline=deadline,
+                )
 
                 log_fd, log_path = self._open_vm_log_fd(clean_name)
                 try:
@@ -8257,6 +8903,114 @@ class MacTartVmDriver:
             finally:
                 self._release_rollback_fences(rollback_fence)
 
+    def _reverify_suspended_after_reconcile(
+        self,
+        *,
+        tart_bin: str,
+        clean_name: str,
+        prior_state: str,
+        clean_timeout: float,
+        started: float,
+        deadline: float,
+        pinned_tart_home: Path,
+    ) -> DriverActionResult:
+        """Reconcile stale SLA reservations AFTER releasing ``tart-suspend.lock`` and re-verify."""
+        with contextlib.suppress(FabricError, OSError):
+            self._reconcile_stale_sla_reservations(
+                tart_bin=tart_bin,
+                deadline=deadline,
+            )
+        # Re-verify live state AFTER reconciliation so `suspend_device()` NEVER falsely reports
+        # `ok=True, state="suspended"` if reconciliation (or any concurrent action) changed state!
+        rem_post = deadline - time.monotonic()
+        if rem_post <= 0.0:
+            return DriverActionResult(
+                ok=False,
+                backend=self.backend,
+                node_id=self._node_id,
+                action="suspend-device",
+                device=clean_name,
+                detail=(
+                    f"Timed out after {clean_timeout:g}s re-confirming suspended "
+                    f"state for Tart VM {clean_name!r} after SLA reconciliation"
+                ),
+                duration_ms=self._duration_ms(started),
+                data={
+                    "device_id": clean_name,
+                    "prior_state": prior_state,
+                    "state": "unknown",
+                    "running": False,
+                    "timed_out": True,
+                    "lifecycle_transition": "unknown",
+                },
+            )
+        try:
+            post_vms = self._list_local_vms(
+                tart_bin,
+                timeout=min(self._tart_timeout, rem_post),
+                tart_home=pinned_tart_home,
+            )
+        except (FabricError, OSError) as exc:
+            return DriverActionResult(
+                ok=False,
+                backend=self.backend,
+                node_id=self._node_id,
+                action="suspend-device",
+                device=clean_name,
+                detail=(
+                    f"Failed to re-confirm suspended state for Tart VM "
+                    f"{clean_name!r} after SLA reconciliation: "
+                    f"{sanitize_detail(str(exc))}"
+                ),
+                duration_ms=self._duration_ms(started),
+                data={
+                    "device_id": clean_name,
+                    "prior_state": prior_state,
+                    "state": "unknown",
+                    "running": False,
+                    "lifecycle_transition": "unknown",
+                },
+            )
+        post_matched = next((vm for vm in post_vms if vm["name"] == clean_name), None)
+        post_state = str(post_matched["state"]) if post_matched is not None else "absent"
+        post_running = bool(post_matched["running"]) if post_matched is not None else False
+        if post_running is False and post_state.lower() == "suspended":
+            return DriverActionResult(
+                ok=True,
+                backend=self.backend,
+                node_id=self._node_id,
+                action="suspend-device",
+                device=clean_name,
+                detail=f"Suspended Tart VM {clean_name!r}",
+                duration_ms=self._duration_ms(started),
+                data={
+                    "device_id": clean_name,
+                    "prior_state": prior_state,
+                    "state": "suspended",
+                    "running": False,
+                    "lifecycle_transition": "suspended",
+                },
+            )
+        return DriverActionResult(
+            ok=False,
+            backend=self.backend,
+            node_id=self._node_id,
+            action="suspend-device",
+            device=clean_name,
+            detail=(
+                f"Tart VM {clean_name!r} did not remain suspended after SLA "
+                f"reconciliation (state={post_state!r}, running={post_running!r})"
+            ),
+            duration_ms=self._duration_ms(started),
+            data={
+                "device_id": clean_name,
+                "prior_state": prior_state,
+                "state": post_state,
+                "running": post_running,
+                "lifecycle_transition": "unknown",
+            },
+        )
+
     def suspend_device(
         self,
         device_name: str,
@@ -8278,50 +9032,10 @@ class MacTartVmDriver:
             hint="Install Tart on bare-metal Apple Silicon ('brew install cirruslabs/cli/tart').",
         )
         pinned_tart_home = self._resolved_tart_home()
-        vms = self._list_local_vms(
-            tart_bin,
-            timeout=min(self._tart_timeout, clean_timeout),
-            tart_home=pinned_tart_home,
-        )
-        existing = next((vm for vm in vms if vm["name"] == clean_name), None)
-        if existing is None:
-            return DriverActionResult(
-                ok=False,
-                backend=self.backend,
-                node_id=self._node_id,
-                action="suspend-device",
-                device=clean_name,
-                detail=f"Tart VM {clean_name!r} does not exist locally",
-                duration_ms=self._duration_ms(started),
-                data={
-                    "device_id": clean_name,
-                    "prior_state": "absent",
-                    "state": "absent",
-                    "running": False,
-                    "lifecycle_transition": "noop",
-                },
-            )
+        pinned_fs_id = _stat_store_fs_identity(pinned_tart_home)
 
-        prior_state = str(existing["state"])
-        if existing["running"] is False and prior_state == "suspended":
-            return DriverActionResult(
-                ok=True,
-                backend=self.backend,
-                node_id=self._node_id,
-                action="suspend-device",
-                device=clean_name,
-                detail=f"Tart VM {clean_name!r} is already suspended",
-                duration_ms=self._duration_ms(started),
-                data={
-                    "device_id": clean_name,
-                    "prior_state": "suspended",
-                    "state": "suspended",
-                    "running": False,
-                    "lifecycle_transition": "noop",
-                },
-            )
-
-        if existing["running"] is False:
+        rem_lock = deadline - time.monotonic()
+        if rem_lock <= 0.0:
             return DriverActionResult(
                 ok=False,
                 backend=self.backend,
@@ -8329,164 +9043,108 @@ class MacTartVmDriver:
                 action="suspend-device",
                 device=clean_name,
                 detail=(
-                    f"Cannot suspend Tart VM {clean_name!r}: VM is currently {prior_state!r}, "
-                    "not running"
+                    f"Timed out after {clean_timeout:g}s before acquiring suspend lock "
+                    f"for Tart VM {clean_name!r}"
                 ),
                 duration_ms=self._duration_ms(started),
                 data={
                     "device_id": clean_name,
-                    "prior_state": prior_state,
-                    "state": prior_state,
+                    "prior_state": "unknown",
+                    "state": "unknown",
                     "running": False,
-                    "lifecycle_transition": "noop",
-                },
-            )
-
-        rem_cmd = deadline - time.monotonic()
-        if rem_cmd <= 0.0:
-            return DriverActionResult(
-                ok=False,
-                backend=self.backend,
-                node_id=self._node_id,
-                action="suspend-device",
-                device=clean_name,
-                detail=(
-                    f"Timed out after {clean_timeout:g}s before suspending Tart VM {clean_name!r}"
-                ),
-                duration_ms=self._duration_ms(started),
-                data={
-                    "device_id": clean_name,
-                    "prior_state": prior_state,
-                    "state": prior_state,
-                    "running": True,
                     "timed_out": True,
                     "lifecycle_transition": "noop",
                 },
             )
 
-        proc = self._run_tool(
-            [tart_bin, "suspend", clean_name],
-            timeout=rem_cmd,
-            max_bytes=_MAX_TOOL_OUTPUT_BYTES,
-            tart_home=pinned_tart_home,
-        )
-        if proc.returncode != 0:
-            detail = sanitize_single_line(proc.stderr or proc.stdout)
-            msg = f"Failed to suspend Tart VM {clean_name!r} (exit {proc.returncode})"
-            if detail:
-                msg = f"{msg}: {detail}"
-            return DriverActionResult(
-                ok=False,
-                backend=self.backend,
-                node_id=self._node_id,
-                action="suspend-device",
-                device=clean_name,
-                detail=sanitize_detail(msg),
-                duration_ms=self._duration_ms(started),
-                data={
-                    "device_id": clean_name,
-                    "prior_state": prior_state,
-                    "returncode": proc.returncode,
-                    "lifecycle_transition": "noop",
-                },
-            )
-
-        last_state = prior_state
+        confirmed_suspended = False
+        prior_state = "unknown"
+        last_state = "unknown"
         last_running = True
-        while True:
-            rem = deadline - time.monotonic()
-            if rem <= 0.0:
-                break
-            poll_vms = self._list_local_vms(
-                tart_bin,
-                timeout=min(self._tart_timeout, rem),
-                tart_home=pinned_tart_home,
-            )
-            matched = next((vm for vm in poll_vms if vm["name"] == clean_name), None)
-            if matched is not None:
-                last_state = str(matched["state"])
-                last_running = bool(matched["running"])
-                if last_running is False and last_state.lower() == "suspended":
+        try:
+            with self._vm_suspend_lock(
+                pinned_tart_home,
+                clean_name,
+                store_fs_id=pinned_fs_id,
+                timeout=rem_lock,
+            ):
+                rem_list = deadline - time.monotonic()
+                if rem_list <= 0.0:
+                    return DriverActionResult(
+                        ok=False,
+                        backend=self.backend,
+                        node_id=self._node_id,
+                        action="suspend-device",
+                        device=clean_name,
+                        detail=(
+                            f"Timed out after {clean_timeout:g}s before checking Tart VM "
+                            f"{clean_name!r}"
+                        ),
+                        duration_ms=self._duration_ms(started),
+                        data={
+                            "device_id": clean_name,
+                            "prior_state": "unknown",
+                            "state": "unknown",
+                            "running": False,
+                            "timed_out": True,
+                            "lifecycle_transition": "noop",
+                        },
+                    )
+                vms = self._list_local_vms(
+                    tart_bin,
+                    timeout=min(self._tart_timeout, rem_list),
+                    tart_home=pinned_tart_home,
+                )
+                existing = next((vm for vm in vms if vm["name"] == clean_name), None)
+                if existing is None:
                     with contextlib.suppress(FabricError, OSError):
-                        self._reconcile_stale_sla_reservations(
-                            tart_bin=tart_bin,
-                            deadline=deadline,
+                        self._clear_vm_suspend_pending(
+                            pinned_tart_home, clean_name, store_fs_id=pinned_fs_id
                         )
-                    # Re-verify live state AFTER reconciliation so `suspend_device()` NEVER
-                    # falsely reports `ok=True, state="suspended"` if reconciliation (or any
-                    # concurrent action) changed the VM's state away from `suspended`!
-                    rem_post = deadline - time.monotonic()
-                    if rem_post <= 0.0:
-                        return DriverActionResult(
-                            ok=False,
-                            backend=self.backend,
-                            node_id=self._node_id,
-                            action="suspend-device",
-                            device=clean_name,
-                            detail=(
-                                f"Timed out after {clean_timeout:g}s re-confirming suspended "
-                                f"state for Tart VM {clean_name!r} after SLA reconciliation"
-                            ),
-                            duration_ms=self._duration_ms(started),
-                            data={
-                                "device_id": clean_name,
-                                "prior_state": prior_state,
-                                "state": "unknown",
-                                "running": False,
-                                "timed_out": True,
-                                "lifecycle_transition": "unknown",
-                            },
-                        )
-                    try:
-                        post_vms = self._list_local_vms(
-                            tart_bin,
-                            timeout=min(self._tart_timeout, rem_post),
-                            tart_home=pinned_tart_home,
-                        )
-                    except (FabricError, OSError) as exc:
-                        return DriverActionResult(
-                            ok=False,
-                            backend=self.backend,
-                            node_id=self._node_id,
-                            action="suspend-device",
-                            device=clean_name,
-                            detail=(
-                                f"Failed to re-confirm suspended state for Tart VM "
-                                f"{clean_name!r} after SLA reconciliation: "
-                                f"{sanitize_detail(str(exc))}"
-                            ),
-                            duration_ms=self._duration_ms(started),
-                            data={
-                                "device_id": clean_name,
-                                "prior_state": prior_state,
-                                "state": "unknown",
-                                "running": False,
-                                "lifecycle_transition": "unknown",
-                            },
-                        )
-                    post_matched = next((vm for vm in post_vms if vm["name"] == clean_name), None)
-                    post_state = (
-                        str(post_matched["state"]) if post_matched is not None else "absent"
+                    return DriverActionResult(
+                        ok=False,
+                        backend=self.backend,
+                        node_id=self._node_id,
+                        action="suspend-device",
+                        device=clean_name,
+                        detail=f"Tart VM {clean_name!r} does not exist locally",
+                        duration_ms=self._duration_ms(started),
+                        data={
+                            "device_id": clean_name,
+                            "prior_state": "absent",
+                            "state": "absent",
+                            "running": False,
+                            "lifecycle_transition": "noop",
+                        },
                     )
-                    post_running = (
-                        bool(post_matched["running"]) if post_matched is not None else False
+
+                prior_state = str(existing["state"])
+                if existing["running"] is False and prior_state == "suspended":
+                    with contextlib.suppress(FabricError, OSError):
+                        self._clear_vm_suspend_pending(
+                            pinned_tart_home, clean_name, store_fs_id=pinned_fs_id
+                        )
+                    return DriverActionResult(
+                        ok=True,
+                        backend=self.backend,
+                        node_id=self._node_id,
+                        action="suspend-device",
+                        device=clean_name,
+                        detail=f"Tart VM {clean_name!r} is already suspended",
+                        duration_ms=self._duration_ms(started),
+                        data={
+                            "device_id": clean_name,
+                            "prior_state": "suspended",
+                            "state": "suspended",
+                            "running": False,
+                            "lifecycle_transition": "noop",
+                        },
                     )
-                    if post_running is False and post_state.lower() == "suspended":
-                        return DriverActionResult(
-                            ok=True,
-                            backend=self.backend,
-                            node_id=self._node_id,
-                            action="suspend-device",
-                            device=clean_name,
-                            detail=f"Suspended Tart VM {clean_name!r}",
-                            duration_ms=self._duration_ms(started),
-                            data={
-                                "device_id": clean_name,
-                                "prior_state": prior_state,
-                                "state": "suspended",
-                                "running": False,
-                                "lifecycle_transition": "suspended",
-                            },
+
+                if existing["running"] is False:
+                    with contextlib.suppress(FabricError, OSError):
+                        self._clear_vm_suspend_pending(
+                            pinned_tart_home, clean_name, store_fs_id=pinned_fs_id
                         )
                     return DriverActionResult(
                         ok=False,
@@ -8495,22 +9153,212 @@ class MacTartVmDriver:
                         action="suspend-device",
                         device=clean_name,
                         detail=(
-                            f"Tart VM {clean_name!r} did not remain suspended after SLA "
-                            f"reconciliation (state={post_state!r}, running={post_running!r})"
+                            f"Cannot suspend Tart VM {clean_name!r}: VM is currently "
+                            f"{prior_state!r}, not running"
                         ),
                         duration_ms=self._duration_ms(started),
                         data={
                             "device_id": clean_name,
                             "prior_state": prior_state,
-                            "state": post_state,
-                            "running": post_running,
-                            "lifecycle_transition": "unknown",
+                            "state": prior_state,
+                            "running": False,
+                            "lifecycle_transition": "noop",
                         },
                     )
-            rem_after = deadline - time.monotonic()
-            if rem_after <= 0.0:
-                break
-            time.sleep(min(self._poll_interval, rem_after))
+
+                already_had_pending = self._has_vm_suspend_pending(
+                    pinned_tart_home,
+                    clean_name,
+                    store_fs_id=pinned_fs_id,
+                )
+                if already_had_pending is None:
+                    raise FabricError(
+                        f"Failed to inspect Tart suspend marker for VM {clean_name!r}",
+                        hint=(
+                            "Check permissions or remove unexpected non-regular suspend marker "
+                            "and retry."
+                        ),
+                    )
+
+                rem_cmd = deadline - time.monotonic()
+                if rem_cmd <= 0.0:
+                    return DriverActionResult(
+                        ok=False,
+                        backend=self.backend,
+                        node_id=self._node_id,
+                        action="suspend-device",
+                        device=clean_name,
+                        detail=(
+                            f"Timed out after {clean_timeout:g}s before suspending Tart VM "
+                            f"{clean_name!r}"
+                        ),
+                        duration_ms=self._duration_ms(started),
+                        data={
+                            "device_id": clean_name,
+                            "prior_state": prior_state,
+                            "state": prior_state,
+                            "running": True,
+                            "timed_out": True,
+                            "lifecycle_transition": "noop",
+                        },
+                    )
+
+                if not already_had_pending:
+                    try:
+                        self._write_vm_suspend_pending(
+                            pinned_tart_home,
+                            clean_name,
+                            store_fs_id=pinned_fs_id,
+                            state="invoking",
+                        )
+                    except BaseException:
+                        with contextlib.suppress(FabricError, OSError):
+                            self._clear_vm_suspend_pending(
+                                pinned_tart_home, clean_name, store_fs_id=pinned_fs_id
+                            )
+                        raise
+
+                rem_cmd = deadline - time.monotonic()
+                if rem_cmd <= 0.0:
+                    if not already_had_pending:
+                        with contextlib.suppress(FabricError, OSError):
+                            self._clear_vm_suspend_pending(
+                                pinned_tart_home, clean_name, store_fs_id=pinned_fs_id
+                            )
+                    return DriverActionResult(
+                        ok=False,
+                        backend=self.backend,
+                        node_id=self._node_id,
+                        action="suspend-device",
+                        device=clean_name,
+                        detail=(
+                            f"Timed out after {clean_timeout:g}s before suspending Tart VM "
+                            f"{clean_name!r}"
+                        ),
+                        duration_ms=self._duration_ms(started),
+                        data={
+                            "device_id": clean_name,
+                            "prior_state": prior_state,
+                            "state": prior_state,
+                            "running": True,
+                            "timed_out": True,
+                            "lifecycle_transition": "noop",
+                        },
+                    )
+
+                # If `_run_tool` raises (timeout/interrupt/error), keep `suspend_pending` on disk
+                # because Tart may already have accepted the suspend IPC asynchronously.
+                proc = self._run_tool(
+                    [tart_bin, "suspend", clean_name],
+                    timeout=rem_cmd,
+                    max_bytes=_MAX_TOOL_OUTPUT_BYTES,
+                    tart_home=pinned_tart_home,
+                )
+                if proc.returncode != 0:
+                    if not already_had_pending:
+                        with contextlib.suppress(FabricError, OSError):
+                            self._clear_vm_suspend_pending(
+                                pinned_tart_home, clean_name, store_fs_id=pinned_fs_id
+                            )
+                    detail = sanitize_single_line(proc.stderr or proc.stdout)
+                    msg = f"Failed to suspend Tart VM {clean_name!r} (exit {proc.returncode})"
+                    if detail:
+                        msg = f"{msg}: {detail}"
+                    return DriverActionResult(
+                        ok=False,
+                        backend=self.backend,
+                        node_id=self._node_id,
+                        action="suspend-device",
+                        device=clean_name,
+                        detail=sanitize_detail(msg),
+                        duration_ms=self._duration_ms(started),
+                        data={
+                            "device_id": clean_name,
+                            "prior_state": prior_state,
+                            "returncode": proc.returncode,
+                            "lifecycle_transition": "noop",
+                        },
+                    )
+
+                # Upgrade durable marker from `invoking` -> `accepted` (on transient I/O error,
+                # the prior durable `invoking` marker remains intact on disk via atomic replace).
+                with contextlib.suppress(FabricError, OSError):
+                    self._write_vm_suspend_pending(
+                        pinned_tart_home,
+                        clean_name,
+                        store_fs_id=pinned_fs_id,
+                        state="accepted",
+                    )
+
+                last_state = prior_state
+                last_running = True
+                while True:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0.0:
+                        break
+                    poll_vms = self._list_local_vms(
+                        tart_bin,
+                        timeout=min(self._tart_timeout, rem),
+                        tart_home=pinned_tart_home,
+                    )
+                    matched = next((vm for vm in poll_vms if vm["name"] == clean_name), None)
+                    if matched is None:
+                        last_state = "absent"
+                        last_running = False
+                    else:
+                        last_state = str(matched["state"])
+                        last_running = bool(matched["running"])
+                        if last_running is False and last_state.lower() == "suspended":
+                            with contextlib.suppress(FabricError, OSError):
+                                self._clear_vm_suspend_pending(
+                                    pinned_tart_home, clean_name, store_fs_id=pinned_fs_id
+                                )
+                            confirmed_suspended = True
+                            break
+                    rem_after = deadline - time.monotonic()
+                    if rem_after <= 0.0:
+                        break
+                    time.sleep(min(self._poll_interval, rem_after))
+
+                if not confirmed_suspended and last_running is False:
+                    with contextlib.suppress(FabricError, OSError):
+                        self._clear_vm_suspend_pending(
+                            pinned_tart_home, clean_name, store_fs_id=pinned_fs_id
+                        )
+        except _TartLockTimeoutError:
+            return DriverActionResult(
+                ok=False,
+                backend=self.backend,
+                node_id=self._node_id,
+                action="suspend-device",
+                device=clean_name,
+                detail=(
+                    f"Timed out after {clean_timeout:g}s acquiring suspend lock for "
+                    f"Tart VM {clean_name!r}"
+                ),
+                duration_ms=self._duration_ms(started),
+                data={
+                    "device_id": clean_name,
+                    "prior_state": "unknown",
+                    "state": "unknown",
+                    "running": False,
+                    "timed_out": True,
+                    "lifecycle_transition": "noop",
+                },
+            )
+
+        # CRITICAL DEADLOCK-FREE LOCK ORDERING: ONLY call `_reconcile_stale_sla_reservations()`
+        # (which acquires `_sla_lock`) AFTER releasing `tart-suspend.lock`!
+        if confirmed_suspended:
+            return self._reverify_suspended_after_reconcile(
+                tart_bin=tart_bin,
+                clean_name=clean_name,
+                prior_state=prior_state,
+                clean_timeout=clean_timeout,
+                started=started,
+                deadline=deadline,
+                pinned_tart_home=pinned_tart_home,
+            )
 
         return DriverActionResult(
             ok=False,
@@ -8566,6 +9414,7 @@ class MacTartVmDriver:
             hint="Install Tart on bare-metal Apple Silicon ('brew install cirruslabs/cli/tart').",
         )
         pinned_tart_home = self._resolved_tart_home()
+        pinned_fs_id = _stat_store_fs_identity(pinned_tart_home)
         vms = self._list_local_vms(
             tart_bin,
             timeout=self._tart_timeout,
@@ -8573,6 +9422,13 @@ class MacTartVmDriver:
         )
         existing = next((vm for vm in vms if vm["name"] == clean_name), None)
         if existing is None:
+            self._clear_stale_suspend_pending_after_not_running(
+                tart_bin=tart_bin,
+                vm_name=clean_name,
+                tart_home=pinned_tart_home,
+                store_fs_id=pinned_fs_id,
+                timeout=min(self._tart_timeout, _DEFAULT_STOP_CONFIRM_TIMEOUT),
+            )
             reconcile_dl = time.monotonic() + min(self._tart_timeout, _DEFAULT_STOP_CONFIRM_TIMEOUT)
             with contextlib.suppress(FabricError, OSError):
                 self._reconcile_stale_sla_reservations(tart_bin=tart_bin, deadline=reconcile_dl)
@@ -8595,6 +9451,13 @@ class MacTartVmDriver:
 
         prior_state = str(existing["state"])
         if existing["running"] is False and prior_state == "stopped":
+            self._clear_stale_suspend_pending_after_not_running(
+                tart_bin=tart_bin,
+                vm_name=clean_name,
+                tart_home=pinned_tart_home,
+                store_fs_id=pinned_fs_id,
+                timeout=min(self._tart_timeout, _DEFAULT_STOP_CONFIRM_TIMEOUT),
+            )
             reconcile_dl = time.monotonic() + min(self._tart_timeout, _DEFAULT_STOP_CONFIRM_TIMEOUT)
             with contextlib.suppress(FabricError, OSError):
                 self._reconcile_stale_sla_reservations(tart_bin=tart_bin, deadline=reconcile_dl)
@@ -8704,6 +9567,13 @@ class MacTartVmDriver:
                 },
             )
 
+        self._clear_stale_suspend_pending_after_not_running(
+            tart_bin=tart_bin,
+            vm_name=clean_name,
+            tart_home=pinned_tart_home,
+            store_fs_id=pinned_fs_id,
+            timeout=min(self._tart_timeout, _DEFAULT_STOP_CONFIRM_TIMEOUT),
+        )
         # Prune only dead/expired entries; NEVER remove another live boot's active SLA token.
         reconcile_dl = time.monotonic() + min(self._tart_timeout, _DEFAULT_STOP_CONFIRM_TIMEOUT)
         with contextlib.suppress(FabricError, OSError):
