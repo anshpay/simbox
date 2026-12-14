@@ -200,9 +200,11 @@ def run_bounded(
 ) -> subprocess.CompletedProcess[str]:
     """Drain both pipes on one thread, retaining a bounded tail of each stream.
 
-    When ``stage_out`` is provided, records ``["pre_launch"]`` before validation/selector/``Popen``
-    and replaces it with ``["launched"]`` immediately after ``subprocess.Popen`` succeeds so
-    callers can distinguish pre-spawn failures from post-spawn pipe/wait errors.
+    When ``stage_out`` is provided, records:
+    - ``["pre_launch"]`` before validation and selector creation (``Popen`` was never entered),
+    - ``["spawning"]`` immediately before calling ``subprocess.Popen`` (errors inside ``Popen``
+      may be confirmed pre-exec/pipe-setup failures or post-fork parent-side errors), and
+    - ``["launched"]`` immediately after ``subprocess.Popen`` returns (child has launched).
     """
     if stage_out is not None:
         stage_out[:] = ["pre_launch"]
@@ -211,51 +213,51 @@ def run_bounded(
     deadline = time.monotonic() + timeout
     buffers = (bytearray(), bytearray())
     truncated = [False, False]
-    with (
-        selectors.DefaultSelector() as selector,
-        subprocess.Popen(
+    with selectors.DefaultSelector() as selector:
+        if stage_out is not None:
+            stage_out[:] = ["spawning"]
+        with subprocess.Popen(
             argv,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=env,
             cwd=cwd,
-        ) as proc,
-    ):
-        if stage_out is not None:
-            stage_out[:] = ["launched"]
-        try:
-            for index, pipe in enumerate((proc.stdout, proc.stderr)):
-                if pipe is None:
-                    raise OSError("Missing subprocess pipe")
-                os.set_blocking(pipe.fileno(), False)
-                selector.register(pipe, selectors.EVENT_READ, index)
-            while selector.get_map():
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise subprocess.TimeoutExpired(argv, timeout)
-                for key, _ in selector.select(min(remaining, 1.0)):
+        ) as proc:
+            if stage_out is not None:
+                stage_out[:] = ["launched"]
+            try:
+                for index, pipe in enumerate((proc.stdout, proc.stderr)):
+                    if pipe is None:
+                        raise OSError("Missing subprocess pipe")
+                    os.set_blocking(pipe.fileno(), False)
+                    selector.register(pipe, selectors.EVENT_READ, index)
+                while selector.get_map():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(argv, timeout)
+                    for key, _ in selector.select(min(remaining, 1.0)):
+                        try:
+                            chunk = os.read(key.fd, 65536)
+                        except BlockingIOError:
+                            continue
+                        if not chunk:
+                            selector.unregister(key.fd)
+                            continue
+                        buf = buffers[key.data]
+                        buf.extend(chunk)
+                        if len(buf) > max_bytes:
+                            truncated[key.data] = True
+                            del buf[:-max_bytes]
+                code = proc.wait(timeout=max(0.0, deadline - time.monotonic()))
+            except BaseException:
+                if proc.poll() is None:
+                    proc.terminate()
                     try:
-                        chunk = os.read(key.fd, 65536)
-                    except BlockingIOError:
-                        continue
-                    if not chunk:
-                        selector.unregister(key.fd)
-                        continue
-                    buf = buffers[key.data]
-                    buf.extend(chunk)
-                    if len(buf) > max_bytes:
-                        truncated[key.data] = True
-                        del buf[:-max_bytes]
-            code = proc.wait(timeout=max(0.0, deadline - time.monotonic()))
-        except BaseException:
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=0.2)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-            raise
+                        proc.wait(timeout=0.2)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                raise
 
     def decode(index: int) -> str:
         # Never let a truncated suffix masquerade as a complete JSON document.

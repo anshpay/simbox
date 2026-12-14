@@ -784,7 +784,7 @@ class TestCoreSubprocAndHost:
 
         from simbox.core import subproc as core_subproc
 
-        # Invalid max_bytes fails pre-launch.
+        # Invalid max_bytes fails before entering Popen ("pre_launch").
         stage_bad_bytes: list[str] = []
         with pytest.raises(ValueError, match="max_bytes must be positive"):
             run_bounded(
@@ -797,24 +797,46 @@ class TestCoreSubprocAndHost:
             )
         assert stage_bad_bytes == ["pre_launch"]
 
-        # Popen raising EMFILE fails pre-launch.
-        stage_emfile: list[str] = []
-        real_popen = core_subproc.subprocess.Popen
+        # Selector creation failure happens before entering Popen ("pre_launch").
+        stage_selector: list[str] = []
+        real_selector = core_subproc.selectors.DefaultSelector
         monkeypatch.setattr(
-            core_subproc.subprocess,
-            "Popen",
-            lambda *_a, **_kw: (_ for _ in ()).throw(OSError(errno.EMFILE, "Too many open files")),
+            core_subproc.selectors,
+            "DefaultSelector",
+            lambda *_a, **_kw: (_ for _ in ()).throw(OSError(errno.EMFILE, "selector EMFILE")),
         )
-        with pytest.raises(OSError, match="Too many open files"):
+        with pytest.raises(OSError, match="selector EMFILE"):
             run_bounded(
                 [sys.executable, "-c", "pass"],
                 env={},
                 cwd=None,
                 timeout=5.0,
                 max_bytes=64,
-                stage_out=stage_emfile,
+                stage_out=stage_selector,
             )
-        assert stage_emfile == ["pre_launch"]
+        assert stage_selector == ["pre_launch"]
+        monkeypatch.setattr(core_subproc.selectors, "DefaultSelector", real_selector)
+
+        # Popen raising EMFILE or EIO reports "spawning" so callers can distinguish confirmed
+        # pre-exec/pipe-setup errors from ambiguous post-fork errpipe errors.
+        real_popen = core_subproc.subprocess.Popen
+        for err_no, msg in ((errno.EMFILE, "Too many open files"), (errno.EIO, "errpipe EIO")):
+            stage_spawn: list[str] = []
+            monkeypatch.setattr(
+                core_subproc.subprocess,
+                "Popen",
+                lambda *_a, _e=err_no, _m=msg, **_kw: (_ for _ in ()).throw(OSError(_e, _m)),
+            )
+            with pytest.raises(OSError, match=msg):
+                run_bounded(
+                    [sys.executable, "-c", "pass"],
+                    env={},
+                    cwd=None,
+                    timeout=5.0,
+                    max_bytes=64,
+                    stage_out=stage_spawn,
+                )
+            assert stage_spawn == ["spawning"]
         monkeypatch.setattr(core_subproc.subprocess, "Popen", real_popen)
 
         # Post-launch selector.register raising ValueError reports "launched".

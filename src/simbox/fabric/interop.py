@@ -540,7 +540,9 @@ def _find_matching_simlock_lease_files_locked(
     canonical_file = leases_dir / f"{canonical_key}.json"
     if not is_case_insensitive_simlock_key(resource):
         if canonical_file.is_file() and not canonical_file.is_symlink():
-            return canonical_file, [(canonical_file, _read_lease_file(canonical_file, now))]
+            lease = _read_lease_file(canonical_file, now)
+            if lease is None or canonical_simlock_resource_key(lease.resource) == canonical_key:
+                return canonical_file, [(canonical_file, lease)]
         return canonical_file, []
 
     matches: list[tuple[Path, SimlockLease | None]] = []
@@ -552,13 +554,39 @@ def _find_matching_simlock_lease_files_locked(
         stem = entry.name[:-5]
         stem_matches = canonical_simlock_resource_key(stem) == canonical_key
         lease = _read_lease_file(entry, now)
-        resource_matches = (
-            lease is not None and canonical_simlock_resource_key(lease.resource) == canonical_key
-        )
-        if stem_matches or resource_matches:
-            matches.append((entry, lease))
+        if lease is not None:
+            # Select parsed records strictly by stored resource so a file whose stem differs from
+            # its stored resource never collides with or gets unlinked by another resource.
+            if canonical_simlock_resource_key(lease.resource) == canonical_key:
+                matches.append((entry, lease))
+        elif stem_matches:
+            matches.append((entry, None))
     matches.sort(key=lambda item: (item[0].name != canonical_file.name, item[0].name))
     return canonical_file, matches
+
+
+def _assert_canonical_lease_file_not_foreign_locked(
+    canonical_file: Path,
+    resource: str,
+    now: datetime,
+) -> None:
+    """Refuse to overwrite ``canonical_file`` if it holds a parsed record for another resource."""
+    if not canonical_file.is_file() or canonical_file.is_symlink():
+        return
+    dest_lease = _read_lease_file(canonical_file, now)
+    if dest_lease is None:
+        return
+    canonical_key = canonical_simlock_resource_key(resource)
+    if canonical_simlock_resource_key(dest_lease.resource) != canonical_key:
+        raise FabricError(
+            f"Refusing to overwrite simlock lease file {canonical_file.name!r}: "
+            f"occupied by a lease record for resource {dest_lease.resource!r} "
+            f"(lease_id={dest_lease.lease_id})",
+            hint=(
+                f"Release or move the conflicting lease record for {dest_lease.resource!r} "
+                "before acquiring this resource."
+            ),
+        )
 
 
 def _released_tombstone_path(leases_dir: Path, lease_id: str) -> Path:
@@ -1221,8 +1249,9 @@ def acquire_simlock_lease(
             if is_slug:
                 coord_dir = _simlock_leases_dir(paths)
                 with _simlock_dir_lock(coord_dir, timeout_seconds=clean_timeout):
+                    pre_now = datetime.now(UTC)
                     coord_file, matches_pre = _find_matching_simlock_lease_files_locked(
-                        coord_dir, clean_resource, datetime.now(UTC)
+                        coord_dir, clean_resource, pre_now
                     )
                     active_pre = [
                         lease
@@ -1241,6 +1270,9 @@ def acquire_simlock_lease(
                                 f"--lease-id {existing.lease_id}'."
                             ),
                         )
+                    _assert_canonical_lease_file_not_foreign_locked(
+                        coord_file, clean_resource, pre_now
+                    )
 
             cmd = [simlock_bin, "lease", "--platform", cs_platform, "--device", cs_device]
             if ext_probe.supports_ttl:
@@ -1355,6 +1387,9 @@ def acquire_simlock_lease(
                                 f"{existing_after.owner!r} (lease_id={existing_after.lease_id})",
                                 hint="Retry after the conflicting lease is released or expires.",
                             )
+                        _assert_canonical_lease_file_not_foreign_locked(
+                            coord_file, clean_resource, commit_now
+                        )
                         commit_exp = _parse_iso_utc(ext_lease.expires_at)
                         publish_now = max(commit_now, datetime.now(UTC))
                         if commit_exp is None or publish_now >= commit_exp:
@@ -1510,6 +1545,7 @@ def acquire_simlock_lease(
 
         # CodeRabbit R29 #4: Start built-in TTL after the registry scan so an uncontended grant
         # or renewal always receives its full requested clean_ttl.
+        _assert_canonical_lease_file_not_foreign_locked(lease_file, clean_resource, now)
         grant_now = max(now, datetime.now(UTC))
         acquired_iso = grant_now.isoformat().replace("+00:00", "Z")
         expires_iso = (grant_now + timedelta(seconds=clean_ttl)).isoformat().replace("+00:00", "Z")

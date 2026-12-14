@@ -3898,3 +3898,189 @@ def test_simlock_round30_null_ttl_deadline_post_write_expiry_and_surrogate_lease
         paths_sur, "emulator-5556", owner="owner-a", prefer_builtin=True
     )
     assert sur_rel["released"] is True
+
+
+def test_simlock_round31_stem_mismatch_isolation_and_foreign_destination_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR R31 #6: select parsed records by stored resource (never stem), keep unparsed stem
+    matching & non-canonical filename resource matching, and refuse overwriting a canonical
+    destination occupied by a parsed record for another resource (built-in and external)."""
+    paths = SimboxPaths(home=tmp_path / "r31-stem-mismatch")
+    leases_dir = paths.home / "interop" / "leases"
+    leases_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    now_iso = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    future_iso = (datetime.now(UTC) + timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
+
+    # 1. `EMULATOR-5556.json` stores a valid active lease for `emulator-5558`.
+    #    Releasing `emulator-5556` MUST NOT unlink it; releasing `emulator-5558` DOES release it!
+    foreign_alt = leases_dir / "EMULATOR-5556.json"
+    foreign_alt.write_text(
+        json.dumps(
+            {
+                "lease_id": "lease-for-5558",
+                "resource": "emulator-5558",
+                "owner": "owner-5558",
+                "acquired_at": now_iso,
+                "expires_at": future_iso,
+                "ttl_seconds": 600,
+                "backend_mode": "builtin",
+                "pid": None,
+                "hostname": "host-a",
+                "process_scoped": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.chmod(foreign_alt, 0o600)
+
+    rel_5556 = release_simlock_lease(paths, "emulator-5556", force=True, prefer_builtin=True)
+    assert rel_5556["released"] is False
+    assert foreign_alt.is_file()
+
+    # 2. A record under an arbitrary filename whose stored resource IS `emulator-5556` still
+    #    matches `emulator-5556` and blocks conflicting acquisition until released!
+    alias_5556 = leases_dir / "custom-alias-record.json"
+    alias_5556.write_text(
+        json.dumps(
+            {
+                "lease_id": "lease-for-5556-alias",
+                "resource": "EMULATOR-5556",
+                "owner": "owner-5556",
+                "acquired_at": now_iso,
+                "expires_at": future_iso,
+                "ttl_seconds": 600,
+                "backend_mode": "builtin",
+                "pid": None,
+                "hostname": "host-a",
+                "process_scoped": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.chmod(alias_5556, 0o600)
+
+    with pytest.raises(FabricError, match="already leased by 'owner-5556'"):
+        acquire_simlock_lease(
+            paths, "emulator-5556", owner="other-ci", ttl_seconds=60, prefer_builtin=True
+        )
+    rel_5556_alias = release_simlock_lease(
+        paths, "emulator-5556", owner="owner-5556", prefer_builtin=True
+    )
+    assert rel_5556_alias["released"] is True
+    assert not alias_5556.exists()
+    # Foreign `EMULATOR-5556.json` (resource=emulator-5558) is STILL intact!
+    assert foreign_alt.is_file()
+
+    # Releasing `emulator-5558` finds `EMULATOR-5556.json` by its stored resource and removes it.
+    rel_5558 = release_simlock_lease(
+        paths, "emulator-5558", owner="owner-5558", prefer_builtin=True
+    )
+    assert rel_5558["released"] is True
+    assert not foreign_alt.exists()
+
+    # 3. Unparsed corrupt file at `EMULATOR-5556.json` still matches by stem and gets cleaned up.
+    corrupt_alt = leases_dir / "EMULATOR-5556.json"
+    corrupt_alt.write_text("{not valid json", encoding="utf-8")
+    os.chmod(corrupt_alt, 0o600)
+    rel_corrupt = release_simlock_lease(paths, "emulator-5556", prefer_builtin=True)
+    assert rel_corrupt["released"] is False
+    assert not corrupt_alt.exists()
+
+    # 4. Canonical destination `emulator-5556.json` occupied by a parsed record for `emulator-5558`:
+    #    BOTH built-in acquire AND external acquire refuse to overwrite it!
+    canon_foreign = leases_dir / "emulator-5556.json"
+    canon_foreign.write_text(
+        json.dumps(
+            {
+                "lease_id": "lease-foreign-canon",
+                "resource": "emulator-5558",
+                "owner": "owner-5558",
+                "acquired_at": now_iso,
+                "expires_at": future_iso,
+                "ttl_seconds": 600,
+                "backend_mode": "builtin",
+                "pid": None,
+                "hostname": "host-a",
+                "process_scoped": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.chmod(canon_foreign, 0o600)
+
+    with pytest.raises(FabricError, match="Refusing to overwrite simlock lease file"):
+        acquire_simlock_lease(
+            paths, "emulator-5556", owner="owner-a", ttl_seconds=60, prefer_builtin=True
+        )
+    assert json.loads(canon_foreign.read_text(encoding="utf-8"))["resource"] == "emulator-5558"
+
+    # External acquire also refuses pre-lock AND refuses (releasing external grant) if destination
+    # becomes foreign between pre-lock and commit-lock!
+    monkeypatch.setattr(
+        "simbox.fabric.interop.shutil.which",
+        lambda name: "/usr/local/bin/simlock" if name == "simlock" else None,
+    )
+    ext_calls: list[list[str]] = []
+
+    def _ext_cli(argv: Sequence[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        cmd = list(argv)
+        ext_calls.append(cmd)
+        if cmd[1:] == ["--help"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=(
+                    "Commands:\n  lease (--platform --device --ttl --detach --json)\n  release\n"
+                ),
+                stderr="",
+            )
+        if cmd[1] == "lease":
+            # Simulate concurrent foreign write to `iphone18.json` while external lease ran!
+            (leases_dir / "iphone18.json").write_text(
+                json.dumps(
+                    {
+                        "lease_id": "lease-foreign-slug",
+                        "resource": "iphone19",
+                        "owner": "other-owner",
+                        "acquired_at": now_iso,
+                        "expires_at": future_iso,
+                        "ttl_seconds": 600,
+                        "backend_mode": "builtin",
+                        "pid": None,
+                        "hostname": "host-a",
+                        "process_scoped": False,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.chmod(leases_dir / "iphone18.json", 0o600)
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=json.dumps({"lease": {"id": "cs-r31-foreign"}}), stderr=""
+            )
+        if cmd[1] == "release":
+            return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="unexpected")
+
+    monkeypatch.setattr("simbox.fabric.interop.run_argv", _ext_cli)
+
+    # Pre-lock refusal for `emulator-5556` never even invokes `simlock lease`.
+    with pytest.raises(FabricError, match="Refusing to overwrite simlock lease file"):
+        acquire_simlock_lease(
+            paths,
+            "emulator-5556",
+            owner="owner-a",
+            ttl_seconds=60,
+            platform="android",
+            device_model="Pixel 9",
+        )
+    assert all(c[1] != "lease" for c in ext_calls)
+
+    # Commit-lock refusal for `iphone18` preserves `iphone19`'s record and releases external lease!
+    ext_calls.clear()
+    with pytest.raises(FabricError, match="Refusing to overwrite simlock lease file"):
+        acquire_simlock_lease(paths, "iphone18", owner="owner-a", ttl_seconds=60)
+    assert ["/usr/local/bin/simlock", "release", "cs-r31-foreign"] in ext_calls
+    assert json.loads((leases_dir / "iphone18.json").read_text(encoding="utf-8"))["resource"] == (
+        "iphone19"
+    )
