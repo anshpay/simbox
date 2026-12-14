@@ -223,7 +223,7 @@ def _is_android_transient_serial(value: str) -> bool:
 
 
 def _normalize_alias_key(alias: str) -> str:
-    if _is_uuid(alias):
+    if _is_uuid(alias) or _is_android_transient_serial(alias):
         return alias.lower()
     return alias
 
@@ -1863,7 +1863,8 @@ def _interpret_driver_outcome(
 def _normalize_simlock_resource_key(resource: str) -> str:
     if ":" in resource:
         prefix, suffix = resource.split(":", 1)
-        return f"{prefix}:{_normalize_alias_key(suffix)}"
+        norm_prefix = prefix.lower() if prefix.lower() in _BACKEND_VALUES else prefix
+        return f"{norm_prefix}:{_normalize_alias_key(suffix)}"
     return _normalize_alias_key(resource)
 
 
@@ -1973,7 +1974,9 @@ def _cool_guard_slug_resources(
         except FabricError:
             return
         candidates = (
-            (clean, clean.lower()) if _is_uuid(clean) and clean.lower() != clean else (clean,)
+            (clean, clean.lower())
+            if (_is_uuid(clean) or _is_android_transient_serial(clean)) and clean.lower() != clean
+            else (clean,)
         )
         for cand in candidates:
             if cand not in seen_exact:
@@ -4704,20 +4707,27 @@ def _warm_or_acquire_slot(
             or (boot_reported_android_ambiguity and (not ok or not post_android_confirmed))
         ):
             final_state = "cold"
-        # CodeRabbit R24 #3 & R25 #1: Narrow commit-time Android simlock checks to ONLY the
+        # CodeRabbit R24 #3, R25 #1 & R26 #1: Narrow commit-time Android simlock checks to ONLY the
         # verified serial ONLY when fresh follow-up inventory itself identified that single
-        # running serial; otherwise retain the full union across pre-probe, boot, and post-boot!
+        # running serial; normalize Android serials case-insensitively on both branches!
         if (
             clean_backend is BackendKind.ANDROID
             and post_android_confirmed
             and post_android_serial_from_inventory
             and post_android_serials
         ):
-            merged_post_live_ephemeral = tuple(dict.fromkeys(post_android_serials))
+            merged_post_live_ephemeral = tuple(
+                dict.fromkeys(_normalize_alias_key(s) for s in post_android_serials)
+            )
         else:
             merged_post_live_ephemeral = tuple(
                 dict.fromkeys(
-                    (*probe.live_ephemeral_aliases, *post_live_ephemeral, *post_android_serials)
+                    _normalize_alias_key(s)
+                    for s in (
+                        *probe.live_ephemeral_aliases,
+                        *post_live_ephemeral,
+                        *post_android_serials,
+                    )
                 )
             )
 

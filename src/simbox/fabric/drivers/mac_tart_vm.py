@@ -37,8 +37,9 @@ Security & Licensing Boundaries
   from invoking Tart's ``replaceItemAt``), scopes instance-bound provenance records to the
   effective ``TART_HOME`` store under ``SIMBOX_HOME/fabric/tart-vm-meta/<store_key>/<vm>.json``,
   never modifies pre-existing VMs, and NEVER invokes ``tart delete`` (including during failed
-  metadata publication or ``stop_device``). Failed resumes of suspended VMs never invoke
-  ``tart stop`` unless the VM actually entered running state.
+  metadata publication or ``stop_device``). Failed boots and resumes never invoke name-based
+  ``tart stop``, terminating only owned ``tart run`` child processes so a concurrent
+  ``suspend_device()`` can never lose its saved session.
 """
 
 from __future__ import annotations
@@ -511,19 +512,6 @@ def _probe_os_process_identity(
             if exc.errno in (errno.ENOENT, errno.ESRCH):
                 return "dead", None
             return "error", None
-        try:
-            cmd_bytes = read_bounded_regular_bytes(proc_dir / "cmdline", _MAX_PROC_STAT_BYTES)
-        except (FileNotFoundError, ProcessLookupError):
-            return "dead", None
-        except OSError as exc:
-            if exc.errno in (errno.ENOENT, errno.ESRCH):
-                return "dead", None
-            if exc.errno == errno.EFBIG:
-                # Oversized /proc/<pid>/cmdline cannot be `tart run`; treat as alive empty argv
-                # so PID reuse classifies as "mismatch" rather than "inconclusive".
-                cmd_bytes = b""
-            else:
-                return "error", None
         rparen = stat_text.rfind(")")
         if rparen < 0:
             return "error", None
@@ -535,6 +523,22 @@ def _probe_os_process_identity(
         start_ticks = fields[19]
         if not start_ticks.isdigit():
             return "error", None
+        linux_start = f"linux:{start_ticks}"[:_MAX_PROC_FP_STR_BYTES]
+        try:
+            cmd_bytes = read_bounded_regular_bytes(proc_dir / "cmdline", _MAX_PROC_STAT_BYTES)
+        except (FileNotFoundError, ProcessLookupError):
+            return "dead", None
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ESRCH):
+                return "dead", None
+            if exc.errno == errno.EFBIG:
+                # Oversized /proc/<pid>/cmdline cannot be `tart run`; treat as alive empty argv
+                # so PID reuse classifies as "mismatch" rather than "inconclusive".
+                return "alive", {"start": linux_start, "argv": []}
+            # Preserve confirmed start token even when /proc/<pid>/cmdline is unreadable
+            # (e.g. EACCES/EPERM on another user's reused PID) so start-time mismatch still
+            # classifies as "mismatch" while same-start returns "inconclusive".
+            return "alive", {"start": linux_start, "argv": None}
         trimmed = cmd_bytes.rstrip(b"\x00")
         raw_argv = (
             [p.decode("utf-8", errors="replace") for p in trimmed.split(b"\x00")] if trimmed else []
@@ -543,7 +547,7 @@ def _probe_os_process_identity(
         # alive with empty argv so fingerprint verification classifies PID reuse as "mismatch".
         clean_argv = _sanitize_probed_argv(raw_argv)
         return "alive", {
-            "start": f"linux:{start_ticks}"[:_MAX_PROC_FP_STR_BYTES],
+            "start": linux_start,
             "argv": clean_argv,
         }
 
@@ -576,14 +580,18 @@ def _probe_os_process_identity(
     start_str = f"ps-utc:{' '.join(tokens[1:6])}"
     if has_control_chars(start_str) or has_surrogates(start_str):
         return "error", None
+    bounded_start = start_str[:_MAX_PROC_FP_STR_BYTES]
     arg_state, raw_darwin_argv = _read_darwin_procargs2(pid)
     if arg_state == "dead":
         return "dead", None
     if arg_state != "alive" or raw_darwin_argv is None:
-        return "error", None
+        # Preserve confirmed start token even when XNU denies KERN_PROCARGS2 (e.g. EPERM/EACCES
+        # on another user's reused PID) so start-time mismatch still classifies as "mismatch"
+        # while same-start returns "inconclusive" without signaling.
+        return "alive", {"start": bounded_start, "argv": None}
     clean_darwin_argv = _sanitize_probed_argv(raw_darwin_argv)
     return "alive", {
-        "start": start_str[:_MAX_PROC_FP_STR_BYTES],
+        "start": bounded_start,
         "argv": clean_darwin_argv,
     }
 
@@ -626,10 +634,16 @@ def _verify_process_fingerprint(
         return "dead"
     if state != "alive" or actual_fp is None:
         return "inconclusive"
+    actual_start = actual_fp.get("start")
+    if not isinstance(actual_start, str) or not actual_start:
+        return "inconclusive"
+    if actual_start != exp_start:
+        return "mismatch"
     actual_argv = actual_fp.get("argv")
+    if actual_argv is None:
+        return "inconclusive"
     if (
-        actual_fp.get("start") == exp_start
-        and isinstance(actual_argv, list)
+        isinstance(actual_argv, list)
         and actual_argv == exp_argv
         and _command_matches_tart_run_vm(actual_argv, vm_name)
     ):
@@ -5703,15 +5717,15 @@ class MacTartVmDriver:
           inspection error), keeps ``published_live=True`` via ``stop_veto_out`` and
           ``boot_op_id``. Distinguishes transient marker/ledger inspection errors
           (``ownership_read_failed_out``) from confirmed handoff markers or lost ownership.
-        - When ``prior_state == "suspended"``, NEVER invoke name-based ``tart stop`` even
-          if Tart briefly reported ``Running: true`` after taking the VM lock (Tart 2.24.0
-          acquires the lock before saved-state restoration completes, and ``tart stop``
-          explicitly discards ``state.vzvmsave``). Terminate/reap only our owned ``proc``
-          handle and confirm via live inventory that ``Running`` is False so the saved
-          session remains intact.
+        - NEVER invokes name-based ``tart stop`` during boot rollback (for either
+          ``prior_state == "suspended"`` or ``prior_state == "stopped"``), because a concurrent
+          ``suspend_device()`` can save state and exit ``tart run`` before cleanup runs, and
+          ``tart stop`` explicitly discards ``state.vzvmsave``. Terminates and reaps ONLY our
+          owned ``proc`` handle and confirms via live inventory that ``Running`` is False so any
+          saved session remains intact.
         """
         cleanup_timeout = min(self._tart_timeout, _DEFAULT_STOP_CONFIRM_TIMEOUT)
-        _ = running_confirmed  # Preserved in signature; suspended resumes never call `tart stop`.
+        _ = (prior_state, running_confirmed)
 
         def _mark_stop_veto() -> None:
             if stop_veto_out is not None and not stop_veto_out:
@@ -5839,46 +5853,11 @@ class MacTartVmDriver:
                     return self._terminate_spawned_proc(proc)
                 return False
 
-            if prior_state == "suspended":
-                # Preserve saved session on failed resume: terminate and reap ONLY our owned
-                # `tart run` child process and verify live inventory confirms `Running: false`
-                # without ever invoking name-based `tart stop` (which deletes saved state).
-                proc_reaped = True
-                if proc is not None:
-                    proc_reaped = self._terminate_spawned_proc(proc)
-                try:
-                    vms = self._list_local_vms(
-                        tart_bin,
-                        timeout=cleanup_timeout,
-                        tart_home=pinned_tart_home,
-                    )
-                    vm = next((entry for entry in vms if entry["name"] == vm_name), None)
-                    confirmed_not_running = vm is None or vm["running"] is False
-                except (FabricError, OSError):
-                    confirmed_not_running = False
-                if proc_reaped and confirmed_not_running:
-                    return True
-                _mark_retry_eligible()
-                return False
-
-            stop_ok = False
-            try:
-                stop_proc = self._run_tool(
-                    [tart_bin, "stop", vm_name],
-                    timeout=cleanup_timeout,
-                    max_bytes=_MAX_TOOL_OUTPUT_BYTES,
-                    tart_home=pinned_tart_home,
-                )
-                stop_ok = stop_proc.returncode == 0
-            except (FabricError, OSError):
-                stop_ok = False
-
-            proc_reaped = True
-            if proc is not None:
-                proc_reaped = self._terminate_spawned_proc(proc)
-
-            if stop_ok and proc_reaped:
-                return True
+            # Never invoke name-based `tart stop` during boot rollback (even when `prior_state ==
+            # "stopped"`): a concurrent `suspend_device()` can save suspended state and exit
+            # `tart run` before cleanup runs, and `tart stop` discards saved state. Terminate and
+            # reap ONLY our owned `proc` handle, then confirm live inventory shows `Running: false`.
+            proc_reaped = True if proc is None else self._terminate_spawned_proc(proc)
             try:
                 vms = self._list_local_vms(
                     tart_bin,
@@ -5886,10 +5865,11 @@ class MacTartVmDriver:
                     tart_home=pinned_tart_home,
                 )
                 vm = next((entry for entry in vms if entry["name"] == vm_name), None)
-                if (vm is None or vm["running"] is False) and proc_reaped:
-                    return True
+                confirmed_not_running = vm is None or vm["running"] is False
             except (FabricError, OSError):
-                pass
+                confirmed_not_running = False
+            if proc_reaped and confirmed_not_running:
+                return True
             _mark_retry_eligible()
             return False
         except BaseException:

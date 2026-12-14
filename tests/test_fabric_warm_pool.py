@@ -14558,6 +14558,9 @@ class TestWarmPoolRound25Regressions:
                     assert slot_a.state == "warm"
                     assert slot_a.revision == 7
                     assert slot_a.inventory_generation == 1
+                    # First probe returns 1 running instance; retry probe returns 2 duplicates
+                    # so the test proves reconciliation actually commits the retry observation!
+                    return [{"name": "pixel9", "state": "running", "serial": "emulator-5554"}]
                 return [
                     {
                         "name": "pixel9",
@@ -14703,3 +14706,179 @@ class TestWarmPoolRound25Regressions:
             "android:pixel9" in w and "reconciliation attempts" in w
             for w in persisted_exhaust.warnings
         )
+
+
+class TestWarmPoolRound26Regressions:
+    def test_android_serial_simlock_matching_is_case_insensitive(self, tmp_path: Path) -> None:
+        """CodeRabbit R26 #1: Case-insensitive Android serial normalization in simlock matching."""
+        now_iso = utc_now_iso()
+        future_iso = (datetime.now(UTC) + timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
+
+        def _seed_qualified_simlock(
+            paths: SimboxPaths,
+            resource: str,
+            *,
+            owner: str = "foreign-ci",
+            filename: str = "qualified-serial",
+        ) -> None:
+            leases_dir = paths.home / "interop" / "leases"
+            leases_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            lease_path = leases_dir / f"{filename}.json"
+            lease_path.write_text(
+                json.dumps(
+                    {
+                        "lease_id": f"slk-r26-{filename}",
+                        "resource": resource,
+                        "owner": owner,
+                        "acquired_at": now_iso,
+                        "expires_at": future_iso,
+                        "ttl_seconds": 600,
+                        "backend_mode": "builtin",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.chmod(lease_path, 0o600)
+
+        class _MixedCaseSerialAndroidDriver(_FakeDriver):
+            def __init__(
+                self,
+                *,
+                boot_serial: str,
+                post_serial: str,
+                boot_ambiguous: bool = True,
+            ) -> None:
+                super().__init__(
+                    BackendKind.ANDROID,
+                    provenance=HardwareProvenance.ANDROID_HOST,
+                )
+                self._boot_serial = boot_serial
+                self._post_serial = post_serial
+                self._boot_ambiguous = boot_ambiguous
+                self._booted = False
+
+            def list_devices(self) -> list[dict[str, Any]]:
+                self.calls.append(("list_devices", (), {}))
+                if not self._booted:
+                    return [{"name": "pixel9", "state": "Stopped"}]
+                return [{"name": "pixel9", "state": "running", "serial": self._post_serial}]
+
+            def boot_device(
+                self, device_name: str, *, preset: str | None = None, dry_run: bool = False
+            ) -> DriverActionResult:
+                self.calls.append(
+                    ("boot_device", (device_name,), {"preset": preset, "dry_run": dry_run})
+                )
+                self._booted = True
+                data: dict[str, Any] = {"serial": self._boot_serial}
+                if self._boot_ambiguous:
+                    data["ambiguous"] = True
+                return DriverActionResult(
+                    ok=True,
+                    backend=self._backend,
+                    node_id=self._node_id,
+                    action="boot-device",
+                    device=device_name,
+                    detail="Booted",
+                    data=data,
+                )
+
+        # (a1) Boot reports "emulator-5556", follow-up inventory reports "EMULATOR-5556",
+        # foreign simlock holds "android:emulator-5556" -> REFUSES (refused_simlock)!
+        paths_qual = SimboxPaths(home=tmp_path / "simbox-r26-qual-lower")
+        _seed_qualified_simlock(paths_qual, "android:emulator-5556", filename="android-lower")
+        res_qual = acquire_warm_slot(
+            paths_qual,
+            device_name="pixel9",
+            backend=BackendKind.ANDROID,
+            owner="ci-a",
+            driver=_MixedCaseSerialAndroidDriver(
+                boot_serial="emulator-5556",
+                post_serial="EMULATOR-5556",
+            ),
+        )
+        assert res_qual.ok is False
+        assert res_qual.transition == "refused_simlock"
+
+        # (a2) Bare lowercase simlock "emulator-5556" vs uppercase inventory "EMULATOR-5556"
+        # -> REFUSES (refused_simlock)!
+        paths_bare = SimboxPaths(home=tmp_path / "simbox-r26-bare-lower")
+        acquire_simlock_lease(
+            paths_bare,
+            "emulator-5556",
+            owner="foreign-ci",
+            ttl_seconds=300,
+            prefer_builtin=True,
+        )
+        res_bare = acquire_warm_slot(
+            paths_bare,
+            device_name="pixel9",
+            backend=BackendKind.ANDROID,
+            owner="ci-a",
+            driver=_MixedCaseSerialAndroidDriver(
+                boot_serial="emulator-5556",
+                post_serial="EMULATOR-5556",
+            ),
+        )
+        assert res_bare.ok is False
+        assert res_bare.transition == "refused_simlock"
+
+        # (a3) Uppercase backend-qualified simlock ("android:EMULATOR-5556" /
+        # "ANDROID:emulator-5556") vs lowercase inventory "emulator-5556" -> BOTH REFUSE!
+        for label, resource in (
+            ("upper-serial", "android:EMULATOR-5556"),
+            ("upper-backend", "ANDROID:emulator-5556"),
+        ):
+            paths_up = SimboxPaths(home=tmp_path / f"simbox-r26-{label}")
+            _seed_qualified_simlock(paths_up, resource, filename=label)
+            res_up = acquire_warm_slot(
+                paths_up,
+                device_name="pixel9",
+                backend=BackendKind.ANDROID,
+                owner="ci-a",
+                driver=_MixedCaseSerialAndroidDriver(
+                    boot_serial="emulator-5556",
+                    post_serial="emulator-5556",
+                ),
+            )
+            assert res_up.ok is False
+            assert res_up.transition == "refused_simlock"
+
+        # (a4) Sibling cool check: uppercase inventory "EMULATOR-5556" blocked by lowercase
+        # "android:emulator-5556" simlock during cool_pool_device!
+        paths_cool = SimboxPaths(home=tmp_path / "simbox-r26-cool-case")
+        _seed_qualified_simlock(paths_cool, "android:emulator-5556", filename="cool-lower")
+        cool_drv = _FakeDriver(
+            BackendKind.ANDROID,
+            provenance=HardwareProvenance.ANDROID_HOST,
+            devices={"pixel9": {"name": "pixel9", "state": "running", "serial": "EMULATOR-5556"}},
+        )
+        res_cool = cool_pool_device(
+            paths_cool,
+            device_name="pixel9",
+            backend=BackendKind.ANDROID,
+            driver=cool_drv,
+        )
+        assert res_cool.ok is False
+        assert res_cool.transition == "refused_simlock"
+        assert [c for c in cool_drv.calls if c[0] == "stop_device"] == []
+
+        # (b) Positive control: foreign simlock holds "android:emulator-5554" while follow-up
+        # inventory confirms "EMULATOR-5556" -> acquire_warm_slot SUCCEEDS!
+        paths_ok = SimboxPaths(home=tmp_path / "simbox-r26-other-serial-ok")
+        _seed_qualified_simlock(paths_ok, "android:emulator-5554", filename="other-serial")
+        res_ok = acquire_warm_slot(
+            paths_ok,
+            device_name="pixel9",
+            backend=BackendKind.ANDROID,
+            owner="ci-a",
+            driver=_MixedCaseSerialAndroidDriver(
+                boot_serial="emulator-5556",
+                post_serial="EMULATOR-5556",
+            ),
+        )
+        assert res_ok.ok is True
+        assert res_ok.state == "leased"
+        assert res_ok.slot is not None
+        assert res_ok.slot.lease_owner == "ci-a"
+        assert res_ok.slot.identity_unresolved is False
