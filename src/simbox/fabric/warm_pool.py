@@ -1388,7 +1388,8 @@ def _apply_unconfirmed_cool_outcome(
     target_slot_id: str,
     dispatch_device_name: str,
     selected_op: str,
-    has_pending_release_cool: bool,
+    cooling_pending: bool,
+    late_cool_eligible: bool,
     backend_stop_ok: bool,
     final_state: str,
     cool_covered_primary: bool,
@@ -1415,27 +1416,31 @@ def _apply_unconfirmed_cool_outcome(
         out_data["manual_recovery_required"] = True
     if guard_lost:
         return result_ok, result_transition, result_detail
-    if has_pending_release_cool:
+    marker_phrase = (
+        "cooldown remains pending"
+        if cooling_pending
+        else ("late-cool eligibility remains active" if late_cool_eligible else "")
+    )
+    if marker_phrase:
         if manual_recovery:
             warn_text = (
                 f"Cooling for {target_slot_id!r} did not confirm the target UUID; "
-                "cooldown remains pending and requires manual recovery "
+                f"{marker_phrase} and requires manual recovery "
                 f"(verify device identity before thawing {dispatch_device_name!r})."
             )
             detail_text = (
                 f"Cooling action succeeded for {target_device_name!r}, but backend did not "
-                f"confirm target UUID ({backend_detail}); cooldown remains pending and "
+                f"confirm target UUID ({backend_detail}); {marker_phrase} and "
                 "requires manual recovery (verify device identity before running "
                 f"'simbox turbo thaw {dispatch_device_name}')."
             )
         else:
             warn_text = (
-                f"Cooling for {target_slot_id!r} did not confirm the target UUID; "
-                "cooldown remains pending."
+                f"Cooling for {target_slot_id!r} did not confirm the target UUID; {marker_phrase}."
             )
             detail_text = (
                 f"Cooling action succeeded for {target_device_name!r}, but backend did not "
-                f"confirm target UUID ({backend_detail}); cooldown remains pending."
+                f"confirm target UUID ({backend_detail}); {marker_phrase}."
             )
     elif manual_recovery:
         warn_text = (
@@ -1456,6 +1461,56 @@ def _apply_unconfirmed_cool_outcome(
         )
     result_warnings.append(sanitize_warning(warn_text))
     return False, "identity_unresolved", sanitize_detail(detail_text)
+
+
+def _resolve_release_manual_recovery(
+    paths: SimboxPaths,
+    *,
+    backend: BackendKind,
+    cool_res: WarmPoolActionResult,
+    cool_completed: bool,
+    cool_target_slot: WarmPoolSlot | None,
+    cool_dispatch_name: str,
+) -> bool:
+    """Return True only when release-driven x86sim cooling requires manual thaw recovery."""
+    if bool(cool_res.data.get("stale_release")):
+        return False
+    if bool(cool_res.data.get("manual_recovery_required")):
+        return True
+    if (
+        cool_res.ok
+        or cool_completed
+        or backend is not BackendKind.LINUX_X86SIM
+        or cool_res.data.get("selected_op") not in {"freeze", "turbo_freeze"}
+    ):
+        return False
+    prior_manual_recovery = bool(
+        cool_target_slot is not None
+        and cool_target_slot.last_error is not None
+        and "manual recovery" in cool_target_slot.last_error.lower()
+    )
+    already_frozen_hit = "already recorded as frozen" in cool_res.detail.lower()
+    if not (prior_manual_recovery or already_frozen_hit or cool_res.transition == "name_mismatch"):
+        return False
+    target_slot_uuids = (
+        frozenset(u for a in cool_target_slot.all_aliases() if (u := _extract_uuid(a)) is not None)
+        if cool_target_slot is not None
+        else frozenset()
+    )
+    dispatch_target = cool_res.data.get("dispatch_device")
+    check_name = (
+        dispatch_target
+        if isinstance(dispatch_target, str) and dispatch_target.strip()
+        else cool_dispatch_name
+    )
+    rec_exists, rec_valid, rec_uuid = _inspect_x86sim_freeze_file(
+        paths.native_freeze_dir / f"{check_name}.json"
+    )
+    return bool(
+        rec_exists
+        and rec_valid
+        and (rec_uuid is None or (bool(target_slot_uuids) and rec_uuid in target_slot_uuids))
+    )
 
 
 def _retire_completed_cool_siblings(
@@ -1710,9 +1765,12 @@ def _callable_declares_kwarg(fn: Any, kwarg_name: str) -> bool:
     )
 
 
-def _inspect_x86sim_freeze_record(paths: SimboxPaths, device_name: str) -> tuple[bool, str | None]:
-    """Return ``(record_exists, verified_device_uuid)`` for an x86sim freeze metadata file."""
-    freeze_path = paths.native_freeze_dir / f"{device_name}.json"
+_MAX_X86SIM_FREEZE_RECORD_BYTES = 64 * 1024
+_MAX_X86SIM_FREEZE_DIR_SCAN = 256
+
+
+def _inspect_x86sim_freeze_file(freeze_path: Path) -> tuple[bool, bool, str | None]:
+    """Return ``(record_exists, record_valid, verified_device_uuid)`` for a freeze JSON file."""
     open_flags = (
         os.O_RDONLY
         | getattr(os, "O_NOFOLLOW", 0)
@@ -1724,12 +1782,12 @@ def _inspect_x86sim_freeze_record(paths: SimboxPaths, device_name: str) -> tuple
         fd = os.open(freeze_path, open_flags)
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
-            return False, None
+            return False, False, None
         chunks: list[bytes] = []
         total = 0
-        max_bytes = 64 * 1024
-        while total < max_bytes:
-            chunk = os.read(fd, min(4096, max_bytes - total))
+        max_bytes = _MAX_X86SIM_FREEZE_RECORD_BYTES
+        while total <= max_bytes:
+            chunk = os.read(fd, min(4096, (max_bytes + 1) - total))
             if not chunk:
                 break
             chunks.append(chunk)
@@ -1738,24 +1796,60 @@ def _inspect_x86sim_freeze_record(paths: SimboxPaths, device_name: str) -> tuple
         if exc.errno not in {errno.ENOENT, errno.ENOTDIR, getattr(errno, "ELOOP", -1)}:
             try:
                 if stat.S_ISREG(os.lstat(freeze_path).st_mode):
-                    return True, None
+                    return True, False, None
             except OSError:
                 pass
-        return False, None
+        return False, False, None
     finally:
         if fd >= 0:
             with contextlib.suppress(OSError):
                 os.close(fd)
+    if total > max_bytes:
+        return True, False, None
     try:
-        doc = strict_json_loads(b"".join(chunks).decode("utf-8", errors="replace"))
-    except (json.JSONDecodeError, ValueError, RecursionError):
-        return True, None
+        doc = strict_json_loads(b"".join(chunks).decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
+        return True, False, None
     if not isinstance(doc, Mapping):
-        return True, None
+        return True, False, None
     rec = FrozenDeviceRecord.from_dict(doc)
     if rec is None:
-        return True, None
-    return True, rec.device_uuid
+        return True, False, None
+    return True, True, rec.device_uuid
+
+
+def _inspect_x86sim_freeze_record(paths: SimboxPaths, device_name: str) -> tuple[bool, str | None]:
+    """Return ``(record_exists, verified_device_uuid)`` for an x86sim freeze metadata file."""
+    exists, _valid, rec_uuid = _inspect_x86sim_freeze_file(
+        paths.native_freeze_dir / f"{device_name}.json"
+    )
+    return exists, rec_uuid
+
+
+def _has_verified_x86sim_freeze_record_for_uuid(
+    paths: SimboxPaths,
+    expected_uuid: str,
+    *,
+    skip_names: frozenset[str] = frozenset(),
+) -> bool:
+    """Return True if any valid freeze file in ``native_freeze_dir`` binds to ``expected_uuid``."""
+    try:
+        with os.scandir(paths.native_freeze_dir) as entries:
+            scanned = 0
+            for entry in entries:
+                if not entry.name.endswith(".json") or entry.is_symlink():
+                    continue
+                if entry.name[:-5] in skip_names:
+                    continue
+                scanned += 1
+                if scanned > _MAX_X86SIM_FREEZE_DIR_SCAN:
+                    break
+                exists, valid, rec_uuid = _inspect_x86sim_freeze_file(Path(entry.path))
+                if exists and valid and rec_uuid == expected_uuid:
+                    return True
+    except OSError:
+        return False
+    return False
 
 
 def _x86sim_freeze_record_matches(
@@ -1768,12 +1862,38 @@ def _x86sim_freeze_record_matches(
     if not exists:
         return False, False
     if not expected_uuids:
-        return True, False
+        return False, True
     if rec_uuid is None:
         return False, True
     if len(expected_uuids) == 1 and rec_uuid in expected_uuids:
         return True, False
+    if len(expected_uuids) > 1 and rec_uuid in expected_uuids:
+        return False, True
     return False, False
+
+
+def _check_x86sim_freeze_records(
+    paths: SimboxPaths,
+    check_names: Iterable[str],
+    expected_uuids: frozenset[str],
+) -> tuple[bool, bool]:
+    """Check candidate freeze filenames and verified UUID records in ``native_freeze_dir``."""
+    has_unverified = False
+    checked_names: set[str] = set()
+    for name in check_names:
+        if name in checked_names:
+            continue
+        checked_names.add(name)
+        confirmed, unverified = _x86sim_freeze_record_matches(paths, name, expected_uuids)
+        if confirmed:
+            return True, False
+        if unverified:
+            has_unverified = True
+    if len(expected_uuids) == 1 and _has_verified_x86sim_freeze_record_for_uuid(
+        paths, next(iter(expected_uuids)), skip_names=frozenset(checked_names)
+    ):
+        return True, False
+    return False, has_unverified
 
 
 def _has_x86sim_freeze_record(paths: SimboxPaths, device_name: str) -> bool:
@@ -1890,19 +2010,71 @@ def _entry_live_state_with_freeze_info(
     if raw_state is None and isinstance(entry.get("running"), bool):
         raw_state = "running" if entry["running"] else "stopped"
     normalized = _normalize_live_device_state(raw_state, frozen=is_frozen_entry)
-    if backend is BackendKind.LINUX_X86SIM and normalized != "cold":
+    if backend is BackendKind.LINUX_X86SIM and normalized not in {"cold", "frozen"}:
         entry_uuid = _extract_entry_identity(entry, backend=backend)[1]
         expected_uuids = frozenset({entry_uuid}) if entry_uuid is not None else frozenset()
-        has_unverified = False
-        for name in check_names:
-            confirmed, unverified = _x86sim_freeze_record_matches(paths, name, expected_uuids)
-            if confirmed:
-                return "frozen", False
-            if unverified:
-                has_unverified = True
-        if has_unverified:
+        confirmed, unverified = _check_x86sim_freeze_records(paths, check_names, expected_uuids)
+        if confirmed:
+            return "frozen", False
+        if unverified:
             return "unknown", True
     return normalized, False
+
+
+def _evaluate_all_stored_uuid_candidates(
+    paths: SimboxPaths,
+    backend: BackendKind,
+    *,
+    all_candidate_uuids: set[str],
+    raw_search_uuids: Sequence[str],
+    non_uuid_search_terms: Sequence[str],
+    parsed_entries: Sequence[tuple[Mapping[str, Any], str | None, str | None, tuple[str, ...]]],
+    has_stable_cool_identity: bool,
+) -> tuple[bool, bool]:
+    """Return ``(all_stored_uuids_cooled, any_unverified_freeze)`` across every stored UUID."""
+    uuid_to_entries: dict[
+        str, list[tuple[Mapping[str, Any], str | None, str | None, tuple[str, ...]]]
+    ] = {}
+    for item in parsed_entries:
+        if item[2] is not None and item[2] in all_candidate_uuids:
+            uuid_to_entries.setdefault(item[2], []).append(item)
+    raw_uuids_by_norm: dict[str, list[str]] = {}
+    for raw_u in raw_search_uuids:
+        norm_u = _extract_uuid(raw_u)
+        if norm_u is not None:
+            raw_uuids_by_norm.setdefault(norm_u, []).append(raw_u)
+
+    all_cooled = has_stable_cool_identity
+    any_unverified = False
+    for cand_uuid in all_candidate_uuids:
+        cand_entries = uuid_to_entries.get(cand_uuid, ())
+        if cand_entries:
+            for entry_c, raw_u_c, _norm_u_c, names_c in cand_entries:
+                entry_ids_c: list[str] = [*([] if raw_u_c is None else [raw_u_c]), *names_c]
+                if backend is BackendKind.LINUX_X86SIM:
+                    entry_ids_c.extend(raw_uuids_by_norm.get(cand_uuid, ()))
+                    entry_ids_c.append(cand_uuid)
+                    entry_ids_c.extend(non_uuid_search_terms)
+                st_c, unv_c = _entry_live_state_with_freeze_info(
+                    paths, backend, entry_c, entry_ids_c
+                )
+                if unv_c:
+                    any_unverified = True
+                if st_c not in _COOLED_STATES:
+                    all_cooled = False
+        elif backend is BackendKind.LINUX_X86SIM:
+            absent_names = [
+                *raw_uuids_by_norm.get(cand_uuid, ()),
+                cand_uuid,
+                *non_uuid_search_terms,
+            ]
+            _confirmed, unv_absent = _check_x86sim_freeze_records(
+                paths, absent_names, frozenset({cand_uuid})
+            )
+            if unv_absent:
+                any_unverified = True
+                all_cooled = False
+    return all_cooled and not any_unverified, any_unverified
 
 
 def _entry_live_state(
@@ -1977,6 +2149,11 @@ def _probe_live_device(
     raw_search_uuids = (
         [t for t in search_terms if _is_uuid(t)] if backend is not BackendKind.ANDROID else []
     )
+    non_uuid_search_terms = (
+        tuple(t for t in search_terms if not _is_uuid(t))
+        if backend is not BackendKind.ANDROID
+        else ()
+    )
     search_uuids = {_extract_uuid(t) for t in raw_search_uuids}
     # CodeRabbit R5 #1: Retain a uniquely verified UUID from stored aliases even when live
     # inventory probing fails or driver omits list_devices().
@@ -2019,11 +2196,16 @@ def _probe_live_device(
             )
 
     if raw_entries is None:
+        primary_expected_uuids = (
+            frozenset({direct_uuid})
+            if direct_uuid is not None
+            else frozenset(u for u in search_uuids if u is not None)
+        )
         confirmed_frozen, unverified_freeze = (
-            _x86sim_freeze_record_matches(
+            _check_x86sim_freeze_records(
                 paths,
-                device_name,
-                frozenset(u for u in search_uuids if u is not None),
+                (device_name, *non_uuid_search_terms),
+                primary_expected_uuids,
             )
             if backend is BackendKind.LINUX_X86SIM
             else (False, False)
@@ -2078,11 +2260,16 @@ def _probe_live_device(
     # - When a display-name slot already has stored UUID(s), search only those stored UUIDs so
     #   display-name reuse never hijacks a different UUID.
     matched: list[tuple[Mapping[str, Any], str | None, str | None, tuple[str, ...]]] = []
+    all_candidate_uuids: set[str] = (
+        {u for u in search_uuids if u is not None}
+        | ({direct_uuid} if direct_uuid is not None else set())
+        if backend is not BackendKind.ANDROID
+        else set()
+    )
     eval_all_uuids = (
         evaluate_all_stored_uuids
-        and direct_uuid is not None
         and backend is not BackendKind.ANDROID
-        and bool(search_uuids - {direct_uuid})
+        and bool(all_candidate_uuids)
     )
     if direct_uuid is not None and backend is not BackendKind.ANDROID:
         for item in parsed_entries:
@@ -2134,38 +2321,47 @@ def _probe_live_device(
     )
     has_complete_cool_coverage = has_stable_cool_identity and not probe_missed_stored_uuids
     all_stored_uuids_cooled: bool | None = None
-    if eval_all_uuids and direct_uuid is not None:
-        all_candidate_uuids: set[str] = {u for u in search_uuids if u is not None} | {direct_uuid}
-        uuid_to_entries: dict[
-            str, list[tuple[Mapping[str, Any], str | None, str | None, tuple[str, ...]]]
-        ] = {}
-        for item in parsed_entries:
-            if item[2] is not None and item[2] in all_candidate_uuids:
-                uuid_to_entries.setdefault(item[2], []).append(item)
-        all_stored_uuids_cooled = has_stable_cool_identity
-        if all_stored_uuids_cooled:
-            for cand_uuid in all_candidate_uuids:
-                for entry_c, raw_u_c, _norm_u_c, names_c in uuid_to_entries.get(cand_uuid, ()):
-                    entry_ids_c = [*([] if raw_u_c is None else [raw_u_c]), *names_c]
-                    if (
-                        _entry_live_state(paths, backend, entry_c, entry_ids_c)
-                        not in _COOLED_STATES
-                    ):
-                        all_stored_uuids_cooled = False
-                        break
-                if not all_stored_uuids_cooled:
-                    break
+    any_candidate_unverified_freeze = False
+    if eval_all_uuids:
+        all_stored_uuids_cooled, any_candidate_unverified_freeze = (
+            _evaluate_all_stored_uuid_candidates(
+                paths,
+                backend,
+                all_candidate_uuids=all_candidate_uuids,
+                raw_search_uuids=raw_search_uuids,
+                non_uuid_search_terms=non_uuid_search_terms,
+                parsed_entries=parsed_entries,
+                has_stable_cool_identity=has_stable_cool_identity,
+            )
+        )
 
     if not matched:
-        confirmed_frozen, unverified_freeze = (
-            _x86sim_freeze_record_matches(
-                paths,
-                device_name,
-                frozenset(u for u in search_uuids if u is not None),
+        if eval_all_uuids and direct_uuid is None and len(all_candidate_uuids) > 1:
+            # Every stored candidate UUID and display alias was already evaluated per-UUID in
+            # _evaluate_all_stored_uuid_candidates; do not treat one candidate's verified freeze
+            # file as unverified against the combined multi-UUID set.
+            confirmed_frozen, primary_unverified_freeze = False, False
+        else:
+            primary_expected_uuids = (
+                frozenset({direct_uuid})
+                if direct_uuid is not None
+                else frozenset(u for u in search_uuids if u is not None)
             )
-            if backend is BackendKind.LINUX_X86SIM
-            else (False, False)
-        )
+            absent_primary_names: list[str] = [device_name]
+            if direct_uuid is not None:
+                absent_primary_names.extend(
+                    u for u in raw_search_uuids if _extract_uuid(u) == direct_uuid
+                )
+                absent_primary_names.append(direct_uuid)
+            else:
+                absent_primary_names.extend(raw_search_uuids)
+            absent_primary_names.extend(non_uuid_search_terms)
+            confirmed_frozen, primary_unverified_freeze = (
+                _check_x86sim_freeze_records(paths, absent_primary_names, primary_expected_uuids)
+                if backend is BackendKind.LINUX_X86SIM
+                else (False, False)
+            )
+        unverified_freeze = primary_unverified_freeze or any_candidate_unverified_freeze
         frozen_state = "frozen" if confirmed_frozen else "cold"
         preserved_uuids = raw_search_uuids if backend is not BackendKind.ANDROID else []
         fallback_persistent = _merge_aliases(
@@ -2215,9 +2411,12 @@ def _probe_live_device(
             raw_canonical_uuid=fallback_raw_uuid,
             name_reassigned_to_other_uuid=name_reassigned_to_other_uuid,
             all_candidates_cooled=(
-                all_stored_uuids_cooled
-                if all_stored_uuids_cooled is not None
-                else (has_complete_cool_coverage and not unverified_freeze)
+                not unverified_freeze
+                and (
+                    all_stored_uuids_cooled
+                    if all_stored_uuids_cooled is not None
+                    else has_complete_cool_coverage
+                )
             ),
             unverified_freeze_record=unverified_freeze,
         )
@@ -2262,9 +2461,21 @@ def _probe_live_device(
             preserve_primary=device_name,
             max_items=None,
         )
-        live_state, unverified_freeze = _entry_live_state_with_freeze_info(
-            paths, backend, entry, guard_aliases
+        freeze_check_names: Iterable[str] = (
+            _merge_aliases(
+                guard_aliases,
+                non_uuid_search_terms,
+                backend=backend,
+                preserve_primary=device_name,
+                max_items=None,
+            )
+            if backend is BackendKind.LINUX_X86SIM
+            else guard_aliases
         )
+        live_state, primary_unverified_freeze = _entry_live_state_with_freeze_info(
+            paths, backend, entry, freeze_check_names
+        )
+        unverified_freeze = primary_unverified_freeze or any_candidate_unverified_freeze
         return _LiveDeviceProbe(
             live_state=live_state,
             entry=entry,
@@ -2278,12 +2489,15 @@ def _probe_live_device(
             name_reassigned_to_other_uuid=name_reassigned_to_other_uuid,
             inventory_confirmed_uuid=norm_uuid,
             all_candidates_cooled=(
-                all_stored_uuids_cooled
-                if all_stored_uuids_cooled is not None
-                else (
-                    not android_row_ambiguous
-                    and has_complete_cool_coverage
-                    and live_state in _COOLED_STATES
+                not unverified_freeze
+                and (
+                    all_stored_uuids_cooled
+                    if all_stored_uuids_cooled is not None
+                    else (
+                        not android_row_ambiguous
+                        and has_complete_cool_coverage
+                        and live_state in _COOLED_STATES
+                    )
                 )
             ),
             unverified_freeze_record=unverified_freeze,
@@ -2296,6 +2510,7 @@ def _probe_live_device(
     all_ephemeral: list[str] = []
     observed_states: list[str] = []
     any_row_marked_ambiguous = False
+    ambig_unverified_freeze = any_candidate_unverified_freeze
     for entry, raw_uuid, _norm_uuid, names in matched:
         entry_ids = [*([] if raw_uuid is None else [raw_uuid]), *names]
         all_guard.extend(entry_ids)
@@ -2303,9 +2518,19 @@ def _probe_live_device(
             if entry.get("ambiguous") is True:
                 any_row_marked_ambiguous = True
             all_ephemeral.extend(_extract_live_android_serials(entry))
-        observed_states.append(_entry_live_state(paths, backend, entry, entry_ids))
+        st_m, unv_m = _entry_live_state_with_freeze_info(
+            paths,
+            backend,
+            entry,
+            (*entry_ids, *non_uuid_search_terms)
+            if backend is BackendKind.LINUX_X86SIM
+            else entry_ids,
+        )
+        if unv_m:
+            ambig_unverified_freeze = True
+        observed_states.append(st_m)
 
-    all_cooled = (
+    all_cooled = not ambig_unverified_freeze and (
         all_stored_uuids_cooled
         if all_stored_uuids_cooled is not None
         else (
@@ -2341,6 +2566,7 @@ def _probe_live_device(
         ambiguous_names=ambiguous_names,
         live_ephemeral_aliases=tuple(dict.fromkeys(all_ephemeral)),
         all_candidates_cooled=all_cooled,
+        unverified_freeze_record=ambig_unverified_freeze,
     )
 
 
@@ -6803,6 +7029,7 @@ def _cool_pool_device_impl(
                     "allow_stop": clean_allow_stop,
                     "dry_run": clean_dry_run,
                     "dispatched": False,
+                    "selected_op": selected_op,
                     **(
                         {"missing_expected_serials": True}
                         if selected_op == "unsupported_serial_binding"
@@ -6939,7 +7166,10 @@ def _cool_pool_device_impl(
                     started=started,
                 )
                 if probe_refusal is not None:
-                    return probe_refusal
+                    return replace(
+                        probe_refusal,
+                        data={**probe_refusal.data, "selected_op": selected_op},
+                    )
 
                 refusal, existing_slot, final_persistent, final_guard = (
                     _evaluate_cool_guards_locked(
@@ -7145,7 +7375,11 @@ def _cool_pool_device_impl(
                         slot=existing_slot,
                         duration_ms=_duration_ms(started),
                         warnings=(warn,),
-                        data={"missing_driver": clean_backend.value, "dry_run": clean_dry_run},
+                        data={
+                            "missing_driver": clean_backend.value,
+                            "dry_run": clean_dry_run,
+                            "selected_op": selected_op,
+                        },
                     )
 
                 # CodeRabbit R4 #2 & R5 #1: Bind cooling dispatch to the exact verified device
@@ -7175,6 +7409,7 @@ def _cool_pool_device_impl(
                         data={
                             "canonical_uuid": probe.raw_canonical_uuid,
                             "dry_run": clean_dry_run,
+                            "selected_op": selected_op,
                         },
                     )
 
@@ -7210,6 +7445,7 @@ def _cool_pool_device_impl(
                         data={
                             "canonical_uuid": probe.raw_canonical_uuid,
                             "dry_run": clean_dry_run,
+                            "selected_op": selected_op,
                         },
                     )
                 if storage_redirected:
@@ -7318,7 +7554,7 @@ def _cool_pool_device_impl(
                         slot=existing_slot,
                         duration_ms=_duration_ms(started),
                         warnings=(warn,),
-                        data={"error_type": type(exc).__name__},
+                        data={"error_type": type(exc).__name__, "selected_op": selected_op},
                     )
 
                 pre_cool_slot_uuids = (
@@ -7521,6 +7757,7 @@ def _cool_pool_device_impl(
                 data={
                     "guard_exclusivity_lost": True,
                     "dispatched": False,
+                    "selected_op": selected_op,
                     "guard_renewal_failures": list(abort_failures),
                 },
             )
@@ -7683,7 +7920,11 @@ def _cool_pool_device_impl(
         result_transition = transition
         result_detail = sanitize_detail(detail)
         result_warnings: list[str] = list(warnings)
-        out_data: dict[str, Any] = dict(extra_data)
+        out_data: dict[str, Any] = {
+            **extra_data,
+            "selected_op": selected_op,
+            "dispatch_device": dispatch_device_name,
+        }
 
         with warm_pool_lock(clean_paths):
             if heartbeat is not None:
@@ -7797,7 +8038,8 @@ def _cool_pool_device_impl(
                 target_slot_id=target_slot_id,
                 dispatch_device_name=dispatch_device_name,
                 selected_op=selected_op,
-                has_pending_release_cool=has_pending_release_cool,
+                cooling_pending=cur_slot.cooling_pending,
+                late_cool_eligible=cur_slot.late_cool_eligible,
                 backend_stop_ok=ok,
                 final_state=final_state,
                 cool_covered_primary=cool_covered_all_stored_candidates,
@@ -8170,8 +8412,8 @@ def release_warm_slot(
                 slot_id=slot_id,
                 device_name=clean_name,
                 backend=clean_backend,
-                state="warm",
-                previous_state="warm",
+                state="unknown",
+                previous_state=None,
                 transition="identity_unresolved",
                 detail=sanitize_detail(raw_ambig, max_len=MAX_DETAIL_LENGTH),
                 slot=None,
@@ -8181,6 +8423,7 @@ def release_warm_slot(
                     "released": False,
                     "cool_failed": True,
                     "dispatched": False,
+                    "readiness_observed": False,
                     "ambiguous_pending": True,
                     "matching_slot_ids": matching_ids,
                 },
@@ -8494,12 +8737,13 @@ def release_warm_slot(
             and not clean_allow_stop
             and cool_res.transition == "noop"
         )
-        has_persisted_freeze_record = (
-            clean_backend is BackendKind.LINUX_X86SIM
-            and _inspect_x86sim_freeze_record(clean_paths, cool_dispatch_name)[0]
-        )
-        manual_recovery_required = bool(cool_res.data.get("manual_recovery_required")) or (
-            not cool_res.ok and not cool_completed and has_persisted_freeze_record
+        manual_recovery_required = _resolve_release_manual_recovery(
+            clean_paths,
+            backend=clean_backend,
+            cool_res=cool_res,
+            cool_completed=cool_completed,
+            cool_target_slot=cool_target_slot,
+            cool_dispatch_name=cool_dispatch_name,
         )
         if cool_res.data.get("stale_release"):
             raw_detail = (
@@ -8961,11 +9205,19 @@ def reconcile_warm_pool(
                 # 5. This is a multi-UUID simulator row with pending OR direct interrupted cooling
                 #    whose candidates are not all confirmed cooled,
                 # 6. An overflow row has no resolved canonical UUID.
+                has_armable_late_cool = slot.late_cool_eligible and (
+                    slot.backend is BackendKind.LINUX_X86SIM or slot.last_released_uuid is not None
+                )
                 pending_multi_uuid_incomplete = (
-                    has_pending_or_interrupted_cool
+                    (has_pending_or_interrupted_cool or has_armable_late_cool)
                     and not probe.all_candidates_cooled
-                    and slot.backend in _UUID_SIMULATOR_BACKENDS
+                    and slot.backend in _ALIAS_CAPABLE_BACKENDS
                     and len(slot_stored_uuids) > 1
+                )
+                preserve_unverified_freeze_aliases = (
+                    probe.unverified_freeze_record
+                    and not preserve_lease
+                    and slot.backend is BackendKind.LINUX_X86SIM
                 )
                 if (
                     probe.ambiguous_display_name
@@ -8973,6 +9225,7 @@ def reconcile_warm_pool(
                     or active_unanchored_sim_lease
                     or unanchored_sim_cool_pending
                     or pending_multi_uuid_incomplete
+                    or preserve_unverified_freeze_aliases
                     or (
                         probe.canonical_uuid is None
                         and slot.backend is not BackendKind.ANDROID
