@@ -9,6 +9,7 @@ import re
 import signal
 import time
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -423,16 +424,6 @@ class TurboPoolMixin(TurboAutomationMixin):
                     if exc.cause is not None and not isinstance(exc.cause, Exception):
                         raise exc.cause from exc
                     raise IphoneBridgeError(exc.message) from exc
-                post_freeze_uuid = (
-                    self._probe_device_uuid(clean_dev, timeout=clean_timeout)
-                    if pre_freeze_uuid is not None
-                    else None
-                )
-                verified_uuid = (
-                    post_freeze_uuid
-                    if pre_freeze_uuid is not None and post_freeze_uuid == pre_freeze_uuid
-                    else None
-                )
                 record = FrozenDeviceRecord(
                     device=clean_dev,
                     method="cgroup_v2",
@@ -441,7 +432,6 @@ class TurboPoolMixin(TurboAutomationMixin):
                     pids=tuple(pids),
                     cgroup_dev=cg_dev,
                     cgroup_ino=cg_ino,
-                    device_uuid=verified_uuid,
                 )
             else:
                 my_uid = os.geteuid()
@@ -483,25 +473,20 @@ class TurboPoolMixin(TurboAutomationMixin):
                     raise IphoneBridgeError(
                         f"All processes for native device {clean_dev!r} exited before freeze"
                     )
-                post_freeze_uuid = (
-                    self._probe_device_uuid(clean_dev, timeout=clean_timeout)
-                    if pre_freeze_uuid is not None
-                    else None
-                )
-                verified_uuid = (
-                    post_freeze_uuid
-                    if pre_freeze_uuid is not None and post_freeze_uuid == pre_freeze_uuid
-                    else None
-                )
                 record = FrozenDeviceRecord(
                     device=clean_dev,
                     method="sigstop",
                     frozen_at=now_iso,
                     cgroup_freeze_file=None,
                     pids=tuple(stopped),
-                    device_uuid=verified_uuid,
                 )
+            # The device is already paused. Keep the recovery record available for rollback
+            # if the inventory query is interrupted before the record reaches disk.
             try:
+                if pre_freeze_uuid is not None:
+                    observed_uuid = self._probe_device_uuid(clean_dev, timeout=clean_timeout)
+                    if observed_uuid == pre_freeze_uuid:
+                        record = replace(record, device_uuid=observed_uuid)
                 atomic_write_json(state_file, record.to_dict())
             except BaseException as exc:
                 self._thaw_record_best_effort(record, proc_root=proc_root, cgroup_root=cgroup_root)

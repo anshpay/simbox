@@ -1673,3 +1673,52 @@ def test_dev_extended_wrappers_and_validation(
         with pytest.raises(SubprocessError) as exc_info:
             app_client.dev_device_deploy(deploy_dir, lldb=True, interactive=True)
         assert exc_info.value.returncode == interrupted_rc
+
+
+@pytest.mark.parametrize("cgroup", [True, False], ids=["cgroup", "sigstop"])
+@pytest.mark.parametrize("failure", [KeyboardInterrupt, RuntimeError])
+def test_freeze_rolls_back_interrupted_identity_probe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    cgroup: bool,
+    failure: type[BaseException],
+) -> None:
+    """An exception after freezing must not strand a device without a thaw record."""
+    paths = SimboxPaths(tmp_path / "simbox-home")
+    events: list[str] = []
+    cg_file = tmp_path / "cgroup.freeze"
+
+    def inventory() -> list[dict[str, str]]:
+        if events:
+            raise failure("post-freeze inventory")
+        return [{"id": "11111111-aaaa-4bbb-8ccc-111111111111", "name": "phone"}]
+
+    def write_freeze(path: Path, value: str, **kwargs: Any) -> tuple[int, int]:
+        assert path == cg_file
+        if value == "0":
+            assert kwargs["expected_identity"] == (41, 52)
+        events.append(value)
+        return 41, 52
+
+    def send_signal(fd: int, sig: int) -> None:
+        events.append(signal.Signals(sig).name)
+
+    client = NativeTurboClient(paths=paths, list_devices_fn=inventory)
+    monkeypatch.setattr(client, "ps", lambda *_a, **_kw: {"processes": [{"linux_pid": 42424}]})
+    monkeypatch.setattr(
+        "simbox.turbo.pool._discover_device_pids", lambda *_a, **_kw: [(42424, 98765)]
+    )
+    monkeypatch.setattr(
+        "simbox.turbo.pool._find_dedicated_cgroup_freeze_file", lambda *_a, **_kw: cg_file
+    )
+    monkeypatch.setattr("simbox.turbo.pool._write_cgroup_freeze_value", write_freeze)
+    monkeypatch.setattr(
+        "simbox.turbo.pool._open_verified_pidfd",
+        lambda *_a, **_kw: os.open(os.devnull, os.O_RDONLY),
+    )
+    monkeypatch.setattr(signal, "pidfd_send_signal", send_signal, raising=False)
+
+    with pytest.raises(failure, match="post-freeze inventory"):
+        client.freeze_device("phone", exclusive_cgroup=cgroup)
+    assert events == (["1", "0"] if cgroup else ["SIGSTOP", "SIGCONT"])
+    assert not (paths.native_freeze_dir / "phone.json").exists()
