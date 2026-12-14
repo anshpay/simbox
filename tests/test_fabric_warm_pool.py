@@ -14922,9 +14922,11 @@ class TestWarmPoolRound27Regressions:
             ) -> DriverActionResult:
                 nonlocal in_flight_checked
                 leases_dir = self._target_paths.home / "interop" / "leases"
-                # Cooling guard uses canonical emulator-5556.json (no duplicate uppercase file).
-                assert (leases_dir / "emulator-5556.json").is_file()
-                assert not (leases_dir / "EMULATOR-5556.json").exists()
+                # Cooling guard uses canonical emulator-5556.json (case-insensitive-FS safe check).
+                serial_entries = [
+                    p.name for p in leases_dir.iterdir() if p.name.lower() == "emulator-5556.json"
+                ]
+                assert serial_entries == ["emulator-5556.json"]
                 with pytest.raises(FabricError, match="already leased"):
                     acquire_simlock_lease(
                         self._target_paths,
@@ -15191,3 +15193,126 @@ class TestWarmPoolRound27Regressions:
         assert res_u.transition == "acquired"
         assert res_u.slot is not None
         assert res_u.slot.canonical_uuid() == uuid_lower
+
+        # (f) CodeRabbit R28 #7: Exercise live inventory comparison with a driver (bypassing
+        # cached KVM rows) — reconcile_warm_pool and unseeded acquire MUST call list_devices()
+        # and only match exact non-Android names!
+        paths_live = SimboxPaths(home=tmp_path / "simbox-r28-kvm-live-probe")
+        snap_cold = WarmPoolSnapshot(
+            slots=(
+                WarmPoolSlot(
+                    slot_id=canonical_slot_id(BackendKind.LINUX_KVM_VM, "EMULATOR-5556"),
+                    device_name="EMULATOR-5556",
+                    backend=BackendKind.LINUX_KVM_VM,
+                    state="cold",
+                    revision=1,
+                    aliases=("EMULATOR-5556",),
+                    updated_at=now_iso,
+                ),
+                WarmPoolSlot(
+                    slot_id=canonical_slot_id(BackendKind.LINUX_KVM_VM, "emulator-5556"),
+                    device_name="emulator-5556",
+                    backend=BackendKind.LINUX_KVM_VM,
+                    state="cold",
+                    revision=1,
+                    aliases=("emulator-5556",),
+                    updated_at=now_iso,
+                ),
+            ),
+            updated_at=now_iso,
+        )
+        sf_live = warm_pool_state_path(paths_live)
+        sf_live.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        sf_live.write_text(json.dumps(snap_cold.to_dict()), encoding="utf-8")
+        os.chmod(sf_live, 0o600)
+
+        live_kvm_drv = _FakeDriver(
+            BackendKind.LINUX_KVM_VM,
+            provenance=HardwareProvenance.LINUX_KVM,
+            devices={
+                "EMULATOR-5556": {"name": "EMULATOR-5556", "state": "running"},
+                "emulator-5556": {"name": "emulator-5556", "state": "stopped"},
+            },
+        )
+        rec_live = reconcile_warm_pool(paths_live, drivers={BackendKind.LINUX_KVM_VM: live_kvm_drv})
+        assert sum(1 for c in live_kvm_drv.calls if c[0] == "list_devices") == 1
+        rec_upper = rec_live.get_slot(BackendKind.LINUX_KVM_VM, "EMULATOR-5556")
+        rec_lower = rec_live.get_slot(BackendKind.LINUX_KVM_VM, "emulator-5556")
+        assert rec_upper is not None and rec_upper.state == "warm"
+        assert rec_lower is not None and rec_lower.state == "cold"
+
+        # Unseeded pool with auto_warm=True must probe list_devices() and boot emulator-5556
+        # (never treating running EMULATOR-5556 as already-warm for emulator-5556!).
+        paths_unseeded = SimboxPaths(home=tmp_path / "simbox-r28-kvm-unseeded")
+        unseeded_drv = _FakeDriver(
+            BackendKind.LINUX_KVM_VM,
+            provenance=HardwareProvenance.LINUX_KVM,
+            devices={
+                "EMULATOR-5556": {"name": "EMULATOR-5556", "state": "running"},
+                "emulator-5556": {"name": "emulator-5556", "state": "stopped"},
+            },
+        )
+        res_unseeded = acquire_warm_slot(
+            paths_unseeded,
+            device_name="emulator-5556",
+            backend=BackendKind.LINUX_KVM_VM,
+            owner="ci-a",
+            auto_warm=True,
+            driver=unseeded_drv,
+        )
+        assert res_unseeded.ok is True
+        assert sum(1 for c in unseeded_drv.calls if c[0] == "list_devices") == 1
+        assert [c[1][0] for c in unseeded_drv.calls if c[0] == "boot_device"] == ["emulator-5556"]
+        assert res_unseeded.slot_id == canonical_slot_id(BackendKind.LINUX_KVM_VM, "emulator-5556")
+
+        # (g) CodeRabbit R28 #4: Bare built-in simlock acquired as EMULATOR-5556 and renewed via
+        # emulator-5556 (now storing resource="emulator-5556") MUST still block cached
+        # acquire_warm_slot on LINUX_KVM_VM slot EMULATOR-5556 with refused_simlock!
+        paths_bare_renew = SimboxPaths(home=tmp_path / "simbox-r28-kvm-bare-simlock-renew")
+        snap_br = WarmPoolSnapshot(
+            slots=(
+                WarmPoolSlot(
+                    slot_id=canonical_slot_id(BackendKind.LINUX_KVM_VM, "EMULATOR-5556"),
+                    device_name="EMULATOR-5556",
+                    backend=BackendKind.LINUX_KVM_VM,
+                    state="warm",
+                    revision=2,
+                    aliases=("EMULATOR-5556",),
+                    updated_at=now_iso,
+                ),
+            ),
+            updated_at=now_iso,
+        )
+        sf_br = warm_pool_state_path(paths_bare_renew)
+        sf_br.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        sf_br.write_text(json.dumps(snap_br.to_dict()), encoding="utf-8")
+        os.chmod(sf_br, 0o600)
+
+        bare_first = acquire_simlock_lease(
+            paths_bare_renew,
+            "EMULATOR-5556",
+            owner="foreign-ci",
+            ttl_seconds=300,
+            prefer_builtin=True,
+        )
+        bare_renewed = acquire_simlock_lease(
+            paths_bare_renew,
+            "emulator-5556",
+            owner="foreign-ci",
+            ttl_seconds=300,
+            reentrant=True,
+            prefer_builtin=True,
+        )
+        assert bare_renewed.lease_id == bare_first.lease_id
+        assert bare_renewed.resource == "emulator-5556"
+
+        res_br = acquire_warm_slot(
+            paths_bare_renew,
+            device_name="EMULATOR-5556",
+            backend=BackendKind.LINUX_KVM_VM,
+            owner="ci-a",
+            auto_warm=False,
+            registry=DriverRegistry(),
+        )
+        assert res_br.ok is False
+        assert res_br.transition == "refused_simlock"

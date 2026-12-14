@@ -1872,6 +1872,13 @@ def _interpret_driver_outcome(
     return True, default_ok_detail, {}
 
 
+def _canonical_bare_simlock_key(resource: str) -> str:
+    """Return the canonical built-in simlock key for a bare (unqualified) slug resource."""
+    if _is_uuid(resource) or _is_android_transient_serial(resource):
+        return resource.lower()
+    return resource
+
+
 def _normalize_simlock_resource_key(
     resource: str,
     *,
@@ -1885,7 +1892,9 @@ def _normalize_simlock_resource_key(
                 f"{prefix_lower}:{_normalize_alias_key(suffix, backend=BackendKind(prefix_lower))}"
             )
         return f"{prefix}:{_normalize_alias_key(suffix, backend=backend)}"
-    return _normalize_alias_key(resource, backend=backend)
+    # CodeRabbit R28 #4: Bare built-in simlock resources always map through the canonical built-in
+    # simlock key (lowercasing UUIDs and emulator-<digits>), matching interop.py across renewals!
+    return _canonical_bare_simlock_key(resource)
 
 
 def _list_active_simlock_leases(paths: SimboxPaths, *, now: datetime) -> tuple[SimlockLease, ...]:
@@ -1921,15 +1930,15 @@ def _find_active_simlock_leases(
             continue
         if backend is BackendKind.ANDROID and _is_android_transient_serial(alias):
             continue
-        norm = _normalize_alias_key(alias, backend=backend)
-        candidate_keys.add(norm)
-        candidate_keys.add(f"{backend.value}:{norm}")
+        norm_alias = _normalize_alias_key(alias, backend=backend)
+        candidate_keys.add(_canonical_bare_simlock_key(alias))
+        candidate_keys.add(f"{backend.value}:{norm_alias}")
     for live_alias in extra_live_aliases:
         if not isinstance(live_alias, str) or not live_alias:
             continue
-        norm = _normalize_alias_key(live_alias, backend=backend)
-        candidate_keys.add(norm)
-        candidate_keys.add(f"{backend.value}:{norm}")
+        norm_live = _normalize_alias_key(live_alias, backend=backend)
+        candidate_keys.add(_canonical_bare_simlock_key(live_alias))
+        candidate_keys.add(f"{backend.value}:{norm_live}")
     if not candidate_keys:
         return ()
     leases = (
@@ -1958,7 +1967,12 @@ def _is_distinct_uuid_cool_guard(
     res_key = _normalize_simlock_resource_key(lease.resource, backend=backend)
     if ":" in res_key:
         res_key = res_key.split(":", 1)[1]
-    if res_key not in ambiguous_names:
+        matches_ambiguous = res_key in ambiguous_names
+    else:
+        matches_ambiguous = res_key in ambiguous_names or res_key in {
+            _canonical_bare_simlock_key(name) for name in ambiguous_names
+        }
+    if not matches_ambiguous:
         return False
     op_id = lease.owner.removeprefix(_COOL_GUARD_OWNER_PREFIX)
     if not op_id:

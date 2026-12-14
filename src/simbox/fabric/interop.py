@@ -503,7 +503,10 @@ def _parse_iso_utc(raw: str) -> datetime | None:
         return None
     if dt.tzinfo is None:
         return None
-    return dt.astimezone(UTC)
+    try:
+        return dt.astimezone(UTC)
+    except (OverflowError, ValueError):
+        return None
 
 
 def _is_case_insensitive_simlock_key(resource: str) -> bool:
@@ -546,13 +549,14 @@ def _find_matching_simlock_lease_files_locked(
     resource: str,
     now: datetime,
 ) -> tuple[Path, list[tuple[Path, SimlockLease | None]]]:
-    """Find the canonical lease file and ALL matching lease records under ``_simlock_dir_lock``.
+    """Find the canonical lease file and ALL matching directory entries under ``_simlock_dir_lock``.
 
-    Uses an O(1) direct check for ordinary case-sensitive slugs and scans regular non-symlink
-    ``.json`` files in ``leases_dir`` for case-insensitive keys (UUIDs / Android serials) so
-    pre-existing alternate-spelling legacy files participate in contention, renewal, and release.
-    Deduplicates by ``(st_dev, st_ino)`` so case-insensitive filesystems (macOS APFS) never treat
-    two case-variant paths to the same inode as distinct files.
+    Uses an O(1) direct check for ordinary case-sensitive slugs and enumerates
+    ``leases_dir.iterdir()`` once for case-insensitive keys (UUIDs / Android serials):
+    - On case-insensitive volumes (macOS APFS), ``iterdir()`` yields the single directory entry
+      once.
+    - On case-sensitive volumes (Linux), ``iterdir()`` yields every distinct directory entry
+      (including hard-linked alternate-case entries) so renewal and release clean up all of them.
     """
     canonical_key = _canonical_simlock_lease_key(resource)
     canonical_file = leases_dir / f"{canonical_key}.json"
@@ -562,21 +566,10 @@ def _find_matching_simlock_lease_files_locked(
         return canonical_file, []
 
     matches: list[tuple[Path, SimlockLease | None]] = []
-    seen_paths: set[Path] = set()
-    seen_inodes: set[tuple[int, int]] = set()
-    if canonical_file.is_file() and not canonical_file.is_symlink():
-        seen_paths.add(canonical_file)
-        canon_id = _lstat_file_identity(canonical_file)
-        if canon_id is not None:
-            seen_inodes.add(canon_id)
-        matches.append((canonical_file, _read_lease_file(canonical_file, now)))
     for entry in sorted(leases_dir.iterdir(), key=lambda p: p.name):
-        if entry in seen_paths or not entry.name.endswith(".json"):
+        if not entry.name.endswith(".json"):
             continue
         if not entry.is_file() or entry.is_symlink():
-            continue
-        entry_id = _lstat_file_identity(entry)
-        if entry_id is not None and entry_id in seen_inodes:
             continue
         stem = entry.name[:-5]
         stem_matches = _canonical_simlock_lease_key(stem) == canonical_key
@@ -585,10 +578,8 @@ def _find_matching_simlock_lease_files_locked(
             lease is not None and _canonical_simlock_lease_key(lease.resource) == canonical_key
         )
         if stem_matches or resource_matches:
-            seen_paths.add(entry)
-            if entry_id is not None:
-                seen_inodes.add(entry_id)
             matches.append((entry, lease))
+    matches.sort(key=lambda item: (item[0].name != canonical_file.name, item[0].name))
     return canonical_file, matches
 
 
@@ -603,7 +594,7 @@ def _read_lease_file(lease_path: Path, now: datetime) -> SimlockLease | None:
     try:
         raw = read_bounded_regular_bytes(lease_path, MAX_SIMLOCK_LEASE_BYTES)
         data = strict_json_loads(raw.decode("utf-8"))
-    except (SimboxError, OSError, UnicodeDecodeError, ValueError):
+    except (SimboxError, OSError, UnicodeDecodeError, ValueError, OverflowError):
         return None
     if not isinstance(data, Mapping):
         return None
@@ -1377,7 +1368,21 @@ def acquire_simlock_lease(
                 )
 
         if active_matches:
-            # Matches are ordered canonical-first so an active canonical lease_id is preferred.
+            # CodeRabbit R28 #3: Refuse reentrant renewal when matching files carry distinct
+            # active lease IDs (even with matching owner string!) without mutating any record.
+            distinct_active_ids = {active_lease.lease_id for _mp, active_lease in active_matches}
+            if len(distinct_active_ids) > 1:
+                ids_desc = ", ".join(sorted(distinct_active_ids))
+                raise FabricError(
+                    f"Cannot renew {clean_resource!r} for owner {clean_owner!r}: multiple active "
+                    f"built-in leases exist ({ids_desc}); release conflicting lease(s) first.",
+                    hint=(
+                        "Release individual lease IDs with "
+                        f"'simbox interop simlock release {clean_resource} "
+                        "--lease-id <lease_id>' or pass '--force'."
+                    ),
+                )
+            # Matches are ordered canonical-first; all active matches share this single lease_id.
             existing = active_matches[0][1]
             lease_id = existing.lease_id
             if process_scoped is None and clean_owner_pid is None:
