@@ -11460,3 +11460,375 @@ class TestWarmPoolRound18Regressions:
         assert sb2 is not None
         assert sb2.state == "cold"
         assert sb2.last_error is None
+
+
+class TestWarmPoolRound19Regressions:
+    """Direct regression tests for all 3 CodeRabbit Round 19 review-body findings."""
+
+    def test_android_single_row_ambiguous_inventory_blocks_cached_grant_and_preserves_serials(
+        self, tmp_path: Path
+    ) -> None:
+        """CodeRabbit R19 #1: single-row Android ambiguity blocks cache and guards all serials."""
+        orig_exp = (datetime.now(UTC) + timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
+
+        def _seed_leased_android(home: Path) -> SimboxPaths:
+            p = SimboxPaths(home=home)
+            now_iso = utc_now_iso()
+            snap = WarmPoolSnapshot(
+                slots=(
+                    WarmPoolSlot(
+                        slot_id=canonical_slot_id(BackendKind.ANDROID, "pixel9"),
+                        device_name="pixel9",
+                        backend=BackendKind.ANDROID,
+                        state="leased",
+                        lease_owner="holder",
+                        lease_id="wpl-r19-and",
+                        lease_expires_at=orig_exp,
+                        aliases=("pixel9",),
+                        identity_unresolved=False,
+                        updated_at=now_iso,
+                    ),
+                ),
+                updated_at=now_iso,
+            )
+            sf = warm_pool_state_path(p)
+            sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            sf.write_text(json.dumps(snap.to_dict()), encoding="utf-8")
+            os.chmod(sf, 0o600)
+            return p
+
+        class _TransientThenSingleRowAndroidDriver(_FakeDriver):
+            def __init__(self, post_rows: list[dict[str, Any]], *, fail_first: bool = True) -> None:
+                super().__init__(
+                    BackendKind.ANDROID,
+                    provenance=HardwareProvenance.ANDROID_HOST,
+                )
+                self._post_rows = post_rows
+                self._fail_first = fail_first
+                self._list_calls = 0
+
+            def list_devices(self) -> list[dict[str, Any]]:
+                self.calls.append(("list_devices", (), {}))
+                self._list_calls += 1
+                if self._fail_first and self._list_calls == 1:
+                    raise FabricError("transient adb failure")
+                return [dict(row) for row in self._post_rows]
+
+            def boot_device(
+                self, device_name: str, *, preset: str | None = None, dry_run: bool = False
+            ) -> DriverActionResult:
+                self.calls.append(
+                    ("boot_device", (device_name,), {"preset": preset, "dry_run": dry_run})
+                )
+                return DriverActionResult(
+                    ok=True,
+                    backend=self._backend,
+                    node_id=self._node_id,
+                    action="boot-device",
+                    device=device_name,
+                    detail="Booted",
+                )
+
+        # 1. Exact built-in AndroidDriver single-row ambiguity shape:
+        # {"name": "pixel9", "state": "offline", "ambiguous": True, "serials": [5554, 5556]}
+        ambiguous_row = {
+            "name": "pixel9",
+            "state": "offline",
+            "ambiguous": True,
+            "serials": ["emulator-5554", "emulator-5556"],
+        }
+        paths_ambig = _seed_leased_android(tmp_path / "simbox-r19-single-row-ambig")
+        warm_res = warm_pool_device(
+            paths_ambig,
+            device_name="pixel9",
+            backend=BackendKind.ANDROID,
+            driver=_TransientThenSingleRowAndroidDriver([ambiguous_row]),
+        )
+        assert warm_res.ok is False
+        assert warm_res.transition == "identity_unresolved"
+        assert warm_res.state == "cold"
+        slot_mid = get_warm_pool_status(paths_ambig).get_slot(BackendKind.ANDROID, "pixel9")
+        assert slot_mid is not None
+        assert slot_mid.state == "cold"
+        assert slot_mid.identity_unresolved is True
+        assert slot_mid.lease_owner == "holder"
+        assert slot_mid.lease_id == "wpl-r19-and"
+        assert slot_mid.lease_expires_at == orig_exp
+
+        # Release keeps state="cold" + identity_unresolved=True; auto_warm=False acquire fails!
+        rel = release_warm_slot(
+            paths_ambig,
+            device_name="pixel9",
+            backend=BackendKind.ANDROID,
+            lease_id="wpl-r19-and",
+            owner="holder",
+            cool_after=False,
+        )
+        assert rel.ok is True
+        assert rel.state == "cold"
+        acq_cached = acquire_warm_slot(
+            paths_ambig,
+            device_name="pixel9",
+            backend=BackendKind.ANDROID,
+            owner="other-caller",
+            auto_warm=False,
+            registry=DriverRegistry(),
+        )
+        assert acq_cached.ok is False
+        assert acq_cached.transition in {"identity_unresolved", "not_warm"}
+
+        # 2. All serials from the single ambiguous row remain guarded in simlock checks!
+        acquire_simlock_lease(
+            paths_ambig,
+            "emulator-5556",
+            owner="foreign-simlock",
+            ttl_seconds=300,
+            prefer_builtin=True,
+        )
+        drv_guard = _TransientThenSingleRowAndroidDriver([ambiguous_row], fail_first=False)
+        cool_refused = cool_pool_device(
+            paths_ambig,
+            device_name="pixel9",
+            backend=BackendKind.ANDROID,
+            driver=drv_guard,
+        )
+        assert cool_refused.ok is False
+        assert cool_refused.transition == "refused_simlock"
+        assert not any(c[0] == "stop_device" for c in drv_guard.calls)
+
+        # 3. Inverse control: single running serial -> ownerless warm succeeds, release saves
+        # "warm", and auto_warm=False cached acquisition succeeds!
+        single_row = {"name": "pixel9", "state": "running", "serial": "emulator-5554"}
+        paths_ok = _seed_leased_android(tmp_path / "simbox-r19-single-row-ok")
+        warm_ok = warm_pool_device(
+            paths_ok,
+            device_name="pixel9",
+            backend=BackendKind.ANDROID,
+            driver=_TransientThenSingleRowAndroidDriver([single_row]),
+        )
+        assert warm_ok.ok is True
+        assert warm_ok.state == "leased"
+        rel_ok = release_warm_slot(
+            paths_ok,
+            device_name="pixel9",
+            backend=BackendKind.ANDROID,
+            lease_id="wpl-r19-and",
+            owner="holder",
+            cool_after=False,
+        )
+        assert rel_ok.ok is True
+        assert rel_ok.state == "warm"
+        acq_ok = acquire_warm_slot(
+            paths_ok,
+            device_name="pixel9",
+            backend=BackendKind.ANDROID,
+            owner="other-caller",
+            auto_warm=False,
+            registry=DriverRegistry(),
+        )
+        assert acq_ok.ok is True
+        assert acq_ok.state == "leased"
+
+    def test_mac_native_release_cool_after_allows_keep_warm_noop_without_uuid_but_refuses_stop(
+        self, tmp_path: Path
+    ) -> None:
+        """CodeRabbit R19 #5: UUID-less mac-native release allows keep_warm, refuses stop."""
+        now_iso = utc_now_iso()
+        future_exp = (datetime.now(UTC) + timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
+
+        def _seed_name_only_lease(home: Path, lease_id: str) -> SimboxPaths:
+            p = SimboxPaths(home=home)
+            snap = WarmPoolSnapshot(
+                slots=(
+                    WarmPoolSlot(
+                        slot_id=canonical_slot_id(BackendKind.MAC_NATIVE, "phone"),
+                        device_name="phone",
+                        backend=BackendKind.MAC_NATIVE,
+                        state="leased",
+                        lease_owner="owner-a",
+                        lease_id=lease_id,
+                        lease_expires_at=future_exp,
+                        aliases=("phone",),
+                        updated_at=now_iso,
+                    ),
+                ),
+                updated_at=now_iso,
+            )
+            sf = warm_pool_state_path(p)
+            sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            sf.write_text(json.dumps(snap.to_dict()), encoding="utf-8")
+            os.chmod(sf, 0o600)
+            return p
+
+        # Subcase A: cool_after=True with default allow_stop=False -> completes keep_warm no-op!
+        paths_keep = _seed_name_only_lease(tmp_path / "simbox-r19-keep-warm", "wpl-keep01")
+        drv_keep = _FakeDriver(
+            BackendKind.MAC_NATIVE,
+            provenance=HardwareProvenance.APPLE_HARDWARE,
+            devices={"phone": {"name": "phone", "state": "Booted"}},
+        )
+        rel_keep = release_warm_slot(
+            paths_keep,
+            device_name="phone",
+            backend=BackendKind.MAC_NATIVE,
+            lease_id="wpl-keep01",
+            owner="owner-a",
+            cool_after=True,
+            allow_stop=False,
+            driver=drv_keep,
+        )
+        assert rel_keep.ok is True
+        assert rel_keep.transition == "noop"
+        assert rel_keep.state == "warm"
+        assert not any(c[0] == "stop_device" for c in drv_keep.calls)
+        slot_keep = get_warm_pool_status(paths_keep).get_slot(BackendKind.MAC_NATIVE, "phone")
+        assert slot_keep is not None
+        assert slot_keep.state == "warm"
+        assert slot_keep.cooling_pending is False
+        assert slot_keep.lease_owner is None
+
+        # Subcase B: cool_after=True with allow_stop=True -> refuses with identity_unresolved!
+        paths_stop = _seed_name_only_lease(tmp_path / "simbox-r19-refuse-stop", "wpl-stop01")
+        drv_stop = _FakeDriver(
+            BackendKind.MAC_NATIVE,
+            provenance=HardwareProvenance.APPLE_HARDWARE,
+            devices={"phone": {"name": "phone", "state": "Booted"}},
+        )
+        rel_stop = release_warm_slot(
+            paths_stop,
+            device_name="phone",
+            backend=BackendKind.MAC_NATIVE,
+            lease_id="wpl-stop01",
+            owner="owner-a",
+            cool_after=True,
+            allow_stop=True,
+            driver=drv_stop,
+        )
+        assert rel_stop.ok is False
+        assert rel_stop.transition == "identity_unresolved"
+        assert rel_stop.data["dispatched"] is False
+        assert not any(c[0] == "stop_device" for c in drv_stop.calls)
+        slot_stop = get_warm_pool_status(paths_stop).get_slot(BackendKind.MAC_NATIVE, "phone")
+        assert slot_stop is not None
+        assert slot_stop.cooling_pending is True
+        assert slot_stop.last_released_lease_id == "wpl-stop01"
+
+    def test_reconcile_keeps_multi_uuid_row_cooldown_pending_on_partial_device_name_probe(
+        self, tmp_path: Path
+    ) -> None:
+        """CodeRabbit R19 #6: partial UUID probe never clears multi-UUID row's cooling_pending."""
+        uuid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+        uuid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+        now_iso = utc_now_iso()
+        future_exp = (datetime.now(UTC) + timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
+
+        # 1. Leased row keyed by uuid_a that ALSO stores uuid_b as alias.
+        paths_multi = SimboxPaths(home=tmp_path / "simbox-r19-multi-uuid")
+        snap_multi = WarmPoolSnapshot(
+            slots=(
+                WarmPoolSlot(
+                    slot_id=canonical_slot_id(BackendKind.MAC_NATIVE, uuid_a),
+                    device_name=uuid_a,
+                    backend=BackendKind.MAC_NATIVE,
+                    state="leased",
+                    lease_owner="owner-a",
+                    lease_id="wpl-multi-r19",
+                    lease_expires_at=future_exp,
+                    aliases=(uuid_a, uuid_b),
+                    updated_at=now_iso,
+                ),
+            ),
+            updated_at=now_iso,
+        )
+        sf_m = warm_pool_state_path(paths_multi)
+        sf_m.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        sf_m.write_text(json.dumps(snap_multi.to_dict()), encoding="utf-8")
+        os.chmod(sf_m, 0o600)
+
+        drv = _FakeDriver(
+            BackendKind.MAC_NATIVE,
+            provenance=HardwareProvenance.APPLE_HARDWARE,
+            devices={
+                uuid_a: {"name": "sim-a", "udid": uuid_a, "state": "Shutdown"},
+                uuid_b: {"name": "sim-b", "udid": uuid_b, "state": "Booted"},
+            },
+        )
+        rel1 = release_warm_slot(
+            paths_multi,
+            device_name=uuid_a,
+            backend=BackendKind.MAC_NATIVE,
+            lease_id="wpl-multi-r19",
+            owner="owner-a",
+            cool_after=True,
+            allow_stop=True,
+            driver=drv,
+        )
+        assert rel1.ok is False
+        assert rel1.transition == "identity_unresolved"
+        assert not any(c[0] == "stop_device" for c in drv.calls)
+
+        # 2. Reconcile while uuid_a is Shutdown and uuid_b is STILL Booted:
+        # MUST keep cooling_pending=True, preserve BOTH UUIDs, and set identity_unresolved=True!
+        rec = reconcile_warm_pool(paths_multi, drivers={BackendKind.MAC_NATIVE: drv})
+        slot_after_rec = rec.get_slot(BackendKind.MAC_NATIVE, uuid_a)
+        assert slot_after_rec is not None
+        assert slot_after_rec.cooling_pending is True
+        assert slot_after_rec.identity_unresolved is True
+        assert set(slot_after_rec.all_aliases()) == {uuid_a, uuid_b}
+
+        # 3. Retry with same lease ID MUST still fail (identity_unresolved), NOT return noop!
+        rel_retry = release_warm_slot(
+            paths_multi,
+            device_name=uuid_a,
+            backend=BackendKind.MAC_NATIVE,
+            lease_id="wpl-multi-r19",
+            owner="owner-a",
+            cool_after=True,
+            allow_stop=True,
+            driver=drv,
+        )
+        assert rel_retry.ok is False
+        assert rel_retry.transition == "identity_unresolved"
+        assert not any(c[0] == "stop_device" for c in drv.calls)
+
+        # 4. Inverse control: uniquely bound simulator row (ONLY uuid_a) clears cooling_pending
+        # once uuid_a is confirmed Shutdown, and subsequent release retry returns noop!
+        paths_single = SimboxPaths(home=tmp_path / "simbox-r19-single-uuid")
+        snap_single = WarmPoolSnapshot(
+            slots=(
+                WarmPoolSlot(
+                    slot_id=canonical_slot_id(BackendKind.MAC_NATIVE, uuid_a),
+                    device_name=uuid_a,
+                    backend=BackendKind.MAC_NATIVE,
+                    state="warm",
+                    aliases=("sim-a", uuid_a),
+                    cooling_pending=True,
+                    last_released_lease_id="wpl-single-r19",
+                    updated_at=now_iso,
+                ),
+            ),
+            updated_at=now_iso,
+        )
+        sf_s = warm_pool_state_path(paths_single)
+        sf_s.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        sf_s.write_text(json.dumps(snap_single.to_dict()), encoding="utf-8")
+        os.chmod(sf_s, 0o600)
+
+        rec_s = reconcile_warm_pool(paths_single, drivers={BackendKind.MAC_NATIVE: drv})
+        slot_s = rec_s.get_slot(BackendKind.MAC_NATIVE, uuid_a)
+        assert slot_s is not None
+        assert slot_s.state == "cold"
+        assert slot_s.cooling_pending is False
+        rel_noop = release_warm_slot(
+            paths_single,
+            device_name=uuid_a,
+            backend=BackendKind.MAC_NATIVE,
+            lease_id="wpl-single-r19",
+            owner="owner-a",
+            cool_after=True,
+            allow_stop=True,
+            driver=drv,
+        )
+        assert rel_noop.ok is True
+        assert rel_noop.transition == "noop"
+        assert not any(c[0] == "stop_device" for c in drv.calls)
