@@ -15316,3 +15316,310 @@ class TestWarmPoolRound27Regressions:
         )
         assert res_br.ok is False
         assert res_br.transition == "refused_simlock"
+
+    def test_round33_replacement_lease_retires_sibling_pending_cooling_and_blocks_stale_retry(
+        self, tmp_path: Path
+    ) -> None:
+        """Granting a replacement lease on an earlier-sorting warm sibling row retires pending
+        cooling and `last_released_lease_id` across sibling rows for the exact same confirmed UUID,
+        preventing stale release retries from stopping the simulator after the replacement lease
+        ends (both with stable and renamed/reused display names), while preserving original retries
+        and different-UUID isolation."""
+        backend = BackendKind.MAC_NATIVE
+        uuid_late = "f1111111-aaaa-4bbb-8ccc-111111111111"  # sorts AFTER "alpha"
+        uuid_other = "22222222-aaaa-4bbb-8ccc-222222222222"
+        old_id = "wpl-old-r33"
+        other_id = "wpl-other-r33"
+        name = "alpha"
+
+        def _seed_pool(paths: SimboxPaths, *, include_other_uuid: bool = False) -> None:
+            now = utc_now_iso()
+            expires = (datetime.now(UTC) + timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
+            rows: list[WarmPoolSlot] = [
+                WarmPoolSlot(
+                    slot_id=canonical_slot_id(backend, name),
+                    device_name=name,
+                    backend=backend,
+                    state="warm",
+                    aliases=(name,),
+                    updated_at=now,
+                ),
+                WarmPoolSlot(
+                    slot_id=canonical_slot_id(backend, uuid_late),
+                    device_name=uuid_late,
+                    backend=backend,
+                    state="leased",
+                    lease_owner="owner-1",
+                    lease_id=old_id,
+                    lease_expires_at=expires,
+                    aliases=(uuid_late, name),
+                    updated_at=now,
+                ),
+            ]
+            if include_other_uuid:
+                rows.append(
+                    WarmPoolSlot(
+                        slot_id=canonical_slot_id(backend, uuid_other),
+                        device_name=uuid_other,
+                        backend=backend,
+                        state="warm",
+                        aliases=(uuid_other, "beta"),
+                        cooling_pending=True,
+                        last_released_lease_id=other_id,
+                        updated_at=now,
+                    )
+                )
+            sf = warm_pool_state_path(paths)
+            sf.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            sf.write_text(
+                json.dumps(WarmPoolSnapshot(slots=tuple(rows), updated_at=now).to_dict()),
+                encoding="utf-8",
+            )
+            os.chmod(sf, 0o600)
+
+        # (a) Original retry without replacement lease still stops A cleanly.
+        paths_orig = SimboxPaths(home=tmp_path / "r33-orig")
+        _seed_pool(paths_orig)
+        drv_orig = _FakeDriver(
+            backend,
+            provenance=HardwareProvenance.APPLE_HARDWARE,
+            devices={uuid_late: {"name": name, "udid": uuid_late, "state": "Booted"}},
+        )
+        first_orig = release_warm_slot(
+            paths_orig,
+            device_name=name,
+            backend=backend,
+            owner="owner-1",
+            lease_id=old_id,
+            cool_after=True,
+            allow_stop=True,
+            registry=DriverRegistry(),
+        )
+        assert first_orig.transition == "unsupported"
+        retry_orig = release_warm_slot(
+            paths_orig,
+            device_name=name,
+            backend=backend,
+            owner="owner-1",
+            lease_id=old_id,
+            cool_after=True,
+            allow_stop=True,
+            driver=drv_orig,
+        )
+        assert retry_orig.ok is True
+        assert [args[0] for call, args, _ in drv_orig.calls if call == "stop_device"] == [uuid_late]
+
+        # (b) Replacement lease granted on sibling `alpha` row, then released WITHOUT cooling
+        #     (both stable name AND renamed+reused name by uuid_other): stale retry of `old_id`
+        #     MUST NOT stop A (or B) and MUST NOT mutate either row; distinct UUID B's pending
+        #     cooling MUST stay completely isolated and intact!
+        for reused in (False, True):
+            paths_rep = SimboxPaths(home=tmp_path / f"r33-rep-reused-{reused}")
+            _seed_pool(paths_rep, include_other_uuid=True)
+            drv_rep = _FakeDriver(
+                backend,
+                provenance=HardwareProvenance.APPLE_HARDWARE,
+                devices={
+                    uuid_late: {"name": name, "udid": uuid_late, "state": "Booted"},
+                    uuid_other: {"name": "beta", "udid": uuid_other, "state": "Booted"},
+                },
+            )
+            first_rep = release_warm_slot(
+                paths_rep,
+                device_name=name,
+                backend=backend,
+                owner="owner-1",
+                lease_id=old_id,
+                cool_after=True,
+                allow_stop=True,
+                registry=DriverRegistry(),
+            )
+            assert first_rep.transition == "unsupported"
+            acq_rep = acquire_warm_slot(
+                paths_rep,
+                device_name=uuid_late,
+                backend=backend,
+                owner="owner-2",
+                driver=drv_rep,
+                auto_warm=False,
+            )
+            assert acq_rep.ok is True
+            assert acq_rep.slot is not None
+            assert acq_rep.slot.device_name == name
+            assert acq_rep.slot.canonical_uuid() == uuid_late
+            # Sibling UUID row had its stale cooling_pending + retry ID retired immediately, while
+            # distinct UUID B's pending cooling stayed untouched!
+            uuid_row_mid = get_warm_pool_status(paths_rep).get_slot(backend, uuid_late)
+            other_row_mid = get_warm_pool_status(paths_rep).get_slot(backend, uuid_other)
+            assert uuid_row_mid is not None
+            assert uuid_row_mid.cooling_pending is False
+            assert uuid_row_mid.last_released_lease_id is None
+            assert other_row_mid is not None
+            assert other_row_mid.cooling_pending is True
+            assert other_row_mid.last_released_lease_id == other_id
+
+            done_rep = release_warm_slot(
+                paths_rep,
+                device_name=uuid_late,
+                backend=backend,
+                owner="owner-2",
+                lease_id=acq_rep.slot.lease_id,
+                driver=drv_rep,
+            )
+            assert done_rep.ok is True
+            if reused:
+                drv_rep.devices[uuid_late]["name"] = "alpha-renamed"
+                drv_rep.devices[uuid_other]["name"] = name
+            before_slots = get_warm_pool_status(paths_rep).slots
+            drv_rep.calls.clear()
+            stale_res = release_warm_slot(
+                paths_rep,
+                device_name=name,
+                backend=backend,
+                owner="owner-1",
+                lease_id=old_id,
+                cool_after=True,
+                allow_stop=True,
+                driver=drv_rep,
+            )
+            assert stale_res.transition == "noop"
+            assert [args[0] for call, args, _ in drv_rep.calls if call == "stop_device"] == []
+            assert get_warm_pool_status(paths_rep).slots == before_slots
+
+            # Distinct UUID B's own original retry STILL stops B cleanly!
+            drv_rep.calls.clear()
+            other_retry = release_warm_slot(
+                paths_rep,
+                device_name="beta",
+                backend=backend,
+                owner="owner-other",
+                lease_id=other_id,
+                cool_after=True,
+                allow_stop=True,
+                driver=drv_rep,
+            )
+            assert other_retry.ok is True
+            assert [args[0] for call, args, _ in drv_rep.calls if call == "stop_device"] == [
+                uuid_other
+            ]
+
+        # (c) Unrelated warm row with `last_released_lease_id=None` MUST NOT be stopped by a stale
+        #     `lease_id` with `cool_after=True`!
+        paths_unrel = SimboxPaths(home=tmp_path / "r33-stale-fallback-noop")
+        now_u = utc_now_iso()
+        sf_u = warm_pool_state_path(paths_unrel)
+        sf_u.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        sf_u.write_text(
+            json.dumps(
+                WarmPoolSnapshot(
+                    slots=(
+                        WarmPoolSlot(
+                            slot_id=canonical_slot_id(backend, uuid_late),
+                            device_name=uuid_late,
+                            backend=backend,
+                            state="warm",
+                            aliases=(uuid_late, name),
+                            updated_at=now_u,
+                        ),
+                    ),
+                    updated_at=now_u,
+                ).to_dict()
+            ),
+            encoding="utf-8",
+        )
+        os.chmod(sf_u, 0o600)
+        drv_u = _FakeDriver(
+            backend,
+            provenance=HardwareProvenance.APPLE_HARDWARE,
+            devices={uuid_late: {"name": name, "udid": uuid_late, "state": "Booted"}},
+        )
+        res_u = release_warm_slot(
+            paths_unrel,
+            device_name=name,
+            backend=backend,
+            owner="owner-1",
+            lease_id="wpl-never-held",
+            cool_after=True,
+            allow_stop=True,
+            driver=drv_u,
+        )
+        assert res_u.ok is True
+        assert res_u.transition == "noop"
+        assert [args[0] for call, args, _ in drv_u.calls if call == "stop_device"] == []
+
+    @pytest.mark.parametrize("action", ["acquire", "warm"])
+    @pytest.mark.parametrize("case", ["absent", "readable", "io-error"])
+    def test_round33_simlock_read_eio_refuses_acquire_and_warm_before_dispatch(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        action: str,
+        case: str,
+    ) -> None:
+        """Transient EIO reading a built-in simlock file via `list_simlock_leases` MUST fail
+        closed with `refused_simlock` before booting or persisting a lease on BOTH
+        `acquire_warm_slot` and `warm_pool_device(lease_owner=...)`."""
+        import errno
+
+        from simbox.fabric import interop as interop_mod
+
+        paths = SimboxPaths(home=tmp_path / f"r33-simlock-eio-{action}-{case}")
+        drv = _FakeX86SimDriverWithThaw()
+        name = "iphone18"
+        target = paths.home / "interop" / "leases" / f"{name}.json"
+        lock = None
+        if case != "absent":
+            lock = acquire_simlock_lease(
+                paths,
+                name,
+                owner="owner-one",
+                process_scoped=False,
+                prefer_builtin=True,
+                ttl_seconds=300,
+            )
+            assert lock.active is True
+            assert target.is_file()
+
+        real_read = interop_mod.read_bounded_regular_bytes
+        eio_hits: list[Path] = []
+
+        def _flaky_read(path: Path, max_bytes: int) -> bytes:
+            if case == "io-error" and path == target:
+                eio_hits.append(path)
+                raise OSError(errno.EIO, "simulated simlock read EIO")
+            return real_read(path, max_bytes)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(interop_mod, "read_bounded_regular_bytes", _flaky_read)
+            if action == "warm":
+                res = warm_pool_device(
+                    paths,
+                    device_name=name,
+                    backend=BackendKind.LINUX_X86SIM,
+                    driver=drv,
+                    lease_owner="owner-two",
+                    lease_ttl_seconds=300,
+                )
+            else:
+                res = acquire_warm_slot(
+                    paths,
+                    device_name=name,
+                    backend=BackendKind.LINUX_X86SIM,
+                    driver=drv,
+                    owner="owner-two",
+                )
+
+        boots = [args[0] for op, args, _ in drv.calls if op == "boot_device"]
+        saved = get_warm_pool_status(paths).get_slot(BackendKind.LINUX_X86SIM, name)
+        assert bool(eio_hits) == (case == "io-error")
+        if case == "absent":
+            assert res.ok is True
+            assert boots == [name]
+            assert saved is not None and saved.lease_owner == "owner-two"
+        else:
+            assert lock is not None
+            assert list_simlock_leases(paths)[0].lease_id == lock.lease_id
+            assert res.ok is False
+            assert res.transition == "refused_simlock"
+            assert boots == []
+            assert saved is None or saved.lease_owner is None

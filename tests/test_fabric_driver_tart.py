@@ -14435,7 +14435,7 @@ class TestTartLifecycleAndRollback:
             drv_c.suspend_device("vm-r27-c", timeout=5.0)
         marker_c = drv_c._vm_suspend_pending_path(store_c, "vm-r27-c")
         assert marker_c.is_file()
-        assert json.loads(marker_c.read_text(encoding="utf-8"))["state"] == "invoking"
+        assert json.loads(marker_c.read_text(encoding="utf-8"))["state"] == "dispatch"
 
         # Clear marker and verify a fresh non-zero exit does NOT leave a marker behind.
         marker_c.unlink()
@@ -15554,12 +15554,16 @@ class TestTartLifecycleAndRollback:
             assert box_a["suspend_calls"] == 2
             assert not marker_a.exists()
 
-        # (b) Post-launch timeout & pipe `EIO` preserve `invoking`; default retry does NOT resend
-        #     and surfaces `marker_state`, `suspend_marker_path`, and recovery guidance; explicit
-        #     `allow_resend_unconfirmed=True` resends and succeeds; `accepted` NEVER resends!
+        # (b) Post-launch timeout, pipe `EIO`, and `KeyboardInterrupt` hide whether Tart exited 0
+        #     -> preserve fail-closed `dispatch` so neither default retry NOR
+        #     `allow_resend_unconfirmed=True` resends! Observed negative returncodes (signal
+        #     termination) downgrade `dispatch` -> `invoking`, where default retry refuses resend
+        #     and exposes recovery guidance, explicit `allow_resend_unconfirmed=True` resends and
+        #     succeeds, and `accepted` NEVER resends!
         for label, post_exc in (
             ("timeout", subprocess.TimeoutExpired(["tart", "suspend", "vm"], 1.0)),
             ("pipe-eio", OSError(errno.EIO, "pipe I/O error")),
+            ("kbd-int", KeyboardInterrupt("interrupted during tart suspend")),
         ):
             paths_b = SimboxPaths(home=tmp_path / f"home-r29-3b-{label}")
             store_b = (tmp_path / f"store-r29-3b-{label}").resolve()
@@ -15612,8 +15616,10 @@ class TestTartLifecycleAndRollback:
                         state_box["suspend_calls"] += 1
                         if state_box["mode"] == "post_err":
                             raise exc_to_raise
+                        if state_box["mode"] == "sigterm":
+                            return _completed(argv, returncode=-signal.SIGTERM, stderr="killed")
                         if state_box["mode"] == "forbid_resend":
-                            raise AssertionError("Must NEVER resend on accepted marker!")
+                            raise AssertionError("Must NEVER resend on accepted/dispatch marker!")
                         state_box["suspended"] = True
                         return _completed(argv, returncode=0)
                     raise AssertionError(f"Unexpected cmd: {argv}")
@@ -15624,14 +15630,41 @@ class TestTartLifecycleAndRollback:
                 mac_tart_vm, "run_bounded", _make_run_b(vm_b, post_exc, box_b, clock_b)
             )
 
-            # Initial call hits post-launch error -> preserves `invoking` marker!
-            with pytest.raises(FabricError):
+            # Initial call hits post-launch exception -> preserves fail-closed `dispatch` marker!
+            expected_exc: type[BaseException] = (
+                KeyboardInterrupt if isinstance(post_exc, KeyboardInterrupt) else FabricError
+            )
+            with pytest.raises(expected_exc):
                 drv_b.suspend_device(vm_b, timeout=5.0)
             assert marker_b.is_file()
-            assert json.loads(marker_b.read_text(encoding="utf-8"))["state"] == "invoking"
+            assert json.loads(marker_b.read_text(encoding="utf-8"))["state"] == "dispatch"
             assert box_b["suspend_calls"] == 1
 
-            # Default retry (`allow_resend_unconfirmed=False`) does NOT resend and exposes recovery!
+            # Neither default retry NOR `allow_resend_unconfirmed=True` resends on `dispatch`!
+            box_b["mode"] = "tmo_poll"
+            box_b["list_calls"] = 0
+            tmo_disp = drv_b.suspend_device(vm_b, timeout=5.0, allow_resend_unconfirmed=True)
+            assert tmo_disp.ok is False
+            assert tmo_disp.data["timed_out"] is True
+            assert tmo_disp.data["marker_state"] == "dispatch"
+            assert tmo_disp.data["suspend_marker_path"] == str(marker_b)
+            assert "allow_resend_unconfirmed" not in tmo_disp.detail
+            assert "stop_device()" in tmo_disp.detail
+            assert box_b["suspend_calls"] == 1
+            assert marker_b.is_file()
+
+            # Observed signal termination (`returncode=-SIGTERM`) downgrades `dispatch` ->
+            # `invoking`: default retry exposes recovery without resending, and explicit
+            # `allow_resend_unconfirmed=True` recovers `invoking` and succeeds!
+            marker_b.unlink()
+            box_b["mode"] = "sigterm"
+            box_b["list_calls"] = 0
+            sig_b = drv_b.suspend_device(vm_b, timeout=5.0)
+            assert sig_b.ok is False
+            assert sig_b.data["marker_state"] == "invoking"
+            assert json.loads(marker_b.read_text(encoding="utf-8"))["state"] == "invoking"
+            assert box_b["suspend_calls"] == 2
+
             box_b["mode"] = "tmo_poll"
             box_b["list_calls"] = 0
             tmo_b = drv_b.suspend_device(vm_b, timeout=5.0)
@@ -15641,7 +15674,7 @@ class TestTartLifecycleAndRollback:
             assert tmo_b.data["suspend_marker_path"] == str(marker_b)
             assert "allow_resend_unconfirmed=True" in tmo_b.detail
             assert "stop_device()" in tmo_b.detail
-            assert box_b["suspend_calls"] == 1
+            assert box_b["suspend_calls"] == 2
             assert marker_b.is_file()
 
             # Operator-authorized `allow_resend_unconfirmed=True` recovers `invoking` and succeeds!
@@ -15650,7 +15683,7 @@ class TestTartLifecycleAndRollback:
             ok_b = drv_b.suspend_device(vm_b, timeout=5.0, allow_resend_unconfirmed=True)
             assert ok_b.ok is True
             assert ok_b.data["state"] == "suspended"
-            assert box_b["suspend_calls"] == 2
+            assert box_b["suspend_calls"] == 3
             assert not marker_b.exists()
 
             # Safety boundary: `allow_resend_unconfirmed=True` MUST NEVER resend on `accepted`!
@@ -15934,7 +15967,7 @@ class TestTartLifecycleAndRollback:
             assert not isinstance(exc_info.value, mac_tart_vm._TartCommandLaunchError)
             assert exc_info.value.__cause__ is post_exc
             assert marker_b.is_file()
-            assert json.loads(marker_b.read_text(encoding="utf-8"))["state"] == "invoking"
+            assert json.loads(marker_b.read_text(encoding="utf-8"))["state"] == "dispatch"
 
     def test_boot_device_rechecks_admitted_store_after_opening_vm_log_closes_fd_without_spawning(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -16301,7 +16334,7 @@ class TestTartLifecycleAndRollback:
         assert not isinstance(exc_info.value, mac_tart_vm._TartCommandLaunchError)
         assert exc_info.value.__cause__ is eio_exc
         assert marker_a.is_file()
-        assert json.loads(marker_a.read_text(encoding="utf-8"))["state"] == "invoking"
+        assert json.loads(marker_a.read_text(encoding="utf-8"))["state"] == "dispatch"
         assert suspend_calls_a == 1
 
         monkeypatch.setattr(core_subproc.subprocess, "Popen", real_popen)
@@ -16492,14 +16525,16 @@ class TestTartLifecycleAndRollback:
             )
             return dict(json.loads(proc.stdout.strip()))
 
-        # (a) Primary `atomic_write_bytes` fails with ENOSPC before replacement -> 8-byte in-place
-        #     upgrade turns `marker` into `accepted`, blocking resend in a SEPARATE `-I -S` process!
+        # (a) Primary `atomic_write_bytes` fails with ENOSPC before replacement -> durable
+        #     `dispatch` primary stays intact (never mutated in place) while `.accepted.json`
+        #     sidecar persists `accepted`, blocking resend in a SEPARATE `-I -S` process!
         paths_a = SimboxPaths(home=tmp_path / "home-r31-3a")
         store_a = (tmp_path / "store-r31-3a").resolve()
         store_a.mkdir()
         vm_a = "vm-r31-inplace-cross-proc"
         drv_a = MacTartVmDriver(paths=paths_a, tart_home=store_a, poll_interval=0.005)
         marker_a = drv_a._vm_suspend_pending_path(store_a, vm_a)
+        sidecar_a = drv_a._vm_suspend_accepted_sidecar_path(store_a, vm_a)
         clock_a = [2000.0]
         list_calls_a = 0
         suspend_calls_a = 0
@@ -16534,20 +16569,24 @@ class TestTartLifecycleAndRollback:
             res_a = drv_a.suspend_device(vm_a, timeout=10.0)
         assert res_a.ok is False
         assert res_a.data["timed_out"] is True
+        assert res_a.data["marker_state"] == "accepted"
         assert list_calls_a >= 2
         assert suspend_calls_a == 1
         assert "allow_resend_unconfirmed" not in res_a.detail
-        assert json.loads(marker_a.read_text(encoding="utf-8"))["state"] == "accepted"
+        assert json.loads(marker_a.read_text(encoding="utf-8"))["state"] == "dispatch"
+        assert json.loads(sidecar_a.read_text(encoding="utf-8"))["state"] == "accepted"
 
         child_out_a = _run_child_retry(paths_a.home, store_a, vm_a)
         assert child_out_a["ok"] is False
+        assert child_out_a["data"]["marker_state"] == "accepted"
         assert child_out_a["list_calls"] >= 2
         assert child_out_a["suspend_calls"] == 0
         assert "allow_resend_unconfirmed" not in child_out_a["detail"]
 
-        # (b) Interrupted in-place write corrupts primary token (`"state": "acvoking"`) while
-        #     durable `.accepted.json` sidecar succeeds -> separate `-I -S` process honors the
-        #     valid sidecar (polls without raising or resending), and completion clears both files!
+        # (b) Even if the primary marker on disk is damaged (`"state": "acspatch"`) while a valid
+        #     `.accepted.json` sidecar exists -> separate `-I -S` process classifies it as
+        #     `marker_state == "accepted"` (polls without raising or resending), and completion
+        #     clears both files!
         paths_b = SimboxPaths(home=tmp_path / "home-r31-3b")
         store_b = (tmp_path / "store-r31-3b").resolve()
         store_b.mkdir()
@@ -16584,14 +16623,6 @@ class TestTartLifecycleAndRollback:
                 return _completed(argv, returncode=0)
             raise AssertionError(f"Unexpected cmd: {argv}")
 
-        def _partial_inplace_corrupt(
-            path: Path, _vm_name: str, *, target_state: str = "accepted"
-        ) -> None:
-            # Simulate partial 2-byte write corrupting `"dispatch"` -> `"acspatch"` before failing!
-            raw = path.read_bytes().replace(b'"dispatch"', b'"acspatch"', 1)
-            path.write_bytes(raw)
-            raise FabricError(f"interrupted in-place write toward {target_state}")
-
         with monkeypatch.context() as mp:
             mp.setattr(mac_tart_vm.time, "monotonic", lambda: clock_b[0])
             mp.setattr(mac_tart_vm, "run_bounded", _fake_run_b)
@@ -16604,17 +16635,21 @@ class TestTartLifecycleAndRollback:
                     else real_atomic_write(p, d, mode=mode)
                 ),
             )
-            mp.setattr(drv_b, "_upgrade_vm_suspend_marker_in_place", _partial_inplace_corrupt)
             res_b = drv_b.suspend_device(vm_b, timeout=10.0)
         assert res_b.ok is False
+        assert res_b.data["marker_state"] == "accepted"
         assert list_calls_b >= 2
         assert suspend_calls_b == 1
         assert "allow_resend_unconfirmed" not in res_b.detail
-        assert json.loads(marker_b.read_text(encoding="utf-8"))["state"] == "acspatch"
+        assert json.loads(marker_b.read_text(encoding="utf-8"))["state"] == "dispatch"
         assert json.loads(sidecar_b.read_text(encoding="utf-8"))["state"] == "accepted"
 
+        # Externally damage the primary token and verify a fresh `-I -S` process STILL classifies
+        # the valid sidecar as `marker_state == "accepted"` without raising or resending!
+        marker_b.write_bytes(marker_b.read_bytes().replace(b'"dispatch"', b'"acspatch"', 1))
         child_out_b = _run_child_retry(paths_b.home, store_b, vm_b)
         assert child_out_b["ok"] is False
+        assert child_out_b["data"]["marker_state"] == "accepted"
         assert child_out_b["list_calls"] >= 2
         assert child_out_b["suspend_calls"] == 0
         assert "allow_resend_unconfirmed" not in child_out_b["detail"]
@@ -16627,8 +16662,8 @@ class TestTartLifecycleAndRollback:
         assert not marker_b.exists()
         assert not sidecar_b.exists()
 
-        # (c) Total disk persistence failure (all 3 durable writes fail after exit 0):
-        #     - Primary remains fail-closed `"dispatch"` on disk (NOT `"invoking"`).
+        # (c) Total disk persistence failure (both atomic primary replace and sidecar fail):
+        #     - Primary remains intact fail-closed `"dispatch"` on disk (NEVER damaged!).
         #     - A SEPARATE `-I -S` OS process with `allow_resend_unconfirmed=True` polls
         #       (`list_calls >= 2`) and dispatches `0` suspends (never resends!).
         #     - Same-process retry persists `accepted` under lock once storage recovers.
@@ -16670,7 +16705,6 @@ class TestTartLifecycleAndRollback:
             raise AssertionError(f"Unexpected cmd: {argv}")
 
         real_write_pending = drv._write_vm_suspend_pending
-        real_in_place = drv._upgrade_vm_suspend_marker_in_place
         real_sidecar = drv._write_vm_suspend_accepted_sidecar
 
         def _flaky_write_pending(
@@ -16691,15 +16725,6 @@ class TestTartLifecycleAndRollback:
             mp.setattr(mac_tart_vm.time, "monotonic", lambda: clock_c[0])
             mp.setattr(mac_tart_vm, "run_bounded", _fake_run)
             mp.setattr(drv, "_write_vm_suspend_pending", _flaky_write_pending)
-            mp.setattr(
-                drv,
-                "_upgrade_vm_suspend_marker_in_place",
-                lambda p, n, **kw: (
-                    (_ for _ in ()).throw(FabricError("EROFS in-place"))
-                    if fail_all_accepted
-                    else real_in_place(p, n, **kw)
-                ),
-            )
             mp.setattr(
                 drv,
                 "_write_vm_suspend_accepted_sidecar",
@@ -16808,7 +16833,75 @@ class TestTartLifecycleAndRollback:
         assert suspend_calls_d == 1
         assert marker_d.is_file()
 
-        # Simulate Process B observing suspend completion, removing the marker, and VM resuming.
+        # Simulate Process B replacing attempt A's marker at the SAME path with an `invoking`
+        # marker carrying a DIFFERENT `attempt_id`: retry MUST follow attempt B's unconfirmed
+        # policy (refusing resend by default and exposing `invoking`, NOT treating B as accepted
+        # from A's cached record; allowing resend only with `allow_resend_unconfirmed=True`)!
+        drv_d._write_vm_suspend_pending(
+            store_d, vm_d, state="invoking", attempt_id="attempt-b-different-id"
+        )
+        list_calls_d = 0
+        clock_d[0] = 5250.0
+        with monkeypatch.context() as mp:
+            mp.setattr(mac_tart_vm.time, "monotonic", lambda: clock_d[0])
+            mp.setattr(mac_tart_vm, "run_bounded", _fake_run_d)
+            replaced_default = drv_d.suspend_device(vm_d, timeout=10.0)
+        assert replaced_default.ok is False
+        assert replaced_default.data["marker_state"] == "invoking"
+        assert "allow_resend_unconfirmed=True" in replaced_default.detail
+        assert suspend_calls_d == 1
+
+        # Now authorize resend for attempt B -> dispatches a fresh suspend and clears marker!
+        next_list_b = 0
+
+        def _run_d_attempt_b(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            nonlocal next_list_b, suspend_calls_d
+            if argv[1] == "list":
+                next_list_b += 1
+                is_s = next_list_b >= 2
+                return _completed(
+                    argv,
+                    stdout=_tart_list_payload(
+                        [
+                            {
+                                "Source": "local",
+                                "Name": vm_d,
+                                "State": "suspended" if is_s else "running",
+                                "Running": not is_s,
+                            }
+                        ]
+                    ),
+                )
+            if argv[1] == "suspend":
+                suspend_calls_d += 1
+                return _completed(argv, returncode=0)
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        clock_d[0] = 5350.0
+        with monkeypatch.context() as mp:
+            mp.setattr(mac_tart_vm.time, "monotonic", lambda: clock_d[0])
+            mp.setattr(mac_tart_vm, "run_bounded", _run_d_attempt_b)
+            replaced_ok = drv_d.suspend_device(vm_d, timeout=10.0, allow_resend_unconfirmed=True)
+        assert replaced_ok.ok is True
+        assert suspend_calls_d == 2
+
+        # Also test cache invalidation when another process removes the marker completely.
+        with monkeypatch.context() as mp:
+            list_calls_d = 0
+            clock_d[0] = 5400.0
+            mp.setattr(mac_tart_vm.time, "monotonic", lambda: clock_d[0])
+            mp.setattr(mac_tart_vm, "run_bounded", _fake_run_d)
+            mp.setattr(
+                drv_d,
+                "_persist_vm_suspend_accepted",
+                lambda th, n, *, store_fs_id=mac_tart_vm._UNSET_STORE_FS_ID, attempt_id: (
+                    mac_tart_vm._mark_suspend_accepted_unpersisted(marker_d, attempt_id)
+                    or "simulated all-writes-failed"
+                ),
+            )
+            first_d2 = drv_d.suspend_device(vm_d, timeout=10.0)
+        assert first_d2.ok is False
+        assert suspend_calls_d == 3
         marker_d.unlink()
         list_calls_d = 0
         clock_d[0] = 5500.0
@@ -16845,7 +16938,7 @@ class TestTartLifecycleAndRollback:
             mp.setattr(mac_tart_vm, "run_bounded", _run_d2)
             second_d = drv_d.suspend_device(vm_d, timeout=10.0)
         assert second_d.ok is True
-        assert suspend_calls_d == 2
+        assert suspend_calls_d == 4
 
         # (e) Dir-fsync failure after primary marker was replaced with `accepted`: next call runs
         #     strict dir sync BEFORE clearing the unpersisted retry record; retains retry record
@@ -16904,13 +16997,33 @@ class TestTartLifecycleAndRollback:
             assert r_e2.data["marker_persisted"] is False
             assert "dir fsync EIO" in r_e2.data["marker_persist_error"]
 
-            # Once dir sync recovers -> clears retry record cleanly without resending!
+            # CR R33 #5: Even if `_fsync_dir_strict` succeeds while atomic file rewrite+fsync fails,
+            # the retry record MUST NOT be cleared based on dir sync alone!
             fail_dir_sync = False
+            fail_atomic_e = True
+
+            def _flaky_atomic_e(path: Path, data: bytes, *, mode: int = 0o600) -> None:
+                if fail_atomic_e and path.parent == marker_e.parent:
+                    raise OSError(errno.EIO, "file content write/fsync EIO")
+                real_atomic_write(path, data, mode=mode)
+
+            mp.setattr(mac_tart_vm, "atomic_write_bytes", _flaky_atomic_e)
+            list_calls_e = 0
+            clock_e[0] = 6750.0
+            r_e2b = drv_e.suspend_device(vm_e, timeout=10.0, allow_resend_unconfirmed=True)
+            assert r_e2b.ok is False
+            assert suspend_calls_e == 1
+            assert r_e2b.data["marker_persisted"] is False
+            assert "file content write/fsync EIO" in r_e2b.data["marker_persist_error"]
+
+            # Once BOTH atomic file write/fsync AND dir sync recover -> clears retry record cleanly!
+            fail_atomic_e = False
             list_calls_e = 0
             clock_e[0] = 7000.0
             r_e3 = drv_e.suspend_device(vm_e, timeout=10.0, allow_resend_unconfirmed=True)
             assert r_e3.ok is False
             assert suspend_calls_e == 1
+            assert r_e3.data["marker_state"] == "accepted"
             assert "marker_persisted" not in r_e3.data
 
     def test_round31_stop_revalidates_housekeeping_and_refreshes_poll_budget(
@@ -17251,6 +17364,71 @@ class TestTartLifecycleAndRollback:
         assert res_a.data["state"] == "running"
         assert list_calls_a == 2
 
+        # (a2) Different-store control (CR R33 nitpick): a second store with a DIFFERENT
+        #      `store_fs_id` and the SAME VM name (`vm_a`) reports running during recovery while
+        #      the target store's VM is stopped -> `stop_device()` MUST NOT apply the other store's
+        #      observation to the target store!
+        paths_other = SimboxPaths(home=tmp_path / "home-r33-other-store-ctrl")
+        store_target = (tmp_path / "store-r33-target").resolve()
+        store_other = (tmp_path / "store-r33-other").resolve()
+        store_target.mkdir()
+        store_other.mkdir()
+        fs_target = real_stat_fs(store_target)
+        fs_other = real_stat_fs(store_other)
+        assert fs_target is not None and fs_other is not None and fs_target != fs_other
+        drv_target = MacTartVmDriver(paths=paths_other, tart_home=store_target, poll_interval=0.005)
+        res_key_other = mac_tart_vm._sla_reservation_key(
+            str(store_other), vm_a, store_fs_id=fs_other
+        )
+        with drv_target._sla_lock():
+            drv_target._save_sla_ledger(
+                {
+                    res_key_other: {
+                        "tart_home": str(store_other),
+                        "vm_name": vm_a,
+                        "pid": os.getpid(),
+                        "token": "deadc0de0123456789abcdef01234567",
+                        "prior_state": "stopped",
+                        "acquired_at": now_s - 5.0,
+                        "expires_at": now_s + 300.0,
+                        "store_dev": fs_other[0],
+                        "store_ino": fs_other[1],
+                        "cleanup_retry_needed": True,
+                    }
+                },
+                known_stores=[str(store_other)],
+            )
+        list_calls_other = 0
+
+        def _fake_run_other(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+            nonlocal list_calls_other
+            if argv[1] == "list":
+                list_calls_other += 1
+                env = kw.get("env") or {}
+                th = env.get("TART_HOME", "")
+                running = Path(th) == store_other
+                return _completed(
+                    argv,
+                    stdout=_tart_list_payload(
+                        [
+                            {
+                                "Source": "local",
+                                "Name": vm_a,
+                                "State": "running" if running else "stopped",
+                                "Running": running,
+                            }
+                        ]
+                    ),
+                )
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(mac_tart_vm, "run_bounded", _fake_run_other)
+            res_target = drv_target.stop_device(vm_a)
+        assert res_target.ok is True
+        assert res_target.data["already_stopped"] is True
+        assert list_calls_other == 2
+
         # (b) Recovery observes VM running, reaps its owned child, and follow-up `tart list` fails
         #     with `EIO` -> `stop_device()` returns unconfirmed (`state='unknown'`,
         #     `running=False`), NOT stale pre-termination `running=True` and NOT `ok=True`!
@@ -17329,6 +17507,370 @@ class TestTartLifecycleAndRollback:
         assert res_b.data["state"] == "unknown"
         assert res_b.data["running"] is False
         assert res_b.data["lifecycle_transition"] == "unknown"
+
+    def test_round33_nonrunning_child_invalidation_and_dispatch_write_rollback(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """CR R33 #2 & #3:
+        - In the non-running recovery branch, acting on a live child (or failing to confirm a
+          verified child gone) invalidates the pre-action stopped observation so `stop_device()`
+          requires a verified post-action listing or reports `unknown`, while an already-exited
+          child preserves the stopped observation with zero extra `tart list` calls.
+        - If writing `dispatch` during an authorized `invoking` retry replaces the marker and then
+          fails before Tart launches (e.g. dir sync EIO), the prior `invoking` marker is restored;
+          if the write fails before replacement, the prior `invoking` marker stays untouched.
+        """
+        monkeypatch.setattr(
+            mac_tart_vm.shutil,
+            "which",
+            lambda name: "/opt/homebrew/bin/tart" if name == "tart" else None,
+        )
+        now_s = time.time()
+        real_stat_fs = mac_tart_vm._stat_store_fs_identity
+
+        # 1a. Non-running branch with a live `proc` whose termination FAILS -> invalidates
+        #     pre-action stopped observation so `stop_device()` returns `ok=False, state="unknown"`.
+        paths_1a = SimboxPaths(home=tmp_path / "home-r33-nr-fail")
+        store_1a = (tmp_path / "store-r33-nr-fail").resolve()
+        store_1a.mkdir()
+        fs_1a = real_stat_fs(store_1a)
+        assert fs_1a is not None
+        vm_1a = "vm-r33-nr-term-fail"
+        drv_1a = MacTartVmDriver(paths=paths_1a, tart_home=store_1a, poll_interval=0.005)
+        tok_1a = "11112222333344445555666677778888"
+        key_1a = mac_tart_vm._sla_reservation_key(str(store_1a), vm_1a, store_fs_id=fs_1a)
+        with drv_1a._sla_lock():
+            drv_1a._save_sla_ledger(
+                {
+                    key_1a: {
+                        "tart_home": str(store_1a),
+                        "vm_name": vm_1a,
+                        "pid": os.getpid(),
+                        "token": tok_1a,
+                        "prior_state": "stopped",
+                        "acquired_at": now_s - 5.0,
+                        "expires_at": now_s + 300.0,
+                        "store_dev": fs_1a[0],
+                        "store_ino": fs_1a[1],
+                        "cleanup_retry_needed": True,
+                    }
+                },
+                known_stores=[str(store_1a)],
+            )
+        live_proc_1a = _FakePopen(["tart", "run", vm_1a])
+        drv_1a._record_pending_failed_cleanup(
+            tok_1a,
+            vm_name=vm_1a,
+            tart_home=store_1a,
+            store_fs_id=fs_1a,
+            prior_state="stopped",
+            proc=live_proc_1a,
+            tart_bin="/opt/homebrew/bin/tart",
+        )
+        list_calls_1a = 0
+
+        def _run_1a(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            nonlocal list_calls_1a
+            if argv[1] == "list":
+                list_calls_1a += 1
+                return _completed(
+                    argv,
+                    stdout=_tart_list_payload(
+                        [{"Source": "local", "Name": vm_1a, "State": "stopped", "Running": False}]
+                    ),
+                )
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(mac_tart_vm, "run_bounded", _run_1a)
+            mp.setattr(drv_1a, "_terminate_spawned_proc", lambda *_a, **_kw: False)
+            res_1a = drv_1a.stop_device(vm_1a)
+        assert res_1a.ok is False
+        assert res_1a.data["state"] == "unknown"
+        assert res_1a.data["lifecycle_transition"] == "unknown"
+        assert list_calls_1a == 2
+
+        # 1b. Non-running branch with live `proc` whose termination SUCCEEDS, and post-action
+        #     `tart list` observes VM is now running -> `stop_device()` reports `running=True`!
+        paths_1b = SimboxPaths(home=tmp_path / "home-r33-nr-post-run")
+        store_1b = (tmp_path / "store-r33-nr-post-run").resolve()
+        store_1b.mkdir()
+        fs_1b = real_stat_fs(store_1b)
+        assert fs_1b is not None
+        vm_1b = "vm-r33-nr-post-running"
+        drv_1b = MacTartVmDriver(paths=paths_1b, tart_home=store_1b, poll_interval=0.005)
+        tok_1b = "22223333444455556666777788889999"
+        key_1b = mac_tart_vm._sla_reservation_key(str(store_1b), vm_1b, store_fs_id=fs_1b)
+        with drv_1b._sla_lock():
+            drv_1b._save_sla_ledger(
+                {
+                    key_1b: {
+                        "tart_home": str(store_1b),
+                        "vm_name": vm_1b,
+                        "pid": os.getpid(),
+                        "token": tok_1b,
+                        "prior_state": "stopped",
+                        "acquired_at": now_s - 5.0,
+                        "expires_at": now_s + 300.0,
+                        "store_dev": fs_1b[0],
+                        "store_ino": fs_1b[1],
+                        "cleanup_retry_needed": True,
+                    }
+                },
+                known_stores=[str(store_1b)],
+            )
+        live_proc_1b = _FakePopen(["tart", "run", vm_1b])
+        drv_1b._record_pending_failed_cleanup(
+            tok_1b,
+            vm_name=vm_1b,
+            tart_home=store_1b,
+            store_fs_id=fs_1b,
+            prior_state="stopped",
+            proc=live_proc_1b,
+            tart_bin="/opt/homebrew/bin/tart",
+        )
+        list_calls_1b = 0
+
+        def _run_1b(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            nonlocal list_calls_1b
+            if argv[1] == "list":
+                list_calls_1b += 1
+                running = list_calls_1b >= 3
+                return _completed(
+                    argv,
+                    stdout=_tart_list_payload(
+                        [
+                            {
+                                "Source": "local",
+                                "Name": vm_1b,
+                                "State": "running" if running else "stopped",
+                                "Running": running,
+                            }
+                        ]
+                    ),
+                )
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(mac_tart_vm, "run_bounded", _run_1b)
+            res_1b = drv_1b.stop_device(vm_1b)
+        assert live_proc_1b.terminated is True
+        assert list_calls_1b == 3
+        assert res_1b.ok is False
+        assert res_1b.data["running"] is True
+        assert res_1b.data["state"] == "running"
+
+        # 1c. Control: already-exited `proc` in non-running branch does NOT re-list and preserves
+        #     stopped observation (`ok=True, already_stopped=True`, `list_calls == 2`).
+        paths_1c = SimboxPaths(home=tmp_path / "home-r33-nr-dead-ctrl")
+        store_1c = (tmp_path / "store-r33-nr-dead-ctrl").resolve()
+        store_1c.mkdir()
+        fs_1c = real_stat_fs(store_1c)
+        assert fs_1c is not None
+        vm_1c = "vm-r33-nr-already-dead"
+        drv_1c = MacTartVmDriver(paths=paths_1c, tart_home=store_1c, poll_interval=0.005)
+        tok_1c = "3333444455556666777788889999aaaa"
+        key_1c = mac_tart_vm._sla_reservation_key(str(store_1c), vm_1c, store_fs_id=fs_1c)
+        with drv_1c._sla_lock():
+            drv_1c._save_sla_ledger(
+                {
+                    key_1c: {
+                        "tart_home": str(store_1c),
+                        "vm_name": vm_1c,
+                        "pid": os.getpid(),
+                        "token": tok_1c,
+                        "prior_state": "stopped",
+                        "acquired_at": now_s - 5.0,
+                        "expires_at": now_s + 300.0,
+                        "store_dev": fs_1c[0],
+                        "store_ino": fs_1c[1],
+                        "cleanup_retry_needed": True,
+                    }
+                },
+                known_stores=[str(store_1c)],
+            )
+        dead_proc_1c = _FakePopen(["tart", "run", vm_1c], poll_sequence=[0])
+        drv_1c._record_pending_failed_cleanup(
+            tok_1c,
+            vm_name=vm_1c,
+            tart_home=store_1c,
+            store_fs_id=fs_1c,
+            prior_state="stopped",
+            proc=dead_proc_1c,
+            tart_bin="/opt/homebrew/bin/tart",
+        )
+        list_calls_1c = 0
+
+        def _run_1c(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            nonlocal list_calls_1c
+            if argv[1] == "list":
+                list_calls_1c += 1
+                return _completed(
+                    argv,
+                    stdout=_tart_list_payload(
+                        [{"Source": "local", "Name": vm_1c, "State": "stopped", "Running": False}]
+                    ),
+                )
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(mac_tart_vm, "run_bounded", _run_1c)
+            res_1c = drv_1c.stop_device(vm_1c)
+        assert res_1c.ok is True
+        assert res_1c.data["already_stopped"] is True
+        assert list_calls_1c == 2
+
+        # 1d. Cross-process `child_pid` (proc is None) in non-running branch: `"failed"`
+        #     invalidates pre-action stopped observation (`ok=False, state="unknown"`), whereas
+        #     `"already_gone"` preserves stopped observation (`ok=True, already_stopped=True`).
+        for status_kind, expect_ok in (("failed", False), ("already_gone", True)):
+            paths_1d = SimboxPaths(home=tmp_path / f"home-r33-nr-pid-{status_kind}")
+            store_1d = (tmp_path / f"store-r33-nr-pid-{status_kind}").resolve()
+            store_1d.mkdir()
+            fs_1d = real_stat_fs(store_1d)
+            assert fs_1d is not None
+            vm_1d = f"vm-r33-nr-pid-{status_kind}"
+            drv_1d = MacTartVmDriver(paths=paths_1d, tart_home=store_1d, poll_interval=0.005)
+            tok_1d = f"4444555566667777888899990000{'aaaa' if expect_ok else 'bbbb'}"
+            key_1d = mac_tart_vm._sla_reservation_key(str(store_1d), vm_1d, store_fs_id=fs_1d)
+            with drv_1d._sla_lock():
+                drv_1d._save_sla_ledger(
+                    {
+                        key_1d: {
+                            "tart_home": str(store_1d),
+                            "vm_name": vm_1d,
+                            "pid": os.getpid(),
+                            "token": tok_1d,
+                            "prior_state": "stopped",
+                            "acquired_at": now_s - 5.0,
+                            "expires_at": now_s + 300.0,
+                            "store_dev": fs_1d[0],
+                            "store_ino": fs_1d[1],
+                            "child_pid": 998877,
+                            "cleanup_retry_needed": True,
+                        }
+                    },
+                    known_stores=[str(store_1d)],
+                )
+            list_calls_1d = 0
+
+            def _run_1d(
+                argv: list[str], target_vm: str = vm_1d, **_kw: Any
+            ) -> subprocess.CompletedProcess[str]:
+                nonlocal list_calls_1d
+                if argv[1] == "list":
+                    list_calls_1d += 1
+                    return _completed(
+                        argv,
+                        stdout=_tart_list_payload(
+                            [
+                                {
+                                    "Source": "local",
+                                    "Name": target_vm,
+                                    "State": "stopped",
+                                    "Running": False,
+                                }
+                            ]
+                        ),
+                    )
+                raise AssertionError(f"Unexpected cmd: {argv}")
+
+            with monkeypatch.context() as mp:
+                mp.setattr(mac_tart_vm, "run_bounded", _run_1d)
+                mp.setattr(
+                    drv_1d,
+                    "_terminate_verified_child_pid_checked",
+                    lambda *_a, s=status_kind, **_kw: s,
+                )
+                res_1d = drv_1d.stop_device(vm_1d)
+            assert res_1d.ok is expect_ok
+            assert list_calls_1d == 2
+            if expect_ok:
+                assert res_1d.data["already_stopped"] is True
+            else:
+                assert res_1d.data["state"] == "unknown"
+
+        # 2. CR R33 #3: Authorized `invoking` retry whose `dispatch` write replaces the marker and
+        #    fails during directory sync MUST restore the prior `invoking` marker so a subsequent
+        #    authorized retry still dispatches; if the write fails BEFORE replacement, the prior
+        #    `invoking` marker remains untouched!
+        paths_2 = SimboxPaths(home=tmp_path / "home-r33-dispatch-rollback")
+        store_2 = (tmp_path / "store-r33-dispatch-rollback").resolve()
+        store_2.mkdir()
+        vm_2 = "vm-r33-dispatch-restore"
+        drv_2 = MacTartVmDriver(paths=paths_2, tart_home=store_2, poll_interval=0.005)
+        marker_2 = drv_2._write_vm_suspend_pending(
+            store_2, vm_2, state="invoking", attempt_id="prior-inv-attempt-1"
+        )
+        suspend_calls_2 = 0
+        vm_2_suspended = False
+
+        def _run_2(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+            nonlocal suspend_calls_2, vm_2_suspended
+            if argv[1] == "list":
+                return _completed(
+                    argv,
+                    stdout=_tart_list_payload(
+                        [
+                            {
+                                "Source": "local",
+                                "Name": vm_2,
+                                "State": "suspended" if vm_2_suspended else "running",
+                                "Running": not vm_2_suspended,
+                            }
+                        ]
+                    ),
+                )
+            if argv[1] == "suspend":
+                suspend_calls_2 += 1
+                vm_2_suspended = True
+                return _completed(argv, returncode=0)
+            raise AssertionError(f"Unexpected cmd: {argv}")
+
+        # 2a. Replace succeeds, THEN dir sync fails ONCE -> restores prior `invoking`!
+        real_fsync_dir = mac_tart_vm._fsync_dir_strict
+        dir_sync_calls = 0
+
+        def _fail_first_dir_sync(directory: Path) -> None:
+            nonlocal dir_sync_calls
+            if directory == marker_2.parent:
+                dir_sync_calls += 1
+                if dir_sync_calls == 1:
+                    raise OSError(errno.EIO, "first dir sync EIO after dispatch replace")
+            real_fsync_dir(directory)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(mac_tart_vm, "run_bounded", _run_2)
+            mp.setattr(mac_tart_vm, "_fsync_dir_strict", _fail_first_dir_sync)
+            with pytest.raises(FabricError, match="first dir sync EIO"):
+                drv_2.suspend_device(vm_2, timeout=5.0, allow_resend_unconfirmed=True)
+        assert suspend_calls_2 == 0
+        restored_doc = json.loads(marker_2.read_text(encoding="utf-8"))
+        assert restored_doc["state"] == "invoking"
+        assert restored_doc["attempt_id"] == "prior-inv-attempt-1"
+
+        # 2b. Atomic write fails BEFORE replacing `marker_2` -> leaves prior `invoking` untouched!
+        with monkeypatch.context() as mp:
+            mp.setattr(mac_tart_vm, "run_bounded", _run_2)
+            mp.setattr(
+                mac_tart_vm,
+                "atomic_write_bytes",
+                lambda *_a, **_kw: (_ for _ in ()).throw(OSError(errno.ENOSPC, "enospc pre")),
+            )
+            with pytest.raises(FabricError, match="enospc pre"):
+                drv_2.suspend_device(vm_2, timeout=5.0, allow_resend_unconfirmed=True)
+        assert suspend_calls_2 == 0
+        untouched_doc = json.loads(marker_2.read_text(encoding="utf-8"))
+        assert untouched_doc["state"] == "invoking"
+        assert untouched_doc["attempt_id"] == "prior-inv-attempt-1"
+
+        # Once I/O recovers, another authorized retry sees `invoking` and dispatches cleanly!
+        with monkeypatch.context() as mp:
+            mp.setattr(mac_tart_vm, "run_bounded", _run_2)
+            ok_2 = drv_2.suspend_device(vm_2, timeout=5.0, allow_resend_unconfirmed=True)
+        assert ok_2.ok is True
+        assert suspend_calls_2 == 1
+        assert not marker_2.exists()
 
 
 # ---------------------------------------------------------------------------

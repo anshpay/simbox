@@ -4173,10 +4173,16 @@ def test_simlock_round32_io_error_preservation_and_expired_case_variant_reclaim(
         )
     monkeypatch.setattr(interop_mod, "read_bounded_regular_bytes", real_read_bytes)
 
-    # 2. Case-insensitive volume simulation (hard-linked `Pixel9.json` <-> `pixel9.json`):
-    #    - Active `Pixel9` refuses `pixel9`.
-    #    - Expired `Pixel9` IS reclaimed by `pixel9`.
-    #    - Expired `iphone19` inside `iphone18.json` (different directory entry) STILL refuses!
+    # 2. Host-filesystem-independent case-variant tests (runnable identically on both Linux ext4
+    #    and macOS APFS without `os.link`):
+    #    (a) Controlled single-entry case-insensitive lookup (`Pixel9.json` is the ONLY directory
+    #        entry, while `pixel9.json` resolves to it via lstat/read):
+    #        - Active `Pixel9` refuses `pixel9`.
+    #        - Expired `Pixel9` IS reclaimed by `pixel9`.
+    #    (b) Controlled distinct hard-linked entries (`Pixel9.json` and `pixel9.json` BOTH exist
+    #        in `iterdir()` sharing `(st_dev, st_ino)`):
+    #        - Expired `Pixel9` STILL refuses overwrite!
+    #    (c) Expired `iphone19` inside `iphone18.json` (different resource name) STILL refuses!
     paths_ci = SimboxPaths(home=tmp_path / "r32-case-variant")
     ci_dir = paths_ci.home / "interop" / "leases"
     ci_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -4201,18 +4207,78 @@ def test_simlock_round32_io_error_preservation_and_expired_case_variant_reclaim(
         encoding="utf-8",
     )
     os.chmod(upper_file, 0o600)
-    os.link(upper_file, lower_file)
 
-    with pytest.raises(FabricError, match="Refusing to overwrite simlock lease file"):
-        acquire_simlock_lease(
+    real_lstat = interop_mod.os.lstat
+    real_iterdir = Path.iterdir
+    ci_written: list[bool] = [False]
+
+    def _ci_lstat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        if not ci_written[0] and Path(path) == lower_file:
+            return real_lstat(upper_file, *args, **kwargs)
+        return real_lstat(path, *args, **kwargs)
+
+    def _ci_read_bytes(path: Path, max_bytes: int) -> bytes:
+        if not ci_written[0] and path == lower_file:
+            return real_read_bytes(upper_file, max_bytes)
+        return real_read_bytes(path, max_bytes)
+
+    real_atomic_write_json = interop_mod.atomic_write_json
+
+    def _ci_atomic_write_json(path: Path, payload: Any, *, mode: int = 0o600) -> None:
+        if path == lower_file:
+            ci_written[0] = True
+        real_atomic_write_json(path, payload, mode=mode)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(interop_mod.os, "lstat", _ci_lstat)
+        mp.setattr(interop_mod, "read_bounded_regular_bytes", _ci_read_bytes)
+        mp.setattr(interop_mod, "atomic_write_json", _ci_atomic_write_json)
+        mp.setattr(
+            Path,
+            "iterdir",
+            lambda self_p: iter([upper_file]) if self_p == ci_dir else real_iterdir(self_p),
+        )
+        with pytest.raises(FabricError, match="Refusing to overwrite simlock lease file"):
+            acquire_simlock_lease(
+                paths_ci, "pixel9", owner="owner-lower", ttl_seconds=60, prefer_builtin=True
+            )
+
+        # Now expire `Pixel9` while keeping the single shared directory entry -> `pixel9` reclaims!
+        upper_file.write_text(
+            json.dumps(
+                {
+                    "lease_id": "lease-pixel9-upper",
+                    "resource": "Pixel9",
+                    "owner": "owner-upper",
+                    "acquired_at": past_iso,
+                    "expires_at": past_iso,
+                    "ttl_seconds": 60,
+                    "backend_mode": "builtin",
+                    "pid": None,
+                    "hostname": "host-a",
+                    "process_scoped": False,
+                }
+            ),
+            encoding="utf-8",
+        )
+        assert interop_mod._is_same_directory_entry_spelling(upper_file, lower_file) is True
+        reclaimed = acquire_simlock_lease(
             paths_ci, "pixel9", owner="owner-lower", ttl_seconds=60, prefer_builtin=True
         )
+    assert reclaimed.active is True
+    assert reclaimed.resource == "pixel9"
 
-    # Now expire `Pixel9` while keeping the same shared directory entry -> `pixel9` reclaims it!
-    upper_file.write_text(
+    # (b) Distinct hard-linked entries (`Pixel9.json` and `pixel9.json` BOTH exist in `iterdir()`
+    #     with the same inode): MUST REFUSE replacement even when `Pixel9` is expired!
+    paths_hl = SimboxPaths(home=tmp_path / "r33-hardlink-refusal")
+    hl_dir = paths_hl.home / "interop" / "leases"
+    hl_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    hl_upper = hl_dir / "Pixel9.json"
+    hl_lower = hl_dir / "pixel9.json"
+    hl_upper.write_text(
         json.dumps(
             {
-                "lease_id": "lease-pixel9-upper",
+                "lease_id": "lease-pixel9-hardlink-exp",
                 "resource": "Pixel9",
                 "owner": "owner-upper",
                 "acquired_at": past_iso,
@@ -4226,14 +4292,34 @@ def test_simlock_round32_io_error_preservation_and_expired_case_variant_reclaim(
         ),
         encoding="utf-8",
     )
-    reclaimed = acquire_simlock_lease(
-        paths_ci, "pixel9", owner="owner-lower", ttl_seconds=60, prefer_builtin=True
-    )
-    assert reclaimed.active is True
-    assert reclaimed.resource == "pixel9"
+    os.chmod(hl_upper, 0o600)
 
-    # Expired foreign record whose stored resource does NOT resolve to `iphone18.json` still
-    # refuses overwrite!
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            interop_mod.os,
+            "lstat",
+            lambda p, *a, **kw: (
+                real_lstat(hl_upper, *a, **kw) if Path(p) == hl_lower else real_lstat(p, *a, **kw)
+            ),
+        )
+        mp.setattr(
+            interop_mod,
+            "read_bounded_regular_bytes",
+            lambda p, m: real_read_bytes(hl_upper, m) if p == hl_lower else real_read_bytes(p, m),
+        )
+        mp.setattr(
+            Path,
+            "iterdir",
+            lambda self_p: iter([hl_upper, hl_lower]) if self_p == hl_dir else real_iterdir(self_p),
+        )
+        assert interop_mod._is_same_directory_entry_spelling(hl_upper, hl_lower) is False
+        with pytest.raises(FabricError, match="Refusing to overwrite simlock lease file"):
+            acquire_simlock_lease(
+                paths_hl, "pixel9", owner="owner-lower", ttl_seconds=60, prefer_builtin=True
+            )
+
+    # (c) Expired foreign record whose stored resource does NOT resolve to `iphone18.json` still
+    #     refuses overwrite!
     foreign_expired = ci_dir / "iphone18.json"
     foreign_expired.write_text(
         json.dumps(
@@ -4257,3 +4343,309 @@ def test_simlock_round32_io_error_preservation_and_expired_case_variant_reclaim(
         acquire_simlock_lease(
             paths_ci, "iphone18", owner="owner-18", ttl_seconds=60, prefer_builtin=True
         )
+
+
+def test_simlock_round33_lstat_cleanup_unreadable_alias_and_release_tombstone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR R33 #6, #7, #9: post-write alternate cleanup preserves canonical records when `lstat`
+    fails; unreadable non-matching alias files block duplicate acquisition with retryable
+    `FabricError` while confirmed-corrupt unrelated files are still skipped; and post-release
+    `EIO` on a tracked alternate external lease writes a tombstone so subsequent acquisition is
+    never blocked."""
+    import errno
+    import subprocess as sp
+
+    from simbox.fabric import interop as interop_mod
+
+    fixed_now = datetime(2026, 6, 1, 18, 30, 0, tzinfo=UTC)
+
+    class _FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:
+            return fixed_now
+
+    monkeypatch.setattr("simbox.fabric.interop.datetime", _FixedDatetime)
+    now_iso = fixed_now.isoformat().replace("+00:00", "Z")
+    future_iso = (fixed_now + timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
+    past_iso = (fixed_now - timedelta(minutes=5)).isoformat().replace("+00:00", "Z")
+
+    # 1. CR R33 #6: Failed `lstat` during post-write alternate cleanup MUST NOT unlink the
+    #    alternate/canonical record (both built-in and external paths).
+    paths_lstat = SimboxPaths(home=tmp_path / "r33-lstat-cleanup")
+    lstat_dir = paths_lstat.home / "interop" / "leases"
+    lstat_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    legacy_alt = lstat_dir / "EMULATOR-5556.json"
+    canonical_5556 = lstat_dir / "emulator-5556.json"
+    legacy_alt.write_text(
+        json.dumps(
+            {
+                "lease_id": "lease-legacy-exp",
+                "resource": "emulator-5556",
+                "owner": "old-owner",
+                "acquired_at": past_iso,
+                "expires_at": past_iso,
+                "ttl_seconds": 60,
+                "backend_mode": "builtin",
+                "pid": None,
+                "hostname": "host-a",
+                "process_scoped": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.chmod(legacy_alt, 0o600)
+
+    real_lstat_id = interop_mod._lstat_file_identity
+    real_atomic_write_json = interop_mod.atomic_write_json
+    wrote_canonical = False
+
+    def _track_write(path: Path, payload: Any, *, mode: int = 0o600) -> None:
+        nonlocal wrote_canonical
+        real_atomic_write_json(path, payload, mode=mode)
+        if path == canonical_5556:
+            wrote_canonical = True
+
+    def _fail_lstat_after_write(path: Path) -> tuple[int, int] | None:
+        if wrote_canonical and path == legacy_alt:
+            return None
+        return real_lstat_id(path)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(interop_mod, "atomic_write_json", _track_write)
+        mp.setattr(interop_mod, "_lstat_file_identity", _fail_lstat_after_write)
+        granted = acquire_simlock_lease(
+            paths_lstat, "emulator-5556", owner="owner-new", ttl_seconds=120, prefer_builtin=True
+        )
+    assert granted.active is True
+    assert canonical_5556.is_file()
+    # Because `_lstat_file_identity(legacy_alt)` failed after write, `_is_distinct_lstat_file`
+    # returned False and did NOT unlink `legacy_alt` (which on case-insensitive APFS would be
+    # `canonical_5556` itself!).
+    assert legacy_alt.is_file()
+
+    # External path: same `_is_distinct_lstat_file` guard protects published `coord_file`.
+    paths_ext_lstat = SimboxPaths(home=tmp_path / "r33-ext-lstat-cleanup")
+    ext_dir = paths_ext_lstat.home / "interop" / "leases"
+    ext_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    ext_alt = ext_dir / "EMULATOR-5558.json"
+    ext_canon = ext_dir / "emulator-5558.json"
+    ext_alt.write_text(
+        json.dumps(
+            {
+                "lease_id": "lease-ext-old",
+                "resource": "emulator-5558",
+                "owner": "old-owner",
+                "acquired_at": past_iso,
+                "expires_at": past_iso,
+                "ttl_seconds": 60,
+                "backend_mode": "external",
+                "pid": None,
+                "hostname": "host-a",
+                "process_scoped": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.chmod(ext_alt, 0o600)
+    ext_wrote = False
+
+    def _track_ext_write(path: Path, payload: Any, *, mode: int = 0o600) -> None:
+        nonlocal ext_wrote
+        real_atomic_write_json(path, payload, mode=mode)
+        if path == ext_canon:
+            ext_wrote = True
+
+    def _fail_ext_lstat(path: Path) -> tuple[int, int] | None:
+        if ext_wrote and path == ext_alt:
+            return None
+        return real_lstat_id(path)
+
+    ext_probe = interop_mod._ExternalSimlockProbe(
+        supported=True,
+        adapter="callstack-simlock",
+        binary_path="/usr/local/bin/simlock",
+        version="1.0.0",
+        supports_json=True,
+        supports_timeout=True,
+        supports_ttl=True,
+        supports_detach=True,
+        supports_device=True,
+        supports_platform=True,
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(interop_mod.shutil, "which", lambda name: "/usr/local/bin/simlock")
+        mp.setattr(interop_mod, "_probe_external_simlock_cli", lambda *a, **kw: ext_probe)
+        mp.setattr(
+            interop_mod,
+            "run_argv",
+            lambda argv, **_kw: sp.CompletedProcess(
+                argv,
+                0,
+                stdout=json.dumps({"lease_id": "lease-ext-new", "expires_at": future_iso}),
+                stderr="",
+            ),
+        )
+        mp.setattr(interop_mod, "atomic_write_json", _track_ext_write)
+        mp.setattr(interop_mod, "_lstat_file_identity", _fail_ext_lstat)
+        ext_granted = acquire_simlock_lease(
+            paths_ext_lstat,
+            "emulator-5558",
+            owner="owner-ext",
+            ttl_seconds=120,
+            platform="android",
+            device_model="Pixel 9",
+        )
+    assert ext_granted.lease_id == "lease-ext-new"
+    assert ext_canon.is_file()
+    assert ext_alt.is_file()
+
+    # 2. CR R33 #7: Unreadable `custom-alias-record.json` (which holds `emulator-5556`) returns
+    #    EIO -> acquisition MUST fail with retryable `FabricError` instead of granting a duplicate
+    #    lease; confirmed-corrupt unrelated `phone.json` is still skipped!
+    paths_alias = SimboxPaths(home=tmp_path / "r33-unreadable-alias")
+    alias_dir = paths_alias.home / "interop" / "leases"
+    alias_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    alias_file = alias_dir / "custom-alias-record.json"
+    alias_file.write_text(
+        json.dumps(
+            {
+                "lease_id": "lease-alias-active",
+                "resource": "emulator-5556",
+                "owner": "owner-alias",
+                "acquired_at": now_iso,
+                "expires_at": future_iso,
+                "ttl_seconds": 600,
+                "backend_mode": "builtin",
+                "pid": None,
+                "hostname": "host-a",
+                "process_scoped": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.chmod(alias_file, 0o600)
+    corrupt_unrelated = alias_dir / "phone.json"
+    corrupt_unrelated.write_text("{corrupt-json", encoding="utf-8")
+    os.chmod(corrupt_unrelated, 0o600)
+
+    real_read_bytes = interop_mod.read_bounded_regular_bytes
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            interop_mod,
+            "read_bounded_regular_bytes",
+            lambda p, m: (
+                (_ for _ in ()).throw(OSError(errno.EIO, "alias EIO"))
+                if p == alias_file
+                else real_read_bytes(p, m)
+            ),
+        )
+        with pytest.raises(FabricError, match="Failed to read simlock lease file"):
+            acquire_simlock_lease(
+                paths_alias, "emulator-5556", owner="owner-dup", ttl_seconds=60, prefer_builtin=True
+            )
+    assert alias_file.is_file()
+    # Control: once `alias_file` is removed, confirmed-corrupt `phone.json` still does NOT block!
+    # Also verify `list_simlock_leases` raises retryable `FabricError` on EIO while skipping
+    # confirmed-corrupt `phone.json`.
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            interop_mod,
+            "read_bounded_regular_bytes",
+            lambda p, m: (
+                (_ for _ in ()).throw(OSError(errno.EIO, "list EIO"))
+                if p == alias_file
+                else real_read_bytes(p, m)
+            ),
+        )
+        with pytest.raises(FabricError, match="Failed to read simlock lease file"):
+            list_simlock_leases(paths_alias)
+    alias_file.unlink()
+    assert list_simlock_leases(paths_alias) == ()
+    ok_after_corrupt = acquire_simlock_lease(
+        paths_alias, "emulator-5556", owner="owner-ok", ttl_seconds=60, prefer_builtin=True
+    )
+    assert ok_after_corrupt.active is True
+    assert corrupt_unrelated.is_file()
+
+    # 3. CR R33 #9: Post-release `EIO` on an alternate tracked external lease copy MUST write a
+    #    tombstone for the released lease ID while leaving any different-ID copy intact, so once
+    #    reads recover the next acquisition immediately purges the surviving copy and succeeds!
+    paths_rel = SimboxPaths(home=tmp_path / "r33-release-tombstone")
+    rel_dir = paths_rel.home / "interop" / "leases"
+    rel_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    rel_canon = rel_dir / "emulator-5556.json"
+    rel_alt = rel_dir / "EMULATOR-5556.json"
+    rel_other = rel_dir / "custom-keep-other.json"
+    shared_record = json.dumps(
+        {
+            "lease_id": "lease-ext-r33-release",
+            "resource": "emulator-5556",
+            "owner": "owner-rel",
+            "acquired_at": now_iso,
+            "expires_at": future_iso,
+            "ttl_seconds": 600,
+            "backend_mode": "external",
+            "pid": None,
+            "hostname": "host-a",
+            "process_scoped": False,
+        }
+    )
+    rel_canon.write_text(shared_record, encoding="utf-8")
+    rel_alt.write_text(shared_record, encoding="utf-8")
+    rel_other.write_text(
+        json.dumps(
+            {
+                "lease_id": "lease-other-keep",
+                "resource": "emulator-5560",
+                "owner": "owner-other",
+                "acquired_at": now_iso,
+                "expires_at": future_iso,
+                "ttl_seconds": 600,
+                "backend_mode": "external",
+                "pid": None,
+                "hostname": "host-a",
+                "process_scoped": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    for fpath in (rel_canon, rel_alt, rel_other):
+        os.chmod(fpath, 0o600)
+
+    ext_release_called = False
+
+    def _fake_ext_release(argv: list[str], **_kw: Any) -> sp.CompletedProcess[str]:
+        nonlocal ext_release_called
+        ext_release_called = True
+        return sp.CompletedProcess(argv, 0, stdout="released\n", stderr="")
+
+    def _eio_on_alt_after_release(path: Path, max_bytes: int) -> bytes:
+        if ext_release_called and path == rel_alt:
+            raise OSError(errno.EIO, "post-release alternate EIO")
+        return real_read_bytes(path, max_bytes)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(interop_mod.shutil, "which", lambda name: "/usr/local/bin/simlock")
+        mp.setattr(interop_mod, "_probe_external_simlock_cli", lambda *a, **kw: ext_probe)
+        mp.setattr(interop_mod, "run_argv", _fake_ext_release)
+        mp.setattr(interop_mod, "read_bounded_regular_bytes", _eio_on_alt_after_release)
+        rel_out = release_simlock_lease(
+            paths_rel, "emulator-5556", lease_id="lease-ext-r33-release"
+        )
+    assert rel_out["ok"] is True
+    assert not rel_canon.exists()
+    assert rel_alt.is_file()
+    assert rel_other.is_file()
+    tomb_path = interop_mod._released_tombstone_path(rel_dir, "lease-ext-r33-release")
+    assert tomb_path.is_file()
+
+    # Once EIO clears, a subsequent acquisition purges the tombstoned surviving copy and succeeds!
+    reacquired = acquire_simlock_lease(
+        paths_rel, "emulator-5556", owner="owner-next", ttl_seconds=120, prefer_builtin=True
+    )
+    assert reacquired.active is True
+    assert reacquired.owner == "owner-next"
+    assert not rel_alt.exists()
+    assert not tomb_path.exists()
+    assert rel_other.is_file()

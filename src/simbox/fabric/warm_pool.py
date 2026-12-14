@@ -1196,6 +1196,81 @@ def _upsert_slot(
     )
 
 
+def _upsert_lease_grant(
+    snapshot: WarmPoolSnapshot,
+    granted_slot: WarmPoolSlot,
+    *,
+    now: datetime,
+    now_iso: str,
+) -> WarmPoolSnapshot:
+    """Upsert a granted/renewed lease and retire stale sibling cooling/retry markers.
+
+    When a lease is granted or renewed for a uniquely confirmed UUID on an alias-capable
+    backend, any sibling row for the EXACT same confirmed UUID that does not hold an active
+    lease has its prior ``cooling_pending``, ``last_released_lease_id``, and any expired
+    lease metadata retired atomically so an old release retry from before the replacement
+    lease cannot stop the device after the replacement lease ends. Never touches rows with a
+    different UUID, unanchored rows, multi-UUID rows, or any row holding an active lease.
+    """
+    next_snap = _upsert_slot(snapshot, granted_slot)
+    if (
+        granted_slot.backend not in _ALIAS_CAPABLE_BACKENDS
+        or granted_slot.identity_unresolved
+        or granted_slot.state != "leased"
+        or granted_slot.lease_id is None
+    ):
+        return next_snap
+    confirmed_uuid = granted_slot.canonical_uuid()
+    if confirmed_uuid is None or _slot_aliases_have_multiple_uuids(
+        granted_slot.backend, granted_slot.all_aliases()
+    ):
+        return next_snap
+
+    updated_slots: list[WarmPoolSlot] = []
+    changed = False
+    for slot in next_snap.slots:
+        has_stale_sibling_state = (
+            slot.cooling_pending
+            or slot.last_released_lease_id is not None
+            or slot.state == "leased"
+            or slot.lease_owner is not None
+            or slot.lease_id is not None
+            or slot.lease_expires_at is not None
+        )
+        if (
+            slot.slot_id != granted_slot.slot_id
+            and slot.backend is granted_slot.backend
+            and has_stale_sibling_state
+            and not slot.is_actively_leased(now=now)
+            and not _slot_aliases_have_multiple_uuids(slot.backend, slot.all_aliases())
+            and slot.canonical_uuid() == confirmed_uuid
+        ):
+            updated_slots.append(
+                replace(
+                    slot,
+                    state="warm" if slot.state == "leased" else slot.state,
+                    lease_owner=None,
+                    lease_id=None,
+                    lease_expires_at=None,
+                    cooling_pending=False,
+                    last_released_lease_id=None,
+                    revision=slot.revision + 1,
+                    updated_at=now_iso,
+                )
+            )
+            changed = True
+        else:
+            updated_slots.append(slot)
+    if not changed:
+        return next_snap
+    return WarmPoolSnapshot(
+        schema_version=WARM_POOL_SCHEMA_VERSION,
+        updated_at=now_iso,
+        slots=tuple(updated_slots),
+        warnings=next_snap.warnings,
+    )
+
+
 def _resolve_storage_slot_key(
     snapshot: WarmPoolSnapshot,
     *,
@@ -3957,7 +4032,12 @@ def _evaluate_warm_or_acquire_locked(
                     last_released_lease_id=None,
                 )
                 if not clean_dry_run:
-                    _save_snapshot_locked(clean_paths, _upsert_slot(snapshot, renewed))
+                    _save_snapshot_locked(
+                        clean_paths,
+                        _upsert_lease_grant(
+                            snapshot, renewed, now=grant_now, now_iso=renewed.updated_at
+                        ),
+                    )
                 return (
                     WarmPoolActionResult(
                         ok=True,
@@ -4119,7 +4199,12 @@ def _evaluate_warm_or_acquire_locked(
                     identity_unresolved=False,
                 )
                 if not clean_dry_run:
-                    _save_snapshot_locked(clean_paths, _upsert_slot(snapshot, leased_slot))
+                    _save_snapshot_locked(
+                        clean_paths,
+                        _upsert_lease_grant(
+                            snapshot, leased_slot, now=grant_now, now_iso=leased_slot.updated_at
+                        ),
+                    )
                 return (
                     WarmPoolActionResult(
                         ok=True,
@@ -4946,6 +5031,7 @@ def _warm_or_acquire_slot(
             result_warnings: tuple[str, ...] = ()
             refusal_extra_data: dict[str, Any] = {}
             commit_updated_at = utc_now_iso()
+            granted_lease_now: datetime | None = None
 
             def _preserve_or_clear_lease(
                 *, state_override: str | None = None
@@ -5283,6 +5369,7 @@ def _warm_or_acquire_slot(
                             else:
                                 # Fresh clock AFTER final simlock check!
                                 grant_now = datetime.now(UTC)
+                                granted_lease_now = grant_now
                                 commit_updated_at = _format_utc_iso(grant_now)
                                 committed_state = "leased"
                                 committed_owner = clean_owner
@@ -5328,6 +5415,7 @@ def _warm_or_acquire_slot(
                         else:
                             # Astra P2 New #3 + CodeRabbit 2511: Sample fresh clock AFTER simlock!
                             grant_now = datetime.now(UTC)
+                            granted_lease_now = grant_now
                             commit_updated_at = _format_utc_iso(grant_now)
                             reuse_id = (
                                 reserved_lease_id
@@ -5390,7 +5478,21 @@ def _warm_or_acquire_slot(
                     else (None if ok else sanitize_detail(detail))
                 ),
             )
-            _save_snapshot_locked(clean_paths, _upsert_slot(current_snapshot, final_slot))
+            next_commit_snap = (
+                _upsert_lease_grant(
+                    current_snapshot,
+                    final_slot,
+                    now=granted_lease_now,
+                    now_iso=commit_updated_at,
+                )
+                if (
+                    granted_lease_now is not None
+                    and committed_state == "leased"
+                    and committed_lease_id is not None
+                )
+                else _upsert_slot(current_snapshot, final_slot)
+            )
+            _save_snapshot_locked(clean_paths, next_commit_snap)
     finally:
         if reserved:
             _unregister_local_op(my_op_id)
@@ -7005,9 +7107,7 @@ def _select_slot_for_release(
         if _holds_lease(slot):
             return slot
     for slot in matched_slots:
-        if slot.cooling_pending and (
-            lease_id is None or slot.last_released_lease_id in (None, lease_id)
-        ):
+        if slot.cooling_pending and (lease_id is None or slot.last_released_lease_id == lease_id):
             return slot
     return matched_slots[0]
 
@@ -7097,10 +7197,8 @@ def release_warm_slot(
             target_device_name = existing.device_name if existing is not None else clean_name
             target_slot_id = existing.slot_id if existing is not None else slot_id
             previous_state = cur_state
-            is_matching_release_retry = (
-                clean_lease_id is None
-                or existing is None
-                or existing.last_released_lease_id in (None, clean_lease_id)
+            is_matching_release_retry = clean_lease_id is None or (
+                existing is not None and existing.last_released_lease_id == clean_lease_id
             )
             # CodeRabbit 2186, R15 #11 & R16 #9: Retry cooling on the exact released row whenever
             # cooling_pending=True (including pre-dispatch refusals such as missing driver!) OR

@@ -523,6 +523,46 @@ def _same_lstat_file(path_a: Path, path_b: Path) -> bool:
     return id_a is not None and id_b is not None and id_a == id_b
 
 
+def _is_distinct_lstat_file(path_a: Path, path_b: Path) -> bool:
+    id_a = _lstat_file_identity(path_a)
+    id_b = _lstat_file_identity(path_b)
+    return id_a is not None and id_b is not None and id_a != id_b
+
+
+def _is_same_directory_entry_spelling(path_a: Path, path_b: Path) -> bool:
+    """Return True iff ``path_a`` and ``path_b`` are alternate spellings of one directory entry.
+
+    Distinguishes a single directory entry on a case-insensitive filesystem (e.g. macOS APFS)
+    from two distinct hard-linked directory entries sharing an inode on a case-sensitive
+    filesystem. Fails closed (``False``) on any metadata or directory enumeration error.
+    """
+    if (
+        path_a.parent != path_b.parent
+        or path_a.name == path_b.name
+        or path_a.name.lower() != path_b.name.lower()
+    ):
+        return False
+    id_a = _lstat_file_identity(path_a)
+    id_b = _lstat_file_identity(path_b)
+    if id_a is None or id_b is None or id_a != id_b:
+        return False
+    target_lower = path_b.name.lower()
+    try:
+        entries = list(path_a.parent.iterdir())
+    except OSError:
+        return False
+    matching_count = 0
+    for entry in entries:
+        if entry.name.lower() != target_lower:
+            continue
+        entry_id = _lstat_file_identity(entry)
+        if entry_id is None:
+            return False
+        if entry_id == id_a:
+            matching_count += 1
+    return matching_count == 1
+
+
 def _find_matching_simlock_lease_files_locked(
     leases_dir: Path,
     resource: str,
@@ -566,12 +606,10 @@ def _find_matching_simlock_lease_files_locked(
         stem_matches = canonical_simlock_resource_key(stem) == canonical_key
         status, lease, io_err = _read_lease_file_status(entry, now)
         if status == "io_error":
-            if stem_matches:
-                raise FabricError(
-                    f"Failed to read simlock lease file {entry.name!r}: {io_err}",
-                    hint="Verify storage health/permissions and retry.",
-                )
-            continue
+            raise FabricError(
+                f"Failed to read simlock lease file {entry.name!r}: {io_err}",
+                hint="Verify storage health/permissions and retry.",
+            )
         if status == "ok" and lease is not None:
             # Select parsed records strictly by stored resource so a file whose stem differs from
             # its stored resource never collides with or gets unlinked by another resource.
@@ -615,7 +653,7 @@ def _assert_canonical_lease_file_not_foreign_locked(
             safe_dest_slug = validate_fabric_slug(dest_key, "resource")
         except SimboxError:
             safe_dest_slug = None
-        if safe_dest_slug is not None and _same_lstat_file(
+        if safe_dest_slug is not None and _is_same_directory_entry_spelling(
             canonical_file.parent / f"{safe_dest_slug}.json",
             canonical_file,
         ):
@@ -1475,7 +1513,7 @@ def acquire_simlock_lease(
                         atomic_write_json(coord_file, ext_lease.to_dict(), mode=0o600)
                         removed_alt = False
                         for alt_path, _alt_lease in matches_after:
-                            if alt_path != coord_file and not _same_lstat_file(
+                            if alt_path != coord_file and _is_distinct_lstat_file(
                                 alt_path, coord_file
                             ):
                                 with contextlib.suppress(OSError):
@@ -1639,7 +1677,7 @@ def acquire_simlock_lease(
         # the freshly written lease via an alternate-case path to the same directory entry!
         removed_alt = False
         for alt_path, _alt_lease in matches:
-            if alt_path != lease_file and not _same_lstat_file(alt_path, lease_file):
+            if alt_path != lease_file and _is_distinct_lstat_file(alt_path, lease_file):
                 with contextlib.suppress(OSError):
                     alt_path.unlink(missing_ok=True)
                     removed_alt = True
@@ -1899,14 +1937,29 @@ def release_simlock_lease(
                     with _simlock_dir_lock(coord_leases_dir, timeout_seconds=clean_timeout):
                         cleanup_now = datetime.now(UTC)
                         removed_ext = False
+                        unreadable_tracked_err: str | None = None
                         for ext_path in tracked_external_paths:
-                            cur = _read_lease_file(ext_path, cleanup_now)
-                            if cur is not None and cur.lease_id == tracked_external_lease.lease_id:
+                            ext_status, cur, ext_io_err = _read_lease_file_status(
+                                ext_path, cleanup_now
+                            )
+                            if ext_status == "io_error":
+                                unreadable_tracked_err = (
+                                    f"Failed to read tracked simlock lease file "
+                                    f"{ext_path.name!r}: {ext_io_err}"
+                                )
+                                continue
+                            if (
+                                ext_status == "ok"
+                                and cur is not None
+                                and cur.lease_id == tracked_external_lease.lease_id
+                            ):
                                 ext_path.unlink(missing_ok=True)
                                 removed_ext = True
                         if removed_ext:
                             with contextlib.suppress(OSError):
                                 fsync_dir(coord_leases_dir)
+                        if unreadable_tracked_err is not None:
+                            raise FabricError(unreadable_tracked_err)
                 except (FabricError, OSError):
                     # External release already succeeded; record an ID-scoped tombstone (0o600)
                     # so subsequent locked reads immediately unblock this resource without
@@ -1989,8 +2042,13 @@ def list_simlock_leases(
         for entry in sorted(leases_dir.iterdir(), key=lambda p: p.name):
             if not entry.name.endswith(".json"):
                 continue
-            lease = _read_lease_file(entry, now)
-            if lease is None:
+            status, lease, io_err = _read_lease_file_status(entry, now)
+            if status == "io_error":
+                raise FabricError(
+                    f"Failed to read simlock lease file {entry.name!r}: {io_err}",
+                    hint="Verify storage health/permissions and retry.",
+                )
+            if status != "ok" or lease is None:
                 continue
             if lease.expired and not include_expired:
                 continue
