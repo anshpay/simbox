@@ -125,7 +125,7 @@ def _passes(record: dict[str, Any], stage: str) -> list[str]:
         required.extend(("infra", "stack"))
     digest = scope(record)
     errors: list[str] = []
-    owners = {str(record.get("owner")).strip().casefold()}
+    publisher = str(record.get("owner")).strip().casefold()
     for name in required:
         receipt = checks.get(name)
         if (
@@ -141,9 +141,8 @@ def _passes(record: dict[str, Any], stage: str) -> list[str]:
             continue
         if name in ("independent", "infra"):
             signer = receipt["by"].strip().casefold()
-            if signer in owners:
-                errors.append(f"{name} needs a separate verifier")
-            owners.add(signer)
+            if signer == publisher:
+                errors.append(f"{name} needs a verifier distinct from the publisher")
     return errors
 
 

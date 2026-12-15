@@ -38,6 +38,6 @@ The first command prints a scope fingerprint once all findings have dispositions
 ```
 
 1. Run `"${candidate[@]}" --stage infra` before live verification. It requires `ci`, `review`, and `independent` receipts, with an independent verifier distinct from the publisher.
-2. Run `"${candidate[@]}" --stage final` after live verification reports. It also requires an `infra` receipt from a separate verifier and a `stack` receipt confirming the base chain is current and conflict-free.
+2. After live verification reports, obtain the forge observations again, rebuild `candidate` from them, and run `"${candidate[@]}" --stage final`. It also requires an `infra` receipt from a verifier distinct from the publisher (either the same Post-Push Independent Verifier or a dedicated host verifier) and a `stack` receipt confirming the base chain is current and conflict-free.
 
 A scope change invalidates previous receipts even at the same commit. Exit `1` means incomplete or stale evidence; exit `2` means invalid input.

@@ -108,7 +108,7 @@ def test_reject_stale_check(record: dict[str, Any], key: str) -> None:
 @pytest.mark.parametrize("status", ["confirmed", "assigned", "fixed", "unknown", "deferred"])
 def test_no_unverified_findings(record: dict[str, Any], status: str) -> None:
     record["findings"][0]["status"] = status
-    assert check(record, 66, BASE, HEAD, "infra", REVIEW)
+    assert check(record, 66, BASE, HEAD, "scope", REVIEW)
 
 
 @pytest.mark.parametrize(
@@ -144,10 +144,10 @@ def test_recheck_on_change(record: dict[str, Any]) -> None:
 
 def test_deduplicate_and_validate_evidence(record: dict[str, Any]) -> None:
     record["findings"].append(record["findings"][0])
-    assert check(record, 66, BASE, HEAD, "infra", REVIEW)
+    assert check(record, 66, BASE, HEAD, "scope", REVIEW)
     record["findings"].pop()
     record["findings"][0]["evidence"] = " "
-    assert check(record, 66, BASE, HEAD, "infra", REVIEW)
+    assert check(record, 66, BASE, HEAD, "scope", REVIEW)
 
 
 def test_template_fails_closed() -> None:
@@ -316,10 +316,15 @@ def test_verifier_separation_and_stack(record: dict[str, Any]) -> None:
     record["checks"]["infra"] = receipt(record, "infra")
     assert check(record, stage="final") == ["Missing or stale stack pass"]
     record["checks"]["stack"] = receipt(record, "stack")
+    # Two-role model: the single post-push independent verifier may sign both
+    # independent and infra receipts, while the publisher cannot sign either.
     record["checks"]["infra"]["by"] = " INDEPENDENT "
-    assert check(record, stage="final")
+    assert not check(record, stage="final")
+    record["checks"]["infra"]["by"] = " Builder "
+    assert check(record, stage="final") == ["infra needs a verifier distinct from the publisher"]
+    record["checks"]["infra"]["by"] = "infra"
     record["checks"]["independent"]["by"] = "Builder"
-    assert check(record)
+    assert check(record) == ["independent needs a verifier distinct from the publisher"]
 
 
 @pytest.mark.parametrize(

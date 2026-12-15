@@ -7,7 +7,7 @@ Parallel agents probing and steering an active builder's uncommitted drafts caus
 ## Roles
 
 1. **Single Builder / Publisher (one per PR):** Owns implementation, rebasing, publishing, review replies, and the active PR watch. Only one writer may edit or push a PR branch. No other agent may steer or inject synthetic probes against uncommitted drafts mid-run.
-2. **Post-Push Independent Verifier:** Runs only against a pushed, CI-green SHA. Produces one consolidated verdict per SHA (and live infrastructure evidence where required) without interrupting in-progress edits.
+2. **Post-Push Independent Verifier:** Runs only against a pushed, CI-green SHA. Produces one consolidated verdict per SHA (`independent` receipt) and live infrastructure evidence where required (`infra` receipt), always using an actor distinct from the Builder/Publisher. Live infrastructure execution may optionally be delegated to a dedicated host verifier, also distinct from the Builder/Publisher.
 
 ## Scope and merge-blocking bar
 
