@@ -635,6 +635,11 @@ class TestValidationGuardrails:
                 entries=(),
                 created_at="",
             )
+        matching_entries = (
+            (ArtifactEntry(rel_path="a.bin", sha256=SAMPLE_SHA256, size_bytes=1, mode=0o644),)
+            if bad_bool
+            else ()
+        )
         with pytest.raises(FabricError, match="file_count must be an integer"):
             ArtifactManifest(
                 schema_version=1,
@@ -643,9 +648,9 @@ class TestValidationGuardrails:
                 name="a.bin",
                 bundle_id=None,
                 arch=None,
-                total_bytes=0,
+                total_bytes=1 if bad_bool else 0,
                 file_count=bad_bool,
-                entries=(),
+                entries=matching_entries,
                 created_at="",
             )
         with pytest.raises(FabricError):
