@@ -1663,9 +1663,31 @@ kill() {
             ]
         )
 
-        # 1. Subreaper child probe: 60 fast commands must leave ZERO live orphaned sleeps.
         probe_tmpdir = tmp_path / "orphan_probe_tmp"
         probe_tmpdir.mkdir()
+        # Model cancellation before Bash resets the parent's traps in the watchdog.
+        # Even if the inherited EXIT trap runs, the parent must still own its capture.
+        capture_probe = subprocess.run(
+            _bash_compat32_argv("-s"),
+            input=preamble
+            + """
+_ensure_timeout_work_dir
+TIMEOUT_OUT_FILE="$TIMEOUT_WORK_DIR/out.1"
+printf 'booted\\n' > "$TIMEOUT_OUT_FILE"
+(trap cleanup_temps EXIT; :)
+cat -- "$TIMEOUT_OUT_FILE"
+""",
+            capture_output=True,
+            text=True,
+            env={"PATH": "/usr/bin:/bin", "LC_ALL": "C", "TMPDIR": str(probe_tmpdir)},
+            timeout=15,
+            check=False,
+        )
+        assert capture_probe.returncode == 0, capture_probe.stderr
+        assert capture_probe.stdout == "booted\n"
+        assert list(probe_tmpdir.iterdir()) == []
+
+        # 1. Subreaper child probe: 60 fast commands must leave ZERO live orphaned sleeps.
         subreaper_py = (
             "import ctypes, os, subprocess, sys\n"
             "from pathlib import Path\n"

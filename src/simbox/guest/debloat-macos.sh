@@ -313,7 +313,13 @@ _ensure_timeout_work_dir() {
   return 0
 }
 
+# A fast command can finish before the watchdog subshell resets inherited
+# traps. Early TERM must not let that subshell remove the parent's capture.
+CLEANUP_OWNER_DEPTH=$BASH_SUBSHELL
 cleanup_temps() {
+  if [[ "$BASH_SUBSHELL" -ne "$CLEANUP_OWNER_DEPTH" ]]; then
+    return 0
+  fi
   cleanup_timeout_temps
   cleanup_ui_state_temps
   cleanup_sshd_temps
