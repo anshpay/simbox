@@ -4,7 +4,6 @@ import contextlib
 import json
 import os
 import shlex
-import shutil
 import stat
 import subprocess
 import tempfile
@@ -3866,20 +3865,27 @@ esac
             (r"""(--enable-spice "$(case x in x) printf '"';; esac)")""", ['"']),
             (r"""(--enable-spice "$(case x in a|b) printf ab;; *) printf z; esac)")""", ["z"]),
             (
+                r"""(--enable-spice "$(if case x in x) printf x;; esac; then :; fi)")""",
+                ["x"],
+            ),
+            ("(--enable-spice $((case + in)))", ["0"]),
+            (r"""(--enable-spice "$((case + in))")""", ["0"]),
+            (
                 r"(--enable-spice $'--extra-cflags=\x2dmarch=znver3')",
                 ["--extra-cflags=-march=znver3"],
             ),
             (r"(--enable-spice $'a\055b\t\n\x3d\u0031')", ["a-b\t\n=1"]),
         ],
     )
-    def test_qemu_configure_bash_parity(
-        self, block: str, expected: list[str], monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        # Restore the real lookup masked by the host-isolation fixture.
-        monkeypatch.setattr(shutil, "which", _REAL_SHUTIL_WHICH)
-        bash = shutil.which("bash")
+    def test_qemu_configure_bash_parity(self, block: str, expected: list[str]) -> None:
+        # Locate system bash through fixed paths, not the caller's PATH.
+        bash: str | None = None
+        for candidate in ("/usr/bin/bash", "/bin/bash", "/usr/local/bin/bash"):
+            if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                bash = candidate
+                break
         if bash is None:
-            pytest.skip("bash unavailable")
+            pytest.skip("system bash not installed")
 
         def bash_words(source: str) -> list[str]:
             result = subprocess.run(
@@ -3954,6 +3960,11 @@ esac
         assert perf_changed is True
         assert "--disable-qom-cast-debug" in patched_perf
         assert "-march=native" not in patched_perf
+
+    def test_qemu_configure_ansi_c_control_escapes_non_ascii_safe(self) -> None:
+        block = r"(--enable-spice $'\cA' $'\c?' $'\cß' $'\c\ß')"
+        tokens = _tokenize_configure_block(block)
+        assert tokens == ["--enable-spice", "\x01", "\x7f", r"\cß", r"\c\ß"]
 
     @pytest.mark.parametrize(
         "body",
