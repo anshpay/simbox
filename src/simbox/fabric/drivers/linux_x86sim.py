@@ -4069,12 +4069,11 @@ class LinuxX86SimDriver:
                 )
             ):
                 if boot_res_uuid is None:
-                    # Path-only readiness can succeed without adopting a UUID discovered only
-                    # in a later inventory read or granting rollback ownership based on it.
-                    if post_name_uuid is not None:
-                        boot_transition["rollback_unauthorized"] = True
-                        boot_transition["did_transition"] = False
-                        boot_transition.pop("udid", None)
+                    # Path-only readiness succeeds without adopting a later inventory UUID or
+                    # granting rollback ownership when no UUID was confirmed at readiness.
+                    boot_transition["rollback_unauthorized"] = True
+                    boot_transition["did_transition"] = False
+                    boot_transition.pop("udid", None)
                     return None, None
                 return post_name_uuid, None
         else:

@@ -4518,6 +4518,23 @@ def test_round73_turbo_pinned_freeze_eio_sibling_claims_depth_and_thaw_isolation
         return real_read_sysfs(path, **kw)
 
     monkeypatch.setattr(turbo_freeze, "_read_bounded_sysfs_text", _eio_on_p2_status)
+    monkeypatch.setattr(os, "getpid", lambda: 99991)
+    monkeypatch.setattr(os, "getppid", lambda: 99990)
+    live_state: dict[int, str] = {
+        20001: "live_own_uid",
+        20002: "live_own_uid",
+        20003: "foreign_uid",
+    }
+
+    def _fake_kill_r73(pid: int, sig: int) -> None:
+        assert sig == 0
+        st = live_state.get(pid, "exited")
+        if st == "exited":
+            raise ProcessLookupError(errno_mod.ESRCH, "exited")
+        if st == "foreign_uid":
+            raise PermissionError(errno_mod.EPERM, "foreign")
+
+    monkeypatch.setattr(os, "kill", _fake_kill_r73)
 
     # Branch 1 (explicit ps_pids): pinned freeze fails closed before any signal.
     with pytest.raises(FreezeIdentityMismatchError, match="20002"):
@@ -4542,9 +4559,10 @@ def test_round73_turbo_pinned_freeze_eio_sibling_claims_depth_and_thaw_isolation
         (20001, 1111)
     ]
 
-    # Confirmed exit (ENOENT) and verified foreign UID both allow pinned freeze of PID 20001.
+    # Confirmed exit (ENOENT + ESRCH) and verified foreign UID both allow pinned freeze of 20001.
     monkeypatch.setattr(turbo_freeze, "_read_bounded_sysfs_text", real_read_sysfs)
     p2_status.unlink()
+    live_state[20002] = "exited"
     assert _discover_device_pids(
         "phone", ps_pids=[20001, 20002], proc_root=fake_proc, expected_uuid=udid_a
     ) == [(20001, 1111)]
@@ -4836,6 +4854,24 @@ def test_round74_completion_marker_refreeze_multi_pid_ki_and_scan_cmdline_eio(
     # 3. Outside #1: Scan-only pinned discovery fails closed on cmdline EIO and procfs iterdir EIO.
     fake_proc = tmp_path / "proc-scan"
     my_uid = os.geteuid()
+    monkeypatch.setattr(os, "getpid", lambda: 99991)
+    monkeypatch.setattr(os, "getppid", lambda: 99990)
+    scan_live: dict[int, str] = {
+        20001: "live_own_uid",
+        20002: "live_own_uid",
+        20003: "foreign_uid",
+        20004: "exited",
+    }
+
+    def _fake_kill_r74(pid: int, sig: int) -> None:
+        assert sig == 0
+        st = scan_live.get(pid, "exited")
+        if st == "exited":
+            raise ProcessLookupError(errno_mod.ESRCH, "exited")
+        if st == "foreign_uid":
+            raise PermissionError(errno_mod.EPERM, "foreign")
+
+    monkeypatch.setattr(os, "kill", _fake_kill_r74)
 
     def _mk_proc(pid: int, *, uid: int = my_uid, start: int = 1000) -> Path:
         pdir = fake_proc / str(pid)
@@ -4890,3 +4926,160 @@ def test_round74_completion_marker_refreeze_multi_pid_ki_and_scan_cmdline_eio(
     with pytest.raises(FreezeIdentityMismatchError, match="could not be scanned"):
         _discover_device_pids("phone", ps_pids=[], proc_root=missing_proc, expected_uuid=udid_a)
     assert _discover_device_pids("phone", ps_pids=[], proc_root=missing_proc) == []
+
+
+def test_round75_pinned_freeze_hidden_live_pid_and_retry_dir_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR R75 PRRT_kwDOWLcHvc7EKRn2, PRRT_kwDOWLcHvc7EKRn3, PRRT_kwDOWLcHvc7EKRn-:
+    1. Pinned discovery refuses to drop a live same-UID PID hidden by procfs (ENOENT/ESRCH
+       on status, stat, or cmdline) across both explicit-PID and scanned-PID paths, while
+       skipping PIDs proven exited (ESRCH from kill(pid, 0)) or foreign UID (EPERM from
+       kill(pid, 0)), and keeping unpinned discovery best-effort.
+    2. When unlink of a stale completion marker succeeds but fsync_dir_strict fails, a
+       retry with the now-absent state file still runs fsync_dir_strict before SIGSTOP
+       and refuses before signaling when the sync fails again, while preserving the early
+       refusal for an active freeze record."""
+    import errno as errno_mod
+    import signal as signal_mod
+
+    import simbox.turbo.pool as turbo_pool
+    from simbox.turbo.freeze import (
+        FreezeIdentityMismatchError,
+        FrozenDeviceRecord,
+        _discover_device_pids,
+    )
+
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    monkeypatch.setattr(os, "getpid", lambda: 99991)
+    monkeypatch.setattr(os, "getppid", lambda: 99990)
+
+    # 1. PRRT_kwDOWLcHvc7EKRn2: Hidden live same-UID PID vs confirmed-exited vs foreign-UID.
+    fake_proc = tmp_path / "proc-hidden"
+    my_uid = os.geteuid()
+
+    def _mk_proc(pid: int, *, start: int = 1000) -> Path:
+        pdir = fake_proc / str(pid)
+        pdir.mkdir(parents=True, exist_ok=True)
+        (pdir / "status").write_text(
+            f"Name:\tx86sim\nUid:\t{my_uid}\t{my_uid}\t{my_uid}\t{my_uid}\n"
+        )
+        (pdir / "stat").write_text(f"{pid} (x86sim) S " + " ".join(["0"] * 18) + f" {start} 0 0\n")
+        (pdir / "cmdline").write_bytes(b"/usr/bin/x86sim\x00--device\x00device-a64-phone\x00")
+        (pdir / "environ").write_bytes(f"SIMULATOR_UDID={udid_a}\x00".encode())
+        return pdir
+
+    _mk_proc(30001, start=1111)
+    live_map: dict[int, str] = {
+        30001: "live_own_uid",
+        30002: "live_own_uid",  # live same-UID, hidden in procfs (no status/cmdline)
+        30003: "foreign_uid",  # foreign-UID, hidden in procfs
+        30004: "exited",  # confirmed exited
+    }
+
+    def _fake_kill(pid: int, sig: int) -> None:
+        assert sig == 0
+        st = live_map.get(pid, "exited")
+        if st == "exited":
+            raise ProcessLookupError(errno_mod.ESRCH, "no such process")
+        if st == "foreign_uid":
+            raise PermissionError(errno_mod.EPERM, "operation not permitted")
+
+    monkeypatch.setattr(os, "kill", _fake_kill)
+
+    # 1a. Explicit PID 30002 missing in procfs (ENOENT) but live under kill(0) -> pinned raises.
+    with pytest.raises(FreezeIdentityMismatchError, match="30002"):
+        _discover_device_pids(
+            "phone", ps_pids=[30001, 30002], proc_root=fake_proc, expected_uuid=udid_a
+        )
+    # Unpinned remains best-effort and skips hidden 30002.
+    assert _discover_device_pids("phone", ps_pids=[30001, 30002], proc_root=fake_proc) == [
+        (30001, 1111)
+    ]
+    # Explicit confirmed-exited (30004) and foreign-UID (30003) are skipped cleanly.
+    assert _discover_device_pids(
+        "phone", ps_pids=[30001, 30003, 30004], proc_root=fake_proc, expected_uuid=udid_a
+    ) == [(30001, 1111)]
+
+    # 1b. Scanned PID 30002 has a directory entry whose cmdline returns ENOENT while live -> raises.
+    p2_dir = fake_proc / "30002"
+    p2_dir.mkdir()
+    with pytest.raises(FreezeIdentityMismatchError, match="30002"):
+        _discover_device_pids("phone", ps_pids=[], proc_root=fake_proc, expected_uuid=udid_a)
+    # 1c. Scanned PID 30002 matches cmdline, then status returns ENOENT while live -> raises.
+    (p2_dir / "cmdline").write_bytes(b"/usr/bin/x86sim\x00--device\x00device-a64-phone\x00")
+    with pytest.raises(FreezeIdentityMismatchError, match="30002"):
+        _discover_device_pids("phone", ps_pids=[], proc_root=fake_proc, expected_uuid=udid_a)
+    # Once kill(0) confirms PID 30002 exited, pinned scan skips it and succeeds with 30001.
+    live_map[30002] = "exited"
+    assert _discover_device_pids(
+        "phone", ps_pids=[], proc_root=fake_proc, expected_uuid=udid_a
+    ) == [(30001, 1111)]
+
+    # 2. PRRT_kwDOWLcHvc7EKRn3: Retry after unlink + failed fsync still syncs before SIGSTOP.
+    paths = SimboxPaths(home=tmp_path / "retry-sync")
+    paths.native_freeze_dir.mkdir(parents=True, exist_ok=True)
+    state_file = paths.native_freeze_dir / "phone.json"
+    state_file.write_text(
+        json.dumps(
+            {
+                "device": "phone",
+                "thawed": True,
+                "thawed_at": "2026-12-15T00:00:00+00:00",
+            }
+        ),
+        encoding="utf-8",
+    )
+    signals: list[tuple[int, int]] = []
+    fd_map: dict[int, int] = {}
+
+    def _open_pidfd(pid: int, *_a: Any, **_kw: Any) -> int:
+        fd = os.open(os.devnull, os.O_RDONLY)
+        fd_map[fd] = pid
+        return fd
+
+    def _send_sig(fd: int, sig: int, *_a: Any, **_kw: Any) -> None:
+        signals.append((fd_map[fd], int(sig)))
+
+    sync_calls: list[Path] = []
+
+    def _fail_sync(d: Path) -> None:
+        sync_calls.append(d)
+        raise OSError(errno_mod.EIO, "dir fsync failed")
+
+    client = NativeTurboClient(paths=paths, list_devices_fn=lambda: [])
+    with monkeypatch.context() as mp:
+        mp.setattr(turbo_pool, "_discover_device_pids", lambda *_a, **_kw: [(30001, 1111)])
+        mp.setattr(turbo_pool, "_open_verified_pidfd", _open_pidfd)
+        mp.setattr(turbo_pool.signal, "pidfd_send_signal", _send_sig, raising=False)
+        mp.setattr(turbo_pool, "fsync_dir_strict", _fail_sync)
+        mp.setattr(client, "ps", lambda *_a, **_kw: {"processes": []})
+
+        # Attempt 1: unlinks tombstone, fails fsync_dir_strict -> refuses before SIGSTOP.
+        with pytest.raises(IphoneBridgeError, match="could not be durably removed"):
+            client.freeze_device("phone", exclusive_cgroup=False)
+        assert not state_file.exists()
+        assert len(sync_calls) == 1
+        assert signals == []
+
+        # Attempt 2 (retry): state file absent, still runs fsync_dir_strict before SIGSTOP.
+        with pytest.raises(IphoneBridgeError, match="directory sync"):
+            client.freeze_device("phone", exclusive_cgroup=False)
+        assert len(sync_calls) == 2
+        assert signals == []
+
+        # Active freeze record still refuses early before calling fsync_dir_strict.
+        active_rec = FrozenDeviceRecord(
+            device="phone",
+            method="sigstop",
+            frozen_at="2026-12-15T00:00:00+00:00",
+            cgroup_freeze_file=None,
+            pids=((30001, 1111),),
+            device_uuid=udid_a,
+        )
+        state_file.write_text(json.dumps(active_rec.to_dict()), encoding="utf-8")
+        with pytest.raises(IphoneBridgeError, match="already recorded as frozen"):
+            client.freeze_device("phone", exclusive_cgroup=False)
+        assert len(sync_calls) == 2
+        assert signals == []
+        assert int(signal_mod.SIGSTOP) not in [s for _, s in signals]

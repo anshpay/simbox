@@ -1020,6 +1020,14 @@ class TurboPoolMixin(TurboAutomationMixin):
             is_thawed_tombstone(existing_doc, expected_filename=state_file.name)
             or is_trusted_repaired_empty_record(freeze_dir, state_file)
         ):
+            try:
+                fsync_dir_strict(freeze_dir)
+            except OSError as sync_exc:
+                raise IphoneBridgeError(
+                    f"Cannot freeze native device {clean_dev!r}: directory sync for "
+                    f"{freeze_dir} failed ({sync_exc})",
+                    hint=f"Check the freeze directory {freeze_dir} and retry.",
+                ) from sync_exc
             return
         try:
             state_file.unlink(missing_ok=True)

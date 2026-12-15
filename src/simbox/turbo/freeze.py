@@ -1279,6 +1279,7 @@ def _read_proc_cmdline_args(
     *,
     proc_root: Path | None = None,
     raise_on_io_error: bool = False,
+    raise_on_enoent: bool = False,
 ) -> list[str]:
     if isinstance(pid, bool) or not isinstance(pid, int) or not (1 < pid <= _MAX_LINUX_PID):
         return []
@@ -1297,6 +1298,8 @@ def _read_proc_cmdline_args(
             return []
         return [part.decode("utf-8", errors="replace") for part in raw.split(b"\x00") if part]
     except OSError as exc:
+        if raise_on_enoent and exc.errno in {errno.ENOENT, errno.ESRCH}:
+            raise
         if raise_on_io_error and exc.errno not in {errno.ENOENT, errno.ESRCH}:
             raise
         return []
@@ -1304,6 +1307,27 @@ def _read_proc_cmdline_args(
         if fd >= 0:
             with contextlib.suppress(OSError):
                 os.close(fd)
+
+
+def _probe_pid_liveness_independent(
+    pid: int,
+) -> Literal["exited", "foreign_uid", "live_own_uid", "unknown"]:
+    """Classify a PID via ``os.kill(pid, 0)`` independently of procfs visibility."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or not (1 < pid <= _MAX_LINUX_PID):
+        return "unknown"
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return "exited"
+    except PermissionError:
+        return "foreign_uid"
+    except OSError as exc:
+        if exc.errno == errno.ESRCH:
+            return "exited"
+        if exc.errno == errno.EPERM:
+            return "foreign_uid"
+        return "unknown"
+    return "live_own_uid"
 
 
 def _read_proc_cgroup_v2_relpath(pid: int, *, proc_root: Path | None = None) -> str | None:
@@ -1498,6 +1522,9 @@ def _discover_device_pids(
             )
         return True
 
+    def _can_skip_uninspectable_pinned_pid(p: int) -> bool:
+        return _probe_pid_liveness_independent(p) in {"exited", "foreign_uid"}
+
     # 1. Validate explicit PIDs reported by `x86sim --phone <name> ps --json`
     for pid in ps_pids:
         if (
@@ -1514,6 +1541,8 @@ def _discover_device_pids(
                 raise_on_io_error=expected_uuid is not None,
             )
         except OSError as exc:
+            if _can_skip_uninspectable_pinned_pid(pid):
+                continue
             probe_args = _read_proc_cmdline_args(pid, proc_root=root)
             if probe_args and not _pid_belongs_to_x86sim_device(
                 probe_args, device_name, exe_target=_read_exe(pid), from_device_ps=True
@@ -1523,15 +1552,25 @@ def _discover_device_pids(
                 f"Refusing UUID-bound freeze for {device_name!r}: PID {pid} "
                 f"status/stat could not be inspected ({exc})."
             ) from exc
-        if info is None or info[0] != my_uid:
+        if info is None:
+            if expected_uuid is not None and not _can_skip_uninspectable_pinned_pid(pid):
+                raise _FreezeIdentityMismatchError(
+                    f"Refusing UUID-bound freeze for {device_name!r}: PID {pid} "
+                    "status/stat unavailable in procfs without confirmed exit or foreign UID."
+                )
+            continue
+        if info[0] != my_uid:
             continue
         try:
             args = _read_proc_cmdline_args(
                 pid,
                 proc_root=root,
                 raise_on_io_error=expected_uuid is not None,
+                raise_on_enoent=expected_uuid is not None,
             )
         except OSError as exc:
+            if _can_skip_uninspectable_pinned_pid(pid):
+                continue
             raise _FreezeIdentityMismatchError(
                 f"Refusing UUID-bound freeze for {device_name!r}: PID {pid} "
                 f"cmdline could not be inspected ({exc})."
@@ -1560,31 +1599,20 @@ def _discover_device_pids(
                 scanned_pid,
                 proc_root=root,
                 raise_on_io_error=expected_uuid is not None,
+                raise_on_enoent=expected_uuid is not None,
             )
         except OSError as exc:
-            # Rule out confirmed exits or independently verified foreign-UID processes before
-            # failing a pinned freeze on an unreadable cmdline.
+            # Skip only when status proves a foreign UID or procfs-independent probing
+            # confirms exit (ESRCH) or a foreign UID (EPERM).
             try:
                 probe_info = _read_proc_uid_and_starttime(
                     scanned_pid, proc_root=root, raise_on_io_error=True
                 )
             except OSError:
-                try:
-                    entry_st = os.lstat(root / str(scanned_pid))
-                except OSError as st_exc:
-                    if st_exc.errno in {errno.ENOENT, errno.ESRCH}:
-                        continue
-                    raise _FreezeIdentityMismatchError(
-                        f"Refusing UUID-bound freeze for {device_name!r}: PID {scanned_pid} "
-                        f"cmdline could not be inspected ({exc})."
-                    ) from exc
-                if entry_st.st_uid != my_uid:
-                    continue
-                raise _FreezeIdentityMismatchError(
-                    f"Refusing UUID-bound freeze for {device_name!r}: PID {scanned_pid} "
-                    f"cmdline could not be inspected ({exc})."
-                ) from exc
-            if probe_info is None or probe_info[0] != my_uid:
+                probe_info = None
+            if probe_info is not None and probe_info[0] != my_uid:
+                continue
+            if _can_skip_uninspectable_pinned_pid(scanned_pid):
                 continue
             raise _FreezeIdentityMismatchError(
                 f"Refusing UUID-bound freeze for {device_name!r}: PID {scanned_pid} "
@@ -1601,15 +1629,20 @@ def _discover_device_pids(
                 raise_on_io_error=expected_uuid is not None,
             )
         except OSError as exc:
+            if _can_skip_uninspectable_pinned_pid(scanned_pid):
+                continue
             raise _FreezeIdentityMismatchError(
                 f"Refusing UUID-bound freeze for {device_name!r}: PID {scanned_pid} "
                 f"status/stat could not be inspected ({exc})."
             ) from exc
-        if (
-            info is not None
-            and info[0] == my_uid
-            and _accept_uuid_binding(scanned_pid, args, info[1])
-        ):
+        if info is None:
+            if expected_uuid is not None and not _can_skip_uninspectable_pinned_pid(scanned_pid):
+                raise _FreezeIdentityMismatchError(
+                    f"Refusing UUID-bound freeze for {device_name!r}: PID {scanned_pid} "
+                    "status/stat unavailable in procfs without confirmed exit or foreign UID."
+                )
+            continue
+        if info[0] == my_uid and _accept_uuid_binding(scanned_pid, args, info[1]):
             found[scanned_pid] = info[1]
 
     return sorted(found.items())

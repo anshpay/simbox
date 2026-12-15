@@ -9852,6 +9852,62 @@ def test_round74_pre_dispatch_thaw_interrupt_and_path_only_post_start_uuid(
     assert uncertain_po is False
     assert uuid_po is None
 
+    # CR R75 Additional #1: Path-only readiness when BOTH boot_res and final inventory have NO UUID
+    # (sim.env absent) also succeeds with ok=True and withholds rollback ownership.
+    folder_noenv = tmp_path / "device-a64-noenv"
+    (folder_noenv / "data").mkdir(parents=True)
+    dev_noenv_init = replace(
+        _make_x86sim_device("phone", state="Stopped", home=False),
+        id="device-a64-noenv",
+        path=str(folder_noenv),
+    )
+    dev_noenv_run = replace(
+        _make_x86sim_device("phone", state="Running", home=True),
+        id="device-a64-noenv",
+        path=str(folder_noenv),
+    )
+
+    class _PathOnlyNoUuidClient:
+        def __init__(self) -> None:
+            self._started = False
+
+        def list_devices(self) -> list[Any]:
+            return [dev_noenv_run] if self._started else [dev_noenv_init]
+
+        def start_device(
+            self,
+            name: str,
+            *,
+            device_path: Path | None = None,
+            expected_uuid: str | None = None,
+        ) -> NativeBootResult:
+            del expected_uuid
+            self._started = True
+            return NativeBootResult(
+                device=name,
+                state="Running",
+                reached_home=True,
+                elapsed_seconds=0.1,
+                device_uuid=None,
+                device_path=str(device_path) if device_path is not None else None,
+            )
+
+    drv_noenv = LinuxX86SimDriver(
+        paths=_make_paths(tmp_path / "path-only-noenv"),
+        client=_PathOnlyNoUuidClient(),
+        turbo_client=turbo2,
+    )
+    res_noenv = drv_noenv.boot_device("phone", expected_device_path=folder_noenv)
+    assert res_noenv.ok is True
+    assert "udid" not in res_noenv.data
+    assert res_noenv.data.get("rollback_unauthorized") is True
+    s_ne, _, u_ne, _, uid_ne = reconcile_boot_cleanup(
+        drv_noenv, boot_res=res_noenv, boot_exc=None, created_by_ensure=False
+    )
+    assert s_ne is False
+    assert u_ne is False
+    assert uid_ne is None
+
     # Positive & mismatch controls when boot_res DOES supply UUID A.
     folder_a = tmp_path / "device-a64-agree"
     (folder_a / "data").mkdir(parents=True)
