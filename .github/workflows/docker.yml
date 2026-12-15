@@ -88,7 +88,7 @@ jobs:
   build-and-publish:
     timeout-minutes: 25
     # Playwright 1.56 has no Chromium headless shell for Ubuntu 26.04.
-    runs-on: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
     strategy:
@@ -96,11 +96,29 @@ jobs:
       matrix:
         include:
           - target: runtime
-            primary_tag: latest
-            tag_suffix: ""
+            arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-24.04
+            flavor: latest
+            suffix: ""
+          - target: runtime
+            arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            flavor: latest
+            suffix: ""
           - target: gpu
-            primary_tag: gpu
-            tag_suffix: "-gpu"
+            arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-24.04
+            flavor: gpu
+            suffix: "-gpu"
+          - target: gpu
+            arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            flavor: gpu
+            suffix: "-gpu"
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -110,7 +128,7 @@ jobs:
         with:
           enable-cache: true
           cache-dependency-glob: .github/scripts/console-smoke.py
-          cache-suffix: playwright-smoke
+          cache-suffix: playwright-smoke-${{ matrix.arch }}
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -125,28 +143,28 @@ jobs:
           labels: |
             org.opencontainers.image.description=Linux simulator and VM orchestrator. Check Apple's hardware and hosting restrictions before setup. Violations can put apps and developer membership at risk. See https://github.com/${{ github.repository }}/blob/main/NOTICE.md#apple-licensing-risks
           tags: |
-            type=raw,value=${{ matrix.primary_tag }},enable={{is_default_branch}}
-            type=semver,pattern={{version}},suffix=${{ matrix.tag_suffix }}
-            type=sha,prefix=sha-,suffix=${{ matrix.tag_suffix }}
+            type=raw,value=${{ matrix.flavor }},enable={{is_default_branch}}
+            type=semver,pattern={{version}},suffix=${{ matrix.suffix }}
+            type=sha,prefix=sha-,suffix=${{ matrix.suffix }}
 
       - name: Build clean-room image (${{ matrix.target }})
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           target: ${{ matrix.target }}
-          platforms: linux/amd64
+          platforms: ${{ matrix.platform }}
           load: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=${{ matrix.target }}
-          cache-to: ${{ github.event_name == 'push' && format('type=gha,mode=max,scope={0}', matrix.target) || '' }}
+          cache-from: type=gha,scope=${{ matrix.target }}-${{ matrix.arch }}
+          cache-to: ${{ github.event_name == 'push' && format('type=gha,mode=max,scope={0}-{1}', matrix.target, matrix.arch) || '' }}
 
       - name: Cache Playwright Chromium headless shell
         id: pw-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
-          key: ms-playwright-${{ runner.os }}-${{ runner.arch }}-ubuntu24.04-1.56.0
+          key: ms-playwright-${{ runner.os }}-${{ matrix.arch }}-ubuntu24.04-1.56.0
 
       - name: Test restricted container, browser onboarding and volume replacement
         env:
@@ -191,7 +209,7 @@ jobs:
         if: github.event_name == 'push'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: tested-image-${{ matrix.target }}
+          name: tested-image-${{ matrix.target }}-${{ matrix.arch }}
           path: ${{ runner.temp }}/tested-image
           if-no-files-found: error
           retention-days: 1
@@ -199,53 +217,57 @@ jobs:
           overwrite: true
 
   publish:
-    # Publish the exact tested image artifact to GHCR only after the single
-    # authoritative templates job AND both image smoke tests pass. PRs skip this.
     if: github.event_name == 'push'
     needs: [templates, build-and-publish]
-    timeout-minutes: 15
+    timeout-minutes: 20
     runs-on: ubuntu-24.04
     permissions:
-      contents: read
       packages: write
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - target: runtime
-          - target: gpu
+        target: [runtime, gpu]
 
     steps:
-      - name: Download tested image artifact (${{ matrix.target }})
+      - name: Download tested AMD64 image
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: tested-image-${{ matrix.target }}
-          path: ${{ runner.temp }}/tested-image
+          name: tested-image-${{ matrix.target }}-amd64
+          path: ${{ runner.temp }}/tested-image/amd64
           digest-mismatch: error
 
-      - name: Verify and load tested image (${{ matrix.target }})
+      - name: Download tested ARM64 image
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tested-image-${{ matrix.target }}-arm64
+          path: ${{ runner.temp }}/tested-image/arm64
+          digest-mismatch: error
+
+      - name: Verify both tested images before registry login
+        working-directory: ${{ runner.temp }}/tested-image
+        shell: bash
         run: |
-          in_dir="$RUNNER_TEMP/tested-image"
-          (cd "$in_dir" && sha256sum -c checksums.sha256)
-          expected_id="$(tr -d '\r\n' < "$in_dir/image-id.txt")"
-          test -n "$expected_id"
-          expected_prefix="${REGISTRY,,}/${IMAGE_NAME,,}:"
-          docker load -i "$in_dir/image.tar"
-          tag_count=0
-          while IFS= read -r tag; do
-            test -n "$tag" || continue
-            if [[ "$tag" != "${expected_prefix}"* ]]; then
-              echo "Unexpected tag in tested image artifact: $tag" >&2
-              exit 1
-            fi
-            loaded_id="$(docker image inspect --format '{{.Id}}' "$tag")"
-            if [[ "$loaded_id" != "$expected_id" ]]; then
-              echo "Image ID mismatch for $tag: got $loaded_id, expected $expected_id" >&2
-              exit 1
-            fi
-            tag_count=$((tag_count + 1))
-          done < "$in_dir/tags.txt"
-          test "$tag_count" -gt 0
+          set -euo pipefail
+          repo="${REGISTRY,,}/${IMAGE_NAME,,}"
+          cmp amd64/tags.txt arm64/tags.txt
+          mapfile -t tags < amd64/tags.txt
+          test "${#tags[@]}" -gt 0
+          for arch in amd64 arm64; do
+            (cd "$arch" && sha256sum -c checksums.sha256)
+            expected_id="$(cat "$arch/image-id.txt")"
+            [[ "$expected_id" =~ ^sha256:[0-9a-f]{64}$ ]]
+            docker load -i "$arch/image.tar"
+            for tag in "${tags[@]}"; do
+              [[ "$tag" == "$repo:"* && "${tag#*:}" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]]
+              loaded="$(docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}}' "$tag")"
+              if [[ "$loaded" != "$expected_id linux/$arch" ]]; then
+                echo "Unexpected image for $tag ($arch): $loaded" >&2
+                exit 1
+              fi
+            done
+            # The next load replaces the canonical tags. Keep each tested ID reachable.
+            docker tag "$expected_id" "$repo:tested-${{ matrix.target }}-$GITHUB_SHA-$arch"
+          done
 
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -254,12 +276,30 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Publish verified image (${{ matrix.target }})
+      - name: Publish and verify multi-architecture manifests
+        working-directory: ${{ runner.temp }}/tested-image
+        shell: bash
         run: |
+          set -euo pipefail
+          repo="${REGISTRY,,}/${IMAGE_NAME,,}"
+          declare -A digest
+          for arch in amd64 arm64; do
+            staging="$repo:tested-${{ matrix.target }}-$GITHUB_SHA-$arch"
+            docker push "$staging"
+            ref="$(docker image inspect --format '{{index .RepoDigests 0}}' "$staging")"
+            [[ "$ref" == "$repo@"* && "${ref#*@}" =~ ^sha256:[0-9a-f]{64}$ ]]
+            docker buildx imagetools inspect --raw "$ref" |
+              jq -e --arg id "$(cat "$arch/image-id.txt")" '.config.digest == $id'
+            digest[$arch]="${ref#*@}"
+          done
+
           while IFS= read -r tag; do
-            test -n "$tag" || continue
-            docker push "$tag"
-          done < "$RUNNER_TEMP/tested-image/tags.txt"
+            docker buildx imagetools create -t "$tag" "$repo@${digest[amd64]}" "$repo@${digest[arm64]}"
+            docker buildx imagetools inspect --raw "$tag" |
+              jq -e --arg amd64 "${digest[amd64]}" --arg arm64 "${digest[arm64]}" '
+                [.manifests[] | [.platform.os, .platform.architecture, .digest]] | sort ==
+                [["linux", "amd64", $amd64], ["linux", "arm64", $arm64]]'
+          done < amd64/tags.txt
 
   cloud-compatibility:
     # Keep this job name stable. The main branch ruleset requires it.
@@ -269,7 +309,7 @@ jobs:
     permissions: {}
     timeout-minutes: 2
     steps:
-      - name: Require templates and both image smoke tests
+      - name: Require templates and all four image smoke tests
         env:
           TEMPLATES: ${{ needs.templates.result }}
           IMAGES: ${{ needs.build-and-publish.result }}
