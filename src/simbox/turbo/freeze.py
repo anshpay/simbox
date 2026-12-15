@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from simbox.core.validate import has_control_chars, strict_json_loads
-from simbox.errors import HostCheckError, IphoneBridgeError
+from simbox.errors import HostCheckError, IphoneBridgeError, SimboxError
 from simbox.native import validate_non_neg_int, validate_path
 
 logger = logging.getLogger("simbox.turbo")
@@ -1217,13 +1217,13 @@ def _open_verified_pidfd(
                 os.close(pidfd)
 
 
-def _read_proc_uid_and_starttime(
+def _read_proc_uid_state_and_starttime(
     pid: int,
     *,
     proc_root: Path | None = None,
     raise_on_io_error: bool = False,
-) -> tuple[int, int] | None:
-    """Return (real_uid, starttime_ticks) for a live Linux PID, or None if unavailable."""
+) -> tuple[int, str, int] | None:
+    """Return (real_uid, proc_state, starttime_ticks) for a live Linux PID, or None."""
     if isinstance(pid, bool) or not isinstance(pid, int) or not (1 < pid <= _MAX_LINUX_PID):
         return None
     root = proc_root if proc_root is not None else _PROC_ROOT
@@ -1266,12 +1266,57 @@ def _read_proc_uid_and_starttime(
         if raise_on_io_error:
             raise OSError(errno.EIO, f"Truncated /proc/{pid}/stat for PID {pid}")
         return None
+    state_char = after[0]
+    if len(state_char) != 1 or not state_char.isascii() or not state_char.isalpha():
+        if raise_on_io_error:
+            raise OSError(errno.EIO, f"Malformed state field in /proc/{pid}/stat")
+        return None
     start_ticks = _parse_bounded_ascii_int(after[19], min_val=0, max_val=_MAX_STARTTIME_TICKS)
     if start_ticks is None:
         if raise_on_io_error:
             raise OSError(errno.EIO, f"Malformed starttime field in /proc/{pid}/stat")
         return None
-    return uid_val, start_ticks
+    return uid_val, state_char, start_ticks
+
+
+def _read_proc_uid_and_starttime(
+    pid: int,
+    *,
+    proc_root: Path | None = None,
+    raise_on_io_error: bool = False,
+) -> tuple[int, int] | None:
+    """Return (real_uid, starttime_ticks) for a live Linux PID, or None if unavailable."""
+    info = _read_proc_uid_state_and_starttime(
+        pid, proc_root=proc_root, raise_on_io_error=raise_on_io_error
+    )
+    if info is None:
+        return None
+    return info[0], info[2]
+
+
+def _is_verified_foreign_uid(pid: int, my_uid: int, *, proc_root: Path | None = None) -> bool:
+    """Return True iff ``/proc/<pid>/status`` is readable and proves foreign UID ownership."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or not (1 < pid <= _MAX_LINUX_PID):
+        return False
+    root = proc_root if proc_root is not None else _PROC_ROOT
+    try:
+        status_txt = _read_bounded_sysfs_text(root / str(pid) / "status", max_bytes=8192)
+    except OSError:
+        return False
+    if not status_txt:
+        return False
+    for line in status_txt.splitlines():
+        if line.startswith("Uid:"):
+            parts = line.split()[1:5]
+            if not parts:
+                return False
+            parsed = [
+                _parse_bounded_ascii_int(tok, min_val=0, max_val=(1 << 32) - 1) for tok in parts
+            ]
+            if any(val is None for val in parsed):
+                return False
+            return all(val != my_uid for val in parsed)
+    return False
 
 
 def _read_proc_cmdline_args(
@@ -1311,8 +1356,13 @@ def _read_proc_cmdline_args(
 
 def _probe_pid_liveness_independent(
     pid: int,
-) -> Literal["exited", "foreign_uid", "live_own_uid", "unknown"]:
-    """Classify a PID via ``os.kill(pid, 0)`` independently of procfs visibility."""
+) -> Literal["exited", "live", "permission_denied", "unknown"]:
+    """Classify a PID via ``os.kill(pid, 0)`` independently of procfs visibility.
+
+    Only ``ESRCH`` confirms exit. ``PermissionError`` (``EPERM``/``EACCES``) can be raised
+    by LSM policies (e.g., AppArmor/SELinux) for same-UID processes and is therefore treated
+    as indeterminate rather than proof of foreign UID ownership.
+    """
     if isinstance(pid, bool) or not isinstance(pid, int) or not (1 < pid <= _MAX_LINUX_PID):
         return "unknown"
     try:
@@ -1320,14 +1370,14 @@ def _probe_pid_liveness_independent(
     except ProcessLookupError:
         return "exited"
     except PermissionError:
-        return "foreign_uid"
+        return "permission_denied"
     except OSError as exc:
         if exc.errno == errno.ESRCH:
             return "exited"
-        if exc.errno == errno.EPERM:
-            return "foreign_uid"
+        if exc.errno in {errno.EPERM, errno.EACCES}:
+            return "permission_denied"
         return "unknown"
-    return "live_own_uid"
+    return "live"
 
 
 def _read_proc_cgroup_v2_relpath(pid: int, *, proc_root: Path | None = None) -> str | None:
@@ -1523,7 +1573,9 @@ def _discover_device_pids(
         return True
 
     def _can_skip_uninspectable_pinned_pid(p: int) -> bool:
-        return _probe_pid_liveness_independent(p) in {"exited", "foreign_uid"}
+        return _probe_pid_liveness_independent(p) == "exited" or _is_verified_foreign_uid(
+            p, my_uid, proc_root=root
+        )
 
     # 1. Validate explicit PIDs reported by `x86sim --phone <name> ps --json`
     for pid in ps_pids:
@@ -1542,11 +1594,6 @@ def _discover_device_pids(
             )
         except OSError as exc:
             if _can_skip_uninspectable_pinned_pid(pid):
-                continue
-            probe_args = _read_proc_cmdline_args(pid, proc_root=root)
-            if probe_args and not _pid_belongs_to_x86sim_device(
-                probe_args, device_name, exe_target=_read_exe(pid), from_device_ps=True
-            ):
                 continue
             raise _FreezeIdentityMismatchError(
                 f"Refusing UUID-bound freeze for {device_name!r}: PID {pid} "
@@ -1602,26 +1649,33 @@ def _discover_device_pids(
                 raise_on_enoent=expected_uuid is not None,
             )
         except OSError as exc:
-            # Skip only when status proves a foreign UID or procfs-independent probing
-            # confirms exit (ESRCH) or a foreign UID (EPERM).
-            try:
-                probe_info = _read_proc_uid_and_starttime(
-                    scanned_pid, proc_root=root, raise_on_io_error=True
-                )
-            except OSError:
-                probe_info = None
-            if probe_info is not None and probe_info[0] != my_uid:
-                continue
+            # Skip only when /proc/<pid>/status verifies a foreign UID or kill(pid, 0)
+            # confirms exit (ESRCH). PermissionError from kill(0) is indeterminate.
             if _can_skip_uninspectable_pinned_pid(scanned_pid):
                 continue
             raise _FreezeIdentityMismatchError(
                 f"Refusing UUID-bound freeze for {device_name!r}: PID {scanned_pid} "
                 f"cmdline could not be inspected ({exc})."
             ) from exc
-        if not _pid_belongs_to_x86sim_device(
-            args, device_name, exe_target=_read_exe(scanned_pid), from_device_ps=False
-        ):
-            continue
+        exe_target = _read_exe(scanned_pid)
+        matches_device_name = _pid_belongs_to_x86sim_device(
+            args, device_name, exe_target=exe_target, from_device_ps=False
+        )
+        if not matches_device_name:
+            if expected_uuid is None or not _is_x86sim_runtime_executable(
+                args[0] if args else "", exe_target
+            ):
+                continue
+            if (
+                _pid_uuid_binding(
+                    scanned_pid,
+                    args,
+                    expected_uuid=expected_uuid,
+                    proc_root=root,
+                )
+                != "match"
+            ):
+                continue
         try:
             info = _read_proc_uid_and_starttime(
                 scanned_pid,
@@ -1951,6 +2005,62 @@ def _find_dedicated_cgroup_freeze_file(
                 os.close(fd)
 
 
+def _verify_cgroup_frozen_membership(
+    freeze_file: Path,
+    device_name: str,
+    *,
+    allowed_pids: frozenset[int],
+    post_pids: Sequence[tuple[int, int]],
+    expected_identity: tuple[int, int] | None = None,
+    proc_root: Path | None = None,
+    cgroup_root: Path | None = None,
+) -> None:
+    """Confirm ``freeze_file`` is still frozen=1 and contains every process in ``post_pids``."""
+    cg_root = cgroup_root if cgroup_root is not None else _SYS_CGROUP_ROOT
+    try:
+        resolved_cg_root = cg_root.resolve(strict=True)
+        rel = freeze_file.parent.relative_to(resolved_cg_root)
+        expected_cg_relpath = "/" + "/".join(rel.parts)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise _FreezeIdentityMismatchError(
+            f"Refusing pinned freeze for native device {device_name!r}: "
+            f"could not resolve frozen cgroup path ({exc})."
+        ) from exc
+    try:
+        cg_fd, cg_dir_fd, _dev, _ino = _open_dedicated_cgroup_handles(
+            freeze_file,
+            device_name,
+            cgroup_root=cg_root,
+            open_mode=os.O_RDONLY,
+            allowed_pids=allowed_pids,
+            expected_identity=expected_identity,
+        )
+    except SimboxError as exc:
+        raise _FreezeIdentityMismatchError(
+            f"Refusing pinned freeze for native device {device_name!r}: "
+            f"post-freeze cgroup verification failed ({exc})."
+        ) from exc
+    try:
+        if _read_cgroup_events_frozen(cg_dir_fd) is not True:
+            raise _FreezeIdentityMismatchError(
+                f"Refusing pinned freeze for native device {device_name!r}: "
+                f"cgroup {freeze_file.parent} is no longer in frozen=1 state."
+            )
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(cg_fd)
+        with contextlib.suppress(OSError):
+            os.close(cg_dir_fd)
+    for cand_pid, _cand_st in post_pids:
+        cand_rel = _read_proc_cgroup_v2_relpath(cand_pid, proc_root=proc_root)
+        if cand_rel != expected_cg_relpath:
+            raise _FreezeIdentityMismatchError(
+                f"Refusing pinned freeze for native device {device_name!r}: "
+                f"post-freeze PID {cand_pid} moved out of frozen cgroup "
+                f"{expected_cg_relpath!r} (observed={cand_rel!r})."
+            )
+
+
 def _write_cgroup_freeze_value(
     freeze_file: Path,
     value: str,
@@ -2100,6 +2210,8 @@ dir_advisory_lock = _dir_advisory_lock
 read_pidfd_pid = _read_pidfd_pid
 open_verified_pidfd = _open_verified_pidfd
 read_proc_uid_and_starttime = _read_proc_uid_and_starttime
+read_proc_uid_state_and_starttime = _read_proc_uid_state_and_starttime
+probe_pid_liveness_independent = _probe_pid_liveness_independent
 read_proc_cmdline_args = _read_proc_cmdline_args
 read_proc_cgroup_v2_relpath = _read_proc_cgroup_v2_relpath
 pid_uuid_binding = _pid_uuid_binding
@@ -2110,4 +2222,5 @@ open_dedicated_cgroup_freeze_fd = _open_dedicated_cgroup_freeze_fd
 read_cgroup_events_frozen = _read_cgroup_events_frozen
 wait_cgroup_frozen = _wait_cgroup_frozen
 find_dedicated_cgroup_freeze_file = _find_dedicated_cgroup_freeze_file
+verify_cgroup_frozen_membership = _verify_cgroup_frozen_membership
 write_cgroup_freeze_value = _write_cgroup_freeze_value

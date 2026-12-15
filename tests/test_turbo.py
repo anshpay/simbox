@@ -3945,10 +3945,18 @@ def test_round70_freeze_device_expected_uuid_enforces_target_before_signal(
         return [{"name": "phone", "id": folder_a.name, "path": str(folder_a), "state": "Running"}]
 
     signals: list[tuple[int, int]] = []
+
+    def _r70_send_sig(fd: int, sig: int, *_a: Any) -> None:
+        signals.append((fd, int(sig)))
+        state_ch = "T" if sig == _signal.SIGSTOP else "S"
+        (pid_dir / "stat").write_text(
+            f"4242 (x86sim) {state_ch} " + " ".join(["0"] * 18) + " 777 0 0\n"
+        )
+
     monkeypatch.setattr(
         _signal,
         "pidfd_send_signal",
-        lambda fd, sig, *_a: signals.append((fd, int(sig))),
+        _r70_send_sig,
         raising=False,
     )
     client = NativeTurboClient(paths=paths, list_devices_fn=_list)
@@ -4072,10 +4080,19 @@ def test_round71_expected_uuid_freeze_binds_selected_pids_via_proc_environ(
         lambda _pid, _uid, _st, **_kw: os.open(os.devnull, os.O_RDONLY),
     )
     signals: list[int] = []
+
+    def _r71_send_sig(_fd: int, sig: int, *_a: Any) -> None:
+        signals.append(int(sig))
+        state_ch = "T" if sig == _signal.SIGSTOP else "S"
+        (pid_dir / "stat").write_text(
+            f"4242 (x86sim) {state_ch} 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 777 0\n",
+            encoding="utf-8",
+        )
+
     monkeypatch.setattr(
         _signal,
         "pidfd_send_signal",
-        lambda _fd, sig, *_a: signals.append(int(sig)),
+        _r71_send_sig,
         raising=False,
     )
     client = NativeTurboClient(
@@ -4134,10 +4151,18 @@ def test_round72_ps_report_reused_pid_refused_while_unchanged_pid_stopped(
         "_open_verified_pidfd",
         lambda _pid, _uid, _st, **_kw: os.open(os.devnull, os.O_RDONLY),
     )
+
+    def _r72_reused_send_sig(_fd: int, sig: int, *_a: Any) -> None:
+        signals.append(int(sig))
+        state_ch = "T" if sig == _signal.SIGSTOP else "S"
+        (pid_dir / "stat").write_text(
+            f"4242 (x86sim) {state_ch} " + " ".join(["0"] * 18) + " 100 0 0\n"
+        )
+
     monkeypatch.setattr(
         _signal,
         "pidfd_send_signal",
-        lambda _fd, sig, *_a: signals.append(int(sig)),
+        _r72_reused_send_sig,
         raising=False,
     )
     client = NativeTurboClient(
@@ -4201,15 +4226,26 @@ def test_round72_partial_unknown_uuid_process_refuses_pinned_freeze(
             (pdir / "environ").write_bytes(f"SIMULATOR_UDID={udid_a}\x00".encode())
 
     signals: list[int] = []
-    monkeypatch.setattr(
-        turbo_pool,
-        "_open_verified_pidfd",
-        lambda _pid, _uid, _st, **_kw: os.open(os.devnull, os.O_RDONLY),
-    )
+    fd_to_pid_st: dict[int, tuple[int, int]] = {}
+
+    def _r72_partial_open(pid: int, _uid: int, st: int, **_kw: Any) -> int:
+        fd = os.open(os.devnull, os.O_RDONLY)
+        fd_to_pid_st[fd] = (pid, st)
+        return fd
+
+    def _r72_partial_send(fd: int, sig: int, *_a: Any) -> None:
+        signals.append(int(sig))
+        pid, st = fd_to_pid_st[fd]
+        state_ch = "T" if sig == _signal.SIGSTOP else "S"
+        (fake_proc / str(pid) / "stat").write_text(
+            f"{pid} (x86sim) {state_ch} " + " ".join(["0"] * 18) + f" {st} 0 0\n"
+        )
+
+    monkeypatch.setattr(turbo_pool, "_open_verified_pidfd", _r72_partial_open)
     monkeypatch.setattr(
         _signal,
         "pidfd_send_signal",
-        lambda _fd, sig, *_a: signals.append(int(sig)),
+        _r72_partial_send,
         raising=False,
     )
     client = NativeTurboClient(
@@ -4265,6 +4301,10 @@ def test_round72_pinned_freeze_missing_post_inventory_rolls_back(
         signals.append(int(sig))
         if post_case == "missing_rollback_fails" and sig == _signal.SIGCONT:
             raise PermissionError(_errno.EPERM, "rollback cont denied")
+        state_ch = "T" if sig == _signal.SIGSTOP else "S"
+        (pdir / "stat").write_text(
+            f"4242 (x86sim) {state_ch} " + " ".join(["0"] * 18) + " 100 0 0\n"
+        )
 
     monkeypatch.setattr(
         turbo_pool,
@@ -4521,9 +4561,9 @@ def test_round73_turbo_pinned_freeze_eio_sibling_claims_depth_and_thaw_isolation
     monkeypatch.setattr(os, "getpid", lambda: 99991)
     monkeypatch.setattr(os, "getppid", lambda: 99990)
     live_state: dict[int, str] = {
-        20001: "live_own_uid",
-        20002: "live_own_uid",
-        20003: "foreign_uid",
+        20001: "live",
+        20002: "live",
+        20003: "permission_denied",
     }
 
     def _fake_kill_r73(pid: int, sig: int) -> None:
@@ -4531,8 +4571,8 @@ def test_round73_turbo_pinned_freeze_eio_sibling_claims_depth_and_thaw_isolation
         st = live_state.get(pid, "exited")
         if st == "exited":
             raise ProcessLookupError(errno_mod.ESRCH, "exited")
-        if st == "foreign_uid":
-            raise PermissionError(errno_mod.EPERM, "foreign")
+        if st == "permission_denied":
+            raise PermissionError(errno_mod.EPERM, "permission denied")
 
     monkeypatch.setattr(os, "kill", _fake_kill_r73)
 
@@ -4857,9 +4897,9 @@ def test_round74_completion_marker_refreeze_multi_pid_ki_and_scan_cmdline_eio(
     monkeypatch.setattr(os, "getpid", lambda: 99991)
     monkeypatch.setattr(os, "getppid", lambda: 99990)
     scan_live: dict[int, str] = {
-        20001: "live_own_uid",
-        20002: "live_own_uid",
-        20003: "foreign_uid",
+        20001: "live",
+        20002: "live",
+        20003: "permission_denied",
         20004: "exited",
     }
 
@@ -4868,8 +4908,8 @@ def test_round74_completion_marker_refreeze_multi_pid_ki_and_scan_cmdline_eio(
         st = scan_live.get(pid, "exited")
         if st == "exited":
             raise ProcessLookupError(errno_mod.ESRCH, "exited")
-        if st == "foreign_uid":
-            raise PermissionError(errno_mod.EPERM, "foreign")
+        if st == "permission_denied":
+            raise PermissionError(errno_mod.EPERM, "permission denied")
 
     monkeypatch.setattr(os, "kill", _fake_kill_r74)
 
@@ -4970,11 +5010,18 @@ def test_round75_pinned_freeze_hidden_live_pid_and_retry_dir_sync(
         return pdir
 
     _mk_proc(30001, start=1111)
+    # 30005 has readable /proc/<pid>/status proving foreign UID ownership.
+    p5_foreign = fake_proc / "30005"
+    p5_foreign.mkdir(parents=True, exist_ok=True)
+    (p5_foreign / "status").write_text(
+        f"Name:\tx86sim\nUid:\t{my_uid + 1}\t{my_uid + 1}\t{my_uid + 1}\t{my_uid + 1}\n"
+    )
     live_map: dict[int, str] = {
-        30001: "live_own_uid",
-        30002: "live_own_uid",  # live same-UID, hidden in procfs (no status/cmdline)
-        30003: "foreign_uid",  # foreign-UID, hidden in procfs
+        30001: "live",
+        30002: "live",  # live same-UID, hidden in procfs (no status/cmdline)
+        30003: "eperm",  # hidden in procfs + EPERM from kill(0) (indeterminate, NOT foreign)
         30004: "exited",  # confirmed exited
+        30005: "eperm",  # verified foreign UID via status
     }
 
     def _fake_kill(pid: int, sig: int) -> None:
@@ -4982,7 +5029,7 @@ def test_round75_pinned_freeze_hidden_live_pid_and_retry_dir_sync(
         st = live_map.get(pid, "exited")
         if st == "exited":
             raise ProcessLookupError(errno_mod.ESRCH, "no such process")
-        if st == "foreign_uid":
+        if st == "eperm":
             raise PermissionError(errno_mod.EPERM, "operation not permitted")
 
     monkeypatch.setattr(os, "kill", _fake_kill)
@@ -4992,13 +5039,18 @@ def test_round75_pinned_freeze_hidden_live_pid_and_retry_dir_sync(
         _discover_device_pids(
             "phone", ps_pids=[30001, 30002], proc_root=fake_proc, expected_uuid=udid_a
         )
-    # Unpinned remains best-effort and skips hidden 30002.
-    assert _discover_device_pids("phone", ps_pids=[30001, 30002], proc_root=fake_proc) == [
+    # Explicit PID 30003 hidden in procfs with EPERM alone is indeterminate -> pinned raises.
+    with pytest.raises(FreezeIdentityMismatchError, match="30003"):
+        _discover_device_pids(
+            "phone", ps_pids=[30001, 30003], proc_root=fake_proc, expected_uuid=udid_a
+        )
+    # Unpinned remains best-effort and skips hidden 30002 and 30003.
+    assert _discover_device_pids("phone", ps_pids=[30001, 30002, 30003], proc_root=fake_proc) == [
         (30001, 1111)
     ]
-    # Explicit confirmed-exited (30004) and foreign-UID (30003) are skipped cleanly.
+    # Explicit confirmed-exited (30004) and verified foreign-UID (30005) are skipped cleanly.
     assert _discover_device_pids(
-        "phone", ps_pids=[30001, 30003, 30004], proc_root=fake_proc, expected_uuid=udid_a
+        "phone", ps_pids=[30001, 30004, 30005], proc_root=fake_proc, expected_uuid=udid_a
     ) == [(30001, 1111)]
 
     # 1b. Scanned PID 30002 has a directory entry whose cmdline returns ENOENT while live -> raises.
@@ -5083,3 +5135,320 @@ def test_round75_pinned_freeze_hidden_live_pid_and_retry_dir_sync(
         assert len(sync_calls) == 2
         assert signals == []
         assert int(signal_mod.SIGSTOP) not in [s for _, s in signals]
+
+
+def test_round76_pinned_freeze_permission_denied_unmatched_ps_membership_and_early_sigstop_ki(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR R76 PRRT_kwDOWLcHvc7EKjNB, PRRT_kwDOWLcHvc7EKjNC, Outside #1, & r4923265777:
+    1. PermissionError (EPERM/EACCES) from kill(pid, 0) is indeterminate — never proof of
+       foreign UID — so same-UID or hidden-status PIDs fail closed in both explicit and scan
+       paths while verified foreign-UID status and ESRCH still skip cleanly.
+    2. Explicit ps_pids whose status/stat raises OSError with live kill(0) fail closed even
+       when cmdline does not match _pid_belongs_to_x86sim_device.
+    3. UUID-pinned freeze re-verifies process membership and stopped state after SIGSTOP and
+       cgroup freeze, rolling back whenever a late-spawning or unstopped matching process exists.
+    4. Each PID handle enters stopped_handles before SIGSTOP so a KeyboardInterrupt right after
+       kernel delivery rolls back or persists a recovery record for that PID."""
+    import errno as errno_mod
+    import signal as signal_mod
+
+    import simbox.turbo.freeze as turbo_freeze
+    import simbox.turbo.pool as turbo_pool
+    from simbox.turbo.freeze import (
+        FreezeIdentityMismatchError,
+        _discover_device_pids,
+    )
+
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    my_uid = os.geteuid()
+    monkeypatch.setattr(os, "getpid", lambda: 99991)
+    monkeypatch.setattr(os, "getppid", lambda: 99990)
+
+    # --- 1. PRRT_kwDOWLcHvc7EKjNB: Same-UID status + denied kill(0) fails closed ---
+    proc_perm = tmp_path / "proc-perm"
+
+    def _mk_proc(
+        root: Path,
+        pid: int,
+        *,
+        uid: int = my_uid,
+        start: int = 1000,
+        state: str = "S",
+        cmdline: bytes = b"/usr/bin/x86sim\x00--device\x00device-a64-phone\x00",
+        env: bytes | None = None,
+    ) -> Path:
+        pdir = root / str(pid)
+        pdir.mkdir(parents=True, exist_ok=True)
+        (pdir / "status").write_text(f"Name:\tx86sim\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
+        (pdir / "stat").write_text(
+            f"{pid} (x86sim) {state} " + " ".join(["0"] * 18) + f" {start} 0 0\n"
+        )
+        (pdir / "cmdline").write_bytes(cmdline)
+        if env is not None:
+            (pdir / "environ").write_bytes(env)
+        return pdir
+
+    _mk_proc(proc_perm, 40001, start=1111, env=f"SIMULATOR_UDID={udid_a}\x00".encode())
+    _mk_proc(proc_perm, 40002, start=2222, env=f"SIMULATOR_UDID={udid_a}\x00".encode())
+    proc_foreign = tmp_path / "proc-foreign"
+    _mk_proc(proc_foreign, 40001, start=1111, env=f"SIMULATOR_UDID={udid_a}\x00".encode())
+    _mk_proc(proc_foreign, 40003, uid=my_uid + 1, start=3333)
+    real_read_cmd = turbo_freeze._read_proc_cmdline_args
+
+    for deny_errno in (errno_mod.EPERM, errno_mod.EACCES):
+        with monkeypatch.context() as mp:
+
+            def _kill_denied(pid: int, sig: int, *, _err: int = deny_errno) -> None:
+                assert sig == 0
+                if pid in {40002, 40003}:
+                    raise PermissionError(_err, "lsm/signal denied")
+
+            def _cmd_fail(pid: int, **kw: Any) -> list[str]:
+                if pid in {40002, 40003} and kw.get("raise_on_io_error"):
+                    raise OSError(errno_mod.EIO, "cmdline unreadable")
+                return real_read_cmd(pid, **kw)
+
+            mp.setattr(os, "kill", _kill_denied)
+            mp.setattr(turbo_freeze, "_read_proc_cmdline_args", _cmd_fail)
+            # Explicit-PID path: same-UID 40002 with cmdline EIO + PermissionError MUST raise.
+            with pytest.raises(FreezeIdentityMismatchError, match="40002"):
+                _discover_device_pids(
+                    "phone", ps_pids=[40001, 40002], proc_root=proc_perm, expected_uuid=udid_a
+                )
+            # Scan path: same-UID 40002 with cmdline EIO + PermissionError MUST raise.
+            with pytest.raises(FreezeIdentityMismatchError, match="40002"):
+                _discover_device_pids(
+                    "phone", ps_pids=[], proc_root=proc_perm, expected_uuid=udid_a
+                )
+            # Verified foreign UID (40003) skips cleanly on both explicit-PID and scan paths.
+            assert _discover_device_pids(
+                "phone", ps_pids=[40001, 40003], proc_root=proc_foreign, expected_uuid=udid_a
+            ) == [(40001, 1111)]
+            assert _discover_device_pids(
+                "phone", ps_pids=[], proc_root=proc_foreign, expected_uuid=udid_a
+            ) == [(40001, 1111)]
+
+    # --- 2. r4923265777 (freeze.py:1546): Explicit ps_pids status/stat OSError + unrelated
+    # cmdline + live kill(0) must fail closed under UUID pin ---
+    proc_unmatched = tmp_path / "proc-unmatched"
+    _mk_proc(proc_unmatched, 41001, start=1111, env=f"SIMULATOR_UDID={udid_a}\x00".encode())
+    p_unmatched = _mk_proc(
+        proc_unmatched,
+        41002,
+        start=2222,
+        cmdline=b"/usr/bin/sleep\x0060\x00",
+    )
+    real_sysfs = turbo_freeze._read_bounded_sysfs_text
+
+    def _fail_41002_status(path: Path, **kw: Any) -> str | None:
+        if path in {p_unmatched / "status", p_unmatched / "stat"}:
+            if kw.get("raise_on_io_error"):
+                raise OSError(errno_mod.EACCES, "status/stat denied")
+            return None
+        return real_sysfs(path, **kw)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "kill", lambda pid, sig: None)
+        mp.setattr(turbo_freeze, "_read_bounded_sysfs_text", _fail_41002_status)
+        with pytest.raises(FreezeIdentityMismatchError, match="41002"):
+            _discover_device_pids(
+                "phone",
+                ps_pids=[41001, 41002],
+                proc_root=proc_unmatched,
+                expected_uuid=udid_a,
+            )
+        # Unpinned remains best-effort.
+        assert _discover_device_pids("phone", ps_pids=[41001, 41002], proc_root=proc_unmatched) == [
+            (41001, 1111)
+        ]
+
+    # --- 3. PRRT_kwDOWLcHvc7EKjNC: Post-freeze membership & stopped-state verification ---
+    def _run_membership_case(case: str) -> None:
+        case_dir = tmp_path / f"member-{case}"
+        paths = SimboxPaths(home=case_dir / "home")
+        folder_a = case_dir / "device-a64-phone"
+        (folder_a / "data").mkdir(parents=True)
+        (folder_a / "sim.env").write_text(f"SIMULATOR_UDID={udid_a}\n", encoding="utf-8")
+        proc_dir = case_dir / "proc"
+        _mk_proc(proc_dir, 42001, start=100, env=f"SIMULATOR_UDID={udid_a}\x00".encode())
+
+        sig_log: list[tuple[int, int]] = []
+        fd_map: dict[int, tuple[int, int]] = {}
+
+        def _open_pidfd(pid: int, _uid: int, st: int, **_kw: Any) -> int:
+            fd = os.open(os.devnull, os.O_RDONLY)
+            fd_map[fd] = (pid, st)
+            return fd
+
+        def _send_sig(fd: int, sig: int, *_a: Any) -> None:
+            pid, st = fd_map[fd]
+            sig_log.append((pid, int(sig)))
+            if case == "not_stopped" and sig == signal_mod.SIGSTOP:
+                return  # Simulate externally resumed / never-stopped PID (stat remains 'S').
+            state_ch = "T" if sig == signal_mod.SIGSTOP else "S"
+            (proc_dir / str(pid) / "stat").write_text(
+                f"{pid} (x86sim) {state_ch} " + " ".join(["0"] * 18) + f" {st} 0 0\n"
+            )
+            if sig == signal_mod.SIGSTOP and pid == 42001:
+                if case == "late_sibling":
+                    _mk_proc(
+                        proc_dir, 42002, start=200, env=f"SIMULATOR_UDID={udid_a}\x00".encode()
+                    )
+                elif case == "late_helper_no_name":
+                    _mk_proc(
+                        proc_dir,
+                        42002,
+                        start=200,
+                        cmdline=b"/usr/bin/launchd_sim\x00--bootstrap\x00",
+                        env=f"SIMULATOR_UDID={udid_a}\x00".encode(),
+                    )
+
+        client = NativeTurboClient(
+            paths=paths,
+            list_devices_fn=lambda: [
+                {"name": "phone", "id": folder_a.name, "path": str(folder_a), "state": "Running"}
+            ],
+        )
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "kill", lambda pid, sig: None)
+            mp.setattr(turbo_pool, "_open_verified_pidfd", _open_pidfd)
+            mp.setattr(turbo_pool.signal, "pidfd_send_signal", _send_sig, raising=False)
+            mp.setattr(client, "ps", lambda *_a, **_kw: {})
+            if case == "all_stopped":
+                rec = client.freeze_device(
+                    "phone",
+                    proc_root=proc_dir,
+                    expected_uuid=udid_a,
+                    exclusive_cgroup=False,
+                    timeout=0.1,
+                )
+                assert rec.device_uuid == udid_a
+                assert rec.pids == ((42001, 100),)
+                assert sig_log == [(42001, int(signal_mod.SIGSTOP))]
+            else:
+                with pytest.raises(FreezeIdentityMismatchError):
+                    client.freeze_device(
+                        "phone",
+                        proc_root=proc_dir,
+                        expected_uuid=udid_a,
+                        exclusive_cgroup=False,
+                        timeout=0.05,
+                    )
+                assert sig_log == [
+                    (42001, int(signal_mod.SIGSTOP)),
+                    (42001, int(signal_mod.SIGCONT)),
+                ]
+                assert not (paths.native_freeze_dir / "phone.json").exists()
+
+    for mcase in ("late_sibling", "late_helper_no_name", "not_stopped", "all_stopped"):
+        _run_membership_case(mcase)
+
+    # 3d. Pinned cgroup_v2 freeze also fails and rolls back if an unstopped sibling spawns outside.
+    cg_case = tmp_path / "member-cgroup"
+    cg_paths = SimboxPaths(home=cg_case / "home")
+    cg_folder = cg_case / "device-a64-phone"
+    (cg_folder / "data").mkdir(parents=True)
+    (cg_folder / "sim.env").write_text(f"SIMULATOR_UDID={udid_a}\n", encoding="utf-8")
+    cg_proc = cg_case / "proc"
+    cg_root = cg_case / "cgroup"
+    cg_leaf = cg_root / "simbox" / "x86sim-phone"
+    cg_leaf.mkdir(parents=True)
+    (cg_leaf / "cgroup.procs").write_text("43001\n", encoding="utf-8")
+    (cg_leaf / "cgroup.freeze").write_text("0\n", encoding="utf-8")
+    (cg_leaf / "cgroup.events").write_text("populated 1\nfrozen 1\n", encoding="utf-8")
+    p_cg1 = _mk_proc(cg_proc, 43001, start=301, env=f"SIMULATOR_UDID={udid_a}\x00".encode())
+    (p_cg1 / "cgroup").write_text("0::/simbox/x86sim-phone\n", encoding="utf-8")
+    real_write_cg = turbo_pool._write_cgroup_freeze_value
+
+    def _write_cg_then_spawn(freeze_file: Path, value: str, **kw: Any) -> tuple[int, int]:
+        res = real_write_cg(freeze_file, value, **kw)
+        if value == "1":
+            p_cg2 = _mk_proc(cg_proc, 43002, start=302, env=f"SIMULATOR_UDID={udid_a}\x00".encode())
+            (p_cg2 / "cgroup").write_text("0::/simbox/other\n", encoding="utf-8")
+        return res
+
+    cg_client = NativeTurboClient(
+        paths=cg_paths,
+        list_devices_fn=lambda: [
+            {"name": "phone", "id": cg_folder.name, "path": str(cg_folder), "state": "Running"}
+        ],
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "kill", lambda pid, sig: None)
+        mp.setattr(turbo_pool, "_write_cgroup_freeze_value", _write_cg_then_spawn)
+        mp.setattr(cg_client, "ps", lambda *_a, **_kw: {})
+        with pytest.raises(FreezeIdentityMismatchError, match="unstopped"):
+            cg_client.freeze_device(
+                "phone",
+                proc_root=cg_proc,
+                cgroup_root=cg_root,
+                expected_uuid=udid_a,
+                exclusive_cgroup=True,
+                timeout=0.5,
+            )
+    assert (cg_leaf / "cgroup.freeze").read_text(encoding="utf-8").strip() == "0"
+    assert not (cg_paths.native_freeze_dir / "phone.json").exists()
+
+    # --- 4. Outside #1 (pool.py:1291): Record each PID before sending SIGSTOP ---
+    for ki_case in ("rollback_ok", "rollback_fails", "esrch_skips"):
+        ki_paths = SimboxPaths(home=tmp_path / f"early-ki-{ki_case}")
+        ki_signals: list[tuple[int, int]] = []
+        ki_fds: dict[int, int] = {}
+
+        def _ki_open(pid: int, *_a: Any, _fds: dict[int, int] = ki_fds, **_kw: Any) -> int:
+            fd = os.open(os.devnull, os.O_RDONLY)
+            _fds[fd] = pid
+            return fd
+
+        def _ki_send(
+            fd: int,
+            sig: int,
+            *_a: Any,
+            _case: str = ki_case,
+            _fds: dict[int, int] = ki_fds,
+            _sigs: list[tuple[int, int]] = ki_signals,
+        ) -> None:
+            pid = _fds[fd]
+            _sigs.append((pid, int(sig)))
+            if pid == 50002 and sig == signal_mod.SIGSTOP:
+                if _case == "esrch_skips":
+                    raise ProcessLookupError(errno_mod.ESRCH, "already exited")
+                # Kernel accepted SIGSTOP for 50002, then KeyboardInterrupt fires before return.
+                raise KeyboardInterrupt("interrupted right after SIGSTOP delivery")
+            if pid == 50002 and sig == signal_mod.SIGCONT and _case == "rollback_fails":
+                raise OSError(errno_mod.EIO, "cannot resume 50002")
+
+        ki_client = NativeTurboClient(paths=ki_paths, list_devices_fn=lambda: [])
+        state_file = ki_paths.native_freeze_dir / "phone.json"
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                turbo_pool,
+                "_discover_device_pids",
+                lambda *_a, **_kw: [(50001, 501), (50002, 502)],
+            )
+            mp.setattr(turbo_pool, "_open_verified_pidfd", _ki_open)
+            mp.setattr(turbo_pool.signal, "pidfd_send_signal", _ki_send, raising=False)
+            mp.setattr(ki_client, "ps", lambda *_a, **_kw: {})
+            if ki_case == "esrch_skips":
+                rec = ki_client.freeze_device("phone", exclusive_cgroup=False)
+                assert rec.pids == ((50001, 501),)
+                assert ki_signals == [
+                    (50001, int(signal_mod.SIGSTOP)),
+                    (50002, int(signal_mod.SIGSTOP)),
+                ]
+            elif ki_case == "rollback_ok":
+                with pytest.raises(KeyboardInterrupt, match="after SIGSTOP"):
+                    ki_client.freeze_device("phone", exclusive_cgroup=False)
+                assert (50001, int(signal_mod.SIGCONT)) in ki_signals
+                assert (50002, int(signal_mod.SIGCONT)) in ki_signals
+                assert not state_file.exists()
+            else:
+                with pytest.raises(KeyboardInterrupt, match="after SIGSTOP"):
+                    ki_client.freeze_device("phone", exclusive_cgroup=False)
+                assert (50001, int(signal_mod.SIGCONT)) in ki_signals
+                assert (50002, int(signal_mod.SIGCONT)) in ki_signals
+                assert state_file.exists()
+                saved = json.loads(state_file.read_text(encoding="utf-8"))
+                assert saved.get("device_uuid") is None
+                assert saved["pids"] == [{"pid": 50002, "starttime": 502}]

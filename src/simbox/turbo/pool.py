@@ -63,9 +63,11 @@ from simbox.turbo.freeze import (
     open_verified_pidfd,
     parse_thaw_intent,
     pid_uuid_binding,
+    probe_pid_liveness_independent,
     read_bounded_json_file,
     read_bounded_json_with_bytes,
     read_proc_cmdline_args,
+    read_proc_uid_state_and_starttime,
     read_regular_file_bytes_bounded,
     read_strict_freeze_json_file,
     read_strict_freeze_json_with_bytes,
@@ -75,6 +77,7 @@ from simbox.turbo.freeze import (
     thaw_repair_marker_paths,
     validate_non_flag_text,
     validate_safe_name,
+    verify_cgroup_frozen_membership,
     wait_cgroup_frozen,
     write_cgroup_freeze_value,
 )
@@ -1040,6 +1043,233 @@ class TurboPoolMixin(TurboAutomationMixin):
             ) from cleanup_exc
         _clear_thaw_repair_marker(freeze_dir, clean_dev)
 
+    def _collect_ps_discovery_hints(
+        self,
+        clean_dev: str,
+        *,
+        clean_timeout: float,
+        clean_expected_uuid: str | None,
+        proc_root: Path | None,
+    ) -> tuple[list[int], frozenset[str], dict[int, int]]:
+        """Collect PIDs, claimed UUIDs, and generation-pinned UUID bindings from ``x86sim ps``."""
+        ps_pids: list[int] = []
+        ps_uuids: frozenset[str] = frozenset()
+        ps_uuid_bound_pids: dict[int, int] = {}
+        pre_ps_starttimes: dict[int, int] = (
+            snapshot_proc_starttimes(proc_root=proc_root, uid=os.geteuid())
+            if clean_expected_uuid is not None
+            else {}
+        )
+        try:
+            ps_doc = self.ps(clean_dev, timeout=clean_timeout)
+            ps_uuids = _extract_canonical_uuids(ps_doc)
+            report_matches_expected = clean_expected_uuid is not None and ps_uuids == frozenset(
+                {clean_expected_uuid}
+            )
+            raw_procs = ps_doc.get("processes") or ps_doc.get("procs") or []
+            if isinstance(raw_procs, list):
+                for entry in raw_procs:
+                    if not isinstance(entry, dict):
+                        continue
+                    entry_uuids = _extract_canonical_uuids(entry)
+                    if (
+                        clean_expected_uuid is not None
+                        and entry_uuids
+                        and entry_uuids != frozenset({clean_expected_uuid})
+                    ):
+                        raise FreezeIdentityMismatchError(
+                            f"Refusing to freeze native device {clean_dev!r}: process entry "
+                            f"claimed UUID(s) {sorted(entry_uuids)!r} "
+                            f"(expected {clean_expected_uuid!r})."
+                        )
+                    entry_bound = clean_expected_uuid is not None and (
+                        entry_uuids == frozenset({clean_expected_uuid})
+                        or (not entry_uuids and report_matches_expected)
+                    )
+                    raw_entry_st = entry.get("starttime")
+                    entry_st = (
+                        raw_entry_st
+                        if (
+                            isinstance(raw_entry_st, int)
+                            and not isinstance(raw_entry_st, bool)
+                            and 0 < raw_entry_st <= MAX_STARTTIME_TICKS
+                        )
+                        else None
+                    )
+                    for key in ("linux_pid", "host_pid"):
+                        val = entry.get(key)
+                        if (
+                            isinstance(val, int)
+                            and not isinstance(val, bool)
+                            and 1 < val <= _MAX_LINUX_PID
+                        ):
+                            ps_pids.append(val)
+                            if entry_bound:
+                                if entry_st is not None:
+                                    if (
+                                        val not in pre_ps_starttimes
+                                        or pre_ps_starttimes[val] == entry_st
+                                    ):
+                                        ps_uuid_bound_pids[val] = entry_st
+                                elif val in pre_ps_starttimes:
+                                    ps_uuid_bound_pids[val] = pre_ps_starttimes[val]
+        except FreezeIdentityMismatchError:
+            raise
+        except SimboxError:
+            pass
+
+        if (
+            clean_expected_uuid is not None
+            and ps_uuids
+            and ps_uuids != frozenset({clean_expected_uuid})
+        ):
+            raise FreezeIdentityMismatchError(
+                f"Refusing to freeze native device {clean_dev!r}: process report claimed "
+                f"UUID(s) {sorted(ps_uuids)!r} (expected {clean_expected_uuid!r})."
+            )
+        return ps_pids, ps_uuids, ps_uuid_bound_pids
+
+    def _verify_pinned_freeze_membership(
+        self,
+        *,
+        clean_dev: str,
+        clean_expected_uuid: str,
+        clean_timeout: float,
+        record: FrozenDeviceRecord,
+        cg_file: Path | None,
+        pre_ps_uuid_bound_pids: Mapping[int, int],
+        proc_root: Path | None,
+        cgroup_root: Path | None,
+    ) -> None:
+        """Confirm every process bound to ``clean_expected_uuid`` is stopped and recorded."""
+        my_uid = os.geteuid()
+        frozen_pid_set = frozenset(record.pids)
+
+        if record.method == "sigstop":
+            deadline = time.monotonic() + min(clean_timeout, 2.0)
+            while True:
+                pending: list[int] = []
+                for pid, st in record.pids:
+                    try:
+                        info = read_proc_uid_state_and_starttime(
+                            pid, proc_root=proc_root, raise_on_io_error=True
+                        )
+                    except OSError as exc:
+                        if probe_pid_liveness_independent(pid) == "exited":
+                            continue
+                        raise FreezeIdentityMismatchError(
+                            f"Refusing pinned freeze for native device {clean_dev!r}: "
+                            f"could not confirm stopped state for PID {pid} ({exc})."
+                        ) from exc
+                    if info is None:
+                        if probe_pid_liveness_independent(pid) == "exited":
+                            continue
+                        raise FreezeIdentityMismatchError(
+                            f"Refusing pinned freeze for native device {clean_dev!r}: "
+                            f"PID {pid} status/stat unavailable without confirmed exit."
+                        )
+                    cur_uid, cur_state, cur_st = info
+                    if cur_uid != my_uid or cur_st != st:
+                        continue
+                    if cur_state in {"T", "t", "Z", "X"}:
+                        continue
+                    pending.append(pid)
+                if not pending:
+                    break
+                if time.monotonic() >= deadline:
+                    raise FreezeIdentityMismatchError(
+                        f"Refusing pinned freeze for native device {clean_dev!r}: "
+                        f"PID(s) {pending!r} bound to UUID {clean_expected_uuid!r} did not enter "
+                        "stopped state after SIGSTOP."
+                    )
+                time.sleep(0.01)
+
+        post_ps_pids, _post_ps_uuids, post_ps_uuid_bound_pids = self._collect_ps_discovery_hints(
+            clean_dev,
+            clean_timeout=clean_timeout,
+            clean_expected_uuid=clean_expected_uuid,
+            proc_root=proc_root,
+        )
+        merged_bound = dict(pre_ps_uuid_bound_pids)
+        merged_bound.update(post_ps_uuid_bound_pids)
+        post_pids = _discover_device_pids(
+            clean_dev,
+            ps_pids=post_ps_pids,
+            proc_root=proc_root,
+            expected_uuid=clean_expected_uuid,
+            ps_uuid_bound_pids=merged_bound,
+        )
+        if not post_pids:
+            raise FreezeIdentityMismatchError(
+                f"Refusing pinned freeze for native device {clean_dev!r}: "
+                f"no frozen Linux processes remain verified for UUID {clean_expected_uuid!r}."
+            )
+        unstopped = [item for item in post_pids if item not in frozen_pid_set]
+        if unstopped:
+            raise FreezeIdentityMismatchError(
+                f"Refusing pinned freeze for native device {clean_dev!r}: "
+                f"unstopped process(es) {unstopped!r} bound to UUID {clean_expected_uuid!r} "
+                "detected after freeze."
+            )
+
+        if record.method == "cgroup_v2":
+            if cg_file is None:
+                raise FreezeIdentityMismatchError(
+                    f"Refusing pinned freeze for native device {clean_dev!r}: "
+                    "missing cgroup.freeze path during post-freeze verification."
+                )
+            expected_identity = (
+                (record.cgroup_dev, record.cgroup_ino)
+                if record.cgroup_dev is not None and record.cgroup_ino is not None
+                else None
+            )
+            verify_cgroup_frozen_membership(
+                cg_file,
+                clean_dev,
+                allowed_pids=frozenset(p for p, _ in record.pids),
+                post_pids=post_pids,
+                expected_identity=expected_identity,
+                proc_root=proc_root,
+                cgroup_root=cgroup_root,
+            )
+
+        for cand_pid, cand_st in post_pids:
+            binding = pid_uuid_binding(
+                cand_pid,
+                read_proc_cmdline_args(cand_pid, proc_root=proc_root),
+                expected_uuid=clean_expected_uuid,
+                starttime=cand_st,
+                ps_uuid_bound_pids=merged_bound,
+                proc_root=proc_root,
+            )
+            if binding != "match":
+                raise FreezeIdentityMismatchError(
+                    f"Refusing pinned freeze for native device {clean_dev!r}: "
+                    f"post-freeze PID {cand_pid} lacks verified ownership for UUID "
+                    f"{clean_expected_uuid!r} (status={binding})."
+                )
+            if record.method == "sigstop":
+                try:
+                    post_info = read_proc_uid_state_and_starttime(
+                        cand_pid, proc_root=proc_root, raise_on_io_error=True
+                    )
+                except OSError as exc:
+                    raise FreezeIdentityMismatchError(
+                        f"Refusing pinned freeze for native device {clean_dev!r}: "
+                        f"could not confirm post-freeze stopped state for PID {cand_pid} ({exc})."
+                    ) from exc
+                if (
+                    post_info is None
+                    or post_info[0] != my_uid
+                    or post_info[2] != cand_st
+                    or post_info[1] not in {"T", "t"}
+                ):
+                    raise FreezeIdentityMismatchError(
+                        f"Refusing pinned freeze for native device {clean_dev!r}: "
+                        f"post-freeze PID {cand_pid} is not confirmed stopped "
+                        f"(observed={post_info!r})."
+                    )
+
     def freeze_device(
         self,
         device: str,
@@ -1089,81 +1319,12 @@ class TurboPoolMixin(TurboAutomationMixin):
                     f"UUID {pre_freeze_uuid!r} (expected {clean_expected_uuid!r})."
                 )
 
-            ps_pids: list[int] = []
-            ps_uuids: frozenset[str] = frozenset()
-            ps_uuid_bound_pids: dict[int, int] = {}
-            pre_ps_starttimes: dict[int, int] = (
-                snapshot_proc_starttimes(proc_root=proc_root, uid=os.geteuid())
-                if clean_expected_uuid is not None
-                else {}
+            ps_pids, ps_uuids, ps_uuid_bound_pids = self._collect_ps_discovery_hints(
+                clean_dev,
+                clean_timeout=clean_timeout,
+                clean_expected_uuid=clean_expected_uuid,
+                proc_root=proc_root,
             )
-            try:
-                ps_doc = self.ps(clean_dev, timeout=clean_timeout)
-                ps_uuids = _extract_canonical_uuids(ps_doc)
-                report_matches_expected = clean_expected_uuid is not None and ps_uuids == frozenset(
-                    {clean_expected_uuid}
-                )
-                raw_procs = ps_doc.get("processes") or ps_doc.get("procs") or []
-                if isinstance(raw_procs, list):
-                    for entry in raw_procs:
-                        if not isinstance(entry, dict):
-                            continue
-                        entry_uuids = _extract_canonical_uuids(entry)
-                        if (
-                            clean_expected_uuid is not None
-                            and entry_uuids
-                            and entry_uuids != frozenset({clean_expected_uuid})
-                        ):
-                            raise FreezeIdentityMismatchError(
-                                f"Refusing to freeze native device {clean_dev!r}: process entry "
-                                f"claimed UUID(s) {sorted(entry_uuids)!r} "
-                                f"(expected {clean_expected_uuid!r})."
-                            )
-                        entry_bound = clean_expected_uuid is not None and (
-                            entry_uuids == frozenset({clean_expected_uuid})
-                            or (not entry_uuids and report_matches_expected)
-                        )
-                        raw_entry_st = entry.get("starttime")
-                        entry_st = (
-                            raw_entry_st
-                            if (
-                                isinstance(raw_entry_st, int)
-                                and not isinstance(raw_entry_st, bool)
-                                and 0 < raw_entry_st <= MAX_STARTTIME_TICKS
-                            )
-                            else None
-                        )
-                        for key in ("linux_pid", "host_pid"):
-                            val = entry.get(key)
-                            if (
-                                isinstance(val, int)
-                                and not isinstance(val, bool)
-                                and 1 < val <= _MAX_LINUX_PID
-                            ):
-                                ps_pids.append(val)
-                                if entry_bound:
-                                    if entry_st is not None:
-                                        if (
-                                            val not in pre_ps_starttimes
-                                            or pre_ps_starttimes[val] == entry_st
-                                        ):
-                                            ps_uuid_bound_pids[val] = entry_st
-                                    elif val in pre_ps_starttimes:
-                                        ps_uuid_bound_pids[val] = pre_ps_starttimes[val]
-            except FreezeIdentityMismatchError:
-                raise
-            except SimboxError:
-                pass
-
-            if (
-                clean_expected_uuid is not None
-                and ps_uuids
-                and ps_uuids != frozenset({clean_expected_uuid})
-            ):
-                raise FreezeIdentityMismatchError(
-                    f"Refusing to freeze native device {clean_dev!r}: process report claimed "
-                    f"UUID(s) {sorted(ps_uuids)!r} (expected {clean_expected_uuid!r})."
-                )
 
             if len(ps_uuids) > 1 or (
                 len(ps_uuids) == 1
@@ -1278,17 +1439,32 @@ class TurboPoolMixin(TurboAutomationMixin):
                             )
                             if pidfd is None:
                                 continue
+                            # Record each handle before sending SIGSTOP so an interrupt right
+                            # after kernel delivery still rolls back or persists recovery state.
+                            stopped_handles.append((pid, starttime, pidfd))
                             try:
                                 signal.pidfd_send_signal(pidfd, signal.SIGSTOP)
                             except ProcessLookupError:
-                                with contextlib.suppress(OSError):
-                                    os.close(pidfd)
+                                try:
+                                    stopped_handles.pop()
+                                finally:
+                                    with contextlib.suppress(OSError):
+                                        os.close(pidfd)
                                 continue
-                            except BaseException:
-                                with contextlib.suppress(OSError):
-                                    os.close(pidfd)
+                            except OSError as sig_exc:
+                                if sig_exc.errno in {
+                                    errno.ESRCH,
+                                    errno.EPERM,
+                                    errno.EACCES,
+                                    errno.EBADF,
+                                    errno.EINVAL,
+                                }:
+                                    try:
+                                        stopped_handles.pop()
+                                    finally:
+                                        with contextlib.suppress(OSError):
+                                            os.close(pidfd)
                                 raise
-                            stopped_handles.append((pid, starttime, pidfd))
                     except BaseException as exc:
                         unresolved_pids: dict[int, int] = {
                             spid: stime for spid, stime, _fd in stopped_handles
@@ -1354,6 +1530,17 @@ class TurboPoolMixin(TurboAutomationMixin):
                     state_file.parent, clean_dev, exclude_name=state_file.name
                 )
                 _clear_thaw_repair_marker(state_file.parent, clean_dev)
+                if clean_expected_uuid is not None:
+                    self._verify_pinned_freeze_membership(
+                        clean_dev=clean_dev,
+                        clean_expected_uuid=clean_expected_uuid,
+                        clean_timeout=clean_timeout,
+                        record=record,
+                        cg_file=cg_file,
+                        pre_ps_uuid_bound_pids=ps_uuid_bound_pids,
+                        proc_root=proc_root,
+                        cgroup_root=cgroup_root,
+                    )
                 if clean_expected_uuid is not None or pre_freeze_uuid is not None:
                     expected_post_uuid = (
                         clean_expected_uuid if clean_expected_uuid is not None else pre_freeze_uuid

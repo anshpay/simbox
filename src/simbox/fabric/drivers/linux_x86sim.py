@@ -3652,6 +3652,8 @@ class LinuxX86SimDriver:
                         if is_thaw_fallback
                         else (clean_expected_uuid or observed_existing_uuid)
                     )
+                    if expected_start_uuid is None and target_device_path is not None:
+                        boot_transition["rollback_unauthorized"] = True
             elif clean_preset is not None and not is_thaw_fallback:
                 created, collision_res = self._create_device_locked(
                     client=client,

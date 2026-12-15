@@ -18446,6 +18446,12 @@ class TestWarmPoolRound27Regressions:
         def fake_pidfd_send_signal(fd: int, sig: int, *_args: Any, **_kw: Any) -> None:
             pid, starttime = fd_targets[fd]
             sent_signals.append((pid, starttime, int(sig)))
+            stat_file = fake_proc / str(pid) / "stat"
+            if stat_file.exists():
+                state_ch = "T" if sig == signal_mod.SIGSTOP else "S"
+                stat_file.write_text(
+                    f"{pid} (x86sim) {state_ch} " + " ".join(["0"] * 18) + f" {starttime} 0 0\n"
+                )
 
         fake_proc = tmp_path / "proc"
         uid = os.geteuid()
@@ -23119,15 +23125,17 @@ class TestWarmPoolRound27Regressions:
         (pid_dir / "status").write_text(f"Name:\tx86sim\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
         (pid_dir / "stat").write_text("4242 (x86sim) S " + " ".join(["0"] * 18) + " 123 0 0\n")
         (pid_dir / "cmdline").write_bytes(b"x86sim\x00--phone\x00phone\x00")
+        (pid_dir / "cgroup").write_text("0::/simbox/x86sim-phone\n", encoding="utf-8")
+        fake_cg = tmp_path / "cgroup"
+        cg_leaf = fake_cg / "simbox" / "x86sim-phone"
+        cg_leaf.mkdir(parents=True)
+        (cg_leaf / "cgroup.procs").write_text("4242\n", encoding="utf-8")
+        (cg_leaf / "cgroup.freeze").write_text("0\n", encoding="utf-8")
+        (cg_leaf / "cgroup.events").write_text("populated 1\nfrozen 1\n", encoding="utf-8")
         monkeypatch.setattr("simbox.turbo.freeze._PROC_ROOT", fake_proc)
+        monkeypatch.setattr("simbox.turbo.freeze._SYS_CGROUP_ROOT", fake_cg)
         monkeypatch.setenv("SIMBOX_CGROUP_FREEZE_EXCLUSIVE", "1")
         monkeypatch.setattr(turbo_pool, "_discover_device_pids", lambda *_a, **_kw: [(4242, 123)])
-        monkeypatch.setattr(
-            turbo_pool,
-            "_find_dedicated_cgroup_freeze_file",
-            lambda *_a, **_kw: paths.home / "cgroup.freeze",
-        )
-        monkeypatch.setattr(turbo_pool, "_write_cgroup_freeze_value", lambda *_a, **_kw: (10, 20))
         monkeypatch.setattr(
             turbo, "ps", lambda *_a, **_kw: {"udid": udid_a, "processes": [{"linux_pid": 4242}]}
         )
@@ -23501,16 +23509,18 @@ class TestWarmPoolRound27Regressions:
         pid_dir.mkdir(parents=True)
         (pid_dir / "status").write_text(f"Name:\tx86sim\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
         (pid_dir / "stat").write_text("4242 (x86sim) S " + " ".join(["0"] * 18) + " 123 0 0\n")
-        (pid_dir / "cmdline").write_bytes(b"x86sim\x00--phone\x00phone\x00")
+        (pid_dir / "cmdline").write_bytes(f"x86sim\x00--phone\x00{name}\x00".encode())
+        (pid_dir / "cgroup").write_text(f"0::/simbox/x86sim-{name}\n", encoding="utf-8")
+        fake_cg = tmp_path / "cgroup"
+        cg_leaf = fake_cg / "simbox" / f"x86sim-{name}"
+        cg_leaf.mkdir(parents=True)
+        (cg_leaf / "cgroup.procs").write_text("4242\n", encoding="utf-8")
+        (cg_leaf / "cgroup.freeze").write_text("0\n", encoding="utf-8")
+        (cg_leaf / "cgroup.events").write_text("populated 1\nfrozen 1\n", encoding="utf-8")
         monkeypatch.setattr("simbox.turbo.freeze._PROC_ROOT", fake_proc)
+        monkeypatch.setattr("simbox.turbo.freeze._SYS_CGROUP_ROOT", fake_cg)
         monkeypatch.setenv("SIMBOX_CGROUP_FREEZE_EXCLUSIVE", "1")
         monkeypatch.setattr(turbo_pool, "_discover_device_pids", lambda *_a, **_kw: [(4242, 123)])
-        monkeypatch.setattr(
-            turbo_pool,
-            "_find_dedicated_cgroup_freeze_file",
-            lambda *_a, **_kw: paths.home / "cgroup.freeze",
-        )
-        monkeypatch.setattr(turbo_pool, "_write_cgroup_freeze_value", lambda *_a, **_kw: (10, 20))
         monkeypatch.setattr(
             turbo, "ps", lambda *_a, **_kw: {"udid": udid_a, "processes": [{"linux_pid": 4242}]}
         )
@@ -23880,15 +23890,17 @@ class TestWarmPoolRound27Regressions:
         (pid_dir / "status").write_text(f"Name:\tx86sim\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
         (pid_dir / "stat").write_text("4242 (x86sim) S " + " ".join(["0"] * 18) + " 123 0 0\n")
         (pid_dir / "cmdline").write_bytes(b"x86sim\x00--phone\x00phone\x00")
+        (pid_dir / "cgroup").write_text("0::/simbox/x86sim-phone\n", encoding="utf-8")
+        fake_cg = tmp_path / "cgroup"
+        cg_leaf = fake_cg / "simbox" / "x86sim-phone"
+        cg_leaf.mkdir(parents=True)
+        (cg_leaf / "cgroup.procs").write_text("4242\n", encoding="utf-8")
+        (cg_leaf / "cgroup.freeze").write_text("0\n", encoding="utf-8")
+        (cg_leaf / "cgroup.events").write_text("populated 1\nfrozen 1\n", encoding="utf-8")
         monkeypatch.setattr("simbox.turbo.freeze._PROC_ROOT", fake_proc)
+        monkeypatch.setattr("simbox.turbo.freeze._SYS_CGROUP_ROOT", fake_cg)
         monkeypatch.setenv("SIMBOX_CGROUP_FREEZE_EXCLUSIVE", "1")
         monkeypatch.setattr(turbo_pool, "_discover_device_pids", lambda *_a, **_kw: [(4242, 123)])
-        monkeypatch.setattr(
-            turbo_pool,
-            "_find_dedicated_cgroup_freeze_file",
-            lambda *_a, **_kw: paths.home / "cgroup.freeze",
-        )
-        monkeypatch.setattr(turbo_pool, "_write_cgroup_freeze_value", lambda *_a, **_kw: (10, 20))
         monkeypatch.setattr(
             turbo, "ps", lambda *_a, **_kw: {"udid": udid_a, "processes": [{"linux_pid": 4242}]}
         )
