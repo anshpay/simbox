@@ -50,6 +50,8 @@ from simbox.turbo.freeze import (
     FreezeIdentityMismatchError,
     FrozenDeviceRecord,
     check_json_nesting_depth,
+    close_fd_slots,
+    close_tracked_handles,
     dir_advisory_lock,
     discover_device_pids,
     find_dedicated_cgroup_freeze_file,
@@ -63,6 +65,7 @@ from simbox.turbo.freeze import (
     open_verified_pidfd,
     parse_thaw_intent,
     pid_uuid_binding,
+    pop_and_close_last_handle,
     probe_pid_liveness_independent,
     read_bounded_json_file,
     read_bounded_json_with_bytes,
@@ -727,14 +730,26 @@ def _refreeze_resumed_pids_best_effort(
     clean_dev: str,
     my_uid: int,
     proc_root: Path | None,
+    wait_stopped_timeout: float = 2.0,
 ) -> bool:
-    """Re-send SIGSTOP to resumed PIDs; return True only if every PID was re-paused or exited."""
+    """Re-send SIGSTOP to resumed PIDs; return True only when every PID is stopped or exited."""
     all_refrozen = True
+    signaled: list[tuple[int, int]] = []
     for r_pid, r_start in resumed_pids:
-        r_pidfd: int | None = None
+        fd_slot = [-1]
         try:
             r_pidfd = _open_verified_pidfd(r_pid, my_uid, r_start, proc_root=proc_root)
             if r_pidfd is None:
+                try:
+                    cur = read_proc_uid_state_and_starttime(
+                        r_pid, proc_root=proc_root, raise_on_io_error=True
+                    )
+                except OSError:
+                    cur = None
+                if cur is None and probe_pid_liveness_independent(r_pid) == "exited":
+                    continue
+                if cur is not None and (cur[0] != my_uid or cur[2] != r_start):
+                    continue
                 all_refrozen = False
                 logger.warning(
                     "Could not verify PID %d for %r during thaw rollback",
@@ -742,7 +757,9 @@ def _refreeze_resumed_pids_best_effort(
                     clean_dev,
                 )
                 continue
+            fd_slot[0] = r_pidfd
             signal.pidfd_send_signal(r_pidfd, signal.SIGSTOP)
+            signaled.append((r_pid, r_start))
         except ProcessLookupError:
             continue
         except OSError as stop_exc:
@@ -754,10 +771,56 @@ def _refreeze_resumed_pids_best_effort(
                 stop_exc,
             )
         finally:
-            if r_pidfd is not None and r_pidfd >= 0:
-                with contextlib.suppress(OSError):
-                    os.close(r_pidfd)
-    return all_refrozen
+            close_fd_slots(fd_slot)
+
+    if not all_refrozen or not signaled:
+        return all_refrozen
+
+    deadline = time.monotonic() + max(0.0, wait_stopped_timeout)
+    while True:
+        pending: list[tuple[int, int]] = []
+        for s_pid, s_start in signaled:
+            try:
+                info = read_proc_uid_state_and_starttime(
+                    s_pid, proc_root=proc_root, raise_on_io_error=True
+                )
+            except OSError as exc:
+                if probe_pid_liveness_independent(s_pid) == "exited":
+                    continue
+                logger.warning(
+                    "Could not confirm re-frozen stopped state for PID %d (%r): %s",
+                    s_pid,
+                    clean_dev,
+                    exc,
+                )
+                return False
+            if info is None:
+                if probe_pid_liveness_independent(s_pid) == "exited":
+                    continue
+                logger.warning(
+                    "PID %d (%r) status/stat unavailable during thaw rollback without "
+                    "confirmed exit",
+                    s_pid,
+                    clean_dev,
+                )
+                return False
+            cur_uid, cur_state, cur_st = info
+            if cur_uid != my_uid or cur_st != s_start:
+                continue
+            if cur_state in {"T", "t", "Z", "X"}:
+                continue
+            pending.append((s_pid, s_start))
+        if not pending:
+            return True
+        if time.monotonic() >= deadline:
+            logger.warning(
+                "PID(s) %r for %r did not reach stopped state within %.2fs during thaw rollback",
+                [p for p, _ in pending],
+                clean_dev,
+                wait_stopped_timeout,
+            )
+            return False
+        time.sleep(0.01)
 
 
 def _extract_canonical_uuids(
@@ -1432,18 +1495,20 @@ class TurboPoolMixin(TurboAutomationMixin):
             write_started = False
             cg_dev: int | None = None
             cg_ino: int | None = None
+            cg_identity_box: list[tuple[int, int]] = []
             stopped_handles: list[tuple[int, int, int]] = []
             try:
                 if cg_file is not None:
                     try:
-                        cg_dev, cg_ino = _write_cgroup_freeze_value(
-                            cg_file,
-                            "1",
-                            device_name=clean_dev,
-                            cgroup_root=cgroup_root,
-                            allowed_pids=allowed_pid_set,
-                            wait_frozen_timeout=min(clean_timeout, 5.0),
-                        )
+                        cg_kwargs: dict[str, Any] = {
+                            "device_name": clean_dev,
+                            "cgroup_root": cgroup_root,
+                            "allowed_pids": allowed_pid_set,
+                            "wait_frozen_timeout": min(clean_timeout, 5.0),
+                        }
+                        if _write_cgroup_freeze_value is write_cgroup_freeze_value:
+                            cg_kwargs["out_identity"] = cg_identity_box
+                        cg_dev, cg_ino = _write_cgroup_freeze_value(cg_file, "1", **cg_kwargs)
                     except _CgroupFreezeUncertainError as exc:
                         # Persist an actionable record so the operator can still thaw the cgroup.
                         uncertain_record = FrozenDeviceRecord(
@@ -1455,6 +1520,7 @@ class TurboPoolMixin(TurboAutomationMixin):
                             cgroup_dev=exc.cgroup_dev,
                             cgroup_ino=exc.cgroup_ino,
                         )
+                        cg_identity_box.clear()
                         try:
                             atomic_write_json(state_file, uncertain_record.to_dict())
                         except OSError as save_exc:
@@ -1487,11 +1553,7 @@ class TurboPoolMixin(TurboAutomationMixin):
                         try:
                             signal.pidfd_send_signal(pidfd, signal.SIGSTOP)
                         except ProcessLookupError:
-                            try:
-                                stopped_handles.pop()
-                            finally:
-                                with contextlib.suppress(OSError):
-                                    os.close(pidfd)
+                            pop_and_close_last_handle(stopped_handles)
                             continue
                         except OSError as sig_exc:
                             if sig_exc.errno in {
@@ -1501,11 +1563,7 @@ class TurboPoolMixin(TurboAutomationMixin):
                                 errno.EBADF,
                                 errno.EINVAL,
                             }:
-                                try:
-                                    stopped_handles.pop()
-                                finally:
-                                    with contextlib.suppress(OSError):
-                                        os.close(pidfd)
+                                pop_and_close_last_handle(stopped_handles)
                             raise
                     stopped = [(p, st) for p, st, _fd in stopped_handles]
                     if not stopped:
@@ -1525,13 +1583,7 @@ class TurboPoolMixin(TurboAutomationMixin):
                 write_started = True
                 atomic_write_json(state_file, record.to_dict())
                 saved = True
-                while stopped_handles:
-                    spidfd = stopped_handles[-1][2]
-                    try:
-                        stopped_handles.pop()
-                    finally:
-                        with contextlib.suppress(OSError):
-                            os.close(spidfd)
+                close_tracked_handles(stopped_handles)
                 _clear_thaw_intent_if_unneeded(
                     state_file.parent, clean_dev, exclude_name=state_file.name
                 )
@@ -1567,21 +1619,21 @@ class TurboPoolMixin(TurboAutomationMixin):
                     )
                     _clear_thaw_repair_marker(state_file.parent, clean_dev)
             except BaseException as exc:
-                if (
-                    record is None
-                    and cg_file is not None
-                    and cg_dev is not None
-                    and cg_ino is not None
-                ):
-                    record = FrozenDeviceRecord(
-                        device=clean_dev,
-                        method="cgroup_v2",
-                        frozen_at=now_iso,
-                        cgroup_freeze_file=str(cg_file),
-                        pids=tuple(pids),
-                        cgroup_dev=cg_dev,
-                        cgroup_ino=cg_ino,
-                    )
+                if record is None and cg_file is not None:
+                    eff_cg_dev = cg_dev
+                    eff_cg_ino = cg_ino
+                    if (eff_cg_dev is None or eff_cg_ino is None) and cg_identity_box:
+                        eff_cg_dev, eff_cg_ino = cg_identity_box[0]
+                    if eff_cg_dev is not None and eff_cg_ino is not None:
+                        record = FrozenDeviceRecord(
+                            device=clean_dev,
+                            method="cgroup_v2",
+                            frozen_at=now_iso,
+                            cgroup_freeze_file=str(cg_file),
+                            pids=tuple(pids),
+                            cgroup_dev=eff_cg_dev,
+                            cgroup_ino=eff_cg_ino,
+                        )
                 if record is not None and (saved or write_started or not stopped_handles):
                     self._rollback_freeze(
                         record,
@@ -1606,13 +1658,8 @@ class TurboPoolMixin(TurboAutomationMixin):
                     raise IphoneBridgeError(err_msg) from exc
                 raise
             finally:
-                while stopped_handles:
-                    spidfd = stopped_handles[-1][2]
-                    try:
-                        stopped_handles.pop()
-                    finally:
-                        with contextlib.suppress(OSError):
-                            os.close(spidfd)
+                with contextlib.suppress(BaseException):
+                    close_tracked_handles(stopped_handles)
             with contextlib.suppress(OSError):
                 (state_file.parent / f".{clean_dev}.fallback-refused").unlink(missing_ok=True)
                 fsync_dir(state_file.parent)

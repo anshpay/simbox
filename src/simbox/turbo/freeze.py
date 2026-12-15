@@ -12,10 +12,11 @@ import logging
 import os
 import re
 import shlex
+import signal
 import stat
 import threading
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -2075,6 +2076,127 @@ def _verify_cgroup_frozen_membership(
             )
 
 
+@contextlib.contextmanager
+def _defer_sigint() -> Iterator[None]:
+    """Defer ``SIGINT`` across a short descriptor-close and ownership-update critical section."""
+    if not hasattr(signal, "pthread_sigmask"):
+        yield
+        return
+    try:
+        prev = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+    except (OSError, ValueError):
+        yield
+        return
+    should_unblock = signal.SIGINT not in prev
+    try:
+        yield
+    finally:
+        if should_unblock:
+            with contextlib.suppress(OSError, ValueError):
+                signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT})
+
+
+def _close_fd_slots(
+    fds: list[int],
+    *,
+    closer: Callable[[int], None] | None = None,
+) -> BaseException | None:
+    """Close every open descriptor in ``fds`` once with SIGINT deferred across all slots.
+
+    Each slot remains owned until its close completes and is cleared to ``-1`` inside the
+    deferred critical section so a completed close is never retried. If a non-OSError
+    interruption (e.g., injected ``KeyboardInterrupt``) fires on a slot, remaining slots are
+    still drained and the interrupted slot is closed once if ``F_GETFD`` shows it is still open.
+    """
+    if all(fd < 0 for fd in fds):
+        return None
+    close_fn = os.close if closer is None else closer
+    first_exc: BaseException | None = None
+    with _defer_sigint():
+        for idx in range(len(fds)):
+            fd = fds[idx]
+            if fd < 0:
+                continue
+            try:
+                close_fn(fd)
+            except OSError:
+                pass
+            except BaseException as exc:
+                if first_exc is None:
+                    first_exc = exc
+                try:
+                    fcntl.fcntl(fd, fcntl.F_GETFD)
+                except OSError:
+                    pass
+                else:
+                    with contextlib.suppress(BaseException):
+                        close_fn(fd)
+            fds[idx] = -1
+    return first_exc
+
+
+def _close_tracked_handles(
+    handles: list[tuple[int, int, int]],
+    *,
+    closer: Callable[[int], None] | None = None,
+) -> None:
+    """Close every pidfd in ``handles`` once with SIGINT deferred, draining all on interrupt."""
+    if not handles:
+        return
+    close_fn = os.close if closer is None else closer
+    first_exc: BaseException | None = None
+    with _defer_sigint():
+        while handles:
+            _pid, _st, fd = handles[-1]
+            try:
+                close_fn(fd)
+            except OSError:
+                pass
+            except BaseException as exc:
+                if first_exc is None:
+                    first_exc = exc
+                try:
+                    fcntl.fcntl(fd, fcntl.F_GETFD)
+                except OSError:
+                    pass
+                else:
+                    with contextlib.suppress(BaseException):
+                        close_fn(fd)
+            handles.pop()
+    if first_exc is not None:
+        raise first_exc
+
+
+def _pop_and_close_last_handle(
+    handles: list[tuple[int, int, int]],
+    *,
+    closer: Callable[[int], None] | None = None,
+) -> None:
+    """Close and remove the latest pidfd in ``handles`` without leaking on interrupt."""
+    if not handles:
+        return
+    close_fn = os.close if closer is None else closer
+    first_exc: BaseException | None = None
+    with _defer_sigint():
+        _pid, _st, fd = handles[-1]
+        try:
+            close_fn(fd)
+        except OSError:
+            pass
+        except BaseException as exc:
+            first_exc = exc
+            try:
+                fcntl.fcntl(fd, fcntl.F_GETFD)
+            except OSError:
+                pass
+            else:
+                with contextlib.suppress(BaseException):
+                    close_fn(fd)
+        handles.pop()
+    if first_exc is not None:
+        raise first_exc
+
+
 def _write_cgroup_freeze_value(
     freeze_file: Path,
     value: str,
@@ -2084,6 +2206,7 @@ def _write_cgroup_freeze_value(
     allowed_pids: frozenset[int] | None = None,
     wait_frozen_timeout: float | None = None,
     expected_identity: tuple[int, int] | None = None,
+    out_identity: list[tuple[int, int]] | None = None,
 ) -> tuple[int, int]:
     if value not in {"0", "1"}:
         raise HostCheckError(f"Invalid cgroup.freeze value: {value!r}")
@@ -2095,56 +2218,47 @@ def _write_cgroup_freeze_value(
         allowed_pids=allowed_pids,
         expected_identity=expected_identity,
     )
-    try:
+    fd_slots = [cg_dir_fd, fd]  # slot 0 = cg_dir_fd, slot 1 = freeze fd
+    write_attempted = False
 
-        def _try_revert_freeze() -> bool:
-            with contextlib.suppress(OSError):
-                os.lseek(fd, 0, os.SEEK_SET)
-            try:
-                os.write(fd, b"0\n")
-                return True
-            except OSError:
-                return False
-
+    def _try_revert_freeze() -> bool:
+        freeze_fd = fd_slots[1]
+        if freeze_fd < 0:
+            return False
+        with contextlib.suppress(OSError):
+            os.lseek(freeze_fd, 0, os.SEEK_SET)
         try:
-            os.write(fd, f"{value}\n".encode("ascii"))
+            os.write(freeze_fd, b"0\n")
+            return True
+        except OSError:
+            return False
+
+    try:
+        payload = f"{value}\n".encode("ascii")
+        if value == "1" and out_identity is not None:
+            out_identity.clear()
+            out_identity.append((cg_dev, cg_ino))
+        write_attempted = True
+        try:
+            os.write(fd_slots[1], payload)
         except OSError as exc:
+            write_attempted = False
+            if out_identity is not None:
+                out_identity.clear()
             raise IphoneBridgeError(f"Failed to write {value!r} to {freeze_file}: {exc}") from exc
-        except BaseException as write_exc:
-            if value == "1":
-                if _try_revert_freeze():
-                    raise
-                raise _CgroupFreezeUncertainError(
-                    f"Interrupted while writing freeze to cgroup {freeze_file.parent} "
-                    "and failed to revert cgroup.freeze to 0; freeze state was recorded so "
-                    f"you can recover with 'simbox turbo thaw {device_name}'",
-                    cgroup_dev=cg_dev,
-                    cgroup_ino=cg_ino,
-                    cause=write_exc,
-                ) from write_exc
-            raise
 
         if value == "1" and wait_frozen_timeout is not None:
-            try:
-                reached = _wait_cgroup_frozen(cg_dir_fd, timeout=wait_frozen_timeout)
-            except BaseException as wait_exc:
-                if _try_revert_freeze():
-                    raise
-                raise _CgroupFreezeUncertainError(
-                    f"Interrupted while waiting for cgroup {freeze_file.parent} to reach frozen=1 "
-                    "and failed to revert cgroup.freeze to 0; freeze state was recorded so "
-                    f"you can recover with 'simbox turbo thaw {device_name}'",
-                    cgroup_dev=cg_dev,
-                    cgroup_ino=cg_ino,
-                    cause=wait_exc,
-                ) from wait_exc
-
+            reached = _wait_cgroup_frozen(fd_slots[0], timeout=wait_frozen_timeout)
             if not reached:
                 if _try_revert_freeze():
+                    write_attempted = False
+                    if out_identity is not None:
+                        out_identity.clear()
                     raise IphoneBridgeError(
                         f"Timed out waiting for cgroup {freeze_file.parent} to reach frozen=1 "
                         f"within {wait_frozen_timeout:.1f}s; freeze request was reverted"
                     )
+                write_attempted = False
                 raise _CgroupFreezeUncertainError(
                     f"Timed out waiting for cgroup {freeze_file.parent} to reach frozen=1 "
                     "and failed to revert cgroup.freeze to 0; freeze state was recorded so "
@@ -2152,35 +2266,30 @@ def _write_cgroup_freeze_value(
                     cgroup_dev=cg_dev,
                     cgroup_ino=cg_ino,
                 )
-        # Close handles while keeping a BaseException rollback/recovery guard if value == "1".
-        try:
-            dir_fd_to_close, cg_dir_fd = cg_dir_fd, -1
-            with contextlib.suppress(OSError):
-                os.close(dir_fd_to_close)
-            freeze_fd_to_close, fd = fd, -1
-            with contextlib.suppress(OSError):
-                os.close(freeze_fd_to_close)
-        except BaseException as close_exc:
-            if value == "1":
-                if fd >= 0 and _try_revert_freeze():
-                    raise
-                raise _CgroupFreezeUncertainError(
-                    f"Interrupted while finalizing cgroup freeze handles for {freeze_file.parent}; "
-                    f"freeze state was recorded so you can recover with "
-                    f"'simbox turbo thaw {device_name}'",
-                    cgroup_dev=cg_dev,
-                    cgroup_ino=cg_ino,
-                    cause=close_exc,
-                ) from close_exc
-            raise
+
+        close_exc = _close_fd_slots(fd_slots)
+        if close_exc is not None:
+            raise close_exc
         return cg_dev, cg_ino
+    except IphoneBridgeError:
+        raise
+    except BaseException as exc:
+        if value == "1" and write_attempted:
+            if _try_revert_freeze():
+                if out_identity is not None:
+                    out_identity.clear()
+                raise
+            raise _CgroupFreezeUncertainError(
+                f"Interrupted during cgroup freeze for {freeze_file.parent} "
+                "and failed to revert cgroup.freeze to 0; freeze state was recorded so "
+                f"you can recover with 'simbox turbo thaw {device_name}'",
+                cgroup_dev=cg_dev,
+                cgroup_ino=cg_ino,
+                cause=exc,
+            ) from exc
+        raise
     finally:
-        if cg_dir_fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(cg_dir_fd)
-        if fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(fd)
+        _close_fd_slots(fd_slots)
 
 
 # Public aliases for clean sibling imports
@@ -2272,5 +2381,8 @@ open_dedicated_cgroup_freeze_fd = _open_dedicated_cgroup_freeze_fd
 read_cgroup_events_frozen = _read_cgroup_events_frozen
 wait_cgroup_frozen = _wait_cgroup_frozen
 find_dedicated_cgroup_freeze_file = _find_dedicated_cgroup_freeze_file
+close_fd_slots = _close_fd_slots
+close_tracked_handles = _close_tracked_handles
+pop_and_close_last_handle = _pop_and_close_last_handle
 verify_cgroup_frozen_membership = _verify_cgroup_frozen_membership
 write_cgroup_freeze_value = _write_cgroup_freeze_value

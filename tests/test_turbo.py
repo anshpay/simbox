@@ -4855,6 +4855,17 @@ def test_round74_completion_marker_refreeze_multi_pid_ki_and_scan_cmdline_eio(
     def _run_multi_pid_ki_case(fail_p2_refreeze: bool) -> None:
         paths2 = SimboxPaths(home=tmp_path / f"multi-pid-{fail_p2_refreeze}")
         paths2.native_freeze_dir.mkdir(parents=True, exist_ok=True)
+        proc2 = tmp_path / f"multi-pid-proc-{fail_p2_refreeze}"
+        my_uid2 = os.geteuid()
+        for p_num, p_st in ((32001, 111), (32002, 222)):
+            pdir2 = proc2 / str(p_num)
+            pdir2.mkdir(parents=True, exist_ok=True)
+            (pdir2 / "status").write_text(
+                f"Name:\tx86sim\nUid:\t{my_uid2}\t{my_uid2}\t{my_uid2}\t{my_uid2}\n"
+            )
+            (pdir2 / "stat").write_text(
+                f"{p_num} (x86sim) T " + " ".join(["0"] * 18) + f" {p_st} 0 0\n"
+            )
         rec = FrozenDeviceRecord(
             device="phone",
             method="sigstop",
@@ -4867,28 +4878,36 @@ def test_round74_completion_marker_refreeze_multi_pid_ki_and_scan_cmdline_eio(
             json.dumps(rec.to_dict()), encoding="utf-8"
         )
         sig_log: list[tuple[int, int]] = []
-        fd_to_pid: dict[int, int] = {}
+        fd_to_pid_st: dict[int, tuple[int, int]] = {}
 
-        def _open_p(pid: int, *_a: Any, **_kw: Any) -> int:
+        def _open_p(pid: int, _uid: int, st: int, *_a: Any, **_kw: Any) -> int:
             fd = os.open(os.devnull, os.O_RDONLY)
-            fd_to_pid[fd] = pid
+            fd_to_pid_st[fd] = (pid, st)
             return fd
 
         def _sig_hook(fd: int, sig: int, *_a: Any, **_kw: Any) -> None:
-            pid = fd_to_pid[fd]
+            pid, st = fd_to_pid_st[fd]
             sig_log.append((pid, int(sig)))
             if pid == 32002 and sig == signal_mod.SIGCONT:
+                (proc2 / str(pid) / "stat").write_text(
+                    f"{pid} (x86sim) S " + " ".join(["0"] * 18) + f" {st} 0 0\n"
+                )
                 # Interrupt arrives after SIGCONT was delivered to PID 2, before append.
                 raise KeyboardInterrupt("ctrl-c after pid 2 SIGCONT")
             if fail_p2_refreeze and pid == 32002 and sig == signal_mod.SIGSTOP:
                 raise PermissionError(errno_mod.EPERM, "cannot refreeze pid 2")
+            state_ch = "T" if sig == signal_mod.SIGSTOP else "S"
+            (proc2 / str(pid) / "stat").write_text(
+                f"{pid} (x86sim) {state_ch} " + " ".join(["0"] * 18) + f" {st} 0 0\n"
+            )
 
         client2 = NativeTurboClient(paths=paths2, list_devices_fn=lambda: [])
         with monkeypatch.context() as mp:
+            mp.setattr(os, "kill", lambda pid, sig: None)
             mp.setattr(turbo_pool, "_open_verified_pidfd", _open_p)
             mp.setattr(turbo_pool.signal, "pidfd_send_signal", _sig_hook, raising=False)
             with pytest.raises(KeyboardInterrupt, match="ctrl-c after pid 2 SIGCONT") as ki_info:
-                client2.thaw_device("phone")
+                client2.thaw_device("phone", proc_root=proc2)
 
         assert (32001, int(signal_mod.SIGSTOP)) in sig_log
         assert (32002, int(signal_mod.SIGSTOP)) in sig_log
@@ -5721,49 +5740,107 @@ def test_round77_ps_bound_helpers_post_probe_membership_and_continuous_recovery_
                 ]
                 assert not (paths.native_freeze_dir / "phone.json").exists()
 
-    # --- 3. Outside #1 (pool.py:1508-1511): Continuous recovery scope across handle close
-    # and post-cgroup-freeze provisional save ---
-    # 3a. SIGSTOP: KeyboardInterrupt during pidfd os.close() after provisional save triggers
-    # guarded _rollback_freeze() (resumes PIDs and removes phone.json).
-    close_paths = SimboxPaths(home=tmp_path / "ki-close")
-    close_sigs: list[tuple[int, int]] = []
-    close_fds: dict[int, int] = {}
-    target_fds: set[int] = set()
-    real_close = os.close
-    raised_close_ki = [False]
+    # --- 3. Outside #1 (pool.py:1508-1511) & R78 Nitpick #1: Continuous recovery scope
+    # across handle close (both before-close and after-close interruption) and post-cgroup save ---
+    import fcntl as fcntl_mod
 
-    def _open_close(pid: int, *_a: Any, **_kw: Any) -> int:
-        fd = os.open(os.devnull, os.O_RDONLY)
-        close_fds[fd] = pid
-        target_fds.add(fd)
-        return fd
+    for close_timing in ("before_close", "after_close"):
+        close_paths = SimboxPaths(home=tmp_path / f"ki-close-{close_timing}")
+        close_sigs: list[tuple[int, int]] = []
+        close_fds: dict[int, int] = {}
+        live_target_fds: set[int] = set()
+        initial_fds: list[int] = []
+        initial_close_counts: dict[int, int] = {}
+        rollback_opened = [False]
+        real_close = os.close
+        raised_close_ki = [False]
 
-    def _send_close(fd: int, sig: int, *_a: Any) -> None:
-        close_sigs.append((close_fds[fd], int(sig)))
+        def _open_close(
+            pid: int,
+            *_a: Any,
+            _cf: dict[int, int] = close_fds,
+            _live: set[int] = live_target_fds,
+            _init: list[int] = initial_fds,
+            _counts: dict[int, int] = initial_close_counts,
+            _rb: list[bool] = rollback_opened,
+            **_kw: Any,
+        ) -> int:
+            fd = os.open(os.devnull, os.O_RDONLY)
+            _cf[fd] = pid
+            _live.add(fd)
+            if len(_init) < 2:
+                _init.append(fd)
+                _counts[fd] = 0
+            else:
+                _rb[0] = True
+            return fd
 
-    def _ki_on_pidfd_close(fd: int) -> None:
-        if fd in target_fds and not raised_close_ki[0]:
-            raised_close_ki[0] = True
-            real_close(fd)
-            raise KeyboardInterrupt("interrupted during pidfd close")
-        real_close(fd)
+        def _send_close(
+            fd: int,
+            sig: int,
+            *_a: Any,
+            _cf: dict[int, int] = close_fds,
+            _cs: list[tuple[int, int]] = close_sigs,
+        ) -> None:
+            _cs.append((_cf[fd], int(sig)))
 
-    close_client = NativeTurboClient(paths=close_paths, list_devices_fn=lambda: [])
-    with monkeypatch.context() as mp:
-        mp.setattr(
-            turbo_pool,
-            "_discover_device_pids",
-            lambda *_a, **_kw: [(53001, 301), (53002, 302)],
-        )
-        mp.setattr(turbo_pool, "_open_verified_pidfd", _open_close)
-        mp.setattr(turbo_pool.signal, "pidfd_send_signal", _send_close, raising=False)
-        mp.setattr(close_client, "ps", lambda *_a, **_kw: {})
-        mp.setattr(turbo_pool.os, "close", _ki_on_pidfd_close)
-        with pytest.raises(KeyboardInterrupt, match="interrupted during pidfd close"):
-            close_client.freeze_device("phone", exclusive_cgroup=False)
-    assert (53001, int(signal_mod.SIGCONT)) in close_sigs
-    assert (53002, int(signal_mod.SIGCONT)) in close_sigs
-    assert not (close_paths.native_freeze_dir / "phone.json").exists()
+        def _ki_on_pidfd_close(
+            fd: int,
+            *,
+            _timing: str = close_timing,
+            _live: set[int] = live_target_fds,
+            _init: list[int] = initial_fds,
+            _counts: dict[int, int] = initial_close_counts,
+            _rb: list[bool] = rollback_opened,
+            _rc: Any = real_close,
+            _raised: list[bool] = raised_close_ki,
+        ) -> None:
+            if not _rb[0] and fd in _init and not _raised[0]:
+                _raised[0] = True
+                if _timing == "after_close":
+                    _counts[fd] += 1
+                    _live.discard(fd)
+                    _rc(fd)
+                raise KeyboardInterrupt("interrupted during pidfd close")
+            if not _rb[0] and fd in _init:
+                _counts[fd] += 1
+            _live.discard(fd)
+            _rc(fd)
+
+        close_client = NativeTurboClient(paths=close_paths, list_devices_fn=lambda: [])
+        orig_rb = close_client._rollback_freeze
+
+        def _spy_rb(
+            *a: Any, _orig: Any = orig_rb, _rb: list[bool] = rollback_opened, **kw: Any
+        ) -> None:
+            _rb[0] = True
+            _orig(*a, **kw)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                turbo_pool,
+                "_discover_device_pids",
+                lambda *_a, **_kw: [(53001, 301), (53002, 302)],
+            )
+            mp.setattr(turbo_pool, "_open_verified_pidfd", _open_close)
+            mp.setattr(turbo_pool.signal, "pidfd_send_signal", _send_close, raising=False)
+            mp.setattr(close_client, "ps", lambda *_a, **_kw: {})
+            mp.setattr(close_client, "_rollback_freeze", _spy_rb)
+            mp.setattr(turbo_pool.os, "close", _ki_on_pidfd_close)
+            with pytest.raises(KeyboardInterrupt, match="interrupted during pidfd close"):
+                close_client.freeze_device("phone", exclusive_cgroup=False)
+        assert (53001, int(signal_mod.SIGCONT)) in close_sigs
+        assert (53002, int(signal_mod.SIGCONT)) in close_sigs
+        assert not (close_paths.native_freeze_dir / "phone.json").exists()
+        # Both initial pidfds were closed once during cleanup (no leak, no double-close)
+        # and all rollback pidfds were also closed before exit.
+        assert len(initial_fds) == 2
+        assert live_target_fds == set()
+        assert all(count == 1 for count in initial_close_counts.values())
+        for fd in initial_fds:
+            with pytest.raises(OSError, match=r"\S") as fd_err:
+                fcntl_mod.fcntl(fd, fcntl_mod.F_GETFD)
+            assert fd_err.value.errno == errno_mod.EBADF
 
     # 3b. cgroup_v2: KeyboardInterrupt after _write_cgroup_freeze_value returns and before
     # provisional save completes reverts cgroup.freeze to "0" (or preserves recovery record
@@ -5826,3 +5903,409 @@ def test_round77_ps_bound_helpers_post_probe_membership_and_continuous_recovery_
         else:
             assert (cg_ki_leaf / "cgroup.freeze").read_text(encoding="utf-8").strip() == "0"
             assert not state_file.exists()
+
+
+def test_round78_fd_cleanup_cgroup_single_scope_and_refreeze_stopped_confirmation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR R78 PRRT_kwDOWLcHvc7ELbq1, PRRT_kwDOWLcHvc7ELbq7, PRRT_kwDOWLcHvc7ELbrC, & Additional #1:
+    1. _write_cgroup_freeze_value keeps write, wait, and handle cleanup in one recovery scope,
+       populates out_identity before writing, closes both descriptors once even when the first
+       close is interrupted (before or after syscall), and either reverts or raises
+       CgroupFreezeUncertainError with (cg_dev, cg_ino).
+    2. Failed-signal pidfd cleanup branches in freeze_device close every descriptor once even
+       if interrupted before close, without leaking any retained handles.
+    3. _refreeze_resumed_pids_best_effort confirms stopped state (T/t) or confirmed exit
+       within a bounded wait before returning True; a PID that stays running (S) retains the
+       thaw intent and reports thaw_left_running=True across both partial-resume and unlink
+       rollback paths."""
+    import errno as errno_mod
+    import fcntl as fcntl_mod
+    import signal as signal_mod
+
+    import simbox.turbo.freeze as turbo_freeze
+    import simbox.turbo.pool as turbo_pool
+    from simbox.turbo.freeze import (
+        CgroupFreezeUncertainError,
+        FrozenDeviceRecord,
+        thaw_intent_paths,
+        write_cgroup_freeze_value,
+    )
+
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    my_uid = os.geteuid()
+    monkeypatch.setattr(os, "getpid", lambda: 99991)
+    monkeypatch.setattr(os, "getppid", lambda: 99990)
+
+    def _mk_proc(root: Path, pid: int, *, start: int, state: str = "T") -> Path:
+        pdir = root / str(pid)
+        pdir.mkdir(parents=True, exist_ok=True)
+        (pdir / "status").write_text(
+            f"Name:\tx86sim\nUid:\t{my_uid}\t{my_uid}\t{my_uid}\t{my_uid}\n"
+        )
+        (pdir / "stat").write_text(
+            f"{pid} (x86sim) {state} " + " ".join(["0"] * 18) + f" {start} 0 0\n"
+        )
+        (pdir / "cmdline").write_bytes(b"/usr/bin/x86sim\x00--device\x00device-a64-phone\x00")
+        (pdir / "environ").write_bytes(f"SIMULATOR_UDID={udid_a}\x00".encode())
+        return pdir
+
+    # --- 1a. PRRT_kwDOWLcHvc7ELbq1: Cgroup descriptor close interrupted before & after syscall ---
+    for close_timing in ("before_close", "after_close"):
+        cg_dir = tmp_path / f"cg-close-{close_timing}"
+        cg_root = cg_dir / "cgroup"
+        cg_leaf = cg_root / "simbox" / "x86sim-phone"
+        cg_leaf.mkdir(parents=True)
+        (cg_leaf / "cgroup.procs").write_text("60001\n", encoding="utf-8")
+        (cg_leaf / "cgroup.freeze").write_text("0\n", encoding="utf-8")
+        (cg_leaf / "cgroup.events").write_text("populated 1\nfrozen 1\n", encoding="utf-8")
+
+        real_open_handles = turbo_freeze._open_dedicated_cgroup_handles
+        real_close = os.close
+        opened_cg_fds: list[int] = []
+        closed_cg_fds: list[int] = []
+        interrupted_once = [False]
+
+        def _spy_open_handles(
+            *a: Any,
+            _orig: Any = real_open_handles,
+            _opened: list[int] = opened_cg_fds,
+            **kw: Any,
+        ) -> tuple[int, int, int, int]:
+            ffd, dfd, dev, ino = _orig(*a, **kw)
+            _opened.extend([dfd, ffd])
+            return ffd, dfd, dev, ino
+
+        def _ki_close_cg(
+            fd: int,
+            *,
+            _timing: str = close_timing,
+            _opened: list[int] = opened_cg_fds,
+            _closed: list[int] = closed_cg_fds,
+            _rc: Any = real_close,
+            _done: list[bool] = interrupted_once,
+        ) -> None:
+            if fd in _opened and not _done[0]:
+                _done[0] = True
+                if _timing == "after_close":
+                    _closed.append(fd)
+                    _rc(fd)
+                raise KeyboardInterrupt("interrupted closing cgroup descriptor")
+            if fd in _opened:
+                _closed.append(fd)
+            _rc(fd)
+
+        out_id: list[tuple[int, int]] = []
+        with monkeypatch.context() as mp:
+            mp.setattr(turbo_freeze, "_open_dedicated_cgroup_handles", _spy_open_handles)
+            mp.setattr(os, "close", _ki_close_cg)
+            with pytest.raises(CgroupFreezeUncertainError) as unc_info:
+                write_cgroup_freeze_value(
+                    cg_leaf / "cgroup.freeze",
+                    "1",
+                    device_name="phone",
+                    cgroup_root=cg_root,
+                    allowed_pids=frozenset({60001}),
+                    wait_frozen_timeout=0.5,
+                    out_identity=out_id,
+                )
+        assert isinstance(unc_info.value.cause, KeyboardInterrupt)
+        assert out_id == [(unc_info.value.cgroup_dev, unc_info.value.cgroup_ino)]
+        assert len(closed_cg_fds) == 2
+        assert sorted(closed_cg_fds) == sorted(opened_cg_fds)
+        for fd in opened_cg_fds:
+            with pytest.raises(OSError, match=r"\S") as fd_err:
+                fcntl_mod.fcntl(fd, fcntl_mod.F_GETFD)
+            assert fd_err.value.errno == errno_mod.EBADF
+
+    # --- 1b. Additional #1: Single recovery scope across os.write(b"1\n") -> wait -> close ---
+    for revert_ok in (True, False):
+        cg_w_dir = tmp_path / f"cg-write-ki-{revert_ok}"
+        cg_w_root = cg_w_dir / "cgroup"
+        cg_w_leaf = cg_w_root / "simbox" / "x86sim-phone"
+        cg_w_leaf.mkdir(parents=True)
+        (cg_w_leaf / "cgroup.procs").write_text("60002\n", encoding="utf-8")
+        (cg_w_leaf / "cgroup.freeze").write_text("0\n", encoding="utf-8")
+        (cg_w_leaf / "cgroup.events").write_text("populated 1\nfrozen 1\n", encoding="utf-8")
+
+        real_os_write = os.write
+        write_seen = [0]
+
+        def _write_ki_after_one(
+            fd: int,
+            data: bytes,
+            *,
+            _rev_ok: bool = revert_ok,
+            _rw: Any = real_os_write,
+            _seen: list[int] = write_seen,
+        ) -> int:
+            if data == b"1\n":
+                _seen[0] += 1
+                _rw(fd, data)
+                raise KeyboardInterrupt("ctrl-c immediately after freeze write")
+            if data == b"0\n" and not _rev_ok:
+                raise OSError(errno_mod.EIO, "revert write failed")
+            return int(_rw(fd, data))
+
+        out_id_w: list[tuple[int, int]] = []
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "write", _write_ki_after_one)
+            if revert_ok:
+                with pytest.raises(KeyboardInterrupt, match="after freeze write"):
+                    write_cgroup_freeze_value(
+                        cg_w_leaf / "cgroup.freeze",
+                        "1",
+                        device_name="phone",
+                        cgroup_root=cg_w_root,
+                        allowed_pids=frozenset({60002}),
+                        wait_frozen_timeout=0.5,
+                        out_identity=out_id_w,
+                    )
+                assert (cg_w_leaf / "cgroup.freeze").read_text(encoding="utf-8").strip() == "0"
+                assert out_id_w == []
+            else:
+                with pytest.raises(CgroupFreezeUncertainError) as unc_w:
+                    write_cgroup_freeze_value(
+                        cg_w_leaf / "cgroup.freeze",
+                        "1",
+                        device_name="phone",
+                        cgroup_root=cg_w_root,
+                        allowed_pids=frozenset({60002}),
+                        wait_frozen_timeout=0.5,
+                        out_identity=out_id_w,
+                    )
+                assert isinstance(unc_w.value.cause, KeyboardInterrupt)
+                assert (cg_w_leaf / "cgroup.freeze").read_text(encoding="utf-8").strip() == "1"
+                assert out_id_w == [(unc_w.value.cgroup_dev, unc_w.value.cgroup_ino)]
+
+    # --- 2. PRRT_kwDOWLcHvc7ELbrC: Failed-signal cleanup interrupted before close closes all ---
+    fs_paths = SimboxPaths(home=tmp_path / "failed-sig-ki-close")
+    fs_opened: list[int] = []
+    fs_closed: list[int] = []
+    fs_fds: dict[int, int] = {}
+    fs_sigs: list[tuple[int, int]] = []
+    fs_raised = [False]
+    real_close_fs = os.close
+
+    def _fs_open(pid: int, *_a: Any, **_kw: Any) -> int:
+        fd = os.open(os.devnull, os.O_RDONLY)
+        fs_fds[fd] = pid
+        fs_opened.append(fd)
+        return fd
+
+    def _fs_send(fd: int, sig: int, *_a: Any) -> None:
+        pid = fs_fds[fd]
+        fs_sigs.append((pid, int(sig)))
+        if pid == 61002 and sig == signal_mod.SIGSTOP:
+            raise ProcessLookupError(errno_mod.ESRCH, "second pid exited")
+
+    def _fs_close(fd: int) -> None:
+        if fd in fs_fds and fs_fds[fd] == 61002 and not fs_raised[0]:
+            fs_raised[0] = True
+            raise KeyboardInterrupt("interrupted before closing failed-signal pidfd")
+        if fd in fs_opened:
+            fs_closed.append(fd)
+        real_close_fs(fd)
+
+    fs_client = NativeTurboClient(paths=fs_paths, list_devices_fn=lambda: [])
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            turbo_pool,
+            "_discover_device_pids",
+            lambda *_a, **_kw: [(61001, 601), (61002, 602)],
+        )
+        mp.setattr(turbo_pool, "_open_verified_pidfd", _fs_open)
+        mp.setattr(turbo_pool.signal, "pidfd_send_signal", _fs_send, raising=False)
+        mp.setattr(fs_client, "ps", lambda *_a, **_kw: {})
+        mp.setattr(os, "close", _fs_close)
+        with pytest.raises(KeyboardInterrupt, match="closing failed-signal pidfd"):
+            fs_client.freeze_device("phone", exclusive_cgroup=False)
+    assert (61001, int(signal_mod.SIGCONT)) in fs_sigs
+    assert len(fs_closed) == len(fs_opened) == 2
+    assert sorted(fs_closed) == sorted(fs_opened)
+    for fd in fs_opened:
+        with pytest.raises(OSError, match=r"\S") as fd_err:
+            fcntl_mod.fcntl(fd, fcntl_mod.F_GETFD)
+        assert fd_err.value.errno == errno_mod.EBADF
+
+    # --- 3. PRRT_kwDOWLcHvc7ELbq7: Thaw rollback confirms stopped state before retiring intent ---
+    # 3a. Partial-resume rollback: SIGSTOP delivered to PID 1, but PID 1 stays running ('S') vs
+    # transitions to stopped ('T').
+    for enters_stopped in (False, True):
+        pr_dir = tmp_path / f"refreeze-partial-{enters_stopped}"
+        pr_paths = SimboxPaths(home=pr_dir / "home")
+        pr_paths.native_freeze_dir.mkdir(parents=True, exist_ok=True)
+        pr_proc = pr_dir / "proc"
+        _mk_proc(pr_proc, 62001, start=701, state="T")
+        _mk_proc(pr_proc, 62002, start=702, state="T")
+        rec_pr = FrozenDeviceRecord(
+            device="phone",
+            method="sigstop",
+            frozen_at="2026-12-15T00:00:00+00:00",
+            cgroup_freeze_file=None,
+            pids=((62001, 701), (62002, 702)),
+            device_uuid=udid_a,
+        )
+        (pr_paths.native_freeze_dir / "phone.json").write_text(
+            json.dumps(rec_pr.to_dict()), encoding="utf-8"
+        )
+        pr_fds: dict[int, tuple[int, int]] = {}
+
+        def _pr_open(
+            pid: int,
+            _uid: int,
+            st: int,
+            *_a: Any,
+            _m: dict[int, tuple[int, int]] = pr_fds,
+            **_kw: Any,
+        ) -> int:
+            fd = os.open(os.devnull, os.O_RDONLY)
+            _m[fd] = (pid, st)
+            return fd
+
+        def _pr_send(
+            fd: int,
+            sig: int,
+            *_a: Any,
+            _m: dict[int, tuple[int, int]] = pr_fds,
+            _proc: Path = pr_proc,
+            _stops: bool = enters_stopped,
+        ) -> None:
+            pid, st = _m[fd]
+            if pid == 62002 and sig == signal_mod.SIGCONT:
+                raise PermissionError(errno_mod.EPERM, "pid 2 resume denied")
+            if sig == signal_mod.SIGCONT:
+                (_proc / str(pid) / "stat").write_text(
+                    f"{pid} (x86sim) S " + " ".join(["0"] * 18) + f" {st} 0 0\n"
+                )
+            elif sig == signal_mod.SIGSTOP and _stops:
+                (_proc / str(pid) / "stat").write_text(
+                    f"{pid} (x86sim) T " + " ".join(["0"] * 18) + f" {st} 0 0\n"
+                )
+
+        real_refreeze = turbo_pool._refreeze_resumed_pids_best_effort
+        pr_client = NativeTurboClient(paths=pr_paths, list_devices_fn=lambda: [])
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "kill", lambda pid, sig: None)
+            mp.setattr(turbo_pool, "_open_verified_pidfd", _pr_open)
+            mp.setattr(turbo_pool.signal, "pidfd_send_signal", _pr_send, raising=False)
+            mp.setattr(
+                turbo_pool,
+                "_refreeze_resumed_pids_best_effort",
+                lambda *a, _rr=real_refreeze, **kw: _rr(*a, wait_stopped_timeout=0.04, **kw),
+            )
+            with pytest.raises(IphoneBridgeError) as thaw_err:
+                pr_client.thaw_device("phone", proc_root=pr_proc)
+        intents_pr = [
+            p for p in thaw_intent_paths(pr_paths.native_freeze_dir, "phone") if p.exists()
+        ]
+        if enters_stopped:
+            assert pr_client.last_thaw_left_running is False
+            assert getattr(thaw_err.value, "thaw_left_running", None) is False
+            assert not intents_pr
+        else:
+            assert pr_client.last_thaw_left_running is True
+            assert getattr(thaw_err.value, "thaw_left_running", None) is True
+            assert intents_pr
+
+    # 3b. Unlink/invalidation rollback: PID stays running ('S') vs stops ('T') vs exits (ESRCH).
+    for unlink_mode in ("still_running", "stopped", "exited"):
+        ul_dir = tmp_path / f"refreeze-unlink-{unlink_mode}"
+        ul_paths = SimboxPaths(home=ul_dir / "home")
+        ul_paths.native_freeze_dir.mkdir(parents=True, exist_ok=True)
+        ul_proc = ul_dir / "proc"
+        _mk_proc(ul_proc, 63001, start=801, state="T")
+        rec_ul = FrozenDeviceRecord(
+            device="phone",
+            method="sigstop",
+            frozen_at="2026-12-15T00:00:00+00:00",
+            cgroup_freeze_file=None,
+            pids=((63001, 801),),
+            device_uuid=udid_a,
+        )
+        ul_state = ul_paths.native_freeze_dir / "phone.json"
+        ul_state.write_text(json.dumps(rec_ul.to_dict()), encoding="utf-8")
+        ul_fds: dict[int, tuple[int, int]] = {}
+        ul_exited = [False]
+
+        def _ul_open(
+            pid: int,
+            _uid: int,
+            st: int,
+            *_a: Any,
+            _m: dict[int, tuple[int, int]] = ul_fds,
+            **_kw: Any,
+        ) -> int:
+            fd = os.open(os.devnull, os.O_RDONLY)
+            _m[fd] = (pid, st)
+            return fd
+
+        def _ul_send(
+            fd: int,
+            sig: int,
+            *_a: Any,
+            _m: dict[int, tuple[int, int]] = ul_fds,
+            _proc: Path = ul_proc,
+            _mode: str = unlink_mode,
+            _ex: list[bool] = ul_exited,
+        ) -> None:
+            pid, st = _m[fd]
+            if sig == signal_mod.SIGCONT:
+                (_proc / str(pid) / "stat").write_text(
+                    f"{pid} (x86sim) S " + " ".join(["0"] * 18) + f" {st} 0 0\n"
+                )
+            elif sig == signal_mod.SIGSTOP:
+                if _mode == "stopped":
+                    (_proc / str(pid) / "stat").write_text(
+                        f"{pid} (x86sim) T " + " ".join(["0"] * 18) + f" {st} 0 0\n"
+                    )
+                elif _mode == "exited":
+                    (_proc / str(pid) / "stat").unlink()
+                    _ex[0] = True
+
+        def _ul_kill(pid: int, sig: int, *, _ex: list[bool] = ul_exited) -> None:
+            assert sig == 0
+            if pid == 63001 and _ex[0]:
+                raise ProcessLookupError(errno_mod.ESRCH, "exited")
+
+        orig_unlink = Path.unlink
+
+        def _deny_ul_state(
+            self_p: Path, *a: Any, _st: Path = ul_state, _orig: Any = orig_unlink, **kw: Any
+        ) -> None:
+            if self_p == _st:
+                raise PermissionError(errno_mod.EACCES, "cannot unlink state")
+            _orig(self_p, *a, **kw)
+
+        real_refreeze_ul = turbo_pool._refreeze_resumed_pids_best_effort
+        ul_client = NativeTurboClient(paths=ul_paths, list_devices_fn=lambda: [])
+        with monkeypatch.context() as mp:
+            mp.setattr(os, "kill", _ul_kill)
+            mp.setattr(turbo_pool, "_open_verified_pidfd", _ul_open)
+            mp.setattr(turbo_pool.signal, "pidfd_send_signal", _ul_send, raising=False)
+            mp.setattr(Path, "unlink", _deny_ul_state)
+            mp.setattr(
+                turbo_pool,
+                "_finalize_in_place_invalidation",
+                lambda *_a, **_kw: ("intact", PermissionError(errno_mod.EACCES, "read-only")),
+            )
+            mp.setattr(
+                turbo_pool,
+                "_refreeze_resumed_pids_best_effort",
+                lambda *a, _rr=real_refreeze_ul, **kw: _rr(*a, wait_stopped_timeout=0.04, **kw),
+            )
+            with pytest.raises(IphoneBridgeError) as ul_err:
+                ul_client.thaw_device("phone", proc_root=ul_proc)
+        intents_ul = [
+            p for p in thaw_intent_paths(ul_paths.native_freeze_dir, "phone") if p.exists()
+        ]
+        if unlink_mode == "still_running":
+            assert ul_client.last_thaw_left_running is True
+            assert getattr(ul_err.value, "thaw_left_running", None) is True
+            assert "may still be running" in str(ul_err.value)
+            assert intents_ul
+        else:
+            assert ul_client.last_thaw_left_running is False
+            assert getattr(ul_err.value, "thaw_left_running", None) is False
+            assert "device was re-frozen" in str(ul_err.value)
+            assert not intents_ul
