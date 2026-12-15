@@ -3604,3 +3604,116 @@ def test_round73_start_device_path_only_checks_discovered_uuid_and_single_claim_
     assert res_first.reached_home is True
     assert res_first.device_uuid is None
     assert res_first.device_path == str(folder_first)
+
+
+def test_round74_sibling_claim_kept_when_other_folder_marker_invalid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR R74 PRRT_kwDOWLcHvc7EJ39X: competing-claim checks still read regular bounded sim.env
+    files when another folder marker (e.g. 'data' as a regular file) is invalid, while strict
+    identity and path validation continue rejecting the malformed folder."""
+    from simbox.native import (
+        collect_x86sim_device_path_uuid_claims,
+        resolve_x86sim_device_uuid,
+        validate_x86sim_device_path,
+        x86sim_device_claims_uuid,
+    )
+
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    udid_c = "33333333-aaaa-4bbb-8ccc-333333333333"
+
+    exe = tmp_path / "x86sim"
+    exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    exe.chmod(0o755)
+
+    folder_a = tmp_path / "device-a64-phone"
+    (folder_a / "data").mkdir(parents=True)
+    (folder_a / "sim.env").write_text(f"SIMULATOR_UDID={udid_a}\n", encoding="utf-8")
+
+    # Sibling with invalid 'data' marker (regular file instead of dir) + readable sim.env.
+    folder_sib_a = tmp_path / "device-a64-badmarker-a"
+    folder_sib_a.mkdir()
+    (folder_sib_a / "data").write_text("not-a-directory\n", encoding="utf-8")
+    (folder_sib_a / "sim.env").write_text(f"SIMULATOR_UDID={udid_a}\n", encoding="utf-8")
+
+    folder_sib_c = tmp_path / "device-a64-badmarker-c"
+    folder_sib_c.mkdir()
+    (folder_sib_c / "data").write_text("not-a-directory\n", encoding="utf-8")
+    (folder_sib_c / "sim.env").write_text(f"SIMULATOR_UDID={udid_c}\n", encoding="utf-8")
+
+    dev_a = X86SimDevice(
+        name="phone",
+        id="device-a64-phone",
+        model="iPhone 18 Pro",
+        os_version="iOS 27.2",
+        state="Running",
+        installed=True,
+        home=True,
+        responsive=True,
+        hung=False,
+        memory_mb=128.0,
+        gpu_memory_mb=0.0,
+        cpu_pct=0.0,
+        processes=1,
+        uptime_ms=10,
+        path=str(folder_a),
+    )
+    sib_a = X86SimDevice(
+        name="other",
+        id="device-a64-badmarker-a",
+        model="iPhone 18 Pro",
+        os_version="iOS 27.2",
+        state="Stopped",
+        installed=True,
+        home=False,
+        responsive=None,
+        hung=False,
+        memory_mb=0.0,
+        gpu_memory_mb=0.0,
+        cpu_pct=0.0,
+        processes=0,
+        uptime_ms=0,
+        path=str(folder_sib_a),
+    )
+    sib_c = X86SimDevice(
+        name="other2",
+        id="device-a64-badmarker-c",
+        model="iPhone 18 Pro",
+        os_version="iOS 27.2",
+        state="Stopped",
+        installed=True,
+        home=False,
+        responsive=None,
+        hung=False,
+        memory_mb=0.0,
+        gpu_memory_mb=0.0,
+        cpu_pct=0.0,
+        processes=0,
+        uptime_ms=0,
+        path=str(folder_sib_c),
+    )
+
+    # Strict validation rejects the malformed folder, but competing-claim check still sees A.
+    assert validate_x86sim_device_path(folder_sib_a) is None
+    assert resolve_x86sim_device_uuid(sib_a) is None
+    assert collect_x86sim_device_path_uuid_claims(folder_sib_a) == frozenset({udid_a})
+    assert x86sim_device_claims_uuid(sib_a, udid_a) is True
+    assert x86sim_device_claims_uuid(sib_c, udid_a) is False
+
+    client = NativeSimulatorClient(binary_path=exe, paths=SimboxPaths(home=tmp_path / "home"))
+    monkeypatch.setattr(
+        client, "_run", lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "ok\n", "")
+    )
+    monkeypatch.setattr(client, "list_devices", lambda **_kw: [dev_a, sib_a])
+    res_block = client.start_device(
+        "phone", device_path=folder_a, expected_uuid=udid_a, wait_home=True, home_timeout=0.02
+    )
+    assert res_block.reached_home is False
+    assert res_block.device_uuid is None
+
+    monkeypatch.setattr(client, "list_devices", lambda **_kw: [dev_a, sib_c])
+    res_allow = client.start_device(
+        "phone", device_path=folder_a, expected_uuid=udid_a, wait_home=True, home_timeout=0.02
+    )
+    assert res_allow.reached_home is True
+    assert res_allow.device_uuid == udid_a

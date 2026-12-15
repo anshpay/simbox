@@ -1544,13 +1544,52 @@ def _discover_device_pids(
     # 2. Scan proc_root for x86sim/darling/simhost executables strictly matching device-a64-<name>.
     try:
         entries = list(root.iterdir())
-    except OSError:
+    except OSError as exc:
+        if expected_uuid is not None:
+            raise _FreezeIdentityMismatchError(
+                f"Refusing UUID-bound freeze for {device_name!r}: procfs directory "
+                f"{root} could not be scanned ({exc})."
+            ) from exc
         entries = []
     for entry in entries:
         scanned_pid = _parse_bounded_ascii_int(entry.name, min_val=2, max_val=_MAX_LINUX_PID)
         if scanned_pid is None or scanned_pid in excluded or scanned_pid in found:
             continue
-        args = _read_proc_cmdline_args(scanned_pid, proc_root=root)
+        try:
+            args = _read_proc_cmdline_args(
+                scanned_pid,
+                proc_root=root,
+                raise_on_io_error=expected_uuid is not None,
+            )
+        except OSError as exc:
+            # Rule out confirmed exits or independently verified foreign-UID processes before
+            # failing a pinned freeze on an unreadable cmdline.
+            try:
+                probe_info = _read_proc_uid_and_starttime(
+                    scanned_pid, proc_root=root, raise_on_io_error=True
+                )
+            except OSError:
+                try:
+                    entry_st = os.lstat(root / str(scanned_pid))
+                except OSError as st_exc:
+                    if st_exc.errno in {errno.ENOENT, errno.ESRCH}:
+                        continue
+                    raise _FreezeIdentityMismatchError(
+                        f"Refusing UUID-bound freeze for {device_name!r}: PID {scanned_pid} "
+                        f"cmdline could not be inspected ({exc})."
+                    ) from exc
+                if entry_st.st_uid != my_uid:
+                    continue
+                raise _FreezeIdentityMismatchError(
+                    f"Refusing UUID-bound freeze for {device_name!r}: PID {scanned_pid} "
+                    f"cmdline could not be inspected ({exc})."
+                ) from exc
+            if probe_info is None or probe_info[0] != my_uid:
+                continue
+            raise _FreezeIdentityMismatchError(
+                f"Refusing UUID-bound freeze for {device_name!r}: PID {scanned_pid} "
+                f"cmdline could not be inspected ({exc})."
+            ) from exc
         if not _pid_belongs_to_x86sim_device(
             args, device_name, exe_target=_read_exe(scanned_pid), from_device_ps=False
         ):

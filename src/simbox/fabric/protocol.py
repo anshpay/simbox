@@ -1670,12 +1670,27 @@ def reconcile_boot_cleanup(
         return (False, False, True, False, None)
     verified_uuid = next(iter(found_uuids)) if len(found_uuids) == 1 else None
 
+    if boot_exc is not None:
+        exc_rec = getattr(boot_exc, "boot_transition", None)
+        if isinstance(exc_rec, Mapping):
+            if _is_rollback_unauthorized(exc_rec):
+                return (False, False, False, False, None)
+            if _forbids_stop_rollback(exc_rec):
+                return (False, False, False, False, None)
+            if exc_rec is not transition_rec and exc_rec.get("cleanup_succeeded") is True:
+                return (False, False, False, False, None)
+
     if boot_res is not None and isinstance(boot_res.data, Mapping):
         if _is_rollback_unauthorized(boot_res.data):
             return (False, False, False, False, None)
         if not boot_res.ok and _forbids_stop_rollback(boot_res.data):
             return (False, False, False, False, None)
-        if boot_res.data.get("cleanup_succeeded") is True:
+        res_nested = boot_res.data.get("boot_transition")
+        if boot_res.data.get("cleanup_succeeded") is True or (
+            isinstance(res_nested, Mapping)
+            and res_nested is not transition_rec
+            and res_nested.get("cleanup_succeeded") is True
+        ):
             return (False, False, False, False, None)
         if boot_res.data.get("did_transition") is False:
             res_prior = boot_res.data.get("prior_state")

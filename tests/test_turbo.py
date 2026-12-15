@@ -4675,3 +4675,218 @@ def test_round73_turbo_pinned_freeze_eio_sibling_claims_depth_and_thaw_isolation
         client3.thaw_device("phone", expected_uuid="not-a-uuid")
     assert getattr(bad_exc.value, "thaw_left_running", None) is False
     assert client3.last_thaw_left_running is True
+
+
+def test_round74_completion_marker_refreeze_multi_pid_ki_and_scan_cmdline_eio(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR R74 PRRT_kwDOWLcHvc7EJ39d, PRRT_kwDOWLcHvc7EJ39m, Outside #1:
+    1. Re-freezing over a stale thawed tombstone or trusted repaired-empty marker durably
+       removes the marker before freezing (refusing before stop if removal fails, and
+       allowing clean rollback resume if the new record write fails).
+    2. KeyboardInterrupt during a multi-PID sigstop thaw after a later PID's SIGCONT may
+       have been delivered includes that PID in rollback and keeps thaw intent unless every
+       such PID is confirmed stopped.
+    3. Scan-only pinned discovery fails closed when /proc/<pid>/cmdline returns EIO for a
+       live own-UID candidate or proc_root.iterdir() fails, while skipping confirmed exits,
+       verified foreign UIDs, and preserving unpinned best-effort behavior."""
+    import errno as errno_mod
+    import signal as signal_mod
+
+    import simbox.turbo.freeze as turbo_freeze
+    import simbox.turbo.pool as turbo_pool
+    from simbox.turbo.freeze import (
+        FreezeIdentityMismatchError,
+        FrozenDeviceRecord,
+        _discover_device_pids,
+        thaw_intent_paths,
+    )
+
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+
+    # 1. PRRT_kwDOWLcHvc7EJ39d: Stale completion markers (tombstone & trusted repaired-empty).
+    def _run_stale_marker_case(marker_kind: str) -> None:
+        paths = SimboxPaths(home=tmp_path / f"stale-{marker_kind}")
+        paths.native_freeze_dir.mkdir(parents=True, exist_ok=True)
+        state_file = paths.native_freeze_dir / "phone.json"
+
+        if marker_kind == "tombstone":
+            state_file.write_text(
+                json.dumps(
+                    {
+                        "device": "phone",
+                        "thawed": True,
+                        "thawed_at": "2026-12-15T00:00:00+00:00",
+                    }
+                ),
+                encoding="utf-8",
+            )
+        else:
+            state_file.write_bytes(b"")
+            st = state_file.stat()
+            turbo_pool._write_thaw_repair_marker(
+                paths.native_freeze_dir,
+                clean_dev="phone",
+                state_file=state_file,
+                state_dev=st.st_dev,
+                state_ino=st.st_ino,
+            )
+
+        signals: list[tuple[int, int]] = []
+        fd_map: dict[int, int] = {}
+
+        def _open_pidfd(pid: int, *_a: Any, **_kw: Any) -> int:
+            fd = os.open(os.devnull, os.O_RDONLY)
+            fd_map[fd] = pid
+            return fd
+
+        def _send_sig(fd: int, sig: int, *_a: Any, **_kw: Any) -> None:
+            signals.append((fd_map[fd], int(sig)))
+
+        client = NativeTurboClient(paths=paths, list_devices_fn=lambda: [])
+        monkeypatch.setattr(turbo_pool, "_discover_device_pids", lambda *_a, **_kw: [(31001, 555)])
+        monkeypatch.setattr(turbo_pool, "_open_verified_pidfd", _open_pidfd)
+        monkeypatch.setattr(turbo_pool.signal, "pidfd_send_signal", _send_sig, raising=False)
+        monkeypatch.setattr(client, "ps", lambda *_a, **_kw: {"processes": []})
+
+        # 1a. If stale completion marker cannot be unlinked, freeze fails BEFORE any SIGSTOP.
+        orig_unlink = Path.unlink
+
+        def _deny_unlink(self: Path, *a: Any, **kw: Any) -> None:
+            if self == state_file:
+                raise PermissionError(errno_mod.EACCES, "cannot unlink marker")
+            orig_unlink(self, *a, **kw)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(Path, "unlink", _deny_unlink)
+            with pytest.raises(IphoneBridgeError, match="could not be durably removed"):
+                client.freeze_device("phone", exclusive_cgroup=False)
+        assert signals == []
+
+        # 1b. When marker IS durably removed and atomic_write_json fails before replacement,
+        #     rollback resumes the device (SIGCONT) instead of leaving it stranded frozen.
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                turbo_pool,
+                "atomic_write_json",
+                lambda *_a, **_kw: (_ for _ in ()).throw(OSError(errno_mod.ENOSPC, "disk full")),
+            )
+            with pytest.raises(IphoneBridgeError, match="Failed to save freeze metadata"):
+                client.freeze_device("phone", exclusive_cgroup=False)
+        assert signals == [(31001, int(signal_mod.SIGSTOP)), (31001, int(signal_mod.SIGCONT))]
+        assert not state_file.exists()
+
+    for kind in ("tombstone", "repair"):
+        _run_stale_marker_case(kind)
+
+    # 2. PRRT_kwDOWLcHvc7EJ39m: Multi-PID sigstop thaw interrupted right after PID 2's SIGCONT.
+    def _run_multi_pid_ki_case(fail_p2_refreeze: bool) -> None:
+        paths2 = SimboxPaths(home=tmp_path / f"multi-pid-{fail_p2_refreeze}")
+        paths2.native_freeze_dir.mkdir(parents=True, exist_ok=True)
+        rec = FrozenDeviceRecord(
+            device="phone",
+            method="sigstop",
+            frozen_at="2026-01-01T00:00:00+00:00",
+            cgroup_freeze_file=None,
+            pids=((32001, 111), (32002, 222)),
+            device_uuid=udid_a,
+        )
+        (paths2.native_freeze_dir / "phone.json").write_text(
+            json.dumps(rec.to_dict()), encoding="utf-8"
+        )
+        sig_log: list[tuple[int, int]] = []
+        fd_to_pid: dict[int, int] = {}
+
+        def _open_p(pid: int, *_a: Any, **_kw: Any) -> int:
+            fd = os.open(os.devnull, os.O_RDONLY)
+            fd_to_pid[fd] = pid
+            return fd
+
+        def _sig_hook(fd: int, sig: int, *_a: Any, **_kw: Any) -> None:
+            pid = fd_to_pid[fd]
+            sig_log.append((pid, int(sig)))
+            if pid == 32002 and sig == signal_mod.SIGCONT:
+                # Interrupt arrives after SIGCONT was delivered to PID 2, before append.
+                raise KeyboardInterrupt("ctrl-c after pid 2 SIGCONT")
+            if fail_p2_refreeze and pid == 32002 and sig == signal_mod.SIGSTOP:
+                raise PermissionError(errno_mod.EPERM, "cannot refreeze pid 2")
+
+        client2 = NativeTurboClient(paths=paths2, list_devices_fn=lambda: [])
+        with monkeypatch.context() as mp:
+            mp.setattr(turbo_pool, "_open_verified_pidfd", _open_p)
+            mp.setattr(turbo_pool.signal, "pidfd_send_signal", _sig_hook, raising=False)
+            with pytest.raises(KeyboardInterrupt, match="ctrl-c after pid 2 SIGCONT") as ki_info:
+                client2.thaw_device("phone")
+
+        assert (32001, int(signal_mod.SIGSTOP)) in sig_log
+        assert (32002, int(signal_mod.SIGSTOP)) in sig_log
+        intents_left = [
+            p for p in thaw_intent_paths(paths2.native_freeze_dir, "phone") if p.exists()
+        ]
+        if fail_p2_refreeze:
+            assert getattr(ki_info.value, "thaw_left_running", None) is True
+            assert intents_left
+        else:
+            assert getattr(ki_info.value, "thaw_left_running", None) is False
+            assert not intents_left
+
+    for fail_refreeze in (False, True):
+        _run_multi_pid_ki_case(fail_refreeze)
+
+    # 3. Outside #1: Scan-only pinned discovery fails closed on cmdline EIO and procfs iterdir EIO.
+    fake_proc = tmp_path / "proc-scan"
+    my_uid = os.geteuid()
+
+    def _mk_proc(pid: int, *, uid: int = my_uid, start: int = 1000) -> Path:
+        pdir = fake_proc / str(pid)
+        pdir.mkdir(parents=True, exist_ok=True)
+        (pdir / "status").write_text(f"Name:\tx86sim\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
+        (pdir / "stat").write_text(f"{pid} (x86sim) S " + " ".join(["0"] * 18) + f" {start} 0 0\n")
+        (pdir / "cmdline").write_bytes(b"/usr/bin/x86sim\x00--device\x00device-a64-phone\x00")
+        (pdir / "environ").write_bytes(f"SIMULATOR_UDID={udid_a}\x00".encode())
+        return pdir
+
+    _mk_proc(20001, start=1111)
+    p2_dir = _mk_proc(20002, start=2222)
+    p3_foreign = _mk_proc(20003, uid=my_uid + 1, start=3333)
+    p4_exited = _mk_proc(20004, start=4444)
+    (p4_exited / "cmdline").unlink()
+
+    real_read_cmd = turbo_freeze._read_proc_cmdline_args
+
+    def _cmd_fault(pid: int, **kw: Any) -> list[str]:
+        if pid == 20002:
+            if kw.get("raise_on_io_error"):
+                raise OSError(errno_mod.EIO, "cmdline EIO")
+            return []
+        if pid == 20003:
+            if kw.get("raise_on_io_error"):
+                raise PermissionError(errno_mod.EACCES, "foreign cmdline denied")
+            return []
+        return real_read_cmd(pid, **kw)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(turbo_freeze, "_read_proc_cmdline_args", _cmd_fault)
+        # Pinned scan fails closed on live own-UID PID 20002 cmdline EIO.
+        with pytest.raises(FreezeIdentityMismatchError, match="20002"):
+            _discover_device_pids("phone", ps_pids=[], proc_root=fake_proc, expected_uuid=udid_a)
+        # Unpinned scan preserves best-effort behavior.
+        assert _discover_device_pids("phone", ps_pids=[], proc_root=fake_proc) == [(20001, 1111)]
+
+    # Removing PID 20002 leaves verified foreign-UID 20003 (EACCES) and exited 20004 (ENOENT) ->
+    # both ruled out cleanly, allowing pinned freeze of verified PID 20001.
+    for child in p2_dir.iterdir():
+        child.unlink()
+    p2_dir.rmdir()
+    assert p3_foreign.is_dir()
+    with monkeypatch.context() as mp:
+        mp.setattr(turbo_freeze, "_read_proc_cmdline_args", _cmd_fault)
+        assert _discover_device_pids(
+            "phone", ps_pids=[], proc_root=fake_proc, expected_uuid=udid_a
+        ) == [(20001, 1111)]
+
+    # Failed proc_root.iterdir() fails closed for pinned freeze, keeps best-effort for unpinned.
+    missing_proc = tmp_path / "missing-proc"
+    with pytest.raises(FreezeIdentityMismatchError, match="could not be scanned"):
+        _discover_device_pids("phone", ps_pids=[], proc_root=missing_proc, expected_uuid=udid_a)
+    assert _discover_device_pids("phone", ps_pids=[], proc_root=missing_proc) == []

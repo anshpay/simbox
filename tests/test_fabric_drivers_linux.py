@@ -9731,3 +9731,175 @@ def test_round73_linux_driver_thaw_isolation_setup_interrupt_and_sibling_claims(
     assert stop_absent.ok is True
     assert stop_absent.data["lifecycle_transition"] == "already_stopped"
     client4.stop_device.assert_not_called()
+
+
+def test_round74_pre_dispatch_thaw_interrupt_and_path_only_post_start_uuid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR R74 PRRT_kwDOWLcHvc7EJ38k & PRRT_kwDOWLcHvc7EJ38t:
+    1. Interrupt during _build_boot_thaw_kwargs() before thaw_device() dispatch never
+       reuses stale last_thaw_left_running=True or marks the boot transitioned.
+    2. Path-only first boot succeeds without adopting a UUID observed only in the later
+       post-start inventory read or granting rollback ownership for it; when boot_res
+       supplies a UUID, final inventory must still agree with it."""
+    from dataclasses import replace
+
+    from simbox.fabric.protocol import reconcile_boot_cleanup
+
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+
+    # 1. PRRT_kwDOWLcHvc7EJ38k: Interrupt during _build_boot_thaw_kwargs before dispatch.
+    paths1 = _make_paths(tmp_path / "pre-thaw-ki")
+    paths1.native_freeze_dir.mkdir(parents=True, exist_ok=True)
+    rec_a = FrozenDeviceRecord(
+        device="phone",
+        method="sigstop",
+        frozen_at="2026-01-01T00:00:00+00:00",
+        cgroup_freeze_file=None,
+        pids=((1234, 99),),
+        device_uuid=udid_a,
+    )
+    (paths1.native_freeze_dir / "phone.json").write_text(
+        json.dumps(rec_a.to_dict()), encoding="utf-8"
+    )
+    turbo1 = MagicMock(spec=NativeTurboClient)
+    turbo1.last_thaw_left_running = True  # Stale flag from a previous thaw
+    turbo1.list_frozen_devices.side_effect = lambda **_kw: [rec_a]
+    client1 = MagicMock(spec=["list_devices", "start_device"])
+    client1.list_devices.return_value = [
+        replace(_make_x86sim_device("phone", state="Stopped", home=False), id=udid_a)
+    ]
+    drv1 = LinuxX86SimDriver(paths=paths1, client=client1, turbo_client=turbo1)
+    monkeypatch.setattr(
+        drv1,
+        "_build_boot_thaw_kwargs",
+        lambda *_a, **_kw: (_ for _ in ()).throw(KeyboardInterrupt("prep interrupted")),
+    )
+    with pytest.raises(KeyboardInterrupt, match="prep interrupted") as ki_info:
+        drv1.boot_device("phone", expected_uuid=udid_a)
+    turbo1.thaw_device.assert_not_called()
+    started_ki, _, uncertain_ki, _, uuid_ki = reconcile_boot_cleanup(
+        drv1, boot_res=None, boot_exc=ki_info.value, created_by_ensure=False
+    )
+    assert started_ki is False
+    assert uncertain_ki is False
+    assert uuid_ki is None
+    tr_ki = getattr(ki_info.value, "boot_transition", None)
+    assert isinstance(tr_ki, dict)
+    assert tr_ki.get("did_transition") is False
+    assert "udid" not in tr_ki
+
+    # 2. PRRT_kwDOWLcHvc7EJ38t: Path-only readiness never promotes later inventory UUID B.
+    folder_p = tmp_path / "device-a64-phone"
+    (folder_p / "data").mkdir(parents=True)
+    dev_init = replace(
+        _make_x86sim_device("phone", state="Stopped", home=False),
+        id="device-a64-phone",
+        path=str(folder_p),
+    )
+    dev_later_b = replace(
+        _make_x86sim_device("phone", state="Running", home=True),
+        id="device-a64-phone",
+        path=str(folder_p),
+    )
+
+    class _PathOnlyFirstBootClient:
+        def __init__(self) -> None:
+            self._started = False
+
+        def list_devices(self) -> list[Any]:
+            if not self._started:
+                return [dev_init]
+            # Later post-start inventory reports replacement UUID B at the same path & name.
+            (folder_p / "sim.env").write_text(f"SIMULATOR_UDID={udid_b}\n", encoding="utf-8")
+            return [dev_later_b]
+
+        def start_device(
+            self,
+            name: str,
+            *,
+            device_path: Path | None = None,
+            expected_uuid: str | None = None,
+        ) -> NativeBootResult:
+            del expected_uuid
+            self._started = True
+            return NativeBootResult(
+                device=name,
+                state="Running",
+                reached_home=True,
+                elapsed_seconds=0.1,
+                device_uuid=None,
+                device_path=str(device_path) if device_path is not None else None,
+            )
+
+    turbo2 = MagicMock(spec=NativeTurboClient)
+    turbo2.list_frozen_devices.side_effect = lambda **_kw: []
+    drv2 = LinuxX86SimDriver(
+        paths=_make_paths(tmp_path / "path-only-boot"),
+        client=_PathOnlyFirstBootClient(),
+        turbo_client=turbo2,
+    )
+    res_po = drv2.boot_device("phone", expected_device_path=folder_p)
+    assert res_po.ok is True
+    assert "udid" not in res_po.data
+    assert "device_uuid" not in res_po.data
+    assert res_po.data.get("rollback_unauthorized") is True
+    started_po, _, uncertain_po, _, uuid_po = reconcile_boot_cleanup(
+        drv2, boot_res=res_po, boot_exc=None, created_by_ensure=False
+    )
+    assert started_po is False
+    assert uncertain_po is False
+    assert uuid_po is None
+
+    # Positive & mismatch controls when boot_res DOES supply UUID A.
+    folder_a = tmp_path / "device-a64-agree"
+    (folder_a / "data").mkdir(parents=True)
+    (folder_a / "sim.env").write_text(f"SIMULATOR_UDID={udid_a}\n", encoding="utf-8")
+    dev_a_ready = replace(
+        _make_x86sim_device("phone", state="Running", home=True),
+        id="device-a64-agree",
+        path=str(folder_a),
+    )
+    boot_with_a = NativeBootResult(
+        device="phone",
+        state="Running",
+        reached_home=True,
+        elapsed_seconds=0.1,
+        device_uuid=udid_a,
+        device_path=str(folder_a),
+    )
+    c_agree = MagicMock(spec=["list_devices"])
+    c_agree.list_devices.return_value = [dev_a_ready]
+    uid_ok, err_ok = drv2._verify_post_start_identity(
+        client=c_agree,
+        clean_name="phone",
+        expected_start_uuid=None,
+        expected_device_path=folder_a,
+        used_exclusive_start=False,
+        prior_state="stopped",
+        boot_res=boot_with_a,
+        thaw_fallback_payload=None,
+        started=0.0,
+        boot_transition={"did_transition": True},
+    )
+    assert err_ok is None
+    assert uid_ok == udid_a
+
+    # Final inventory disagrees (B) with boot_res UUID (A) -> identity_mismatch.
+    (folder_a / "sim.env").write_text(f"SIMULATOR_UDID={udid_b}\n", encoding="utf-8")
+    uid_bad, err_bad = drv2._verify_post_start_identity(
+        client=c_agree,
+        clean_name="phone",
+        expected_start_uuid=None,
+        expected_device_path=folder_a,
+        used_exclusive_start=False,
+        prior_state="stopped",
+        boot_res=boot_with_a,
+        thaw_fallback_payload=None,
+        started=0.0,
+        boot_transition={"did_transition": True},
+    )
+    assert uid_bad is None
+    assert err_bad is not None and err_bad.ok is False
+    assert err_bad.data["lifecycle_transition"] == "identity_mismatch"

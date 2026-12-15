@@ -3309,6 +3309,13 @@ class LinuxX86SimDriver:
                 authorized_fallback_uuid = expected_thaw_uuid
                 prior_state = "frozen"
                 boot_transition["prior_state"] = "frozen"
+                turbo_client = self._get_turbo_client()
+                thaw_kwargs = self._build_boot_thaw_kwargs(
+                    turbo_client,
+                    expected_thaw_uuid=expected_thaw_uuid,
+                    expected_post_thaw_uuid=expected_post_thaw_uuid,
+                    by_name_rec=by_name_rec,
+                )
                 # Establish durable fallback protection BEFORE thaw_device can retire the last
                 # freeze record, revalidating the selected record under .freeze.lock so stale
                 # publications never overwrite a newer guard and comparison constraints stay
@@ -3320,14 +3327,7 @@ class LinuxX86SimDriver:
                     allow_exclusive_start=(authorized_fallback_uuid is not None),
                     require_freeze_record=by_name_rec,
                 )
-                turbo_client = self._get_turbo_client()
                 try:
-                    thaw_kwargs = self._build_boot_thaw_kwargs(
-                        turbo_client,
-                        expected_thaw_uuid=expected_thaw_uuid,
-                        expected_post_thaw_uuid=expected_post_thaw_uuid,
-                        by_name_rec=by_name_rec,
-                    )
                     thaw_res = turbo_client.thaw_device(clean_name, **thaw_kwargs)
                 except BaseException as thaw_exc:
                     if hasattr(thaw_exc, "thaw_left_running"):
@@ -4068,6 +4068,14 @@ class LinuxX86SimDriver:
                     )
                 )
             ):
+                if boot_res_uuid is None:
+                    # Path-only readiness can succeed without adopting a UUID discovered only
+                    # in a later inventory read or granting rollback ownership based on it.
+                    if post_name_uuid is not None:
+                        boot_transition["rollback_unauthorized"] = True
+                        boot_transition["did_transition"] = False
+                        boot_transition.pop("udid", None)
+                    return None, None
                 return post_name_uuid, None
         else:
             boot_evidence_ok = (

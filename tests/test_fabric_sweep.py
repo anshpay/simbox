@@ -2959,3 +2959,103 @@ def test_round73_embedded_boot_uuid_conflict_and_generic_macos_tart_routing(
         registry=reg,
     )
     assert rep_versioned.ok is False
+
+
+def test_round74_flagless_exception_veto_and_sweep_plan_positional_args() -> None:
+    """CR R74 PRRT_kwDOWLcHvc7EJ384 & PRRT_kwDOWLcHvc7EJ39G:
+    1. Flagless embedded exception boot_transition vetoes (rollback_unauthorized,
+       published_live, preserve_saved_state, cleanup_succeeded) are honored even when
+       ownership comes from get_boot_transition lookup and both agree on UDID A.
+    2. SweepPlan preserves positional argument binding for required_labels while keeping
+       preset_backend keyword-only."""
+    from simbox.fabric.protocol import reconcile_boot_cleanup
+
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+
+    class _LookupDriver:
+        backend = BackendKind.LINUX_X86SIM
+        node_id = "n-lookup"
+
+        def get_boot_transition(self, op_id: str) -> dict[str, Any]:
+            return {"op_id": op_id, "udid": udid_a, "did_transition": True}
+
+    drv = _LookupDriver()
+    for veto_key in (
+        "rollback_unauthorized",
+        "published_live",
+        "preserve_saved_state",
+        "cleanup_succeeded",
+    ):
+        exc = RuntimeError("interrupted")
+        exc.boot_op_id = "op-r74"  # type: ignore[attr-defined]
+        exc.boot_transition = {"op_id": "op-r74", "udid": udid_a, veto_key: True}  # type: ignore[attr-defined]
+        started, _, uncertain, _, uid = reconcile_boot_cleanup(
+            drv,  # type: ignore[arg-type]
+            boot_res=None,
+            boot_exc=exc,
+            created_by_ensure=False,
+        )
+        assert started is False, f"expected veto for {veto_key}"
+        assert uncertain is False
+        assert uid is None
+
+    # Positive control without any veto preserves lookup-based ownership with UDID A.
+    exc_ok = RuntimeError("interrupted")
+    exc_ok.boot_op_id = "op-r74"  # type: ignore[attr-defined]
+    exc_ok.boot_transition = {"op_id": "op-r74", "udid": udid_a}  # type: ignore[attr-defined]
+    s_ok, _, u_ok, _, uid_ok = reconcile_boot_cleanup(
+        drv,  # type: ignore[arg-type]
+        boot_res=None,
+        boot_exc=exc_ok,
+        created_by_ensure=False,
+    )
+    assert s_ok is True
+    assert u_ok is False
+    assert uid_ok == udid_a
+
+    # 2. SweepPlan positional compatibility: required_labels sits directly after preferred_backends.
+    plan_pos = SweepPlan(
+        "pos-sweep",  # name
+        None,  # bundle_id
+        None,  # app_path
+        None,  # artifact_id
+        ("iphone-1",),  # devices
+        "ios",  # platform
+        "iphone-18-pro",  # preset
+        None,  # runtime
+        None,  # runtime_override
+        ("default",),  # postures
+        ("light",),  # appearances
+        ("L",),  # dynamic_types
+        ("en_US",),  # locales
+        None,  # requested_axes
+        (),  # launch_args
+        None,  # baselines_dir
+        None,  # diff_out_dir
+        False,  # update_baselines
+        0.005,  # max_diff_ratio
+        2,  # channel_tolerance
+        None,  # launch_budget_ms
+        None,  # memory_budget_mb
+        False,  # audit_accessibility
+        None,  # a11y_baselines_dir
+        44.0,  # min_touch_target_pt
+        False,  # strict_axes
+        False,  # allow_degraded_baselines
+        0.0,  # settle_seconds
+        False,  # keep_running
+        True,  # dry_run
+        None,  # target_node_id
+        (),  # preferred_backends
+        ("local",),  # required_labels
+    )
+    assert plan_pos.required_labels == ("local",)
+    assert plan_pos.preset_backend is None
+
+    plan_kw = SweepPlan(
+        devices=("mac-vm",),
+        platform="macos",
+        preset="ghcr.io/acme/macos-26:latest",
+        preset_backend=BackendKind.MAC_TART_VM,
+    )
+    assert plan_kw.preset_backend is BackendKind.MAC_TART_VM

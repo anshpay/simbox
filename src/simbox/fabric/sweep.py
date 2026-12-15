@@ -302,12 +302,12 @@ class SweepPlan:
     dry_run: bool = False
     target_node_id: str | None = None
     preferred_backends: tuple[BackendKind, ...] = ()
-    preset_backend: BackendKind | None = None
     required_labels: tuple[str, ...] = ()
     trace_out: Path | None = None
     always_write_trace: bool = False
     spec_toml_text: str | None = None
     timeout_seconds: float = DEFAULT_SWEEP_TIMEOUT_SECONDS
+    preset_backend: BackendKind | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         clean_name = validate_fabric_slug(self.name, "SweepPlan.name")

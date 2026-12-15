@@ -1008,6 +1008,30 @@ class TurboPoolMixin(TurboAutomationMixin):
             return None
         return _match_unique_inventory_uuid(devices, device_name)
 
+    @staticmethod
+    def _clear_stale_completion_marker_locked(
+        freeze_dir: Path,
+        state_file: Path,
+        clean_dev: str,
+        existing_doc: Mapping[str, Any],
+    ) -> None:
+        """Durably remove a leftover thawed tombstone or repaired-empty marker before freezing."""
+        if not (
+            is_thawed_tombstone(existing_doc, expected_filename=state_file.name)
+            or is_trusted_repaired_empty_record(freeze_dir, state_file)
+        ):
+            return
+        try:
+            state_file.unlink(missing_ok=True)
+            fsync_dir_strict(freeze_dir)
+        except OSError as cleanup_exc:
+            raise IphoneBridgeError(
+                f"Cannot freeze native device {clean_dev!r}: stale thawed completion "
+                f"marker {state_file} could not be durably removed ({cleanup_exc})",
+                hint=f"Remove stale freeze state file {state_file} manually before freezing.",
+            ) from cleanup_exc
+        _clear_thaw_repair_marker(freeze_dir, clean_dev)
+
     def freeze_device(
         self,
         device: str,
@@ -1035,13 +1059,17 @@ class TurboPoolMixin(TurboAutomationMixin):
             else os.environ.get("SIMBOX_CGROUP_FREEZE_EXCLUSIVE", "").strip() == "1"
         )
 
-        with _dir_advisory_lock(self._paths.native_freeze_dir, ".freeze.lock"):
+        freeze_dir = self._paths.native_freeze_dir
+        with _dir_advisory_lock(freeze_dir, ".freeze.lock"):
             existing_doc = _read_bounded_json_file(state_file, max_bytes=_MAX_FREEZE_STATE_BYTES)
             if FrozenDeviceRecord.from_dict(existing_doc) is not None:
                 raise IphoneBridgeError(
                     f"Native device {clean_dev!r} is already recorded as frozen",
                     hint=f"Wake it first with 'simbox turbo thaw {clean_dev}'.",
                 )
+            self._clear_stale_completion_marker_locked(
+                freeze_dir, state_file, clean_dev, existing_doc
+            )
 
             # Bracket discovery, ps, and freeze with pre- and post-freeze live inventory probes
             # under .freeze.lock so device_uuid is recorded ONLY when the same unique canonical
@@ -1801,6 +1829,7 @@ class TurboPoolMixin(TurboAutomationMixin):
                             )
                         raise
                 else:
+                    maybe_resumed_pids: list[tuple[int, int]] = []
                     try:
                         for pid, starttime in record.pids:
                             pidfd: int | None = None
@@ -1810,16 +1839,19 @@ class TurboPoolMixin(TurboAutomationMixin):
                                 )
                                 if pidfd is None:
                                     continue
-                                if not resumed_pids:
+                                if not maybe_resumed_pids:
                                     call_left_running = None
+                                maybe_resumed_pids.append((pid, starttime))
                                 try:
                                     signal.pidfd_send_signal(pidfd, signal.SIGCONT)
                                 except ProcessLookupError:
-                                    if not resumed_pids:
+                                    maybe_resumed_pids.pop()
+                                    if not maybe_resumed_pids:
                                         call_left_running = False
                                     continue
                                 except OSError as exc:
-                                    if not resumed_pids:
+                                    maybe_resumed_pids.pop()
+                                    if not maybe_resumed_pids:
                                         call_left_running = False
                                     raise IphoneBridgeError(
                                         f"Failed to resume PID {pid} for {clean_dev!r}: {exc}"
@@ -1836,9 +1868,9 @@ class TurboPoolMixin(TurboAutomationMixin):
                                     with contextlib.suppress(OSError):
                                         os.close(pidfd)
                     except BaseException as exc:
-                        if resumed_pids:
+                        if maybe_resumed_pids:
                             all_refrozen = _refreeze_resumed_pids_best_effort(
-                                resumed_pids,
+                                maybe_resumed_pids,
                                 clean_dev=clean_dev,
                                 my_uid=my_uid,
                                 proc_root=proc_root,

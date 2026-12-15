@@ -225,6 +225,7 @@ def _open_x86sim_device_dir_fd_with_status(
     raw_path: object,
     *,
     expected_id: str | None = None,
+    require_all_markers_valid: bool = True,
 ) -> tuple[Literal["ok", "absent", "invalid"], Path | None, int | None]:
     """Validate an x86sim device path and return ``(status, path, dir_fd)`` via ``O_NOFOLLOW``."""
     if raw_path is None:
@@ -271,33 +272,34 @@ def _open_x86sim_device_dir_fd_with_status(
         if not stat.S_ISDIR(st_dir.st_mode):
             os.close(dir_fd)
             return "invalid", None, None
-        has_marker = False
-        for marker_name, expect_dir in (
-            ("data", True),
-            ("sim.env", False),
-            ("name", False),
-            ("model", False),
-        ):
-            try:
-                m_st = os.stat(marker_name, dir_fd=dir_fd, follow_symlinks=False)
-            except FileNotFoundError:
-                continue
-            except OSError:
+        if require_all_markers_valid:
+            has_marker = False
+            for marker_name, expect_dir in (
+                ("data", True),
+                ("sim.env", False),
+                ("name", False),
+                ("model", False),
+            ):
+                try:
+                    m_st = os.stat(marker_name, dir_fd=dir_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    os.close(dir_fd)
+                    return "invalid", None, None
+                if expect_dir:
+                    if not stat.S_ISDIR(m_st.st_mode):
+                        os.close(dir_fd)
+                        return "invalid", None, None
+                    has_marker = True
+                else:
+                    if not stat.S_ISREG(m_st.st_mode):
+                        os.close(dir_fd)
+                        return "invalid", None, None
+                    has_marker = True
+            if not has_marker:
                 os.close(dir_fd)
                 return "invalid", None, None
-            if expect_dir:
-                if not stat.S_ISDIR(m_st.st_mode):
-                    os.close(dir_fd)
-                    return "invalid", None, None
-                has_marker = True
-            else:
-                if not stat.S_ISREG(m_st.st_mode):
-                    os.close(dir_fd)
-                    return "invalid", None, None
-                has_marker = True
-        if not has_marker:
-            os.close(dir_fd)
-            return "invalid", None, None
     except BaseException:
         os.close(dir_fd)
         raise
@@ -336,10 +338,13 @@ def _read_x86sim_sim_env_bytes(
     raw_path: object,
     *,
     expected_id: str | None = None,
+    require_all_markers_valid: bool = True,
 ) -> tuple[Literal["ok", "absent", "invalid"], bytes | None]:
     """Read bounded ``<device_path>/sim.env`` bytes via anchored ``dir_fd``."""
     dir_status, _candidate, dir_fd = _open_x86sim_device_dir_fd_with_status(
-        raw_path, expected_id=expected_id
+        raw_path,
+        expected_id=expected_id,
+        require_all_markers_valid=require_all_markers_valid,
     )
     if dir_status != "ok" or dir_fd is None:
         return dir_status, None
@@ -419,7 +424,9 @@ def collect_x86sim_device_path_uuid_claims(
     positive identity resolution), this helper retains every valid canonical UUID claim even when
     ``sim.env`` contains multiple conflicting declarations.
     """
-    status, raw_bytes = _read_x86sim_sim_env_bytes(raw_path, expected_id=expected_id)
+    status, raw_bytes = _read_x86sim_sim_env_bytes(
+        raw_path, expected_id=expected_id, require_all_markers_valid=False
+    )
     if status != "ok" or raw_bytes is None:
         return frozenset()
     claims, _saw_malformed = _parse_sim_env_uuid_lines(raw_bytes)
