@@ -2198,6 +2198,7 @@ def _defer_sigint() -> Iterator[None]:
 
 
 _RETAINED_FD_OWNERS_LOCK = threading.Lock()
+_RETAINED_FD_CLAIM_LOCK = threading.Lock()
 _RETAINED_FD_OWNERS: list[tuple[Any, Callable[[], bool], Callable[[], None]]] = []
 _RETAINED_FD_ATEXIT_REGISTERED = False
 
@@ -2310,23 +2311,30 @@ def _close_fd_slots(
 ) -> BaseException | None:
     """Close every open descriptor in ``fds`` once with SIGINT deferred across close and clear.
 
-    Each slot remains owned until its close is entered inside the SIGINT-deferred section.
-    Once ``close(fd)`` is invoked, ownership is unconditionally released and ``close(fd)`` is
-    never retried based on the numeric descriptor (which another thread may already have reused).
-    If entry into ``_defer_sigint()`` is interrupted before closing starts, untouched slots remain
-    owned (and are retained across unwinding if all entry attempts fail) before returning the
-    first captured interruption.
+    Each slot remains owned until it is exclusively claimed under ``_RETAINED_FD_CLAIM_LOCK``
+    inside the SIGINT-deferred section immediately before ``close(fd)``. Concurrent drains
+    (e.g., a retained-owner drain racing with caller cleanup) can therefore never close the
+    same descriptor twice or touch a reused descriptor number. If entry into ``_defer_sigint()``
+    is interrupted before closing starts, untouched slots remain owned (and are retained across
+    unwinding if all entry attempts fail) before returning the first captured interruption.
     """
-    if all(fd < 0 for fd in fds):
-        return None
+    with _RETAINED_FD_CLAIM_LOCK:
+        if all(fd < 0 for fd in fds):
+            return None
     exc_box: list[BaseException] = []
+
+    def _has_remaining() -> bool:
+        with _RETAINED_FD_CLAIM_LOCK:
+            return any(fd >= 0 for fd in fds)
 
     def _drain() -> None:
         close_fn = os.close if closer is None else closer
         for idx in range(len(fds)):
-            fd = fds[idx]
-            if fd < 0:
-                continue
+            with _RETAINED_FD_CLAIM_LOCK:
+                fd = fds[idx]
+                if fd < 0:
+                    continue
+                fds[idx] = -1
             try:
                 close_fn(fd)
             except OSError:
@@ -2334,12 +2342,8 @@ def _close_fd_slots(
             except BaseException as exc:
                 if not exc_box:
                     exc_box.append(exc)
-            finally:
-                fds[idx] = -1
 
-    return _run_deferred_drain(
-        ("slots", id(fds)), lambda: any(fd >= 0 for fd in fds), _drain, exc_box
-    )
+    return _run_deferred_drain(("slots", id(fds)), _has_remaining, _drain, exc_box)
 
 
 def _close_tracked_handles(
@@ -2347,15 +2351,23 @@ def _close_tracked_handles(
     *,
     closer: Callable[[int], None] | None = None,
 ) -> None:
-    """Close every pidfd in ``handles`` once with SIGINT deferred, never retrying a closed fd."""
-    if not handles:
-        return
+    """Close every pidfd in ``handles`` once with SIGINT deferred and exclusive handle claims."""
+    with _RETAINED_FD_CLAIM_LOCK:
+        if not handles:
+            return
     exc_box: list[BaseException] = []
+
+    def _has_remaining() -> bool:
+        with _RETAINED_FD_CLAIM_LOCK:
+            return bool(handles)
 
     def _drain() -> None:
         close_fn = os.close if closer is None else closer
-        while handles:
-            _pid, _st, fd = handles[-1]
+        while True:
+            with _RETAINED_FD_CLAIM_LOCK:
+                if not handles:
+                    break
+                _pid, _st, fd = handles.pop()
             try:
                 close_fn(fd)
             except OSError:
@@ -2363,12 +2375,8 @@ def _close_tracked_handles(
             except BaseException as exc:
                 if not exc_box:
                     exc_box.append(exc)
-            finally:
-                handles.pop()
 
-    first_exc = _run_deferred_drain(
-        ("handles", id(handles)), lambda: bool(handles), _drain, exc_box
-    )
+    first_exc = _run_deferred_drain(("handles", id(handles)), _has_remaining, _drain, exc_box)
     if first_exc is not None:
         raise first_exc
 
@@ -2378,21 +2386,31 @@ def _pop_and_close_last_handle(
     *,
     closer: Callable[[int], None] | None = None,
 ) -> None:
-    """Close and remove the latest pidfd in ``handles`` without leaking or closing a reused fd."""
-    if not handles:
-        return
-    target_handle = handles[-1]
+    """Close and remove the latest pidfd in ``handles`` under an exclusive claim."""
+    with _RETAINED_FD_CLAIM_LOCK:
+        if not handles:
+            return
+        target_handle = handles[-1]
     exc_box: list[BaseException] = []
     closed_one = False
 
     def _has_remaining() -> bool:
-        return not closed_one and target_handle in handles
+        with _RETAINED_FD_CLAIM_LOCK:
+            return not closed_one and target_handle in handles
 
     def _close_last() -> None:
         nonlocal closed_one
-        if closed_one or target_handle not in handles:
+        with _RETAINED_FD_CLAIM_LOCK:
+            if closed_one:
+                return
+            if handles and handles[-1] == target_handle:
+                handles.pop()
+            elif target_handle in handles:
+                handles.remove(target_handle)
+            else:
+                closed_one = True
+                return
             closed_one = True
-            return
         close_fn = os.close if closer is None else closer
         _pid, _st, fd = target_handle
         try:
@@ -2402,12 +2420,6 @@ def _pop_and_close_last_handle(
         except BaseException as exc:
             if not exc_box:
                 exc_box.append(exc)
-        finally:
-            closed_one = True
-            if handles and handles[-1] == target_handle:
-                handles.pop()
-            elif target_handle in handles:
-                handles.remove(target_handle)
 
     first_exc = _run_deferred_drain(
         ("pop_last", id(handles), target_handle), _has_remaining, _close_last, exc_box

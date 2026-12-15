@@ -1463,6 +1463,7 @@ class TurboPoolMixin(TurboAutomationMixin):
                     cgroup_freeze_file=None,
                     pids=tuple(unresolved_pids.items()),
                     device_uuid=None,
+                    thaw_recovery_needed=True,
                 )
                 try:
                     atomic_write_json(state_file, recovery_record.to_dict())
@@ -1889,6 +1890,49 @@ class TurboPoolMixin(TurboAutomationMixin):
                         state_file,
                     )
                     return
+        if intent_path is None:
+            # No freeze record exists on disk yet (e.g., provisional save failed before rename).
+            # Establish a durable thaw-intent guard BEFORE attempting any release so a partial
+            # or cancelled rollback cannot publish an unguarded recovery record. If the guard
+            # cannot be written (e.g., an unreadable older intent blocks publication), persist
+            # the un-released freeze record first and skip starting a partial release; only fall
+            # through to best-effort release if neither the guard nor the record can be written.
+            pre_payload = record.to_dict()
+            pre_bytes = (
+                json.dumps(pre_payload, indent=2, sort_keys=True, allow_nan=False) + "\n"
+            ).encode("utf-8")
+            disk_record_sha256 = hash_freeze_record_bytes(pre_bytes)
+            disk_record_fp = freeze_record_fingerprint(record)
+            try:
+                intent_path = _write_thaw_intent(
+                    state_file.parent,
+                    clean_dev=record.device,
+                    state_file=state_file,
+                    record_sha256=disk_record_sha256,
+                    record_fingerprint=disk_record_fp,
+                    device_uuid=record.device_uuid,
+                )
+            except (SimboxError, OSError) as pre_guard_exc:
+                try:
+                    atomic_write_json(state_file, pre_payload)
+                except OSError as pre_save_exc:
+                    logger.warning(
+                        "Freeze rollback for %r could not write thaw-intent guard (%s) or "
+                        "pre-release recovery record %s (%s); attempting best-effort release",
+                        record.device,
+                        pre_guard_exc,
+                        state_file,
+                        pre_save_exc,
+                    )
+                else:
+                    logger.warning(
+                        "Skipping freeze rollback unfreeze for %r because thaw-intent guard "
+                        "could not be written (%s); saved recovery record at %s",
+                        record.device,
+                        pre_guard_exc,
+                        state_file,
+                    )
+                    return
         resumed_pids: list[int] = []
         rollback_cancel: list[BaseException] = []
         restored = self._thaw_record_best_effort(
@@ -1980,14 +2024,24 @@ class TurboPoolMixin(TurboAutomationMixin):
                                 record_sha256=disk_record_sha256,
                             )
                 elif intent_path is not None:
-                    _clear_thaw_intent_if_unneeded(
-                        state_file.parent,
-                        record.device,
-                        intent_path,
-                        exclude_name="",
-                        record_fp=disk_record_fp,
-                        record_sha256=disk_record_sha256,
-                    )
+                    if disk_record is None:
+                        _restore_prior_thaw_intent_or_clear(
+                            state_file.parent,
+                            record.device,
+                            intent_path,
+                            exclude_name="",
+                            drop_fp=disk_record_fp,
+                            drop_sha256=disk_record_sha256,
+                        )
+                    else:
+                        _clear_thaw_intent_if_unneeded(
+                            state_file.parent,
+                            record.device,
+                            intent_path,
+                            exclude_name="",
+                            record_fp=disk_record_fp,
+                            record_sha256=disk_record_sha256,
+                        )
                 return
             if not resumed_pids and not rollback_cancel and intent_path is not None:
                 _restore_prior_thaw_intent_or_clear(
@@ -1999,34 +2053,14 @@ class TurboPoolMixin(TurboAutomationMixin):
                     drop_sha256=disk_record_sha256,
                 )
             if not saved:
-                if (resumed_pids or rollback_cancel) and intent_path is None:
-                    # A partial or interrupted release may have taken effect before this
-                    # recovery record is published; record its durable thaw-intent guard
-                    # first so listings never present a half-released record as cleanly frozen.
-                    rec_payload = record.to_dict()
-                    rec_bytes = (
-                        json.dumps(rec_payload, indent=2, sort_keys=True, allow_nan=False) + "\n"
-                    ).encode("utf-8")
-                    try:
-                        _write_thaw_intent(
-                            state_file.parent,
-                            clean_dev=record.device,
-                            state_file=state_file,
-                            record_sha256=hash_freeze_record_bytes(rec_bytes),
-                            record_fingerprint=freeze_record_fingerprint(record),
-                            device_uuid=record.device_uuid,
-                        )
-                    except (SimboxError, OSError) as guard_exc:
-                        logger.error(
-                            "Freeze rollback could not write thaw-intent guard for %s (%s); "
-                            "skipping unguarded recovery record publication",
-                            state_file,
-                            guard_exc,
-                        )
-                        return
+                recovery_record = (
+                    replace(record, thaw_recovery_needed=True)
+                    if (resumed_pids or rollback_cancel) and intent_path is None
+                    else record
+                )
                 # Retry the initial write if storage failed and the device is still paused.
                 try:
-                    atomic_write_json(state_file, record.to_dict())
+                    atomic_write_json(state_file, recovery_record.to_dict())
                 except OSError as exc:
                     logger.error(
                         "Freeze rollback and recovery write to %s failed: %s", state_file, exc

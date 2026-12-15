@@ -6515,9 +6515,9 @@ def test_round79_fd_reuse_cgroup_rollback_uncertain_save_and_refreeze_safety(
        refuses unserialized freeze_dir=None confirmation, and concurrent thaw_device calls are
        strictly serialized by .freeze.lock."""
     import errno as errno_mod
-    import fcntl as fcntl_mod
     import shutil as shutil_mod
     import signal as signal_mod
+    import sys as sys_mod
     import threading as threading_mod
 
     import simbox.turbo.freeze as turbo_freeze
@@ -6525,9 +6525,6 @@ def test_round79_fd_reuse_cgroup_rollback_uncertain_save_and_refreeze_safety(
     from simbox.turbo.freeze import (
         CgroupFreezeUncertainError,
         FrozenDeviceRecord,
-        close_fd_slots,
-        close_tracked_handles,
-        pop_and_close_last_handle,
         thaw_intent_paths,
         write_cgroup_freeze_value,
     )
@@ -6536,112 +6533,119 @@ def test_round79_fd_reuse_cgroup_rollback_uncertain_save_and_refreeze_safety(
     my_uid = os.geteuid()
     real_close = os.close
 
-    # --- 1. PRRT_kwDOWLcHvc7ELuiN: Real sibling-thread SIGINT + fd reuse across all 3 helpers ---
-    orig_sigint_handler = signal_mod.getsignal(signal_mod.SIGINT)
-    signal_mod.signal(signal_mod.SIGINT, signal_mod.default_int_handler)
+    # --- 1. PRRT_kwDOWLcHvc7ELuiN & R82 Additional #1: Real sibling-thread SIGINT + exact fd
+    # reuse across all 3 helpers inside an isolated subprocess with a controlled fd table ---
+    src_root = str(Path(turbo_freeze.__file__).resolve().parents[2])
+    sub_script = """
+import contextlib, errno, fcntl, os, signal, threading
+from simbox.turbo.freeze import (
+    close_fd_slots,
+    close_tracked_handles,
+    pop_and_close_last_handle,
+)
+
+signal.signal(signal.SIGINT, signal.default_int_handler)
+if hasattr(signal, "pthread_sigmask"):
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT})
+real_close = os.close
+
+for helper_kind in ("fd_slots", "tracked_handles", "pop_last"):
+    fd0 = os.open(os.devnull, os.O_RDONLY)
+    fd1 = os.open(os.devnull, os.O_RDONLY)
+    owned_fds = {fd0, fd1}
+    reused_holder = []
+    reused_owned = set()
+    sib_ready = threading.Event()
+    sib_go = threading.Event()
+    sib_done = threading.Event()
+
+    def _sibling_worker():
+        sib_ready.set()
+        sib_go.wait(timeout=5.0)
+        new_fd = os.open(os.devnull, os.O_RDONLY)
+        reused_holder.append(new_fd)
+        reused_owned.add(new_fd)
+        os.kill(os.getpid(), signal.SIGINT)
+        sib_done.set()
+
+    sib = threading.Thread(target=_sibling_worker, daemon=True)
+    sib.start()
+    assert sib_ready.wait(timeout=5.0)
+
+    target_first = fd0 if helper_kind == "fd_slots" else fd1
+    triggered = [False]
+
+    def _close_and_trigger(fd):
+        owned_fds.discard(fd)
+        real_close(fd)
+        if fd == target_first and not triggered[0]:
+            triggered[0] = True
+            sib_go.set()
+            assert sib_done.wait(timeout=5.0)
+
     try:
-        for helper_kind in ("fd_slots", "tracked_handles", "pop_last"):
-            fd0 = os.open(os.devnull, os.O_RDONLY)
-            fd1 = os.open(os.devnull, os.O_RDONLY)
-            owned_fds: set[int] = {fd0, fd1}
-            reused_holder: list[int] = []
-            reused_owned: set[int] = set()
-            sib_ready = threading_mod.Event()
-            sib_go = threading_mod.Event()
-            sib_done = threading_mod.Event()
-
-            def _sibling_worker(
-                _ready: threading_mod.Event = sib_ready,
-                _go: threading_mod.Event = sib_go,
-                _done: threading_mod.Event = sib_done,
-                _reused: list[int] = reused_holder,
-                _reused_owned: set[int] = reused_owned,
-            ) -> None:
-                # Thread starts BEFORE main thread masks SIGINT so SIGINT is unmasked here.
-                _ready.set()
-                _go.wait(timeout=5.0)
-                new_fd = os.open(os.devnull, os.O_RDONLY)
-                _reused.append(new_fd)
-                _reused_owned.add(new_fd)
-                os.kill(os.getpid(), signal_mod.SIGINT)
-                _done.set()
-
-            sib = threading_mod.Thread(target=_sibling_worker, daemon=True)
-            sib.start()
-            assert sib_ready.wait(timeout=5.0)
-
-            target_first = fd0 if helper_kind == "fd_slots" else fd1
-            triggered = [False]
-
-            def _close_and_trigger(
-                fd: int,
-                *,
-                _first: int = target_first,
-                _trig: list[bool] = triggered,
-                _go: threading_mod.Event = sib_go,
-                _done: threading_mod.Event = sib_done,
-                _owned: set[int] = owned_fds,
-                _rc: Any = real_close,
-            ) -> None:
-                _owned.discard(fd)
-                _rc(fd)
-                if fd == _first and not _trig[0]:
-                    _trig[0] = True
-                    _go.set()
-                    assert _done.wait(timeout=5.0)
-
+        if helper_kind == "fd_slots":
+            slots = [fd0, fd1]
+            exc = close_fd_slots(slots, closer=_close_and_trigger)
+            assert isinstance(exc, KeyboardInterrupt)
+            assert slots == [-1, -1]
+        elif helper_kind == "tracked_handles":
+            handles = [(1001, 11, fd0), (1002, 12, fd1)]
+            raised = False
             try:
-                if helper_kind == "fd_slots":
-                    slots = [fd0, fd1]
-                    exc = close_fd_slots(slots, closer=_close_and_trigger)
-                    assert isinstance(exc, KeyboardInterrupt)
-                    assert slots == [-1, -1]
-                elif helper_kind == "tracked_handles":
-                    handles = [(1001, 11, fd0), (1002, 12, fd1)]
-                    with pytest.raises(KeyboardInterrupt):
-                        close_tracked_handles(handles, closer=_close_and_trigger)
-                    assert handles == []
-                else:
-                    handles = [(1001, 11, fd0), (1002, 12, fd1)]
-                    with pytest.raises(KeyboardInterrupt):
-                        pop_and_close_last_handle(handles, closer=_close_and_trigger)
-                    assert handles == [(1001, 11, fd0)]
-                    # Remaining untouched handle still open and owned until closed.
-                    assert fcntl_mod.fcntl(fd0, fcntl_mod.F_GETFD) >= 0
-                    owned_fds.discard(fd0)
-                    real_close(fd0)
-                sib.join(timeout=5.0)
-                assert len(reused_holder) == 1
-                reused_fd = reused_holder[0]
-                # Sibling must reuse the exact descriptor number released by target_first.
-                assert reused_fd == target_first
-                # Reused descriptor must remain OPEN (never double-closed!).
-                assert fcntl_mod.fcntl(reused_fd, fcntl_mod.F_GETFD) >= 0
-                if helper_kind != "pop_last":
-                    other_fd = fd1 if target_first == fd0 else fd0
-                    with pytest.raises(OSError, match=r"\S") as other_err:
-                        fcntl_mod.fcntl(other_fd, fcntl_mod.F_GETFD)
-                    assert other_err.value.errno == errno_mod.EBADF
-                # Signal handler and SIGINT mask must be restored cleanly after exit.
-                assert signal_mod.getsignal(signal_mod.SIGINT) is signal_mod.default_int_handler
-                if hasattr(signal_mod, "pthread_sigmask"):
-                    assert signal_mod.SIGINT not in signal_mod.pthread_sigmask(
-                        signal_mod.SIG_BLOCK, set()
-                    )
-            finally:
-                for rfd in list(reused_owned):
-                    reused_owned.discard(rfd)
-                    with contextlib.suppress(OSError):
-                        real_close(rfd)
-                for fd in list(owned_fds):
-                    owned_fds.discard(fd)
-                    with contextlib.suppress(OSError):
-                        real_close(fd)
+                close_tracked_handles(handles, closer=_close_and_trigger)
+            except KeyboardInterrupt:
+                raised = True
+            assert raised and handles == []
+        else:
+            handles = [(1001, 11, fd0), (1002, 12, fd1)]
+            raised = False
+            try:
+                pop_and_close_last_handle(handles, closer=_close_and_trigger)
+            except KeyboardInterrupt:
+                raised = True
+            assert raised and handles == [(1001, 11, fd0)]
+            assert fcntl.fcntl(fd0, fcntl.F_GETFD) >= 0
+            owned_fds.discard(fd0)
+            real_close(fd0)
+        sib.join(timeout=5.0)
+        assert len(reused_holder) == 1
+        reused_fd = reused_holder[0]
+        assert reused_fd == target_first
+        assert fcntl.fcntl(reused_fd, fcntl.F_GETFD) >= 0
+        if helper_kind != "pop_last":
+            other_fd = fd1 if target_first == fd0 else fd0
+            try:
+                fcntl.fcntl(other_fd, fcntl.F_GETFD)
+                raise AssertionError("other_fd unexpectedly still open")
+            except OSError as other_err:
+                assert other_err.errno == errno.EBADF
+        assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+        if hasattr(signal, "pthread_sigmask"):
+            assert signal.SIGINT not in signal.pthread_sigmask(signal.SIG_BLOCK, set())
     finally:
-        signal_mod.signal(signal_mod.SIGINT, orig_sigint_handler)
+        for rfd in list(reused_owned):
+            reused_owned.discard(rfd)
+            with contextlib.suppress(OSError):
+                real_close(rfd)
+        for fd in list(owned_fds):
+            owned_fds.discard(fd)
+            with contextlib.suppress(OSError):
+                real_close(fd)
+"""
+    sub_env = {**os.environ, "PYTHONPATH": src_root, "LC_ALL": "C"}
+    sub_res = subprocess.run(
+        [sys_mod.executable, "-c", sub_script],
+        env=sub_env,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert sub_res.returncode == 0, f"isolated reuse subprocess failed: {sub_res.stderr}"
 
     # Isolate synthetic PIDs from test runner PID/PPID for cgroup and pool fixtures below
-    # (kept below Case 1 so the real-SIGINT sibling test uses the actual process PID).
+    # (kept below Case 1 so the isolated subprocess uses a real process PID).
     monkeypatch.setattr(os, "getpid", lambda: 99991)
     monkeypatch.setattr(os, "getppid", lambda: 99990)
 
@@ -7530,11 +7534,13 @@ def test_round81_retained_owner_unwind_sigstop_boundary_and_partial_rollback_gua
         unwound_owned.discard(next_fd)
         unwound_owned.discard(leaked_candidate)
         assert next_slots == [-1]
-        assert drain_retained_unclosed_fds() == 0
+        # Verify automatic drain closed leaked_candidate BEFORE calling explicit drain.
         for fd in (leaked_candidate, next_fd):
             with pytest.raises(OSError, match=r"\S") as fd_err:
                 fcntl_mod.fcntl(fd, fcntl_mod.F_GETFD)
             assert fd_err.value.errno == errno_mod.EBADF
+        # Explicit drain is now a no-op with zero remaining owners.
+        assert drain_retained_unclosed_fds() == 0
     finally:
         drain_retained_unclosed_fds()
         for fd in list(unwound_owned):
@@ -7661,10 +7667,22 @@ def test_round81_retained_owner_unwind_sigstop_boundary_and_partial_rollback_gua
             pr_ki_done[0] = True
             raise KeyboardInterrupt("cancelled closing PID 1 rollback pidfd")
 
+    guard_seen_before_pr_write = [False]
+
     def _pr_write(path: Path, payload: Any) -> None:
         pr_write_calls[0] += 1
         if pr_write_calls[0] == 1:
             raise OSError(errno_mod.EIO, "initial provisional save failed before rename")
+        # Matching thaw-intent guard MUST already exist on disk BEFORE recovery publication.
+        intents_now = [p for p in thaw_intent_paths(path.parent, "phone") if p.exists()]
+        assert intents_now
+        intent_doc = json.loads(intents_now[0].read_text(encoding="utf-8"))
+        expected_bytes = (
+            json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n"
+        ).encode("utf-8")
+        assert intent_doc["state_filename"] == "phone.json"
+        assert intent_doc["record_sha256"] == turbo_freeze.hash_freeze_record_bytes(expected_bytes)
+        guard_seen_before_pr_write[0] = True
         real_atomic_pr(path, payload)
 
     pr_client = NativeTurboClient(paths=pr_paths, list_devices_fn=lambda: [])
@@ -7683,6 +7701,7 @@ def test_round81_retained_owner_unwind_sigstop_boundary_and_partial_rollback_gua
             with pytest.raises(KeyboardInterrupt, match="PID 1 rollback pidfd"):
                 pr_client.freeze_device("phone", exclusive_cgroup=False)
         assert pr_ki_done[0] is True
+        assert guard_seen_before_pr_write[0] is True
         assert pr_live == set()
         assert (pr_paths.native_freeze_dir / "phone.json").exists()
         assert [p for p in thaw_intent_paths(pr_paths.native_freeze_dir, "phone") if p.exists()]
@@ -7716,12 +7735,22 @@ def test_round81_retained_owner_unwind_sigstop_boundary_and_partial_rollback_gua
     (p85 / "cgroup").write_text("0::/simbox/x86sim-phone\n", encoding="utf-8")
 
     cg_writes = [0]
+    guard_seen_before_cg_write = [False]
     real_write_cg_r81 = turbo_pool._write_cgroup_freeze_value
 
     def _cg_write_fail_first(path: Path, payload: Any) -> None:
         cg_writes[0] += 1
         if cg_writes[0] == 1:
             raise OSError(errno_mod.EIO, "provisional cgroup save failed before rename")
+        intents_now = [p for p in thaw_intent_paths(path.parent, "phone") if p.exists()]
+        assert intents_now
+        intent_doc = json.loads(intents_now[0].read_text(encoding="utf-8"))
+        expected_bytes = (
+            json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n"
+        ).encode("utf-8")
+        assert intent_doc["state_filename"] == "phone.json"
+        assert intent_doc["record_sha256"] == turbo_freeze.hash_freeze_record_bytes(expected_bytes)
+        guard_seen_before_cg_write[0] = True
         real_atomic_pr(path, payload)
 
     def _cg_cancel_on_unfreeze(freeze_file: Path, value: str, **kw: Any) -> tuple[int, int]:
@@ -7742,9 +7771,349 @@ def test_round81_retained_owner_unwind_sigstop_boundary_and_partial_rollback_gua
                 cgroup_root=cg_root,
                 exclusive_cgroup=True,
             )
+    assert guard_seen_before_cg_write[0] is True
     assert (cg_paths.native_freeze_dir / "phone.json").exists()
     assert [p for p in thaw_intent_paths(cg_paths.native_freeze_dir, "phone") if p.exists()]
     (cg_non_strict,) = cg_client.list_frozen_devices(strict=False)
     (cg_strict,) = cg_client.list_frozen_devices(strict=True)
     assert cg_non_strict.thaw_recovery_needed is True
     assert cg_strict.thaw_recovery_needed is True
+
+
+def test_round82_exclusive_retained_fd_claim_and_unwritable_guard_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR R82 PRRT_kwDOWLcHvc7EMumG and PRRT_kwDOWLcHvc7EMumI:
+    1. Concurrent caller drain and retained-owner drain across close_fd_slots,
+       close_tracked_handles, and pop_and_close_last_handle claim each descriptor exclusively
+       under lock before closing, so every descriptor closes exactly once and a reused fd
+       opened right after close is never closed by the racing thread.
+    2. When saved=False rollback cannot write a thaw-intent guard (e.g., unreadable older
+       intent blocks publication), rollback persists the recovery record before starting any
+       partial release so no PID is stranded.
+    3. When neither the guard nor pre-release save succeeds and a partial cancelled rollback
+       later retries recovery save, the saved record embeds thaw_recovery_needed=True so both
+       listing modes and warm_pool treat it as needing recovery while thaw_device recovers it."""
+    import errno as errno_mod
+    import fcntl as fcntl_mod
+    import signal as signal_mod
+    import threading as threading_mod
+
+    import simbox.fabric.warm_pool as warm_pool_mod
+    import simbox.turbo.freeze as turbo_freeze
+    import simbox.turbo.pool as turbo_pool
+    from simbox.turbo.freeze import (
+        close_fd_slots,
+        close_tracked_handles,
+        drain_retained_unclosed_fds,
+        pop_and_close_last_handle,
+        thaw_intent_paths,
+    )
+
+    real_close = os.close
+
+    # --- 1. PRRT_kwDOWLcHvc7EMumG: Exclusive descriptor claim across concurrent drains ---
+    for helper_kind in ("fd_slots", "tracked_handles", "pop_last"):
+        fd0 = os.open(os.devnull, os.O_RDONLY)
+        owned = {fd0}
+        close_counts: dict[int, int] = {fd0: 0}
+        count_lock = threading_mod.Lock()
+        reused_owned: set[int] = set()
+        barrier = threading_mod.Barrier(2, timeout=5.0)
+        close_entered = threading_mod.Event()
+        release_close = threading_mod.Event()
+
+        @contextlib.contextmanager
+        def _fail_entry() -> Iterator[None]:
+            raise KeyboardInterrupt("entry blocked")
+            yield  # pragma: no cover
+
+        def _racing_close(
+            fd: int,
+            *,
+            _owned: set[int] = owned,
+            _counts: dict[int, int] = close_counts,
+            _lock: threading_mod.Lock = count_lock,
+            _reused: set[int] = reused_owned,
+            _entered: threading_mod.Event = close_entered,
+            _rel: threading_mod.Event = release_close,
+        ) -> None:
+            with _lock:
+                _counts[fd] = _counts.get(fd, 0) + 1
+                first = _counts[fd] == 1
+                _owned.discard(fd)
+            real_close(fd)
+            if first:
+                # Immediately open a replacement fd and pause so any unguarded racing drain
+                # would observe and close the replacement if claiming were not exclusive.
+                new_fd = os.open(os.devnull, os.O_RDONLY)
+                with _lock:
+                    _reused.add(new_fd)
+                _entered.set()
+                _rel.wait(timeout=2.0)
+
+        slots_r: list[int] = [fd0]
+        handles_r: list[tuple[int, int, int]] = [(901, 11, fd0)]
+        try:
+            # Retain the owner in _RETAINED_FD_OWNERS by blocking deferral entry.
+            with monkeypatch.context() as mp:
+                mp.setattr(turbo_freeze, "_defer_sigint", _fail_entry)
+                mp.setattr(turbo_freeze, "_defer_sigint_core", _fail_entry)
+                if helper_kind == "fd_slots":
+                    assert isinstance(
+                        close_fd_slots(slots_r, closer=_racing_close), KeyboardInterrupt
+                    )
+                elif helper_kind == "tracked_handles":
+                    with pytest.raises(KeyboardInterrupt):
+                        close_tracked_handles(handles_r, closer=_racing_close)
+                else:
+                    with pytest.raises(KeyboardInterrupt):
+                        pop_and_close_last_handle(handles_r, closer=_racing_close)
+            assert close_counts[fd0] == 0
+
+            thread_errs: list[BaseException] = []
+
+            def _caller_retry(
+                _kind: str = helper_kind,
+                _bar: threading_mod.Barrier = barrier,
+                _slots: list[int] = slots_r,
+                _handles: list[tuple[int, int, int]] = handles_r,
+                _closer: Any = _racing_close,
+                _errs: list[BaseException] = thread_errs,
+                _rel: threading_mod.Event = release_close,
+            ) -> None:
+                try:
+                    _bar.wait()
+                    if _kind == "fd_slots":
+                        close_fd_slots(_slots, closer=_closer)
+                    elif _kind == "tracked_handles":
+                        close_tracked_handles(_handles, closer=_closer)
+                    else:
+                        pop_and_close_last_handle(_handles, closer=_closer)
+                except BaseException as exc:
+                    _errs.append(exc)
+                finally:
+                    _rel.set()
+
+            def _registry_drain(
+                _bar: threading_mod.Barrier = barrier,
+                _errs: list[BaseException] = thread_errs,
+                _rel: threading_mod.Event = release_close,
+            ) -> None:
+                try:
+                    _bar.wait()
+                    drain_retained_unclosed_fds()
+                except BaseException as exc:
+                    _errs.append(exc)
+                finally:
+                    _rel.set()
+
+            t_caller = threading_mod.Thread(target=_caller_retry)
+            t_reg = threading_mod.Thread(target=_registry_drain)
+            t_caller.start()
+            t_reg.start()
+            t_caller.join(timeout=10.0)
+            t_reg.join(timeout=10.0)
+            assert not t_caller.is_alive()
+            assert not t_reg.is_alive()
+            assert thread_errs == []
+            assert close_counts[fd0] == 1
+            assert drain_retained_unclosed_fds() == 0
+            assert len(reused_owned) == 1
+            rep_fd = next(iter(reused_owned))
+            # Replacement fd opened immediately after close must still be OPEN!
+            assert fcntl_mod.fcntl(rep_fd, fcntl_mod.F_GETFD) >= 0
+        finally:
+            release_close.set()
+            drain_retained_unclosed_fds()
+            for rfd in list(reused_owned):
+                reused_owned.discard(rfd)
+                with contextlib.suppress(OSError):
+                    real_close(rfd)
+            for fd in list(owned):
+                owned.discard(fd)
+                with contextlib.suppress(OSError):
+                    real_close(fd)
+
+    # Isolate synthetic PIDs from runner PID/PPID for pool & warm_pool cases below.
+    monkeypatch.setattr(os, "getpid", lambda: 99991)
+    monkeypatch.setattr(os, "getppid", lambda: 99990)
+
+    # --- 2a. PRRT_kwDOWLcHvc7EMumI: Unreadable older intent blocks guard write -> rollback
+    # saves phone.json WITHOUT beginning a partial release ---
+    u_paths = SimboxPaths(home=tmp_path / "unwritable-guard-no-partial")
+    u_paths.native_freeze_dir.mkdir(parents=True, exist_ok=True)
+    primary_intent, _ = thaw_intent_paths(u_paths.native_freeze_dir, "phone")
+    # Corrupt/unreadable older intent prevents _write_thaw_intent from overwriting it.
+    primary_intent.write_text("{corrupt-intent", encoding="utf-8")
+
+    u_sigs: list[tuple[int, int]] = []
+    u_fds: dict[int, int] = {}
+    u_live: set[int] = set()
+    u_writes = [0]
+    real_atomic_u = turbo_pool.atomic_write_json
+
+    def _u_open(pid: int, *_a: Any, **_kw: Any) -> int:
+        fd = os.open(os.devnull, os.O_RDONLY)
+        u_fds[fd] = pid
+        u_live.add(fd)
+        return fd
+
+    def _u_send(fd: int, sig: int, *_a: Any) -> None:
+        u_sigs.append((u_fds[fd], int(sig)))
+
+    def _u_close(fd: int) -> None:
+        u_live.discard(fd)
+        real_close(fd)
+
+    def _u_write(path: Path, payload: Any) -> None:
+        u_writes[0] += 1
+        if u_writes[0] == 1:
+            raise OSError(errno_mod.EIO, "initial provisional save failed")
+        real_atomic_u(path, payload)
+
+    u_client = NativeTurboClient(paths=u_paths, list_devices_fn=lambda: [])
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                turbo_pool,
+                "_discover_device_pids",
+                lambda *_a, **_kw: [(86001, 861), (86002, 862)],
+            )
+            mp.setattr(turbo_pool, "_open_verified_pidfd", _u_open)
+            mp.setattr(turbo_pool.signal, "pidfd_send_signal", _u_send, raising=False)
+            mp.setattr(turbo_pool, "atomic_write_json", _u_write)
+            mp.setattr(u_client, "ps", lambda *_a, **_kw: {})
+            mp.setattr(os, "close", _u_close)
+            with pytest.raises(IphoneBridgeError, match="Failed to save freeze metadata"):
+                u_client.freeze_device("phone", exclusive_cgroup=False)
+        assert u_live == set()
+        # No partial release was started: zero SIGCONTs sent, both PIDs stay recoverable on disk.
+        assert (86001, int(signal_mod.SIGCONT)) not in u_sigs
+        assert (86002, int(signal_mod.SIGCONT)) not in u_sigs
+        assert (u_paths.native_freeze_dir / "phone.json").exists()
+        (u_non_strict,) = u_client.list_frozen_devices(strict=False)
+        (u_strict,) = u_client.list_frozen_devices(strict=True)
+        assert u_non_strict.pids == ((86001, 861), (86002, 862))
+        assert u_non_strict.thaw_recovery_needed is True
+        assert u_strict.thaw_recovery_needed is True
+        u_idx = warm_pool_mod._build_x86sim_freeze_index(u_paths)
+        assert u_idx.by_name["phone"][0] is True and u_idx.by_name["phone"][1] is False
+    finally:
+        for fd in list(u_live):
+            u_live.discard(fd)
+            with contextlib.suppress(OSError):
+                real_close(fd)
+
+    # --- 2b. PRRT_kwDOWLcHvc7EMumI: Both guard write and pre-release save fail -> best-effort
+    # partial cancelled rollback embeds thaw_recovery_needed=True in recovery phone.json ---
+    e_paths = SimboxPaths(home=tmp_path / "embedded-recovery-flag")
+    e_fds: dict[int, int] = {}
+    e_live: set[int] = set()
+    e_cont_fds: set[int] = set()
+    e_ki_done = [False]
+    e_writes = [0]
+    e_sigs: list[tuple[int, int]] = []
+
+    def _e_open(pid: int, *_a: Any, **_kw: Any) -> int:
+        fd = os.open(os.devnull, os.O_RDONLY)
+        e_fds[fd] = pid
+        e_live.add(fd)
+        return fd
+
+    def _e_send(fd: int, sig: int, *_a: Any) -> None:
+        e_sigs.append((e_fds[fd], int(sig)))
+        if sig == signal_mod.SIGCONT:
+            e_cont_fds.add(fd)
+
+    def _e_close(fd: int) -> None:
+        e_live.discard(fd)
+        real_close(fd)
+        if fd in e_cont_fds and not e_ki_done[0]:
+            e_ki_done[0] = True
+            raise KeyboardInterrupt("cancelled closing PID A rollback pidfd")
+
+    def _e_write(path: Path, payload: Any) -> None:
+        e_writes[0] += 1
+        # Fail provisional save (#1) and pre-release fallback save (#2);
+        # succeed on final retry (#3).
+        if e_writes[0] <= 2:
+            raise OSError(errno_mod.EIO, f"transient write failure #{e_writes[0]}")
+        real_atomic_u(path, payload)
+
+    e_client = NativeTurboClient(paths=e_paths, list_devices_fn=lambda: [])
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                turbo_pool,
+                "_discover_device_pids",
+                lambda *_a, **_kw: [(87001, 871), (87002, 872)],
+            )
+            mp.setattr(turbo_pool, "_open_verified_pidfd", _e_open)
+            mp.setattr(turbo_pool.signal, "pidfd_send_signal", _e_send, raising=False)
+            mp.setattr(turbo_pool, "atomic_write_json", _e_write)
+            mp.setattr(
+                turbo_pool,
+                "_write_thaw_intent",
+                lambda *_a, **_kw: (_ for _ in ()).throw(
+                    IphoneBridgeError("guard directory temporarily unwritable")
+                ),
+            )
+            mp.setattr(e_client, "ps", lambda *_a, **_kw: {})
+            mp.setattr(os, "close", _e_close)
+            with pytest.raises(KeyboardInterrupt, match="PID A rollback pidfd"):
+                e_client.freeze_device("phone", exclusive_cgroup=False)
+        assert e_ki_done[0] is True
+        assert e_live == set()
+        assert (87001, int(signal_mod.SIGCONT)) in e_sigs
+        assert (87002, int(signal_mod.SIGCONT)) not in e_sigs
+        e_state = e_paths.native_freeze_dir / "phone.json"
+        assert e_state.exists()
+        # No separate thaw-intent file exists, yet embedded thaw_recovery_needed=True guards it!
+        assert not [p for p in thaw_intent_paths(e_paths.native_freeze_dir, "phone") if p.exists()]
+        raw_doc = json.loads(e_state.read_text(encoding="utf-8"))
+        assert raw_doc.get("thaw_recovery_needed") is True
+        (e_non_strict,) = e_client.list_frozen_devices(strict=False)
+        (e_strict,) = e_client.list_frozen_devices(strict=True)
+        assert e_non_strict.thaw_recovery_needed is True
+        assert e_strict.thaw_recovery_needed is True
+        # Warm pool index and direct lookup treat embedded
+        # thaw_recovery_needed=True as tainted.
+        e_idx = warm_pool_mod._build_x86sim_freeze_index(e_paths)
+        assert e_idx.by_name["phone"] == (True, False, None, False)
+        assert warm_pool_mod._lookup_x86sim_freeze_record(e_paths, "phone") == (True, None, False)
+        # UUID-bound embedded thaw_recovery_needed=True also taints its UUID in warm_pool.
+        udid_e = "eeeeeeee-1111-4222-8333-eeeeeeeeeeee"
+        e_uid_paths = SimboxPaths(home=tmp_path / "embedded-recovery-uuid")
+        e_uid_paths.native_freeze_dir.mkdir(parents=True, exist_ok=True)
+        (e_uid_paths.native_freeze_dir / "phone.json").write_text(
+            json.dumps(
+                {
+                    **raw_doc,
+                    "device_uuid": udid_e,
+                    "thaw_recovery_needed": True,
+                }
+            ),
+            encoding="utf-8",
+        )
+        e_uid_idx = warm_pool_mod._build_x86sim_freeze_index(e_uid_paths)
+        assert e_uid_idx.by_name["phone"] == (True, False, None, False)
+        assert e_uid_idx.tainted_uuid_basenames == {udid_e: ("phone.json",)}
+        assert warm_pool_mod._lookup_x86sim_freeze_record(e_uid_paths, "phone") == (
+            True,
+            None,
+            False,
+        )
+        # Operator/thaw_device can still recover PID B and clean up phone.json.
+        with monkeypatch.context() as mp:
+            mp.setattr(turbo_pool, "_open_verified_pidfd", _e_open)
+            mp.setattr(turbo_pool.signal, "pidfd_send_signal", _e_send, raising=False)
+            mp.setattr(os, "close", _e_close)
+            thaw_res = e_client.thaw_device("phone")
+        assert thaw_res["resumed_processes"] == 2
+        assert not e_state.exists()
+    finally:
+        for fd in list(e_live):
+            e_live.discard(fd)
+            with contextlib.suppress(OSError):
+                real_close(fd)

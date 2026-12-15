@@ -2090,6 +2090,16 @@ def _inspect_x86sim_freeze_file_with_digest(
     rec = FrozenDeviceRecord.from_dict(doc)
     if rec is None:
         return True, False, None, False, raw_sha256, None, False
+    if rec.thaw_recovery_needed:
+        return (
+            True,
+            False,
+            rec.device_uuid,
+            False,
+            raw_sha256,
+            freeze_record_fingerprint(rec),
+            False,
+        )
     return True, True, rec.device_uuid, False, raw_sha256, freeze_record_fingerprint(rec), False
 
 
@@ -2098,7 +2108,7 @@ def _inspect_x86sim_freeze_file(freeze_path: Path) -> tuple[bool, bool, str | No
     exists, valid, rec_uuid, read_error, _sha, _fp, _cleared = (
         _inspect_x86sim_freeze_file_with_digest(freeze_path)
     )
-    return exists, valid, rec_uuid, read_error
+    return exists, valid, (rec_uuid if valid else None), read_error
 
 
 def _read_x86sim_thaw_intent_file(intent_path: Path) -> tuple[dict[str, Any] | None, bool]:
@@ -2450,7 +2460,14 @@ def _build_x86sim_freeze_index(paths: SimboxPaths) -> _X86SimFreezeIndex:
             and (not valid or read_error)
             and valid_basename in intent_uuids_by_filename
         )
-        if digest_taint or fp_taint or unreadable_taint or damaged_intent_taint:
+        embedded_recovery_taint = exists and not valid and rec_uuid is not None
+        if (
+            digest_taint
+            or fp_taint
+            or unreadable_taint
+            or damaged_intent_taint
+            or embedded_recovery_taint
+        ):
             taint_uuids: set[str] = set()
             if digest_taint and raw_sha256 is not None:
                 taint_uuids.update(tainted_digests.get(raw_sha256, ()))
@@ -2615,9 +2632,9 @@ def _lookup_x86sim_freeze_record(
                 break
         if is_cleared:
             return (True, None, False) if intent_present else (False, None, False)
-        if intent_tainted:
+        if intent_tainted or not valid:
             return True, None, read_error
-    return exists, rec_uuid, read_error
+    return exists, (rec_uuid if valid else None), read_error
 
 
 def _x86sim_freeze_record_matches(
