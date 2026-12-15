@@ -1,13 +1,14 @@
-"""PEP 562 lazy CLI registration and handlers for ``build``, ``test``, ``verify``, and ``replay``."""  # noqa: E501
+"""Lazy CLI registration and dispatch for named workflows and fabric steps."""
 
 from __future__ import annotations
 
 import argparse
 import os
 import re
+import shlex
 import sys
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from simbox.cli.common import (
     optional_cli_path,
@@ -117,6 +118,7 @@ def _load_optional_spec(raw_spec: str | None) -> tuple[SimboxProjectSpec | None,
 def _add_remote_mesh_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--console",
+        "--console-url",
         default=None,
         metavar="URL",
         help=f"Optional remote mesh console URL (or set ${_CONSOLE_ENV_VAR}).",
@@ -133,15 +135,24 @@ def _add_step_runner_flags(
     parser: argparse.ArgumentParser,
     *,
     backend_choices: tuple[str, ...],
-    step_choices: tuple[str, ...],
-    default_step: str,
+    step_choices: tuple[str, ...] = (),
+    default_step: str | None = None,
 ) -> None:
-    parser.add_argument(
-        "--step",
-        choices=step_choices,
-        default=default_step,
-        help=f"Fabric workflow step kind (default: {default_step}).",
-    )
+    named = default_step is None
+    if named:
+        parser.add_argument("workflow", metavar="NAME", help="Workflow declared in simbox.toml.")
+        cast(Any, parser).double_dash_tail_dest = "cmd"
+    else:
+        group = parser.add_mutually_exclusive_group()
+        group.add_argument(
+            "--workflow", metavar="NAME", help=f"Run a named {default_step} workflow."
+        )
+        group.add_argument(
+            "--step",
+            choices=step_choices,
+            default=default_step,
+            help=f"Fabric workflow step kind (default: {default_step}).",
+        )
     parser.add_argument(
         "--workspace",
         default=None,
@@ -222,19 +233,22 @@ def _add_step_runner_flags(
         help="Expected remote mesh enrollment ID when reattaching to a pinned node.",
     )
     parser.add_argument("--spec", default=None, metavar="FILE", help="Path to simbox.toml spec.")
+    if named:
+        parser.set_defaults(timeout=120.0)
+    else:
+        parser.add_argument(
+            "--timeout",
+            type=float,
+            default=120.0,
+            metavar="SECS",
+            help="Remote waiter HTTP timeout in seconds (1..300; default: 120).",
+        )
     parser.add_argument(
-        "--timeout",
+        "--timeout" if named else "--exec-timeout",
+        dest="exec_timeout",
         type=float,
-        default=120.0,
         metavar="SECS",
-        help="Remote waiter HTTP timeout in seconds (1..300; default: 120).",
-    )
-    parser.add_argument(
-        "--exec-timeout",
-        type=float,
-        default=600.0,
-        metavar="SECS",
-        help="Step execution timeout in seconds (1..1800; default: 600).",
+        help="Step execution timeout in seconds (1..1800; defaults to workflow timeout or 600).",
     )
     parser.add_argument(
         "--dry-run",
@@ -244,7 +258,7 @@ def _add_step_runner_flags(
     _add_remote_mesh_flags(parser)
     parser.add_argument(
         "cmd",
-        nargs=argparse.REMAINDER,
+        nargs="*" if named else argparse.REMAINDER,
         help="Allowlisted build/test command (pass after '--', e.g. -- swift build).",
     )
 
@@ -253,7 +267,29 @@ def register_workflow_parsers(
     subparsers: argparse._SubParsersAction[Any],
     json_parent: argparse.ArgumentParser,
 ) -> None:
-    """Register top-level ``build``, ``test``, ``verify``, and ``replay`` commands."""
+    """Register named workflows and direct step commands."""
+    workflow = subparsers.add_parser(
+        "workflow",
+        parents=[json_parent],
+        allow_abbrev=False,
+        help="List or run named workflows from simbox.toml.",
+    )
+    actions = workflow.add_subparsers(dest="workflow_action", required=True)
+    listing = actions.add_parser(
+        "list",
+        parents=[json_parent],
+        allow_abbrev=False,
+        help="Show declared workflows and effective commands.",
+    )
+    listing.add_argument("--spec", metavar="FILE", help="Path to simbox.toml spec.")
+    run = actions.add_parser(
+        "run",
+        parents=[json_parent],
+        allow_abbrev=False,
+        help="Run a named workflow, optionally overriding argv after '--'.",
+    )
+    _add_step_runner_flags(run, backend_choices=_BUILD_BACKENDS)
+
     build_p = subparsers.add_parser(
         "build",
         parents=[json_parent],
@@ -482,51 +518,105 @@ def _format_replay_result(result: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _require_project_spec(spec: SimboxProjectSpec | None) -> SimboxProjectSpec:
+    if spec is None:
+        raise FabricError(
+            "No simbox.toml found", hint="Pass --spec PATH or run 'simbox fabric init'."
+        )
+    return spec
+
+
+def _handle_workflow_list(args: argparse.Namespace) -> int:
+    from simbox.fabric.workflows import list_workflows
+
+    spec, _ = _load_optional_spec(args.spec)
+    steps = list_workflows(_require_project_spec(spec))
+    if args.json:
+        rows = [
+            {
+                **step.workflow.to_dict(),
+                "platform": step.platform,
+                "preset": step.preset,
+                "runtime": step.runtime,
+                "preferred_backends": list(step.preferred_backends),
+            }
+            for step in steps
+        ]
+        _emit_json({"ok": True, "workflows": rows})
+    else:
+        lines = [
+            f"{step.workflow.name}  {step.kind.value}  platform={step.platform or '-'}  "
+            f"device={step.workflow.device or '-'}  {shlex.join(step.command) or '-'}"
+            for step in steps
+        ]
+        print_output("\n".join(lines) or "No workflows declared.")
+    return 0
+
+
 def _handle_build_or_test(paths: SimboxPaths, args: argparse.Namespace) -> int:
-    cmd = strip_leading_double_dash(args.cmd)
-    if not cmd:
+    cmd = args.cmd if args.command == "workflow" else strip_leading_double_dash(args.cmd)
+    if not cmd and args.workflow is None:
         raise FabricError(
             f"'simbox {args.command}' requires a command after '--' (e.g. -- swift build)",
             hint="Pass an allowlisted build/test command after '--'.",
         )
     env_map = parse_kv_pairs(list(args.env or ()))
     spec, _ = _load_optional_spec(args.spec)
-    remote_client = _build_optional_remote_client(args)
-
-    step_enum = resolve_attr("StepKind")(args.step)
     backend_enum = resolve_attr("BackendKind")
     preferred_backends = tuple(backend_enum(b) for b in (args.backend or ()))
     ws_root = optional_cli_path(args.workspace, "--workspace", err_cls=FabricError)
-
-    req = resolve_attr("FabricStepRequest")(
-        step=step_enum,
-        command=tuple(cmd),
+    options = dict(
         cwd=args.cwd,
         workspace_root=ws_root,
         output_artifact=args.output,
         output_kind=args.output_kind,
         expected_source_rev=args.source_rev,
         allow_dirty=bool(args.allow_dirty),
-        env=env_map,
         platform=args.platform,
         runtime=args.runtime,
         required_arch=args.arch,
         require_gpu=bool(args.gpu),
-        preferred_backends=preferred_backends,
         required_labels=tuple(args.label or ()),
-        target_node_id=args.node,
         op_id=args.op_id,
         expected_enrollment_id=args.enrollment_id,
-        timeout_seconds=args.timeout,
-        exec_timeout_seconds=args.exec_timeout,
         dry_run=bool(args.dry_run),
     )
-    receipt = resolve_attr("run_fabric_step")(
-        paths,
-        req,
-        spec=spec,
-        remote_client=remote_client,
-    )
+    if args.workflow is not None:
+        from simbox.fabric.workflows import execute_named_workflow
+
+        receipt = execute_named_workflow(
+            paths,
+            _require_project_spec(spec),
+            args.workflow,
+            expected_kind=None
+            if args.command == "workflow"
+            else resolve_attr("StepKind")(args.command),
+            command_override=cmd or None,
+            node_override=args.node,
+            backend_override=preferred_backends or None,
+            timeout_override=args.exec_timeout,
+            extra_env=env_map,
+            mesh_timeout=args.timeout,
+            remote_client=_build_optional_remote_client(args),
+            **options,
+        )
+    else:
+        req = resolve_attr("FabricStepRequest")(
+            step=resolve_attr("StepKind")(args.step),
+            command=tuple(cmd),
+            env=env_map,
+            preferred_backends=preferred_backends,
+            target_node_id=args.node,
+            timeout_seconds=args.timeout,
+            exec_timeout_seconds=600.0 if args.exec_timeout is None else args.exec_timeout,
+            **options,
+        )
+        receipt = resolve_attr("run_fabric_step")(
+            paths,
+            req,
+            spec=spec,
+            remote_client=_build_optional_remote_client(args),
+        )
     payload = receipt.to_dict()
     if args.json:
         _emit_json(payload)
@@ -625,11 +715,13 @@ def handle_workflow_command(
     *,
     config: SimboxConfig | None = None,
 ) -> int:
-    """Dispatch ``build``, ``test``, ``verify``, and ``replay`` commands."""
+    """Dispatch named workflows and direct step commands."""
     _ = config
-    if args.command in {"build", "test", "verify"}:
+    if args.command == "workflow" and args.workflow_action == "list":
+        return _handle_workflow_list(args)
+    if args.command in {"workflow", "build", "test", "verify"}:
         _check_platform(args)
-    if args.command in {"build", "test"}:
+    if args.command in {"workflow", "build", "test"}:
         return _handle_build_or_test(paths, args)
     if args.command == "verify":
         return _handle_verify(paths, args)

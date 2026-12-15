@@ -239,7 +239,7 @@ def _handle_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
     if args.command in {"join", "mesh"}:
         return handle_mesh_command(paths, args, config=config)
 
-    if args.command in {"build", "test", "verify", "replay"}:
+    if args.command in {"workflow", "build", "test", "verify", "replay"}:
         return handle_workflow_command(paths, args, config=config)
 
     if args.command == "sweep":
