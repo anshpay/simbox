@@ -12,6 +12,7 @@ from simbox.cli import main
 from simbox.compat import (
     UPSTREAM_COMPAT_BASELINES,
     X86SIM_NONBLOCKING_AOT_MIN_VERSION,
+    assess_upstream_compatibility,
     check_upstream_compatibility,
     get_upstream_baseline,
     is_at_least_version,
@@ -49,6 +50,70 @@ class TestUpstreamCompatibility:
         bad_engine: Any = None
         assert get_upstream_baseline(bad_engine) is None
         assert get_upstream_baseline("xtool\x00") is None
+
+    @pytest.mark.parametrize(
+        ("release", "status", "aot"),
+        [
+            ("v0.12.6", "older", False),
+            ("0.12.9-rc.1", "older", False),
+            (" V0.12.9 ", "matched", False),
+            ("0.12.9+local", "unknown", False),
+            ("0.12.10", "newer", False),
+            ("v0.13.1-rc.1", "newer", False),
+            ("v0.13.1", "newer", True),
+            ("0.13.1+build.42", "newer", True),
+            ("0.15.2-beta.1", "newer", True),
+            ("v0.15.2", "newer", True),
+            ("v0.15.2oops", "unknown", False),
+            ("vv0.15.2", "unknown", False),
+            ("0.15.\uff12", "unknown", False),
+        ],
+    )
+    def test_x86sim_assessment(
+        self, release: str, status: str, aot: bool, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        result = assess_upstream_compatibility(" Native ", release)
+        assert result.engine == "x86sim"
+        assert result.observed == normalize_version_tag(release)
+        assert result.verified_tag == "v0.12.9"
+        assert result.verified_version == "0.12.9"
+        assert result.status == status
+        assert result.features == {"nonblocking_aot_install": aot}
+        assert result.warning == check_upstream_compatibility("x86sim", release, emit_warning=False)
+        assert caplog.records == []
+        if status == "matched":
+            assert result.warning is None
+        else:
+            assert result.warning is not None
+            assert "differs from simbox's verified compatibility baseline" in result.warning
+            assert "--tag v0.12.9" in result.warning
+            if status in ("older", "newer"):
+                assert status in result.warning
+
+    @pytest.mark.parametrize("release", [None, " ", "0.15.2\n", "v0.15.2\x00"])
+    def test_missing_or_invalid_observation(self, release: str | None) -> None:
+        result = assess_upstream_compatibility("x86sim", release)
+        assert result.observed is None
+        assert result.status == "unknown"
+        assert result.warning is None
+        assert result.features == {"nonblocking_aot_install": False}
+
+    def test_other_engines_have_no_x86sim_features(self) -> None:
+        unknown = assess_upstream_compatibility("other", "v0.15.2")
+        assert unknown.status == "unknown"
+        assert unknown.verified_tag is unknown.verified_version is unknown.warning is None
+        assert unknown.features == {}
+
+        nightly = assess_upstream_compatibility("reims", "nightly-2026-12-11.945a4de")
+        assert nightly.engine == "reims-vgpu"
+        assert nightly.status == "unknown"
+        assert nightly.warning is not None and "~7 days" in nightly.warning
+        assert nightly.features == {}
+        assert assess_upstream_compatibility("reims", "2026-12-07.abc5591").status == "matched"
+
+        xtool = assess_upstream_compatibility("xtool", "2.0.0-beta.10")
+        assert xtool.status == "newer"
+        assert xtool.features == {}
 
     def test_normalize_version_tag(self) -> None:
         assert normalize_version_tag("v0.12.9") == "0.12.9"

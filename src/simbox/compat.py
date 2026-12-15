@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass
+from typing import Literal
 
 logger = logging.getLogger("simbox.compat")
 
@@ -177,50 +178,96 @@ def get_upstream_baseline(engine: str) -> UpstreamBaseline | None:
     return UPSTREAM_COMPAT_BASELINES.get(canonical)
 
 
+_Comparison = Literal["matched", "older", "newer", "unknown"]
+
+
+@dataclass(frozen=True)
+class UpstreamCompatStatus:
+    """Baseline comparison and version-derived feature hints, without live probing."""
+
+    engine: str
+    observed: str | None
+    verified_tag: str | None
+    verified_version: str | None
+    status: _Comparison
+    warning: str | None
+    features: dict[str, bool]
+
+
+def _compare_release(baseline: UpstreamBaseline, observed: str | None) -> _Comparison:
+    if observed is None:
+        return "unknown"
+    if observed in (
+        normalize_version_tag(baseline.verified_tag),
+        normalize_version_tag(baseline.verified_version),
+    ):
+        return "matched"
+
+    actual = _parse_semver_key(observed)
+    verified = _parse_semver_key(baseline.verified_version)
+    # Equal precedence (e.g. a different build) does not establish release identity.
+    if actual is None or verified is None or actual == verified:
+        return "unknown"
+    return "older" if actual < verified else "newer"
+
+
+def _drift_warning(baseline: UpstreamBaseline, display_ref: str, status: _Comparison) -> str:
+    direction = f"this release is {status}. " if status in ("older", "newer") else ""
+    warning_msg = (
+        f"Upstream {baseline.engine} release {display_ref!r} differs from simbox's "
+        f"verified compatibility baseline ({baseline.verified_tag}); "
+        f"{direction}CLI flags or JSON schemas may differ. Pin with '--tag "
+        f"{baseline.verified_tag}' if you hit regressions."
+    )
+    if baseline.engine == "reims-vgpu" and _is_reims_nightly_tag(display_ref):
+        warning_msg += (
+            f" Note: upstream {baseline.repo} deletes nightly-* releases ~7 days "
+            f"after publication; prefer a weekly release tag (such as {baseline.verified_tag}) "
+            "or latest-stable discovery for reproducible installs."
+        )
+    return warning_msg
+
+
+def assess_upstream_compatibility(engine: str, version_or_tag: str | None) -> UpstreamCompatStatus:
+    """Compare a release without logging. Only normalized baseline refs count as matched.
+
+    The installer can select newer releases. Feature thresholds describe expected
+    capabilities independently of verification of the full CLI and JSON schema.
+    Unknown engines have no baseline. Unordered tags can still trigger drift warnings.
+    """
+    baseline = get_upstream_baseline(engine)
+    observed = normalize_version_tag(version_or_tag)
+    if baseline is None:
+        return UpstreamCompatStatus(engine, observed, None, None, "unknown", None, {})
+
+    status = _compare_release(baseline, observed)
+    warning = None
+    if observed is not None and version_or_tag is not None and status != "matched":
+        warning = _drift_warning(baseline, version_or_tag.strip(), status)
+
+    features = {}
+    if baseline.engine == "x86sim":
+        features["nonblocking_aot_install"] = supports_nonblocking_aot_install(observed)
+    return UpstreamCompatStatus(
+        engine=baseline.engine,
+        observed=observed,
+        verified_tag=baseline.verified_tag,
+        verified_version=baseline.verified_version,
+        status=status,
+        warning=warning,
+        features=features,
+    )
+
+
 def check_upstream_compatibility(
     engine: str,
     version_or_tag: str | None,
     *,
     emit_warning: bool = True,
 ) -> str | None:
-    """Compare an installed or target upstream version against simbox's verified baseline.
-
-    Returns a clear warning message when ``version_or_tag`` differs from the verified
-    baseline, or ``None`` when matching or unknown. For ``reims-vgpu`` ``nightly-*`` tags,
-    appends expiry guidance explaining that upstream deletes nightly releases ~7 days after
-    publication.
-    """
-    baseline = get_upstream_baseline(engine)
-    if baseline is None or not isinstance(version_or_tag, str):
-        return None
-    observed = normalize_version_tag(version_or_tag)
-    if observed is None:
-        return None
-    expected_refs = {
-        ref
-        for ref in (
-            normalize_version_tag(baseline.verified_tag),
-            normalize_version_tag(baseline.verified_version),
-        )
-        if ref is not None
-    }
-    if observed in expected_refs:
-        return None
-
-    display_ref = version_or_tag.strip()
-    warning_msg = (
-        f"Upstream {baseline.engine} release {display_ref!r} differs from simbox's "
-        f"verified compatibility baseline ({baseline.verified_tag}); "
-        "CLI flags or JSON schemas may differ. Pin with '--tag "
-        f"{baseline.verified_tag}' if you hit regressions."
-    )
-    if baseline.engine == "reims-vgpu" and _is_reims_nightly_tag(observed):
-        warning_msg += (
-            f" Note: upstream {baseline.repo} deletes nightly-* releases ~7 days "
-            f"after publication; prefer a weekly release tag (such as {baseline.verified_tag}) "
-            "or latest-stable discovery for reproducible installs."
-        )
-    if emit_warning:
+    """Return the baseline drift warning and optionally log it."""
+    warning_msg = assess_upstream_compatibility(engine, version_or_tag).warning
+    if emit_warning and warning_msg is not None:
         logger.warning("%s", warning_msg)
     return warning_msg
 
@@ -229,6 +276,8 @@ __all__ = [
     "UPSTREAM_COMPAT_BASELINES",
     "X86SIM_NONBLOCKING_AOT_MIN_VERSION",
     "UpstreamBaseline",
+    "UpstreamCompatStatus",
+    "assess_upstream_compatibility",
     "check_upstream_compatibility",
     "get_upstream_baseline",
     "is_at_least_version",
