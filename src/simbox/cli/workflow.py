@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from simbox.config import SimboxConfig
     from simbox.fabric.drivers.remote_mesh import RemoteMeshClient
     from simbox.fabric.models import SimboxProjectSpec
+    from simbox.fabric.runner import FabricStepRequest
 
 _AUTH_ENV_VAR = "SIMBOX_AUTH_TOKEN"
 _CONSOLE_ENV_VAR = "SIMBOX_CONSOLE_URL"
@@ -167,6 +168,7 @@ def _add_step_runner_flags(
     )
     parser.add_argument(
         "--output",
+        *(("--output-artifact",) if default_step == "test" else ()),
         default=None,
         metavar="REL",
         help="Relative output artifact path to store/sync via CAS after exit 0.",
@@ -311,6 +313,23 @@ def register_workflow_parsers(
     )
     _add_step_runner_flags(
         test_p, backend_choices=_TEST_BACKENDS, step_choices=_TEST_STEP_CHOICES, default_step="test"
+    )
+
+    test_p.add_argument(
+        "--shards", type=int, metavar="N", help="Split test targets into up to N shards (1..64)."
+    )
+    test_p.add_argument(
+        "--shard-target",
+        action="append",
+        metavar="TARGET",
+        help="Test target or suite (repeatable). Replaces {targets} or appends to the command.",
+    )
+    test_p.add_argument(
+        "--max-concurrency",
+        type=int,
+        default=4,
+        metavar="N",
+        help="Maximum concurrent shards (1..64, default 4).",
     )
 
     verify_p = subparsers.add_parser(
@@ -555,7 +574,102 @@ def _handle_workflow_list(args: argparse.Namespace) -> int:
     return 0
 
 
+def _validate_sharding(args: argparse.Namespace) -> None:
+    if args.shards is None:
+        if args.shard_target:
+            raise FabricError("--shard-target requires --shards", hint="Pass --shards N (1..64).")
+        return
+    if not args.shard_target:
+        raise FabricError(
+            "--shards requires at least one --shard-target",
+            hint="Repeat --shard-target TARGET for each test or suite.",
+        )
+    if args.output is not None or args.op_id is not None:
+        raise FabricError(
+            "Cannot combine --shards with --output/--output-artifact or --op-id",
+            hint="Remove shared output paths and operation IDs when sharding.",
+        )
+    if args.workflow is not None:
+        raise FabricError(
+            "Cannot combine --shards with --workflow",
+            hint="Pass the test command directly after '--'.",
+        )
+
+    from simbox.fabric.mesh_protocol import MAX_TEST_SHARDS
+
+    for flag, count in (("--shards", args.shards), ("--max-concurrency", args.max_concurrency)):
+        if not 1 <= count <= MAX_TEST_SHARDS:
+            raise FabricError(f"{flag} must be between 1 and {MAX_TEST_SHARDS}")
+
+
+def _handle_sharded_test(
+    paths: SimboxPaths,
+    args: argparse.Namespace,
+    request: FabricStepRequest,
+    spec: SimboxProjectSpec | None,
+) -> int:
+    from dataclasses import asdict
+
+    from simbox.fabric.runner import discover_fabric_executors
+    from simbox.fabric.sharding import run_sharded_test_step
+
+    client = _build_optional_remote_client(args)
+    executors = nodes = None
+    if request.dry_run:
+        # The planner requires a snapshot and applies the spec to it itself.
+        executors, nodes = discover_fabric_executors(paths, remote_client=client)
+    result = run_sharded_test_step(
+        paths,
+        request,
+        targets=args.shard_target,
+        shard_count=args.shards,
+        max_concurrency=args.max_concurrency,
+        dry_run=request.dry_run,
+        spec=spec,
+        remote_client=client,
+        executors=executors,
+        nodes=nodes,
+    )
+    if isinstance(result, tuple):
+        if args.json:
+            _emit_json(
+                {
+                    "ok": True,
+                    "dry_run": True,
+                    "total_shards": len(result),
+                    "total_targets": sum(len(plan.targets) for plan in result),
+                    "shards": [asdict(plan) for plan in result],
+                }
+            )
+        else:
+            print_output(f"Dry-run: {len(result)} planned shards")
+            for plan in result:
+                print_output(
+                    f"Shard {plan.shard_index}  {plan.assigned_node_id} [{plan.assigned_backend}]"
+                    f"  targets={len(plan.targets)}"
+                )
+        return 0
+
+    if args.json:
+        _emit_json({"dry_run": False, **asdict(result)})
+    else:
+        print_output(f"{result.passed_shards}/{result.total_shards} shards passed")
+        for shard in result.shards:
+            print_output(
+                f"Shard {shard.shard_index}  {shard.node_id or '-'} [{shard.backend or '-'}]"
+                f"  targets={len(shard.targets)}  {'PASS' if shard.ok else 'FAIL'}"
+                f"  exit={shard.exit_code}"
+            )
+            if shard.error:
+                print_output(f"  {shard.error}")
+        for warning in result.warnings:
+            print_output(f"Warning: {warning}")
+    return 0 if result.ok else 1
+
+
 def _handle_build_or_test(paths: SimboxPaths, args: argparse.Namespace) -> int:
+    if args.command == "test":
+        _validate_sharding(args)
     cmd = args.cmd if args.command == "workflow" else strip_leading_double_dash(args.cmd)
     if not cmd and args.workflow is None:
         raise FabricError(
@@ -613,6 +727,8 @@ def _handle_build_or_test(paths: SimboxPaths, args: argparse.Namespace) -> int:
             exec_timeout_seconds=600.0 if args.exec_timeout is None else args.exec_timeout,
             **options,
         )
+        if args.command == "test" and args.shards is not None:
+            return _handle_sharded_test(paths, args, req, spec)
         receipt = resolve_attr("run_fabric_step")(
             paths,
             req,
