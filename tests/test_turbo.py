@@ -8800,3 +8800,177 @@ def test_round84_ambiguous_indexed_owner_double_ki_retry_and_surviving_copy_guar
             s_live.discard(fd)
             with contextlib.suppress(OSError):
                 real_close(fd)
+
+
+def test_round85_rollback_readback_cancellation_keeps_recovery_active(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR R85 PRRT_kwDOWLcHvc7ENn63:
+    A second KeyboardInterrupt or real SIGINT during _read_bounded_json_file() read-back
+    in _rollback_freeze() must not escape recovery:
+    1. When phone.json was already published before the first KI and read-back is hit by a
+       second KI or real SIGINT, read-back confirms the record and keeps it without SIGCONT.
+    2. When phone.json was NOT published and read-back is interrupted once (or on every read
+       plus retry), rollback still proceeds to the retry or best-effort release before
+       propagating KeyboardInterrupt."""
+    import errno as errno_mod
+    import signal as signal_mod
+
+    import simbox.turbo.pool as turbo_pool
+
+    real_close = os.close
+    real_atomic_write = turbo_pool.atomic_write_json
+    real_read_bounded = turbo_pool._read_bounded_json_file
+
+    monkeypatch.setattr(os, "getpid", lambda: 99991)
+    monkeypatch.setattr(os, "getppid", lambda: 99990)
+
+    # Ensure real SIGINT delivers KeyboardInterrupt during this test even under background runners.
+    orig_sigint = signal_mod.getsignal(signal_mod.SIGINT)
+    orig_sigmask = (
+        signal_mod.pthread_sigmask(signal_mod.SIG_BLOCK, set())
+        if hasattr(signal_mod, "pthread_sigmask")
+        else None
+    )
+    signal_mod.signal(signal_mod.SIGINT, signal_mod.default_int_handler)
+    if hasattr(signal_mod, "pthread_sigmask"):
+        signal_mod.pthread_sigmask(signal_mod.SIG_UNBLOCK, {signal_mod.SIGINT})
+
+    try:
+        for mode in (
+            "published_readback_ki",
+            "published_readback_real_sigint",
+            "absent_readback_real_sigint",
+            "absent_readback_ki_retry_saves",
+            "absent_readback_ki_falls_back_to_release",
+        ):
+            paths = SimboxPaths(home=tmp_path / f"rb-{mode}")
+            fds: dict[int, int] = {}
+            live: set[int] = set()
+            sigs: list[tuple[int, int]] = []
+            writes = [0]
+            reads = [0]
+
+            def _open_fn(
+                pid: int,
+                *_a: Any,
+                _fds: dict[int, int] = fds,
+                _live: set[int] = live,
+                **_kw: Any,
+            ) -> int:
+                fd = os.open(os.devnull, os.O_RDONLY)
+                _fds[fd] = pid
+                _live.add(fd)
+                return fd
+
+            def _send_fn(
+                fd: int,
+                sig: int,
+                *_a: Any,
+                _fds: dict[int, int] = fds,
+                _sigs: list[tuple[int, int]] = sigs,
+            ) -> None:
+                _sigs.append((_fds[fd], int(sig)))
+
+            def _close_fn(fd: int, *, _live: set[int] = live) -> None:
+                _live.discard(fd)
+                real_close(fd)
+
+            def _write_fn(
+                path: Path,
+                payload: Any,
+                *,
+                _mode: str = mode,
+                _wc: list[int] = writes,
+            ) -> None:
+                _wc[0] += 1
+                if _wc[0] == 1:
+                    raise OSError(errno_mod.EIO, "provisional save failed")
+                if _wc[0] == 2:
+                    if _mode in {"published_readback_ki", "published_readback_real_sigint"}:
+                        real_atomic_write(path, payload)
+                    raise KeyboardInterrupt("first pre-release save interrupted")
+                if _wc[0] == 3 and _mode == "absent_readback_ki_falls_back_to_release":
+                    raise KeyboardInterrupt("second pre-release save interrupted")
+                real_atomic_write(path, payload)
+
+            def _read_fn(
+                path: Path,
+                *,
+                max_bytes: int,
+                raise_on_io_error: bool = False,
+                _mode: str = mode,
+                _rc: list[int] = reads,
+            ) -> dict[str, Any]:
+                _rc[0] += 1
+                if (
+                    _mode
+                    in {
+                        "published_readback_real_sigint",
+                        "absent_readback_real_sigint",
+                    }
+                    and _rc[0] == 1
+                ):
+                    # Raise real SIGINT while inside defer_sigint() — must be deferred until
+                    # read-back finishes and matched is captured on the first attempt!
+                    signal_mod.raise_signal(signal_mod.SIGINT)
+                    return real_read_bounded(
+                        path, max_bytes=max_bytes, raise_on_io_error=raise_on_io_error
+                    )
+                if _mode == "published_readback_ki" and _rc[0] == 1:
+                    raise KeyboardInterrupt("injected KI during read-back #1")
+                if _mode == "absent_readback_ki_retry_saves" and _rc[0] == 1:
+                    raise KeyboardInterrupt("injected KI during absent read-back #1")
+                if _mode == "absent_readback_ki_falls_back_to_release":
+                    raise KeyboardInterrupt(f"persistent KI during read-back #{_rc[0]}")
+                return real_read_bounded(
+                    path, max_bytes=max_bytes, raise_on_io_error=raise_on_io_error
+                )
+
+            client = NativeTurboClient(paths=paths, list_devices_fn=lambda: [])
+            try:
+                with monkeypatch.context() as mp:
+                    mp.setattr(
+                        turbo_pool,
+                        "_discover_device_pids",
+                        lambda *_a, **_kw: [(97001, 971), (97002, 972)],
+                    )
+                    mp.setattr(turbo_pool, "_open_verified_pidfd", _open_fn)
+                    mp.setattr(turbo_pool.signal, "pidfd_send_signal", _send_fn, raising=False)
+                    mp.setattr(
+                        turbo_pool,
+                        "_write_thaw_intent",
+                        lambda *_a, **_kw: (_ for _ in ()).throw(
+                            IphoneBridgeError("guard unwritable")
+                        ),
+                    )
+                    mp.setattr(turbo_pool, "atomic_write_json", _write_fn)
+                    mp.setattr(turbo_pool, "_read_bounded_json_file", _read_fn)
+                    mp.setattr(client, "ps", lambda *_a, **_kw: {})
+                    mp.setattr(os, "close", _close_fn)
+                    with pytest.raises(KeyboardInterrupt, match="first pre-release save"):
+                        client.freeze_device("phone", exclusive_cgroup=False)
+                assert live == set()
+                state_path = paths.native_freeze_dir / "phone.json"
+                if mode in {"published_readback_real_sigint", "absent_readback_real_sigint"}:
+                    assert reads[0] == 1
+                if mode == "absent_readback_ki_falls_back_to_release":
+                    # Best-effort release resumed BOTH stopped PIDs despite read-back KIs!
+                    assert (97001, int(signal_mod.SIGCONT)) in sigs
+                    assert (97002, int(signal_mod.SIGCONT)) in sigs
+                    assert not state_path.exists()
+                else:
+                    # Record confirmed/retried cleanly with full stopped set and ZERO SIGCONT!
+                    assert not any(sig == int(signal_mod.SIGCONT) for _, sig in sigs)
+                    assert state_path.exists()
+                    (rec,) = client.list_frozen_devices(strict=True)
+                    assert rec.pids == ((97001, 971), (97002, 972))
+            finally:
+                for fd in list(live):
+                    live.discard(fd)
+                    with contextlib.suppress(OSError):
+                        real_close(fd)
+    finally:
+        signal_mod.signal(signal_mod.SIGINT, orig_sigint)
+        if orig_sigmask is not None and signal_mod.SIGINT in orig_sigmask:
+            signal_mod.pthread_sigmask(signal_mod.SIG_BLOCK, {signal_mod.SIGINT})
