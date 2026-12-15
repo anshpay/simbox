@@ -14,8 +14,8 @@ Not every backend has the same technical capabilities—or the same legal and li
 
 | Backend ID | Engine or host toolchain | Verification evidence | Provenance class |
 | --- | --- | --- | --- |
-| `linux-x86sim` | x86Sim, rootless Darling and xtool on x86_64 Linux | Unit tests and [live Linux simulator measurements](../README.md#benchmarks) | `linux-emulated` |
-| `linux-kvm-vm` | reims-vgpu and QEMU KVM/TCG | Unit tests and [live macOS 26 KVM measurements](../README.md#benchmarks) | `linux-kvm` |
+| `linux-x86sim` | x86Sim, rootless Darling and xtool on x86_64 Linux | Unit tests and [live Linux simulator measurements](benchmarks.md) | `linux-emulated` |
+| `linux-kvm-vm` | reims-vgpu and QEMU KVM/TCG | Unit tests and [live macOS 26 KVM measurements](benchmarks.md) | `linux-kvm` |
 | `mac-native` | macOS with Xcode, simctl and xcodebuild | Implemented and unit-tested with mocks, live Mac sign-off pending | `apple-hardware` |
 | `mac-tart-vm` | Tart on bare-metal Apple Silicon | Implemented and unit-tested with mocks, live Mac sign-off pending | `apple-hardware` |
 | `physical-ios` | Paired iOS device and a Mac with devicectl | Implemented and unit-tested with mocks, live device sign-off pending | `physical-device` |

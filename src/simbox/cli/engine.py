@@ -25,7 +25,7 @@ def register_engine_parsers(
 ) -> None:
     engine_parser = subparsers.add_parser(
         "engine",
-        help="Manage reims-vgpu (macOS VM) and x86sim (Linux-native iOS 27.2) engines.",
+        help="Install or inspect the simulator and VM engines.",
     )
     engine_sub = engine_parser.add_subparsers(dest="engine_cmd", required=True)
 

@@ -476,7 +476,7 @@ def register_snapshot_parsers(
     subparsers: argparse._SubParsersAction[Any],
     json_parent: argparse.ArgumentParser,
 ) -> None:
-    snap_parser = subparsers.add_parser("snapshot", help="Manage VM disk/firmware snapshots.")
+    snap_parser = subparsers.add_parser("snapshot", help="Save and restore VM snapshots.")
     snap_sub = snap_parser.add_subparsers(dest="snapshot_cmd", required=True)
 
     snap_list = snap_sub.add_parser("list", parents=[json_parent], help="List snapshots for a VM.")

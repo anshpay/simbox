@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+import re
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -37,6 +38,7 @@ if TYPE_CHECKING:
     )
     from simbox.optimize import OptimizeReport, PinResult
     from simbox.profiles import MacDisplayPreset, VmProfile
+    from simbox.quickstart import SetupPlan
     from simbox.smoke import SmokeTestResult
     from simbox.turbo import (
         AppBundleFingerprint,
@@ -300,6 +302,44 @@ def format_x86sim_install_status(status: X86SimInstallStatus) -> str:
     return "\n".join(lines)
 
 
+_UPSTREAM_DEV_SETUP_RE = re.compile(r"\bx86sim dev setup\b")
+
+
+def localize_engine_hint(text: str) -> str:
+    """Rewrite ``x86sim dev setup ...`` advice as the equivalent ``simbox`` command."""
+    return _UPSTREAM_DEV_SETUP_RE.sub("simbox dev setup", text)
+
+
+def format_setup_plan(plan: SetupPlan) -> str:
+    badges = {"done": "[OK]  ", "todo": "[TODO]", "blocked": "[NEED]", "pending": "[ -- ]"}
+    lines = [f"Simulator setup: {plan.target.name} ({plan.target.model})", ""]
+    for step in plan.steps:
+        lines.append(f"  {badges[step.state.value]} {step.title:<22} {step.detail}")
+        if step.fix and step.state.value == "blocked":
+            lines.append(f"         {step.fix}")
+    return "\n".join(lines)
+
+
+def format_dev_status(doc: Mapping[str, Any]) -> str:
+    """Render the engine's ``dev status`` document as a checklist."""
+    badges = {"ok": "[OK]  ", "warn": "[WARN]", "missing": "[MISS]"}
+    ready = "ready" if doc.get("ready_sim") is True else "not ready"
+    lines = [f"App build tools: {ready}", ""]
+    pieces = doc.get("pieces")
+    for piece in pieces if isinstance(pieces, list) else []:
+        if not isinstance(piece, dict):
+            continue
+        state = str(piece.get("state", ""))
+        detail = localize_engine_hint(str(piece.get("detail", "")))
+        lines.append(f"{badges.get(state, '[INFO]')} {piece.get('title', '?')!s:<16} {detail}")
+        fix = piece.get("fix")
+        if fix and state != "ok":
+            lines.append(f"       Fix: {localize_engine_hint(str(fix))}")
+    if doc.get("ready_sim") is not True:
+        lines.extend(["", "Next: simbox setup --dev"])
+    return "\n".join(lines)
+
+
 def format_native_readiness(report: X86SimReadiness) -> str:
     state = (
         "READY"
@@ -321,9 +361,10 @@ def format_native_readiness(report: X86SimReadiness) -> str:
     ]
     badges = {"ok": "[OK]  ", "warn": "[WARN]", "fail": "[FAIL]"}
     for item in report.checks:
-        lines.append(f"{badges.get(item.level, '[INFO]')} {item.name:<24} {item.detail}")
+        detail = localize_engine_hint(item.detail)
+        lines.append(f"{badges.get(item.level, '[INFO]')} {item.name:<24} {detail}")
         if item.fix and item.level != "ok":
-            lines.append(f"       Hint: {item.fix}")
+            lines.append(f"       Hint: {localize_engine_hint(item.fix)}")
     if report.boot_blockers:
         lines.append("")
         lines.append("Boot blockers:")
@@ -365,7 +406,7 @@ def format_native_gpu_report(report: X86SimGpuReport) -> str:
 
 def format_native_devices(devices: Sequence[X86SimDevice]) -> str:
     if not devices:
-        return "No Linux-native iOS Simulator devices created yet."
+        return "No simulators yet. Run 'simbox setup' to create one."
     lines = [
         f"{'NAME':<20} {'STATE':<10} {'MODEL':<26} {'OS':<8} {'RAM MB':<8} GPU",
         "-" * 92,

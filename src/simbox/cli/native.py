@@ -62,10 +62,7 @@ def register_native_parsers(
 ) -> None:
     native_parser = subparsers.add_parser(
         "native",
-        help=(
-            "Fast Linux-native Apple Simulator backend via x86sim "
-            "(iOS, iPadOS, watchOS, tvOS, visionOS, iPhone Duo; Intel/AMD/NVIDIA/CPU Vulkan)."
-        ),
+        help="Create and control simulators (every option).",
     )
     native_sub = native_parser.add_subparsers(dest="native_cmd", required=True)
 

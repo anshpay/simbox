@@ -20,7 +20,7 @@ def register_drivers_parsers(
 ) -> None:
     drivers_p = subparsers.add_parser(
         "drivers",
-        help="Inspect and stage reims-vgpu macOS 27 hybrid guest driver overlays.",
+        help="Prepare guest graphics drivers for macOS 27 VMs.",
     )
     drv_sub = drivers_p.add_subparsers(dest="drivers_cmd", required=True)
 

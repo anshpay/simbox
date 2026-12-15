@@ -137,7 +137,7 @@ simbox vm create macos26 --profile macos26-x64 --resolution macbook-pro-14
 
 # Prerequisite for standby/wake & --wait-ssh below:
 # Start the VM (`simbox vm start macos26`), complete macOS install, and enable guest SSH
-# (see ../README.md for guest SSH setup). Once macos26 is running and SSH-ready:
+# (see macos-vms.md for guest SSH setup). Once macos26 is running and SSH-ready:
 simbox vm standby macos26
 simbox vm wake macos26 --wait-ssh --pin
 simbox vm standby-bench macos26 --wait-ssh --settle 2.0

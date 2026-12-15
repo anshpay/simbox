@@ -2,116 +2,100 @@
 
 # simbox
 
-**The open-source, MIT-licensed execution fabric & orchestration control plane for Apple compute.**
-Uniting Linux zero-VM simulators, instant-wake macOS KVM/TCG VMs, and team-owned Macs (`mac-native`) under one declarative spec (`simbox.toml`), policy/provenance router, preflight diagnostics (`simbox doctor`), and reproducible cross-backend CLI.
-
-**Built on top of extraordinary open-source upstream engines:**
-[`x86Sim`](https://github.com/x86sim/x86sim) *(Linux zero-VM Apple 27.2 simulators, iPhone Duo, Metal-on-Vulkan, Hub UI — Linux simulator boot and memory benchmarks belong to `x86Sim`)* ·
-[`reims-vgpu`](https://github.com/steelbrain/reims-vgpu) + [QEMU](https://www.qemu.org/) *(virtual Metal GPU and macOS KVM/TCG VM runtime)* ·
-[`xtool`](https://github.com/xtool-org/xtool) & [`omarchy-apple-dev`](https://github.com/joshuaswarren/omarchy-apple-dev) *(Linux Swift/Xcode build toolchain)*
+**Run iPhone, iPad, Apple Watch, and Apple TV simulators on Linux.**
 
 [![CI](https://github.com/anshpay/simbox/actions/workflows/ci.yml/badge.svg)](https://github.com/anshpay/simbox/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/simbox?style=flat&color=2952ff)](https://pypi.org/project/simbox/)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-18181b?style=flat)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-2952ff?style=flat)](https://github.com/anshpay/simbox/blob/main/LICENSE)
-[![Linux](https://img.shields.io/badge/platform-Linux%20x86__64%20%7C%20ARM64-2c2c2e?style=flat)](#hardware-portability)
+
+[Install](#install) · [Quickstart](#quickstart) · [Commands](#everyday-commands) · [Documentation](#documentation) · [Projects](#declarative-execution-fabric-simboxtoml--simbox-fabric--simbox-up) · [Demos](#live-demos) · [Cloud](#one-click-cloud-deploy)
 
 </div>
+
+simbox is an open-source command-line tool that:
+
+- **Runs Apple simulators.** Apple's own iOS, iPadOS, watchOS, tvOS, and visionOS 27.2 simulators, with GPU acceleration and no virtual machine.
+- **Builds Apple apps.** Create, build, and test SwiftUI, React Native, and Flutter apps.
+- **Runs macOS.** Full macOS 26 and 27 virtual machines, for when you need real Xcode.
+- **Connects your machines.** Describe devices and tests in one `simbox.toml`, and run them across Linux hosts and your team's Macs.
+
+It is built on [x86sim](https://github.com/x86sim/x86sim) (simulators), [reims-vgpu](https://github.com/steelbrain/reims-vgpu) and [QEMU](https://www.qemu.org/) (macOS VMs), and [xtool](https://github.com/xtool-org/xtool) and [omarchy-apple-dev](https://github.com/joshuaswarren/omarchy-apple-dev) (app builds).
 
 > **Before you download simbox**
 >
 > Apple restricts Xcode and SDK use to Apple hardware running macOS and prohibits running macOS on non-Apple hosts. These limits apply even to local testing. Violations can put your app and your team's Apple Developer Program membership at risk, including app rejection or removal, certificate revocation and membership termination. [Read the risks and Apple terms](https://github.com/anshpay/simbox/blob/main/NOTICE.md#apple-licensing-risks).
 
-<div align="center">
-<p>
-  <a href="#declarative-execution-fabric-simboxtoml--simbox-fabric--simbox-up">Declarative Fabric</a> ·
-  <a href="docs/PARITY.md">Backend Parity</a> ·
-  <a href="ROADMAP.md">Roadmap</a> ·
-  <a href="#live-demos">Live Demos</a> ·
-  <a href="#benchmarks">Benchmarks</a> ·
-  <a href="#quickstart">Quickstart</a> ·
-  <a href="#architecture">Architecture</a> ·
-  <a href="#mac-free-apple-dev-loop-simbox-dev--simbox-turbo">Mac-Free Dev Loop</a> ·
-  <a href="#hardware-portability">Hardware Support</a> ·
-  <a href="#one-click-cloud-deploy">Cloud Deploy</a> ·
-  <a href="https://github.com/anshpay/simbox/blob/main/docs/MULTI_PLATFORM_NATIVE_SPEED.md">Full Matrix</a>
-</p>
+## Install
 
-<br />
+```bash
+uv tool install simbox
+```
 
-<table>
-  <tr>
-    <td align="center" width="33%"><img src="https://raw.githubusercontent.com/anshpay/simbox/main/docs/assets/boot-collapse.png" alt="simbox Boot Time Collapse" width="100%" /></td>
-    <td align="center" width="33%"><img src="https://raw.githubusercontent.com/anshpay/simbox/main/docs/assets/benchmark-matrix.png" alt="simbox Multi-Platform Benchmarks" width="100%" /></td>
-    <td align="center" width="33%"><img src="https://raw.githubusercontent.com/anshpay/simbox/main/docs/assets/memory-footprint.png" alt="simbox Zero-VM Memory Footprint" width="100%" /></td>
-  </tr>
-</table>
+`pipx install simbox` works too. Don't have uv? [Install it](https://docs.astral.sh/uv/getting-started/installation/) with one command; it also fetches a suitable Python if yours is too old.
 
-</div>
+The commands on this page need a release newer than 0.2.0. Until it is out, install the current code with `uv tool install git+https://github.com/anshpay/simbox`.
 
----
+**You need:**
 
-## Live Demos
+| | For simulators |
+| --- | --- |
+| Computer | 64-bit Intel or AMD running Linux. On ARM64 Linux, use a [macOS VM](https://github.com/anshpay/simbox/blob/main/docs/macos-vms.md) instead. |
+| Graphics | Any NVIDIA, AMD, or Intel GPU with Vulkan. Without one, rendering falls back to the CPU. |
+| Free disk | About 40 GB while installing iOS, less for Apple Watch and Apple TV. |
+| Xcode | The `Xcode.xip` file from [Apple's download page](https://developer.apple.com/download/all/) (free Apple ID). simbox extracts a few parts Apple doesn't ship separately. |
 
-Every clip below was captured live at 1080p60 on a single `x86_64` Linux laptop (AMD Ryzen 7 5800H · Radeon Vega `RADV` · `/dev/udmabuf`) — Apple 27.2 zero-VM simulators powered by [`x86Sim`](https://github.com/x86sim/x86sim), and macOS 26 KVM powered by [`reims-vgpu`](https://github.com/steelbrain/reims-vgpu) + QEMU, orchestrated through `simbox`:
+## Quickstart
 
-<table>
-  <tr>
-    <td align="center" width="50%">
-      <img src="https://raw.githubusercontent.com/anshpay/simbox/main/docs/assets/demos/iphone-duo.gif" alt="Foldable iPhone Duo on Linux" width="100%" /><br />
-      <b>Foldable iPhone Duo (iOS 27.2 · 3D Hinge, Zero VM)</b>
-    </td>
-    <td align="center" width="50%">
-      <img src="https://raw.githubusercontent.com/anshpay/simbox/main/docs/assets/demos/ios-iphone18max.gif" alt="iPhone 18 Pro Max iOS 27.2 on Linux" width="100%" /><br />
-      <b>iPhone 18 Pro Max (iOS 27.2 · Face ID, 60fps Metal)</b>
-    </td>
-  </tr>
-  <tr>
-    <td align="center" width="50%">
-      <img src="https://raw.githubusercontent.com/anshpay/simbox/main/docs/assets/demos/ipados-ipad-pro-m5.gif" alt="iPad Pro M5 iPadOS 27.2 on Linux" width="100%" /><br />
-      <b>iPad Pro 13-inch M5 (iPadOS 27.2 · Landscape &amp; Trackpad)</b>
-    </td>
-    <td align="center" width="50%">
-      <img src="https://raw.githubusercontent.com/anshpay/simbox/main/docs/assets/demos/watchos-watch-ultra-4.gif" alt="Apple Watch Ultra 4 watchOS 27.2 on Linux" width="100%" /><br />
-      <b>Apple Watch Ultra 4 (watchOS 27.2 · Crown, Double Tap, Action)</b>
-    </td>
-  </tr>
-  <tr>
-    <td align="center" width="50%">
-      <img src="https://raw.githubusercontent.com/anshpay/simbox/main/docs/assets/demos/tvos-apple-tv-4k.gif" alt="Apple TV 4K tvOS 27.2 on Linux" width="100%" /><br />
-      <b>Apple TV 4K (tvOS 27.2 · 4K 3840×2160 &amp; Siri Remote)</b>
-    </td>
-    <td align="center" width="50%">
-      <img src="https://raw.githubusercontent.com/anshpay/simbox/main/docs/assets/demos/macos-26-kvm.gif" alt="macOS 26 Tahoe KVM on Linux" width="100%" /><br />
-      <b>macOS 26.7.3 Tahoe KVM (Live Desktop · 0% CPU Standby &amp; Wake)</b>
-    </td>
-  </tr>
-</table>
+```bash
+simbox setup --xcode ~/Downloads/Xcode.xip   # install everything (asks before it downloads)
+simbox start                                 # start an iPhone
+simbox open                                  # show its window
+```
 
----
+`simbox setup` checks your machine first and only does what is missing, so you can run it again at any time. If you get stuck, `simbox status` tells you what to do next.
 
-## Why `simbox`?
+**Build an app:**
 
-Use the Python 3.12+ CLI to inspect host readiness with `simbox doctor`, declare devices in `simbox.toml`, and route work by capability and hardware provenance. The [backend matrix](docs/PARITY.md) covers all six drivers and the interop adapters.
+```bash
+simbox setup --dev    # one time: Swift, xtool, and the iOS SDK
+simbox new MyApp
+simbox run MyApp
+```
 
-1. **`linux-x86sim` — Zero-VM Apple 27.2 Simulators & Linux Dev Loop (`simbox native` + `simbox dev` + `simbox turbo`, powered by [`x86Sim`](https://github.com/x86sim/x86sim), [`xtool`](https://github.com/xtool-org/xtool), and [`omarchy-apple-dev`](https://github.com/joshuaswarren/omarchy-apple-dev) workflows)**
-   - Delegates ARM64 binary translation, Metal-over-Vulkan, Hub UI, and Apple 27.2 Simulator execution directly to [`x86Sim`](https://github.com/x86sim/x86sim) (**iOS 27.2, iPadOS 27.2, watchOS 27.2, tvOS 27.2, visionOS 27.2**, and dual-display foldable **iPhone Duo** with `V68.usdz` 3D hinge).
-   - Adds SHA-256 managed installation, preflight checks, cgroup v2 zero-CPU freeze/thaw (`simbox turbo`), warm KSM pools, Swift/`xtool` `XCTest` wiring, and RFC 2083 verified PNG capture.
-   - Includes **66 ms warm macOS CLI userland** (`plutil`, `otool`, `codesign`, `clang`, `sw_vers`) via rootless Darling (zero `sudo`).
+## Everyday commands
 
-2. **`linux-kvm-vm` — Instant-On Full macOS VM Engine (`simbox vm` + `simbox iphone`, powered by [`reims-vgpu`](https://github.com/steelbrain/reims-vgpu) + QEMU/KVM + Ambrosia)**
-   - **`macos26-x64` (Tahoe KVM):** **16.2s** cold boot to SSH, **46.9 ms** QMP RAM standby at **0.00% CPU**, **316 ms** median instant wake to live SSH, 60 fps Metal, Xcode 26.
-   - **`macos27-arm64` (Golden Gate):** Genuine ARM64 macOS 27 via `reims-vgpu` + Ambrosia `vmapple` + hardware Vulkan Metal (native KVM on `aarch64` Linux; 4-vCPU MTTCG + 2 GiB TB cache + QMP instant standby/wake on `x86_64`).
-   - **13 built-in Mac display presets** (`macbook-air-13`, `macbook-pro-14`, `macbook-pro-16`, `mac-studio`, `studio-display`, `pro-display-xdr`, etc.), btrfs CoW reflink snapshots, OpenCore driver overlays, SSH `simctl`, Metro/Expo port forwarding, and T3 Code SSH Device Host integration.
-   - The `linux-kvm-vm` fabric driver manages macOS VM lifecycle (plus guest app/screenshot delegation when a guest SSH bridge is registered), while full guest iOS simulator orchestration uses `simbox iphone`.
+| Command | What it does |
+| --- | --- |
+| `simbox setup [device]` | Install what a simulator needs and create one. |
+| `simbox status` | Show setup progress, your simulators, and the next step. |
+| `simbox start [device]` | Start a simulator. |
+| `simbox stop [device]` | Stop it. Add `--all` to stop every simulator. |
+| `simbox open [device]` | Open the simulator window. |
+| `simbox screenshot [device]` | Save a PNG. |
+| `simbox new <name>` | Create a SwiftUI app. |
+| `simbox run [folder]` | Build an app, install it, and launch it. |
 
-3. **`mac-native` — Team-Owned Apple Hardware (`xcrun simctl` + `xcodebuild` + `xtool`)**
-   - Run locally on macOS or enroll a Mac as an outbound worker with `simbox join https://console.example.org --backend mac-native` after setting `SIMBOX_JOIN_CODE`. Remote build and test execution requires explicit opt-in with `--allow-remote-exec` and a workspace under `--exec-root`.
-   - The router checks hardware provenance for sensitive steps. You remain responsible for Apple licensing, signing credentials and submission requirements.
+`device` is a plain word: `iphone`, `ipad`, `watch`, `tv`, `vision`, or `duo`. Leave it out if you only have one simulator.
 
-4. **Additional targets and tools**
-   - Manage Tart VM lifecycle on Apple Silicon, launch signed apps on paired iOS devices and control Android emulators through ADB. Live Darwin and Android sign-off is pending. The interop adapters connect to peer tools including Maestro and agent-device.
+Everything else, from Face ID to network mocking to TestFlight uploads, is in the [command reference](https://github.com/anshpay/simbox/blob/main/docs/commands.md).
 
----
+## Documentation
+
+| Guide | Read it to |
+| --- | --- |
+| [Getting started](https://github.com/anshpay/simbox/blob/main/docs/getting-started.md) | Go from nothing to a running iPhone, step by step. |
+| [Simulators](https://github.com/anshpay/simbox/blob/main/docs/simulators.md) | Use iPad, Watch, TV, and foldable devices; tap, type, and automate. |
+| [Building apps](https://github.com/anshpay/simbox/blob/main/docs/building-apps.md) | Build, test, debug, and ship apps. |
+| [macOS VMs](https://github.com/anshpay/simbox/blob/main/docs/macos-vms.md) | Run full macOS 26 or 27. |
+| [Configuration](https://github.com/anshpay/simbox/blob/main/docs/configuration.md) | Set defaults and find where files live. |
+| [Troubleshooting](https://github.com/anshpay/simbox/blob/main/docs/troubleshooting.md) | Fix common problems. |
+| [Command reference](https://github.com/anshpay/simbox/blob/main/docs/commands.md) | Look up any command or option. |
+| [Backend capabilities](https://github.com/anshpay/simbox/blob/main/docs/PARITY.md) | Compare what each kind of machine can do. |
+| [Cloud and self-hosting](https://github.com/anshpay/simbox/blob/main/deploy/README.md) | Run the simbox web console on a server. |
+| [Benchmarks](https://github.com/anshpay/simbox/blob/main/docs/benchmarks.md) | See boot times, memory use, and how they were measured. |
+
+Want to change simbox itself? Start with [CONTRIBUTING.md](https://github.com/anshpay/simbox/blob/main/CONTRIBUTING.md) and [ARCHITECTURE.md](https://github.com/anshpay/simbox/blob/main/ARCHITECTURE.md). Plans are in the [roadmap](ROADMAP.md).
 
 ## Declarative Execution Fabric (`simbox.toml` · `simbox fabric` · `simbox up`)
 
@@ -203,209 +187,42 @@ simbox fabric down --console-url https://console.example.org
 
 Use `simbox verify --bundle-id com.example.MyApp` to compare launches and screenshots. Android also supports verification and sweeps with APK identity checks. Fabric builds, tests and device state capture/restore require `linux-x86sim` or `mac-native`. See [backend capabilities](docs/PARITY.md) for prerequisites.
 
----
+## Live Demos
 
-## Benchmarks
+Every clip below was captured live at 1080p60 on a single `x86_64` Linux laptop (AMD Ryzen 7 5800H · Radeon Vega `RADV` · `/dev/udmabuf`) — Apple 27.2 zero-VM simulators powered by [`x86Sim`](https://github.com/x86sim/x86sim), and macOS 26 KVM powered by [`reims-vgpu`](https://github.com/steelbrain/reims-vgpu) + QEMU, orchestrated through `simbox`:
 
-These are engine and host measurements. End-to-end warm-pool CLI timings (for example, `simbox fabric pool warm iphone18 --backend linux-x86sim`) also include CLI startup, inventory checks, locking and state updates. The tables do not measure that full path.
-
-The results below were **live-verified** on an ordinary `x86_64` Linux laptop (**AMD Ryzen 7 5800H · 15 GiB RAM · integrated Radeon Vega `RADV RENOIR` + `/dev/udmabuf` · Linux 7.2**):
-
-- **Upstream [`x86Sim`](https://github.com/x86sim/x86sim) engine metrics:** All Linux zero-VM simulator boot times, RAM footprints, and Metal-on-Vulkan rendering performance below belong to upstream **`x86Sim`** (measured while orchestrated via `simbox native` / `simbox turbo`).
-- **Simbox orchestration & VM lifecycle metrics:** QMP zero-CPU standby (`46.9 ms` pause, `0.00% CPU`), sub-second VM wake to live SSH (`316 ms` median on `reims-vgpu` KVM), `simbox dev` SwiftUI/XCTest harness timings, and RFC 2083 validated screenshot/AX capture latency are measured across `simbox`'s orchestration layer.
-
-### Multi-Platform Boot, Wake & Memory
-
-| Platform / Device | Engine / Orchestration | Warm Boot / Wake | RAM / Idle CPU | Verified Capabilities |
-| --- | --- | ---: | ---: | --- |
-| **macOS 26.4 CLI** (`plutil`, `otool`, `codesign`, `clang`) | Darling (via `simbox`) | **66 ms** | Minimal | Rootless Linux-native macOS CLI userland |
-| **macOS 26.7.3 (Tahoe) KVM** | `reims-vgpu` KVM + `simbox vm` QMP | **316 ms** wake (`16.2s` cold) | **0.00% CPU** standby | 46.9 ms QMP pause, 60 fps Metal, live `simctl` |
-| **Apple TV 4K (4th gen)** (`tvOS 27.2`) | `x86Sim` engine (via `simbox native`) | **10.24 s** | 1.70 GiB | 4K `3840×2160` Liquid Glass PNGs, Siri Remote |
-| **iPad Pro 13-inch (M5)** (`iPadOS 27.2`) | `x86Sim` engine (via `simbox native`) | **11.28 s** | 2.09 GiB | Portrait/landscape Retina PNG, `pointer`, `trackpad`, `rotate` |
-| **Apple Watch Ultra 4** (`watchOS 27.2`) | `x86Sim` engine (via `simbox native`) | **14.39 s** | 1.36 GiB | **101 ms** Retina PNG, iPhone pairing, Crown, `doubletap` |
-| **iPhone 18 Pro** (`iOS 27.2`, AOT) | `x86Sim` engine (via `simbox native`) | **26.21 s** | 2.57 GiB | **280–394 ms** 3× Retina PNG, 0.87s RN launch, Face ID |
-| **iPhone 18 Pro Max** (`iOS 27.2`, AOT) | `x86Sim` engine (via `simbox native`) | **30.46 s** | 2.84 GiB | **232 ms** Retina PNG, Face ID enroll+match, AX snapshot |
-| **iPhone Duo** (foldable, `iOS 27.2`) | `x86Sim` engine (via `simbox native`) | **42.29 s** | 4.89 GiB | `V68.usdz` 3D hinge, dual `1398×2034` + `2853×2007` PNGs |
-
-### Live End-to-End Mac-Free SwiftUI & XCTest Loop (`iphone18`, iOS 27.2 — `xtool` + `x86Sim` via `simbox dev`)
-
-| Step | Command | Result | Elapsed |
-| --- | --- | --- | ---: |
-| Scaffold SwiftUI app | `simbox dev new SmokeApp` | SwiftUI project | **0.27 s** |
-| **Incremental Swift rebuild** | `simbox dev build` (warm) | `Build complete!` | **1.16 s** |
-| Cold SwiftUI build | `simbox dev build SmokeApp --device iphone18` | `SmokeApp.app` | **56.34 s** |
-| **ARM64 iOS 27.2 `XCTest`** | `simbox dev test SmokeApp --device iphone18 --xctest` | `1 passed, 0 failed` (`0.011s` in-sim) | **8.30 s** |
-| **3× Retina PNG screenshot** | `simbox native screenshot iphone18 --out /tmp/iphone18.png` | `1206×2622` Dynamic Island + SwiftUI | **0.28 s** |
-| **Accessibility (AX) snapshot** | `simbox turbo snapshot iphone18 --text` | Live SwiftUI tree (`@e6`, `@e7`) | **0.46 s** |
-| Slim 9-platform Xcode 27.2 SDK | `xtool sdk install --slim` | All 9 Apple SDKs (`ready_sim: true`) | **3.1 GiB** |
-
-> See [docs/MULTI_PLATFORM_NATIVE_SPEED.md](https://github.com/anshpay/simbox/blob/main/docs/MULTI_PLATFORM_NATIVE_SPEED.md) for the complete methodology, per-platform disk guards, and QEMU `vmapple-arm64` engineering notes.
-
----
-
-## Architecture
-
-```mermaid
-flowchart TD
-    CLI["simbox CLI — up · down · fabric · native · dev · turbo · vm · doctor · serve"]
-    FABRIC["Execution Fabric Control Plane — simbox.toml · Policy/Provenance Router · Artifact Graph"]
-    CLI --> FABRIC
-
-    FABRIC --> NATIVE["Driver: linux-x86sim (x86Sim + Darling + xtool)"]
-    FABRIC --> VM["Driver: linux-kvm-vm (reims-vgpu + QEMU/KVM + Ambrosia)"]
-    FABRIC --> MAC["Driver: mac-native (Team Mac xcrun simctl + xcodebuild)"]
-
-    FABRIC --> OTHER["Drivers · mac-tart-vm · physical-ios · android"]
-    CLI --> INTEROP["Interop adapters · simlock · agent-device · Maestro · xtool"]
-    NATIVE --> SIMS["Linux Zero-VM Apple 27.2 (iOS · iPadOS · watchOS · tvOS · visionOS · iPhone Duo)"]
-    VM --> MACOS["Linux macOS Guests (macOS 26 Tahoe KVM 316ms wake · macOS 27 ARM64)"]
-    MAC --> APPLEHW["Apple Hardware Provenance (Signing · Archiving · KMP Linking · Native Simulators)"]
-
-    SIMS --> HW["Hardware Portability Layer (NVIDIA · AMD RADV · Intel ANV · CPU lavapipe · ARM64 KVM)"]
-    MACOS --> HW
-```
-
-See [ARCHITECTURE.md](ARCHITECTURE.md) for the full layered dependency DAG, [docs/PARITY.md](docs/PARITY.md) for backend parity & ecosystem boundaries, and [ROADMAP.md](ROADMAP.md) for upcoming slices.
-
----
-
-## Quickstart
-
-### 1. Install `simbox`
-
-[Check Apple’s licensing restrictions](https://github.com/anshpay/simbox/blob/main/NOTICE.md#apple-licensing-risks) before using Apple software. The MIT license covers simbox source code only.
-
-Requires **Python 3.12+** on Linux (zero runtime pip dependencies):
-
-```bash
-git clone https://github.com/anshpay/simbox.git
-cd simbox
-pip install -e .
-```
-
-### 2. Boot Your First Zero-VM Apple 27.2 Simulator (`x86_64` Linux)
-
-```bash
-# 1. Install SHA-256-verified managed x86sim engine into SIMBOX_HOME (pin with --tag if desired)
-simbox engine install --backend x86sim
-
-# 2. Check native readiness (Darling userns/setuid, Vulkan GPU, limits) & list presets
-simbox native status
-simbox native gpus
-simbox native presets
-
-# 3. Extract Apple's SimulatorHID & CoreSimulatorBridge from your own Xcode
-#    (supports Xcode.xip, Xcode.app, XcodeSystemResources.pkg, or an existing simbox macOS VM)
-simbox native setup-xcode --xip /path/to/Xcode.xip
-# OR from a local simbox macOS VM:
-simbox native setup-xcode --from-vm macos27
-
-# 4. Fetch Apple Simulator Runtimes (no Apple ID required; built-in disk guards)
-simbox native runtime fetch 24B8117        # iOS / iPadOS 27.2 (shared by iPhone 18 & iPad Pro M5)
-# simbox native runtime fetch 24B91016s    # iPhone Duo (foldable dual-display)
-# simbox native runtime fetch 24S118       # watchOS 27.2 (Apple Watch Ultra 4 / Series 12)
-# simbox native runtime fetch 24K150       # tvOS 27.2 (Apple TV 4K)
-
-# 5. Create, boot, screenshot, and benchmark (~10–30s warm boot)
-simbox native create iphone18max --preset iphone-18-pro-max --gpu auto
-simbox native boot iphone18max
-simbox native screenshot iphone18max --out /tmp/iphone18max.png
-simbox native benchmark iphone18max
-```
-
-The first boot can take several minutes, especially with CPU rendering. By default,
-Simbox allows 360 seconds for startup and another 360 for the Home Screen. Use
-`simbox native boot iphone18max --timeout 600` for a longer wait.
-
-If x86sim reports `no frame`, run `simbox native devices --json` before starting
-the device again. A device still marked `starting` may be recovering. If it stops
-or hangs, check `~/.cache/x86sim/launcher-boot-<device-id>.log` with the `id` from
-the device list (default AppImage location). Save the log before retrying.
-
----
-
-## Mac-Free Apple Dev Loop (`simbox dev` & `simbox turbo`)
-
-**Planning a TestFlight or App Store release?** Check the [submission risks](https://github.com/anshpay/simbox/blob/main/NOTICE.md#apple-licensing-risks) before using `simbox dev ship` or `simbox dev flutter ship`. Use an authorized Mac build environment and supported Xcode for release builds. Rebuilding later does not resolve earlier license violations.
-
-```bash
-# Audit & tune Linux host performance (Intel / AMD / NVIDIA / ARM64 + persistent Vulkan shader cache)
-simbox host tune --apply
-
-# Complete Mac-free Apple app development on Linux (Swift, xtool, 9-platform SDK, XCTest, RN/Expo, Flutter)
-simbox dev status
-simbox dev setup all --xip /path/to/Xcode.xip
-simbox dev new MyApp
-simbox dev build ./MyApp --device iphone18max
-simbox dev test ./MyApp --device iphone18max --xctest
-
-# Zero-CPU freeze/thaw, warm KSM pools, AX snapshots & H.264 browser view
-simbox turbo freeze iphone18max
-simbox turbo thaw iphone18max
-simbox turbo pool up 2 --model "iPhone 18 Pro" --preset lean
-simbox turbo snapshot iphone18max --compact
-simbox turbo serve start --listen 127.0.0.1:8080
-simbox turbo profile iphone18max com.example.app --secs 10 --format speedscope --out profile.json
-```
-
-### Can I run a Kotlin or Compose Multiplatform iOS app?
-
-[Kotlin/Native requires macOS to link final Apple binaries](https://kotlinlang.org/docs/native-target-support.html#hosts).
-The slim SDK and `xtool` don't change that. On x86_64 Linux you can produce an
-Apple-target `.klib` without cinterop dependencies, but simbox needs a complete app.
-
-To try a prebuilt app, use your project's Gradle and Xcode build on macOS.
-Choose an **arm64 iOS Simulator** destination (`iosSimulatorArm64` in Kotlin)
-and copy the entire resulting `.app` directory to Linux, including any embedded
-frameworks. A device build targets a different platform even when it uses arm64.
-
-With `iphone18max` running from the quickstart, replace the example path and
-bundle ID with your app's path and `CFBundleIdentifier` from its `Info.plist`.
-
-```bash
-simbox native install iphone18max ./MyApp.app
-simbox native launch iphone18max com.example.MyApp
-```
-
-We haven't verified a Kotlin or Compose Multiplatform app end to end.
-If you try it, please share your versions and whether the app launches,
-renders and responds to input in [#39](https://github.com/anshpay/simbox/issues/39).
-
-### Can I attach a SIM or provision an eSIM?
-
-No. The simulated iPhone has no cellular modem. Connecting a modem to the Linux
-host doesn't expose it to iOS apps through simbox. Changing a carrier label or
-signal bars in a screenshot would only change the display.
-
-### Instant-On macOS VMs (`simbox vm`)
-
-```bash
-simbox doctor
-simbox profiles presets
-simbox vm create macos26 --profile macos26-x64 --resolution macbook-pro-14
-simbox vm start macos26
-
-# Zero-CPU QMP RAM standby (~46 ms) + sub-second wake (~316 ms median to live SSH)
-simbox vm standby macos26
-simbox vm wake macos26 --wait-ssh --pin
-simbox vm standby-bench macos26 --wait-ssh
-```
-
----
-
-## Hardware Portability
-
-`simbox` never hardcodes a single GPU vendor or CPU architecture:
-
-| Host Hardware | Simulator Backend (`simbox native`) | macOS VM Backend (`simbox vm`) | Automatic Host Tuning |
-| --- | --- | --- | --- |
-| **NVIDIA GPU** (`x86_64`) | Zero-copy `VK_EXT_external_memory_host` (no `/dev/udmabuf` needed) | `reims-vgpu` Vulkan Metal + KVM | Persistent 4 GiB NVIDIA shader cache |
-| **AMD GPU (`RADV`)** (`x86_64`) | Zero-copy `VK_EXT_external_memory_dma_buf` via `/dev/udmabuf` | `reims-vgpu` Vulkan Metal + KVM | Mesa 4 GiB shader cache + `kvm_amd.avic` probe |
-| **Intel GPU (`ANV`)** (`x86_64`) | Vulkan Metal acceleration (`Iris Xe`, `Arc`, `UHD`) | `reims-vgpu` Vulkan Metal + KVM | Mesa 4 GiB shader cache + APICv / EPT probe |
-| **Headless / CI CPU** (`x86_64`) | Bundled `lavapipe` software Vulkan (`--gpu cpu`) | Headless QEMU (`--headless`, QMP `screendump`) | Works without `/dev/dri` or `/dev/fuse` |
-| **ARM64 Linux** (`aarch64`) | Requires `x86_64`. Use the VM backend on ARM64. | **Native ARM64 KVM** `macos27-arm64` + Metal | Detects native `aarch64` KVM automatically |
-
----
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="https://raw.githubusercontent.com/anshpay/simbox/main/docs/assets/demos/iphone-duo.gif" alt="Foldable iPhone Duo on Linux" width="100%" /><br />
+      <b>Foldable iPhone Duo (iOS 27.2 · 3D Hinge, Zero VM)</b>
+    </td>
+    <td align="center" width="50%">
+      <img src="https://raw.githubusercontent.com/anshpay/simbox/main/docs/assets/demos/ios-iphone18max.gif" alt="iPhone 18 Pro Max iOS 27.2 on Linux" width="100%" /><br />
+      <b>iPhone 18 Pro Max (iOS 27.2 · Face ID, 60fps Metal)</b>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="https://raw.githubusercontent.com/anshpay/simbox/main/docs/assets/demos/ipados-ipad-pro-m5.gif" alt="iPad Pro M5 iPadOS 27.2 on Linux" width="100%" /><br />
+      <b>iPad Pro 13-inch M5 (iPadOS 27.2 · Landscape &amp; Trackpad)</b>
+    </td>
+    <td align="center" width="50%">
+      <img src="https://raw.githubusercontent.com/anshpay/simbox/main/docs/assets/demos/watchos-watch-ultra-4.gif" alt="Apple Watch Ultra 4 watchOS 27.2 on Linux" width="100%" /><br />
+      <b>Apple Watch Ultra 4 (watchOS 27.2 · Crown, Double Tap, Action)</b>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="https://raw.githubusercontent.com/anshpay/simbox/main/docs/assets/demos/tvos-apple-tv-4k.gif" alt="Apple TV 4K tvOS 27.2 on Linux" width="100%" /><br />
+      <b>Apple TV 4K (tvOS 27.2 · 4K 3840×2160 &amp; Siri Remote)</b>
+    </td>
+    <td align="center" width="50%">
+      <img src="https://raw.githubusercontent.com/anshpay/simbox/main/docs/assets/demos/macos-26-kvm.gif" alt="macOS 26 Tahoe KVM on Linux" width="100%" /><br />
+      <b>macOS 26.7.3 Tahoe KVM (Live Desktop · 0% CPU Standby &amp; Wake)</b>
+    </td>
+  </tr>
+</table>
 
 ## One-Click Cloud Deploy
 
@@ -456,8 +273,6 @@ simbox serve start --port 8080
 ```
 
 See [`deploy/README.md`](deploy/README.md) for platform launch commands, environment variables, and the security model.
-
----
 
 ## Credits & Built On
 

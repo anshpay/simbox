@@ -17,7 +17,7 @@ from simbox.cli.common import (
     resolve_timeout_arg,
     strip_leading_double_dash,
 )
-from simbox.cli.formatting import format_dev_projects
+from simbox.cli.formatting import format_dev_projects, format_dev_status
 from simbox.errors import SimboxError
 from simbox.paths import SimboxPaths
 
@@ -40,10 +40,7 @@ def register_dev_parsers(
 ) -> None:
     dev_p = subparsers.add_parser(
         "dev",
-        help=(
-            "Mac-free Apple app development on Linux "
-            "(Swift, xtool, iOS SDK, XCTest, RN/Expo, Flutter, real devices, ship)."
-        ),
+        help="Build, test, debug, and ship Apple apps.",
     )
     dev_sub = dev_p.add_subparsers(dest="dev_cmd", required=True)
 
@@ -81,7 +78,12 @@ def register_dev_parsers(
         ),
         help="Toolchain component to install (default: all). Metal requires x86sim v0.13.3+.",
     )
-    dev_su.add_argument("--mode", choices=("full", "no-xcode"), default=None)
+    dev_su.add_argument(
+        "--mode",
+        choices=("full", "no-xcode"),
+        default=None,
+        help="full: SDK from Xcode.xip; no-xcode: work without Xcode.",
+    )
     dev_su.add_argument("--xip", default=None, help="Path to user-supplied Xcode.xip.")
     dev_su.add_argument(
         "--ipsw",
@@ -425,7 +427,10 @@ def handle_dev_command(
 
     if cmd == "status":
         doc = client.dev_status()
-        _print_json({**doc, "ok": True} if args.json else doc)
+        if args.json:
+            _print_json({**doc, "ok": True})
+        else:
+            print(format_dev_status(doc))
         return 0
 
     if cmd == "setup":

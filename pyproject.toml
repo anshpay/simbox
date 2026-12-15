@@ -43,6 +43,7 @@ dependencies = []
 
 [project.urls]
 Homepage = "https://github.com/anshpay/simbox"
+Documentation = "https://github.com/anshpay/simbox/blob/main/docs/README.md"
 Repository = "https://github.com/anshpay/simbox"
 Changelog = "https://github.com/anshpay/simbox/blob/main/CHANGELOG.md"
 Issues = "https://github.com/anshpay/simbox/issues"

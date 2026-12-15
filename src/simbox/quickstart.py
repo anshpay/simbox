@@ -1,0 +1,509 @@
+"""Guided simulator setup and friendly device selection behind the everyday CLI commands.
+
+``simbox setup`` is a loop over :func:`inspect_setup`: look at the host, run the first
+unfinished step, look again. Every step is judged by the state of the machine rather than by
+a saved progress file, so an interrupted setup resumes simply by running it again.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable, Sequence
+from contextlib import AbstractContextManager, nullcontext, suppress
+from dataclasses import dataclass
+from enum import StrEnum
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from simbox.errors import HostCheckError, IphoneBridgeError, SimboxError, SubprocessError
+from simbox.native import (
+    DEFAULT_IOS_RUNTIME_BUILD,
+    check_x86sim_host_supported,
+    estimate_runtime_min_free_gb,
+    get_x86sim_status,
+    install_x86sim,
+    list_native_device_presets,
+    resolve_native_device_preset,
+    setup_x86sim_xcode_parts,
+)
+
+if TYPE_CHECKING:
+    from simbox.native import (
+        NativeDevicePreset,
+        NativeSimulatorClient,
+        X86SimDevice,
+        X86SimReadiness,
+    )
+    from simbox.paths import SimboxPaths
+    from simbox.turbo import NativeTurboClient
+
+DEFAULT_DEVICE = "iphone"
+XCODE_SOURCE_SUFFIXES: tuple[str, ...] = (".xip", ".app", ".pkg")
+
+_APPLE_PARTS_CHECK = "Apple's simulator parts"
+_DEVICE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}\Z")
+_XCODE_EXTRACT_TIMEOUT = 3600.0
+_DEV_TOOLS_TIMEOUT = 7200.0
+_XCODE_DOWNLOAD_HINT = (
+    "Download Xcode 27 (.xip) from https://developer.apple.com/download/all/ "
+    "(a free Apple ID works), then run: simbox setup --xcode /path/to/Xcode.xip"
+)
+
+
+class StepState(StrEnum):
+    DONE = "done"
+    TODO = "todo"
+    BLOCKED = "blocked"  # needs something only the user can provide
+    PENDING = "pending"  # cannot be checked until an earlier step is done
+
+
+@dataclass(frozen=True)
+class SetupStep:
+    """One setup requirement and whether this machine already meets it."""
+
+    key: str
+    title: str
+    state: StepState
+    detail: str = ""
+    fix: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "key": self.key,
+            "title": self.title,
+            "state": self.state.value,
+            "detail": self.detail,
+            "fix": self.fix or None,
+        }
+
+
+@dataclass(frozen=True)
+class SetupTarget:
+    """The simulator that setup is preparing."""
+
+    name: str
+    model: str
+    preset: NativeDevicePreset | None
+    exists: bool
+
+    @property
+    def runtime_build(self) -> str:
+        return self.preset.recommended_runtime if self.preset else DEFAULT_IOS_RUNTIME_BUILD
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "model": self.model,
+            "runtime": self.runtime_build,
+            "exists": self.exists,
+        }
+
+
+@dataclass(frozen=True)
+class SetupPlan:
+    """Snapshot of every setup step for one target simulator."""
+
+    target: SetupTarget
+    steps: tuple[SetupStep, ...]
+    devices: tuple[X86SimDevice, ...] = ()
+
+    @property
+    def ready(self) -> bool:
+        return all(step.state is StepState.DONE for step in self.steps)
+
+    @property
+    def next_step(self) -> SetupStep | None:
+        return next((step for step in self.steps if step.state is not StepState.DONE), None)
+
+    @property
+    def blocker(self) -> SetupStep | None:
+        return next((step for step in self.steps if step.state is StepState.BLOCKED), None)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ready": self.ready,
+            "target": self.target.to_dict(),
+            "steps": [step.to_dict() for step in self.steps],
+        }
+
+
+@dataclass(frozen=True)
+class SetupOptions:
+    """User choices that shape a setup run."""
+
+    device: str | None = None
+    xcode_source: Path | None = None
+    dev_tools: bool = False
+    gpu: str | None = None
+    engine_tag: str | None = None
+
+
+def find_xcode_archive(search_dirs: Sequence[Path] | None = None) -> Path | None:
+    """Return the newest ``Xcode*.xip`` in the current directory or ``~/Downloads``."""
+    if search_dirs is None:
+        dirs = [Path.cwd()]
+        with suppress(RuntimeError, OSError):
+            dirs.append(Path.home() / "Downloads")
+    else:
+        dirs = list(search_dirs)
+    found: list[tuple[float, Path]] = []
+    for directory in dirs:
+        try:
+            found.extend(
+                (path.stat().st_mtime, path)
+                for path in directory.glob("Xcode*.xip")
+                if path.is_file()
+            )
+        except OSError:
+            continue
+    return max(found)[1] if found else None
+
+
+def validate_xcode_source(path: Path) -> Path:
+    """Reject a missing or unsupported ``--xcode`` path before any long-running work starts."""
+    if path.suffix.lower() not in XCODE_SOURCE_SUFFIXES:
+        raise SimboxError(
+            f"Unsupported Xcode source: {path}",
+            hint="Pass Xcode.xip, Xcode.app, or XcodeSystemResources.pkg.",
+        )
+    try:
+        exists = path.exists()
+    except OSError as exc:
+        raise SimboxError(f"Cannot read Xcode source {path}: {exc}") from exc
+    if not exists:
+        raise SimboxError(f"Xcode source does not exist: {path}", hint=_XCODE_DOWNLOAD_HINT)
+    return path.absolute()
+
+
+def _preset_for_model(model: str) -> NativeDevicePreset | None:
+    return next((p for p in list_native_device_presets() if p.model == model), None)
+
+
+def resolve_setup_target(requested: str | None, devices: Sequence[X86SimDevice]) -> SetupTarget:
+    """Turn ``ipad`` / ``watch`` / an existing device name into a concrete setup target."""
+
+    def _existing(device: X86SimDevice) -> SetupTarget:
+        return SetupTarget(device.name, device.model, _preset_for_model(device.model), exists=True)
+
+    if requested is None:
+        if devices:
+            return _existing(next((d for d in devices if d.state == "running"), devices[0]))
+        requested = DEFAULT_DEVICE
+
+    named = next((d for d in devices if d.name == requested), None)
+    if named is not None:
+        return _existing(named)
+
+    preset = resolve_native_device_preset(requested)
+    if preset is None:
+        raise HostCheckError(
+            f"Unknown device {requested!r}",
+            hint="Try iphone, ipad, watch, tv, vision, or any name from 'simbox native presets'.",
+        )
+    same_model = next((d for d in devices if d.model == preset.model), None)
+    if same_model is not None:
+        return _existing(same_model)
+    slug = requested.strip().lower()
+    name = slug if _DEVICE_NAME_RE.match(slug) else preset.alias
+    return SetupTarget(name, preset.model, preset, exists=False)
+
+
+def _runtime_in_readiness(readiness: X86SimReadiness, build: str) -> bool:
+    pattern = re.compile(rf"(?<![A-Za-z0-9]){re.escape(build)}(?![A-Za-z0-9])")
+    return any(
+        item.level != "fail" and item.name.startswith("Runtime") and pattern.search(item.detail)
+        for item in readiness.checks
+    )
+
+
+def _apple_parts_step(
+    native: NativeSimulatorClient,
+    readiness: X86SimReadiness,
+    target: SetupTarget,
+    xcode_source: Path | None,
+) -> SetupStep:
+    key, title = "apple-parts", "Apple simulator parts"
+    missing = "not extracted yet"
+    if _APPLE_PARTS_CHECK not in readiness.missing_assets:
+        needs_model = target.preset is not None and target.preset.requires_3d_model is not None
+        if not needs_model or native.duo_readiness(resolve_url=False).v68_usdz_present:
+            return SetupStep(key, title, StepState.DONE, "extracted from your Xcode")
+        missing = f"{target.model} also needs its 3D hinge model"
+    if xcode_source is not None:
+        return SetupStep(key, title, StepState.TODO, f"{missing}; will use {xcode_source}")
+    return SetupStep(
+        key, title, StepState.BLOCKED, f"{missing}; they come from Xcode", fix=_XCODE_DOWNLOAD_HINT
+    )
+
+
+def _dev_tools_step(turbo: NativeTurboClient, xcode_source: Path | None) -> SetupStep:
+    key, title = "dev-tools", "App build tools"
+    doc = turbo.dev_status()
+    if doc.get("ready_sim") is True:
+        return SetupStep(key, title, StepState.DONE, "Swift, xtool and the iOS SDK are installed")
+    pieces = doc.get("pieces")
+    sdk_ok = any(
+        isinstance(piece, dict) and piece.get("id") == "sdk" and piece.get("state") == "ok"
+        for piece in (pieces if isinstance(pieces, list) else [])
+    )
+    has_xip = xcode_source is not None and xcode_source.suffix.lower() == ".xip"
+    if sdk_ok or has_xip:
+        return SetupStep(key, title, StepState.TODO, "Swift, xtool and the iOS SDK")
+    return SetupStep(
+        key,
+        title,
+        StepState.BLOCKED,
+        "the iOS SDK is built from Xcode.xip",
+        fix=_XCODE_DOWNLOAD_HINT.replace("simbox setup", "simbox setup --dev"),
+    )
+
+
+def _runtime_step(
+    native: NativeSimulatorClient, readiness: X86SimReadiness, target: SetupTarget
+) -> SetupStep:
+    key, title, build = "runtime", "Apple runtime", target.runtime_build
+    if _runtime_in_readiness(readiness, build):
+        return SetupStep(key, title, StepState.DONE, f"{build} installed")
+    size_gb: float | None = None
+    try:
+        entry = next((rt for rt in native.list_runtimes("all") if rt.build == build), None)
+    except (HostCheckError, SubprocessError, IphoneBridgeError):
+        entry = None  # catalog needs the network; the download step reports real failures
+    if entry is not None:
+        if entry.downloaded:
+            return SetupStep(key, title, StepState.DONE, f"{build} installed")
+        size_gb = entry.size_gb
+    free_gb = estimate_runtime_min_free_gb(build, size_gb=size_gb, conservative=size_gb is None)
+    download = f"{size_gb:g} GB download, " if size_gb else ""
+    return SetupStep(
+        key, title, StepState.TODO, f"{build}: {download}{free_gb:g} GB free disk while unpacking"
+    )
+
+
+def inspect_setup(
+    paths: SimboxPaths,
+    options: SetupOptions,
+    *,
+    native: NativeSimulatorClient,
+    turbo: NativeTurboClient | None = None,
+) -> SetupPlan:
+    """Inspect this machine and report which setup steps remain. Changes nothing."""
+    if options.dev_tools and turbo is None:
+        raise ValueError("inspect_setup(dev_tools=True) requires a turbo client")
+
+    supported, host_note, host_hint = check_x86sim_host_supported()
+    if not supported:
+        step = SetupStep("host", "Linux host", StepState.BLOCKED, host_note, fix=host_hint)
+        return SetupPlan(resolve_setup_target(options.device, ()), (step,))
+
+    engine = get_x86sim_status(paths)
+    if not engine.installed:
+        later = "checked once the engine is installed"
+        # An existing device name cannot be looked up yet, so only validate friendly names.
+        requested = options.device
+        if requested is not None and resolve_native_device_preset(requested) is None:
+            target = SetupTarget(requested, requested, None, exists=False)
+        else:
+            target = resolve_setup_target(requested, ())
+        steps = [
+            SetupStep("host", "Linux host", StepState.DONE, host_note),
+            SetupStep("engine", "Simulator engine", StepState.TODO, "x86sim from GitHub"),
+            SetupStep("apple-parts", "Apple simulator parts", StepState.PENDING, later),
+            SetupStep("runtime", "Apple runtime", StepState.PENDING, later),
+            SetupStep("device", "Simulator", StepState.PENDING, later),
+        ]
+        if options.dev_tools:
+            steps.insert(3, SetupStep("dev-tools", "App build tools", StepState.PENDING, later))
+        return SetupPlan(target, tuple(steps))
+
+    readiness = native.status(no_aot=True)
+    devices = tuple(native.list_devices())
+    target = resolve_setup_target(options.device, devices)
+
+    if readiness.host_capable:
+        host = SetupStep("host", "Linux host", StepState.DONE, readiness.gpu_summary or host_note)
+    else:
+        failed = [
+            item
+            for item in readiness.checks
+            if item.level == "fail" and item.name not in readiness.missing_assets
+        ]
+        host = SetupStep(
+            "host",
+            "Linux host",
+            StepState.BLOCKED,
+            "; ".join(f"{item.name}: {item.detail}" for item in failed) or "not ready",
+            fix="; ".join(item.fix for item in failed if item.fix)
+            or "Run 'simbox native status' for details.",
+        )
+
+    steps = [
+        host,
+        SetupStep(
+            "engine",
+            "Simulator engine",
+            StepState.DONE,
+            f"x86sim {engine.version}" if engine.version else f"x86sim at {engine.binary_path}",
+        ),
+        _apple_parts_step(native, readiness, target, options.xcode_source),
+    ]
+    if options.dev_tools and turbo is not None:
+        steps.append(_dev_tools_step(turbo, options.xcode_source))
+    steps.append(_runtime_step(native, readiness, target))
+    steps.append(
+        SetupStep(
+            "device",
+            "Simulator",
+            StepState.DONE if target.exists else StepState.TODO,
+            f"{target.name} ({target.model})",
+        )
+    )
+    return SetupPlan(target, tuple(steps), devices)
+
+
+def _execute_step(
+    step: SetupStep,
+    plan: SetupPlan,
+    paths: SimboxPaths,
+    options: SetupOptions,
+    *,
+    native: NativeSimulatorClient,
+    turbo: NativeTurboClient | None,
+) -> str | None:
+    """Carry out one step and return an optional note to show if it did not take effect."""
+    if step.key == "engine":
+        install_x86sim(paths, tag=options.engine_tag)
+    elif step.key == "apple-parts" and options.xcode_source is not None:
+        result = setup_x86sim_xcode_parts(
+            options.xcode_source,
+            include_3d_models=True,
+            paths=paths,
+            timeout=_XCODE_EXTRACT_TIMEOUT,
+        )
+        warning = result.get("models_warning")
+        return warning if isinstance(warning, str) else None
+    elif step.key == "dev-tools" and turbo is not None:
+        source = options.xcode_source
+        xip = source if source is not None and source.suffix.lower() == ".xip" else None
+        turbo.dev_setup("all", xip_path=xip, timeout=_DEV_TOOLS_TIMEOUT)
+    elif step.key == "runtime":
+        native.fetch_runtime(plan.target.runtime_build)
+    elif step.key == "device":
+        native.create_device(plan.target.name, plan.target.model, gpu=options.gpu)
+    else:
+        raise SimboxError(f"Setup cannot complete step {step.title!r} automatically")
+    return None
+
+
+def raise_if_blocked(plan: SetupPlan) -> None:
+    """Stop with instructions when a step needs something only the user can provide."""
+    blocker = plan.blocker
+    if blocker is not None:
+        raise HostCheckError(f"{blocker.title}: {blocker.detail}", hint=blocker.fix or None)
+
+
+def run_setup(
+    paths: SimboxPaths,
+    options: SetupOptions,
+    *,
+    native: NativeSimulatorClient,
+    turbo: NativeTurboClient | None = None,
+    plan: SetupPlan | None = None,
+    progress: Callable[[SetupStep], AbstractContextManager[None]] | None = None,
+) -> SetupPlan:
+    """Run the remaining setup steps in order and return the finished plan."""
+    attempted: dict[str, str | None] = {}
+    current = plan or inspect_setup(paths, options, native=native, turbo=turbo)
+    while (step := current.next_step) is not None:
+        raise_if_blocked(current)
+        if step.key in attempted:
+            note = attempted[step.key]
+            raise SimboxError(
+                f"{step.title} ran but is still incomplete: {note or step.detail}",
+                hint="Run 'simbox native status' for details, then 'simbox setup' to try again.",
+            )
+        with progress(step) if progress is not None else nullcontext():
+            attempted[step.key] = _execute_step(
+                step, current, paths, options, native=native, turbo=turbo
+            )
+        current = inspect_setup(paths, options, native=native, turbo=turbo)
+    return current
+
+
+def require_engine(paths: SimboxPaths) -> None:
+    """Point users at ``simbox setup`` when the simulator engine is not installed."""
+    if not get_x86sim_status(paths).installed:
+        raise HostCheckError("Simulators are not set up yet", hint="Run 'simbox setup' first.")
+
+
+def require_bootable(native: NativeSimulatorClient) -> None:
+    """Fail early, with a next step, when a simulator cannot boot on this machine."""
+    readiness = native.status(no_aot=True)
+    if readiness.missing_assets:
+        raise HostCheckError(
+            f"Setup is not finished; missing: {', '.join(readiness.missing_assets)}",
+            hint="Run 'simbox setup' to see what is left.",
+        )
+
+
+def select_device(
+    devices: Sequence[X86SimDevice],
+    requested: str | None,
+    *,
+    running_only: bool = False,
+) -> X86SimDevice:
+    """Pick a device by name, by kind (``ipad``), or implicitly when there is only one choice."""
+    if requested is not None:
+        named = next((d for d in devices if d.name == requested), None)
+        if named is not None:
+            candidates = [named]
+        else:
+            preset = resolve_native_device_preset(requested)
+            candidates = [d for d in devices if preset is not None and d.model == preset.model]
+            if not candidates:
+                raise HostCheckError(
+                    f"No simulator called {requested!r}",
+                    hint=f"Run 'simbox setup {requested}' to create it."
+                    if preset is not None
+                    else "Run 'simbox status' to see your simulators.",
+                )
+    else:
+        candidates = list(devices)
+        if not candidates:
+            raise HostCheckError("You have no simulators yet", hint="Run 'simbox setup' first.")
+
+    running = [d for d in candidates if d.state == "running"]
+    if running_only:
+        if not running:
+            label = candidates[0].name if len(candidates) == 1 else None
+            raise HostCheckError(
+                f"{label} is not running" if label else "No simulator is running",
+                hint=f"Start it with 'simbox start{f' {label}' if label else ' <name>'}'.",
+            )
+        candidates = running
+    if len(candidates) > 1:
+        names = ", ".join(d.name for d in candidates)
+        raise HostCheckError(
+            f"Several simulators match: {names}",
+            hint="Name one, or set a default with SIMBOX_DEVICE or 'device' in config.toml.",
+        )
+    return candidates[0]
+
+
+__all__ = [
+    "DEFAULT_DEVICE",
+    "SetupOptions",
+    "SetupPlan",
+    "SetupStep",
+    "SetupTarget",
+    "StepState",
+    "find_xcode_archive",
+    "inspect_setup",
+    "raise_if_blocked",
+    "require_bootable",
+    "require_engine",
+    "resolve_setup_target",
+    "run_setup",
+    "select_device",
+    "validate_xcode_source",
+]

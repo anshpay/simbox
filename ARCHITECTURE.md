@@ -13,6 +13,7 @@ flowchart TD
     CLI --> BENCH["simbox.benchmark"]
     CLI --> MACOS27["simbox.macos27"]
     CLI --> DOCTOR["simbox.doctor"]
+    CLI --> QUICKSTART["simbox.quickstart"]
     CLI --> DEPLOY["simbox.deploy"]
     CLI --> SMOKE["simbox.smoke"]
     CLI --> FABRIC["simbox.fabric (spec · router · drivers)"]
@@ -41,6 +42,8 @@ flowchart TD
     FABRIC --> NATIVE
     FABRIC --> PROFILES
     FABRIC --> PATHS["simbox.paths"]
+    QUICKSTART --> NATIVE
+    QUICKSTART --> TURBO
     TURBO --> NATIVE
     VM --> OPT
     VM --> SSH
@@ -130,6 +133,7 @@ flowchart TD
 - `drivers/` — Pluggable driver adapters (`linux_x86sim.py`, `linux_kvm_vm.py`, `mac_native.py`, `android.py`, `physical_ios.py`, `mac_tart_vm.py`, `remote_mesh.py`) bridging Layer 4 execution backends (`simbox.native`, `simbox.turbo`, `simbox.vm`, `simbox.iphone`), native macOS `xcrun simctl`/`xcodebuild`, Android Emulator + ADB (`Quick Boot`, SwiftShader fallback), tethered physical iOS (`xcrun devicectl`), Apple Silicon Tart VMs (2-VM SLA admission), and remote outbound mesh workers (`RemoteMeshClient`, `RemoteMeshDriver`, `build_remote_mesh_executors`, `collect_remote_mesh_manifests`) into `SimboxDriver`.
 
 ### Layer 5 — Diagnostics, Verification & Workflows
+- `simbox/quickstart.py` — Guided simulator setup (`simbox setup`) and friendly device selection. Setup keeps no progress file: it inspects the machine, runs the first unfinished step, and inspects again.
 - `simbox/doctor.py` — Multi-backend host readiness checks (kernel, `/dev/kvm`, `/dev/udmabuf`, Vulkan, disk, libs, engine, MGLRU, KVM tuning, VM storage, ARM64 TCG, native iOS).
 - `simbox/deploy/` — Clean-room cloud deployment gateway (`models.py`, `probe.py`, `onboarding.py`, `ui.py`, `server.py`) powering `simbox serve` (capability probing, fail-closed Bearer/HttpOnly session auth, SSRF-hardened BYO onboarding, loopback simulator proxy, and authenticated conditional `GET`/`HEAD /api/worker/frame` ETag streaming with RFC 9110 `304 Not Modified`).
 - `simbox/deploy/relay.py` holds the authenticated console’s single-worker registration and bounded, in-memory request queue. `worker.py` polls outbound and dispatches validated simulator commands through onboarding and the native client. No worker listener is required.
@@ -141,6 +145,7 @@ flowchart TD
 ### Layer 6 — CLI (`simbox/cli/`)
 - `simbox/cli/__init__.py` — PEP 562 lazy exports (`main`, `build_parser`, and lazy domain symbols so `simbox --help` stays fast).
 - `app.py` — Root parser assembly, top-level dispatch, config/logging wiring, and structured error/exit-code handling.
+- `everyday.py` — The short commands most people need: `setup`, `status`, `start`, `stop`, `open`, `screenshot`, `new`, `run`.
 - `common.py` — Shared parent parsers (`--json`, `-v`/`--verbose`, `--debug`, `-q`/`--quiet`, SSH options, path/int validators).
 - `formatting.py` — Human-readable report formatters across all domains.
 - `completion.py` — Zero-dependency `bash`/`zsh`/`fish` completion script generator introspecting the `argparse` parser tree.

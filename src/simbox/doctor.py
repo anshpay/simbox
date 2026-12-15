@@ -38,6 +38,10 @@ from simbox.profiles import Architecture, VmProfile, get_profile, recommend_reso
 
 MIN_KERNEL_VERSION: tuple[int, int, int] = (7, 2, 0)
 DEFAULT_MIN_FREE_GB = 80
+# Checks that only matter for `simbox vm`; simulators run without any of them.
+VM_ONLY_CHECKS: frozenset[str] = frozenset(
+    {"kernel", "kvm", "host_libs", "engine", "kvm_tuning", "vm_storage", "arm64_tcg"}
+)
 COW_REFLINK_FSTYPES: frozenset[str] = frozenset({"btrfs", "xfs"})
 
 _DEV_KVM = Path("/dev/kvm")
@@ -1970,6 +1974,10 @@ def format_doctor_report(report: DoctorReport) -> str:
     if not report.ok:
         fail_count = sum(1 for c in report.checks if c.severity is Severity.FAIL)
         lines.append(f"Result: FAILED ({fail_count} blocking check(s))")
+        if all(c.name in VM_ONLY_CHECKS for c in report.checks if c.severity is Severity.FAIL):
+            lines.append(
+                "Only macOS VMs (simbox vm) are affected. Run 'simbox status' to check simulators."
+            )
     elif report.has_warnings:
         warn_count = sum(1 for c in report.checks if c.severity is Severity.WARN)
         lines.append(f"Result: READY WITH WARNINGS ({warn_count} warning(s))")

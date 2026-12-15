@@ -19,7 +19,7 @@ def register_doctor_parser(
     doctor_parser = subparsers.add_parser(
         "doctor",
         parents=[json_parent],
-        help="Check Linux host readiness for simbox.",
+        help="Check this machine for problems, mostly for macOS VMs.",
     )
     doctor_parser.add_argument(
         "--profile",

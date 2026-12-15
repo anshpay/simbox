@@ -18,7 +18,7 @@ def register_profiles_parsers(
     subparsers: argparse._SubParsersAction[Any],
     json_parent: argparse.ArgumentParser,
 ) -> None:
-    profiles_parser = subparsers.add_parser("profiles", help="Inspect built-in VM profiles.")
+    profiles_parser = subparsers.add_parser("profiles", help="List built-in VM configurations.")
     profiles_sub = profiles_parser.add_subparsers(dest="profiles_cmd", required=True)
 
     profiles_sub.add_parser("list", parents=[json_parent], help="List available VM profiles.")

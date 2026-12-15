@@ -47,6 +47,13 @@ GitHub Actions still runs Python 3.12 through 3.14, packaging (`wheel-smoke`), s
 
 The quick preset runs fabric interop and warm-pool tests. If automatic review skips a stacked base branch, request one incremental review after pushing the batch.
 
+## Changing commands or docs
+
+- User guides live in [docs/](docs/README.md). Tests check that every `simbox` command shown in them is valid and that links work.
+- `docs/commands.md` is generated. After changing a command, option, or help text, run `python scripts/gen_command_docs.py`.
+- Every command and option needs help text. A new top-level command also needs a place in `COMMAND_GROUPS` in `src/simbox/cli/app.py`.
+- Keep the everyday commands (`src/simbox/cli/everyday.py`) few and simple. Put advanced options in `simbox native`, `simbox dev`, or `simbox turbo`.
+
 ## Cloud compatibility
 
 Every PR to `main` must pass `cloud-compatibility`. It checks the deployment templates and runs both images without GPU access, KVM or extra Linux capabilities. Browser tests cover login, the restricted console, report export and persistent access after container replacement. No cloud account is needed.

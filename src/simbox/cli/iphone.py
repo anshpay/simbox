@@ -51,7 +51,7 @@ def register_iphone_parsers(
 ) -> None:
     iphone_parser = subparsers.add_parser(
         "iphone",
-        help="Control Virtual iPhone (iOS Simulator) inside a macOS VM over SSH.",
+        help="Control the iOS Simulator inside a macOS VM.",
     )
     iphone_sub = iphone_parser.add_subparsers(dest="iphone_cmd", required=True)
 

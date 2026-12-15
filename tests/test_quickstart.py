@@ -1,0 +1,473 @@
+"""Tests for guided setup, friendly device selection, and the everyday commands."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+
+from simbox import quickstart
+from simbox.cli import main
+from simbox.doctor import CheckResult, DoctorReport, HostInfo, Severity, format_doctor_report
+from simbox.errors import HostCheckError, SimboxError, SubprocessError
+from simbox.native import (
+    NativeBootResult,
+    X86SimCheckItem,
+    X86SimDevice,
+    X86SimInstallStatus,
+    X86SimReadiness,
+    X86SimRuntime,
+)
+from simbox.paths import SimboxPaths
+from simbox.quickstart import SetupOptions, StepState, inspect_setup, run_setup, select_device
+
+PARTS = "Apple's simulator parts"
+
+
+def _device(name: str, model: str = "iPhone 18 Pro", state: str = "off") -> X86SimDevice:
+    return X86SimDevice(
+        id=f"device-a64-{name}",
+        name=name,
+        model=model,
+        os_version="iOS 27.2",
+        installed=True,
+        state=state,
+        home=state == "running",
+        responsive=None,
+        hung=False,
+        memory_mb=0.0,
+        gpu_memory_mb=0.0,
+        cpu_pct=0.0,
+        processes=0,
+        uptime_ms=0,
+        path=f"/x/{name}",
+    )
+
+
+@dataclass
+class FakeMachine:
+    """A stand-in for the host: the fake clients and installers below read and change it."""
+
+    engine: bool = True
+    parts: bool = True
+    hinge_model: bool = False
+    runtimes: set[str] = field(default_factory=lambda: {"24B8117"})
+    devices: list[X86SimDevice] = field(default_factory=list)
+    dev_ready: bool = False
+    host_fail: bool = False
+    catalog_offline: bool = False
+    calls: list[str] = field(default_factory=list)
+
+    # NativeSimulatorClient
+    def status(self, *, no_aot: bool = False) -> X86SimReadiness:
+        checks = [X86SimCheckItem(f"Runtime {b}", "ok", f"{b}, AOT") for b in sorted(self.runtimes)]
+        if not self.parts:
+            checks.append(X86SimCheckItem(PARTS, "fail", "not set up"))
+        if self.host_fail:
+            checks.append(X86SimCheckItem("Darling", "fail", "no user namespaces", "enable them"))
+        return X86SimReadiness(
+            binary_path=Path("/x/x86sim"),
+            ready=self.parts,
+            host_capable=not self.host_fail,
+            udmabuf_shared=True,
+            rootless_darling=True,
+            aot_available=True,
+            can_boot_now=True,
+            mem_available_mb=9000,
+            checks=tuple(checks),
+            missing_assets=() if self.parts else (PARTS,),
+            gpu_summary="Test GPU",
+        )
+
+    def list_devices(self) -> list[X86SimDevice]:
+        return list(self.devices)
+
+    def list_runtimes(self, platform: str) -> list[X86SimRuntime]:
+        if self.catalog_offline:
+            raise SubprocessError("offline")
+        return [X86SimRuntime(build="24S118", name="watchOS 27.2", size_gb=3.9)]
+
+    def duo_readiness(self, *, resolve_url: bool) -> Any:
+        return type("Duo", (), {"v68_usdz_present": self.hinge_model})()
+
+    def fetch_runtime(self, build: str) -> None:
+        self.calls.append(f"fetch {build}")
+        self.runtimes.add(build)
+
+    def create_device(self, name: str, model: str, *, gpu: str | None = None) -> None:
+        self.calls.append(f"create {name} {model} gpu={gpu}")
+        self.devices.append(_device(name, model))
+
+    def start_device(
+        self, name: str, *, home_timeout: float, gpu: str | None = None
+    ) -> NativeBootResult:
+        self.calls.append(f"start {name} {home_timeout:g}")
+        return NativeBootResult(name, 1.5, True, "running")
+
+    def stop_device(self, name: str) -> str:
+        self.calls.append(f"stop {name}")
+        return ""
+
+    def open_hub(self, target: str) -> dict[str, Any]:
+        self.calls.append(f"open {target}")
+        return {}
+
+    def screenshot(self, name: str, out: Path) -> Path:
+        self.calls.append(f"shot {name} {out}")
+        return out
+
+    # NativeTurboClient
+    def dev_status(self) -> dict[str, Any]:
+        return {
+            "ready_sim": self.dev_ready,
+            "pieces": [
+                {
+                    "id": "sdk",
+                    "title": "iOS SDK",
+                    "state": "ok" if self.dev_ready else "missing",
+                    "detail": "from Xcode",
+                    "fix": "x86sim dev setup sdk --xip X.xip",
+                }
+            ],
+        }
+
+    def dev_setup(self, step: str, *, xip_path: Path | None, timeout: float) -> str:
+        self.calls.append(f"dev_setup {step} {xip_path.name if xip_path else None}")
+        self.dev_ready = True
+        return ""
+
+    def dev_new(self, name: str, *, parent_dir: Path) -> str:
+        self.calls.append(f"new {name} {parent_dir}")
+        return "created"
+
+    def dev_run(self, project: Path, **kwargs: Any) -> str:
+        self.calls.append(f"run {project} {kwargs['device']} start={kwargs['start']}")
+        return "launched"
+
+
+@pytest.fixture
+def machine(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> FakeMachine:
+    fake = FakeMachine()
+
+    def _install(paths: SimboxPaths, *, tag: str | None = None) -> None:
+        fake.calls.append(f"engine {tag}")
+        fake.engine = True
+
+    def _extract(source: Path, **_kwargs: Any) -> dict[str, Any]:
+        fake.calls.append(f"extract {source.name}")
+        fake.parts = fake.hinge_model = True
+        return {}
+
+    monkeypatch.setattr(quickstart, "install_x86sim", _install)
+    monkeypatch.setattr(quickstart, "setup_x86sim_xcode_parts", _extract)
+    monkeypatch.setattr(
+        quickstart, "check_x86sim_host_supported", lambda: (True, "Linux x86_64", "")
+    )
+    monkeypatch.setattr(
+        quickstart,
+        "get_x86sim_status",
+        lambda _p: X86SimInstallStatus(fake.engine, Path("/x/x86sim"), version="0.12.9"),
+    )
+    monkeypatch.setattr("simbox.cli.NativeSimulatorClient", lambda **_k: fake, raising=False)
+    monkeypatch.setattr("simbox.cli.NativeTurboClient", lambda **_k: fake, raising=False)
+    work = tmp_path / "work"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    return fake
+
+
+def _xip(directory: Path, name: str = "Xcode_27.2.xip") -> Path:
+    path = directory / name
+    path.write_bytes(b"xar!")
+    return path
+
+
+class TestSetup:
+    def test_fresh_machine_runs_every_step_in_order(
+        self, machine: FakeMachine, tmp_path: Path
+    ) -> None:
+        machine.engine = machine.parts = False
+        machine.runtimes.clear()
+        options = SetupOptions(xcode_source=_xip(tmp_path), dev_tools=True, gpu="amd")
+        plan = run_setup(SimboxPaths(), options, native=machine, turbo=machine)  # type: ignore[arg-type]
+        assert plan.ready
+        assert machine.calls == [
+            "engine None",
+            "extract Xcode_27.2.xip",
+            "dev_setup all Xcode_27.2.xip",
+            "fetch 24B8117",
+            "create iphone iPhone 18 Pro gpu=amd",
+        ]
+
+    def test_finished_machine_changes_nothing(
+        self, machine: FakeMachine, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        machine.devices = [_device("mine")]
+        assert main(["setup"]) == 0
+        assert machine.calls == []
+        assert "simbox start mine" in capsys.readouterr().out
+
+    def test_missing_xcode_blocks_before_any_download(
+        self, machine: FakeMachine, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        machine.parts = False
+        machine.runtimes.clear()
+        assert main(["setup", "--yes"]) == 1
+        assert machine.calls == []
+        captured = capsys.readouterr()
+        assert "developer.apple.com/download" in captured.out
+        assert "Apple simulator parts" in captured.err
+
+        assert main(["setup", "--yes", "--json"]) == 1
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["ok"] is False
+        assert "developer.apple.com/download" in payload["hint"]
+
+    def test_xcode_archive_is_found_in_downloads(
+        self, machine: FakeMachine, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        machine.parts = False
+        downloads = Path.home() / "Downloads"
+        downloads.mkdir()
+        _xip(downloads)
+        assert main(["setup", "--yes"]) == 0
+        assert "extract Xcode_27.2.xip" in machine.calls
+
+    def test_xcode_flag_is_validated_first(
+        self, machine: FakeMachine, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        machine.engine = False
+        for bad, message in (("gone.xip", "does not exist"), ("Xcode.zip", "Unsupported")):
+            assert main(["setup", "--yes", "--xcode", bad]) == 1
+            assert message in capsys.readouterr().err
+        assert machine.calls == []
+
+    def test_needs_confirmation(
+        self,
+        machine: FakeMachine,
+        capsys: pytest.CaptureFixture[str],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr("sys.stdin.isatty", lambda: False, raising=False)
+        assert main(["setup"]) == 1
+        assert "--yes" in capsys.readouterr().err
+
+        monkeypatch.setattr("sys.stdin.isatty", lambda: True, raising=False)
+        for answer, expected_rc in (("n\n", 1), ("", 1), ("\n", 0)):
+            monkeypatch.setattr("sys.stdin.readline", lambda a=answer: a, raising=False)
+            assert main(["setup"]) == expected_rc
+            assert bool(machine.calls) is (expected_rc == 0)
+
+    def test_dry_run_changes_nothing(
+        self, machine: FakeMachine, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        machine.engine = False
+        assert main(["setup", "watch", "--dry-run", "--json"]) == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["target"]["model"] == "Apple Watch Ultra 4 (49mm)"
+        assert payload["ready"] is False
+        assert [s["state"] for s in payload["steps"]][:3] == ["done", "todo", "pending"]
+        assert machine.calls == []
+
+    def test_step_that_does_not_take_effect_stops_instead_of_looping(
+        self, machine: FakeMachine, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        machine.parts = False
+        monkeypatch.setattr(
+            quickstart, "setup_x86sim_xcode_parts", lambda *_a, **_k: {"models_warning": "bad xip"}
+        )
+        with pytest.raises(SimboxError, match="still incomplete: bad xip"):
+            run_setup(
+                SimboxPaths(),
+                SetupOptions(xcode_source=_xip(tmp_path)),
+                native=machine,  # type: ignore[arg-type]
+            )
+
+    def test_step_details(self, machine: FakeMachine, tmp_path: Path) -> None:
+        def _states(options: SetupOptions) -> dict[str, tuple[StepState, str]]:
+            plan = inspect_setup(
+                SimboxPaths(),
+                options,
+                native=machine,  # type: ignore[arg-type]
+                turbo=machine,  # type: ignore[arg-type]
+            )
+            return {s.key: (s.state, s.detail) for s in plan.steps}
+
+        watch = _states(SetupOptions(device="watch"))
+        assert watch["runtime"][0] is StepState.TODO
+        assert "3.9 GB download" in watch["runtime"][1]
+
+        machine.catalog_offline = True
+        assert _states(SetupOptions(device="watch"))["runtime"][0] is StepState.TODO
+
+        # iPhone Duo needs a 3D model in addition to the usual parts.
+        assert _states(SetupOptions(device="duo"))["apple-parts"][0] is StepState.BLOCKED
+        machine.hinge_model = True
+        assert _states(SetupOptions(device="duo"))["apple-parts"][0] is StepState.DONE
+
+        # The SDK needs a .xip; an Xcode.app is not enough.
+        app = tmp_path / "Xcode.app"
+        tools = _states(SetupOptions(dev_tools=True, xcode_source=app))["dev-tools"]
+        assert tools[0] is StepState.BLOCKED
+
+        machine.host_fail = True
+        host = _states(SetupOptions())["host"]
+        assert host == (StepState.BLOCKED, "Darling: no user namespaces")
+
+    def test_unsupported_host_is_blocked_with_advice(
+        self,
+        machine: FakeMachine,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        monkeypatch.setattr(
+            quickstart, "check_x86sim_host_supported", lambda: (False, "ARM64 host", "Use a VM.")
+        )
+        assert main(["setup", "--yes"]) == 1
+        assert "Use a VM." in capsys.readouterr().out
+
+
+class TestDeviceSelection:
+    def test_setup_target_names(self) -> None:
+        phones = [_device("a"), _device("b", state="running")]
+        resolve = quickstart.resolve_setup_target
+        assert resolve(None, []).name == "iphone"
+        assert resolve(None, phones).name == "b"
+        assert resolve("a", phones).exists
+        assert resolve("iphone", phones).name == "a"
+        assert resolve("iPad", phones) == replace(resolve("ipad", []), name="ipad")
+        # An alias that is not a legal device name falls back to the preset's own name.
+        assert resolve("iphone19,4", []).name == "iphone-duo"
+        with pytest.raises(HostCheckError, match="Unknown device 'toaster'"):
+            resolve("toaster", phones)
+
+    def test_select_device(self) -> None:
+        phone = _device("work", state="running")
+        pad = _device("pad", "iPad Pro 13-inch (M5)")
+        assert select_device([phone], None) is phone
+        assert select_device([phone, pad], "pad") is pad
+        assert select_device([phone, pad], "ipad") is pad
+        assert select_device([phone, pad], None, running_only=True) is phone
+        for devices, requested, running_only, message in (
+            ([], None, False, "no simulators yet"),
+            ([phone, pad], None, False, "Several simulators match: work, pad"),
+            ([phone], "watch", False, "No simulator called 'watch'"),
+            ([pad], None, True, "pad is not running"),
+            ([pad, _device("x")], None, True, "No simulator is running"),
+        ):
+            with pytest.raises(HostCheckError, match=message):
+                select_device(devices, requested, running_only=running_only)
+
+    def test_find_xcode_archive_prefers_newest(self, tmp_path: Path) -> None:
+        import os
+
+        old, new = _xip(tmp_path, "Xcode_26.xip"), _xip(tmp_path, "Xcode_27.xip")
+        os.utime(old, (1, 1))
+        _xip(tmp_path, "Other.xip")
+        assert quickstart.find_xcode_archive([tmp_path, tmp_path / "missing"]) == new
+        assert quickstart.find_xcode_archive([tmp_path / "missing"]) is None
+
+
+class TestEverydayCommands:
+    def test_bare_command_shows_grouped_help(self, capsys: pytest.CaptureFixture[str]) -> None:
+        assert main([]) == 0
+        out = capsys.readouterr().out
+        assert out.index("Everyday commands") < out.index("  setup") < out.index("  native")
+
+    def test_start_stop_open_screenshot(
+        self, machine: FakeMachine, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        machine.devices = [_device("mine")]
+        assert main(["start"]) == 0
+        assert main(["open"]) == 0
+        assert main(["stop"]) == 1  # not running
+        machine.devices = [_device("mine", state="running")]
+        assert main(["start"]) == 0  # already running: no second boot
+        assert main(["screenshot", "-o", "a.png"]) == 0
+        assert main(["screenshot"]) == 0
+        assert main(["stop"]) == 0
+        assert main(["stop", "--all", "--json"]) == 0
+        assert machine.calls[:3] == ["start mine 360", "open mine", "shot mine a.png"]
+        assert machine.calls[3].startswith("shot mine mine-2")
+        assert machine.calls[4:] == ["stop mine", "stop mine"]
+        assert main(["stop", "mine", "--all"]) == 1
+        capsys.readouterr()
+
+    def test_start_uses_configured_device_and_refuses_unfinished_setup(
+        self,
+        machine: FakeMachine,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        machine.devices = [_device("one"), _device("two")]
+        monkeypatch.setenv("SIMBOX_DEVICE", "two")
+        assert main(["start", "--timeout", "9"]) == 0
+        assert machine.calls == ["start two 9"]
+        machine.parts = False
+        assert main(["start"]) == 1
+        assert "simbox setup" in capsys.readouterr().err
+
+    def test_missing_engine_points_to_setup(
+        self, machine: FakeMachine, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        machine.engine = False
+        for argv in (["start"], ["stop"], ["open"], ["screenshot"], ["new", "App"], ["run"]):
+            assert main(argv) == 1
+            assert "simbox setup" in capsys.readouterr().err
+        assert main(["status"]) == 0
+        assert "Next: simbox setup" in capsys.readouterr().out
+
+    def test_new_and_run(
+        self, machine: FakeMachine, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        machine.devices = [_device("mine")]
+        assert main(["new", "App"]) == 0
+        assert machine.calls == [f"new App {Path.cwd()}"]
+        assert main(["run"]) == 1
+        assert "simbox setup --dev" in capsys.readouterr().err
+        machine.dev_ready = True
+        assert main(["run", "--json"]) == 0
+        assert machine.calls[-1] == "run . mine start=True"
+        assert json.loads(capsys.readouterr().out)["device"] == "mine"
+        assert main(["run", "nowhere"]) == 1
+
+    def test_status_suggests_the_next_command(
+        self, machine: FakeMachine, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        machine.devices = [_device("mine")]
+        for state, expected in (
+            ("off", "simbox start mine"),
+            ("running", "simbox screenshot mine"),
+        ):
+            machine.devices = [_device("mine", state=state)]
+            assert main(["status"]) == 0
+            assert f"Next: {expected}" in capsys.readouterr().out
+        machine.parts = False
+        assert main(["status", "--json"]) == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["next"].startswith("simbox setup --xcode")
+        assert payload["devices"][0]["name"] == "mine"
+
+
+class TestFriendlierReports:
+    def test_dev_status_is_readable_and_names_simbox_commands(
+        self, machine: FakeMachine, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        assert main(["dev", "status"]) == 0
+        out = capsys.readouterr().out
+        assert "[MISS] iOS SDK" in out
+        assert "Fix: simbox dev setup sdk" in out
+        assert "x86sim dev setup" not in out
+
+    @pytest.mark.parametrize(("failing", "vm_only"), [("kernel", True), ("vulkan", False)])
+    def test_doctor_says_when_only_vms_are_affected(self, failing: str, vm_only: bool) -> None:
+        host = HostInfo("6.17", (6, 17, 0), "x86_64", 8, 16.0, 0.0, 100.0, "btrfs", ())
+        check = CheckResult(name=failing, severity=Severity.FAIL, summary="bad")
+        with patch.dict("os.environ", {"NO_COLOR": "1"}):
+            text = format_doctor_report(DoctorReport(host=host, checks=(check,)))
+        assert "Result: FAILED (1 blocking check(s))" in text
+        assert ("Only macOS VMs" in text) is vm_only

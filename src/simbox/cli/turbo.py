@@ -44,7 +44,7 @@ def register_turbo_parsers(
 ) -> None:
     host_p = subparsers.add_parser(
         "host",
-        help="Audit and tune Linux host performance across Intel, AMD, NVIDIA, and ARM64.",
+        help="Check and tune Linux performance settings.",
     )
     host_sub = host_p.add_subparsers(dest="host_cmd", required=True)
     host_tune = host_sub.add_parser(
@@ -61,10 +61,7 @@ def register_turbo_parsers(
     # --- simbox turbo ---
     turbo_p = subparsers.add_parser(
         "turbo",
-        help=(
-            "Multi-tier performance & automation: warm pools, freeze/thaw, saved states, "
-            "AX snapshots, live streaming, translator tuning, and Mach-O AOT caching."
-        ),
+        help="Freeze, pool, automate, record, and profile simulators.",
     )
     turbo_sub = turbo_p.add_subparsers(dest="turbo_cmd", required=True)
 
@@ -308,7 +305,13 @@ def register_turbo_parsers(
         "fidelity", parents=[json_parent], help="Show or switch rendering fidelity (high|fast)."
     )
     fid_p.add_argument("device", help="Device name.")
-    fid_p.add_argument("mode", nargs="?", choices=("high", "fast"), default=None)
+    fid_p.add_argument(
+        "mode",
+        nargs="?",
+        choices=("high", "fast"),
+        default=None,
+        help="high: native scale; fast: lower scale, reduced effects.",
+    )
 
     cmp_p = turbo_sub.add_parser(
         "compare", parents=[json_parent], help="Pixel-diff live screen against a baseline PNG."
@@ -410,13 +413,15 @@ def register_turbo_parsers(
         "preset", parents=[json_parent], help="Apply full/lean/minimal subsystem preset."
     )
     af_pre.add_argument("device", help="Device name.")
-    af_pre.add_argument("preset", choices=("full", "lean", "minimal"))
+    af_pre.add_argument(
+        "preset", choices=("full", "lean", "minimal"), help="Which iOS subsystems to keep running."
+    )
     af_set = af_sub.add_parser(
         "set", parents=[json_parent], help="Toggle an individual iOS subsystem on or off."
     )
     af_set.add_argument("device", help="Device name.")
     af_set.add_argument("feature", help="Subsystem name (e.g. widgets, wallpaper, xctest).")
-    af_set.add_argument("state", choices=("on", "off"))
+    af_set.add_argument("state", choices=("on", "off"), help="Turn it on or off.")
 
     prof_p = turbo_sub.add_parser(
         "profile", parents=[json_parent], help="Sample app CPU profile (Instruments-style)."
@@ -474,7 +479,7 @@ def register_turbo_parsers(
     )
     net_cap.add_argument("device", help="Device name.")
     net_cap.add_argument("bundle_id", help="App bundle identifier.")
-    net_cap.add_argument("state", choices=("on", "off"))
+    net_cap.add_argument("state", choices=("on", "off"), help="Turn it on or off.")
     net_cap.add_argument("--relaunch", action="store_true", help="Relaunch app with capture.")
     net_log = net_sub.add_parser(
         "log", parents=[json_parent], help="Show captured HTTP/network requests."
@@ -516,7 +521,9 @@ def register_turbo_parsers(
         help="Apply deterministic test environment (appearance, locale, location, privacy).",
     )
     env_p.add_argument("device", help="Device name.")
-    env_p.add_argument("--appearance", choices=("light", "dark"), default=None)
+    env_p.add_argument(
+        "--appearance", choices=("light", "dark"), default=None, help="System appearance."
+    )
     env_p.add_argument("--language", default=None, help="Language list (e.g. en-US,fr-CA).")
     env_p.add_argument("--locale", default=None, help="Locale identifier (e.g. en_US).")
     env_p.add_argument("--timezone", default=None, help="IANA timezone or 'host'.")

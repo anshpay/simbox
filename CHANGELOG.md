@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `simbox setup`: one guided, resumable command that installs the simulator engine, Apple parts, and runtime, and creates a simulator. `--dev` adds the app build tools and `--dry-run` only reports what is missing.
+- Everyday commands `status`, `start`, `stop`, `open`, `screenshot`, `new`, and `run`. They accept plain device names such as `ipad`, and need no name at all when there is only one simulator.
+- User guides in `docs/`, a generated command reference (`docs/commands.md`), and tests that keep documented commands, links, and the reference in step with the CLI.
+
+### Changed
+- `simbox --help` groups commands by purpose, and `simbox` without arguments shows it instead of failing with exit code 2.
+- `simbox dev status` prints a readable checklist. Its `--json` output is unchanged.
+- `simbox doctor` says when failed checks affect only macOS VMs.
+- Advice from the simulator engine now names the equivalent `simbox` command where there is one.
+- Rewrote the README around installation from PyPI and a three-command quickstart. Benchmarks, hardware support, and the Kotlin and eSIM answers moved to `docs/`.
+
 ## [0.2.0] - 2026-12-15
 
 ### Added
