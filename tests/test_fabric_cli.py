@@ -1064,3 +1064,34 @@ def test_workflow_backend_routing(command: str, monkeypatch: pytest.MonkeyPatch)
                 step.return_value.to_dict.return_value = {"ok": True}
                 assert main([command, *flags, "--platform", "macos", "--", "swift", command]) == 0
                 assert step.call_args.args[1].preferred_backends == expected
+
+
+@pytest.mark.parametrize("command", ["build", "test"])
+def test_pinned_node_allows_macos_even_when_backend_preference_is_linux(
+    command: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("SIMBOX_CONSOLE_URL", raising=False)
+    with (
+        patch("simbox.cli.discover_project_spec", return_value=None),
+        patch("simbox.cli.run_fabric_step") as step,
+    ):
+        step.return_value.to_dict.return_value = {"ok": True}
+        rc = main(
+            [
+                command,
+                "--backend",
+                "linux-x86sim",
+                "--platform",
+                "macos",
+                "--node",
+                "mac-mini-1",
+                "--json",
+                "--",
+                "swift",
+                command,
+            ]
+        )
+        assert rc == 0
+        req = step.call_args.args[1]
+        assert req.target_node_id == "mac-mini-1"
+        assert req.platform == "macos"

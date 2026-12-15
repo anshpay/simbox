@@ -603,13 +603,16 @@ def _check_platform(args: argparse.Namespace) -> None:
     if args.platform is None or (args.command != "verify" and not args.backend):
         return
     platforms: tuple[str, ...] = _SIMULATOR_PLATFORMS
-    if args.command != "verify" and "mac-native" in args.backend:
+    if args.command != "verify" and ("mac-native" in args.backend or getattr(args, "node", None)):
         platforms += ("macos",)
     if args.platform not in platforms:
         backends = ", ".join(args.backend or _VERIFY_BACKENDS)
         hint = f"Choose a supported --platform from {', '.join(platforms)}."
         if args.command != "verify" and args.platform == "macos":
-            hint = "Use --backend mac-native or omit --backend to allow automatic routing."
+            hint = (
+                "Use --backend mac-native, pin a Mac with --node, "
+                "or omit --backend to allow automatic routing."
+            )
         raise FabricError(
             f"Cannot {args.command} with --platform {args.platform!r} on {backends}",
             hint=hint,
