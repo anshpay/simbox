@@ -689,7 +689,7 @@ def test_round70_action_data_readiness_and_path_veto_plus_overflow_preservation(
     elif shape == "transition_conflict":
         boot_data["boot_transition"] = {"udid": B, "did_transition": True}
     else:
-        boot_data["device_path"] = str(bad_folder)
+        boot_data["device"] = {"name": "phone", "device_path": str(bad_folder)}
     driver.boot_device.return_value = DriverActionResult(
         ok=True,
         node_id="local",
@@ -702,6 +702,152 @@ def test_round70_action_data_readiness_and_path_veto_plus_overflow_preservation(
         paths, device_name="phone", backend=LINUX, driver=driver, owner="bob", auto_warm=True
     )
     assert not acq.ok
+    assert driver.boot_device.call_count == 1
+    assert acq.transition == "identity_mismatch"
     after = get_warm_pool_status(paths).slots[0]
     assert after.lease_owner is None
     assert after.tracked_freeze_records_overflow is True
+
+
+def test_round71_blank_path_fallback_unbound_freeze_mismatch_pending_aliases_and_reconcile_retry(
+    tmp_path: Path,
+) -> None:
+    """CR R71 Outside #4, #5, #6, #7, #9:
+    - Blank path='' falls back to valid device_path for schema-1 rows.
+    - 1-arg freeze_device(device_name) is refused before dispatch on UUID-bound x86sim cool.
+    - Pending cooldown slot with 32 stored UUIDs preserves all 32 UUIDs across failed warm.
+    - Freeze UUID pin rejection invalidates cached warm -> cold while preserving cooling_pending.
+    - Overlapping reconciler committing cold->warm causes newer Stopped reconciler to retry."""
+    from simbox.fabric.models import DriverActionResult
+
+    # Outside #4: blank path='' falls back to valid device_path
+    paths4 = SimboxPaths(home=tmp_path / "box4")
+    folder_a = tmp_path / "device-a64-a"
+    folder_a.mkdir()
+    (folder_a / "data").mkdir()
+    (folder_a / "sim.env").write_text(f"SIMULATOR_UDID={A}\n", encoding="utf-8")
+    _seed(paths4, pending=False)
+    drv4 = Mock(spec=["list_devices"])
+    drv4.list_devices.return_value = [
+        {
+            "id": folder_a.name,
+            "name": "phone",
+            "path": "",
+            "device_path": str(folder_a),
+            "state": "Running",
+            "home": True,
+        }
+    ]
+    rec4 = reconcile_warm_pool(paths4, drivers={LINUX: drv4})
+    assert rec4.slots[0].state == "warm"
+    assert not rec4.warnings
+
+    # Outside #5: custom 1-arg freeze_device refused before call on UUID-bound cool
+    paths5 = SimboxPaths(home=tmp_path / "box5")
+    _seed(paths5, pending=True)
+    freeze_called: list[str] = []
+
+    class _UnboundFreezeDriver:
+        def list_devices(self) -> list[dict[str, object]]:
+            return [{"name": "phone", "id": A, "state": "Running", "home": True}]
+
+        def freeze_device(self, device_name: str) -> DriverActionResult:
+            freeze_called.append(device_name)
+            return DriverActionResult(ok=True, backend=LINUX, node_id="local", action="freeze")
+
+    res5 = cool_pool_device(
+        paths5, device_name="phone", backend=LINUX, driver=_UnboundFreezeDriver()
+    )
+    assert not res5.ok
+    assert res5.transition == "unsupported"
+    assert freeze_called == []
+
+    # Outside #7: identity_mismatch from freeze invalidates warm -> cold & preserves cooling_pending
+    paths7 = SimboxPaths(home=tmp_path / "box7")
+    _seed(paths7, pending=True)
+
+    class _MismatchFreezeDriver:
+        def list_devices(self) -> list[dict[str, object]]:
+            return [{"name": "phone", "id": A, "state": "Running", "home": True}]
+
+        def freeze_device(
+            self, device_name: str, *, expected_uuid: str | None = None
+        ) -> DriverActionResult:
+            del device_name
+            return DriverActionResult(
+                ok=False,
+                backend=LINUX,
+                node_id="local",
+                action="freeze-device",
+                detail="target swapped before freeze",
+                data={"identity_mismatch": True, "expected_uuid": expected_uuid},
+            )
+
+    res7 = cool_pool_device(
+        paths7, device_name="phone", backend=LINUX, driver=_MismatchFreezeDriver()
+    )
+    assert not res7.ok
+    assert res7.transition == "identity_mismatch"
+    slot7 = get_warm_pool_status(paths7).slots[0]
+    assert slot7.state == "cold"
+    assert slot7.cooling_pending is True
+    assert not acquire_warm_slot(
+        paths7, device_name="phone", backend=LINUX, owner="bob", auto_warm=False
+    ).ok
+
+    # Outside #6: 32 stored UUIDs on pending cooldown slot preserved across failed warm
+    paths6 = SimboxPaths(home=tmp_path / "box6")
+    uuids_32 = tuple(f"11111111-aaaa-4bbb-8ccc-{i:012x}" for i in range(32))
+    slot6 = WarmPoolSlot(
+        canonical_slot_id(LINUX, "phone"),
+        "phone",
+        LINUX,
+        aliases=uuids_32,
+        state="cold",
+        cooling_pending=True,
+        identity_unresolved=True,
+    )
+    sf6 = warm_pool_state_path(paths6)
+    sf6.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(sf6, WarmPoolSnapshot(slots=(slot6,)).to_dict(), mode=0o600)
+    drv6 = Mock(spec=["list_devices", "boot_device"])
+    drv6.list_devices.return_value = []
+    drv6.boot_device.return_value = DriverActionResult(
+        ok=False, backend=LINUX, node_id="local", action="boot-device", detail="failed"
+    )
+    acq6 = acquire_warm_slot(
+        paths6, device_name="phone", backend=LINUX, driver=drv6, owner="bob", auto_warm=True
+    )
+    assert not acq6.ok
+    saved6 = get_warm_pool_status(paths6).slots[0]
+    assert set(uuids_32).issubset(set(saved6.aliases))
+    assert saved6.cooling_pending is True
+
+    # Outside #9: older reconciler commits cold->warm first; newer Stopped reconciler retries
+    paths9 = SimboxPaths(home=tmp_path / "box9")
+    slot9 = WarmPoolSlot(
+        canonical_slot_id(LINUX, "phone"), "phone", LINUX, aliases=("phone", A), state="cold"
+    )
+    sf9 = warm_pool_state_path(paths9)
+    sf9.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(sf9, WarmPoolSnapshot(slots=(slot9,)).to_dict(), mode=0o600)
+    older_drv = Mock(spec=["list_devices"])
+    older_drv.list_devices.return_value = [
+        {"name": "phone", "id": A, "state": "Running", "home": True}
+    ]
+    calls9 = [0]
+
+    def _newer_stopped_list() -> list[dict[str, object]]:
+        calls9[0] += 1
+        if calls9[0] == 1:
+            reconcile_warm_pool(paths9, drivers={LINUX: older_drv})
+        return [{"name": "phone", "id": A, "state": "Stopped", "home": False}]
+
+    newer_drv = Mock(spec=["list_devices"])
+    newer_drv.list_devices.side_effect = _newer_stopped_list
+    reconcile_warm_pool(paths9, drivers={LINUX: newer_drv})
+    assert calls9[0] >= 2
+    assert get_warm_pool_status(paths9).slots[0].state == "cold"
+    assert not acquire_warm_slot(
+        paths9, device_name="phone", backend=LINUX, owner="bob", auto_warm=False
+    ).ok

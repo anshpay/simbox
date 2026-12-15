@@ -15,11 +15,11 @@ import shlex
 import stat
 import threading
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from simbox.core.validate import has_control_chars, strict_json_loads
 from simbox.errors import HostCheckError, IphoneBridgeError
@@ -1175,8 +1175,6 @@ def _open_verified_pidfd(
         except ProcessLookupError:
             return None
         cur = _read_proc_uid_and_starttime(pid, proc_root=proc_root, raise_on_io_error=True)
-        if cur is None or cur[0] != expected_uid or cur[1] != expected_starttime:
-            return None
         # Verify the open pidfd is still attached to the same live PID (not reaped/reused).
         # On real Linux (proc_root is None), require a matching /proc/self/fdinfo/<pidfd>.
         # In synthetic proc_root unit tests, enforce it whenever self/fdinfo/<pidfd> exists.
@@ -1187,6 +1185,26 @@ def _open_verified_pidfd(
                 check_fdinfo = True
             except FileNotFoundError:
                 check_fdinfo = False
+        if cur is None:
+            # ENOENT on /proc/<pid>/status or stat after pidfd_open succeeded can occur under
+            # hidepid while the process is still alive. Confirm exit via pidfd fdinfo before
+            # treating the PID as gone; fail closed if live or uncheckable.
+            if not check_fdinfo:
+                raise OSError(
+                    errno.EIO,
+                    f"Cannot confirm exit of PID {pid}: /proc/{pid}/status or stat missing and "
+                    "pidfd fdinfo unavailable",
+                )
+            bound_pid = _read_pidfd_pid(pidfd, proc_root=proc_root, raise_on_io_error=True)
+            if bound_pid is None:
+                return None
+            raise OSError(
+                errno.EIO,
+                f"PID {pid} is still live via pidfd (Pid={bound_pid}) while "
+                f"/proc/{pid}/status or stat is inaccessible",
+            )
+        if cur[0] != expected_uid or cur[1] != expected_starttime:
+            return None
         if check_fdinfo:
             bound_pid = _read_pidfd_pid(pidfd, proc_root=proc_root, raise_on_io_error=True)
             if bound_pid != pid:
@@ -1341,11 +1359,82 @@ def _pid_belongs_to_x86sim_device(
     return False
 
 
+_EMBEDDED_UUID_RE = re.compile(
+    r"(?<![0-9a-fA-F])[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?![0-9a-fA-F])"
+)
+_PROC_UUID_ENV_KEYS = frozenset({"SIMULATOR_UDID", "X86SIM_DEVICE_UDID", "UDID"})
+
+
+def _read_proc_environ(pid: int, *, proc_root: Path | None = None) -> dict[str, str]:
+    """Read bounded ``/proc/<pid>/environ`` KEY=VALUE pairs, returning {} if unavailable."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or not (1 < pid <= _MAX_LINUX_PID):
+        return {}
+    root = proc_root if proc_root is not None else _PROC_ROOT
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = -1
+    try:
+        fd = os.open(root / str(pid) / "environ", open_flags)
+        raw = os.read(fd, 65536)
+        if not raw:
+            return {}
+        out: dict[str, str] = {}
+        for item in raw.split(b"\x00"):
+            if b"=" not in item:
+                continue
+            k_bytes, v_bytes = item.split(b"=", 1)
+            key = k_bytes.decode("utf-8", errors="replace").strip()
+            if key in _PROC_UUID_ENV_KEYS:
+                out[key] = v_bytes.decode("utf-8", errors="replace").strip()
+        return out
+    except OSError:
+        return {}
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+def _pid_uuid_binding(
+    pid: int,
+    args: Sequence[str],
+    *,
+    expected_uuid: str,
+    ps_uuid_bound_pids: Collection[int] = (),
+    proc_root: Path | None = None,
+) -> Literal["match", "mismatch", "unknown"]:
+    """Verify whether ``pid`` carries positive UUID-bound evidence tying it to ``expected_uuid``."""
+    target = expected_uuid.strip().lower()
+    env_map = _read_proc_environ(pid, proc_root=proc_root)
+    observed_uuids: set[str] = set()
+    for val in env_map.values():
+        if _CANONICAL_UUID_RE.match(val):
+            observed_uuids.add(val.lower())
+    for arg in args:
+        for match in _EMBEDDED_UUID_RE.findall(arg):
+            observed_uuids.add(match.lower())
+    if observed_uuids:
+        if any(u != target for u in observed_uuids):
+            return "mismatch"
+        return "match"
+
+    if pid in ps_uuid_bound_pids:
+        return "match"
+    return "unknown"
+
+
 def _discover_device_pids(
     device_name: str,
     *,
     ps_pids: Sequence[int] = (),
     proc_root: Path | None = None,
+    expected_uuid: str | None = None,
+    ps_uuid_bound_pids: Collection[int] = (),
 ) -> list[tuple[int, int]]:
     """Return validated (pid, starttime) tuples owned by the current UID for device_name."""
     root = proc_root if proc_root is not None else _PROC_ROOT
@@ -1360,6 +1449,23 @@ def _discover_device_pids(
             return os.readlink(root / str(p) / "exe")
         except OSError:
             return ""
+
+    def _accept_uuid_binding(p: int, cmd_args: Sequence[str]) -> bool:
+        if expected_uuid is None:
+            return True
+        status = _pid_uuid_binding(
+            p,
+            cmd_args,
+            expected_uuid=expected_uuid,
+            ps_uuid_bound_pids=ps_uuid_bound_pids,
+            proc_root=root,
+        )
+        if status == "mismatch":
+            raise _FreezeIdentityMismatchError(
+                f"Refusing UUID-bound freeze for {device_name!r}: PID {p} belongs to a "
+                f"different simulator UUID than {expected_uuid!r}."
+            )
+        return status == "match"
 
     # 1. Validate explicit PIDs reported by `x86sim --phone <name> ps --json`
     for pid in ps_pids:
@@ -1376,7 +1482,7 @@ def _discover_device_pids(
         args = _read_proc_cmdline_args(pid, proc_root=root)
         if _pid_belongs_to_x86sim_device(
             args, device_name, exe_target=_read_exe(pid), from_device_ps=True
-        ):
+        ) and _accept_uuid_binding(pid, args):
             found[pid] = info[1]
 
     # 2. Scan proc_root for x86sim/darling/simhost executables strictly matching device-a64-<name>.
@@ -1394,7 +1500,7 @@ def _discover_device_pids(
         ):
             continue
         info = _read_proc_uid_and_starttime(scanned_pid, proc_root=root)
-        if info is not None and info[0] == my_uid:
+        if info is not None and info[0] == my_uid and _accept_uuid_binding(scanned_pid, args):
             found[scanned_pid] = info[1]
 
     return sorted(found.items())
@@ -1407,6 +1513,10 @@ def _cgroup_leaf_matches_device(leaf_name: str, device_name: str) -> bool:
         if leaf in {tok, f"{tok}.scope", f"{tok}.service"}:
             return True
     return False
+
+
+class _FreezeIdentityMismatchError(IphoneBridgeError):
+    """Raised when a UUID-pinned freeze rejects a missing, mismatched, or unbound target."""
 
 
 class _CgroupGoneError(IphoneBridgeError):
@@ -1806,6 +1916,7 @@ THRESHOLD_RE = _THRESHOLD_RE
 FEATURE_LINE_RE = _FEATURE_LINE_RE
 CgroupGoneError = _CgroupGoneError
 CgroupFreezeUncertainError = _CgroupFreezeUncertainError
+FreezeIdentityMismatchError = _FreezeIdentityMismatchError
 validate_safe_name = _validate_safe_name
 validate_filter_text = _validate_filter_text
 validate_value_text = _validate_value_text
@@ -1849,6 +1960,7 @@ open_verified_pidfd = _open_verified_pidfd
 read_proc_uid_and_starttime = _read_proc_uid_and_starttime
 read_proc_cmdline_args = _read_proc_cmdline_args
 read_proc_cgroup_v2_relpath = _read_proc_cgroup_v2_relpath
+pid_uuid_binding = _pid_uuid_binding
 discover_device_pids = _discover_device_pids
 open_dedicated_cgroup_handles = _open_dedicated_cgroup_handles
 open_dedicated_cgroup_freeze_fd = _open_dedicated_cgroup_freeze_fd

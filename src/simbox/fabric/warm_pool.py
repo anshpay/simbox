@@ -66,6 +66,7 @@ from simbox.turbo.client import NativeTurboClient
 from simbox.turbo.freeze import (
     THAW_INTENT_FALLBACK_DIRNAME,
     THAW_INTENT_SUFFIX,
+    FreezeIdentityMismatchError,
     FrozenDeviceRecord,
     check_json_nesting_depth,
     dir_advisory_lock,
@@ -3253,7 +3254,7 @@ def _inventory_entry(item: Mapping[str, Any], backend: BackendKind) -> _Inventor
         if isinstance(value := row.get(key), str) and value.strip()
     }
     is_schema1_folder = isinstance(raw_id, str) and raw_id.startswith("device-a64-")
-    primary_path = row.get("path") if row.get("path") is not None else row.get("device_path")
+    primary_path = path_values[0] if path_values else None
     validated_folder = (
         validate_x86sim_device_path(primary_path, expected_id=raw_id) if is_schema1_folder else None
     )
@@ -5686,26 +5687,36 @@ def _execute_backend_cool(
     """
     if op_kind == "freeze":
         freeze_fn = driver.freeze_device
-        pass_expected_uuid = False
         if expected_x86sim_uuid is not None:
-            try:
-                freeze_param = inspect.signature(freeze_fn).parameters.get("expected_uuid")
-                pass_expected_uuid = freeze_param is not None and freeze_param.kind in (
-                    inspect.Parameter.KEYWORD_ONLY,
-                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            if not _callable_declares_kwarg(freeze_fn, "expected_uuid"):
+                return (
+                    False,
+                    previous_state,
+                    "unsupported",
+                    (
+                        f"Refusing UUID-bound x86sim freeze for {device_name!r}: driver "
+                        "freeze_device does not declare expected_uuid support."
+                    ),
+                    (),
+                    {"dispatched": False, "expected_uuid": expected_x86sim_uuid},
                 )
-            except (TypeError, ValueError):
-                pass_expected_uuid = False
-        raw = (
-            freeze_fn(device_name, expected_uuid=expected_x86sim_uuid)
-            if pass_expected_uuid
-            else freeze_fn(device_name)
-        )
+            raw = freeze_fn(device_name, expected_uuid=expected_x86sim_uuid)
+        else:
+            raw = freeze_fn(device_name)
         ok, detail, data = _interpret_driver_outcome(
             raw,
             default_ok_detail=f"Frozen x86sim device {device_name!r}",
             default_fail_detail=f"Failed to freeze x86sim device {device_name!r}",
         )
+        if not ok and data.get("identity_mismatch") is True:
+            return (
+                False,
+                "cold",
+                "identity_mismatch",
+                detail,
+                (),
+                data,
+            )
         return (
             ok,
             ("frozen" if ok else previous_state),
@@ -5717,11 +5728,25 @@ def _execute_backend_cool(
 
     if op_kind == "turbo_freeze":
         turbo_client = NativeTurboClient(paths=paths)
-        record = (
-            turbo_client.freeze_device(device_name, expected_uuid=expected_x86sim_uuid)
-            if expected_x86sim_uuid is not None
-            else turbo_client.freeze_device(device_name)
-        )
+        try:
+            record = (
+                turbo_client.freeze_device(device_name, expected_uuid=expected_x86sim_uuid)
+                if expected_x86sim_uuid is not None
+                else turbo_client.freeze_device(device_name)
+            )
+        except FreezeIdentityMismatchError as exc:
+            return (
+                False,
+                "cold",
+                "identity_mismatch",
+                sanitize_detail(str(exc)) or f"Freeze identity mismatch for {device_name!r}",
+                (),
+                {
+                    "error_type": type(exc).__name__,
+                    "identity_mismatch": True,
+                    "expected_uuid": expected_x86sim_uuid,
+                },
+            )
         return (
             True,
             "frozen",
@@ -6730,6 +6755,68 @@ def _check_auto_warm_x86sim_cached_readiness(
     return False, None
 
 
+def _preserve_pending_cool_aliases(
+    *,
+    action: str,
+    clean_backend: BackendKind,
+    primary_key_name: str,
+    matched_slots: Sequence[WarmPoolSlot],
+    active_leased_slots: Sequence[WarmPoolSlot],
+    target_uuid: str | None,
+    inventory_confirmed_uuid: str | None,
+    merged_persistent: tuple[str, ...],
+    started: float,
+) -> tuple[tuple[str, ...], WarmPoolActionResult | None, WarmPoolSlot | None]:
+    """Retain every stored UUID alias for slots with pending cooldowns, or refuse pre-dispatch."""
+    if clean_backend is BackendKind.ANDROID:
+        return merged_persistent, None, None
+    pending_cool_slots = [
+        slot for slot in matched_slots if slot.cooling_pending or slot.late_cool_eligible
+    ]
+    if not pending_cool_slots:
+        return merged_persistent, None, None
+    pending_stored_uuids = {
+        _extract_uuid(a) for s in pending_cool_slots for a in s.all_aliases() if _is_uuid(a)
+    }
+    required_uuids = set(pending_stored_uuids)
+    for slot in active_leased_slots:
+        for alias in slot.all_aliases():
+            if _is_uuid(alias):
+                required_uuids.add(_extract_uuid(alias))
+    for extra in (target_uuid, inventory_confirmed_uuid):
+        if extra is not None and _is_uuid(extra):
+            required_uuids.add(_extract_uuid(extra))
+    preserved_uuids = {
+        _extract_uuid(a) for a in (primary_key_name, *merged_persistent) if _is_uuid(a)
+    }
+    if pending_stored_uuids.issubset(preserved_uuids):
+        return merged_persistent, None, None
+    if len(pending_cool_slots) == 1:
+        candidate_aliases = pending_cool_slots[0].aliases
+        candidate_uuids = {
+            _extract_uuid(a) for a in (primary_key_name, *candidate_aliases) if _is_uuid(a)
+        }
+        if required_uuids.issubset(candidate_uuids):
+            return candidate_aliases, None, None
+    ref_slot = pending_cool_slots[0]
+    refusal = WarmPoolActionResult(
+        ok=False,
+        action=action,
+        slot_id=ref_slot.slot_id,
+        device_name=primary_key_name,
+        backend=clean_backend,
+        state=ref_slot.state,
+        previous_state=ref_slot.state,
+        transition="alias_limit_exceeded",
+        detail=sanitize_detail(
+            f"Refusing {action} for {primary_key_name!r}: preserving all stored "
+            "UUID aliases for pending cooldown exceeds alias capacity."
+        ),
+        duration_ms=_duration_ms(started),
+    )
+    return ref_slot.aliases, refusal, ref_slot
+
+
 def _evaluate_warm_or_acquire_locked(
     clean_paths: SimboxPaths,
     snapshot: WarmPoolSnapshot,
@@ -6862,6 +6949,28 @@ def _evaluate_warm_or_acquire_locked(
                 merged_persistent,
                 merged_guard,
             )
+
+    # CR R71 Outside #6: Never drop stored UUID aliases from a slot with a pending cooldown
+    # during warm/acquire reservation; reuse the pending slot's stored aliases verbatim when all
+    # required UUIDs remain covered, or refuse before dispatch if preserving them exceeds capacity.
+    merged_persistent, pending_alias_refusal, pending_ref_slot = _preserve_pending_cool_aliases(
+        action=action,
+        clean_backend=clean_backend,
+        primary_key_name=primary_key_name,
+        matched_slots=matched_slots,
+        active_leased_slots=active_leased_slots,
+        target_uuid=target_uuid,
+        inventory_confirmed_uuid=inventory_confirmed_uuid,
+        merged_persistent=merged_persistent,
+        started=started,
+    )
+    if pending_alias_refusal is not None:
+        return (
+            pending_alias_refusal,
+            pending_ref_slot,
+            merged_persistent,
+            merged_guard,
+        )
 
     # 1b. CodeRabbit R37 #5 & R38 #4: Also reject if ANY cross-backend slot sharing a canonical
     # UUID currently has a live in-flight operation OR an active pool lease!
@@ -10018,6 +10127,39 @@ def _next_cool_freeze_refs(
     return name, basename, tracked, owners
 
 
+def _resolve_expected_cool_x86sim_uuid(
+    clean_backend: BackendKind,
+    *,
+    inventory_confirmed_uuid: str | None,
+    pre_cool_slot_uuids: frozenset[str],
+    direct_uuid: str | None,
+) -> str | None:
+    if clean_backend is not BackendKind.LINUX_X86SIM:
+        return None
+    return (
+        inventory_confirmed_uuid
+        or (next(iter(pre_cool_slot_uuids)) if len(pre_cool_slot_uuids) == 1 else None)
+        or direct_uuid
+    )
+
+
+def _apply_x86sim_cool_mismatch_invalidation(
+    clean_backend: BackendKind,
+    *,
+    ok: bool,
+    final_state: str,
+    transition: str,
+    extra_data: Mapping[str, Any],
+) -> tuple[str, str]:
+    if (
+        not ok
+        and clean_backend is BackendKind.LINUX_X86SIM
+        and (extra_data.get("identity_mismatch") is True or transition == "identity_mismatch")
+    ):
+        return "cold", "identity_mismatch"
+    return final_state, transition
+
+
 def _cool_pool_device_impl(
     paths: SimboxPaths,
     *,
@@ -11070,13 +11212,12 @@ def _cool_pool_device_impl(
         # final validated_android_serials frozenset (never None) so stop binds strictly to the
         # verified instance(s) and refuses any replacement emulator under the same AVD name.
         effective_cool_prev = pre_dispatch_state_override or fallback_prev
-        expected_cool_x86sim_uuid: str | None = None
-        if clean_backend is BackendKind.LINUX_X86SIM:
-            expected_cool_x86sim_uuid = (
-                probe.inventory_confirmed_uuid
-                or (next(iter(pre_cool_slot_uuids)) if len(pre_cool_slot_uuids) == 1 else None)
-                or direct_uuid
-            )
+        expected_cool_x86sim_uuid = _resolve_expected_cool_x86sim_uuid(
+            clean_backend,
+            inventory_confirmed_uuid=probe.inventory_confirmed_uuid,
+            pre_cool_slot_uuids=pre_cool_slot_uuids,
+            direct_uuid=direct_uuid,
+        )
         try:
             ok, final_state, transition, detail, warnings, extra_data = _execute_backend_cool(
                 clean_paths,
@@ -11114,6 +11255,14 @@ def _cool_pool_device_impl(
             )
         ):
             final_state = "cold"
+
+        final_state, transition = _apply_x86sim_cool_mismatch_invalidation(
+            clean_backend,
+            ok=ok,
+            final_state=final_state,
+            transition=transition,
+            extra_data=extra_data,
+        )
 
         # Phase 3: Re-acquire lock, stop heartbeat, verify unbroken guard ownership BEFORE
         # releasing guards, and commit final slot state.
@@ -12360,6 +12509,59 @@ def _probe_backends_for_reconcile(
     return live_entries_by_backend, x86sim_pre_probe_sig
 
 
+def _slot_lifecycle_fingerprint(
+    slot: WarmPoolSlot,
+) -> tuple[
+    int,
+    str | None,
+    str | None,
+    str | None,
+    str | None,
+    str | None,
+    bool,
+    bool,
+    str | None,
+    str | None,
+]:
+    return (
+        slot.lease_generation,
+        slot.lease_id,
+        slot.lease_owner,
+        slot.lease_expires_at,
+        slot.pending_op,
+        slot.pending_op_id,
+        slot.cooling_pending,
+        slot.late_cool_eligible,
+        slot.last_released_lease_id,
+        slot.freeze_record_name,
+    )
+
+
+def _should_retry_or_skip_reconcile_slot(
+    slot: WarmPoolSlot,
+    *,
+    expected: tuple[tuple[int, str, str | None], int, tuple[Any, ...]],
+    x86sim_freeze_changed: bool,
+) -> str:
+    """Decide whether reconcile should apply, defer for fresh retry, or skip a slot."""
+    if slot.pending_op is not None and _is_pending_op_owner_alive(slot):
+        return "skip"
+    expected_semantic, expected_gen, expected_lifecycle = expected
+    current_semantic = (slot.revision, slot.updated_at, slot.pending_op_id)
+    if current_semantic != expected_semantic:
+        if (
+            slot.inventory_generation != expected_gen
+            and _slot_lifecycle_fingerprint(slot) == expected_lifecycle
+        ):
+            return "retry"
+        return "skip"
+    if slot.inventory_generation != expected_gen or (
+        slot.backend is BackendKind.LINUX_X86SIM and x86sim_freeze_changed
+    ):
+        return "retry"
+    return "apply"
+
+
 def reconcile_warm_pool(
     paths: SimboxPaths,
     *,
@@ -12399,7 +12601,8 @@ def reconcile_warm_pool(
         # inventory read! Otherwise, if that owner stops the device and exits after Phase 2 read
         # (leaving fingerprint unchanged), Phase 3 could commit stale pre-exit "running" as "warm".
         baseline_fingerprints: dict[
-            tuple[BackendKind, str], tuple[tuple[int, str, str | None], int]
+            tuple[BackendKind, str],
+            tuple[tuple[int, str, str | None], int, tuple[Any, ...]],
         ] = {}
         with warm_pool_lock(clean_paths):
             initial_snapshot = _load_snapshot_locked(clean_paths)
@@ -12414,6 +12617,7 @@ def reconcile_warm_pool(
                 baseline_fingerprints[slot_key] = (
                     (slot.revision, slot.updated_at, slot.pending_op_id),
                     slot.inventory_generation,
+                    _slot_lifecycle_fingerprint(slot),
                 )
 
         if attempt > 0 and not baseline_fingerprints:
@@ -12467,25 +12671,14 @@ def reconcile_warm_pool(
                     reconciled_slots.append(slot)
                     continue
 
-                # CodeRabbit 2406-2411 & R25 #2: Skip newly added or semantically modified slots
-                # so stale inventory never overwrites a newer transition. If ONLY
-                # inventory_generation changed (semantic fingerprint intact), defer this slot for
-                # a bounded fresh-baseline re-probe instead of silently discarding the observation!
-                expected_semantic, expected_gen = expected
-                current_semantic = (slot.revision, slot.updated_at, slot.pending_op_id)
-                if current_semantic != expected_semantic:
-                    reconciled_slots.append(slot)
-                    continue
-
-                # CodeRabbit 2476: Never clear or recover a pending_op whose owner is still alive.
-                if slot.pending_op is not None and _is_pending_op_owner_alive(slot):
-                    reconciled_slots.append(slot)
-                    continue
-
-                if slot.inventory_generation != expected_gen or (
-                    slot.backend is BackendKind.LINUX_X86SIM and x86sim_freeze_changed
-                ):
-                    gen_conflicted_keys.add(slot_key)
+                fp_action = _should_retry_or_skip_reconcile_slot(
+                    slot,
+                    expected=expected,
+                    x86sim_freeze_changed=x86sim_freeze_changed,
+                )
+                if fp_action != "apply":
+                    if fp_action == "retry":
+                        gen_conflicted_keys.add(slot_key)
                     reconciled_slots.append(slot)
                     continue
 

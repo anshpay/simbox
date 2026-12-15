@@ -2647,7 +2647,7 @@ def call_driver_boot_device(
     expected_device_path: Path | str | None = None,
     boot_fn: Any = None,
 ) -> DriverActionResult:
-    """Invoke ``driver.boot_device`` preserving target identity pins (fail-closed on x86sim)."""
+    """Invoke ``driver.boot_device`` enforcing every supplied identity pin (fail-closed)."""
     captured_boot_fn = driver.boot_device if boot_fn is None else boot_fn
     kwargs: dict[str, Any] = {"preset": preset}
     if dry_run is not None:
@@ -2658,11 +2658,8 @@ def call_driver_boot_device(
         sig = inspect.signature(captured_boot_fn)
     except (TypeError, ValueError):
         sig = None
-    x86sim = getattr(driver, "backend", None) is BackendKind.LINUX_X86SIM
     params = sig.parameters if sig is not None else {}
-    forwarding = x86sim and any(
-        param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
-    )
+    forwarding = any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values())
     for key, value in (
         ("expected_uuid", expected_uuid),
         ("expected_device_path", expected_device_path),
@@ -2676,10 +2673,10 @@ def call_driver_boot_device(
         )
         if named or forwarding:
             kwargs[key] = value
-        elif x86sim:
+        else:
             raise FabricError(
-                f"Refusing unbound x86sim boot for {target_id!r}: the driver cannot "
-                f"enforce {key!r} target identity pinning."
+                f"Refusing unbound boot for {target_id!r}: driver {type(driver).__name__} "
+                f"cannot enforce {key!r} target identity pinning."
             )
     res: DriverActionResult = captured_boot_fn(target_id, **kwargs)
     return res

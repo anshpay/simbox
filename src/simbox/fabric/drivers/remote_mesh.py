@@ -45,6 +45,7 @@ from simbox.fabric.mesh_protocol import (
     validate_enrollment_id,
     validate_exec_timeout,
     validate_join_ttl,
+    validate_mesh_device_path,
     validate_mesh_features,
     validate_mesh_job_result,
     validate_mesh_labels,
@@ -1079,8 +1080,8 @@ class RemoteMeshDriver:
                 )
             params["expected_uuid"] = expected_uuid.strip().lower()
         if expected_device_path is not None:
-            params["expected_device_path"] = str(
-                validate_driver_path(expected_device_path, "expected_device_path")
+            params["expected_device_path"] = validate_mesh_device_path(
+                expected_device_path, "expected_device_path"
             )
         effective_op_id = self._resolve_op_id(op_id)
         started = time.monotonic()
@@ -1103,11 +1104,29 @@ class RemoteMeshDriver:
         )
 
     def stop_device(
-        self, device_name: str, *, dry_run: bool = False, op_id: str | None = None
+        self,
+        device_name: str,
+        *,
+        dry_run: bool = False,
+        by_uuid: bool | None = None,
+        allow_ambiguous_cli: bool | None = None,
+        op_id: str | None = None,
     ) -> DriverActionResult:
         clean_name = validate_driver_device_name(device_name)
         if not isinstance(dry_run, bool):
             raise FabricError(f"dry_run must be a bool, got {type(dry_run).__name__}")
+        if by_uuid is not None and not isinstance(by_uuid, bool):
+            raise FabricError(f"by_uuid must be a bool or None, got {type(by_uuid).__name__}")
+        if allow_ambiguous_cli is not None and not isinstance(allow_ambiguous_cli, bool):
+            raise FabricError(
+                "allow_ambiguous_cli must be a bool or None, "
+                f"got {type(allow_ambiguous_cli).__name__}"
+            )
+        params: dict[str, Any] = {"device_name": clean_name, "dry_run": dry_run}
+        if by_uuid is not None:
+            params["by_uuid"] = by_uuid
+        if allow_ambiguous_cli is not None:
+            params["allow_ambiguous_cli"] = allow_ambiguous_cli
         effective_op_id = self._resolve_op_id(op_id)
         started = time.monotonic()
         res = self._client.submit_job(
@@ -1116,7 +1135,7 @@ class RemoteMeshDriver:
                 enrollment_id=self._enrollment_id,
                 op="stop_device",
                 op_id=effective_op_id,
-                params={"device_name": clean_name, "dry_run": dry_run},
+                params=params,
             )
         )
         return self._to_action_result(

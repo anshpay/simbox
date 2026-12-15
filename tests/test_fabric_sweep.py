@@ -2525,6 +2525,17 @@ def test_round70_tart_oci_plan_ensure_boot_conflicts_and_mesh_pins(
         SweepPlan(
             preset=oci, bundle_id="com.ex.app", preferred_backends=(BackendKind.LINUX_X86SIM,)
         )
+    # CR R71 PRRT_kwDOWLcHvc7EHzpX: Tart-only preferred_backends without preset_backend carries
+    # MAC_TART_VM into undeclared OCI cells.
+    tart_only_plan = SweepPlan(
+        preset=oci,
+        bundle_id="com.ex.app",
+        devices=("undeclared-vm",),
+        preferred_backends=(BackendKind.MAC_TART_VM,),
+    )
+    tart_only_cells = expand_sweep_matrix(tart_only_plan)
+    assert tart_only_cells[0].preset == oci
+    assert tart_only_cells[0].preferred_backend is BackendKind.MAC_TART_VM
 
     udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
     udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
@@ -2559,10 +2570,12 @@ def test_round70_tart_oci_plan_ensure_boot_conflicts_and_mesh_pins(
         executors={drv_ens.node_id: (drv_ens.probe_capabilities(), drv_ens)},
     )
     assert not res_ens.ok
+    assert ("ensure", "phone") in drv_ens.calls
+    assert any("conflicting" in (c.detail or "").lower() for c in res_ens.cells)
     assert boot_calls == []
     assert drv_ens.stop_calls == []
 
-    # Conflicting boot/transition UUIDs veto cleanup stop.
+    # Conflicting boot/transition UUIDs fail sweep setup (PRRT_kwDOWLcHvc7EHzph) and veto stop.
     drv_boot = _FakeSweepDriver(boot_udid=udid_a)
     orig_boot2 = drv_boot.boot_device
     drv_boot.boot_device = lambda name, **_kw: replace(  # type: ignore[method-assign]
@@ -2574,7 +2587,7 @@ def test_round70_tart_oci_plan_ensure_boot_conflicts_and_mesh_pins(
             "boot_transition": {"op_id": "op-1", "did_transition": True, "device_uuid": udid_b},
         },
     )
-    run_visual_sweep(
+    res_boot = run_visual_sweep(
         paths,
         SweepPlan(
             name="boot-conflict",
@@ -2588,9 +2601,13 @@ def test_round70_tart_oci_plan_ensure_boot_conflicts_and_mesh_pins(
         ),
         executors={drv_boot.node_id: (drv_boot.probe_capabilities(), drv_boot)},
     )
+    assert not res_boot.ok
+    assert ("boot", "phone") in drv_boot.calls
+    assert any("uncertain or conflicting identity" in (c.detail or "") for c in res_boot.cells)
     assert drv_boot.stop_calls == []
 
-    # RemoteMeshDriver + execute_mesh_job propagate expected_uuid and expected_device_path.
+    # RemoteMeshDriver + execute_mesh_job propagate expected_uuid, expected_device_path, and safe
+    # stop options; reject sender-side '~' and relative paths without expanding home.
     seen_pins: list[tuple[str | None, str | None]] = []
 
     class _PinLocalDriver(_FakeSweepDriver):
@@ -2606,6 +2623,19 @@ def test_round70_tart_oci_plan_ensure_boot_conflicts_and_mesh_pins(
             del dry_run
             seen_pins.append((expected_uuid, expected_device_path))
             return super().boot_device(name, preset=preset)
+
+        def stop_device(
+            self,
+            name: str,
+            *,
+            dry_run: bool = False,
+            by_uuid: bool | None = None,
+            allow_ambiguous_cli: bool = True,
+        ) -> DriverActionResult:
+            del dry_run
+            return super().stop_device(
+                name, by_uuid=by_uuid, allow_ambiguous_cli=allow_ambiguous_cli
+            )
 
     local_drv = _PinLocalDriver(boot_udid=udid_a)
     folder = tmp_path / "device-a64-mesh"
@@ -2628,6 +2658,34 @@ def test_round70_tart_oci_plan_ensure_boot_conflicts_and_mesh_pins(
         provenance=HardwareProvenance.LINUX_EMULATED,
         enrollment_id="0123456789abcdef0123456789abcdef",
     )
+    with pytest.raises(FabricError, match="without '~' expansion"):
+        remote.boot_device("phone", expected_device_path="~/device-a64-phone")
+    with pytest.raises(FabricError, match="without '~' expansion"):
+        remote.boot_device("phone", expected_device_path="relative/device-a64-phone")
     remote_res = remote.boot_device("phone", expected_uuid=udid_a, expected_device_path=str(folder))
     assert remote_res.ok is True
     assert seen_pins == [(udid_a, str(folder))]
+    stop_res = remote.stop_device(udid_a, by_uuid=True, allow_ambiguous_cli=False)
+    assert stop_res.ok is True
+    assert local_drv.stop_calls == [(udid_a, True, False)]
+
+    # Worker driver that cannot enforce allow_ambiguous_cli=False must refuse without stopping.
+    class _LegacyStopWorkerDriver(_PinLocalDriver):
+        def stop_device(self, name: str, *, dry_run: bool = False) -> DriverActionResult:  # type: ignore[override]
+            del dry_run
+            self.stop_calls.append((name, None, True))
+            return DriverActionResult(
+                ok=True, action="stop-device", node_id=self.node_id, backend=self.backend
+            )
+
+    legacy_worker = _LegacyStopWorkerDriver(boot_udid=udid_a)
+    monkeypatch.setattr(
+        mesh_client,
+        "submit_job",
+        lambda req: execute_mesh_job(
+            legacy_worker, req, work_dir=mesh_work, node_id="remote-linux", paths=paths
+        ),
+    )
+    refused_stop = remote.stop_device(udid_a, by_uuid=True, allow_ambiguous_cli=False)
+    assert refused_stop.ok is False
+    assert legacy_worker.stop_calls == []

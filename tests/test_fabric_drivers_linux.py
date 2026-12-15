@@ -9082,20 +9082,26 @@ def test_round70_x86sim_driver_cold_frozen_pins_and_guard_protection(
         turbo.list_frozen_devices.return_value = []
         driver = LinuxX86SimDriver(paths=paths, client=client, turbo_client=turbo)
         orig_validate = driver._validate_native_folder_before_start
+        mutated = [False]
 
         def _mutate_before_second_check(
             dev: Any, name: str, *, context: str
         ) -> tuple[Path, str | None]:
-            if case == "cold_rewritten":
-                (folder_a / "sim.env").write_text(f"SIMULATOR_UDID={udid_b}\n", encoding="utf-8")
-            else:
-                (folder_a / "sim.env").unlink()
+            if context == "existing":
+                mutated[0] = True
+                if case == "cold_rewritten":
+                    (folder_a / "sim.env").write_text(
+                        f"SIMULATOR_UDID={udid_b}\n", encoding="utf-8"
+                    )
+                else:
+                    (folder_a / "sim.env").unlink()
             return orig_validate(dev, name, context=context)
 
         driver._validate_native_folder_before_start = (  # type: ignore[method-assign]
             _mutate_before_second_check
         )
         res = driver.boot_device("phone", expected_uuid=udid_a, expected_device_path=folder_a)
+        assert mutated[0] is True
         assert not res.ok
         client.start_device.assert_not_called()
         return
@@ -9139,3 +9145,79 @@ def test_round70_x86sim_driver_cold_frozen_pins_and_guard_protection(
         )
     doc = json.loads(driver._fallback_refusal_guard_path("phone").read_text(encoding="utf-8"))
     assert doc["expected_uuid"] == udid_b
+
+
+def test_round71_path_only_recheck_freeze_conflict_and_pinned_legacy_thaw_refusal(
+    tmp_path: Path,
+) -> None:
+    """CR R71 Outside #2 & #3:
+    - Path-only already_running checks locked freeze records against the fresh row's UUID.
+    - Pinned boot refuses thawing a legacy UUID-less freeze record and retains it on disk."""
+    from dataclasses import replace
+
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+    paths = SimboxPaths(home=tmp_path / "home")
+    paths.native_freeze_dir.mkdir(parents=True, exist_ok=True)
+
+    folder_a = tmp_path / "device-a64-a"
+    folder_a.mkdir()
+    (folder_a / "data").mkdir()
+
+    # Outside #2: initial row has no UUID; old.json claims udid_b; fresh recheck reveals udid_b.
+    rec_old = FrozenDeviceRecord(
+        device="old",
+        method="sigstop",
+        frozen_at="2026-12-14T00:00:00Z",
+        pids=((4242, 777),),
+        device_uuid=udid_b,
+    )
+    (paths.native_freeze_dir / "old.json").write_text(
+        json.dumps(rec_old.to_dict()), encoding="utf-8"
+    )
+    dev_initial = replace(
+        _make_x86sim_device("phone", state="Running", home=True),
+        id=folder_a.name,
+        path=str(folder_a),
+    )
+    dev_fresh_b = replace(dev_initial, id=udid_b)
+    client1 = MagicMock(spec=["list_devices", "start_device"])
+    client1.list_devices.side_effect = [[dev_initial], [dev_fresh_b]]
+    turbo1 = NativeTurboClient(paths=paths, list_devices_fn=client1.list_devices)
+    driver1 = LinuxX86SimDriver(paths=paths, client=client1, turbo_client=turbo1)
+    res1 = driver1.boot_device("phone", expected_device_path=folder_a)
+    assert not res1.ok
+    assert res1.data.get("action") == "freeze_conflict"
+
+    # Outside #3: legacy UUID-less phone.json cannot be thawed on a pinned boot even if live row B
+    # matches caller pins.
+    (paths.native_freeze_dir / "old.json").unlink()
+    legacy_rec = FrozenDeviceRecord(
+        device="phone",
+        method="sigstop",
+        frozen_at="2026-12-14T00:00:00Z",
+        pids=((4242, 777),),
+        device_uuid=None,
+    )
+    phone_freeze = paths.native_freeze_dir / "phone.json"
+    phone_freeze.write_text(json.dumps(legacy_rec.to_dict()), encoding="utf-8")
+    folder_b = tmp_path / "device-a64-b"
+    folder_b.mkdir()
+    (folder_b / "data").mkdir()
+    (folder_b / "sim.env").write_text(f"SIMULATOR_UDID={udid_b}\n", encoding="utf-8")
+    dev_b = replace(
+        _make_x86sim_device("phone", state="Stopped", home=False),
+        id=folder_b.name,
+        path=str(folder_b),
+    )
+    client2 = MagicMock(spec=["list_devices", "start_device"])
+    client2.list_devices.return_value = [dev_b]
+    turbo2 = MagicMock(spec=NativeTurboClient)
+    turbo2.list_frozen_devices.return_value = [legacy_rec]
+    driver2 = LinuxX86SimDriver(paths=paths, client=client2, turbo_client=turbo2)
+    res2 = driver2.boot_device("phone", expected_uuid=udid_b, expected_device_path=folder_b)
+    assert not res2.ok
+    assert res2.data.get("manual_recovery_required") is True
+    turbo2.thaw_device.assert_not_called()
+    assert phone_freeze.exists()
+    assert udid_a != udid_b

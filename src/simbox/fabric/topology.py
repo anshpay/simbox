@@ -1842,8 +1842,68 @@ def _is_rollback_unauthorized(data: Mapping[str, Any]) -> bool:
     )
 
 
-def _should_rollback_boot_result(result: DriverActionResult) -> bool:
-    """Return True iff ``result`` indicates this run actually started/thawed/woke/partial-booted."""
+def _extract_scoped_boot_udid(
+    res: DriverActionResult | None,
+    transition_rec: Mapping[str, Any] | None = None,
+    *,
+    top_id: str | None = None,
+    top_id_preextracted: bool = False,
+) -> str | None:
+    """Extract physical device ID from ``res`` and its scoped ``transition_rec``, failing closed."""
+    if isinstance(transition_rec, Mapping) and transition_rec.get("_op_id_conflict") is True:
+        raise FabricError(
+            f"Driver boot transition operation ID mismatch in {res.action if res else 'boot'} "
+            f"for {res.device if res else '<unknown>'!r}"
+        )
+    data = res.data if (res is not None and isinstance(res.data, Mapping)) else {}
+    raw_op_id = data.get("boot_op_id")
+    clean_op_id = raw_op_id if isinstance(raw_op_id, str) and raw_op_id else None
+    effective_rec = (
+        transition_rec
+        if isinstance(transition_rec, Mapping)
+        else (
+            data.get("boot_transition")
+            if isinstance(data.get("boot_transition"), Mapping)
+            else None
+        )
+    )
+    if clean_op_id is not None and isinstance(effective_rec, Mapping):
+        rec_op = effective_rec.get("op_id")
+        if rec_op is not None and (not isinstance(rec_op, str) or rec_op != clean_op_id):
+            raise FabricError(
+                f"Driver boot transition op_id {rec_op!r} disagrees with boot_op_id {clean_op_id!r}"
+            )
+    resolved_top_id = top_id if top_id_preextracted else _extract_result_udid(res)
+    found: list[tuple[str, str]] = []
+    if resolved_top_id is not None:
+        found.append(("result", resolved_top_id))
+    if isinstance(effective_rec, Mapping):
+        for key in ("udid", "device_id", "device_uuid"):
+            raw = effective_rec.get(key)
+            if isinstance(raw, str) and raw.strip():
+                found.append((f"boot_transition.{key}", raw.strip()))
+    if not found:
+        return None
+    norm_vals = {_normalize_physical_id(val) for _k, val in found}
+    if len(norm_vals) > 1:
+        k0, v0 = found[0]
+        k1, v1 = next(
+            (k, v) for k, v in found[1:] if _normalize_physical_id(v) != _normalize_physical_id(v0)
+        )
+        raise FabricError(
+            f"Driver device identity mismatch in {res.action if res else 'boot'} for "
+            f"{res.device if res else '<unknown>'!r}: {k0}={v0!r} disagrees with {k1}={v1!r}",
+            hint="Ensure boot result and scoped transition report one consistent device identity.",
+        )
+    return resolved_top_id if resolved_top_id is not None else found[0][1]
+
+
+def _should_rollback_boot_result(
+    result: DriverActionResult,
+    *,
+    transition_rec: Mapping[str, Any] | None = None,
+) -> bool:
+    """Return True iff ``result`` and its scoped transition authorize rollback of this run."""
     data = result.data if isinstance(result.data, dict) else {}
     if _is_prior_running(data):
         return False
@@ -1851,6 +1911,32 @@ def _should_rollback_boot_result(result: DriverActionResult) -> bool:
         return False
     if not result.ok and (_boot_result_cleaned_up(data) or _forbids_stop_rollback(data)):
         return False
+    try:
+        _extract_scoped_boot_udid(result, transition_rec)
+    except FabricError:
+        return False
+    embedded_rec = data.get("boot_transition")
+    effective_rec = (
+        transition_rec
+        if isinstance(transition_rec, Mapping)
+        else (embedded_rec if isinstance(embedded_rec, Mapping) else None)
+    )
+    if isinstance(effective_rec, Mapping):
+        if effective_rec.get("rollback_unauthorized") is True:
+            return False
+        if effective_rec.get("cleanup_succeeded") is True:
+            return False
+        if not result.ok and _forbids_stop_rollback(effective_rec):
+            return False
+        rec_is_authoritative = (
+            effective_rec is embedded_rec
+            or (isinstance(effective_rec.get("op_id"), str) and bool(effective_rec.get("op_id")))
+            or effective_rec.get("prior_state") != "unknown"
+        )
+        if effective_rec.get("did_transition") is False and (
+            rec_is_authoritative or data.get("partial_boot") is not True
+        ):
+            return False
     transition = data.get("lifecycle_transition")
     if isinstance(transition, str) and transition == "already_running":
         return False
@@ -2561,6 +2647,9 @@ class _BootProvisionalTracker:
         other_owners_by_name: Mapping[tuple[str, str, str], str],
         other_owners_by_id: Mapping[tuple[str, str, str], str],
         prior_owned_devices: Mapping[_DeviceRecordKey, Mapping[str, Any]],
+        driver: SimboxDriver | None = None,
+        transition_rec: Mapping[str, Any] | None = None,
+        transition_resolved: bool = False,
     ) -> None:
         """Reconcile rollback and active ownership from ``boot_res`` on post-boot interrupt."""
         boot_mismatch = _node_id_mismatch_error(
@@ -2569,10 +2658,15 @@ class _BootProvisionalTracker:
             action="boot-device",
             device=self._dev.name,
         )
+        effective_transition = transition_rec
+        if not transition_resolved and driver is not None:
+            effective_transition = resolve_boot_transition_record(
+                driver, boot_res=boot_res, boot_exc=None
+            )
         boot_udid: str | None = None
         boot_self_id_conflict = False
         try:
-            boot_udid = _extract_result_udid(boot_res)
+            boot_udid = _extract_scoped_boot_udid(boot_res, effective_transition)
         except FabricError:
             boot_self_id_conflict = True
 
@@ -2588,7 +2682,7 @@ class _BootProvisionalTracker:
         target_key = _make_device_record_key(
             self._dev.name, self._act.node_id, self._act.backend.value, target_id
         )
-        if not _should_rollback_boot_result(boot_res):
+        if not _should_rollback_boot_result(boot_res, transition_rec=effective_transition):
             self.remove_rollback()
             self.remove_active()
             self._active_devices_state.pop(target_key, None)
@@ -2726,6 +2820,8 @@ def _execute_apply_boot_step(
     provisional_confirmed = _is_ensure_confirmed_not_running(ensure_res)
 
     boot_res: DriverActionResult | None = None
+    boot_transition_rec: Mapping[str, Any] | None = None
+    boot_transition_resolved = False
     post_boot_finalized = False
     try:
         try:
@@ -2821,8 +2917,18 @@ def _execute_apply_boot_step(
         boot_udid: str | None = None
         udid_mismatch: str | None = None
         boot_self_id_conflict = False
+        boot_transition_rec = resolve_boot_transition_record(
+            driver, boot_res=boot_res, boot_exc=None
+        )
+        boot_transition_resolved = True
         try:
-            boot_udid = _extract_result_udid(boot_res)
+            top_boot_udid = _extract_result_udid(boot_res)
+            boot_udid = _extract_scoped_boot_udid(
+                boot_res,
+                boot_transition_rec,
+                top_id=top_boot_udid,
+                top_id_preextracted=True,
+            )
         except FabricError as exc:
             udid_mismatch = _sanitize_error_message(str(exc))
             boot_self_id_conflict = True
@@ -2933,7 +3039,7 @@ def _execute_apply_boot_step(
                     boot_mismatch is None
                     and other_owner is None
                     and alias_dev is None
-                    and _should_rollback_boot_result(boot_res)
+                    and _should_rollback_boot_result(boot_res, transition_rec=boot_transition_rec)
                 ):
                     provisional.set_rollback(device_id)
                     provisional_state = (
@@ -2966,7 +3072,9 @@ def _execute_apply_boot_step(
         if udid_mismatch is not None:
             provisional.remove_rollback()
             provisional.remove_active()
-            if boot_udid is not None and _should_rollback_boot_result(boot_res):
+            if boot_udid is not None and _should_rollback_boot_result(
+                boot_res, transition_rec=boot_transition_rec
+            ):
                 boot_other_owner = _lookup_other_project_owner(
                     node_id=act.node_id,
                     backend_value=act.backend.value,
@@ -2997,7 +3105,7 @@ def _execute_apply_boot_step(
             post_boot_finalized = True
             return False
 
-        if _should_rollback_boot_result(boot_res):
+        if _should_rollback_boot_result(boot_res, transition_rec=boot_transition_rec):
             provisional.set_rollback(device_id)
             if not boot_res.ok:
                 provisional_state = (
@@ -3054,6 +3162,9 @@ def _execute_apply_boot_step(
                 other_owners_by_name=other_owners_by_name,
                 other_owners_by_id=other_owners_by_id,
                 prior_owned_devices=prior_owned_devices,
+                driver=driver,
+                transition_rec=boot_transition_rec,
+                transition_resolved=boot_transition_resolved,
             )
         raise
 

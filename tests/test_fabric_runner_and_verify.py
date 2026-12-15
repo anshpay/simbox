@@ -1716,6 +1716,7 @@ def test_round69_verify_pins_ensured_uuid_and_device_path_before_boot(
         "rotate",
         "foreign",
         "embedded_foreign",
+        "current_udid_control",
         "missing_uuid",
         "did_transition_false",
         "cleanup_succeeded",
@@ -1727,9 +1728,9 @@ def test_round69_verify_pins_ensured_uuid_and_device_path_before_boot(
 def test_round70_verify_op_scoped_transition_ledger_and_conflict_vetoes(
     tmp_path: Path, case: str
 ) -> None:
-    """R70 PRRT_kwDOWLcHvc7EGyJo & single-read ledger: verify reads boot transition once, rejects
-    foreign/embedded op_id and UUID conflicts, preserves cleanup vetoes, and never falls back to
-    plain-name stop on Linux/Mac simulators when no verified UUID is present."""
+    """R70/R71 PRRT_kwDOWLcHvc7EGyJo & PRRT_kwDOWLcHvc7EHzp6: verify reads boot transition once
+    for the current op_id, rejects foreign/embedded op_id and UUID conflicts even when the current
+    boot result has UUID A, preserves cleanup vetoes, and never falls back to plain-name stop."""
     from simbox.fabric import verify as verify_mod
 
     udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
@@ -1742,7 +1743,13 @@ def test_round70_verify_op_scoped_transition_ledger_and_conflict_vetoes(
     class _LedgerDriver(_StubVerifyDriver):
         def get_boot_transition(self, op_id: str) -> dict[str, Any] | None:
             reads.append(op_id)
-            if case in {"matching_last", "stale_last", "missing_uuid", "embedded_foreign"}:
+            if case in {
+                "matching_last",
+                "stale_last",
+                "missing_uuid",
+                "embedded_foreign",
+                "current_udid_control",
+            }:
                 return None
             uid = udid_b if case == "foreign" or (case == "rotate" and len(reads) > 1) else udid_a
             return {
@@ -1754,11 +1761,14 @@ def test_round70_verify_op_scoped_transition_ledger_and_conflict_vetoes(
         def boot_device(
             self, device_name: str, *, preset: str | None = None, dry_run: bool = False
         ) -> DriverActionResult:
-            self.last_boot_transition = {
-                "op_id": "current" if case == "matching_last" else "other-op",
-                "udid": udid_a,
-                "did_transition": True,
-            }
+            if case == "missing_uuid":
+                self.last_boot_transition = {"op_id": "current", "did_transition": True}
+            else:
+                self.last_boot_transition = {
+                    "op_id": "current" if case == "matching_last" else "other-op",
+                    "udid": udid_a,
+                    "did_transition": True,
+                }
             return super().boot_device(device_name, preset=preset, dry_run=dry_run)
 
     data: dict[str, Any] = {
@@ -1766,6 +1776,8 @@ def test_round70_verify_op_scoped_transition_ledger_and_conflict_vetoes(
         "lifecycle_transition": "started",
         "did_transition": case != "did_transition_false",
     }
+    if case in {"foreign", "embedded_foreign", "current_udid_control"}:
+        data["udid"] = udid_a
     if case == "embedded_foreign":
         data["boot_transition"] = {"op_id": "other-op", "udid": udid_b, "did_transition": True}
     if case == "cleanup_succeeded":
@@ -1782,7 +1794,83 @@ def test_round70_verify_op_scoped_transition_ledger_and_conflict_vetoes(
         resolved_artifact_id=None,
         run_id="r70-ledger",
     )
-    assert len(reads) <= 1
+    if case in {"stable", "rotate"}:
+        assert reads == ["current"]
+    else:
+        assert len(reads) <= 1
     assert drv.stop_calls == (
-        [(udid_a, True, False)] if case in {"stable", "rotate", "matching_last"} else []
+        [(udid_a, True, False)]
+        if case in {"stable", "rotate", "matching_last", "current_udid_control"}
+        else []
     )
+
+
+def test_round71_boot_pin_never_dropped_and_mac_native_honors_expected_uuid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CR R71 PRRT_kwDOWLcHvc7EHzpQ: call_driver_boot_device refuses dropping expected_uuid or
+    expected_device_path on any driver lacking support, while MacNativeDriver enforces expected_uuid
+    via exact-UDID selection without booting a replacement simulator."""
+    import subprocess
+
+    from simbox.fabric.drivers.mac_native import MacNativeDriver
+    from simbox.fabric.protocol import call_driver_boot_device
+
+    udid_a = "11111111-AAAA-4BBB-8CCC-111111111111"
+    udid_b = "22222222-AAAA-4BBB-8CCC-222222222222"
+
+    class _NoPinMacDriver:
+        backend = BackendKind.MAC_NATIVE
+        calls: list[str]
+
+        def __init__(self) -> None:
+            self.calls = []
+
+        def boot_device(
+            self, device_name: str, *, preset: str | None = None, dry_run: bool = False
+        ) -> DriverActionResult:
+            del preset, dry_run
+            self.calls.append(device_name)
+            return DriverActionResult(
+                ok=True, backend=self.backend, node_id="mac", action="boot-device"
+            )
+
+    no_pin = _NoPinMacDriver()
+    with pytest.raises(FabricError, match="cannot enforce 'expected_uuid'"):
+        call_driver_boot_device(no_pin, "phone", expected_uuid=udid_a)
+    assert no_pin.calls == []
+    assert call_driver_boot_device(no_pin, "phone").ok is True
+    assert no_pin.calls == ["phone"]
+
+    # MacNativeDriver resolves by exact expected_uuid even if name 'phone' now belongs to B.
+    mac_drv = MacNativeDriver(node_id="mac-pin")
+    monkeypatch.setattr(mac_drv, "_require_binary", lambda name, **_kw: f"/usr/bin/{name}")
+    monkeypatch.setattr(
+        mac_drv,
+        "list_devices",
+        lambda: [
+            {"name": "old-phone", "udid": udid_a, "state": "Shutdown", "isAvailable": True},
+            {"name": "phone", "udid": udid_b, "state": "Shutdown", "isAvailable": True},
+        ],
+    )
+    simctl_cmds: list[list[str]] = []
+
+    def _fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        simctl_cmds.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(mac_drv, "_run_tool", _fake_run)
+    monkeypatch.setattr("simbox.fabric.drivers.mac_native.run_bounded", _fake_run)
+    res = call_driver_boot_device(mac_drv, "phone", expected_uuid=udid_a)
+    assert res.ok is True
+    assert any(cmd[-2:] == ["boot", udid_a] for cmd in simctl_cmds)
+    assert not any(udid_b in cmd for cmd in simctl_cmds)
+    # Missing pinned UUID must fail without creating a simulator even when preset is supplied.
+    with pytest.raises(FabricError, match="Pinned macOS simulator"):
+        call_driver_boot_device(
+            mac_drv,
+            "phone",
+            preset="iPhone 16 Pro",
+            expected_uuid="33333333-AAAA-4BBB-8CCC-333333333333",
+        )
+    assert not any("create" in cmd for cmd in simctl_cmds)

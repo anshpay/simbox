@@ -95,6 +95,7 @@ from simbox.fabric.protocol import (
     DriverRegistry,
     SimboxDriver,
     call_driver_boot_device,
+    call_driver_stop_device,
     host_cpu_cores,
     host_memory_gb,
     merge_labels,
@@ -1589,7 +1590,14 @@ def execute_mesh_job(
             )
         if op == "stop_device":
             return _from_action(
-                op, driver.stop_device(params["device_name"], dry_run=params["dry_run"])
+                op,
+                call_driver_stop_device(
+                    driver,
+                    params["device_name"],
+                    dry_run=params["dry_run"],
+                    by_uuid=params.get("by_uuid"),
+                    allow_ambiguous_cli=params.get("allow_ambiguous_cli"),
+                ),
             )
         if op == "launch_app":
             return _from_action(

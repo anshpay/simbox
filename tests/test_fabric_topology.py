@@ -6001,9 +6001,64 @@ def test_round70_topology_rollback_requires_transition_or_non_running_ensure(
         with pytest.raises(KeyboardInterrupt):
             apply_topology(spec, paths=paths, registry=reg)
         assert drv.stop_calls == []
+        saved_state = load_topology_state(paths)
+        proj = saved_state.get("projects", {}).get("r70-rollback", {})
+        devs = proj.get("devices", [])
+        assert len(devs) == 1
+        assert devs[0]["device_id"] == udid_a
+        assert devs[0]["device_id_kind"] == "uuid"
+        assert devs[0]["state"] == "degraded"
     else:
         res = apply_topology(spec, paths=paths, registry=reg)
         assert not res.ok
         assert drv.stop_calls == (
             [(udid_a, True, False, False)] if case == "partial_verified" else []
         )
+
+
+@pytest.mark.parametrize("mode", ["matching_scoped", "transition_uuid_conflict", "foreign_op_id"])
+def test_round71_topology_scoped_boot_transition_conflict_vetoes_rollback(
+    tmp_path: Path, mode: str
+) -> None:
+    """CR R71 Outside #1: topology rejects partial_boot rollback when boot_transition reports a
+    conflicting UUID or foreign op_id, while keeping matching op-scoped partial boots eligible."""
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+    paths = SimboxPaths(home=tmp_path / "home")
+    drv = _FakeDriver(
+        BackendKind.LINUX_X86SIM,
+        HardwareProvenance.LINUX_EMULATED,
+        ensure_data_by_device={"phone": {"udid": udid_a, "state": "stopped"}},
+    )
+
+    def _boot(device_name: str, **_kw: Any) -> DriverActionResult:
+        del device_name
+        transition = {
+            "op_id": "other-op" if mode == "foreign_op_id" else "op-1",
+            "did_transition": True,
+            "device_uuid": udid_b if mode == "transition_uuid_conflict" else udid_a,
+        }
+        return DriverActionResult(
+            ok=False,
+            action="boot-device",
+            node_id=drv._effective_result_node_id,
+            backend=BackendKind.LINUX_X86SIM,
+            data={
+                "boot_op_id": "op-1",
+                "partial_boot": True,
+                "lifecycle_transition": "partial_boot",
+                "udid": udid_a,
+                "boot_transition": transition,
+            },
+        )
+
+    drv.boot_device = _boot  # type: ignore[method-assign]
+    reg = DriverRegistry()
+    reg.register(drv)
+    spec = SimboxProjectSpec(
+        project_name="r71-scoped-rb",
+        devices=(DeviceSpec(name="phone", platform="ios", preset="iphone-18-pro"),),
+    )
+    res = apply_topology(spec, paths=paths, registry=reg)
+    assert not res.ok
+    assert drv.stop_calls == ([(udid_a, True, False, False)] if mode == "matching_scoped" else [])

@@ -1428,6 +1428,7 @@ class MacNativeDriver:
         *,
         preset: str | None = None,
         dry_run: bool = False,
+        expected_uuid: str | None = None,
     ) -> DriverActionResult:
         """Boot a macOS simulator and unconditionally verify readiness via ``bootstatus -b``."""
         boot_transition: dict[str, Any] = {
@@ -1443,8 +1444,20 @@ class MacNativeDriver:
         validated_name = _validate_device_identifier(device_name)
         boot_transition["device"] = validated_name
         validated_preset = None if preset is None else _validate_preset_or_runtime(preset, "preset")
+        validated_expected_udid = (
+            _validate_udid(expected_uuid, "expected_uuid") if expected_uuid is not None else None
+        )
         if not isinstance(dry_run, bool):
             raise FabricError(f"dry_run must be a bool, got {type(dry_run).__name__}")
+        if (
+            validated_expected_udid is not None
+            and _UUID_RE.match(validated_name)
+            and validated_name.lower() != validated_expected_udid.lower()
+        ):
+            raise FabricError(
+                f"Requested macOS simulator {validated_name!r} conflicts with "
+                f"expected_uuid {validated_expected_udid!r}"
+            )
 
         started = time.monotonic()
         if dry_run:
@@ -1473,8 +1486,17 @@ class MacNativeDriver:
             "xcrun",
             hint="Run on macOS with Xcode or Xcode Command Line Tools installed.",
         )
-        device = self._resolve_device(validated_name, allow_missing=True)
+        resolve_selector = (
+            validated_expected_udid if validated_expected_udid is not None else validated_name
+        )
+        device = self._resolve_device(resolve_selector, allow_missing=True)
         if device is None:
+            if validated_expected_udid is not None:
+                raise FabricError(
+                    f"Pinned macOS simulator {validated_name!r} "
+                    f"(expected_uuid={validated_expected_udid!r}) not found",
+                    hint="Inspect available simulators with 'xcrun simctl list devices'.",
+                )
             if validated_preset is not None and not _UUID_RE.match(validated_name):
                 create_proc = self._run_tool(
                     [xcrun_bin, "simctl", "create", validated_name, validated_preset],

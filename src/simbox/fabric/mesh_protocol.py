@@ -14,7 +14,7 @@ import shutil
 import subprocess
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -44,7 +44,6 @@ from simbox.fabric.protocol import (
     validate_driver_device_name,
     validate_driver_label,
     validate_driver_launch_args,
-    validate_driver_path,
     validate_driver_preset,
 )
 
@@ -827,6 +826,31 @@ def _validate_bool_param(value: object, name: str) -> bool:
     return value
 
 
+def validate_mesh_device_path(raw: object, field_name: str = "expected_device_path") -> str:
+    """Validate an absolute worker-side device path without expanding sender ``~`` or symlinks."""
+    if isinstance(raw, Path):
+        text = str(raw)
+    elif isinstance(raw, str):
+        text = raw
+    else:
+        raise FabricError(f"{field_name} must be a path string, got {type(raw).__name__}")
+    cleaned = text.strip()
+    if not cleaned:
+        raise FabricError(f"{field_name} must not be empty")
+    if len(cleaned) > 4096:
+        raise FabricError(f"{field_name} exceeds maximum length of 4096 characters")
+    if "\x00" in cleaned or has_control_chars(cleaned) or has_surrogates(cleaned):
+        raise FabricError(f"{field_name} contains invalid control, NUL, or surrogate characters")
+    if cleaned.startswith("~") or not cleaned.startswith("/"):
+        raise FabricError(
+            f"{field_name} must be an absolute worker path without '~' expansion: {cleaned!r}"
+        )
+    posix = PurePosixPath(cleaned)
+    if ".." in posix.parts:
+        raise FabricError(f"{field_name} must not contain '..' path traversal segments")
+    return str(posix)
+
+
 def _validate_mesh_op_params(op: str, raw_params: object) -> dict[str, Any]:
     if not isinstance(raw_params, Mapping):
         raise FabricError("Mesh job params must be a JSON object")
@@ -874,19 +898,26 @@ def _validate_mesh_op_params(op: str, raw_params: object) -> dict[str, Any]:
             out_boot["expected_uuid"] = expected_uuid_raw.strip().lower()
         expected_path_raw = raw_params.get("expected_device_path")
         if expected_path_raw is not None:
-            out_boot["expected_device_path"] = str(
-                validate_driver_path(expected_path_raw, "expected_device_path")
+            out_boot["expected_device_path"] = validate_mesh_device_path(
+                expected_path_raw, "expected_device_path"
             )
         return out_boot
 
     if op == "stop_device":
-        allowed = {"device_name", "dry_run"}
+        allowed = {"device_name", "dry_run", "by_uuid", "allow_ambiguous_cli"}
         extra = keys - allowed
         if extra or "device_name" not in raw_params:
             raise FabricError(f"Invalid params for 'stop_device': {sorted(keys)}")
         dev = validate_driver_device_name(raw_params["device_name"])
         dry_run = _validate_bool_param(raw_params.get("dry_run", False), "dry_run")
-        return {"device_name": dev, "dry_run": dry_run}
+        out_stop: dict[str, Any] = {"device_name": dev, "dry_run": dry_run}
+        if raw_params.get("by_uuid") is not None:
+            out_stop["by_uuid"] = _validate_bool_param(raw_params["by_uuid"], "by_uuid")
+        if raw_params.get("allow_ambiguous_cli") is not None:
+            out_stop["allow_ambiguous_cli"] = _validate_bool_param(
+                raw_params["allow_ambiguous_cli"], "allow_ambiguous_cli"
+            )
+        return out_stop
 
     if op == "launch_app":
         allowed = {"device_name", "bundle_id", "args"}
@@ -1625,6 +1656,7 @@ __all__ = [
     "validate_join_code",
     "validate_join_ttl",
     "validate_lease_generation",
+    "validate_mesh_device_path",
     "validate_mesh_features",
     "validate_mesh_job_request",
     "validate_mesh_job_result",

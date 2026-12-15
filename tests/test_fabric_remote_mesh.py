@@ -858,16 +858,18 @@ def test_sweep_cleanup_respects_remote_selector_capabilities(
     monkeypatch.setattr(client, "submit_job", submit)
     target = "aaaaaaaa-1111-2222-3333-444444444444"
     warnings = _cleanup_booted_devices({(driver.node_id, "phone"): (driver, target)})
+    assert not warnings
+    assert len(jobs) == 1
+    assert jobs[0].params["device_name"] == target
     if backend is BackendKind.LINUX_X86SIM:
-        assert not jobs
-        assert len(warnings) == 1 and "unattended" in warnings[0]
+        assert jobs[0].params["by_uuid"] is True
+        assert jobs[0].params["allow_ambiguous_cli"] is False
         # A deliberate operator request remains available on the original wire protocol.
         assert driver.stop_device("phone").ok
-        assert jobs[0].params["device_name"] == "phone"
+        assert jobs[1].params == {"device_name": "phone", "dry_run": False}
     else:
-        assert not warnings
-        assert jobs[0].params["device_name"] == target
-    assert len(jobs) == 1
+        assert jobs[0].params["by_uuid"] is True
+        assert jobs[0].params["allow_ambiguous_cli"] is False
 
 
 @pytest.mark.parametrize("by_uuid", [False, True])

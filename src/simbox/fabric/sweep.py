@@ -941,10 +941,17 @@ def expand_sweep_matrix(
             runtime = dspec.runtime
         else:
             runtime = plan.runtime
+        tart_only_plan = bool(plan.preferred_backends) and all(
+            b is BackendKind.MAC_TART_VM for b in plan.preferred_backends
+        )
         preferred_backend = (
             dspec.backend
             if dspec is not None
-            else (plan.preset_backend if plan.preset_backend is BackendKind.MAC_TART_VM else None)
+            else (
+                BackendKind.MAC_TART_VM
+                if (plan.preset_backend is BackendKind.MAC_TART_VM or tart_only_plan)
+                else None
+            )
         )
         for posture in postures:
             for appearance in appearances:
@@ -1678,12 +1685,18 @@ def _setup_device_group(
             return _err_text(boot_exc)
         raise
 
-    started, _, _, _, verified_uuid = reconcile_boot_cleanup(
+    started, _, boot_uncertain, _, verified_uuid = reconcile_boot_cleanup(
         driver,
         boot_res=boot_res,
         boot_exc=None,
         created_by_ensure=created_by_ensure,
     )
+    if boot_uncertain:
+        extra_detail = f" ({boot_res.detail})" if (not boot_res.ok and boot_res.detail) else ""
+        return (
+            f"boot_device reported uncertain or conflicting identity for "
+            f"{dev_name!r} on {node_id}{extra_detail}"
+        )
     if started:
         stop_target = verified_uuid or dev_name
         booted_by_sweep[(node_id, dev_name)] = (driver, stop_target, verified_uuid is not None)

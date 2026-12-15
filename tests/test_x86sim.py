@@ -3290,3 +3290,78 @@ def test_round70_sibling_explicit_uuid_claim_blocks_readiness_with_invalid_path(
     else:
         assert res.reached_home is True
         assert res.device_uuid == udid_a
+
+
+@pytest.mark.parametrize("sibling_env_claims_a", [True, False])
+def test_round71_conflicting_sibling_folder_sim_env_blocks_uuid_readiness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sibling_env_claims_a: bool
+) -> None:
+    """CR R71 PRRT_kwDOWLcHvc7EHzpr: a sibling whose explicit id disagrees with its sim.env
+    still counts as an ambiguous claim to expected_uuid A when sim.env declares A."""
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+
+    folder_a = tmp_path / "device-a64-a"
+    folder_a.mkdir()
+    (folder_a / "data").mkdir()
+    (folder_a / "sim.env").write_text(f"SIMULATOR_UDID={udid_a}\n", encoding="utf-8")
+
+    folder_sib = tmp_path / "device-a64-sib"
+    folder_sib.mkdir()
+    (folder_sib / "data").mkdir()
+    sib_env_uuid = udid_a if sibling_env_claims_a else udid_b
+    (folder_sib / "sim.env").write_text(f"SIMULATOR_UDID={sib_env_uuid}\n", encoding="utf-8")
+
+    exe = tmp_path / "x86sim"
+    exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    exe.chmod(0o755)
+
+    dev_a = X86SimDevice(
+        id=udid_a,
+        name="phone",
+        model="iPhone 18 Pro",
+        os_version="27.2",
+        installed=True,
+        state="Running",
+        home=True,
+        responsive=True,
+        hung=False,
+        memory_mb=100.0,
+        gpu_memory_mb=10.0,
+        cpu_pct=1.0,
+        processes=5,
+        uptime_ms=1000,
+        path=str(folder_a),
+    )
+    sibling = X86SimDevice(
+        id=udid_b,
+        name="other",
+        model="iPhone 18 Pro",
+        os_version="27.2",
+        installed=True,
+        state="Stopped",
+        home=False,
+        responsive=None,
+        hung=False,
+        memory_mb=0.0,
+        gpu_memory_mb=0.0,
+        cpu_pct=0.0,
+        processes=0,
+        uptime_ms=0,
+        path=str(folder_sib),
+    )
+    client = NativeSimulatorClient(binary_path=exe, paths=SimboxPaths(home=tmp_path / "home"))
+    monkeypatch.setattr(
+        "simbox.native.models.run_bounded",
+        lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "ok\n", ""),
+    )
+    monkeypatch.setattr(client, "list_devices", lambda **_kw: [dev_a, sibling])
+    res = client.start_device(
+        "phone",
+        device_path=folder_a,
+        expected_uuid=udid_a,
+        wait_home=True,
+        home_timeout=0.02,
+    )
+    assert res.reached_home is (not sibling_env_claims_a)
+    assert res.device_uuid == (None if sibling_env_claims_a else udid_a)

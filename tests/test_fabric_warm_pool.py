@@ -166,7 +166,10 @@ class _FakeX86SimDriverWithThaw(_FakeDriver):
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(BackendKind.LINUX_X86SIM, **kwargs)
 
-    def freeze_device(self, device_name: str, *, dry_run: bool = False) -> DriverActionResult:
+    def freeze_device(
+        self, device_name: str, *, dry_run: bool = False, expected_uuid: str | None = None
+    ) -> DriverActionResult:
+        del expected_uuid
         self.calls.append(("freeze_device", (device_name,), {"dry_run": dry_run}))
         if self.on_cool is not None:
             self.on_cool(device_name)
@@ -210,7 +213,10 @@ class _FakeX86SimDriverNoThaw(_FakeDriver):
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(BackendKind.LINUX_X86SIM, **kwargs)
 
-    def freeze_device(self, device_name: str) -> DriverActionResult:
+    def freeze_device(
+        self, device_name: str, *, expected_uuid: str | None = None
+    ) -> DriverActionResult:
+        del expected_uuid
         self.calls.append(("freeze_device", (device_name,), {}))
         self.devices[device_name] = {"name": device_name, "state": "frozen", "frozen": True}
         return DriverActionResult(
@@ -17815,7 +17821,10 @@ class TestWarmPoolRound27Regressions:
                 )
                 self._mode = mode
 
-            def freeze_device(self, device_name: str) -> DriverActionResult:
+            def freeze_device(
+                self, device_name: str, *, expected_uuid: str | None = None
+            ) -> DriverActionResult:
+                del expected_uuid
                 self.calls.append(("freeze_device", (device_name,), {}))
                 payload: dict[str, Any] = {"method": "cgroup-v2"}
                 if self._mode == "confirmed_uuid_a":
@@ -18161,9 +18170,15 @@ class TestWarmPoolRound27Regressions:
                 self.mode_key = mode_key
 
             def freeze_device(
-                self, device_name: str, *, dry_run: bool = False
+                self,
+                device_name: str,
+                *,
+                dry_run: bool = False,
+                expected_uuid: str | None = None,
             ) -> DriverActionResult:
-                res = super().freeze_device(device_name, dry_run=dry_run)
+                res = super().freeze_device(
+                    device_name, dry_run=dry_run, expected_uuid=expected_uuid
+                )
                 payload: dict[str, Any] = {"record": {"device": device_name}}
                 if self.mode_key == "confirmed_a":
                     payload["record"]["device_uuid"] = udid_a.upper()
@@ -18389,7 +18404,10 @@ class TestWarmPoolRound27Regressions:
 
         def fake_run_bounded(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
             if "ps" in cmd:
-                obj: dict[str, Any] = {"processes": [{"linux_pid": 42424, "name": "SpringBoard"}]}
+                obj: dict[str, Any] = {
+                    "udid": udid_a,
+                    "processes": [{"linux_pid": 42424, "name": "SpringBoard"}],
+                }
             else:
                 devices: list[dict[str, Any]] = [
                     {
@@ -18577,9 +18595,15 @@ class TestWarmPoolRound27Regressions:
 
         class _UnverifiedFreezeDriver(_FakeX86SimDriverWithThaw):
             def freeze_device(
-                self, device_name: str, *, dry_run: bool = False
+                self,
+                device_name: str,
+                *,
+                dry_run: bool = False,
+                expected_uuid: str | None = None,
             ) -> DriverActionResult:
-                base = super().freeze_device(device_name, dry_run=dry_run)
+                base = super().freeze_device(
+                    device_name, dry_run=dry_run, expected_uuid=expected_uuid
+                )
                 self.devices[device_name].update(udid=udid_a, state="Frozen", frozen=True)
                 return replace(base, data={})
 
@@ -21087,10 +21111,9 @@ class TestWarmPoolRound27Regressions:
 
         paths = SimboxPaths(home=tmp_path / "home")
         paths.native_freeze_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
         udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
         dev_a = X86SimDevice(
-            id=udid_a,
+            id="phone-legacy",
             name="phone",
             model="iPhone 16 Pro",
             os_version="iOS 27.2",
@@ -21104,7 +21127,7 @@ class TestWarmPoolRound27Regressions:
             cpu_pct=0,
             processes=1,
             uptime_ms=10,
-            path="/x",
+            path="",
         )
         mock_client = MagicMock()
         mock_client.list_devices.return_value = [dev_a]

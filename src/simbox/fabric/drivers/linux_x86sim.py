@@ -81,6 +81,7 @@ from simbox.paths import SimboxPaths, atomic_write_json
 from simbox.turbo.client import NativeTurboClient
 from simbox.turbo.freeze import (
     MAX_FREEZE_STATE_BYTES,
+    FreezeIdentityMismatchError,
     FrozenDeviceRecord,
     dir_advisory_lock,
     has_unreadable_thaw_intent_dir,
@@ -357,7 +358,20 @@ def _explicit_claims_uuid(dev: Any, target_uuid: str) -> bool:
 
 
 def _row_claims_uuid(dev: Any, target_uuid: str) -> bool:
-    return _explicit_claims_uuid(dev, target_uuid) or _device_uuid(dev) == target_uuid
+    if _explicit_claims_uuid(dev, target_uuid) or _device_uuid(dev) == target_uuid:
+        return True
+    raw_path = dev.get("path") if isinstance(dev, Mapping) else getattr(dev, "path", None)
+    if raw_path:
+        raw_id = dev.get("id") if isinstance(dev, Mapping) else getattr(dev, "id", None)
+        st_id, uid_id = inspect_x86sim_device_udid_from_path(
+            raw_path, expected_id=raw_id if isinstance(raw_id, str) else None
+        )
+        if st_id == "ok" and uid_id == target_uuid:
+            return True
+        st_raw, uid_raw = inspect_x86sim_device_udid_from_path(raw_path)
+        if st_raw == "ok" and uid_raw == target_uuid:
+            return True
+    return False
 
 
 def _device_path(dev: Any) -> Path | None:
@@ -2000,9 +2014,10 @@ class LinuxX86SimDriver:
         clean_name: str,
         expected_ready_uuid: str | None,
         expected_device_path: Path | None,
+        frozen_records: Sequence[FrozenDeviceRecord] = (),
         started: float,
         boot_transition: dict[str, Any],
-    ) -> tuple[Any | None, DriverActionResult | None]:
+    ) -> tuple[Any | None, str | None, DriverActionResult | None]:
         """Confirm fresh unique identity and readiness under `.freeze.lock` before guard clear."""
         recheck_devices = list(client.list_devices())
         recheck_match_indices = [i for i, d in enumerate(recheck_devices) if d.name == clean_name]
@@ -2011,6 +2026,7 @@ class LinuxX86SimDriver:
             boot_transition["rollback_unauthorized"] = True
             boot_transition.pop("udid", None)
             return (
+                None,
                 None,
                 DriverActionResult(
                     ok=False,
@@ -2072,6 +2088,7 @@ class LinuxX86SimDriver:
             boot_transition.pop("udid", None)
             return (
                 None,
+                None,
                 DriverActionResult(
                     ok=False,
                     backend=self.backend,
@@ -2096,6 +2113,36 @@ class LinuxX86SimDriver:
                     },
                 ),
             )
+        if cand_uuid is not None and any(
+            _extract_x86sim_uuid(r.device_uuid) == cand_uuid for r in frozen_records
+        ):
+            boot_transition["did_transition"] = False
+            boot_transition["rollback_unauthorized"] = True
+            boot_transition.pop("udid", None)
+            return (
+                None,
+                None,
+                DriverActionResult(
+                    ok=False,
+                    backend=self.backend,
+                    node_id=self._node_id,
+                    action="boot-device",
+                    device=clean_name,
+                    detail=(
+                        f"Refusing to report x86sim device {clean_name!r} as ready: a freeze "
+                        f"record claims confirmed UUID {cand_uuid!r}; inspect 'simbox turbo "
+                        "frozen' first."
+                    ),
+                    duration_ms=self._duration_ms(started),
+                    data={
+                        "action": "freeze_conflict",
+                        "lifecycle_transition": "noop",
+                        "prior_state": "frozen",
+                        "partial_boot": False,
+                        "udid": cand_uuid,
+                    },
+                ),
+            )
         unready_reasons: list[str] = []
         if cand_state != "running":
             unready_reasons.append(f"state={cand_dev.state}")
@@ -2108,6 +2155,7 @@ class LinuxX86SimDriver:
             boot_transition["rollback_unauthorized"] = True
             boot_transition.pop("udid", None)
             return (
+                None,
                 None,
                 DriverActionResult(
                     ok=False,
@@ -2130,7 +2178,7 @@ class LinuxX86SimDriver:
                     },
                 ),
             )
-        return cand_dev, None
+        return cand_dev, cand_uuid, None
 
     def _settle_running_device(
         self,
@@ -2223,6 +2271,7 @@ class LinuxX86SimDriver:
                     },
                 )
             confirmed_existing = existing
+            confirmed_uuid = existing_uuid
             with self._turbo_freeze_lock():
                 recheck_frozen = self._list_frozen_records_for_boot()
                 recheck_rec, recheck_conflict = self._select_name_freeze_for_boot(
@@ -2263,11 +2312,12 @@ class LinuxX86SimDriver:
                     or expected_post_thaw_uuid is not None
                     or expected_device_path_guard is not None
                 ):
-                    fresh_dev, fresh_fail = self._recheck_already_running_ready_locked(
+                    fresh_dev, fresh_uuid, fresh_fail = self._recheck_already_running_ready_locked(
                         client=client,
                         clean_name=clean_name,
                         expected_ready_uuid=expected_post_thaw_uuid or existing_uuid,
                         expected_device_path=expected_device_path_guard or expected_device_path,
+                        frozen_records=recheck_frozen,
                         started=started,
                         boot_transition=boot_transition,
                     )
@@ -2275,6 +2325,8 @@ class LinuxX86SimDriver:
                         return fresh_fail
                     if fresh_dev is not None:
                         confirmed_existing = fresh_dev
+                        if fresh_uuid is not None:
+                            confirmed_uuid = fresh_uuid
                 self._clear_fallback_refusal_guard(
                     clean_name, observed_guard_token=observed_guard_token
                 )
@@ -2285,9 +2337,9 @@ class LinuxX86SimDriver:
                 "partial_boot": False,
                 "device": sanitize_json_data(confirmed_existing.to_dict()),
             }
-            if existing_uuid is not None:
-                already_data["udid"] = existing_uuid
-                already_data["device_uuid"] = existing_uuid
+            if confirmed_uuid is not None:
+                already_data["udid"] = confirmed_uuid
+                already_data["device_uuid"] = confirmed_uuid
             return DriverActionResult(
                 ok=True,
                 backend=self.backend,
@@ -2959,6 +3011,7 @@ class LinuxX86SimDriver:
         *,
         clean_name: str,
         cached_devices: list[Any] | None,
+        expected_thaw_uuid: str | None,
         expected_post_thaw_uuid: str | None,
         clean_expected_uuid: str | None,
         has_expected_path: bool,
@@ -2966,7 +3019,39 @@ class LinuxX86SimDriver:
         started: float,
         boot_transition: dict[str, Any],
     ) -> tuple[str | None, DriverActionResult | None]:
-        """Validate caller path/UUID pins against the pre-thaw frozen inventory."""
+        """Validate caller path/UUID pins against the freeze record itself and live inventory."""
+        if (clean_expected_uuid is not None or has_expected_path) and expected_thaw_uuid is None:
+            boot_transition["did_transition"] = False
+            boot_transition["rollback_unauthorized"] = True
+            return (
+                expected_post_thaw_uuid,
+                DriverActionResult(
+                    ok=False,
+                    backend=self.backend,
+                    node_id=self._node_id,
+                    action="boot-device",
+                    device=clean_name,
+                    detail=(
+                        f"Refusing pinned thaw of x86sim device {clean_name!r}: freeze record "
+                        "lacks verified device_uuid binding; inspect 'simbox turbo frozen' and "
+                        "recover manually."
+                    ),
+                    duration_ms=self._duration_ms(started),
+                    data={
+                        "action": "identity_mismatch",
+                        "lifecycle_transition": "identity_mismatch",
+                        "prior_state": "frozen",
+                        "partial_boot": False,
+                        "identity_mismatch": True,
+                        "rollback_unauthorized": True,
+                        "manual_recovery_required": True,
+                        "expected_uuid": clean_expected_uuid,
+                        "expected_device_path": (
+                            str(clean_expected_path) if clean_expected_path else None
+                        ),
+                    },
+                ),
+            )
         if has_expected_path:
             frozen_devices = cached_devices or ()
             frozen_name_indices = [i for i, d in enumerate(frozen_devices) if d.name == clean_name]
@@ -2976,10 +3061,14 @@ class LinuxX86SimDriver:
             frozen_live_path = (
                 _device_path(frozen_live_dev) if frozen_live_dev is not None else None
             )
+            frozen_live_uuid = (
+                _device_uuid(frozen_live_dev) if frozen_live_dev is not None else None
+            )
             frozen_path_ok = (
                 clean_expected_path is not None
                 and frozen_live_dev is not None
                 and frozen_live_path == clean_expected_path
+                and (expected_thaw_uuid is None or frozen_live_uuid == expected_thaw_uuid)
                 and (
                     1
                     + sum(
@@ -3153,6 +3242,7 @@ class LinuxX86SimDriver:
                 expected_post_thaw_uuid, frozen_pin_mismatch = self._validate_frozen_boot_target(
                     clean_name=clean_name,
                     cached_devices=cached_devices,
+                    expected_thaw_uuid=expected_thaw_uuid,
                     expected_post_thaw_uuid=expected_post_thaw_uuid,
                     clean_expected_uuid=clean_expected_uuid,
                     has_expected_path=has_expected_path,
@@ -4532,6 +4622,21 @@ class LinuxX86SimDriver:
                 detail=f"Frozen x86sim device {clean_name!r} via {record.method}",
                 duration_ms=self._duration_ms(started),
                 data={"record": sanitize_json_data(record.to_dict())},
+            )
+        except FreezeIdentityMismatchError as exc:
+            return DriverActionResult(
+                ok=False,
+                backend=self.backend,
+                node_id=self._node_id,
+                action="freeze-device",
+                device=clean_name,
+                detail=sanitize_detail(str(exc)),
+                duration_ms=self._duration_ms(started),
+                data={
+                    "error_type": type(exc).__name__,
+                    "identity_mismatch": True,
+                    "expected_uuid": clean_expected_uuid,
+                },
             )
         except (SimboxError, OSError) as exc:
             return DriverActionResult(

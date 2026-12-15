@@ -783,6 +783,17 @@ class NativeSimulatorClient:
                     for attr in ("udid", "uuid", "device_uuid", "id", "device_id"):
                         if extract_x86sim_uuid(getattr(dev_obj, attr, None)) == target_uuid:
                             return True
+                    raw_path = getattr(dev_obj, "path", None)
+                    if raw_path:
+                        raw_id = getattr(dev_obj, "id", None)
+                        st_id, uid_id = inspect_x86sim_device_udid_from_path(
+                            raw_path, expected_id=raw_id if isinstance(raw_id, str) else None
+                        )
+                        if st_id == "ok" and uid_id == target_uuid:
+                            return True
+                        st_raw, uid_raw = inspect_x86sim_device_udid_from_path(raw_path)
+                        if st_raw == "ok" and uid_raw == target_uuid:
+                            return True
                     return resolve_x86sim_device_uuid(dev_obj) == target_uuid
 
                 uuid_matches = [
