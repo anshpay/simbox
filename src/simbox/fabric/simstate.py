@@ -19,10 +19,11 @@ import tempfile
 import xml.parsers.expat
 import zlib
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from types import MappingProxyType
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from simbox import get_version
 from simbox.core.fs import (
@@ -34,7 +35,6 @@ from simbox.core.fs import (
 from simbox.core.validate import (
     has_control_chars,
     has_surrogates,
-    strict_json_loads,
     validate_int_range,
 )
 from simbox.errors import FabricError, SimboxError
@@ -42,6 +42,7 @@ from simbox.fabric.drivers.remote_mesh import RemoteMeshClient
 from simbox.fabric.mesh_protocol import validate_mesh_timeout
 from simbox.fabric.models import (
     BackendKind,
+    DriverActionResult,
     NodeCapabilityManifest,
     PolicyConfig,
     RouteRequirements,
@@ -50,6 +51,7 @@ from simbox.fabric.models import (
     validate_fabric_slug,
 )
 from simbox.fabric.protocol import (
+    DYNAMIC_TYPE_TO_SIMCTL,
     MAX_SIMSTATE_DATA_BYTES,
     MAX_SIMSTATE_FILES,
     MAX_SIMSTATE_JSON_BYTES,
@@ -58,6 +60,7 @@ from simbox.fabric.protocol import (
     SimboxDriver,
     StateCapableDriver,
     encode_plist_defaults,
+    is_keychain_artifact,
     sanitize_detail,
     sanitize_warning,
     serialize_plist_defaults,
@@ -67,6 +70,7 @@ from simbox.fabric.protocol import (
     validate_driver_path,
     validate_encoded_plist_defaults,
     validate_tcc_permissions,
+    validate_ui_locale,
 )
 from simbox.fabric.router import PolicyRouter
 from simbox.fabric.runner import (
@@ -214,6 +218,8 @@ def _normalize_tar_member_path(raw_name: str) -> str:
     cleaned = raw_name
     while cleaned.startswith("./"):
         cleaned = cleaned[2:]
+    if cleaned in _FIXTURE_MEMBERS:
+        return cleaned
     return _validate_files_relpath(cleaned, "simstate member", allow_state_json=True)
 
 
@@ -347,6 +353,251 @@ def _validate_keychain_stubs(raw: object) -> dict[str, str]:
     return out
 
 
+_KEYCHAIN_MEMBER = "synthetic_keychain.json"
+_ENVIRONMENT_MEMBER = "environment.json"
+_FIXTURE_MEMBERS = frozenset({_KEYCHAIN_MEMBER, _ENVIRONMENT_MEMBER})
+_CREDENTIAL = re.compile(
+    r"-----BEGIN [^-]*PRIVATE KEY|(?:bearer|basic)\s+|(?:AKIA|ASIA)[A-Z0-9]{16}|"
+    r"(?:gh[pousr]_|github_pat_|sk[-_]|xox[baprs]-|AIza)[\w-]{10,}|"
+    r"eyJ[\w-]+\.[\w-]+\.[\w-]+",
+    re.IGNORECASE,
+)
+
+
+def _fixture_text(value: object, limit: int) -> str:
+    if (
+        not isinstance(value, str)
+        or not value
+        or len(value) > limit
+        or not value.isprintable()
+        or len(value.encode()) > limit
+    ):
+        raise FabricError("Invalid or oversized fixture string")
+    return value
+
+
+@dataclass(frozen=True)
+class SyntheticKeychainItem:
+    """Explicit test data only. The archive contains the value in cleartext."""
+
+    service: str
+    account: str
+    value: str = field(repr=False)
+    accessibility: str = "after-first-unlock"
+    item_class: str = "generic-password"
+    synthetic: bool = True
+
+    def __post_init__(self) -> None:
+        if self.synthetic is not True:
+            raise FabricError("Keychain fixtures must be explicitly synthetic")
+        for label in (self.service, self.account):
+            if _fixture_text(label, 256).strip() != label:
+                raise FabricError("Invalid synthetic Keychain identity")
+        _fixture_text(self.value, 4096)
+        for text in (self.service, self.account, self.value):
+            if _CREDENTIAL.search(text) or redact_sensitive_text(text) != text:
+                raise FabricError(
+                    "Credential-like data is forbidden in synthetic Keychain fixtures"
+                )
+        if self.item_class not in ("generic-password", "internet-password"):
+            raise FabricError("Invalid synthetic Keychain item_class")
+        if self.accessibility not in (
+            "after-first-unlock",
+            "when-unlocked",
+            "after-first-unlock-this-device-only",
+            "when-unlocked-this-device-only",
+        ):
+            raise FabricError("Invalid synthetic Keychain accessibility")
+
+    @property
+    def key(self) -> tuple[str, str]:
+        return self.service, self.account
+
+    def to_dict(self) -> dict[str, Any]:
+        return dict(
+            service=self.service,
+            account=self.account,
+            item_class=self.item_class,
+            accessibility=self.accessibility,
+            synthetic=True,
+            value_sha256=hashlib.sha256(self.value.encode()).hexdigest(),
+        )
+
+
+def _validated_items(items: Sequence[SyntheticKeychainItem]) -> tuple[SyntheticKeychainItem, ...]:
+    if (
+        not isinstance(items, (tuple, list))
+        or len(items) > 64
+        or not all(isinstance(item, SyntheticKeychainItem) for item in items)
+    ):
+        raise FabricError("Expected at most 64 synthetic Keychain items")
+    if len({item.key for item in items}) != len(items):
+        raise FabricError("Duplicate synthetic Keychain identity")
+    return tuple(sorted(items, key=lambda item: item.key))
+
+
+@dataclass(frozen=True)
+class SimstateEnvironment:
+    """Portable overrides for the test app only. Never merge into the host environment."""
+
+    locale: str | None = None
+    languages: tuple[str, ...] = ()
+    timezone: str | None = None
+    appearance: Literal["light", "dark"] | None = None
+    content_size_category: str | None = None
+    launch_env: Mapping[str, str] = field(default_factory=dict, repr=False)
+    feature_flags: Mapping[str, bool] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.languages, tuple) or len(self.languages) > 16:
+            raise FabricError("Expected at most 16 languages")
+        tags = self.languages if self.locale is None else (self.locale, *self.languages)
+        for tag in tags:
+            if validate_ui_locale(_fixture_text(tag, 32)) != tag:
+                raise FabricError("Invalid environment language or locale")
+        if self.timezone is not None and not re.fullmatch(
+            r"[A-Za-z][A-Za-z0-9_+-]*(?:/[A-Za-z][A-Za-z0-9_+-]*){0,3}",
+            _fixture_text(self.timezone, 128),
+        ):
+            raise FabricError("Invalid environment timezone")
+        if self.appearance not in (None, "light", "dark"):
+            raise FabricError("Invalid environment appearance")
+        category = self.content_size_category
+        if (
+            category is not None
+            and _fixture_text(category, 64) not in DYNAMIC_TYPE_TO_SIMCTL
+            and category not in DYNAMIC_TYPE_TO_SIMCTL.values()
+        ):
+            raise FabricError("Invalid content_size_category")
+        for mapping in (self.launch_env, self.feature_flags):
+            if not isinstance(mapping, Mapping) or len(mapping) > 64:
+                raise FabricError("Expected at most 64 environment entries per mapping")
+            for key in mapping:
+                if not isinstance(key, str) or not re.fullmatch(
+                    r"[A-Za-z_][A-Za-z0-9_]{0,63}", key
+                ):
+                    raise FabricError("Invalid environment key")
+        if not all(isinstance(flag, bool) for flag in self.feature_flags.values()):
+            raise FabricError("Feature flags must be booleans")
+        env: dict[str, str] = {}
+        for key, value in self.launch_env.items():
+            if key.upper().startswith(("DYLD_", "LD_", "SIMCTL_CHILD_")) or key.upper() in (
+                "PATH",
+                "HOME",
+            ):
+                raise FabricError("Unsafe launch environment key")
+            _fixture_text(value, 4096)
+            env[key] = "[REDACTED]" if _CREDENTIAL.search(value) else value
+        object.__setattr__(self, "launch_env", MappingProxyType(redact_sensitive_data(env)))
+        object.__setattr__(self, "feature_flags", MappingProxyType(dict(self.feature_flags)))
+
+    def to_dict(self) -> dict[str, Any]:
+        return dict(
+            locale=self.locale,
+            languages=list(self.languages),
+            timezone=self.timezone,
+            appearance=self.appearance,
+            content_size_category=self.content_size_category,
+            launch_env=dict(self.launch_env),
+            feature_flags=dict(self.feature_flags),
+        )
+
+
+@runtime_checkable
+class SyntheticKeychainDriver(Protocol):
+    """Optional test-stub hook. Never write these items to an OS Keychain."""
+
+    def restore_synthetic_keychain(
+        self,
+        device_name: str,
+        bundle_id: str,
+        items: tuple[SyntheticKeychainItem, ...],
+        *,
+        timeout: float,
+    ) -> DriverActionResult: ...
+
+
+@runtime_checkable
+class EnvironmentOverridesDriver(Protocol):
+    """Optional hook scoped to the target test app."""
+
+    def restore_environment_overrides(
+        self, device_name: str, bundle_id: str, environment: SimstateEnvironment, *, timeout: float
+    ) -> DriverActionResult: ...
+
+
+def _fixture_members(
+    items: tuple[SyntheticKeychainItem, ...], environment: SimstateEnvironment | None
+) -> dict[str, bytes]:
+    payloads: dict[str, Any] = {}
+    if items:
+        payloads[_KEYCHAIN_MEMBER] = [asdict(item) for item in items]
+    if environment is not None:
+        payloads[_ENVIRONMENT_MEMBER] = environment.to_dict()
+    return {
+        key: json.dumps(value, sort_keys=True, allow_nan=False).encode()
+        for key, value in payloads.items()
+    }
+
+
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise FabricError("Duplicate key in simstate JSON")
+    return result
+
+
+def _reject_constant(token: str) -> None:
+    raise FabricError("Non-finite JSON constant in simstate")
+
+
+def _read_json(payload: bytes, name: str) -> Any:
+    try:
+        return json.loads(
+            payload.decode("utf-8"),
+            object_pairs_hook=_unique_object,
+            parse_constant=_reject_constant,
+        )
+    except (ValueError, RecursionError):
+        raise FabricError(f"Invalid JSON in simstate {name}") from None
+
+
+def _decode_overrides(
+    hashes: object, members: Mapping[str, bytes]
+) -> tuple[tuple[SyntheticKeychainItem, ...], SimstateEnvironment | None]:
+    if (
+        not isinstance(hashes, dict)
+        or not hashes
+        or hashes.keys() != members.keys()
+        or not _FIXTURE_MEMBERS.issuperset(members)
+    ):
+        raise FabricError("Simstate fixture_hashes do not match optional members")
+    items: list[SyntheticKeychainItem] = []
+    environment = None
+    for name, payload in members.items():
+        if not hmac.compare_digest(
+            _validate_sha256(hashes[name], name), hashlib.sha256(payload).hexdigest()
+        ):
+            raise FabricError(f"SHA-256 tamper verification failed for {name}")
+        try:
+            data = _read_json(payload, name)
+            if name == _KEYCHAIN_MEMBER:
+                if not isinstance(data, list) or not 1 <= len(data) <= 64:
+                    raise FabricError("Invalid synthetic Keychain item count")
+                for row in data:
+                    if not isinstance(row, dict) or row.get("synthetic") is not True:
+                        raise FabricError("Missing explicit synthetic Keychain opt-in")
+                    items.append(SyntheticKeychainItem(**row))
+            else:
+                if not isinstance(data, dict) or not isinstance(data.get("languages", []), list):
+                    raise FabricError("Invalid environment overrides")
+                data["languages"] = tuple(data.get("languages", []))
+                environment = SimstateEnvironment(**data)
+        except (TypeError, ValueError, RecursionError, FabricError):
+            raise FabricError(f"Invalid fixture payload in {name}") from None
+    return tuple(items), environment
+
+
 @dataclass(frozen=True)
 class SimstateFixture:
     """Manifest stored as ``state.json`` inside a tamper-evident ``.simstate`` archive."""
@@ -366,8 +617,13 @@ class SimstateFixture:
     keychain_stubs: dict[str, str] = field(default_factory=dict)
     member_hashes: dict[str, str] = field(default_factory=dict)
     notes: str = ""
+    synthetic_keychain: tuple[SyntheticKeychainItem, ...] = ()
+    environment: SimstateEnvironment | None = None
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "synthetic_keychain", _validated_items(self.synthetic_keychain))
+        if self.environment is not None and not isinstance(self.environment, SimstateEnvironment):
+            raise FabricError("Invalid SimstateEnvironment")
         version = validate_int_range(
             self.schema_version,
             label="SimstateFixture.schema_version",
@@ -446,7 +702,7 @@ class SimstateFixture:
         object.__setattr__(self, "keychain_stubs", clean_stubs)
         object.__setattr__(self, "member_hashes", cloned_hashes)
 
-    def to_dict(self) -> dict[str, Any]:
+    def _manifest(self) -> dict[str, Any]:
         return {
             "schema_version": self.schema_version,
             "state_id": self.state_id,
@@ -465,10 +721,28 @@ class SimstateFixture:
             "notes": self.notes,
         }
 
+    def to_dict(self) -> dict[str, Any]:
+        """Inspection view. Synthetic values are never included, even with redact=False."""
+        result = self._manifest()
+        if self.synthetic_keychain:
+            result["synthetic_keychain"] = [item.to_dict() for item in self.synthetic_keychain]
+        if self.environment is not None:
+            result["environment"] = self.environment.to_dict()
+        return result
+
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> SimstateFixture:
+    def from_dict(
+        cls, data: Mapping[str, Any], *, fixture_members: Mapping[str, bytes] | None = None
+    ) -> SimstateFixture:
         if not isinstance(data, Mapping):
             raise FabricError(f"Simstate manifest must be a JSON object, got {type(data).__name__}")
+        items: tuple[SyntheticKeychainItem, ...] = ()
+        environment = None
+        if "fixture_hashes" in data or fixture_members:
+            data = dict(data)
+            items, environment = _decode_overrides(
+                data.pop("fixture_hashes", None), fixture_members or {}
+            )
         unknown = sorted(set(data.keys()) - _SIMSTATE_ALLOWED_KEYS)
         if unknown:
             raise FabricError(f"Unknown keys in state.json: {', '.join(unknown)}")
@@ -501,6 +775,8 @@ class SimstateFixture:
             keychain_stubs=data.get("keychain_stubs", {}),
             member_hashes=data["member_hashes"],
             notes=data.get("notes", ""),
+            synthetic_keychain=items,
+            environment=environment,
         )
 
 
@@ -524,6 +800,10 @@ class SimstateDiff:
     permissions_changed: dict[str, tuple[str | None, str | None]]
     keychain_stubs_changed: tuple[str, ...]
     identical: bool
+    synthetic_keychain_added: tuple[tuple[str, str], ...] = ()
+    synthetic_keychain_removed: tuple[tuple[str, str], ...] = ()
+    synthetic_keychain_changed: tuple[tuple[str, str], ...] = ()
+    environment_changed: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -545,6 +825,20 @@ class SimstateDiff:
             },
             "keychain_stubs_changed": list(self.keychain_stubs_changed),
             "identical": self.identical,
+            **{
+                name: [list(k) for k in keys]
+                for name, keys in (
+                    ("synthetic_keychain_added", self.synthetic_keychain_added),
+                    ("synthetic_keychain_removed", self.synthetic_keychain_removed),
+                    ("synthetic_keychain_changed", self.synthetic_keychain_changed),
+                )
+                if keys
+            },
+            **(
+                {"environment_changed": list(self.environment_changed)}
+                if self.environment_changed
+                else {}
+            ),
         }
 
 
@@ -562,6 +856,8 @@ class SimstateTransferResult:
     fixture: SimstateFixture
     detail: str
     warnings: tuple[str, ...] = ()
+    applied: tuple[str, ...] = ()
+    skipped: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -575,6 +871,11 @@ class SimstateTransferResult:
             "fixture": self.fixture.to_dict(),
             "detail": self.detail,
             "warnings": list(self.warnings),
+            **(
+                {"applied": list(self.applied), "skipped": list(self.skipped)}
+                if self.applied or self.skipped
+                else {}
+            ),
         }
 
 
@@ -627,10 +928,14 @@ def _collect_files_from_dir(files_dir: Path) -> dict[str, bytes]:
                 dpath = cur_path / dname
                 if dpath.is_symlink():
                     raise FabricError(f"Refusing to pack symlink inside state tree: {dpath}")
+                if is_keychain_artifact(dname):
+                    dirs.remove(dname)
             for fname in files:
                 fpath = cur_path / fname
                 if fpath.is_symlink():
                     raise FabricError(f"Refusing to pack symlink inside state tree: {fpath}")
+                if is_keychain_artifact(fname):
+                    continue
                 rel_posix = fpath.relative_to(root_resolved).as_posix()
                 member_path = _validate_files_relpath(
                     f"files/{rel_posix}", "state file path", allow_state_json=False
@@ -679,6 +984,8 @@ def create_simstate(
     defaults: Mapping[str, Any] | None = None,
     defaults_encoded: bool = False,
     permissions: Mapping[str, str] | None = None,
+    synthetic_keychain: Sequence[SyntheticKeychainItem] = (),
+    environment: SimstateEnvironment | None = None,
     keychain_stubs: Mapping[str, str] | None = None,
     notes: str = "",
     redact: bool = True,
@@ -687,7 +994,12 @@ def create_simstate(
     source_backend: str | None = None,
     source_device: str | None = None,
 ) -> SimstateFixture:
-    """Create a deterministic, tamper-evident, optionally secret-redacted ``.simstate`` archive."""
+    """Create a deterministic, tamper-evident ``.simstate`` archive.
+
+    Only supply invented test values. Synthetic Keychain payloads are replayable
+    cleartext even with redact=True. Sensitive environment entries are always
+    redacted. Neither section is part of the app file tree.
+    """
     dest = validate_driver_path(dest_path, "dest_path")
     clean_bundle = validate_driver_bundle_id(bundle_id)
     if os.path.lexists(dest):
@@ -813,12 +1125,22 @@ def create_simstate(
         defaults=effective_defaults,
         permissions=dict(permissions) if permissions is not None else {},
         keychain_stubs=effective_stubs,
+        synthetic_keychain=_validated_items(synthetic_keychain),
+        environment=environment,
         member_hashes=member_hashes,
         notes=effective_notes,
     )
 
+    overrides = _fixture_members(fixture.synthetic_keychain, fixture.environment)
+    manifest = fixture._manifest()
+    if overrides:
+        if any(len(payload) > MAX_SIMSTATE_JSON_BYTES for payload in overrides.values()):
+            raise FabricError("Fixture payload exceeds MAX_SIMSTATE_JSON_BYTES")
+        manifest["fixture_hashes"] = {
+            name: hashlib.sha256(payload).hexdigest() for name, payload in overrides.items()
+        }
     state_json_bytes = (
-        json.dumps(fixture.to_dict(), indent=2, sort_keys=True, allow_nan=False) + "\n"
+        json.dumps(manifest, indent=2, sort_keys=True, allow_nan=False) + "\n"
     ).encode("utf-8")
     if len(state_json_bytes) > MAX_SIMSTATE_JSON_BYTES:
         raise FabricError(
@@ -826,7 +1148,7 @@ def create_simstate(
             f"MAX_SIMSTATE_JSON_BYTES ({MAX_SIMSTATE_JSON_BYTES})"
         )
 
-    archive_entries: dict[str, bytes] = {"state.json": state_json_bytes, **embedded}
+    archive_entries: dict[str, bytes] = {"state.json": state_json_bytes, **embedded, **overrides}
     if len(archive_entries) > MAX_SIMSTATE_MEMBERS:
         raise FabricError(
             f"Simstate member count ({len(archive_entries)}) exceeds "
@@ -894,7 +1216,7 @@ def create_simstate(
                     info.gid = 0
                     info.uname = ""
                     info.gname = ""
-                    info.mode = 0o644
+                    info.mode = 0o600 if member_name in _FIXTURE_MEMBERS else 0o644
                     info.type = tarfile.REGTYPE
                     info.pax_headers = {}
                     tf.addfile(info, io.BytesIO(payload))
@@ -939,13 +1261,14 @@ def _open_staged_file(stage_dir: Path, rel_path: str) -> int:
         | getattr(os, "O_NOFOLLOW", 0)
         | getattr(os, "O_CLOEXEC", 0)
     )
-    return os.open(target, flags, 0o644)
+    return os.open(target, flags, 0o600 if rel_path in _FIXTURE_MEMBERS else 0o644)
 
 
 def _stream_verify_simstate(
     bundle_path: Path,
     *,
     stage_dir: Path | None = None,
+    extract_overrides: bool = True,
 ) -> SimstateFixture:
     """Stream-verify a ``.simstate`` tar.gz bundle without ever calling ``tar.getmembers()``."""
     wire_limit = MAX_SIMSTATE_WIRE_BYTES
@@ -973,6 +1296,7 @@ def _stream_verify_simstate(
         raise FabricError(f"Failed to open simstate archive {bundle_path}: {exc}") from exc
 
     state_json_bytes: bytes | None = None
+    overrides: dict[str, bytes] = {}
     actual_hashes: dict[str, str] = {}
     actual_sizes: dict[str, int] = {}
     seen_paths: dict[str, str] = {}
@@ -1047,9 +1371,11 @@ def _stream_verify_simstate(
                                 f"MAX_SIMSTATE_UNCOMPRESSED_BYTES ({uncompressed_limit})"
                             )
 
-                        if norm_path == "state.json" and member.size > json_limit:
+                        is_override = norm_path in _FIXTURE_MEMBERS
+                        is_json = is_override or norm_path == "state.json"
+                        if is_json and member.size > json_limit:
                             raise FabricError(
-                                f"Simstate state.json ({member.size} bytes) exceeds "
+                                f"Simstate {norm_path} ({member.size} bytes) exceeds "
                                 f"MAX_SIMSTATE_JSON_BYTES ({json_limit})"
                             )
 
@@ -1058,9 +1384,11 @@ def _stream_verify_simstate(
                             raise FabricError(f"Failed to read member {norm_path!r} from simstate")
 
                         hasher = hashlib.sha256()
-                        buf = bytearray() if norm_path == "state.json" else None
+                        buf = bytearray() if is_json else None
                         out_fd = (
-                            _open_staged_file(stage_dir, norm_path) if stage_dir is not None else -1
+                            _open_staged_file(stage_dir, norm_path)
+                            if stage_dir is not None and (not is_override or extract_overrides)
+                            else -1
                         )
                         bytes_read = 0
                         try:
@@ -1095,6 +1423,8 @@ def _stream_verify_simstate(
 
                         if norm_path == "state.json" and buf is not None:
                             state_json_bytes = bytes(buf)
+                        elif buf is not None:
+                            overrides[norm_path] = bytes(buf)
                         else:
                             actual_hashes[norm_path] = hasher.hexdigest()
                             actual_sizes[norm_path] = member.size
@@ -1114,14 +1444,11 @@ def _stream_verify_simstate(
 
     if state_json_bytes is None:
         raise FabricError(f"Simstate archive {bundle_path} is missing required state.json manifest")
-    try:
-        parsed = strict_json_loads(state_json_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError) as exc:
-        raise FabricError(f"Invalid JSON in simstate state.json: {exc}") from exc
+    parsed = _read_json(state_json_bytes, "state.json")
     if not isinstance(parsed, Mapping):
         raise FabricError("Simstate state.json root must be a JSON object")
 
-    fixture = SimstateFixture.from_dict(parsed)
+    fixture = SimstateFixture.from_dict(parsed, fixture_members=overrides)
 
     declared_keys = set(fixture.member_hashes.keys())
     actual_keys = set(actual_hashes.keys())
@@ -1331,6 +1658,15 @@ def diff_simstates(left_path: Path | str, right_path: Path | str) -> SimstateDif
         )
     )
 
+    before = {item.key: item.to_dict() for item in left.synthetic_keychain}
+    after = {item.key: item.to_dict() for item in right.synthetic_keychain}
+    added = tuple(sorted(after.keys() - before.keys()))
+    removed = tuple(sorted(before.keys() - after.keys()))
+    changed = tuple(sorted(k for k in before.keys() & after.keys() if before[k] != after[k]))
+    left_env = (left.environment or SimstateEnvironment()).to_dict()
+    right_env = (right.environment or SimstateEnvironment()).to_dict()
+    env_changed = tuple(sorted(k for k in left_env if left_env[k] != right_env[k]))
+
     bundle_changed = left.bundle_id != right.bundle_id
     platform_changed = left.platform != right.platform
     identical = (
@@ -1344,6 +1680,7 @@ def diff_simstates(left_path: Path | str, right_path: Path | str) -> SimstateDif
         and not defs_changed
         and not perms_changed
         and not stubs_changed
+        and not (added or removed or changed or env_changed)
     )
     return SimstateDiff(
         left_state_id=left.state_id,
@@ -1362,6 +1699,10 @@ def diff_simstates(left_path: Path | str, right_path: Path | str) -> SimstateDif
         permissions_changed=perms_changed,
         keychain_stubs_changed=stubs_changed,
         identical=identical,
+        synthetic_keychain_added=added,
+        synthetic_keychain_removed=removed,
+        synthetic_keychain_changed=changed,
+        environment_changed=env_changed,
     )
 
 
@@ -1449,6 +1790,8 @@ def capture_device_state(
     name: str | None = None,
     platform: str = "ios",
     permissions: Mapping[str, str] | None = None,
+    synthetic_keychain: Sequence[SyntheticKeychainItem] = (),
+    environment: SimstateEnvironment | None = None,
     notes: str = "",
     redact: bool = True,
     spec: SimboxProjectSpec | None = None,
@@ -1461,7 +1804,10 @@ def capture_device_state(
     preferred_backends: tuple[BackendKind, ...] = (),
     timeout_seconds: float = 120.0,
 ) -> SimstateTransferResult:
-    """Capture an app's container state from a live device/simulator into a ``.simstate`` file."""
+    """Capture app files and preferences with optional caller-supplied test overrides.
+
+    Never infer synthetic items or environment overrides from a driver response.
+    """
     clean_dev = validate_driver_device_name(device_name)
     clean_bundle = validate_driver_bundle_id(bundle_id)
     clean_dest = validate_driver_path(dest_path, "dest_path")
@@ -1522,6 +1868,8 @@ def capture_device_state(
             defaults=defaults_map,
             defaults_encoded=True,
             permissions=merged_perms,
+            synthetic_keychain=synthetic_keychain,
+            environment=environment,
             notes=notes,
             redact=redact,
             source_backend=manifest.backend.value,
@@ -1589,7 +1937,9 @@ def restore_device_state(
         extracted_dir.mkdir(mode=0o700)
         with contextlib.suppress(OSError):
             os.chmod(extracted_dir, 0o700)
-        fixture = _stream_verify_simstate(clean_src, stage_dir=extracted_dir)
+        fixture = _stream_verify_simstate(
+            clean_src, stage_dir=extracted_dir, extract_overrides=False
+        )
         effective_bundle = requested_bundle if requested_bundle is not None else fixture.bundle_id
         if requested_bundle is not None and requested_bundle != fixture.bundle_id:
             raise FabricError(
@@ -1742,6 +2092,43 @@ def restore_device_state(
                     hint="Target a mac-native node or omit --strict-permissions.",
                 )
 
+        applied: list[str] = []
+        skipped: list[str] = []
+        # Hooks receive only their own validated payload. Never relay driver text or
+        # chained exceptions here, as they may echo cleartext test values.
+        for section, present in (
+            ("synthetic_keychain", bool(fixture.synthetic_keychain)),
+            ("environment_overrides", fixture.environment is not None),
+        ):
+            if not present:
+                continue
+            try:
+                if section == "synthetic_keychain" and isinstance(driver, SyntheticKeychainDriver):
+                    outcome = driver.restore_synthetic_keychain(
+                        clean_dev,
+                        effective_bundle,
+                        fixture.synthetic_keychain,
+                        timeout=clean_timeout,
+                    )
+                elif (
+                    section == "environment_overrides"
+                    and isinstance(driver, EnvironmentOverridesDriver)
+                    and fixture.environment is not None
+                ):
+                    outcome = driver.restore_environment_overrides(
+                        clean_dev, effective_bundle, fixture.environment, timeout=clean_timeout
+                    )
+                else:
+                    skipped.append(section)
+                    warnings_list.append(f"{section}_unsupported")
+                    continue
+                success = outcome.ok is True
+            except Exception:
+                success = False
+            if not success:
+                raise FabricError(f"Failed to restore {section} after app state was restored")
+            applied.append(section)
+
     return SimstateTransferResult(
         ok=True,
         action="restore",
@@ -1758,6 +2145,8 @@ def restore_device_state(
             + (f" ({len(unsup_map)} unsupported permission(s) skipped)." if unsup_map else ".")
         ),
         warnings=tuple(warnings_list),
+        applied=tuple(applied),
+        skipped=tuple(skipped),
     )
 
 
@@ -1767,9 +2156,13 @@ __all__ = [
     "MAX_SIMSTATE_UNCOMPRESSED_BYTES",
     "MAX_SIMSTATE_WIRE_BYTES",
     "SIMSTATE_SCHEMA_VERSION",
+    "EnvironmentOverridesDriver",
     "SimstateDiff",
+    "SimstateEnvironment",
     "SimstateFixture",
     "SimstateTransferResult",
+    "SyntheticKeychainDriver",
+    "SyntheticKeychainItem",
     "capture_device_state",
     "create_simstate",
     "diff_simstates",

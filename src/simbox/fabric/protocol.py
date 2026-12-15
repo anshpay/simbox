@@ -578,6 +578,16 @@ def capture_app_preferences_defaults(
     return defaults_map, exclude_paths
 
 
+def is_keychain_artifact(name: str) -> bool:
+    """Exclude Keychain directories, databases, journals and standalone stores at capture."""
+    folded = name.casefold()
+    return (
+        folded in {"keychains", "keychain"}
+        or folded.endswith((".keychain", ".keychain-db"))
+        or (folded.startswith("keychain") and ".db" in folded)
+    )
+
+
 def copy_contained_regular_files(
     src_root: Path,
     dst_root: Path,
@@ -615,7 +625,8 @@ def copy_contained_regular_files(
                 dpath = cur_dir / dname
                 if dpath.is_symlink():
                     raise FabricError(f"Refusing symlinked directory in app state: {dpath}")
-                safe_dirs.append(dname)
+                if not is_keychain_artifact(dname):
+                    safe_dirs.append(dname)
             dirnames[:] = safe_dirs
             for fname in filenames:
                 fpath = cur_dir / fname
@@ -625,7 +636,7 @@ def copy_contained_regular_files(
                 if not stat.S_ISREG(st.st_mode):
                     raise FabricError(f"Refusing non-regular file in app state: {fpath}")
                 rel = fpath.relative_to(resolved_src).as_posix()
-                if rel in exclude_rel_paths:
+                if rel in exclude_rel_paths or is_keychain_artifact(fname):
                     continue
                 if len(copied) >= max_files:
                     raise FabricError(f"App state exceeds maximum file limit ({max_files})")
@@ -3041,6 +3052,7 @@ __all__ = [
     "host_cpu_cores",
     "host_memory_gb",
     "inspect_x86sim_boot",
+    "is_keychain_artifact",
     "is_rollback_unauthorized",
     "merge_labels",
     "normalize_host_arch",

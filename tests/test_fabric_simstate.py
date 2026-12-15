@@ -52,7 +52,9 @@ from simbox.fabric.protocol import (
 from simbox.fabric.simstate import (
     MAX_SIMSTATE_MEMBERS,
     MAX_SIMSTATE_UNCOMPRESSED_BYTES,
+    SimstateEnvironment,
     SimstateFixture,
+    SyntheticKeychainItem,
     capture_device_state,
     create_simstate,
     diff_simstates,
@@ -2687,3 +2689,377 @@ def test_restore_device_state_unconfirmed_file_outcome_does_not_infer_from_manif
     assert "driver did not confirm file write outcome" not in msg_zero
     assert not msg_zero.startswith("Partially restored")
     assert "photos (exit 1: denied)" in msg_zero
+
+
+def test_legacy_v1_has_no_overrides(tmp_path: Path) -> None:
+    archive = tmp_path / "legacy.simstate"
+    _build_raw_simstate_tar(archive, files={"files/Documents/a": b"legacy"})
+    fixture = load_simstate(archive)
+    assert fixture.schema_version == 1
+    assert not fixture.synthetic_keychain and fixture.environment is None
+    assert not {"synthetic_keychain", "environment", "fixture_hashes"} & fixture.to_dict().keys()
+    assert diff_simstates(archive, archive).identical
+    driver = _FakeStateDriver()
+    result = restore_device_state(
+        SimboxPaths(home=tmp_path),
+        state_path=archive,
+        device_name="sim1",
+        executors={driver.node_id: (driver.probe_capabilities(), driver)},
+    )
+    assert not result.applied and not result.skipped and not result.warnings
+    assert "applied" not in result.to_dict()
+    assert driver.restored_calls[0]["files"] == {"Documents/a": b"legacy"}
+
+
+def test_rich_simstate_inspection_and_diff(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    first, second = tmp_path / "a.simstate", tmp_path / "b.simstate"
+    item = SyntheticKeychainItem("demo", "alice", "unique-test-value")
+    other = SyntheticKeychainItem("demo", "bob", "another-test-value")
+    environment = SimstateEnvironment(
+        locale="en_US",
+        languages=("en-US", "ja"),
+        timezone="Asia/Kolkata",
+        appearance="dark",
+        content_size_category="AX2",
+        launch_env={"API_TOKEN": "hidden-env-value", "MOCK_PUSH": "yes"},
+        feature_flags={"beta": True},
+    )
+    args: dict[str, Any] = dict(
+        name="demo",
+        bundle_id="com.example.demo",
+        state_id="demo",
+        created_at="2026-01-01T00:00:00Z",
+        redact=False,
+    )
+    fixture = create_simstate(
+        first, **args, synthetic_keychain=(other, item), environment=environment
+    )
+    create_simstate(second, **args, synthetic_keychain=(item, other), environment=environment)
+    assert first.read_bytes() == second.read_bytes()
+    assert load_simstate(first) == fixture
+    assert diff_simstates(first, second).identical
+    assert item.value not in repr(fixture)
+    assert cli_main(["state", "inspect", str(first), "--json"]) == 0
+    display = capsys.readouterr().out
+    assert item.value not in display and other.value not in display
+    view = json.loads(display)["fixture"]
+    assert (
+        view["synthetic_keychain"][0]["value_sha256"]
+        == hashlib.sha256(item.value.encode()).hexdigest()
+    )
+    assert view["environment"]["launch_env"] == {"API_TOKEN": "[REDACTED]", "MOCK_PUSH": "yes"}
+    assert view["environment"]["languages"] == ["en-US", "ja"]
+    extracted = tmp_path / "extracted"
+    assert extract_simstate(first, extracted, overwrite=True) == fixture
+    for member in ("environment.json", "synthetic_keychain.json"):
+        assert stat.S_IMODE((extracted / member).stat().st_mode) == 0o600
+    assert b"hidden-env-value" not in (extracted / "environment.json").read_bytes()
+    assert item.value not in (extracted / "state.json").read_text()
+    assert (
+        json.loads((extracted / "synthetic_keychain.json").read_bytes())[0]["value"] == item.value
+    )
+    create_simstate(
+        second,
+        **args,
+        synthetic_keychain=(
+            SyntheticKeychainItem("demo", "alice", "changed-value"),
+            SyntheticKeychainItem("demo", "carol", "added-value"),
+        ),
+        environment=SimstateEnvironment(appearance="light"),
+    )
+    diff = diff_simstates(first, second)
+    assert not diff.identical and not diff.modified_files
+    assert diff.synthetic_keychain_added == (("demo", "carol"),)
+    assert diff.synthetic_keychain_removed == (("demo", "bob"),)
+    assert diff.synthetic_keychain_changed == (("demo", "alice"),)
+    assert set(diff.environment_changed) == set(environment.to_dict())
+    assert cli_main(["state", "diff", str(first), str(second), "--json"]) == 0
+    output = capsys.readouterr().out
+    assert json.loads(output)["diff"] == diff.to_dict()
+    for secret in (item.value, other.value, "changed-value", "added-value"):
+        assert secret not in output + repr(diff)
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"synthetic": False},
+        {"synthetic": 1},
+        {"service": "bad\n"},
+        {"account": "bad\ud800"},
+        {"value": "é" * 2049},
+        {"value": "bad\x00"},
+        {"item_class": "certificate"},
+        {"accessibility": "always"},
+        {"value": "Bearer test-stub-only"},
+        {"value": "-----BEGIN PRIVATE KEY-----"},
+        {"value": "eyJfake.payload.signature"},
+    ],
+)
+def test_synthetic_item_validation(invalid: dict[str, Any]) -> None:
+    args: dict[str, Any] = {
+        "service": "svc",
+        "account": "a",
+        "value": "private-sentinel",
+        **invalid,
+    }
+    with pytest.raises(FabricError) as error:
+        SyntheticKeychainItem(**args)
+    assert args["value"] not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"locale": "../en"},
+        {"languages": ("en\n",)},
+        {"timezone": "Europe/../Paris"},
+        {"appearance": "automatic"},
+        {"content_size_category": "giant"},
+        {"launch_env": {"BAD=KEY": "x"}},
+        {"launch_env": {"DYLD_INSERT_LIBRARIES": "x"}},
+        {"launch_env": {"TEST": "x" * 4097}},
+        {"feature_flags": {"feature": 1}},
+        {"feature_flags": {f"a{i}": True for i in range(65)}},
+    ],
+)
+def test_environment_validation(invalid: dict[str, Any]) -> None:
+    with pytest.raises(FabricError):
+        SimstateEnvironment(**invalid)
+
+
+def test_synthetic_item_count_and_duplicates(tmp_path: Path) -> None:
+    items = tuple(SyntheticKeychainItem("test", str(i), "stub") for i in range(65))
+    for bad in (items, (items[0], items[0])):
+        with pytest.raises(FabricError):
+            create_simstate(
+                tmp_path / "bad", name="demo", bundle_id="com.example.demo", synthetic_keychain=bad
+            )
+
+
+@pytest.mark.parametrize("member", ["synthetic_keychain.json", "environment.json"])
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "payload",
+        "digest",
+        "missing",
+        "unlisted",
+        "invalid-rehashed",
+        "duplicate-digest",
+        "duplicate-field",
+    ],
+)
+def test_override_integrity(tmp_path: Path, member: str, mode: str) -> None:
+    path = tmp_path / "rich"
+    create_simstate(
+        path,
+        name="demo",
+        bundle_id="com.example.demo",
+        synthetic_keychain=(SyntheticKeychainItem("demo", "alice", "sentinel-value"),),
+        environment=SimstateEnvironment(locale="en_US"),
+    )
+    with tarfile.open(path) as archive:
+        entries = {
+            m.name: stream.read() for m in archive if (stream := archive.extractfile(m)) is not None
+        }
+    manifest = json.loads(entries["state.json"])
+    if mode == "digest":
+        manifest["fixture_hashes"][member] = "0" * 64
+    elif mode == "payload":
+        entries[member] += b" "
+    elif mode == "missing":
+        del entries[member]
+    elif mode == "unlisted":
+        del manifest["fixture_hashes"][member]
+    elif mode == "duplicate-field":
+        entries[member] = entries[member].replace(
+            b"{",
+            b'{"locale": "en_US",' if member == "environment.json" else b'{"synthetic": false,',
+            1,
+        )
+        manifest["fixture_hashes"][member] = hashlib.sha256(entries[member]).hexdigest()
+    elif mode == "invalid-rehashed":
+        data = json.loads(entries[member])
+        if member == "environment.json":
+            data["locale"] = "../"
+        else:
+            del data[0]["synthetic"]
+        entries[member] = json.dumps(data).encode()
+        manifest["fixture_hashes"][member] = hashlib.sha256(entries[member]).hexdigest()
+    entries["state.json"] = json.dumps(manifest).encode()
+    if mode == "duplicate-digest":
+        key = json.dumps(member).encode()
+        entries["state.json"] = entries["state.json"].replace(key, key + b': "invalid", ' + key, 1)
+    with tarfile.open(path, "w:gz") as archive:
+        for name, payload in entries.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(payload)
+            archive.addfile(info, io.BytesIO(payload))
+    with pytest.raises(FabricError) as error:
+        load_simstate(path)
+    assert "sentinel-value" not in str(error.value)
+
+
+def test_capture_excludes_keychain_before_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    driver = _FakeStateDriver()
+    blocked = (
+        "Documents/Keychains/hidden",
+        "Library/Application Support/KEYCHAIN-2.DB",
+        "Library/Preferences/keychain-2.db-wal",
+        "Documents/login.keychain-db",
+    )
+    source = tmp_path / "source"
+    for rel in blocked:
+        driver.stored_files[rel] = b"do-not-read"
+        path = source / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"do-not-read")
+    original_open = os.open
+
+    def guard(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        assert not any(str(path).endswith(rel) for rel in blocked)
+        return original_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", guard)
+    assert copy_contained_regular_files(source, tmp_path / "copy") == ([], 0)
+    result = capture_device_state(
+        SimboxPaths(home=tmp_path),
+        device_name="sim1",
+        bundle_id="com.example.demo",
+        dest_path=tmp_path / "capture",
+        executors={driver.node_id: (driver.probe_capabilities(), driver)},
+    )
+    assert not result.fixture.synthetic_keychain and result.fixture.environment is None
+    assert list(result.fixture.member_hashes) == ["files/Documents/seed.json"]
+
+
+def test_restore_optional_sections(tmp_path: Path) -> None:
+    paths = SimboxPaths(home=tmp_path)
+    path = tmp_path / "rich"
+    item = SyntheticKeychainItem("test", "alice", "private-stub-value")
+    environment = SimstateEnvironment(locale="fr_FR", feature_flags={"mock_push": True})
+    legacy = _FakeStateDriver()
+    capture_device_state(
+        paths,
+        device_name="sim1",
+        bundle_id="com.example.demo",
+        dest_path=path,
+        synthetic_keychain=(item,),
+        environment=environment,
+        executors={legacy.node_id: (legacy.probe_capabilities(), legacy)},
+    )
+    sections = ("synthetic_keychain", "environment_overrides")
+    skipped = restore_device_state(
+        paths,
+        state_path=path,
+        device_name="sim1",
+        executors={legacy.node_id: (legacy.probe_capabilities(), legacy)},
+    )
+    assert skipped.ok and skipped.skipped == sections and not skipped.applied
+    assert skipped.warnings == tuple(f"{s}_unsupported" for s in sections)
+    assert item.value not in repr(skipped) + json.dumps(skipped.to_dict())
+    assert legacy.restored_calls[0]["files"] == legacy.stored_files
+
+    calls: list[tuple[str, str, object, float]] = []
+
+    class RichDriver(_FakeStateDriver):
+        def restore_app_state(
+            self, name: str, bundle_id: str, files_root: Path, **kwargs: Any
+        ) -> DriverActionResult:
+            assert {f.name for f in files_root.iterdir()} == {"state.json", "files"}
+            return super().restore_app_state(name, bundle_id, files_root, **kwargs)
+
+        def restore_synthetic_keychain(
+            self,
+            device_name: str,
+            bundle_id: str,
+            items: tuple[SyntheticKeychainItem, ...],
+            *,
+            timeout: float,
+        ) -> DriverActionResult:
+            calls.append((device_name, bundle_id, items, timeout))
+            return DriverActionResult(
+                True,
+                self.backend,
+                self.node_id,
+                "restore_synthetic_keychain",
+                detail=items[0].value,
+                data={"warnings": [items[0].value]},
+            )
+
+        def restore_environment_overrides(
+            self,
+            device_name: str,
+            bundle_id: str,
+            environment: SimstateEnvironment,
+            *,
+            timeout: float,
+        ) -> DriverActionResult:
+            calls.append((device_name, bundle_id, environment, timeout))
+            return DriverActionResult(
+                True, self.backend, self.node_id, "restore_environment_overrides"
+            )
+
+    rich = RichDriver()
+    applied = restore_device_state(
+        paths,
+        state_path=path,
+        device_name="sim1",
+        executors={rich.node_id: (rich.probe_capabilities(), rich)},
+        timeout_seconds=45,
+    )
+    assert calls == [
+        ("sim1", "com.example.demo", payload, 45) for payload in ((item,), environment)
+    ]
+    assert applied.applied == sections and not applied.skipped and not applied.warnings
+    assert item.value not in repr(applied) + json.dumps(applied.to_dict())
+
+    class FailingDriver(RichDriver):
+        def restore_synthetic_keychain(
+            self,
+            device_name: str,
+            bundle_id: str,
+            items: tuple[SyntheticKeychainItem, ...],
+            *,
+            timeout: float,
+        ) -> DriverActionResult:
+            raise ValueError(items[0].value)
+
+    failing = FailingDriver()
+    with pytest.raises(FabricError, match="synthetic_keychain") as error:
+        restore_device_state(
+            paths,
+            state_path=path,
+            device_name="sim1",
+            executors={failing.node_id: (failing.probe_capabilities(), failing)},
+        )
+    assert item.value not in str(error.value)
+    assert error.value.__context__ is None
+
+
+def test_diff_only_synthetic_metadata_or_environment(tmp_path: Path) -> None:
+    first, second = tmp_path / "first", tmp_path / "second"
+    item = SyntheticKeychainItem("test", "alice", "test-only")
+    updated = SyntheticKeychainItem("test", "alice", "test-only", accessibility="when-unlocked")
+    create_simstate(first, name="demo", bundle_id="com.example.demo", synthetic_keychain=(item,))
+    create_simstate(
+        second, name="demo", bundle_id="com.example.demo", synthetic_keychain=(updated,)
+    )
+    diff = diff_simstates(first, second)
+    assert not diff.identical and diff.synthetic_keychain_changed == (item.key,)
+    assert not diff.environment_changed
+    create_simstate(
+        second,
+        name="demo",
+        bundle_id="com.example.demo",
+        synthetic_keychain=(item,),
+        environment=SimstateEnvironment(timezone="Etc/GMT+1"),
+    )
+    diff = diff_simstates(first, second)
+    assert not diff.identical and diff.environment_changed == ("timezone",)
+    assert not diff.synthetic_keychain_changed
