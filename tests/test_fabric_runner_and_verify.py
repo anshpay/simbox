@@ -2387,3 +2387,86 @@ def test_verify_rejects_android_launch_args_before_setup(tmp_path: Path) -> None
     assert result.classification == DivergenceKind.ENV_MISMATCH
     assert "launch_args" in result.runs[0].detail
     assert driver.calls == []
+
+
+def test_verify_auto_selection_records_launch_args_rejection_when_under_two_remain(
+    tmp_path: Path,
+) -> None:
+    paths = SimboxPaths(home=tmp_path / "home")
+    mac = _manifest(
+        "mac-a",
+        backend=BackendKind.MAC_NATIVE,
+        provenance=HardwareProvenance.APPLE_HARDWARE,
+        platforms=("ios",),
+    )
+    linux = _manifest(
+        "linux-a",
+        backend=BackendKind.LINUX_X86SIM,
+        provenance=HardwareProvenance.LINUX_EMULATED,
+        platforms=("ios",),
+    )
+    mac_driver = _StubVerifyDriver(mac)
+    linux_driver = _StubVerifyDriver(linux)
+    plan = VerifyPlan(
+        device_name="phone",
+        bundle_id="com.ex.demo",
+        platform="ios",
+        launch_args=("--debug",),
+    )
+    result = run_differential_verify(
+        paths,
+        plan,
+        executors={mac.node_id: mac_driver, linux.node_id: linux_driver},
+        nodes=[mac, linux],
+    )
+    assert result.classification == DivergenceKind.ENV_MISMATCH
+    assert any(r.node_id == "linux-a" and "launch_args" in r.detail for r in result.runs)
+    assert mac_driver.calls == []
+    assert linux_driver.calls == []
+
+
+def test_verify_auto_selection_ignores_rejected_candidate_when_two_compatible_remain(
+    tmp_path: Path,
+) -> None:
+    paths = SimboxPaths(home=tmp_path / "home")
+    mac1 = _manifest(
+        "mac-a",
+        backend=BackendKind.MAC_NATIVE,
+        provenance=HardwareProvenance.APPLE_HARDWARE,
+        platforms=("ios",),
+    )
+    mac2 = _manifest(
+        "mac-b",
+        backend=BackendKind.MAC_NATIVE,
+        provenance=HardwareProvenance.APPLE_HARDWARE,
+        platforms=("ios",),
+    )
+    linux = _manifest(
+        "linux-a",
+        backend=BackendKind.LINUX_X86SIM,
+        provenance=HardwareProvenance.LINUX_EMULATED,
+        platforms=("ios",),
+    )
+    png = _solid_png(4, 4, (10, 20, 30, 255))
+    mac1_driver = _StubVerifyDriver(mac1, png_bytes=png)
+    mac2_driver = _StubVerifyDriver(mac2, png_bytes=png)
+    linux_driver = _StubVerifyDriver(linux, png_bytes=png)
+    plan = VerifyPlan(
+        device_name="phone",
+        bundle_id="com.ex.demo",
+        platform="ios",
+        launch_args=("--debug",),
+    )
+    result = run_differential_verify(
+        paths,
+        plan,
+        executors={
+            mac1.node_id: mac1_driver,
+            mac2.node_id: mac2_driver,
+            linux.node_id: linux_driver,
+        },
+        nodes=[mac1, mac2, linux],
+    )
+    assert result.classification == DivergenceKind.PASS
+    assert {r.node_id for r in result.runs} == {"mac-a", "mac-b"}
+    assert linux_driver.calls == []

@@ -1020,10 +1020,11 @@ def run_differential_verify(
                 hint="Update [policy] in simbox.toml or choose policy-compliant nodes.",
             )
     else:
-        for manifest in active_manifests:
+        auto_rejected_runs: list[NodeVerifyRun] = []
+        for idx, manifest in enumerate(active_manifests, start=1):
             if plan.target_backends and manifest.backend not in plan.target_backends:
                 continue
-            eligible, reason, is_policy, _fail_status = _evaluate_verify_candidate(
+            eligible, reason, is_policy, fail_status = _evaluate_verify_candidate(
                 manifest,
                 active_executors.get(manifest.node_id),
                 router=router,
@@ -1034,6 +1035,25 @@ def run_differential_verify(
             if not eligible:
                 if is_policy:
                     policy_rejections.append(reason or f"policy violation on {manifest.node_id!r}")
+                else:
+                    auto_rejected_runs.append(
+                        NodeVerifyRun(
+                            run_id=_bounded_slug(f"run-{idx}-{manifest.node_id}"),
+                            node_id=manifest.node_id,
+                            backend=manifest.backend,
+                            provenance=manifest.provenance,
+                            ok=False,
+                            status=fail_status,
+                            stage="preflight",
+                            duration_ms=0.0,
+                            device_name=plan.device_name,
+                            platform=plan.platform,
+                            preset=plan.preset,
+                            runtime=plan.runtime,
+                            detail=reason
+                            or f"Node {manifest.node_id!r} failed verification preflight",
+                        )
+                    )
                 continue
             selected_manifests.append(manifest)
         if len(selected_manifests) < 2 and policy_rejections:
@@ -1042,6 +1062,8 @@ def run_differential_verify(
                 + "; ".join(policy_rejections),
                 hint="Update [policy] in simbox.toml or enroll additional compliant nodes.",
             )
+        if len(selected_manifests) < 2 and auto_rejected_runs:
+            preflight_runs.extend(auto_rejected_runs)
 
     selected_manifests.sort(key=_baseline_sort_key)
 
