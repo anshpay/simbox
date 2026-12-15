@@ -10492,6 +10492,7 @@ def test_x86sim_appimage_fuse_excluded_and_launchd_name_uuid_matched(
         ps_pids=[70001, 70002],
         proc_root=fake_proc,
         expected_uuid=udid_a,
+        ps_uuid_bound_pids={70001: 100},
     ) == [(70002, 200)]
 
     # Conflicting UUID in XPC_SIMULATOR_LAUNCHD_NAME still fails closed.

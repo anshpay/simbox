@@ -1948,6 +1948,8 @@ def _discover_device_pids(
                 f"cmdline could not be inspected ({exc})."
             ) from exc
         exe_target = _read_exe(scanned_pid)
+        if _is_appimage_executable(args[0] if args else "", exe_target):
+            continue
         matches_device_name = _pid_belongs_to_x86sim_device(
             args, device_name, exe_target=exe_target, from_device_ps=False
         )
