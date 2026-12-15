@@ -1,8 +1,7 @@
-# Known issues at the pilot checkpoint
+# Known issues and active verification gates
 
-Check current review replies, including resolved conversations, before acting on this historical list. Mark a fix verified only on the tested commit.
+Check live forge metadata before acting on any recorded item. Mark a fix verified only on the tested commit.
 
-- [PR 60](https://github.com/anshpay/simbox/pull/60) had a base conflict at the checkpoint. The stack owner needs to reconcile the base and repeat affected checks before integration.
-- [PR 66 at d1cfac1](https://github.com/anshpay/simbox/commit/d1cfac1578bde897ce95dcd0a3d586370e4918cf) had green CI and open correctness findings. The [review](https://github.com/anshpay/simbox/pull/66#pullrequestreview-6335453626) covers identity after rescan failure, strict record parsing, cached grants and freeze references. A [reply on a resolved discussion](https://github.com/anshpay/simbox/pull/66#discussion_r4916754849) covers failed cleanup after thaw. The builder owns the fixes. The reviewer must replay the cases on the next head.
-- A live immediate reboot previously failed on a2c6fb1. The infrastructure verifier must record home readiness and the running state on the reviewed replacement commit. An offline pass cannot close this item.
-- The non-strict listing experiment produced two withdrawn permission errors. Use the production strict reader for the baseline and keep injected failures separate.
+- **Stack base (`#60` → `#65`):** Reconcile PR `#60`'s base conflict (`.github/workflows/ci.yml`) and 11 unresolved threads first, then rebase and land `#61`, `#62`, and `#65` onto `main` before opening decomposed Slice 4A PRs.
+- **Slice 4A decomposition (`#66`):** Replace the 124k-line monolith PR with bounded single-subsystem PRs on `main`, promoting the modular `warm_pool` package split and typed device/operation identity boundaries directly instead of landing the 13k-line facade.
+- **Live immediate reboot:** A live immediate reboot previously failed on an older candidate (`a2c6fb1`). Real-infrastructure verification must confirm home readiness and running state on the merged/reviewed head; offline mocked replays cannot close this check.

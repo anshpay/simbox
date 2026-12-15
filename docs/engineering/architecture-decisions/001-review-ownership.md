@@ -1,11 +1,18 @@
-# One integration owner per candidate
+# Single-writer ownership and two-role verification
 
-Accepted for the execution fabric pilot on 14 December 2026.
+Accepted on 15 December 2026 (superseding the five-role pilot layout).
 
-Multiple agents received the same PR notifications. Reviewers sent partial results to both implementation and infrastructure. An older fixture even produced a false alarm while the builder was implementing a different fix.
+Parallel agents probing and steering an active builder's uncommitted drafts caused duplicate codebases, interrupted test runs, and unbounded review churn without clearing base-layer conflicts.
 
-The builder owns integration, publication, review replies and the active watch for that PR. The independent reviewer uses a fixed revision, reproduces behavior and publishes one consolidated report. The builder reads the report after focused tests and before publication. A new substantive comment after close amends the report. A correction that affects ongoing work, or an imminent unsafe effect, goes directly to the owner.
+## Roles
 
-The verifier prepares fixtures while reviews run. A final run requires an explicit candidate and the checks in the [handoff procedure](../handoffs/README.md). Oversight intervenes on a missed handoff, a stale verdict or a request for a distinct investigation. End idle turns. Leave existing duties on other PRs intact.
+1. **Single Builder / Publisher (one per PR):** Owns implementation, rebasing, publishing, review replies, and the active PR watch. Only one writer may edit or push a PR branch. No other agent may steer or inject synthetic probes against uncommitted drafts mid-run.
+2. **Post-Push Independent Verifier:** Runs only against a pushed, CI-green SHA. Produces one consolidated verdict per SHA (and live infrastructure evidence where required) without interrupting in-progress edits.
 
-This concentrates notification handling on one owner. If that owner fails, assign a replacement and confirm its receipt and watch before retiring the previous watch. Only one writer may publish. Reconcile unsent reports and unresolved discussions before continuing.
+## Scope and merge-blocking bar
+
+- **Merge bottom-up:** Resolve conflicts and land base stack layers on `main` before optimizing or refactoring dependent layers.
+- **Keep PRs bounded along architectural seams:** Split large features into single-subsystem PRs (contracts, modular core, individual drivers, CLI wiring) rather than 100k-line monolith diffs or 10k-line god modules.
+- **Enforce a disciplined blocking bar:** Block merges on real correctness, data-integrity, security, contract, and real-infrastructure defects. Track speculative multi-fault mock-injection edge cases as follow-up issues instead of holding up unrelated subsystems indefinitely.
+
+If a PR owner stops or fails, cleanly unwatch and checkpoint the branch before transferring ownership to a single replacement.
