@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from simbox.cli.common import (
@@ -212,6 +213,11 @@ def register_sweep_parsers(
         help="Required node label (repeatable; e.g. gpu:amd).",
     )
     p.add_argument(
+        "--html-report",
+        metavar="PATH",
+        help="Write an offline HTML matrix with embedded PNGs (except on dry runs).",
+    )
+    p.add_argument(
         "--trace-out",
         default=None,
         metavar="PATH",
@@ -364,12 +370,28 @@ def handle_sweep_command(
             timeout_seconds=float(args.timeout),
         )
 
+    html_out = optional_cli_path(args.html_report, "--html-report", err_cls=FabricError)
+    if html_out is not None:
+        from simbox.fabric.sweep_report import validate_sweep_html_path
+
+        html_out = validate_sweep_html_path(html_out, plan=plan, spec=spec)
+        plan = replace(plan, include_report_images=True)
+
     report = resolve_attr("run_visual_sweep")(
         paths,
         plan,
         spec=spec,
         remote_client=remote_client,
     )
+    if html_out is not None and not report.dry_run:
+        from simbox.fabric.sweep_report import write_sweep_html_report
+
+        try:
+            written = write_sweep_html_report(report, html_out)
+        except FabricError as exc:
+            report = replace(report, warnings=(*report.warnings, exc.message))
+        else:
+            report = replace(report, html_report_path=str(written))
     if args.json:
         emit_fabric_json(report.to_dict(), domain="sweep")
     else:
@@ -388,6 +410,8 @@ def handle_sweep_command(
             lines.append(f"  warning: {warn}")
         for warn in report.cleanup_warnings:
             lines.append(f"  cleanup_warning: {warn}")
+        if report.html_report_path:
+            lines.append(f"  html_report_path: {report.html_report_path}")
         if report.trace_path:
             lines.append(f"  trace: {report.trace_path}")
         if report.trace_error:

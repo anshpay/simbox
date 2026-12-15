@@ -312,6 +312,7 @@ class SweepPlan:
     spec_toml_text: str | None = None
     timeout_seconds: float = DEFAULT_SWEEP_TIMEOUT_SECONDS
     preset_backend: BackendKind | None = field(default=None, kw_only=True)
+    include_report_images: bool = field(default=False, kw_only=True)
 
     def __post_init__(self) -> None:
         clean_name = validate_fabric_slug(self.name, "SweepPlan.name")
@@ -482,6 +483,7 @@ class SweepPlan:
             ("keep_running", self.keep_running),
             ("dry_run", self.dry_run),
             ("always_write_trace", self.always_write_trace),
+            ("include_report_images", self.include_report_images),
         ):
             if not isinstance(flag_val, bool):
                 raise FabricError(f"SweepPlan.{flag_name} must be a bool")
@@ -615,6 +617,8 @@ class SweepCellResult:
     applied_axes: dict[str, str] = field(default_factory=dict)
     unsupported_axes: tuple[str, ...] = ()
     screenshot_sha256: str | None = None
+    screenshot_png: bytes | None = field(default=None, repr=False, kw_only=True)
+    baseline_png: bytes | None = field(default=None, repr=False, kw_only=True)
     baseline_path: str | None = None
     diff_png_path: str | None = None
     visual_diff: VisualDiffReport | None = None
@@ -669,6 +673,9 @@ class SweepReport:
     trace_path: str | None = None
     trace_error: str | None = None
     cleanup_warnings: tuple[str, ...] = ()
+    html_report_path: str | None = None
+    bundle_id: str | None = None
+    duration_ms: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -685,6 +692,7 @@ class SweepReport:
             "summary": self.summary,
             "trace_path": self.trace_path,
             "trace_error": self.trace_error,
+            "html_report_path": self.html_report_path,
             "cleanup_warnings": list(self.cleanup_warnings),
         }
 
@@ -2191,7 +2199,11 @@ def _execute_sweep_cell(
         else:
             try:
                 base_bytes = read_bounded_regular_bytes(baseline_file, MAX_PNG_FILE_BYTES)
-                want_diff_png = plan.diff_out_dir is not None or plan.trace_out is not None
+                want_diff_png = (
+                    plan.diff_out_dir is not None
+                    or plan.trace_out is not None
+                    or plan.include_report_images
+                )
                 visual_diff = compare_png_bytes(
                     base_bytes,
                     png_bytes,
@@ -2317,6 +2329,10 @@ def _execute_sweep_cell(
         applied_axes=applied_axes,
         unsupported_axes=tuple(unsupported_axes),
         screenshot_sha256=shot_sha,
+        screenshot_png=png_bytes if plan.include_report_images else None,
+        baseline_png=baseline_shots_by_cell_id.get(cell.cell_id)
+        if plan.include_report_images
+        else None,
         baseline_path=baseline_path_str,
         diff_png_path=diff_png_path_str,
         visual_diff=visual_diff,
@@ -2369,6 +2385,15 @@ def _cleanup_booted_devices(
                 )
             )
     return tuple(warnings)
+
+
+def classify_sweep(ok: bool, cells: Sequence[SweepCellResult]) -> DivergenceKind:
+    """Use the same divergence classification for traces and offline reports."""
+    if ok:
+        return DivergenceKind.PASS
+    if any(cell.status == "visual_regression" for cell in cells):
+        return DivergenceKind.RUNTIME_DIVERGENCE
+    return DivergenceKind.APP_FAILURE
 
 
 def _write_sweep_trace(
@@ -2486,15 +2511,7 @@ def _write_sweep_trace(
                 if run_id in diff_pngs_by_cell_id:
                     diff_pngs[pair_id] = diff_pngs_by_cell_id[run_id]
 
-        classification = (
-            DivergenceKind.PASS
-            if overall_ok
-            else (
-                DivergenceKind.RUNTIME_DIVERGENCE
-                if any(r.status == "visual_regression" for r in ordered_results)
-                else DivergenceKind.APP_FAILURE
-            )
-        )
+        classification = classify_sweep(overall_ok, ordered_results)
         node_ids = tuple(dict.fromkeys(r.node_id for r in ordered_results if r.node_id is not None))
         backends = tuple(dict.fromkeys(r.backend for r in ordered_results if r.backend is not None))
         replay_meta = SimtraceReplayMetadata(
@@ -2544,6 +2561,7 @@ def run_visual_sweep(
     if not isinstance(plan, SweepPlan):
         raise FabricError(f"plan must be a SweepPlan, got {type(plan).__name__}")
 
+    started = time.monotonic()
     cells = expand_sweep_matrix(plan, spec=spec)
     if plan.baselines_dir is not None:
         _validate_dir_no_symlink(plan.baselines_dir, "baselines_dir")
@@ -2842,6 +2860,8 @@ def run_visual_sweep(
 
     return SweepReport(
         sweep_name=plan.name,
+        bundle_id=resolved_bundle_id,
+        duration_ms=_elapsed_ms(started),
         ok=overall_ok,
         dry_run=False,
         total_cells=len(ordered_results),
@@ -2871,6 +2891,7 @@ __all__ = [
     "SweepPlan",
     "SweepReport",
     "audit_accessibility_tree",
+    "classify_sweep",
     "expand_sweep_matrix",
     "run_visual_sweep",
     "sweep_plan_from_spec",
