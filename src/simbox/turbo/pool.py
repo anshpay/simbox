@@ -1920,7 +1920,6 @@ class TurboPoolMixin(TurboAutomationMixin):
                             pre_save_cancel,
                         )
             if pre_save_state == "absent":
-                release_entered = True
                 restored = self._thaw_record_best_effort(
                     record,
                     proc_root=proc_root,
@@ -1928,16 +1927,18 @@ class TurboPoolMixin(TurboAutomationMixin):
                     resumed_out=resumed_out,
                     cancel_out=cancel_out,
                 )
+                release_entered = True
         except BaseException as gap_cancel:
             if not cancel_out:
                 cancel_out.append(gap_cancel)
-            if not release_entered:
+            if restored or resumed_out:
+                release_entered = True
+            elif not release_entered:
                 if pre_save_state == "absent":
                     pre_save_state = self._probe_freeze_record_on_disk(
                         state_file, pre_payload, cancel_out=cancel_out
                     )
                 if pre_save_state == "absent":
-                    release_entered = True
                     restored = self._thaw_record_best_effort(
                         record,
                         proc_root=proc_root,
@@ -1945,6 +1946,7 @@ class TurboPoolMixin(TurboAutomationMixin):
                         resumed_out=resumed_out,
                         cancel_out=cancel_out,
                     )
+                    release_entered = True
         return release_entered, restored, pre_save_state
 
     def _rollback_freeze(

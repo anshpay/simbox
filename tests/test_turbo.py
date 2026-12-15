@@ -9086,11 +9086,15 @@ def test_round86_inconclusive_post_release_and_gap_cancellation_recovery(
             with contextlib.suppress(OSError):
                 real_close(fd)
 
-    # --- 2. PRRT_kwDOWLcHvc7EN0fS: Inconclusive post-release read-back keeps guard + file ---
+    # --- 2. PRRT_kwDOWLcHvc7EN0fS & PRRT_kwDOWLcHvc7EODtN: Inconclusive post-release read-back
+    # keeps BOTH an existing phone.json record AND the thaw-intent guard on disk ---
     post_paths = SimboxPaths(home=tmp_path / "post-inconclusive")
     post_fds: dict[int, int] = {}
     post_live: set[int] = set()
     post_sigs: list[tuple[int, int]] = []
+    post_payload_box: list[Any] = []
+    post_probe_called = [False]
+    post_state_file = post_paths.native_freeze_dir / "phone.json"
 
     def _post_open(pid: int, *_a: Any, **_kw: Any) -> int:
         fd = os.open(os.devnull, os.O_RDONLY)
@@ -9100,14 +9104,23 @@ def test_round86_inconclusive_post_release_and_gap_cancellation_recovery(
 
     def _post_send(fd: int, sig: int, *_a: Any) -> None:
         post_sigs.append((post_fds[fd], int(sig)))
+        if sig == signal_mod.SIGCONT and post_payload_box and not post_state_file.exists():
+            # Publish phone.json after disk_record=None was established so the post-release
+            # verification path actually invokes _probe_freeze_record_on_disk() against a real file.
+            real_atomic_write(post_state_file, post_payload_box[0])
 
     def _post_close(fd: int) -> None:
         post_live.discard(fd)
         real_close(fd)
 
     def _post_write(path: Path, payload: Any) -> None:
-        # Fail provisional save without writing phone.json.
+        post_payload_box.append(payload)
+        # Fail provisional save before rename so disk_record is None at rollback entry.
         raise OSError(errno_mod.EIO, "provisional save failed")
+
+    def _post_read(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        post_probe_called[0] = True
+        raise OSError(errno_mod.EIO, "post-release read failed")
 
     post_client = NativeTurboClient(paths=post_paths, list_devices_fn=lambda: [])
     try:
@@ -9120,21 +9133,17 @@ def test_round86_inconclusive_post_release_and_gap_cancellation_recovery(
             mp.setattr(turbo_pool, "_open_verified_pidfd", _post_open)
             mp.setattr(turbo_pool.signal, "pidfd_send_signal", _post_send, raising=False)
             mp.setattr(turbo_pool, "atomic_write_json", _post_write)
-            mp.setattr(
-                turbo_pool,
-                "_read_bounded_json_file",
-                lambda *_a, **_kw: (_ for _ in ()).throw(
-                    OSError(errno_mod.EIO, "post-release read failed")
-                ),
-            )
+            mp.setattr(turbo_pool, "_read_bounded_json_file", _post_read)
             mp.setattr(post_client, "ps", lambda *_a, **_kw: {})
             mp.setattr(os, "close", _post_close)
             with pytest.raises(IphoneBridgeError, match="Failed to save freeze metadata"):
                 post_client.freeze_device("phone", exclusive_cgroup=False)
         assert post_live == set()
+        assert post_probe_called[0] is True
         assert (98101, int(signal_mod.SIGCONT)) in post_sigs
         assert (98102, int(signal_mod.SIGCONT)) in post_sigs
-        # Post-release read-back was inconclusive -> thaw-intent guard MUST be preserved!
+        # Post-release read-back was inconclusive -> BOTH phone.json AND guard MUST remain!
+        assert post_state_file.exists()
         assert [p for p in thaw_intent_paths(post_paths.native_freeze_dir, "phone") if p.exists()]
     finally:
         for fd in list(post_live):
@@ -9208,5 +9217,72 @@ def test_round86_inconclusive_post_release_and_gap_cancellation_recovery(
     finally:
         for fd in list(gap_live):
             gap_live.discard(fd)
+            with contextlib.suppress(OSError):
+                real_close(fd)
+
+    # --- 4. PRRT_kwDOWLcHvc7EN0fV / r4924793473: KI right before release begins still runs ---
+    handoff_paths = SimboxPaths(home=tmp_path / "gap-handoff-ki-release")
+    handoff_fds: dict[int, int] = {}
+    handoff_live: set[int] = set()
+    handoff_sigs: list[tuple[int, int]] = []
+    handoff_thaw_calls = [0]
+
+    def _ho_open(pid: int, *_a: Any, **_kw: Any) -> int:
+        fd = os.open(os.devnull, os.O_RDONLY)
+        handoff_fds[fd] = pid
+        handoff_live.add(fd)
+        return fd
+
+    def _ho_send(fd: int, sig: int, *_a: Any) -> None:
+        handoff_sigs.append((handoff_fds[fd], int(sig)))
+
+    def _ho_close(fd: int) -> None:
+        handoff_live.discard(fd)
+        real_close(fd)
+
+    ho_client = NativeTurboClient(paths=handoff_paths, list_devices_fn=lambda: [])
+    real_best_effort = ho_client._thaw_record_best_effort
+
+    def _ho_best_effort(*a: Any, **kw: Any) -> bool:
+        handoff_thaw_calls[0] += 1
+        if handoff_thaw_calls[0] == 1:
+            # Simulate SIGINT arriving right at the handoff into _thaw_record_best_effort
+            # before any PID has been resumed.
+            raise KeyboardInterrupt("interrupted right at release handoff")
+        return real_best_effort(*a, **kw)
+
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                turbo_pool,
+                "_discover_device_pids",
+                lambda *_a, **_kw: [(98301, 987), (98302, 988)],
+            )
+            mp.setattr(turbo_pool, "_open_verified_pidfd", _ho_open)
+            mp.setattr(turbo_pool.signal, "pidfd_send_signal", _ho_send, raising=False)
+            mp.setattr(
+                turbo_pool,
+                "_write_thaw_intent",
+                lambda *_a, **_kw: (_ for _ in ()).throw(IphoneBridgeError("guard unwritable")),
+            )
+            mp.setattr(
+                turbo_pool,
+                "atomic_write_json",
+                lambda *_a, **_kw: (_ for _ in ()).throw(OSError(errno_mod.ENOSPC, "disk full")),
+            )
+            mp.setattr(ho_client, "_thaw_record_best_effort", _ho_best_effort)
+            mp.setattr(ho_client, "ps", lambda *_a, **_kw: {})
+            mp.setattr(os, "close", _ho_close)
+            with pytest.raises(KeyboardInterrupt, match="interrupted right at release handoff"):
+                ho_client.freeze_device("phone", exclusive_cgroup=False)
+        assert handoff_thaw_calls[0] == 2
+        assert handoff_live == set()
+        # Even when KI hits right at the release handoff and disk is full, BOTH PIDs resume!
+        assert (98301, int(signal_mod.SIGCONT)) in handoff_sigs
+        assert (98302, int(signal_mod.SIGCONT)) in handoff_sigs
+        assert not (handoff_paths.native_freeze_dir / "phone.json").exists()
+    finally:
+        for fd in list(handoff_live):
+            handoff_live.discard(fd)
             with contextlib.suppress(OSError):
                 real_close(fd)
