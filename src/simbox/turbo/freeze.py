@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import contextlib
 import errno
 import fcntl
@@ -2196,16 +2197,84 @@ def _defer_sigint() -> Iterator[None]:
         yield
 
 
+_RETAINED_FD_OWNERS_LOCK = threading.Lock()
+_RETAINED_FD_OWNERS: list[tuple[Any, Callable[[], bool], Callable[[], None]]] = []
+_RETAINED_FD_ATEXIT_REGISTERED = False
+
+
+def _retain_unclosed_owner(
+    owner_key: Any,
+    has_remaining: Callable[[], bool],
+    drain_fn: Callable[[], None],
+) -> None:
+    """Keep an untouched descriptor owner alive across unwinding until protected cleanup runs."""
+    global _RETAINED_FD_ATEXIT_REGISTERED
+    if not has_remaining():
+        return
+    with _RETAINED_FD_OWNERS_LOCK:
+        if any(existing_key == owner_key for existing_key, _, _ in _RETAINED_FD_OWNERS):
+            return
+        _RETAINED_FD_OWNERS.append((owner_key, has_remaining, drain_fn))
+        if not _RETAINED_FD_ATEXIT_REGISTERED:
+            atexit.register(_drain_retained_unclosed_fds)
+            _RETAINED_FD_ATEXIT_REGISTERED = True
+
+
+def _drain_retained_owners_protected() -> None:
+    """Drain retained descriptor owners while caller is already inside ``_defer_sigint_core``."""
+    with _RETAINED_FD_OWNERS_LOCK:
+        if not _RETAINED_FD_OWNERS:
+            return
+        pending = list(_RETAINED_FD_OWNERS)
+        _RETAINED_FD_OWNERS.clear()
+    still_pending: list[tuple[Any, Callable[[], bool], Callable[[], None]]] = []
+    for owner_key, has_remaining, drain_fn in pending:
+        if not has_remaining():
+            continue
+        with contextlib.suppress(BaseException):
+            drain_fn()
+        if has_remaining():
+            still_pending.append((owner_key, has_remaining, drain_fn))
+    if still_pending:
+        with _RETAINED_FD_OWNERS_LOCK:
+            existing_keys = {k for k, _, _ in _RETAINED_FD_OWNERS}
+            for item in still_pending:
+                if item[0] not in existing_keys and item[1]():
+                    _RETAINED_FD_OWNERS.append(item)
+
+
+def _drain_retained_unclosed_fds() -> int:
+    """Attempt protected cleanup for any descriptors retained after entry-deferral failure.
+
+    Returns the number of retained owners still remaining (0 when all drained cleanly).
+    """
+    with _RETAINED_FD_OWNERS_LOCK:
+        if not _RETAINED_FD_OWNERS:
+            return 0
+    for _ in range(4):
+        with _RETAINED_FD_OWNERS_LOCK:
+            if not _RETAINED_FD_OWNERS:
+                return 0
+        with contextlib.suppress(BaseException), _defer_sigint_core():
+            _drain_retained_owners_protected()
+    with _RETAINED_FD_OWNERS_LOCK:
+        return len(_RETAINED_FD_OWNERS)
+
+
 def _run_deferred_drain(
+    owner_key: Any,
     has_remaining: Callable[[], bool],
     drain_fn: Callable[[], None],
     exc_box: list[BaseException],
 ) -> BaseException | None:
-    """Run ``drain_fn`` only while SIGINT is deferred; never run an unprotected fallback.
+    """Run ``drain_fn`` only while SIGINT is deferred; retain untouched owners if entry fails.
 
     Untouched descriptors remain owned whenever deferral entry is interrupted before
     ``drain_fn`` starts, and retries always run under ``_defer_sigint()`` or the protected
     ``_defer_sigint_core()`` fallback so an interrupt cannot clear ownership before ``close``.
+    If all protected entry attempts fail, the untouched owner is registered in
+    ``_RETAINED_FD_OWNERS`` so it survives stack unwinding and is drained on the next protected
+    cleanup or at process exit without ever retrying a close that already ran.
     """
     for _ in range(2):
         if not has_remaining():
@@ -2213,6 +2282,8 @@ def _run_deferred_drain(
         try:
             with _defer_sigint():
                 drain_fn()
+                if _RETAINED_FD_OWNERS:
+                    _drain_retained_owners_protected()
         except BaseException as exc:
             if not exc_box:
                 exc_box.append(exc)
@@ -2222,9 +2293,13 @@ def _run_deferred_drain(
         try:
             with _defer_sigint_core():
                 drain_fn()
+                if _RETAINED_FD_OWNERS:
+                    _drain_retained_owners_protected()
         except BaseException as exc:
             if not exc_box:
                 exc_box.append(exc)
+    if has_remaining():
+        _retain_unclosed_owner(owner_key, has_remaining, drain_fn)
     return exc_box[0] if exc_box else None
 
 
@@ -2239,14 +2314,15 @@ def _close_fd_slots(
     Once ``close(fd)`` is invoked, ownership is unconditionally released and ``close(fd)`` is
     never retried based on the numeric descriptor (which another thread may already have reused).
     If entry into ``_defer_sigint()`` is interrupted before closing starts, untouched slots remain
-    owned and are drained before returning the first captured interruption.
+    owned (and are retained across unwinding if all entry attempts fail) before returning the
+    first captured interruption.
     """
     if all(fd < 0 for fd in fds):
         return None
-    close_fn = os.close if closer is None else closer
     exc_box: list[BaseException] = []
 
     def _drain() -> None:
+        close_fn = os.close if closer is None else closer
         for idx in range(len(fds)):
             fd = fds[idx]
             if fd < 0:
@@ -2261,7 +2337,9 @@ def _close_fd_slots(
             finally:
                 fds[idx] = -1
 
-    return _run_deferred_drain(lambda: any(fd >= 0 for fd in fds), _drain, exc_box)
+    return _run_deferred_drain(
+        ("slots", id(fds)), lambda: any(fd >= 0 for fd in fds), _drain, exc_box
+    )
 
 
 def _close_tracked_handles(
@@ -2272,10 +2350,10 @@ def _close_tracked_handles(
     """Close every pidfd in ``handles`` once with SIGINT deferred, never retrying a closed fd."""
     if not handles:
         return
-    close_fn = os.close if closer is None else closer
     exc_box: list[BaseException] = []
 
     def _drain() -> None:
+        close_fn = os.close if closer is None else closer
         while handles:
             _pid, _st, fd = handles[-1]
             try:
@@ -2288,7 +2366,9 @@ def _close_tracked_handles(
             finally:
                 handles.pop()
 
-    first_exc = _run_deferred_drain(lambda: bool(handles), _drain, exc_box)
+    first_exc = _run_deferred_drain(
+        ("handles", id(handles)), lambda: bool(handles), _drain, exc_box
+    )
     if first_exc is not None:
         raise first_exc
 
@@ -2301,15 +2381,20 @@ def _pop_and_close_last_handle(
     """Close and remove the latest pidfd in ``handles`` without leaking or closing a reused fd."""
     if not handles:
         return
-    close_fn = os.close if closer is None else closer
+    target_handle = handles[-1]
     exc_box: list[BaseException] = []
     closed_one = False
 
+    def _has_remaining() -> bool:
+        return not closed_one and target_handle in handles
+
     def _close_last() -> None:
         nonlocal closed_one
-        if closed_one or not handles:
+        if closed_one or target_handle not in handles:
+            closed_one = True
             return
-        _pid, _st, fd = handles[-1]
+        close_fn = os.close if closer is None else closer
+        _pid, _st, fd = target_handle
         try:
             close_fn(fd)
         except OSError:
@@ -2319,9 +2404,14 @@ def _pop_and_close_last_handle(
                 exc_box.append(exc)
         finally:
             closed_one = True
-            handles.pop()
+            if handles and handles[-1] == target_handle:
+                handles.pop()
+            elif target_handle in handles:
+                handles.remove(target_handle)
 
-    first_exc = _run_deferred_drain(lambda: not closed_one and bool(handles), _close_last, exc_box)
+    first_exc = _run_deferred_drain(
+        ("pop_last", id(handles), target_handle), _has_remaining, _close_last, exc_box
+    )
     if first_exc is not None:
         raise first_exc
 
@@ -2535,6 +2625,7 @@ read_cgroup_events_frozen = _read_cgroup_events_frozen
 wait_cgroup_frozen = _wait_cgroup_frozen
 find_dedicated_cgroup_freeze_file = _find_dedicated_cgroup_freeze_file
 defer_sigint = _defer_sigint
+drain_retained_unclosed_fds = _drain_retained_unclosed_fds
 close_fd_slots = _close_fd_slots
 close_tracked_handles = _close_tracked_handles
 pop_and_close_last_handle = _pop_and_close_last_handle
