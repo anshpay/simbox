@@ -3,6 +3,8 @@
 # Contains ZERO proprietary Apple binaries, SDKs, Xcode files, or Simulator runtimes.
 # Users supply their own lawfully obtained Apple tools at runtime on the /data volume.
 
+# Use the target platform throughout. Ubuntu supplies native tini, FUSE and
+# Mesa (including lavapipe) for both linux/amd64 and linux/arm64.
 FROM ubuntu:24.04 AS base
 
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -10,7 +12,9 @@ ENV DEBIAN_FRONTEND=noninteractive \
     PIP_NO_CACHE_DIR=1 \
     PIP_BREAK_SYSTEM_PACKAGES=1
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+ARG TARGETARCH
+RUN test "${TARGETARCH:-$(dpkg --print-architecture)}" = "$(dpkg --print-architecture)" \
+    && apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
         git \

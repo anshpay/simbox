@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import os
 import platform
 import shutil
@@ -16,6 +17,8 @@ from simbox.errors import SubprocessError
 from simbox.native import has_usable_fuse, has_usable_udmabuf
 from simbox.paths import SimboxPaths
 
+_KVM_GET_API_VERSION = 0xAE00
+_KVM_API_VERSION = 12
 _DEV_KVM = Path("/dev/kvm")
 _DEV_DRI = Path("/dev/dri")
 _DEV_NVIDIA0 = Path("/dev/nvidia0")
@@ -103,12 +106,18 @@ def probe_darling_namespaces() -> tuple[bool, str]:
 
 
 def _has_usable_kvm() -> bool:
-    """Return True if ``/dev/kvm`` is a character device readable and writable by this process."""
+    """Check actual access under container device policies without creating a VM."""
     try:
-        st = os.stat(_DEV_KVM)
+        fd = os.open(_DEV_KVM, os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            return (
+                stat.S_ISCHR(os.fstat(fd).st_mode)
+                and fcntl.ioctl(fd, _KVM_GET_API_VERSION) == _KVM_API_VERSION
+            )
+        finally:
+            os.close(fd)
     except OSError:
         return False
-    return stat.S_ISCHR(st.st_mode) and os.access(_DEV_KVM, os.R_OK | os.W_OK)
 
 
 def _read_proc_meminfo_mb() -> tuple[int | None, int | None]:
@@ -194,9 +203,12 @@ def probe_host_capabilities(
     """Probe the current host/container and classify supported simbox deployment modes."""
     platform_hint = detect_platform_hint(env)
     sys_name = platform.system() or "unknown"
-    arch = platform.machine() or "unknown"
+    machine = platform.machine().lower() or "unknown"
+    arch = {"amd64": "x86_64", "arm64": "aarch64"}.get(machine, machine)
+    is_linux = sys_name.lower() == "linux"
+    supports_x86sim = is_linux and arch == "x86_64"
     userns_ok, userns_detail = probe_darling_namespaces()
-    kvm_ok = _has_usable_kvm()
+    kvm_ok = is_linux and _has_usable_kvm()
     fuse_ok = has_usable_fuse()
     udmabuf_ok = has_usable_udmabuf()
     gpu_vendor, gpu_summary = _probe_gpu_hint(udmabuf_available=udmabuf_ok)
@@ -214,32 +226,31 @@ def probe_host_capabilities(
             f"Only {disk_free_gb:.1f} GiB free at {paths.home} "
             f"(>= {_MIN_NATIVE_DISK_GB:.0f} GiB recommended for simulator runtimes)."
         )
-    if not fuse_ok:
+    if not kvm_ok:
+        warnings.append("/dev/kvm unavailable. Local KVM acceleration is disabled.")
+    if not fuse_ok and supports_x86sim:
         warnings.append(
             "/dev/fuse or libfuse.so.2 unavailable; APPIMAGE_EXTRACT_AND_RUN=1 will be used "
             "automatically for x86sim."
         )
 
-    is_linux = sys_name.lower() == "linux"
-    is_x86_64 = arch.lower() in {"x86_64", "amd64"}
-    if is_linux and is_x86_64 and userns_ok and kvm_ok:
+    if supports_x86sim and userns_ok and kvm_ok:
         mode = "full"
         mode_reason = "Namespace and KVM checks passed. Simulator and VM boot are unverified."
-    elif is_linux and is_x86_64 and userns_ok:
+    elif supports_x86sim and userns_ok:
         mode = "native"
         mode_reason = "Namespace check passed. Simulator boot is unverified. KVM is unavailable."
     else:
         mode = "dev-only"
-        if not is_linux:
+        if not supports_x86sim:
             mode_reason = (
-                f"Host OS is {sys_name!r}; x86sim zero-VM simulators require Linux x86_64. "
-                "Running in dev/control-plane mode."
+                f"x86sim requires Linux x86_64. This host runs {sys_name} {arch}. "
+                "The console supports outbound mesh workers with authentication enabled."
             )
-        elif not is_x86_64:
-            mode_reason = (
-                f"Host architecture is {arch!r}; x86sim zero-VM simulators require x86_64. "
-                "Running in dev/control-plane mode."
-            )
+            if arch == "aarch64" and kvm_ok:
+                mode_reason += (
+                    " KVM is accessible for native ARM64 macOS VMs. VM boot is unverified."
+                )
         else:
             mode_reason = (
                 f"Container runtime blocked Darling namespaces ({userns_detail}). "

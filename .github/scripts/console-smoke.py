@@ -13,6 +13,41 @@ from pathlib import Path
 from playwright.sync_api import Page, expect, sync_playwright
 
 
+def check_restricted_console(page: Page, url: str, token: str) -> None:
+    """Check the container itself, which can differ from the browser runner's architecture.
+
+    deploy-smoke.sh reuses this token against a replacement container on the same volume.
+    """
+    health = page.request.get(f"{url}/healthz")
+    assert health.status == 200
+    assert health.json()["ok"] is True
+    assert health.json()["mode"] == "dev-only"
+    assert page.request.get(f"{url}/api/status").status == 401
+    headers = {"Authorization": f"Bearer {token}"}
+    response = page.request.get(f"{url}/api/status", headers=headers)
+    assert response.status == 200
+    state = response.json()
+    assert state["ok"] is True
+    assert state["simulator"] == "unavailable"
+    caps = state["capabilities"]
+    assert caps["arch"] in {"x86_64", "aarch64"}
+    assert caps["mode"] == "dev-only"
+    assert caps["gpu_vendor"] == "cpu"
+    assert caps["kvm_available"] is False
+    assert caps["userns_available"] is False
+    assert caps["fuse_available"] is False
+    if caps["arch"] == "aarch64":
+        assert "x86sim requires Linux x86_64" in caps["mode_reason"]
+    assert state["config"]["auto_bootstrap"] is False
+    assert state["active_job"] is None
+    assert state["last_job"] is None
+    for key in ("engine_installed", "xcode_parts_ready", "runtimes_ready"):
+        assert state["onboarding"][key] is False
+    mesh = page.request.get(f"{url}/api/mesh/nodes", headers=headers)
+    assert mesh.status == 200
+    assert mesh.json()["enabled"] is True
+
+
 def check_deployment_report(page: Page, token: str) -> None:
     page.get_by_text("Review deployment report").click()
     with page.expect_download() as download:
@@ -116,6 +151,7 @@ def main() -> None:
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(executable_path=os.environ.get("CHROMIUM_PATH"))
         page = browser.new_page()
+        check_restricted_console(page, sys.argv[1].rstrip("/"), token)
         page.goto(sys.argv[1])
         expect(page.get_by_text("Cloud deployment is in early testing.")).to_be_visible()
         page.locator("#token-input").fill(token)

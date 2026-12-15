@@ -235,6 +235,80 @@ class TestHostCapabilityProbes:
         assert ok is False
         assert "unprivileged_userns_clone=0" in detail
 
+    @pytest.mark.parametrize(
+        ("machine", "kvm", "namespaces"),
+        [("aarch64", False, False), ("arm64", True, True), ("aarch64", True, False)],
+    )
+    def test_arm64_console_and_mesh_without_local_x86sim(
+        self, tmp_path: Path, machine: str, kvm: bool, namespaces: bool
+    ) -> None:
+        paths = SimboxPaths(home=tmp_path / "console")
+        config = DeployConfig(host="127.0.0.1", port=0, auto_token=True)
+        with (
+            patch("simbox.deploy.probe.platform.system", return_value="Linux"),
+            patch("simbox.deploy.probe.platform.machine", return_value=machine),
+            patch("simbox.deploy.probe._has_usable_kvm", return_value=kvm),
+            patch(
+                "simbox.deploy.probe.probe_darling_namespaces",
+                return_value=(namespaces, "available" if namespaces else "blocked"),
+            ),
+            patch("simbox.deploy.probe.has_usable_fuse", return_value=False),
+            patch("simbox.deploy.probe.has_usable_udmabuf", return_value=False),
+            patch("simbox.deploy.probe._probe_disk_free_gb", return_value=32.0),
+        ):
+            server, token, generated = create_deploy_server(paths, config)
+        with server:
+            assert generated and token
+            assert server.mesh is not None and server.mesh.list_nodes() == []
+            manager = server.manager
+            assert manager.start_auto_bootstrap() is None
+            with patch("simbox.deploy.onboarding.get_x86sim_status") as status:
+                status.return_value.installed = False
+                state = manager.snapshot_state()
+            assert state["ok"] is True and state["simulator"] == "unavailable"
+            assert state["onboarding"]["xcode_parts_ready"] is False
+            assert state["onboarding"]["runtimes_ready"] is False
+            caps = state["capabilities"]
+            assert caps["arch"] == "aarch64" and caps["mode"] == "dev-only"
+            assert caps["gpu_vendor"] == "cpu" and not caps["fuse_available"]
+            assert caps["userns_available"] is namespaces
+            assert caps["kvm_available"] is kvm
+            assert "x86sim requires Linux x86_64" in caps["mode_reason"]
+            assert ("native ARM64 macOS VMs" in caps["mode_reason"]) is kvm
+            assert any("/dev/kvm unavailable" in w for w in caps["warnings"]) is not kvm
+            with pytest.raises(HostCheckError, match="dev-only"):
+                manager.trigger_boot_device()
+
+    def test_amd64_with_kvm_namespaces_and_render_node(self, tmp_path: Path) -> None:
+        dri = tmp_path / "dri"
+        dri.mkdir()
+        (dri / "renderD128").touch()
+        with (
+            patch("simbox.deploy.probe.platform.system", return_value="Linux"),
+            patch("simbox.deploy.probe.platform.machine", return_value="AMD64"),
+            patch("simbox.deploy.probe._has_usable_kvm", return_value=True),
+            patch("simbox.deploy.probe.probe_darling_namespaces", return_value=(True, "ok")),
+            patch("simbox.deploy.probe.has_usable_fuse", return_value=True),
+            patch("simbox.deploy.probe.has_usable_udmabuf", return_value=True),
+            patch("simbox.deploy.probe._DEV_DRI", dri),
+            patch("simbox.deploy.probe._probe_disk_free_gb", return_value=32.0),
+        ):
+            report = probe_host_capabilities(SimboxPaths(home=tmp_path), env={})
+        assert report.arch == "x86_64"
+        assert report.mode == "full"
+        assert report.gpu_vendor == "drm"
+        assert report.warnings == ()
+
+    def test_kvm_requires_access_to_the_kvm_api(self) -> None:
+        from simbox.deploy import probe
+
+        with (
+            patch.object(probe, "_DEV_KVM", Path(os.devnull)),
+            patch("simbox.deploy.probe.fcntl.ioctl", side_effect=[PermissionError(), 12]),
+        ):
+            assert not probe._has_usable_kvm()
+            assert probe._has_usable_kvm()
+
     def test_probe_classifies_full_native_and_dev_only(self, tmp_path: Path) -> None:
         paths = SimboxPaths(home=tmp_path / "data")
         paths.home.mkdir(parents=True)
@@ -1972,6 +2046,17 @@ class TestServeCliAndUiConsistency:
 
 
 class TestDeployTemplatesCleanRoomAndSyntax:
+    def test_docker_targets_use_native_packages_and_opt_in_bootstrap(self) -> None:
+        instructions = "\n".join(
+            line
+            for line in (REPO_ROOT / "Dockerfile").read_text().splitlines()
+            if not line.lstrip().startswith("#")
+        )
+        assert not re.search(r"amd64|x86[_-]64|x64", instructions, re.IGNORECASE)
+        assert "mesa-vulkan-drivers" in instructions
+        assert "FROM cpu AS runtime" in instructions and "FROM cpu AS gpu" in instructions
+        assert "SIMBOX_AUTO_BOOTSTRAP=0" in instructions
+
     def test_all_deploy_templates_parse_and_contain_zero_apple_assets(self) -> None:
         assert (REPO_ROOT / "Dockerfile").is_file()
         assert (REPO_ROOT / ".dockerignore").is_file()
