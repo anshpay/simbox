@@ -720,18 +720,28 @@ def test_round71_blank_path_fallback_unbound_freeze_mismatch_pending_aliases_and
     - Overlapping reconciler committing cold->warm causes newer Stopped reconciler to retry."""
     from simbox.fabric.models import DriverActionResult
 
-    # Outside #4: blank path='' falls back to valid device_path
+    # Outside #4: blank path='' falls back to valid device_path — start cold with different display
+    # name so reconciliation must resolve UUID A from sim.env via device_path to warm and rename.
     paths4 = SimboxPaths(home=tmp_path / "box4")
     folder_a = tmp_path / "device-a64-a"
     folder_a.mkdir()
     (folder_a / "data").mkdir()
     (folder_a / "sim.env").write_text(f"SIMULATOR_UDID={A}\n", encoding="utf-8")
-    _seed(paths4, pending=False)
+    cold_slot4 = WarmPoolSlot(
+        canonical_slot_id(LINUX, "phone"),
+        "phone",
+        LINUX,
+        aliases=("phone", A),
+        state="cold",
+    )
+    sf4 = warm_pool_state_path(paths4)
+    sf4.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(sf4, WarmPoolSnapshot(slots=(cold_slot4,)).to_dict(), mode=0o600)
     drv4 = Mock(spec=["list_devices"])
     drv4.list_devices.return_value = [
         {
             "id": folder_a.name,
-            "name": "phone",
+            "name": "phone-renamed",
             "path": "",
             "device_path": str(folder_a),
             "state": "Running",
@@ -740,9 +750,11 @@ def test_round71_blank_path_fallback_unbound_freeze_mismatch_pending_aliases_and
     ]
     rec4 = reconcile_warm_pool(paths4, drivers={LINUX: drv4})
     assert rec4.slots[0].state == "warm"
+    assert "phone-renamed" in rec4.slots[0].all_aliases()
     assert not rec4.warnings
 
-    # Outside #5: custom 1-arg freeze_device refused before call on UUID-bound cool
+    # Outside #5 & R72 Outside #2: custom 1-arg freeze_device refused before dry-run, reservation,
+    # and dispatch on UUID-bound cool; compatible driver & unpinned dry-run remain predicted.
     paths5 = SimboxPaths(home=tmp_path / "box5")
     _seed(paths5, pending=True)
     freeze_called: list[str] = []
@@ -755,16 +767,49 @@ def test_round71_blank_path_fallback_unbound_freeze_mismatch_pending_aliases_and
             freeze_called.append(device_name)
             return DriverActionResult(ok=True, backend=LINUX, node_id="local", action="freeze")
 
+    res5_dry = cool_pool_device(
+        paths5, device_name="phone", backend=LINUX, driver=_UnboundFreezeDriver(), dry_run=True
+    )
+    assert not res5_dry.ok
+    assert res5_dry.transition == "unsupported"
     res5 = cool_pool_device(
         paths5, device_name="phone", backend=LINUX, driver=_UnboundFreezeDriver()
     )
     assert not res5.ok
     assert res5.transition == "unsupported"
     assert freeze_called == []
+    # Unpinned dry-run remains predicted
+    paths5_unpinned = SimboxPaths(home=tmp_path / "box5-unpinned")
+    unpinned_slot = WarmPoolSlot(
+        canonical_slot_id(LINUX, "plain"), "plain", LINUX, aliases=("plain",), state="warm"
+    )
+    sf5u = warm_pool_state_path(paths5_unpinned)
+    sf5u.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(sf5u, WarmPoolSnapshot(slots=(unpinned_slot,)).to_dict(), mode=0o600)
+
+    class _UnpinnedFreezeDriver:
+        def list_devices(self) -> list[dict[str, object]]:
+            return [{"name": "plain", "id": "plain-legacy", "state": "Running", "home": True}]
+
+        def freeze_device(self, device_name: str) -> DriverActionResult:
+            del device_name
+            return DriverActionResult(ok=True, backend=LINUX, node_id="local", action="freeze")
+
+    assert (
+        cool_pool_device(
+            paths5_unpinned,
+            device_name="plain",
+            backend=LINUX,
+            driver=_UnpinnedFreezeDriver(),
+            dry_run=True,
+        ).transition
+        == "dry_run"
+    )
 
     # Outside #7: identity_mismatch from freeze invalidates warm -> cold & preserves cooling_pending
     paths7 = SimboxPaths(home=tmp_path / "box7")
     _seed(paths7, pending=True)
+    received_expected_uuids: list[str | None] = []
 
     class _MismatchFreezeDriver:
         def list_devices(self) -> list[dict[str, object]]:
@@ -774,6 +819,7 @@ def test_round71_blank_path_fallback_unbound_freeze_mismatch_pending_aliases_and
             self, device_name: str, *, expected_uuid: str | None = None
         ) -> DriverActionResult:
             del device_name
+            received_expected_uuids.append(expected_uuid)
             return DriverActionResult(
                 ok=False,
                 backend=LINUX,
@@ -783,9 +829,16 @@ def test_round71_blank_path_fallback_unbound_freeze_mismatch_pending_aliases_and
                 data={"identity_mismatch": True, "expected_uuid": expected_uuid},
             )
 
+    assert (
+        cool_pool_device(
+            paths7, device_name="phone", backend=LINUX, driver=_MismatchFreezeDriver(), dry_run=True
+        ).transition
+        == "dry_run"
+    )
     res7 = cool_pool_device(
         paths7, device_name="phone", backend=LINUX, driver=_MismatchFreezeDriver()
     )
+    assert received_expected_uuids == [A]
     assert not res7.ok
     assert res7.transition == "identity_mismatch"
     slot7 = get_warm_pool_status(paths7).slots[0]
@@ -795,7 +848,9 @@ def test_round71_blank_path_fallback_unbound_freeze_mismatch_pending_aliases_and
         paths7, device_name="phone", backend=LINUX, owner="bob", auto_warm=False
     ).ok
 
-    # Outside #6: 32 stored UUIDs on pending cooldown slot preserved across failed warm
+    # Outside #6: 32 stored UUIDs on pending cooldown slot preserved DURING in-flight reservation
+    # (verified inside boot_device.side_effect before failure returns), and a 33rd UUID refuses
+    # pre-dispatch with alias_limit_exceeded without calling boot_device.
     paths6 = SimboxPaths(home=tmp_path / "box6")
     uuids_32 = tuple(f"11111111-aaaa-4bbb-8ccc-{i:012x}" for i in range(32))
     slot6 = WarmPoolSlot(
@@ -810,18 +865,68 @@ def test_round71_blank_path_fallback_unbound_freeze_mismatch_pending_aliases_and
     sf6 = warm_pool_state_path(paths6)
     sf6.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_json(sf6, WarmPoolSnapshot(slots=(slot6,)).to_dict(), mode=0o600)
+    inflight_aliases_seen: list[tuple[str, ...]] = []
+
+    def _boot_check_reservation(*_a: object, **_kw: object) -> DriverActionResult:
+        inflight_slot = get_warm_pool_status(paths6).slots[0]
+        assert inflight_slot.pending_op is not None
+        inflight_aliases_seen.append(inflight_slot.aliases)
+        assert set(uuids_32).issubset(set(inflight_slot.aliases))
+        return DriverActionResult(
+            ok=False, backend=LINUX, node_id="local", action="boot-device", detail="failed"
+        )
+
     drv6 = Mock(spec=["list_devices", "boot_device"])
     drv6.list_devices.return_value = []
-    drv6.boot_device.return_value = DriverActionResult(
-        ok=False, backend=LINUX, node_id="local", action="boot-device", detail="failed"
-    )
+    drv6.boot_device.side_effect = _boot_check_reservation
     acq6 = acquire_warm_slot(
         paths6, device_name="phone", backend=LINUX, driver=drv6, owner="bob", auto_warm=True
     )
     assert not acq6.ok
+    assert len(inflight_aliases_seen) == 1
     saved6 = get_warm_pool_status(paths6).slots[0]
     assert set(uuids_32).issubset(set(saved6.aliases))
     assert saved6.cooling_pending is True
+
+    # Two pending-cooldown slots sharing 'phone' whose combined stored UUIDs exceed capacity (32)
+    # refuse pre-dispatch with alias_limit_exceeded without calling boot_device.
+    paths6_over = SimboxPaths(home=tmp_path / "box6-over")
+    uuids_a20 = tuple(f"11111111-aaaa-4bbb-8ccc-{i:012x}" for i in range(20))
+    uuids_b20 = tuple(f"22222222-aaaa-4bbb-8ccc-{i:012x}" for i in range(20))
+    slot6a = WarmPoolSlot(
+        canonical_slot_id(LINUX, "phone-a"),
+        "phone-a",
+        LINUX,
+        aliases=("phone", *uuids_a20),
+        state="cold",
+        cooling_pending=True,
+        identity_unresolved=True,
+    )
+    slot6b = WarmPoolSlot(
+        canonical_slot_id(LINUX, "phone-b"),
+        "phone-b",
+        LINUX,
+        aliases=("phone", *uuids_b20),
+        state="cold",
+        cooling_pending=True,
+        identity_unresolved=True,
+    )
+    sf6o = warm_pool_state_path(paths6_over)
+    sf6o.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(sf6o, WarmPoolSnapshot(slots=(slot6a, slot6b)).to_dict(), mode=0o600)
+    drv6_overflow = Mock(spec=["list_devices", "boot_device"])
+    drv6_overflow.list_devices.return_value = []
+    acq6_over = acquire_warm_slot(
+        paths6_over,
+        device_name="phone",
+        backend=LINUX,
+        driver=drv6_overflow,
+        owner="bob",
+        auto_warm=True,
+    )
+    assert not acq6_over.ok
+    assert acq6_over.transition == "alias_limit_exceeded"
+    drv6_overflow.boot_device.assert_not_called()
 
     # Outside #9: older reconciler commits cold->warm first; newer Stopped reconciler retries
     paths9 = SimboxPaths(home=tmp_path / "box9")
@@ -850,4 +955,52 @@ def test_round71_blank_path_fallback_unbound_freeze_mismatch_pending_aliases_and
     assert get_warm_pool_status(paths9).slots[0].state == "cold"
     assert not acquire_warm_slot(
         paths9, device_name="phone", backend=LINUX, owner="bob", auto_warm=False
+    ).ok
+
+
+def test_round72_abandoned_reservation_reconcile_retries_after_inner_warm_commit(
+    tmp_path: Path,
+) -> None:
+    """CR R72 Outside #3: when an outer reconcile snapshots an abandoned pending_op (dead owner),
+    an overlapping reconcile clears pending_op and commits warm (advancing inventory_generation),
+    and the emulator exits, the outer pass queues a fresh pass and records cold rather than
+    keeping warm."""
+    android = BackendKind.ANDROID
+    paths = SimboxPaths(home=tmp_path / "android-box")
+    abandoned = WarmPoolSlot(
+        canonical_slot_id(android, "pixel"),
+        "pixel",
+        android,
+        aliases=("pixel",),
+        state="cold",
+        pending_op="warming",
+        pending_op_id="op-dead-owner",
+        pending_op_pid=999999999,
+        updated_at="2020-01-01T00:00:00+00:00",
+    )
+    sf = warm_pool_state_path(paths)
+    sf.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(sf, WarmPoolSnapshot(slots=(abandoned,)).to_dict(), mode=0o600)
+
+    inner_drv = Mock(spec=["list_devices"])
+    inner_drv.list_devices.return_value = [
+        {"name": "pixel", "avd": "pixel", "serial": "emulator-5554", "state": "Running"}
+    ]
+    outer_calls = [0]
+
+    def _outer_list() -> list[dict[str, object]]:
+        outer_calls[0] += 1
+        if outer_calls[0] == 1:
+            reconcile_warm_pool(paths, drivers={android: inner_drv})
+        return []
+
+    outer_drv = Mock(spec=["list_devices"])
+    outer_drv.list_devices.side_effect = _outer_list
+    reconcile_warm_pool(paths, drivers={android: outer_drv})
+    assert outer_calls[0] >= 2
+    slot_after = get_warm_pool_status(paths).slots[0]
+    assert slot_after.state == "cold"
+    assert slot_after.pending_op is None
+    assert not acquire_warm_slot(
+        paths, device_name="pixel", backend=android, owner="bob", auto_warm=False
     ).ok

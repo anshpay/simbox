@@ -10143,6 +10143,62 @@ def _resolve_expected_cool_x86sim_uuid(
     )
 
 
+def _check_x86sim_freeze_pin_support(
+    *,
+    clean_backend: BackendKind,
+    selected_op: str,
+    resolved_driver: Any,
+    existing_slot: WarmPoolSlot | None,
+    inventory_confirmed_uuid: str | None,
+    direct_uuid: str | None,
+    target_slot_id: str,
+    target_device_name: str,
+    previous_state: str,
+    clean_dry_run: bool,
+    started: float,
+) -> WarmPoolActionResult | None:
+    """Refuse UUID-bound x86sim freeze before dry-run or reservation if driver lacks pin support."""
+    if selected_op != "freeze" or clean_backend is not BackendKind.LINUX_X86SIM:
+        return None
+    slot_uuids = (
+        frozenset(u for a in existing_slot.all_aliases() if (u := _extract_uuid(a)) is not None)
+        if existing_slot is not None
+        else frozenset()
+    )
+    expected_uuid = _resolve_expected_cool_x86sim_uuid(
+        clean_backend,
+        inventory_confirmed_uuid=inventory_confirmed_uuid,
+        pre_cool_slot_uuids=slot_uuids,
+        direct_uuid=direct_uuid,
+    )
+    if expected_uuid is None or _callable_declares_kwarg(
+        resolved_driver.freeze_device, "expected_uuid"
+    ):
+        return None
+    return WarmPoolActionResult(
+        ok=False,
+        action="cool",
+        slot_id=target_slot_id,
+        device_name=target_device_name,
+        backend=clean_backend,
+        state=previous_state,
+        previous_state=previous_state,
+        transition="unsupported",
+        detail=(
+            f"Refusing UUID-bound x86sim freeze for {target_device_name!r}: driver "
+            "freeze_device does not declare expected_uuid support."
+        ),
+        slot=existing_slot,
+        duration_ms=_duration_ms(started),
+        data={
+            "dry_run": clean_dry_run,
+            "dispatched": False,
+            "selected_op": selected_op,
+            "expected_uuid": expected_uuid,
+        },
+    )
+
+
 def _apply_x86sim_cool_mismatch_invalidation(
     clean_backend: BackendKind,
     *,
@@ -10762,6 +10818,22 @@ def _cool_pool_device_impl(
                         backend=clean_backend,
                         preserve_primary=target_device_name,
                     )
+
+                pin_support_refusal = _check_x86sim_freeze_pin_support(
+                    clean_backend=clean_backend,
+                    selected_op=selected_op,
+                    resolved_driver=resolved_driver,
+                    existing_slot=existing_slot,
+                    inventory_confirmed_uuid=probe.inventory_confirmed_uuid,
+                    direct_uuid=direct_uuid,
+                    target_slot_id=target_slot_id,
+                    target_device_name=target_device_name,
+                    previous_state=previous_state,
+                    clean_dry_run=clean_dry_run,
+                    started=started,
+                )
+                if pin_support_refusal is not None:
+                    return pin_support_refusal
 
                 if clean_dry_run:
                     return WarmPoolActionResult(
@@ -12512,28 +12584,30 @@ def _probe_backends_for_reconcile(
 def _slot_lifecycle_fingerprint(
     slot: WarmPoolSlot,
 ) -> tuple[
-    int,
-    str | None,
-    str | None,
-    str | None,
-    str | None,
-    str | None,
-    bool,
-    bool,
-    str | None,
-    str | None,
+    tuple[
+        int,
+        str | None,
+        str | None,
+        str | None,
+        bool,
+        bool,
+        str | None,
+        str | None,
+    ],
+    tuple[str | None, str | None],
 ]:
     return (
-        slot.lease_generation,
-        slot.lease_id,
-        slot.lease_owner,
-        slot.lease_expires_at,
-        slot.pending_op,
-        slot.pending_op_id,
-        slot.cooling_pending,
-        slot.late_cool_eligible,
-        slot.last_released_lease_id,
-        slot.freeze_record_name,
+        (
+            slot.lease_generation,
+            slot.lease_id,
+            slot.lease_owner,
+            slot.lease_expires_at,
+            slot.cooling_pending,
+            slot.late_cool_eligible,
+            slot.last_released_lease_id,
+            slot.freeze_record_name,
+        ),
+        (slot.pending_op, slot.pending_op_id),
     )
 
 
@@ -12549,11 +12623,14 @@ def _should_retry_or_skip_reconcile_slot(
     expected_semantic, expected_gen, expected_lifecycle = expected
     current_semantic = (slot.revision, slot.updated_at, slot.pending_op_id)
     if current_semantic != expected_semantic:
-        if (
-            slot.inventory_generation != expected_gen
-            and _slot_lifecycle_fingerprint(slot) == expected_lifecycle
-        ):
-            return "retry"
+        if slot.inventory_generation != expected_gen:
+            expected_non_pending, expected_pending = expected_lifecycle
+            current_non_pending, current_pending = _slot_lifecycle_fingerprint(slot)
+            if current_non_pending == expected_non_pending and (
+                current_pending == expected_pending
+                or (expected_pending[0] is not None and current_pending == (None, None))
+            ):
+                return "retry"
         return "skip"
     if slot.inventory_generation != expected_gen or (
         slot.backend is BackendKind.LINUX_X86SIM and x86sim_freeze_changed

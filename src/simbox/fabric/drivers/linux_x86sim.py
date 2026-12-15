@@ -63,6 +63,7 @@ from simbox.native import (
     NativeSimulatorClient,
     X86SimReadiness,
     X86SimRuntime,
+    collect_x86sim_device_path_uuid_claims,
     extract_x86sim_uuid,
     get_x86sim_status,
     has_usable_fuse,
@@ -363,13 +364,11 @@ def _row_claims_uuid(dev: Any, target_uuid: str) -> bool:
     raw_path = dev.get("path") if isinstance(dev, Mapping) else getattr(dev, "path", None)
     if raw_path:
         raw_id = dev.get("id") if isinstance(dev, Mapping) else getattr(dev, "id", None)
-        st_id, uid_id = inspect_x86sim_device_udid_from_path(
+        if target_uuid in collect_x86sim_device_path_uuid_claims(
             raw_path, expected_id=raw_id if isinstance(raw_id, str) else None
-        )
-        if st_id == "ok" and uid_id == target_uuid:
+        ):
             return True
-        st_raw, uid_raw = inspect_x86sim_device_udid_from_path(raw_path)
-        if st_raw == "ok" and uid_raw == target_uuid:
+        if target_uuid in collect_x86sim_device_path_uuid_claims(raw_path):
             return True
     return False
 
@@ -485,6 +484,45 @@ class LinuxX86SimDriver:
         self._turbo_client_override = turbo_client
         self._freeze_lock_local = threading.local()
         self.last_boot_transition: dict[str, Any] | None = None
+        self._boot_transitions_lock = threading.Lock()
+        self._boot_transitions: dict[str, dict[str, Any]] = {}
+
+    def get_boot_transition(self, op_id: str) -> dict[str, Any] | None:
+        """Return a snapshot of the boot transition record for ``op_id``, if retained."""
+        with self._boot_transitions_lock:
+            rec = self._boot_transitions.get(op_id)
+            return dict(rec) if rec is not None else None
+
+    def _store_boot_transition(self, op_id: str, transition: Mapping[str, Any]) -> dict[str, Any]:
+        snapshot = dict(transition)
+        snapshot["op_id"] = op_id
+        with self._boot_transitions_lock:
+            self._boot_transitions[op_id] = snapshot
+            while len(self._boot_transitions) > 64:
+                oldest = next(iter(self._boot_transitions))
+                self._boot_transitions.pop(oldest, None)
+        return dict(snapshot)
+
+    def _finalize_boot_result(
+        self,
+        result: DriverActionResult,
+        *,
+        boot_op_id: str,
+        boot_transition: dict[str, Any],
+    ) -> DriverActionResult:
+        boot_transition["op_id"] = boot_op_id
+        if isinstance(result.data, dict):
+            if result.ok and result.data.get("lifecycle_transition") == "already_running":
+                boot_transition["prior_state"] = "running"
+                boot_transition["did_transition"] = False
+                if isinstance(result.data.get("udid"), str):
+                    boot_transition["udid"] = result.data["udid"]
+            snapshot = self._store_boot_transition(boot_op_id, boot_transition)
+            result.data.setdefault("boot_op_id", boot_op_id)
+            result.data.setdefault("boot_transition", snapshot)
+        else:
+            self._store_boot_transition(boot_op_id, boot_transition)
+        return result
 
     @property
     def backend(self) -> BackendKind:
@@ -1620,6 +1658,12 @@ class LinuxX86SimDriver:
             if getattr(client, "supports_exclusive_uuid_start", False) is True:
                 exclusive = getattr(client, "start_device_by_uuid", None)
                 if callable(exclusive):
+                    if expected_device_path is not None:
+                        if _callable_accepts_explicit_kwarg(exclusive, "device_path"):
+                            return (
+                                lambda: exclusive(expected_uuid, device_path=expected_device_path)
+                            ), True
+                        return None
                     return (lambda: exclusive(expected_uuid)), True
             return None
         if expected_uuid is not None and (
@@ -1627,7 +1671,15 @@ class LinuxX86SimDriver:
         ):
             exclusive = getattr(client, "start_device_by_uuid", None)
             if callable(exclusive):
-                return (lambda: exclusive(expected_uuid)), True
+                if expected_device_path is not None:
+                    if _callable_accepts_explicit_kwarg(exclusive, "device_path"):
+                        return (
+                            lambda: exclusive(expected_uuid, device_path=expected_device_path)
+                        ), True
+                    # Do not discard a folder pin on exclusive UUID start; fall through so
+                    # start_device enforces both expected_uuid and device_path or fails closed.
+                else:
+                    return (lambda: exclusive(expected_uuid)), True
         # Inspect and call the same method. A name-only adapter cannot pin a known target.
         start = client.start_device
         native = isinstance(client, NativeSimulatorClient)
@@ -3156,7 +3208,9 @@ class LinuxX86SimDriver:
         expected_uuid: str | None = None,
         expected_device_path: Path | str | None = None,
     ) -> DriverActionResult:
+        boot_op_id = f"x86sim-boot-{secrets.token_hex(12)}"
         boot_transition: dict[str, Any] = {
+            "op_id": boot_op_id,
             "device": device_name,
             "prior_state": "unknown",
             "did_transition": False,
@@ -3164,21 +3218,27 @@ class LinuxX86SimDriver:
             "cleanup_succeeded": None,
         }
         self.last_boot_transition = boot_transition
-        (
-            clean_name,
-            clean_preset,
-            clean_expected_uuid,
-            has_expected_path,
-            clean_expected_path,
-        ) = self._validate_boot_inputs(
-            device_name,
-            preset=preset,
-            dry_run=dry_run,
-            expected_uuid=expected_uuid,
-            expected_device_path=expected_device_path,
-        )
+        try:
+            (
+                clean_name,
+                clean_preset,
+                clean_expected_uuid,
+                has_expected_path,
+                clean_expected_path,
+            ) = self._validate_boot_inputs(
+                device_name,
+                preset=preset,
+                dry_run=dry_run,
+                expected_uuid=expected_uuid,
+                expected_device_path=expected_device_path,
+            )
+        except BaseException as exc:
+            snapshot = self._store_boot_transition(boot_op_id, boot_transition)
+            with contextlib.suppress(AttributeError, TypeError):
+                exc.boot_op_id = boot_op_id  # type: ignore[attr-defined]
+                exc.boot_transition = snapshot  # type: ignore[attr-defined]
+            raise
         boot_transition["device"] = clean_name
-
         started = time.monotonic()
         if dry_run:
             self.last_boot_transition = None
@@ -3197,6 +3257,38 @@ class LinuxX86SimDriver:
                     "prior_state": "unknown",
                 },
             )
+        self._store_boot_transition(boot_op_id, boot_transition)
+        try:
+            res = self._boot_device_impl(
+                clean_name=clean_name,
+                clean_preset=clean_preset,
+                clean_expected_uuid=clean_expected_uuid,
+                has_expected_path=has_expected_path,
+                clean_expected_path=clean_expected_path,
+                started=started,
+                boot_transition=boot_transition,
+            )
+            return self._finalize_boot_result(
+                res, boot_op_id=boot_op_id, boot_transition=boot_transition
+            )
+        except BaseException as exc:
+            snapshot = self._store_boot_transition(boot_op_id, boot_transition)
+            with contextlib.suppress(AttributeError, TypeError):
+                exc.boot_op_id = boot_op_id  # type: ignore[attr-defined]
+                exc.boot_transition = snapshot  # type: ignore[attr-defined]
+            raise
+
+    def _boot_device_impl(
+        self,
+        *,
+        clean_name: str,
+        clean_preset: str | None,
+        clean_expected_uuid: str | None,
+        has_expected_path: bool,
+        clean_expected_path: Path | None,
+        started: float,
+        boot_transition: dict[str, Any],
+    ) -> DriverActionResult:
 
         prior_state = "unknown"
         created_here = False

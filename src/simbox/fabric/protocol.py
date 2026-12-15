@@ -1641,6 +1641,19 @@ def reconcile_boot_cleanup(
     Returns ``(started_by_us, already_booted, boot_uncertain, ownership_unknown, verified_uuid)``.
     """
     is_failed_or_exc = boot_exc is not None or (boot_res is not None and not boot_res.ok)
+    transition_rec = resolve_boot_transition_record(
+        driver,
+        boot_res=boot_res,
+        boot_exc=boot_exc,
+    )
+    if isinstance(transition_rec, Mapping) and transition_rec.get("_op_id_conflict") is True:
+        return (False, False, True, False, None)
+
+    found_uuids = _collect_boot_uuids_from_records(boot_res=boot_res, transition_rec=transition_rec)
+    if len(found_uuids) > 1:
+        return (False, False, True, False, None)
+    verified_uuid = next(iter(found_uuids)) if len(found_uuids) == 1 else None
+
     if boot_res is not None and isinstance(boot_res.data, Mapping):
         if _is_rollback_unauthorized(boot_res.data):
             return (False, False, False, False, None)
@@ -1657,19 +1670,6 @@ def reconcile_boot_cleanup(
                 and boot_res.data.get("attempted") is True
             ):
                 return (False, False, False, False, None)
-
-    transition_rec = resolve_boot_transition_record(
-        driver,
-        boot_res=boot_res,
-        boot_exc=boot_exc,
-    )
-    if isinstance(transition_rec, Mapping) and transition_rec.get("_op_id_conflict") is True:
-        return (False, False, True, False, None)
-
-    found_uuids = _collect_boot_uuids_from_records(boot_res=boot_res, transition_rec=transition_rec)
-    if len(found_uuids) > 1:
-        return (False, False, True, False, None)
-    verified_uuid = next(iter(found_uuids)) if len(found_uuids) == 1 else None
 
     if isinstance(transition_rec, Mapping):
         if _is_rollback_unauthorized(transition_rec):
@@ -2659,7 +2659,9 @@ def call_driver_boot_device(
     except (TypeError, ValueError):
         sig = None
     params = sig.parameters if sig is not None else {}
-    forwarding = any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values())
+    forwarding = getattr(driver, "backend", None) is BackendKind.LINUX_X86SIM and any(
+        param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+    )
     for key, value in (
         ("expected_uuid", expected_uuid),
         ("expected_device_path", expected_device_path),
@@ -2720,6 +2722,22 @@ def call_driver_stop_device(
             f"Refusing unattended x86sim stop for {target_id!r}: the driver cannot "
             "enforce an identity-exclusive stop. Inspect the device and stop it explicitly."
         )
+    if (
+        getattr(driver, "backend", None) is BackendKind.MAC_NATIVE
+        and by_uuid is not None
+        and "by_uuid" not in kwargs
+    ):
+        target_is_uuid = isinstance(target_id, str) and is_uuid_identifier(target_id.strip())
+        if by_uuid is True and not target_is_uuid:
+            raise FabricError(
+                f"Refusing UUID-only macOS stop for non-UUID target {target_id!r}: "
+                "MacNativeDriver cannot enforce by_uuid=True on a display name."
+            )
+        if by_uuid is False and target_is_uuid:
+            raise FabricError(
+                f"Refusing display-name macOS stop for UUID-shaped target {target_id!r}: "
+                "MacNativeDriver resolves UUID-shaped identifiers by UDID rather than display name."
+            )
     res: DriverActionResult = stop_fn(target_id, **kwargs)
     return res
 

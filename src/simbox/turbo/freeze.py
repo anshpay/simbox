@@ -15,7 +15,7 @@ import shlex
 import stat
 import threading
 import time
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -1400,12 +1400,35 @@ def _read_proc_environ(pid: int, *, proc_root: Path | None = None) -> dict[str, 
                 os.close(fd)
 
 
+def _snapshot_proc_starttimes(
+    *, proc_root: Path | None = None, uid: int | None = None
+) -> dict[int, int]:
+    """Capture a point-in-time ``{pid: starttime}`` map for processes owned by ``uid``."""
+    root = proc_root if proc_root is not None else _PROC_ROOT
+    my_uid = os.geteuid() if uid is None else uid
+    excluded = {1, os.getpid(), os.getppid()}
+    out: dict[int, int] = {}
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return out
+    for entry in entries:
+        pid = _parse_bounded_ascii_int(entry.name, min_val=2, max_val=_MAX_LINUX_PID)
+        if pid is None or pid in excluded:
+            continue
+        info = _read_proc_uid_and_starttime(pid, proc_root=root)
+        if info is not None and info[0] == my_uid:
+            out[pid] = info[1]
+    return out
+
+
 def _pid_uuid_binding(
     pid: int,
     args: Sequence[str],
     *,
     expected_uuid: str,
-    ps_uuid_bound_pids: Collection[int] = (),
+    starttime: int | None = None,
+    ps_uuid_bound_pids: Mapping[int, int] | None = None,
     proc_root: Path | None = None,
 ) -> Literal["match", "mismatch", "unknown"]:
     """Verify whether ``pid`` carries positive UUID-bound evidence tying it to ``expected_uuid``."""
@@ -1423,7 +1446,7 @@ def _pid_uuid_binding(
             return "mismatch"
         return "match"
 
-    if pid in ps_uuid_bound_pids:
+    if ps_uuid_bound_pids and starttime is not None and ps_uuid_bound_pids.get(pid) == starttime:
         return "match"
     return "unknown"
 
@@ -1434,7 +1457,7 @@ def _discover_device_pids(
     ps_pids: Sequence[int] = (),
     proc_root: Path | None = None,
     expected_uuid: str | None = None,
-    ps_uuid_bound_pids: Collection[int] = (),
+    ps_uuid_bound_pids: Mapping[int, int] | None = None,
 ) -> list[tuple[int, int]]:
     """Return validated (pid, starttime) tuples owned by the current UID for device_name."""
     root = proc_root if proc_root is not None else _PROC_ROOT
@@ -1450,22 +1473,23 @@ def _discover_device_pids(
         except OSError:
             return ""
 
-    def _accept_uuid_binding(p: int, cmd_args: Sequence[str]) -> bool:
+    def _accept_uuid_binding(p: int, cmd_args: Sequence[str], starttime: int) -> bool:
         if expected_uuid is None:
             return True
         status = _pid_uuid_binding(
             p,
             cmd_args,
             expected_uuid=expected_uuid,
+            starttime=starttime,
             ps_uuid_bound_pids=ps_uuid_bound_pids,
             proc_root=root,
         )
-        if status == "mismatch":
+        if status != "match":
             raise _FreezeIdentityMismatchError(
-                f"Refusing UUID-bound freeze for {device_name!r}: PID {p} belongs to a "
-                f"different simulator UUID than {expected_uuid!r}."
+                f"Refusing UUID-bound freeze for {device_name!r}: PID {p} "
+                f"cannot be verified for UUID {expected_uuid!r} (status={status})."
             )
-        return status == "match"
+        return True
 
     # 1. Validate explicit PIDs reported by `x86sim --phone <name> ps --json`
     for pid in ps_pids:
@@ -1482,7 +1506,7 @@ def _discover_device_pids(
         args = _read_proc_cmdline_args(pid, proc_root=root)
         if _pid_belongs_to_x86sim_device(
             args, device_name, exe_target=_read_exe(pid), from_device_ps=True
-        ) and _accept_uuid_binding(pid, args):
+        ) and _accept_uuid_binding(pid, args, info[1]):
             found[pid] = info[1]
 
     # 2. Scan proc_root for x86sim/darling/simhost executables strictly matching device-a64-<name>.
@@ -1500,7 +1524,11 @@ def _discover_device_pids(
         ):
             continue
         info = _read_proc_uid_and_starttime(scanned_pid, proc_root=root)
-        if info is not None and info[0] == my_uid and _accept_uuid_binding(scanned_pid, args):
+        if (
+            info is not None
+            and info[0] == my_uid
+            and _accept_uuid_binding(scanned_pid, args, info[1])
+        ):
             found[scanned_pid] = info[1]
 
     return sorted(found.items())
@@ -1961,6 +1989,7 @@ read_proc_uid_and_starttime = _read_proc_uid_and_starttime
 read_proc_cmdline_args = _read_proc_cmdline_args
 read_proc_cgroup_v2_relpath = _read_proc_cgroup_v2_relpath
 pid_uuid_binding = _pid_uuid_binding
+snapshot_proc_starttimes = _snapshot_proc_starttimes
 discover_device_pids = _discover_device_pids
 open_dedicated_cgroup_handles = _open_dedicated_cgroup_handles
 open_dedicated_cgroup_freeze_fd = _open_dedicated_cgroup_freeze_fd

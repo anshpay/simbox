@@ -827,25 +827,26 @@ def _validate_bool_param(value: object, name: str) -> bool:
 
 
 def validate_mesh_device_path(raw: object, field_name: str = "expected_device_path") -> str:
-    """Validate an absolute worker-side device path without expanding sender ``~`` or symlinks."""
+    """Validate an absolute worker-side device path without trimming or sender ``~`` expansion."""
     if isinstance(raw, Path):
         text = str(raw)
     elif isinstance(raw, str):
         text = raw
     else:
         raise FabricError(f"{field_name} must be a path string, got {type(raw).__name__}")
-    cleaned = text.strip()
-    if not cleaned:
+    if not text:
         raise FabricError(f"{field_name} must not be empty")
-    if len(cleaned) > 4096:
+    if len(text) > 4096:
         raise FabricError(f"{field_name} exceeds maximum length of 4096 characters")
-    if "\x00" in cleaned or has_control_chars(cleaned) or has_surrogates(cleaned):
+    if "\x00" in text or has_control_chars(text) or has_surrogates(text):
         raise FabricError(f"{field_name} contains invalid control, NUL, or surrogate characters")
-    if cleaned.startswith("~") or not cleaned.startswith("/"):
+    if text != text.strip():
+        raise FabricError(f"{field_name} must not contain leading or trailing whitespace: {text!r}")
+    if text.startswith("~") or not text.startswith("/"):
         raise FabricError(
-            f"{field_name} must be an absolute worker path without '~' expansion: {cleaned!r}"
+            f"{field_name} must be an absolute worker path without '~' expansion: {text!r}"
         )
-    posix = PurePosixPath(cleaned)
+    posix = PurePosixPath(text)
     if ".." in posix.parts:
         raise FabricError(f"{field_name} must not contain '..' path traversal segments")
     return str(posix)

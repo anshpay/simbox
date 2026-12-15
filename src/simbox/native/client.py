@@ -81,6 +81,7 @@ from simbox.native.models import (
     build_x86sim_env,
     classify_gpu_vendor,
     coerce_finite_float,
+    collect_x86sim_device_path_uuid_claims,
     extract_x86sim_uuid,
     inspect_x86sim_device_identity,
     inspect_x86sim_device_udid_from_path,
@@ -786,13 +787,11 @@ class NativeSimulatorClient:
                     raw_path = getattr(dev_obj, "path", None)
                     if raw_path:
                         raw_id = getattr(dev_obj, "id", None)
-                        st_id, uid_id = inspect_x86sim_device_udid_from_path(
+                        if target_uuid in collect_x86sim_device_path_uuid_claims(
                             raw_path, expected_id=raw_id if isinstance(raw_id, str) else None
-                        )
-                        if st_id == "ok" and uid_id == target_uuid:
+                        ):
                             return True
-                        st_raw, uid_raw = inspect_x86sim_device_udid_from_path(raw_path)
-                        if st_raw == "ok" and uid_raw == target_uuid:
+                        if target_uuid in collect_x86sim_device_path_uuid_claims(raw_path):
                             return True
                     return resolve_x86sim_device_uuid(dev_obj) == target_uuid
 

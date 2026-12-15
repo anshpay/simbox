@@ -332,19 +332,12 @@ def validate_x86sim_device_path(
     return candidate
 
 
-def inspect_x86sim_device_udid_from_path(
+def _read_x86sim_sim_env_bytes(
     raw_path: object,
     *,
     expected_id: str | None = None,
-) -> tuple[Literal["ok", "absent", "invalid"], str | None]:
-    """Inspect ``<device_path>/sim.env`` via anchored ``dir_fd`` with fail-closed status.
-
-    Returns:
-    - ``("ok", uuid)`` when the folder validates and ``sim.env`` defines one valid UUID.
-    - ``("absent", None)`` when no path/folder exists or ``sim.env`` is genuinely absent.
-    - ``("invalid", None)`` when path/ID/marker validation fails or ``sim.env`` exists but is
-      unreadable, non-regular, empty, malformed, oversized, or declares conflicting UUIDs.
-    """
+) -> tuple[Literal["ok", "absent", "invalid"], bytes | None]:
+    """Read bounded ``<device_path>/sim.env`` bytes via anchored ``dir_fd``."""
     dir_status, _candidate, dir_fd = _open_x86sim_device_dir_fd_with_status(
         raw_path, expected_id=expected_id
     )
@@ -387,9 +380,14 @@ def inspect_x86sim_device_udid_from_path(
         if fd is not None:
             os.close(fd)
         os.close(dir_fd)
+    return "ok", b"".join(chunks)
 
-    text = b"".join(chunks).decode("utf-8", errors="replace")
+
+def _parse_sim_env_uuid_lines(raw_bytes: bytes) -> tuple[frozenset[str], bool]:
+    """Return ``(canonical_uuids, saw_malformed_declaration)`` from ``sim.env`` bytes."""
+    text = raw_bytes.decode("utf-8", errors="replace")
     found_uuids: set[str] = set()
+    saw_malformed = False
     for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
@@ -404,9 +402,48 @@ def inspect_x86sim_device_udid_from_path(
             cleaned_val = cleaned_val[1:-1].strip()
         uid = extract_x86sim_uuid(cleaned_val)
         if uid is None:
-            return "invalid", None
-        found_uuids.add(uid)
-    if len(found_uuids) != 1:
+            saw_malformed = True
+        else:
+            found_uuids.add(uid)
+    return frozenset(found_uuids), saw_malformed
+
+
+def collect_x86sim_device_path_uuid_claims(
+    raw_path: object,
+    *,
+    expected_id: str | None = None,
+) -> frozenset[str]:
+    """Collect every canonical UUID declared in ``<device_path>/sim.env`` for duplicate detection.
+
+    Unlike ``inspect_x86sim_device_udid_from_path`` (which rejects conflicting declarations for
+    positive identity resolution), this helper retains every valid canonical UUID claim even when
+    ``sim.env`` contains multiple conflicting declarations.
+    """
+    status, raw_bytes = _read_x86sim_sim_env_bytes(raw_path, expected_id=expected_id)
+    if status != "ok" or raw_bytes is None:
+        return frozenset()
+    claims, _saw_malformed = _parse_sim_env_uuid_lines(raw_bytes)
+    return claims
+
+
+def inspect_x86sim_device_udid_from_path(
+    raw_path: object,
+    *,
+    expected_id: str | None = None,
+) -> tuple[Literal["ok", "absent", "invalid"], str | None]:
+    """Inspect ``<device_path>/sim.env`` via anchored ``dir_fd`` with fail-closed status.
+
+    Returns:
+    - ``("ok", uuid)`` when the folder validates and ``sim.env`` defines one valid UUID.
+    - ``("absent", None)`` when no path/folder exists or ``sim.env`` is genuinely absent.
+    - ``("invalid", None)`` when path/ID/marker validation fails or ``sim.env`` exists but is
+      unreadable, non-regular, empty, malformed, oversized, or declares conflicting UUIDs.
+    """
+    status, raw_bytes = _read_x86sim_sim_env_bytes(raw_path, expected_id=expected_id)
+    if status != "ok" or raw_bytes is None:
+        return status, None
+    found_uuids, saw_malformed = _parse_sim_env_uuid_lines(raw_bytes)
+    if saw_malformed or len(found_uuids) != 1:
         return "invalid", None
     return "ok", next(iter(found_uuids))
 

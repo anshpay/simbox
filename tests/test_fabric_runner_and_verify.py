@@ -1751,7 +1751,7 @@ def test_round70_verify_op_scoped_transition_ledger_and_conflict_vetoes(
                 "current_udid_control",
             }:
                 return None
-            uid = udid_b if case == "foreign" or (case == "rotate" and len(reads) > 1) else udid_a
+            uid = udid_b if case == "rotate" and len(reads) > 1 else udid_a
             return {
                 "op_id": "other-op" if case == "foreign" else op_id,
                 "udid": uid,
@@ -1779,7 +1779,7 @@ def test_round70_verify_op_scoped_transition_ledger_and_conflict_vetoes(
     if case in {"foreign", "embedded_foreign", "current_udid_control"}:
         data["udid"] = udid_a
     if case == "embedded_foreign":
-        data["boot_transition"] = {"op_id": "other-op", "udid": udid_b, "did_transition": True}
+        data["boot_transition"] = {"op_id": "other-op", "udid": udid_a, "did_transition": True}
     if case == "cleanup_succeeded":
         data["cleanup_succeeded"] = True
     if case == "uuid_conflict":
@@ -1838,6 +1838,8 @@ def test_round71_boot_pin_never_dropped_and_mac_native_honors_expected_uuid(
     no_pin = _NoPinMacDriver()
     with pytest.raises(FabricError, match="cannot enforce 'expected_uuid'"):
         call_driver_boot_device(no_pin, "phone", expected_uuid=udid_a)
+    with pytest.raises(FabricError, match="cannot enforce 'expected_device_path'"):
+        call_driver_boot_device(no_pin, "phone", expected_device_path="/tmp/device-a64-phone")
     assert no_pin.calls == []
     assert call_driver_boot_device(no_pin, "phone").ok is True
     assert no_pin.calls == ["phone"]
@@ -1874,3 +1876,54 @@ def test_round71_boot_pin_never_dropped_and_mac_native_honors_expected_uuid(
             expected_uuid="33333333-AAAA-4BBB-8CCC-333333333333",
         )
     assert not any("create" in cmd for cmd in simctl_cmds)
+
+
+def test_round72_non_x86sim_kwargs_boot_refused_and_mac_stop_selector_guards() -> None:
+    """CR R72 PRRT_kwDOWLcHvc7EIoGD & PRRT_kwDOWLcHvc7EIoF0:
+    - call_driver_boot_device only forwards pins through **kwargs for LINUX_X86SIM drivers;
+      other backends must declare expected_uuid / expected_device_path explicitly.
+    - call_driver_stop_device rejects MAC_NATIVE stops with by_uuid=True on a non-UUID name
+      or by_uuid=False on a UUID-shaped name while keeping valid UUID and unqualified stops."""
+    from simbox.fabric.protocol import call_driver_boot_device, call_driver_stop_device
+
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+
+    class _KwargsMacDriver:
+        backend = BackendKind.MAC_NATIVE
+
+        def __init__(self) -> None:
+            self.boot_calls: list[tuple[str, dict[str, Any]]] = []
+            self.stop_calls: list[str] = []
+
+        def boot_device(self, device_name: str, **kwargs: Any) -> DriverActionResult:
+            self.boot_calls.append((device_name, dict(kwargs)))
+            return DriverActionResult(
+                ok=True, backend=self.backend, node_id="mac", action="boot-device"
+            )
+
+        def stop_device(self, device_name: str, *, dry_run: bool = False) -> DriverActionResult:
+            del dry_run
+            self.stop_calls.append(device_name)
+            return DriverActionResult(
+                ok=True, backend=self.backend, node_id="mac", action="stop-device"
+            )
+
+    mac = _KwargsMacDriver()
+    with pytest.raises(FabricError, match="cannot enforce 'expected_uuid'"):
+        call_driver_boot_device(mac, "phone", expected_uuid=udid_a)
+    with pytest.raises(FabricError, match="cannot enforce 'expected_device_path'"):
+        call_driver_boot_device(mac, "phone", expected_device_path="/tmp/device-a64-phone")
+    assert mac.boot_calls == []
+    assert call_driver_boot_device(mac, "phone").ok is True
+    assert len(mac.boot_calls) == 1
+
+    # Mac stop selector guards
+    with pytest.raises(FabricError, match="by_uuid=True"):
+        call_driver_stop_device(mac, "phone", by_uuid=True)
+    with pytest.raises(FabricError, match="UUID-shaped"):
+        call_driver_stop_device(mac, udid_a, by_uuid=False)
+    assert mac.stop_calls == []
+    assert call_driver_stop_device(mac, udid_a, by_uuid=True).ok is True
+    assert call_driver_stop_device(mac, "phone", by_uuid=False).ok is True
+    assert call_driver_stop_device(mac, "phone").ok is True
+    assert mac.stop_calls == [udid_a, "phone", "phone"]

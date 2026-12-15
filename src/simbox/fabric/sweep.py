@@ -2568,6 +2568,9 @@ def run_visual_sweep(
             step=StepKind.SWEEP,
             platform=cell.platform,
             runtime=cell.runtime,
+            source_preset=(
+                cell.preset if cell.preferred_backend is BackendKind.MAC_TART_VM else None
+            ),
             preferred_backends=preferred,
             required_backends=(
                 (cell.preferred_backend,)

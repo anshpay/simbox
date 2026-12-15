@@ -3915,6 +3915,13 @@ def test_round70_freeze_device_expected_uuid_enforces_target_before_signal(
     folder_b.mkdir()
     (folder_b / "data").mkdir()
     (folder_b / "sim.env").write_text(f"SIMULATOR_UDID={udid_b}\n", encoding="utf-8")
+    fake_proc = tmp_path / "proc"
+    uid = os.geteuid()
+    pid_dir = fake_proc / "4242"
+    pid_dir.mkdir(parents=True)
+    (pid_dir / "status").write_text(f"Name:\tx86sim\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
+    (pid_dir / "stat").write_text("4242 (x86sim) S " + " ".join(["0"] * 18) + " 777 0 0\n")
+    (pid_dir / "cmdline").write_bytes(b"x86sim\x00--phone\x00phone\x00")
     monkeypatch.setattr(turbo_pool, "_discover_device_pids", lambda _name, **_kw: [(4242, 777)])
     monkeypatch.setattr(
         turbo_pool,
@@ -3952,12 +3959,16 @@ def test_round70_freeze_device_expected_uuid_enforces_target_before_signal(
     )
     monkeypatch.setattr(client, "ps", lambda *_a, **_kw: ps_payload)
     if mode == "match":
-        rec = client.freeze_device("phone", expected_uuid=udid_a, exclusive_cgroup=False)
+        rec = client.freeze_device(
+            "phone", proc_root=fake_proc, expected_uuid=udid_a, exclusive_cgroup=False
+        )
         assert rec.device_uuid == udid_a
         assert len(signals) == 1
     else:
         with pytest.raises(IphoneBridgeError):
-            client.freeze_device("phone", expected_uuid=udid_a, exclusive_cgroup=False)
+            client.freeze_device(
+                "phone", proc_root=fake_proc, expected_uuid=udid_a, exclusive_cgroup=False
+            )
         assert signals == []
         assert not (paths.native_freeze_dir / "phone.json").exists()
 
@@ -4087,3 +4098,343 @@ def test_round71_expected_uuid_freeze_binds_selected_pids_via_proc_environ(
             )
         assert signals == []
         assert not (paths.native_freeze_dir / "phone.json").exists()
+
+
+@pytest.mark.parametrize("reused", [True, False])
+def test_round72_ps_report_reused_pid_refused_while_unchanged_pid_stopped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reused: bool
+) -> None:
+    """CR R72 PRRT_kwDOWLcHvc7EIoGt: a ps report PID binding only matches the process generation
+    observed before ps ran; if the PID is reused with a newer starttime, the replacement is not
+    signaled, whereas an unchanged PID is stopped."""
+    import signal as _signal
+
+    from simbox.turbo import pool as turbo_pool
+    from simbox.turbo.freeze import FreezeIdentityMismatchError
+
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    paths = SimboxPaths(home=tmp_path / "home")
+    folder_a = tmp_path / "device-a64-phone"
+    folder_a.mkdir()
+    (folder_a / "data").mkdir()
+    (folder_a / "sim.env").write_text(f"SIMULATOR_UDID={udid_a}\n", encoding="utf-8")
+
+    fake_proc = tmp_path / "proc"
+    uid = os.geteuid()
+    pid_dir = fake_proc / "4242"
+    pid_dir.mkdir(parents=True)
+    (pid_dir / "status").write_text(f"Name:\tx86sim\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
+    (pid_dir / "stat").write_text("4242 (x86sim) S " + " ".join(["0"] * 18) + " 100 0 0\n")
+    (pid_dir / "cmdline").write_bytes(b"/usr/bin/x86sim\x00/data/device-a64-phone/sim\x00")
+    (pid_dir / "exe").symlink_to("/usr/bin/x86sim")
+
+    signals: list[int] = []
+    monkeypatch.setattr(
+        turbo_pool,
+        "_open_verified_pidfd",
+        lambda _pid, _uid, _st, **_kw: os.open(os.devnull, os.O_RDONLY),
+    )
+    monkeypatch.setattr(
+        _signal,
+        "pidfd_send_signal",
+        lambda _fd, sig, *_a: signals.append(int(sig)),
+        raising=False,
+    )
+    client = NativeTurboClient(
+        paths=paths,
+        list_devices_fn=lambda: [
+            {"name": "phone", "id": folder_a.name, "path": str(folder_a), "state": "Running"}
+        ],
+    )
+
+    def _ps(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        if reused:
+            # PID 4242 exits and is reused by a newer process with starttime=200 and no UUID.
+            (pid_dir / "stat").write_text("4242 (x86sim) S " + " ".join(["0"] * 18) + " 200 0 0\n")
+        return {"udid": udid_a, "processes": [{"linux_pid": 4242, "name": "SpringBoard"}]}
+
+    monkeypatch.setattr(client, "ps", _ps)
+    if reused:
+        with pytest.raises(FreezeIdentityMismatchError):
+            client.freeze_device(
+                "phone", proc_root=fake_proc, expected_uuid=udid_a, exclusive_cgroup=False
+            )
+        assert signals == []
+        assert not (paths.native_freeze_dir / "phone.json").exists()
+    else:
+        rec = client.freeze_device(
+            "phone", proc_root=fake_proc, expected_uuid=udid_a, exclusive_cgroup=False
+        )
+        assert rec.device_uuid == udid_a
+        assert signals == [int(_signal.SIGSTOP)]
+
+
+@pytest.mark.parametrize("second_bound", [False, True])
+def test_round72_partial_unknown_uuid_process_refuses_pinned_freeze(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, second_bound: bool
+) -> None:
+    """CR R72 PRRT_kwDOWLcHvc7EIoG1: with expected_uuid=A, if two genuine device processes exist
+    and one has unknown UUID ownership, refuse the pinned freeze before any signal rather than
+    silently skipping it and reporting a partial freeze as success."""
+    import signal as _signal
+
+    from simbox.turbo import pool as turbo_pool
+    from simbox.turbo.freeze import FreezeIdentityMismatchError
+
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    paths = SimboxPaths(home=tmp_path / "home")
+    folder_a = tmp_path / "device-a64-phone"
+    folder_a.mkdir()
+    (folder_a / "data").mkdir()
+    (folder_a / "sim.env").write_text(f"SIMULATOR_UDID={udid_a}\n", encoding="utf-8")
+
+    fake_proc = tmp_path / "proc"
+    uid = os.geteuid()
+    for pid, st, write_env in ((4242, 100, True), (4243, 101, second_bound)):
+        pdir = fake_proc / str(pid)
+        pdir.mkdir(parents=True)
+        (pdir / "status").write_text(f"Name:\tx86sim\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
+        (pdir / "stat").write_text(f"{pid} (x86sim) S " + " ".join(["0"] * 18) + f" {st} 0 0\n")
+        (pdir / "cmdline").write_bytes(b"/usr/bin/x86sim\x00/data/device-a64-phone/sim\x00")
+        (pdir / "exe").symlink_to("/usr/bin/x86sim")
+        if write_env:
+            (pdir / "environ").write_bytes(f"SIMULATOR_UDID={udid_a}\x00".encode())
+
+    signals: list[int] = []
+    monkeypatch.setattr(
+        turbo_pool,
+        "_open_verified_pidfd",
+        lambda _pid, _uid, _st, **_kw: os.open(os.devnull, os.O_RDONLY),
+    )
+    monkeypatch.setattr(
+        _signal,
+        "pidfd_send_signal",
+        lambda _fd, sig, *_a: signals.append(int(sig)),
+        raising=False,
+    )
+    client = NativeTurboClient(
+        paths=paths,
+        list_devices_fn=lambda: [
+            {"name": "phone", "id": folder_a.name, "path": str(folder_a), "state": "Running"}
+        ],
+    )
+    monkeypatch.setattr(client, "ps", lambda *_a, **_kw: {})
+    if second_bound:
+        rec = client.freeze_device(
+            "phone", proc_root=fake_proc, expected_uuid=udid_a, exclusive_cgroup=False
+        )
+        assert rec.device_uuid == udid_a
+        assert len(signals) == 2
+    else:
+        with pytest.raises(FreezeIdentityMismatchError):
+            client.freeze_device(
+                "phone", proc_root=fake_proc, expected_uuid=udid_a, exclusive_cgroup=False
+            )
+        assert signals == []
+        assert not (paths.native_freeze_dir / "phone.json").exists()
+
+
+@pytest.mark.parametrize("post_case", ["missing_rollback_ok", "missing_rollback_fails", "unpinned"])
+def test_round72_pinned_freeze_missing_post_inventory_rolls_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, post_case: str
+) -> None:
+    """CR R72 PRRT_kwDOWLcHvc7EIoG9: pinned freeze fails inside rollback scope when post-freeze
+    inventory is missing, retaining the provisional record if rollback cannot finish, while
+    unpinned freeze preserves best-effort enrichment."""
+    import errno as _errno
+    import signal as _signal
+
+    from simbox.turbo import pool as turbo_pool
+    from simbox.turbo.freeze import FreezeIdentityMismatchError
+
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    paths = SimboxPaths(home=tmp_path / "home")
+    fake_proc = tmp_path / "proc"
+    uid = os.geteuid()
+    pdir = fake_proc / "4242"
+    pdir.mkdir(parents=True)
+    (pdir / "status").write_text(f"Name:\tx86sim\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
+    (pdir / "stat").write_text("4242 (x86sim) S " + " ".join(["0"] * 18) + " 100 0 0\n")
+    (pdir / "cmdline").write_bytes(b"/usr/bin/x86sim\x00/data/device-a64-phone/sim\x00")
+    (pdir / "exe").symlink_to("/usr/bin/x86sim")
+    (pdir / "environ").write_bytes(f"SIMULATOR_UDID={udid_a}\x00".encode())
+
+    signals: list[int] = []
+
+    def _send_sig(_fd: int, sig: int, *_a: Any) -> None:
+        signals.append(int(sig))
+        if post_case == "missing_rollback_fails" and sig == _signal.SIGCONT:
+            raise PermissionError(_errno.EPERM, "rollback cont denied")
+
+    monkeypatch.setattr(
+        turbo_pool,
+        "_open_verified_pidfd",
+        lambda _pid, _uid, _st, **_kw: os.open(os.devnull, os.O_RDONLY),
+    )
+    monkeypatch.setattr(_signal, "pidfd_send_signal", _send_sig, raising=False)
+    list_calls = [0]
+
+    def _list() -> list[dict[str, Any]]:
+        list_calls[0] += 1
+        if list_calls[0] >= 2 and signals:
+            return []
+        return [{"name": "phone", "id": udid_a, "state": "Running"}]
+
+    client = NativeTurboClient(paths=paths, list_devices_fn=_list)
+    monkeypatch.setattr(client, "ps", lambda *_a, **_kw: {})
+    state_file = paths.native_freeze_dir / "phone.json"
+
+    if post_case == "unpinned":
+        rec = client.freeze_device("phone", proc_root=fake_proc, exclusive_cgroup=False)
+        assert rec.device_uuid is None
+        assert state_file.exists()
+        assert signals == [int(_signal.SIGSTOP)]
+    elif post_case == "missing_rollback_ok":
+        with pytest.raises(FreezeIdentityMismatchError):
+            client.freeze_device(
+                "phone", proc_root=fake_proc, expected_uuid=udid_a, exclusive_cgroup=False
+            )
+        assert signals == [int(_signal.SIGSTOP), int(_signal.SIGCONT)]
+        assert not state_file.exists()
+    else:
+        with pytest.raises(FreezeIdentityMismatchError):
+            client.freeze_device(
+                "phone", proc_root=fake_proc, expected_uuid=udid_a, exclusive_cgroup=False
+            )
+        assert signals == [int(_signal.SIGSTOP), int(_signal.SIGCONT)]
+        assert state_file.exists()
+        saved = json.loads(state_file.read_text(encoding="utf-8"))
+        assert saved.get("device_uuid") is None
+
+
+def test_round72_rollback_fingerprints_saved_bytes_and_thaw_waits_for_cgroup_refreeze(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR R72 PRRT_kwDOWLcHvc7EIoHB & PRRT_kwDOWLcHvc7EIoHF:
+    - _rollback_freeze fingerprints the actual on-disk bytes rather than an updated in-memory
+      record, so a reformatted copy of the provisional record still matches the thaw intent;
+      corrupt on-disk bytes fail closed without unfreezing.
+    - thaw_device cgroup re-freeze rollback requires bounded cgroup.events confirmation before
+      retiring the thaw intent."""
+    from dataclasses import replace
+
+    from simbox.turbo import pool as turbo_pool
+    from simbox.turbo.freeze import (
+        FrozenDeviceRecord,
+        freeze_record_fingerprint,
+        thaw_intent_paths,
+    )
+
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    paths = SimboxPaths(home=tmp_path / "home")
+    paths.native_freeze_dir.mkdir(parents=True, exist_ok=True)
+    state_file = paths.native_freeze_dir / "phone.json"
+
+    provisional = FrozenDeviceRecord(
+        device="phone",
+        method="sigstop",
+        frozen_at="2026-01-01T00:00:00+00:00",
+        cgroup_freeze_file=None,
+        pids=((4242, 100),),
+        device_uuid=None,
+    )
+    enriched = replace(provisional, device_uuid=udid_a)
+    state_file.write_text(json.dumps(provisional.to_dict()), encoding="utf-8")
+
+    # 1. Provisional bytes on disk + enriched in-memory record: intent must carry provisional fp.
+    recorded_intents: list[dict[str, Any]] = []
+    real_write_intent = turbo_pool._write_thaw_intent
+
+    def _spy_write_intent(*args: Any, **kwargs: Any) -> Path:
+        intent_path = real_write_intent(*args, **kwargs)
+        parsed = json.loads(intent_path.read_text(encoding="utf-8"))
+        assert isinstance(parsed, dict)
+        recorded_intents.append(parsed)
+        return intent_path
+
+    client = NativeTurboClient(paths=paths, list_devices_fn=lambda: [])
+    monkeypatch.setattr(turbo_pool, "_write_thaw_intent", _spy_write_intent)
+    monkeypatch.setattr(client, "_thaw_record_best_effort", lambda *_a, **_kw: False)
+    client._rollback_freeze(enriched, state_file, saved=True, proc_root=None, cgroup_root=None)
+    assert len(recorded_intents) == 1
+    assert recorded_intents[0]["record_fingerprint"] == freeze_record_fingerprint(provisional)
+    assert recorded_intents[0]["record_fingerprint"] != freeze_record_fingerprint(enriched)
+    assert recorded_intents[0].get("device_uuid") is None
+
+    # Corrupt on-disk bytes must fail closed without invoking _thaw_record_best_effort.
+    state_file.write_text("{corrupt", encoding="utf-8")
+    thaw_called = [False]
+    monkeypatch.setattr(
+        client,
+        "_thaw_record_best_effort",
+        lambda *_a, **_kw: thaw_called.__setitem__(0, True) or True,
+    )
+    client._rollback_freeze(enriched, state_file, saved=True, proc_root=None, cgroup_root=None)
+    assert thaw_called == [False]
+
+    # 2. Cgroup re-freeze rollback waits for confirmation before retiring thaw intent.
+    paths2 = SimboxPaths(home=tmp_path / "home2")
+    paths2.native_freeze_dir.mkdir(parents=True, exist_ok=True)
+    cg_root = tmp_path / "cgroup"
+    cg_dir = cg_root / "x86sim-phone"
+    cg_dir.mkdir(parents=True)
+    cg_freeze = cg_dir / "cgroup.freeze"
+    cg_freeze.write_text("1\n", encoding="utf-8")
+    cg_events = cg_dir / "cgroup.events"
+    cg_events.write_text("frozen 0\n", encoding="utf-8")
+    cg_st = cg_dir.stat()
+    cg_rec = FrozenDeviceRecord(
+        device="phone",
+        method="cgroup_v2",
+        frozen_at="2026-01-01T00:00:00+00:00",
+        cgroup_freeze_file=str(cg_freeze),
+        pids=(),
+        cgroup_dev=cg_st.st_dev,
+        cgroup_ino=cg_st.st_ino,
+    )
+    cg_state_file = paths2.native_freeze_dir / "phone.json"
+    cg_state_file.write_text(json.dumps(cg_rec.to_dict()), encoding="utf-8")
+
+    observed_timeouts: list[float | None] = []
+    real_write_cg = turbo_pool._write_cgroup_freeze_value
+    fail_refreeze = [True]
+
+    def _spy_write_cg(path: Path, val: str, **kw: Any) -> tuple[int, int]:
+        if val == "1":
+            observed_timeouts.append(kw.get("wait_frozen_timeout"))
+            if fail_refreeze[0]:
+                raise IphoneBridgeError("Timed out waiting for cgroup to reach frozen=1")
+            return real_write_cg(path, val, **kw)
+        return real_write_cg(path, val, **kw)
+
+    monkeypatch.setattr(turbo_pool, "_write_cgroup_freeze_value", _spy_write_cg)
+    monkeypatch.setattr(
+        turbo_pool,
+        "_finalize_in_place_invalidation",
+        lambda *_a, **_kw: ("failed", PermissionError("in-place denied")),
+    )
+    real_unlink = Path.unlink
+
+    def _deny_state_unlink(self: Path, *a: Any, **kw: Any) -> None:
+        if self == cg_state_file:
+            raise PermissionError("unlink denied")
+        real_unlink(self, *a, **kw)
+
+    monkeypatch.setattr(Path, "unlink", _deny_state_unlink)
+    client2 = NativeTurboClient(paths=paths2, list_devices_fn=lambda: [])
+    with pytest.raises(IphoneBridgeError, match="may still be running"):
+        client2.thaw_device("phone", cgroup_root=cg_root)
+    assert observed_timeouts and observed_timeouts[0] is not None and observed_timeouts[0] > 0
+    assert client2.last_thaw_left_running is True
+    assert any(p.exists() for p in thaw_intent_paths(paths2.native_freeze_dir, "phone"))
+
+    # Positive control: when cgroup.events confirms frozen 1 (without prior unresolved intent),
+    # rollback retires the thaw intent and sets last_thaw_left_running = False.
+    for ip in thaw_intent_paths(paths2.native_freeze_dir, "phone"):
+        ip.unlink(missing_ok=True)
+    cg_events.write_text("frozen 1\n", encoding="utf-8")
+    fail_refreeze[0] = False
+    with pytest.raises(IphoneBridgeError, match="device was re-frozen"):
+        client2.thaw_device("phone", cgroup_root=cg_root)
+    assert client2.last_thaw_left_running is False
+    assert not any(p.exists() for p in thaw_intent_paths(paths2.native_freeze_dir, "phone"))

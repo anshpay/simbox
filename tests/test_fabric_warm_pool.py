@@ -18436,7 +18436,15 @@ class TestWarmPoolRound27Regressions:
         def fake_pidfd_send_signal(_fd: int, sig: int, *_args: Any, **_kw: Any) -> None:
             sent_signals.append(int(sig))
 
+        fake_proc = tmp_path / "proc"
+        uid = os.geteuid()
+        pid_dir = fake_proc / "42424"
+        pid_dir.mkdir(parents=True)
+        (pid_dir / "status").write_text(f"Name:\tx86sim\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
+        (pid_dir / "stat").write_text("42424 (x86sim) S " + " ".join(["0"] * 18) + " 98765 0 0\n")
+        (pid_dir / "cmdline").write_bytes(b"x86sim\x00--phone\x00phone\x00")
         monkeypatch.delenv("SIMBOX_CGROUP_FREEZE_EXCLUSIVE", raising=False)
+        monkeypatch.setattr("simbox.turbo.freeze._PROC_ROOT", fake_proc)
         monkeypatch.setattr("simbox.native.models.run_bounded", fake_run_bounded)
         monkeypatch.setattr(
             turbo_pool, "_discover_device_pids", lambda *_a, **_kw: [(42424, 98765)]
@@ -18461,15 +18469,17 @@ class TestWarmPoolRound27Regressions:
             lease_id="wpl-r56-builtin",
             cool_after=True,
         )
-        assert sent_signals == [int(signal_mod.SIGSTOP)]
-        disk_doc = json.loads((paths.native_freeze_dir / "phone.json").read_text(encoding="utf-8"))
-        rec = FrozenDeviceRecord.from_dict(disk_doc)
-        assert rec is not None and rec.to_dict() == disk_doc
-        record_payload = res.data["cool_result"]["data"]["record"]
         after = get_warm_pool_status(paths).get_slot(BackendKind.LINUX_X86SIM, "phone")
         assert after is not None
 
         if mode in ("stable", "unrelated"):
+            assert sent_signals == [int(signal_mod.SIGSTOP)]
+            disk_doc = json.loads(
+                (paths.native_freeze_dir / "phone.json").read_text(encoding="utf-8")
+            )
+            rec = FrozenDeviceRecord.from_dict(disk_doc)
+            assert rec is not None and rec.to_dict() == disk_doc
+            record_payload = res.data["cool_result"]["data"]["record"]
             assert record_payload.get("device_uuid") == udid_a
             assert disk_doc.get("device_uuid") == udid_a
             assert res.ok is True and res.data.get("cool_completed") is True
@@ -18485,26 +18495,14 @@ class TestWarmPoolRound27Regressions:
             assert retry.ok is True and retry.transition == "noop"
             assert sent_signals == [int(signal_mod.SIGSTOP)]
         else:
-            assert "device_uuid" not in record_payload
-            assert "device_uuid" not in disk_doc
+            # CR R72 PRRT_kwDOWLcHvc7EIoG9: Pinned freeze refuses to report success with an
+            # unbound record; it rolls back (SIGCONT + unlink) and reports identity_mismatch.
+            assert sent_signals == [int(signal_mod.SIGSTOP), int(signal_mod.SIGCONT)]
+            assert not (paths.native_freeze_dir / "phone.json").exists()
             assert res.ok is False and res.data.get("cool_failed") is True
             assert res.data.get("cool_completed") is False
-            assert res.data.get("manual_recovery_required") is True
+            assert res.data["cool_result"]["transition"] == "identity_mismatch"
             assert after.state == "cold" and after.cooling_pending is True
-            retry = release_warm_slot(
-                paths,
-                device_name="phone",
-                backend=BackendKind.LINUX_X86SIM,
-                driver=driver,
-                lease_id="wpl-r56-builtin",
-                cool_after=True,
-            )
-            assert retry.ok is False and retry.data.get("manual_recovery_required") is True
-            assert sent_signals == [int(signal_mod.SIGSTOP)]
-            for outcome_res in (res, retry):
-                guidance = " ".join((outcome_res.detail, *outcome_res.warnings)).lower()
-                assert "thaw" in guidance and "manual" in guidance
-                assert "retryable" not in guidance and "retry cool_pool_device" not in guidance
 
     @pytest.mark.parametrize("state", ["cold", "warm", "frozen"])
     @pytest.mark.parametrize("active", [False, True])
@@ -23102,6 +23100,14 @@ class TestWarmPoolRound27Regressions:
             paths=paths,
             list_devices_fn=lambda: [{"name": "phone", "id": udid_a}],
         )
+        fake_proc = tmp_path / "proc"
+        uid = os.geteuid()
+        pid_dir = fake_proc / "4242"
+        pid_dir.mkdir(parents=True)
+        (pid_dir / "status").write_text(f"Name:\tx86sim\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
+        (pid_dir / "stat").write_text("4242 (x86sim) S " + " ".join(["0"] * 18) + " 123 0 0\n")
+        (pid_dir / "cmdline").write_bytes(b"x86sim\x00--phone\x00phone\x00")
+        monkeypatch.setattr("simbox.turbo.freeze._PROC_ROOT", fake_proc)
         monkeypatch.setenv("SIMBOX_CGROUP_FREEZE_EXCLUSIVE", "1")
         monkeypatch.setattr(turbo_pool, "_discover_device_pids", lambda *_a, **_kw: [(4242, 123)])
         monkeypatch.setattr(
@@ -23477,6 +23483,14 @@ class TestWarmPoolRound27Regressions:
             devices={name: {"name": name, "id": udid_a, "state": "Running"}}
         )
         turbo = NativeTurboClient(paths=paths, list_devices_fn=drv.list_devices)
+        fake_proc = tmp_path / "proc"
+        uid = os.geteuid()
+        pid_dir = fake_proc / "4242"
+        pid_dir.mkdir(parents=True)
+        (pid_dir / "status").write_text(f"Name:\tx86sim\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
+        (pid_dir / "stat").write_text("4242 (x86sim) S " + " ".join(["0"] * 18) + " 123 0 0\n")
+        (pid_dir / "cmdline").write_bytes(b"x86sim\x00--phone\x00phone\x00")
+        monkeypatch.setattr("simbox.turbo.freeze._PROC_ROOT", fake_proc)
         monkeypatch.setenv("SIMBOX_CGROUP_FREEZE_EXCLUSIVE", "1")
         monkeypatch.setattr(turbo_pool, "_discover_device_pids", lambda *_a, **_kw: [(4242, 123)])
         monkeypatch.setattr(
@@ -23847,6 +23861,14 @@ class TestWarmPoolRound27Regressions:
         native = MagicMock()
         native.list_devices.return_value = [dev_a]
         turbo = NativeTurboClient(paths=paths, list_devices_fn=native.list_devices)
+        fake_proc = tmp_path / "proc"
+        uid = os.geteuid()
+        pid_dir = fake_proc / "4242"
+        pid_dir.mkdir(parents=True)
+        (pid_dir / "status").write_text(f"Name:\tx86sim\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
+        (pid_dir / "stat").write_text("4242 (x86sim) S " + " ".join(["0"] * 18) + " 123 0 0\n")
+        (pid_dir / "cmdline").write_bytes(b"x86sim\x00--phone\x00phone\x00")
+        monkeypatch.setattr("simbox.turbo.freeze._PROC_ROOT", fake_proc)
         monkeypatch.setenv("SIMBOX_CGROUP_FREEZE_EXCLUSIVE", "1")
         monkeypatch.setattr(turbo_pool, "_discover_device_pids", lambda *_a, **_kw: [(4242, 123)])
         monkeypatch.setattr(

@@ -2689,3 +2689,118 @@ def test_round70_tart_oci_plan_ensure_boot_conflicts_and_mesh_pins(
     refused_stop = remote.stop_device(udid_a, by_uuid=True, allow_ambiguous_cli=False)
     assert refused_stop.ok is False
     assert legacy_worker.stop_calls == []
+
+
+def test_round72_mesh_path_no_trim_tart_source_routing_and_rollback_veto_conflict(
+    tmp_path: Path,
+) -> None:
+    """CR R72 PRRT_kwDOWLcHvc7EIoF6, PRRT_kwDOWLcHvc7EIoGS, PRRT_kwDOWLcHvc7EIoGZ:
+    - validate_mesh_device_path rejects surrounding whitespace/control chars before any trimming.
+    - run_visual_sweep passes source_preset for Tart cells so major-runtime Tart nodes match
+      minor-runtime cells carrying an OCI source.
+    - reconcile_boot_cleanup / sweep setup fail on UUID conflict even when
+      rollback_unauthorized=True, while consistent boots proceed without scheduling a stop."""
+    from simbox.fabric.mesh_protocol import validate_mesh_device_path
+    from simbox.fabric.protocol import DriverRegistry, reconcile_boot_cleanup
+
+    # 1. No silent trimming of worker path pins
+    for bad in (
+        "/worker/device-a64-phone\n",
+        "/worker/device-a64-phone ",
+        " /worker/device-a64-phone",
+        "\t/worker/device-a64-phone",
+        "/" + ("a" * 4096),
+    ):
+        with pytest.raises(FabricError):
+            validate_mesh_device_path(bad)
+    assert validate_mesh_device_path("/worker/device-a64-phone") == "/worker/device-a64-phone"
+
+    # 2. Tart sweep routing passes source_preset to RouteRequirements
+    oci_source = "registry.example/team/macos-26.2-base:stable"
+    tart_manifest = NodeCapabilityManifest(
+        node_id="mac-tart-1",
+        backend=BackendKind.MAC_TART_VM,
+        provenance=HardwareProvenance.APPLE_HARDWARE,
+        status=NodeStatus.READY,
+        host_os="darwin",
+        host_arch="arm64",
+        cpu_cores=8,
+        memory_gb=16.0,
+        supported_platforms=("macos",),
+        supported_runtimes=("macos-26",),
+        supported_steps=(StepKind.SWEEP,),
+        labels=("local",),
+    )
+
+    class _DryTartDriver(_FakeSweepDriver):
+        backend = BackendKind.MAC_TART_VM
+        provenance = HardwareProvenance.APPLE_HARDWARE
+
+        def __init__(self) -> None:
+            super().__init__(node_id="mac-tart-1", supported_runtimes=("macos-26",))
+
+        def probe_capabilities(self, **_kw: Any) -> NodeCapabilityManifest:
+            return tart_manifest
+
+    reg_tart = DriverRegistry()
+    reg_tart.register(_DryTartDriver())
+    tart_plan = SweepPlan(
+        devices=("mac-vm",),
+        postures=("default",),
+        appearances=("light",),
+        platform="macos",
+        runtime="macos-26.2",
+        preset=oci_source,
+        preferred_backends=(BackendKind.MAC_TART_VM,),
+        dry_run=True,
+    )
+    tart_report = run_visual_sweep(
+        SimboxPaths(home=tmp_path / "tart-sweep"),
+        tart_plan,
+        registry=reg_tart,
+    )
+    assert tart_report.ok is True
+    assert len(tart_report.cells) == 1
+    assert tart_report.cells[0].node_id == "mac-tart-1"
+    assert tart_report.cells[0].backend is BackendKind.MAC_TART_VM
+
+    # 3. Conflicting UUIDs with rollback_unauthorized=True must still report boot_uncertain=True
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+
+    class _VetoDriver:
+        backend = BackendKind.LINUX_X86SIM
+        node_id = "n-veto"
+
+        def __init__(self, transition_udid: str) -> None:
+            self._tr_udid = transition_udid
+
+        def get_boot_transition(self, op_id: str) -> dict[str, Any]:
+            return {"op_id": op_id, "udid": self._tr_udid, "did_transition": True}
+
+    boot_ok_veto = DriverActionResult(
+        ok=True,
+        backend=BackendKind.LINUX_X86SIM,
+        node_id="n-veto",
+        action="boot-device",
+        device="phone",
+        data={"boot_op_id": "op-1", "udid": udid_a, "rollback_unauthorized": True},
+    )
+    started_c, _, uncertain_c, _, uuid_c = reconcile_boot_cleanup(
+        _VetoDriver(udid_b),  # type: ignore[arg-type]
+        boot_res=boot_ok_veto,
+        boot_exc=None,
+        created_by_ensure=False,
+    )
+    assert started_c is False
+    assert uncertain_c is True
+    assert uuid_c is None
+
+    started_ok, _, uncertain_ok, _, _ = reconcile_boot_cleanup(
+        _VetoDriver(udid_a),  # type: ignore[arg-type]
+        boot_res=boot_ok_veto,
+        boot_exc=None,
+        created_by_ensure=False,
+    )
+    assert started_ok is False
+    assert uncertain_ok is False

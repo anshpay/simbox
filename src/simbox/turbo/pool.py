@@ -33,9 +33,11 @@ from simbox.native import (
 from simbox.paths import atomic_write_json
 from simbox.turbo.automation import TurboAutomationMixin
 from simbox.turbo.freeze import (
+    MAX_FREEZE_JSON_DEPTH,
     MAX_FREEZE_STATE_BYTES,
     MAX_LINUX_PID,
     MAX_RETAINED_INTENT_GUARDS,
+    MAX_STARTTIME_TICKS,
     THAW_INTENT_FALLBACK_DIRNAME,
     THAW_INTENT_SUFFIX,
     VALID_KSM_MODES,
@@ -66,6 +68,7 @@ from simbox.turbo.freeze import (
     read_regular_file_bytes_bounded,
     read_strict_freeze_json_file,
     read_strict_freeze_json_with_bytes,
+    snapshot_proc_starttimes,
     thaw_intent_guarded_entries,
     thaw_intent_paths,
     thaw_repair_marker_paths,
@@ -1056,7 +1059,12 @@ class TurboPoolMixin(TurboAutomationMixin):
 
             ps_pids: list[int] = []
             ps_uuids: frozenset[str] = frozenset()
-            ps_uuid_bound_pids: set[int] = set()
+            ps_uuid_bound_pids: dict[int, int] = {}
+            pre_ps_starttimes: dict[int, int] = (
+                snapshot_proc_starttimes(proc_root=proc_root, uid=os.geteuid())
+                if clean_expected_uuid is not None
+                else {}
+            )
             try:
                 ps_doc = self.ps(clean_dev, timeout=clean_timeout)
                 ps_uuids = _extract_canonical_uuids(ps_doc)
@@ -1083,6 +1091,16 @@ class TurboPoolMixin(TurboAutomationMixin):
                             entry_uuids == frozenset({clean_expected_uuid})
                             or (not entry_uuids and report_matches_expected)
                         )
+                        raw_entry_st = entry.get("starttime")
+                        entry_st = (
+                            raw_entry_st
+                            if (
+                                isinstance(raw_entry_st, int)
+                                and not isinstance(raw_entry_st, bool)
+                                and 0 < raw_entry_st <= MAX_STARTTIME_TICKS
+                            )
+                            else None
+                        )
                         for key in ("linux_pid", "host_pid"):
                             val = entry.get(key)
                             if (
@@ -1092,7 +1110,14 @@ class TurboPoolMixin(TurboAutomationMixin):
                             ):
                                 ps_pids.append(val)
                                 if entry_bound:
-                                    ps_uuid_bound_pids.add(val)
+                                    if entry_st is not None:
+                                        if (
+                                            val not in pre_ps_starttimes
+                                            or pre_ps_starttimes[val] == entry_st
+                                        ):
+                                            ps_uuid_bound_pids[val] = entry_st
+                                    elif val in pre_ps_starttimes:
+                                        ps_uuid_bound_pids[val] = pre_ps_starttimes[val]
             except FreezeIdentityMismatchError:
                 raise
             except SimboxError:
@@ -1133,11 +1158,12 @@ class TurboPoolMixin(TurboAutomationMixin):
                     hint=f"Boot it first with 'simbox native boot {clean_dev}'.",
                 )
             if clean_expected_uuid is not None:
-                for cand_pid, _cand_st in pids:
+                for cand_pid, cand_st in pids:
                     binding = pid_uuid_binding(
                         cand_pid,
                         read_proc_cmdline_args(cand_pid, proc_root=proc_root),
                         expected_uuid=clean_expected_uuid,
+                        starttime=cand_st,
                         ps_uuid_bound_pids=ps_uuid_bound_pids,
                         proc_root=proc_root,
                     )
@@ -1296,15 +1322,24 @@ class TurboPoolMixin(TurboAutomationMixin):
                     state_file.parent, clean_dev, exclude_name=state_file.name
                 )
                 _clear_thaw_repair_marker(state_file.parent, clean_dev)
-                if pre_freeze_uuid is not None:
+                if clean_expected_uuid is not None or pre_freeze_uuid is not None:
+                    expected_post_uuid = (
+                        clean_expected_uuid if clean_expected_uuid is not None else pre_freeze_uuid
+                    )
                     observed_uuid = self._probe_device_uuid(clean_dev, timeout=clean_timeout)
-                    if observed_uuid == pre_freeze_uuid:
+                    if observed_uuid == expected_post_uuid and observed_uuid is not None:
                         record = replace(record, device_uuid=observed_uuid)
                         atomic_write_json(state_file, record.to_dict())
                         _clear_thaw_intent_if_unneeded(
                             state_file.parent, clean_dev, exclude_name=state_file.name
                         )
                         _clear_thaw_repair_marker(state_file.parent, clean_dev)
+                    elif clean_expected_uuid is not None:
+                        raise FreezeIdentityMismatchError(
+                            f"Refusing pinned freeze for native device {clean_dev!r}: "
+                            f"post-freeze inventory resolved UUID {observed_uuid!r} "
+                            f"(expected {clean_expected_uuid!r})."
+                        )
             except BaseException as exc:
                 self._rollback_freeze(
                     record, state_file, saved=saved, proc_root=proc_root, cgroup_root=cgroup_root
@@ -1331,6 +1366,9 @@ class TurboPoolMixin(TurboAutomationMixin):
         """Keep recovery metadata under the freeze lock unless rollback is confirmed."""
         intent_path: Path | None = None
         raw_state: bytes | None = None
+        disk_record_sha256: str | None = None
+        disk_record_fp: str | None = None
+        disk_record: FrozenDeviceRecord | None = None
         file_may_exist = saved
         if not file_may_exist:
             try:
@@ -1364,13 +1402,32 @@ class TurboPoolMixin(TurboAutomationMixin):
                     return
             else:
                 try:
+                    parsed_raw = strict_json_loads(raw_state.decode("utf-8"))
+                    check_json_nesting_depth(parsed_raw, max_depth=MAX_FREEZE_JSON_DEPTH)
+                    if not isinstance(parsed_raw, dict):
+                        raise ValueError("Freeze record JSON root must be an object")
+                    disk_record = FrozenDeviceRecord.from_dict(parsed_raw)
+                    if disk_record is None:
+                        raise ValueError("Freeze record JSON could not be parsed")
+                except (SimboxError, UnicodeDecodeError, ValueError, TypeError) as parse_exc:
+                    logger.warning(
+                        "Skipping freeze rollback unfreeze for %r because recovery record %s "
+                        "could not be parsed (%s); keeping simulator frozen",
+                        record.device,
+                        state_file,
+                        parse_exc,
+                    )
+                    return
+                disk_record_sha256 = hash_freeze_record_bytes(raw_state)
+                disk_record_fp = freeze_record_fingerprint(disk_record)
+                try:
                     intent_path = _write_thaw_intent(
                         state_file.parent,
                         clean_dev=record.device,
                         state_file=state_file,
-                        record_sha256=hash_freeze_record_bytes(raw_state),
-                        record_fingerprint=freeze_record_fingerprint(record),
-                        device_uuid=record.device_uuid,
+                        record_sha256=disk_record_sha256,
+                        record_fingerprint=disk_record_fp,
+                        device_uuid=disk_record.device_uuid,
                     )
                 except SimboxError as intent_exc:
                     logger.warning(
@@ -1392,6 +1449,7 @@ class TurboPoolMixin(TurboAutomationMixin):
             # An atomic write can be interrupted after rename but before it returns.
             if (
                 saved
+                or (disk_record is not None and disk_record.to_dict() == record.to_dict())
                 or _read_bounded_json_file(state_file, max_bytes=_MAX_FREEZE_STATE_BYTES)
                 == record.to_dict()
             ):
@@ -1404,10 +1462,8 @@ class TurboPoolMixin(TurboAutomationMixin):
                         record.device,
                         state_file,
                         intent_path,
-                        record_fp=freeze_record_fingerprint(record),
-                        record_sha256=(
-                            hash_freeze_record_bytes(raw_state) if raw_state is not None else None
-                        ),
+                        record_fp=disk_record_fp,
+                        record_sha256=disk_record_sha256,
                     )
                     if inv_status == "confirmed":
                         logger.warning(
@@ -1465,12 +1521,8 @@ class TurboPoolMixin(TurboAutomationMixin):
                             record.device,
                             intent_path,
                             exclude_name=state_file.name,
-                            record_fp=freeze_record_fingerprint(record),
-                            record_sha256=(
-                                hash_freeze_record_bytes(raw_state)
-                                if raw_state is not None
-                                else None
-                            ),
+                            record_fp=disk_record_fp,
+                            record_sha256=disk_record_sha256,
                         )
             elif intent_path is not None:
                 _clear_thaw_intent_if_unneeded(
@@ -1478,10 +1530,8 @@ class TurboPoolMixin(TurboAutomationMixin):
                     record.device,
                     intent_path,
                     exclude_name="",
-                    record_fp=freeze_record_fingerprint(record),
-                    record_sha256=(
-                        hash_freeze_record_bytes(raw_state) if raw_state is not None else None
-                    ),
+                    record_fp=disk_record_fp,
+                    record_sha256=disk_record_sha256,
                 )
             return
         if not resumed_pids and intent_path is not None:
@@ -1490,10 +1540,8 @@ class TurboPoolMixin(TurboAutomationMixin):
                 record.device,
                 intent_path,
                 exclude_name=state_file.name,
-                drop_fp=freeze_record_fingerprint(record),
-                drop_sha256=(
-                    hash_freeze_record_bytes(raw_state) if raw_state is not None else None
-                ),
+                drop_fp=disk_record_fp,
+                drop_sha256=disk_record_sha256,
             )
         if not saved:
             # Retry the initial write if storage failed and the device is still paused.
@@ -1837,6 +1885,7 @@ class TurboPoolMixin(TurboAutomationMixin):
                             device_name=clean_dev,
                             cgroup_root=cgroup_root,
                             expected_identity=expected_id,
+                            wait_frozen_timeout=5.0,
                         )
                         refrozen = True
                         self.last_thaw_left_running = False

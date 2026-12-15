@@ -1629,7 +1629,9 @@ class TestLinuxX86SimDriver:
         assert res_hung.data["partial_boot"] is True
         assert res_hung.data["udid"] == udid_a
         assert "hung=True" in res_hung.detail
-        assert driver_hung.last_boot_transition == {
+        assert driver_hung.last_boot_transition is not None
+        assert isinstance(driver_hung.last_boot_transition.get("op_id"), str)
+        assert {k: v for k, v in driver_hung.last_boot_transition.items() if k != "op_id"} == {
             "device": "iphone-1",
             "prior_state": "frozen",
             "did_transition": True,
@@ -1664,7 +1666,9 @@ class TestLinuxX86SimDriver:
         assert res_nohome.data["partial_boot"] is True
         assert res_nohome.data["udid"] == udid_a
         assert "home=False" in res_nohome.detail
-        assert driver_nohome.last_boot_transition == {
+        assert driver_nohome.last_boot_transition is not None
+        assert isinstance(driver_nohome.last_boot_transition.get("op_id"), str)
+        assert {k: v for k, v in driver_nohome.last_boot_transition.items() if k != "op_id"} == {
             "device": "iphone-1",
             "prior_state": "frozen",
             "did_transition": True,
@@ -1691,7 +1695,9 @@ class TestLinuxX86SimDriver:
         )
         with pytest.raises(KeyboardInterrupt, match="interrupted post-thaw"):
             driver_int.boot_device("iphone-1")
-        assert driver_int.last_boot_transition == {
+        assert driver_int.last_boot_transition is not None
+        assert isinstance(driver_int.last_boot_transition.get("op_id"), str)
+        assert {k: v for k, v in driver_int.last_boot_transition.items() if k != "op_id"} == {
             "device": "iphone-1",
             "prior_state": "frozen",
             "did_transition": True,
@@ -1900,7 +1906,9 @@ class TestLinuxX86SimDriver:
         assert res_clean.data["lifecycle_transition"] == "noop"
         assert res_clean.data["partial_boot"] is False
         assert res_clean.data["prior_state"] == "frozen"
-        assert driver.last_boot_transition == {
+        assert driver.last_boot_transition is not None
+        assert isinstance(driver.last_boot_transition.get("op_id"), str)
+        assert {k: v for k, v in driver.last_boot_transition.items() if k != "op_id"} == {
             "device": "iphone-1",
             "prior_state": "frozen",
             "did_transition": False,
@@ -1928,7 +1936,9 @@ class TestLinuxX86SimDriver:
         assert res_left_running.data["partial_boot"] is True
         assert res_left_running.data["prior_state"] == "frozen"
         assert res_left_running.data["udid"] == udid_a
-        assert driver.last_boot_transition == {
+        assert driver.last_boot_transition is not None
+        assert isinstance(driver.last_boot_transition.get("op_id"), str)
+        assert {k: v for k, v in driver.last_boot_transition.items() if k != "op_id"} == {
             "device": "iphone-1",
             "prior_state": "frozen",
             "did_transition": True,
@@ -1947,7 +1957,9 @@ class TestLinuxX86SimDriver:
             driver.boot_device("iphone-1")
         assert set(closed_fds) == set(opened_fds)
         assert turbo.last_thaw_left_running is True
-        assert driver.last_boot_transition == {
+        assert driver.last_boot_transition is not None
+        assert isinstance(driver.last_boot_transition.get("op_id"), str)
+        assert {k: v for k, v in driver.last_boot_transition.items() if k != "op_id"} == {
             "device": "iphone-1",
             "prior_state": "frozen",
             "did_transition": True,
@@ -1975,7 +1987,9 @@ class TestLinuxX86SimDriver:
         assert res_opaque.data["partial_boot"] is True
         assert res_opaque.data["prior_state"] == "frozen"
         assert res_opaque.data["udid"] == udid_a
-        assert opaque_driver.last_boot_transition == {
+        assert opaque_driver.last_boot_transition is not None
+        assert isinstance(opaque_driver.last_boot_transition.get("op_id"), str)
+        assert {k: v for k, v in opaque_driver.last_boot_transition.items() if k != "op_id"} == {
             "device": "iphone-1",
             "prior_state": "frozen",
             "did_transition": True,
@@ -9221,3 +9235,207 @@ def test_round71_path_only_recheck_freeze_conflict_and_pinned_legacy_thaw_refusa
     turbo2.thaw_device.assert_not_called()
     assert phone_freeze.exists()
     assert udid_a != udid_b
+
+
+def test_round72_exclusive_start_enforces_folder_pin_and_op_scoped_transitions(
+    tmp_path: Path,
+) -> None:
+    """CR R72 Outside #1 & Additional #1:
+    - Exclusive UUID start branches enforce expected_device_path (or refuse before dispatch)
+      while preserving UUID-only starts when no folder pin is present.
+    - LinuxX86SimDriver attaches operation-scoped boot_op_id and boot_transition to every boot
+      result (including already_running) and exception so concurrent boots on one driver do not
+      collide on shared last_boot_transition."""
+    from dataclasses import replace
+
+    from simbox.fabric.protocol import resolve_boot_transition_record
+    from simbox.fabric.topology import _extract_scoped_boot_udid
+    from simbox.native import NativeBootResult
+
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+    folder_p = tmp_path / "device-a64-p"
+    folder_p.mkdir()
+    (folder_p / "data").mkdir()
+    (folder_p / "sim.env").write_text(f"SIMULATOR_UDID={udid_a}\n", encoding="utf-8")
+
+    # 1. Exclusive UUID client without device_path support refuses cold, settle, and thaw-fallback
+    #    starts when folder pin P is present (zero dispatch calls).
+    class _UuidOnlyExclusiveClient:
+        supports_exclusive_uuid_start = True
+
+        def __init__(self, dev: Any) -> None:
+            self._dev = dev
+            self.exclusive_calls: list[Any] = []
+            self.start_calls: list[Any] = []
+
+        def list_devices(self) -> list[Any]:
+            return [self._dev]
+
+        def start_device_by_uuid(self, target_uuid: str) -> NativeBootResult:
+            self.exclusive_calls.append(target_uuid)
+            return NativeBootResult(
+                device="phone",
+                state="Running",
+                reached_home=True,
+                elapsed_seconds=0.1,
+                device_uuid=target_uuid,
+            )
+
+        def start_device(self, device_name: str) -> NativeBootResult:
+            self.start_calls.append(device_name)
+            return NativeBootResult(
+                device=device_name, state="Running", reached_home=True, elapsed_seconds=0.1
+            )
+
+    for state, home in (("Stopped", False), ("Running", False)):
+        dev_p = replace(
+            _make_x86sim_device("phone", state=state, home=home),
+            id=udid_a,
+            path=str(folder_p),
+        )
+        c_refuse = _UuidOnlyExclusiveClient(dev_p)
+        t_refuse = MagicMock(spec=NativeTurboClient)
+        t_refuse.list_frozen_devices.return_value = []
+        drv_refuse = LinuxX86SimDriver(
+            paths=_make_paths(tmp_path / f"refuse-{state}"),
+            client=c_refuse,
+            turbo_client=t_refuse,
+        )
+        res_ref = drv_refuse.boot_device(
+            "phone", expected_uuid=udid_a, expected_device_path=folder_p
+        )
+        assert res_ref.ok is False
+        assert c_refuse.exclusive_calls == []
+        assert c_refuse.start_calls == []
+
+    # Post-thaw zero-resume fallback with folder pin P also refuses (no name-based fallback).
+    dev_fb = replace(
+        _make_x86sim_device("phone", state="Stopped", home=False),
+        id=udid_a,
+        path=str(folder_p),
+    )
+    c_fb = _UuidOnlyExclusiveClient(dev_fb)
+    rec_a = FrozenDeviceRecord(
+        device="phone",
+        method="sigstop",
+        frozen_at="2026-01-01T00:00:00+00:00",
+        cgroup_freeze_file=None,
+        pids=((1234, 99),),
+        device_uuid=udid_a,
+    )
+    t_fb = MagicMock(spec=NativeTurboClient)
+    t_fb.list_frozen_devices.return_value = [rec_a]
+    t_fb.thaw_device.return_value = {
+        "device": "phone",
+        "method": "sigstop",
+        "recorded_pids": 1,
+        "resumed_processes": 0,
+        "wake_ms": 1.0,
+    }
+    drv_fb = LinuxX86SimDriver(
+        paths=_make_paths(tmp_path / "refuse-fb"), client=c_fb, turbo_client=t_fb
+    )
+    res_fb = drv_fb.boot_device("phone", expected_uuid=udid_a, expected_device_path=folder_p)
+    assert res_fb.ok is False
+    assert c_fb.exclusive_calls == []
+    assert c_fb.start_calls == []
+
+    # 2. Exclusive client declaring device_path receives both UUID and folder pin across cold,
+    #    settle, and post-thaw fallback, and UUID-only start still works without folder pin.
+    class _PathAwareExclusiveClient:
+        supports_exclusive_uuid_start = True
+
+        def __init__(self, dev: Any) -> None:
+            self._dev = dev
+            self.calls: list[tuple[str, Path | None]] = []
+
+        def list_devices(self) -> list[Any]:
+            return [self._dev]
+
+        def start_device_by_uuid(
+            self, target_uuid: str, *, device_path: Path | None = None
+        ) -> NativeBootResult:
+            self.calls.append((target_uuid, device_path))
+            self._dev = replace(self._dev, state="Running", home=True)
+            return NativeBootResult(
+                device="phone",
+                state="Running",
+                reached_home=True,
+                elapsed_seconds=0.1,
+                device_uuid=target_uuid,
+            )
+
+    dev_ok = replace(
+        _make_x86sim_device("phone", state="Stopped", home=False),
+        id=udid_a,
+        path=str(folder_p),
+    )
+    c_ok = _PathAwareExclusiveClient(dev_ok)
+    t_ok = MagicMock(spec=NativeTurboClient)
+    t_ok.list_frozen_devices.return_value = []
+    drv_ok = LinuxX86SimDriver(
+        paths=_make_paths(tmp_path / "ok-pin"), client=c_ok, turbo_client=t_ok
+    )
+    res_ok = drv_ok.boot_device("phone", expected_uuid=udid_a, expected_device_path=folder_p)
+    assert res_ok.ok is True
+    assert c_ok.calls == [(udid_a, folder_p)]
+
+    dev_nopath = replace(
+        _make_x86sim_device("phone", state="Stopped", home=False), id=udid_a, path=""
+    )
+    c_nopath = _UuidOnlyExclusiveClient(dev_nopath)
+    t_nopath = MagicMock(spec=NativeTurboClient)
+    t_nopath.list_frozen_devices.return_value = []
+    drv_nopath = LinuxX86SimDriver(
+        paths=_make_paths(tmp_path / "ok-nopath"), client=c_nopath, turbo_client=t_nopath
+    )
+    # Mark running on second list_devices call after start_device_by_uuid
+    c_nopath.start_device_by_uuid = lambda u: (  # type: ignore[method-assign]
+        c_nopath.exclusive_calls.append(u),
+        setattr(c_nopath, "_dev", replace(dev_nopath, state="Running", home=True)),
+        NativeBootResult(
+            device="phone",
+            state="Running",
+            reached_home=True,
+            elapsed_seconds=0.1,
+            device_uuid=u,
+        ),
+    )[-1]
+    res_nopath = drv_nopath.boot_device("phone", expected_uuid=udid_a)
+    assert res_nopath.ok is True
+    assert c_nopath.exclusive_calls == [udid_a]
+
+    # 3. Additional #1: Concurrent boots on one LinuxX86SimDriver carry op-scoped boot_op_id &
+    #    boot_transition (including already_running and exceptions) without colliding on
+    #    shared last_boot_transition.
+    dev_run_a = replace(_make_x86sim_device("phone-a", state="Running", home=True), id=udid_a)
+    dev_run_b = replace(_make_x86sim_device("phone-b", state="Running", home=True), id=udid_b)
+    shared_client = MagicMock(spec=["list_devices", "start_device"])
+    shared_client.list_devices.return_value = [dev_run_a, dev_run_b]
+    shared_turbo = MagicMock(spec=NativeTurboClient)
+    shared_turbo.list_frozen_devices.return_value = []
+    shared_drv = LinuxX86SimDriver(
+        paths=_make_paths(tmp_path / "shared"), client=shared_client, turbo_client=shared_turbo
+    )
+    res_a = shared_drv.boot_device("phone-a", expected_uuid=udid_a)
+    res_b = shared_drv.boot_device("phone-b", expected_uuid=udid_b)
+    assert res_a.ok is True and res_a.data["lifecycle_transition"] == "already_running"
+    assert res_b.ok is True and res_b.data["lifecycle_transition"] == "already_running"
+    assert res_a.data["boot_op_id"] != res_b.data["boot_op_id"]
+    assert shared_drv.last_boot_transition is not None
+    assert shared_drv.last_boot_transition["udid"] == udid_b
+    tr_a = resolve_boot_transition_record(shared_drv, boot_res=res_a)
+    assert tr_a is not None
+    assert tr_a["op_id"] == res_a.data["boot_op_id"]
+    assert _extract_scoped_boot_udid(res_a, tr_a) == udid_a
+    assert shared_drv.get_boot_transition(res_a.data["boot_op_id"]) == tr_a
+
+    # Interrupted boot attaches boot_op_id and boot_transition onto the raised exception.
+    shared_client.list_devices.side_effect = KeyboardInterrupt("ctrl-c during boot")
+    with pytest.raises(KeyboardInterrupt) as ki_info:
+        shared_drv.boot_device("phone-a", expected_uuid=udid_a)
+    ki_op_id = getattr(ki_info.value, "boot_op_id", None)
+    assert isinstance(ki_op_id, str)
+    tr_ki = resolve_boot_transition_record(shared_drv, boot_exc=ki_info.value)
+    assert tr_ki is not None and tr_ki["op_id"] == ki_op_id
