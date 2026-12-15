@@ -718,15 +718,17 @@ class OnboardingManager:
         refreshed = probe_host_capabilities(self.paths)
         with self._lock:
             self._capabilities = refreshed
-            self._native_cache = None
-            self._native_cache_gen += 1
+            self._invalidate_native_cache_locked()
             self.state_event.set()
         return refreshed
 
+    def _invalidate_native_cache_locked(self) -> None:
+        self._native_cache = None
+        self._native_cache_gen += 1
+
     def invalidate_state_cache(self) -> None:
         with self._lock:
-            self._native_cache = None
-            self._native_cache_gen += 1
+            self._invalidate_native_cache_locked()
             self.state_event.set()
 
     def reserve_upload_slot(self) -> None:
@@ -788,15 +790,33 @@ class OnboardingManager:
             return self._read_native_state()
 
     def _read_native_state(self) -> dict[str, Any]:
-        now = time.monotonic()
-        with self._lock:
-            cached = self._native_cache
-            cache_gen = self._native_cache_gen
-        if cached is not None and (now - cached[0]) < _NATIVE_STATE_CACHE_TTL:
-            refreshed = dict(cached[1])
-            refreshed["upstream_running"] = check_tcp_loopback_open(self.config.upstream_port)
-            return refreshed
+        # Setup can finish during a slow engine check or a cached loopback refresh.
+        for _ in range(2):
+            with self._lock:
+                cached = self._native_cache
+                generation = self._native_cache_gen
+            cache_hit = (
+                cached is not None and time.monotonic() - cached[0] < _NATIVE_STATE_CACHE_TTL
+            )
+            if cached is not None and cache_hit:
+                state = dict(cached[1])
+                state["upstream_running"] = check_tcp_loopback_open(self.config.upstream_port)
+            else:
+                state = self._collect_native_state()
 
+            with self._lock:
+                if generation != self._native_cache_gen:
+                    continue
+                if not cache_hit:
+                    self._native_cache = (time.monotonic(), dict(state))
+                return state
+
+        # Repeated changes leave no reliable boot decision. Let the next poll try again.
+        state["readiness_error"] = "Setup changed during readiness checks. Retry shortly."
+        state["native_ready"] = state["can_boot_now"] = False
+        return state
+
+    def _collect_native_state(self) -> dict[str, Any]:
         status = get_x86sim_status(self.paths)
         state: dict[str, Any] = {
             "engine_installed": status.installed,
@@ -813,9 +833,6 @@ class OnboardingManager:
             "upstream_running": check_tcp_loopback_open(self.config.upstream_port),
         }
         if not status.installed:
-            with self._lock:
-                if self._native_cache_gen == cache_gen:
-                    self._native_cache = (now, dict(state))
             return state
 
         client = NativeSimulatorClient(paths=self.paths, env_overrides=self._native_env())
@@ -854,9 +871,6 @@ class OnboardingManager:
             with contextlib.suppress(SimboxError):
                 state["devices"] = [dev.to_dict() for dev in client.list_devices(timeout=15.0)]
 
-        with self._lock:
-            if self._native_cache_gen == cache_gen:
-                self._native_cache = (time.monotonic(), dict(state))
         return state
 
     def _effective_capabilities(self, state: dict[str, Any]) -> HostCapabilityReport:
@@ -971,8 +985,7 @@ class OnboardingManager:
                     job.hint = exc.hint
                     self._last_job = job
                     self._active_job = None
-                    self._native_cache = None
-                    self._native_cache_gen += 1
+                    self._invalidate_native_cache_locked()
                     self.state_event.set()
             except Exception as exc:  # pragma: no cover - defensive fallback
                 logger.exception("Unexpected error in deploy job %s", job.kind)
@@ -982,8 +995,7 @@ class OnboardingManager:
                     job.error = str(exc)
                     self._last_job = job
                     self._active_job = None
-                    self._native_cache = None
-                    self._native_cache_gen += 1
+                    self._invalidate_native_cache_locked()
                     self.state_event.set()
             else:
                 with self._lock:
@@ -992,8 +1004,7 @@ class OnboardingManager:
                     job.result = result
                     self._last_job = job
                     self._active_job = None
-                    self._native_cache = None
-                    self._native_cache_gen += 1
+                    self._invalidate_native_cache_locked()
                     self.state_event.set()
 
         thread = threading.Thread(target=_runner, name=f"simbox-job-{kind}", daemon=True)
@@ -1014,7 +1025,7 @@ class OnboardingManager:
                     hint="Wait for the current task to finish before starting another.",
                 )
             self._active_job = job
-            self._native_cache = None
+            self._invalidate_native_cache_locked()
             try:
                 thread.start()
             except BaseException:

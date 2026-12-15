@@ -527,9 +527,10 @@ def test_onboarding_job_completion_signals_state_event_and_prevents_stale_cache(
     allow_probe_finish = threading.Event()
 
     def slow_status(_paths: object) -> object:
+        tag = "after" if allow_probe_finish.is_set() else "before"
         probe_started.set()
-        allow_probe_finish.wait(2.0)
-        return Mock(installed=False, tag=None, source=None)
+        assert allow_probe_finish.wait(2.0)
+        return Mock(installed=False, tag=tag, source=None)
 
     mgr.invalidate_state_cache()
     with patch("simbox.deploy.onboarding.get_x86sim_status", side_effect=slow_status):
@@ -543,5 +544,7 @@ def test_onboarding_job_completion_signals_state_event_and_prevents_stale_cache(
         allow_probe_finish.set()
         probe_thread.join(timeout=2.0)
 
-    assert mgr._native_cache is None
+    assert not probe_thread.is_alive()
+    assert mgr._native_cache is not None
+    assert mgr._native_cache[1]["engine_tag"] == "after"
     mgr.wait_for_shutdown(timeout=2.0)
