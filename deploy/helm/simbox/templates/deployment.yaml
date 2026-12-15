@@ -1,0 +1,66 @@
+{{- if ne (toString .Values.replicaCount) "1" }}
+{{- fail "Set replicaCount=1: the single-writer MeshBroker holds an exclusive broker lock under SIMBOX_HOME. Scale workers instead." }}
+{{- end }}
+{{- if and .Values.auth.existingSecret .Values.auth.token }}
+{{- fail "Set only one of auth.existingSecret and auth.token" }}
+{{- end }}
+{{- if not (or (trim (.Values.auth.existingSecret | default "")) (trim (.Values.auth.token | default ""))) }}
+{{- fail "Set auth.existingSecret (recommended) or auth.token to authenticate the console" }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "simbox.consoleLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "simbox.consoleLabels" . | nindent 8 }}
+      {{- if .Values.auth.token }}
+      annotations:
+        checksum/auth: {{ .Values.auth.token | sha256sum | quote }}
+      {{- end }}
+    spec:
+      {{- include "simbox.podSecurity" . | nindent 6 }}
+      containers:
+        - name: console
+          {{- include "simbox.container" . | nindent 10 }}
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: HOME
+              value: /data/simbox
+            - name: SIMBOX_HOME
+              value: /data/simbox
+            - name: SIMBOX_AUTO_TOKEN
+              value: "0"
+            - name: SIMBOX_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.auth.existingSecret | default (printf "%s-auth" .Release.Name) | quote }}
+                  key: {{ required "Set auth.secretKey" .Values.auth.secretKey | quote }}
+          volumeMounts:
+            - name: data
+              mountPath: /data/simbox
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          livenessProbe:
+            {{- toYaml .Values.livenessProbe | nindent 12 }}
+          readinessProbe:
+            {{- toYaml .Values.readinessProbe | nindent 12 }}
+      volumes:
+        - name: data
+          {{- if .Values.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ .Release.Name }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}

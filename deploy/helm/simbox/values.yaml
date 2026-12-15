@@ -1,0 +1,74 @@
+# MeshBroker owns an exclusive lock. Scale the worker pool separately.
+replicaCount: 1
+image:
+  repository: ghcr.io/anshpay/simbox
+  tag: latest
+  pullPolicy: Always
+
+auth:
+  # Required in production. The Secret must be in the release namespace.
+  existingSecret: ""
+  secretKey: SIMBOX_AUTH_TOKEN
+  # Development only. Helm stores this value in release history.
+  token: ""
+
+persistence:
+  # Disabling this discards broker state on pod replacement.
+  enabled: true
+  accessModes: [ReadWriteOnce]
+  size: 5Gi
+  storageClassName: "" # Use the cluster default.
+
+# The image has no USER directive. Set a numeric identity and writable volume group.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  fsGroupChangePolicy: OnRootMismatch
+  seccompProfile:
+    type: RuntimeDefault
+securityContext:
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop: [ALL]
+
+resources:
+  requests: {cpu: 100m, memory: 128Mi}
+  limits: {cpu: "1", memory: 512Mi}
+livenessProbe:
+  httpGet: {path: /healthz, port: http}
+  initialDelaySeconds: 15
+  periodSeconds: 30
+  timeoutSeconds: 5
+readinessProbe:
+  httpGet: {path: /healthz, port: http}
+  periodSeconds: 5
+  timeoutSeconds: 3
+
+service:
+  enabled: true
+  type: ClusterIP
+  port: 8080
+ingress:
+  enabled: false
+  className: ""
+  host: ""
+  tlsSecretName: ""
+
+worker:
+  enabled: false
+  consoleUrl: "" # Reachable HTTPS origin, without a path.
+  backend: linux-x86sim
+  existingJoinCodeSecret: ""
+  joinCodeKey: SIMBOX_JOIN_CODE
+  # Append a distinct Secret name per extra worker. Keep the order stable.
+  additionalJoinCodeSecrets: []
+  nodeSelector: {}
+  tolerations: []
+  storageSize: 5Gi
+  # Device plugins inject devices only when requested here. For example,
+  # add nvidia.com/gpu: 1 or devices.kubevirt.io/kvm: 1 under limits.
+  resources:
+    requests: {cpu: 250m, memory: 256Mi}
+    limits: {cpu: "2", memory: 2Gi}

@@ -71,6 +71,8 @@ MAX_STEP_COMMAND_ARGS = 64
 MAX_STEP_ARG_LENGTH = 2048
 MAX_STEP_ENV_VARS = 32
 MAX_STEP_ENV_VALUE_LENGTH = 1024
+MAX_TEST_SHARDS = 64
+_SHARD_ENV = frozenset({"SIMBOX_SHARD_INDEX", "SIMBOX_SHARD_COUNT", "SIMBOX_SHARD_TOTAL"})
 MAX_STEP_LOG_BYTES = 16 * 1024  # Matches MAX_DETAIL_LENGTH so truncation flags stay exact
 MESH_POLL_SECONDS = 4.0
 MESH_OFFLINE_SECONDS = 20.0
@@ -569,7 +571,15 @@ def validate_step_env(raw_env: object) -> dict[str, str]:
     for k, v in sorted(raw_env.items()):
         if not isinstance(k, str) or not _ENV_NAME_RE.match(k):
             raise FabricError(f"Invalid env variable name {k!r}")
-        if k in _BLOCKED_STEP_ENV_EXACT or any(k.startswith(p) for p in _BLOCKED_STEP_ENV_PREFIXES):
+        if k in _SHARD_ENV:
+            if not isinstance(v, str) or not re.fullmatch(r"0|[1-9][0-9]?", v):
+                raise FabricError(f"Invalid numeric shard metadata {k!r}")
+            lower = 0 if k == "SIMBOX_SHARD_INDEX" else 1
+            if not lower <= int(v) < MAX_TEST_SHARDS + lower:
+                raise FabricError(f"Shard metadata {k!r} out of range")
+        elif k in _BLOCKED_STEP_ENV_EXACT or any(
+            k.startswith(p) for p in _BLOCKED_STEP_ENV_PREFIXES
+        ):
             raise FabricError(
                 f"Env variable {k!r} is disallowed in remote/fabric step overrides",
                 hint="Remove loader, proxy, credential, or toolchain-hijacking variables.",
@@ -1605,6 +1615,7 @@ __all__ = [
     "MAX_STEP_ENV_VALUE_LENGTH",
     "MAX_STEP_ENV_VARS",
     "MAX_STEP_LOG_BYTES",
+    "MAX_TEST_SHARDS",
     "MAX_TIMING_MS",
     "MAX_WORKER_OPS",
     "MESH_OFFLINE_SECONDS",
