@@ -8842,7 +8842,8 @@ def test_round85_rollback_readback_cancellation_keeps_recovery_active(
             "published_readback_real_sigint",
             "absent_readback_real_sigint",
             "absent_readback_ki_retry_saves",
-            "absent_readback_ki_falls_back_to_release",
+            "absent_readback_confirmed_falls_back_to_release",
+            "published_readback_inconclusive_keeps_record",
         ):
             paths = SimboxPaths(home=tmp_path / f"rb-{mode}")
             fds: dict[int, int] = {}
@@ -8887,10 +8888,14 @@ def test_round85_rollback_readback_cancellation_keeps_recovery_active(
                 if _wc[0] == 1:
                     raise OSError(errno_mod.EIO, "provisional save failed")
                 if _wc[0] == 2:
-                    if _mode in {"published_readback_ki", "published_readback_real_sigint"}:
+                    if _mode in {
+                        "published_readback_ki",
+                        "published_readback_real_sigint",
+                        "published_readback_inconclusive_keeps_record",
+                    }:
                         real_atomic_write(path, payload)
                     raise KeyboardInterrupt("first pre-release save interrupted")
-                if _wc[0] == 3 and _mode == "absent_readback_ki_falls_back_to_release":
+                if _wc[0] == 3 and _mode == "absent_readback_confirmed_falls_back_to_release":
                     raise KeyboardInterrupt("second pre-release save interrupted")
                 real_atomic_write(path, payload)
 
@@ -8912,7 +8917,7 @@ def test_round85_rollback_readback_cancellation_keeps_recovery_active(
                     and _rc[0] == 1
                 ):
                     # Raise real SIGINT while inside defer_sigint() — must be deferred until
-                    # read-back finishes and matched is captured on the first attempt!
+                    # read-back finishes and outcome is captured on the first attempt!
                     signal_mod.raise_signal(signal_mod.SIGINT)
                     return real_read_bounded(
                         path, max_bytes=max_bytes, raise_on_io_error=raise_on_io_error
@@ -8921,7 +8926,9 @@ def test_round85_rollback_readback_cancellation_keeps_recovery_active(
                     raise KeyboardInterrupt("injected KI during read-back #1")
                 if _mode == "absent_readback_ki_retry_saves" and _rc[0] == 1:
                     raise KeyboardInterrupt("injected KI during absent read-back #1")
-                if _mode == "absent_readback_ki_falls_back_to_release":
+                if _mode == "absent_readback_confirmed_falls_back_to_release" and _rc[0] in {1, 3}:
+                    raise KeyboardInterrupt(f"transient KI during absent read-back #{_rc[0]}")
+                if _mode == "published_readback_inconclusive_keeps_record":
                     raise KeyboardInterrupt(f"persistent KI during read-back #{_rc[0]}")
                 return real_read_bounded(
                     path, max_bytes=max_bytes, raise_on_io_error=raise_on_io_error
@@ -8954,13 +8961,28 @@ def test_round85_rollback_readback_cancellation_keeps_recovery_active(
                 state_path = paths.native_freeze_dir / "phone.json"
                 if mode in {"published_readback_real_sigint", "absent_readback_real_sigint"}:
                     assert reads[0] == 1
-                if mode == "absent_readback_ki_falls_back_to_release":
-                    # Best-effort release resumed BOTH stopped PIDs despite read-back KIs!
+                if mode in {
+                    "published_readback_ki",
+                    "published_readback_real_sigint",
+                    "published_readback_inconclusive_keeps_record",
+                }:
+                    # CR R86 PRRT_kwDOWLcHvc7EN0fY & PRRT_kwDOWLcHvc7EN0fS: Confirmed match or
+                    # inconclusive read-back must prevent a second pre-release save and never
+                    # start an unguarded release.
+                    assert writes[0] == 2
+                    assert not any(sig == int(signal_mod.SIGCONT) for _, sig in sigs)
+                    assert state_path.exists()
+                    (rec,) = client.list_frozen_devices(strict=True)
+                    assert rec.pids == ((97001, 971), (97002, 972))
+                elif mode == "absent_readback_confirmed_falls_back_to_release":
+                    # Confirmed absence on both saves -> best-effort release resumed BOTH PIDs!
+                    assert writes[0] == 3
                     assert (97001, int(signal_mod.SIGCONT)) in sigs
                     assert (97002, int(signal_mod.SIGCONT)) in sigs
                     assert not state_path.exists()
                 else:
-                    # Record confirmed/retried cleanly with full stopped set and ZERO SIGCONT!
+                    # Confirmed absent after first KI -> retry saved full stopped set (writes==3).
+                    assert writes[0] == 3
                     assert not any(sig == int(signal_mod.SIGCONT) for _, sig in sigs)
                     assert state_path.exists()
                     (rec,) = client.list_frozen_devices(strict=True)
@@ -8974,3 +8996,217 @@ def test_round85_rollback_readback_cancellation_keeps_recovery_active(
         signal_mod.signal(signal_mod.SIGINT, orig_sigint)
         if orig_sigmask is not None and signal_mod.SIGINT in orig_sigmask:
             signal_mod.pthread_sigmask(signal_mod.SIG_BLOCK, {signal_mod.SIGINT})
+
+
+def test_round86_inconclusive_post_release_and_gap_cancellation_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR R86 PRRT_kwDOWLcHvc7EN0fS and PRRT_kwDOWLcHvc7EN0fV:
+    1. An OSError/unreadable read-back after a failed pre-release save is inconclusive (not
+       absent), so rollback retains stopped PIDs and any published record without unguarded
+       SIGCONT.
+    2. An inconclusive post-release read-back after a guarded rollback resumes PIDs preserves
+       both the unverified state file and the thaw-intent guard on disk.
+    3. A cancellation arriving in the transition gap right after a failed pre-release save
+       breaks out of the save loop is captured so best-effort release still runs before
+       propagating KeyboardInterrupt."""
+    import errno as errno_mod
+    import signal as signal_mod
+
+    import simbox.turbo.pool as turbo_pool
+    from simbox.turbo.freeze import thaw_intent_paths
+
+    real_close = os.close
+    real_atomic_write = turbo_pool.atomic_write_json
+
+    monkeypatch.setattr(os, "getpid", lambda: 99991)
+    monkeypatch.setattr(os, "getppid", lambda: 99990)
+
+    # --- 1. PRRT_kwDOWLcHvc7EN0fS: OSError during pre-release read-back is inconclusive ---
+    inc_paths = SimboxPaths(home=tmp_path / "inc-oserror")
+    inc_fds: dict[int, int] = {}
+    inc_live: set[int] = set()
+    inc_sigs: list[tuple[int, int]] = []
+    inc_writes = [0]
+
+    def _inc_open(pid: int, *_a: Any, **_kw: Any) -> int:
+        fd = os.open(os.devnull, os.O_RDONLY)
+        inc_fds[fd] = pid
+        inc_live.add(fd)
+        return fd
+
+    def _inc_send(fd: int, sig: int, *_a: Any) -> None:
+        inc_sigs.append((inc_fds[fd], int(sig)))
+
+    def _inc_close(fd: int) -> None:
+        inc_live.discard(fd)
+        real_close(fd)
+
+    def _inc_write(path: Path, payload: Any) -> None:
+        inc_writes[0] += 1
+        if inc_writes[0] == 1:
+            raise OSError(errno_mod.EIO, "provisional save failed")
+        # Publish phone.json then raise OSError (e.g. post-rename fsync failure).
+        real_atomic_write(path, payload)
+        raise OSError(errno_mod.EIO, "post-rename sync failed")
+
+    inc_client = NativeTurboClient(paths=inc_paths, list_devices_fn=lambda: [])
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                turbo_pool,
+                "_discover_device_pids",
+                lambda *_a, **_kw: [(98001, 981), (98002, 982)],
+            )
+            mp.setattr(turbo_pool, "_open_verified_pidfd", _inc_open)
+            mp.setattr(turbo_pool.signal, "pidfd_send_signal", _inc_send, raising=False)
+            mp.setattr(
+                turbo_pool,
+                "_write_thaw_intent",
+                lambda *_a, **_kw: (_ for _ in ()).throw(IphoneBridgeError("guard unwritable")),
+            )
+            mp.setattr(turbo_pool, "atomic_write_json", _inc_write)
+            mp.setattr(
+                turbo_pool,
+                "_read_bounded_json_file",
+                lambda *_a, **_kw: (_ for _ in ()).throw(OSError(errno_mod.EACCES, "read denied")),
+            )
+            mp.setattr(inc_client, "ps", lambda *_a, **_kw: {})
+            mp.setattr(os, "close", _inc_close)
+            with pytest.raises(IphoneBridgeError, match="Failed to save freeze metadata"):
+                inc_client.freeze_device("phone", exclusive_cgroup=False)
+        assert inc_live == set()
+        assert not any(sig == int(signal_mod.SIGCONT) for _, sig in inc_sigs)
+        assert (inc_paths.native_freeze_dir / "phone.json").exists()
+        (inc_rec,) = inc_client.list_frozen_devices(strict=True)
+        assert inc_rec.pids == ((98001, 981), (98002, 982))
+    finally:
+        for fd in list(inc_live):
+            inc_live.discard(fd)
+            with contextlib.suppress(OSError):
+                real_close(fd)
+
+    # --- 2. PRRT_kwDOWLcHvc7EN0fS: Inconclusive post-release read-back keeps guard + file ---
+    post_paths = SimboxPaths(home=tmp_path / "post-inconclusive")
+    post_fds: dict[int, int] = {}
+    post_live: set[int] = set()
+    post_sigs: list[tuple[int, int]] = []
+
+    def _post_open(pid: int, *_a: Any, **_kw: Any) -> int:
+        fd = os.open(os.devnull, os.O_RDONLY)
+        post_fds[fd] = pid
+        post_live.add(fd)
+        return fd
+
+    def _post_send(fd: int, sig: int, *_a: Any) -> None:
+        post_sigs.append((post_fds[fd], int(sig)))
+
+    def _post_close(fd: int) -> None:
+        post_live.discard(fd)
+        real_close(fd)
+
+    def _post_write(path: Path, payload: Any) -> None:
+        # Fail provisional save without writing phone.json.
+        raise OSError(errno_mod.EIO, "provisional save failed")
+
+    post_client = NativeTurboClient(paths=post_paths, list_devices_fn=lambda: [])
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                turbo_pool,
+                "_discover_device_pids",
+                lambda *_a, **_kw: [(98101, 983), (98102, 984)],
+            )
+            mp.setattr(turbo_pool, "_open_verified_pidfd", _post_open)
+            mp.setattr(turbo_pool.signal, "pidfd_send_signal", _post_send, raising=False)
+            mp.setattr(turbo_pool, "atomic_write_json", _post_write)
+            mp.setattr(
+                turbo_pool,
+                "_read_bounded_json_file",
+                lambda *_a, **_kw: (_ for _ in ()).throw(
+                    OSError(errno_mod.EIO, "post-release read failed")
+                ),
+            )
+            mp.setattr(post_client, "ps", lambda *_a, **_kw: {})
+            mp.setattr(os, "close", _post_close)
+            with pytest.raises(IphoneBridgeError, match="Failed to save freeze metadata"):
+                post_client.freeze_device("phone", exclusive_cgroup=False)
+        assert post_live == set()
+        assert (98101, int(signal_mod.SIGCONT)) in post_sigs
+        assert (98102, int(signal_mod.SIGCONT)) in post_sigs
+        # Post-release read-back was inconclusive -> thaw-intent guard MUST be preserved!
+        assert [p for p in thaw_intent_paths(post_paths.native_freeze_dir, "phone") if p.exists()]
+    finally:
+        for fd in list(post_live):
+            post_live.discard(fd)
+            with contextlib.suppress(OSError):
+                real_close(fd)
+
+    # --- 3. PRRT_kwDOWLcHvc7EN0fV: Gap KI between failed save loop and best-effort release ---
+    gap_paths = SimboxPaths(home=tmp_path / "gap-ki-release")
+    gap_fds: dict[int, int] = {}
+    gap_live: set[int] = set()
+    gap_sigs: list[tuple[int, int]] = []
+    gap_writes = [0]
+    gap_ki_injected = [False]
+    real_warn = turbo_pool.logger.warning
+
+    def _gap_open(pid: int, *_a: Any, **_kw: Any) -> int:
+        fd = os.open(os.devnull, os.O_RDONLY)
+        gap_fds[fd] = pid
+        gap_live.add(fd)
+        return fd
+
+    def _gap_send(fd: int, sig: int, *_a: Any) -> None:
+        gap_sigs.append((gap_fds[fd], int(sig)))
+
+    def _gap_close(fd: int) -> None:
+        gap_live.discard(fd)
+        real_close(fd)
+
+    def _gap_write(path: Path, payload: Any) -> None:
+        gap_writes[0] += 1
+        if gap_writes[0] == 1:
+            raise OSError(errno_mod.EIO, "provisional save failed")
+        if gap_writes[0] == 2:
+            raise KeyboardInterrupt("first pre-release save interrupted")
+        raise OSError(errno_mod.ENOSPC, "second pre-release save disk full")
+
+    def _gap_warn(msg: str, *args: Any, **kwargs: Any) -> None:
+        real_warn(msg, *args, **kwargs)
+        if "attempting best-effort release" in msg and not gap_ki_injected[0]:
+            gap_ki_injected[0] = True
+            raise KeyboardInterrupt("gap interrupt before best-effort release")
+
+    gap_client = NativeTurboClient(paths=gap_paths, list_devices_fn=lambda: [])
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                turbo_pool,
+                "_discover_device_pids",
+                lambda *_a, **_kw: [(98201, 985), (98202, 986)],
+            )
+            mp.setattr(turbo_pool, "_open_verified_pidfd", _gap_open)
+            mp.setattr(turbo_pool.signal, "pidfd_send_signal", _gap_send, raising=False)
+            mp.setattr(
+                turbo_pool,
+                "_write_thaw_intent",
+                lambda *_a, **_kw: (_ for _ in ()).throw(IphoneBridgeError("guard unwritable")),
+            )
+            mp.setattr(turbo_pool, "atomic_write_json", _gap_write)
+            mp.setattr(turbo_pool.logger, "warning", _gap_warn)
+            mp.setattr(gap_client, "ps", lambda *_a, **_kw: {})
+            mp.setattr(os, "close", _gap_close)
+            with pytest.raises(KeyboardInterrupt, match="first pre-release save interrupted"):
+                gap_client.freeze_device("phone", exclusive_cgroup=False)
+        assert gap_ki_injected[0] is True
+        assert gap_live == set()
+        # Even with KI injected in the save->release transition gap, BOTH stopped PIDs resumed!
+        assert (98201, int(signal_mod.SIGCONT)) in gap_sigs
+        assert (98202, int(signal_mod.SIGCONT)) in gap_sigs
+        assert not (gap_paths.native_freeze_dir / "phone.json").exists()
+    finally:
+        for fd in list(gap_live):
+            gap_live.discard(fd)
+            with contextlib.suppress(OSError):
+                real_close(fd)

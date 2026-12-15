@@ -1814,6 +1814,139 @@ class TurboPoolMixin(TurboAutomationMixin):
                 fsync_dir(state_file.parent)
         return record
 
+    @staticmethod
+    def _probe_freeze_record_on_disk(
+        state_file: Path,
+        expected_payload: dict[str, Any],
+        *,
+        cancel_out: list[BaseException],
+    ) -> Literal["match", "absent", "inconclusive"]:
+        """Return ``'match'``, ``'absent'``, or ``'inconclusive'`` with SIGINT deferred."""
+        outcome: Literal["match", "absent", "inconclusive"] = "inconclusive"
+        completed = False
+        for _ in range(2):
+            try:
+                with defer_sigint():
+                    try:
+                        doc = _read_bounded_json_file(
+                            state_file,
+                            max_bytes=_MAX_FREEZE_STATE_BYTES,
+                            raise_on_io_error=True,
+                        )
+                    except (SimboxError, OSError):
+                        outcome = "inconclusive"
+                    else:
+                        if doc == expected_payload:
+                            outcome = "match"
+                        elif not doc:
+                            try:
+                                os.lstat(state_file)
+                            except OSError as st_exc:
+                                outcome = (
+                                    "absent"
+                                    if st_exc.errno in {errno.ENOENT, errno.ENOTDIR}
+                                    else "inconclusive"
+                                )
+                            else:
+                                outcome = "inconclusive"
+                        else:
+                            outcome = "inconclusive"
+                    completed = True
+                return outcome
+            except BaseException as rb_cancel:
+                if not cancel_out:
+                    cancel_out.append(rb_cancel)
+                if completed:
+                    return outcome
+        return outcome
+
+    def _rollback_unguarded_pre_release(
+        self,
+        record: FrozenDeviceRecord,
+        state_file: Path,
+        *,
+        pre_payload: dict[str, Any],
+        pre_guard_exc: BaseException | None,
+        proc_root: Path | None,
+        cgroup_root: Path | None,
+        resumed_out: list[int],
+        cancel_out: list[BaseException],
+    ) -> tuple[bool, bool, Literal["match", "absent", "inconclusive"]]:
+        """Persist recovery state on guard failure, or release only when absence is confirmed.
+
+        Returns ``(release_entered, restored, pre_save_state)`` while keeping save retries,
+        read-back checks, and handoff into best-effort release in one continuous cancellation scope.
+        """
+        pre_save_state: Literal["match", "absent", "inconclusive"] = "absent"
+        release_entered = False
+        restored = False
+        try:
+            for save_attempt in range(2):
+                try:
+                    atomic_write_json(state_file, pre_payload)
+                    pre_save_state = "match"
+                    break
+                except OSError as pre_save_exc:
+                    pre_save_state = self._probe_freeze_record_on_disk(
+                        state_file, pre_payload, cancel_out=cancel_out
+                    )
+                    if pre_save_state == "absent":
+                        logger.warning(
+                            "Freeze rollback for %r could not write thaw-intent guard (%s) or "
+                            "pre-release recovery record %s (attempt %d: %s); attempting "
+                            "best-effort release",
+                            record.device,
+                            pre_guard_exc,
+                            state_file,
+                            save_attempt + 1,
+                            pre_save_exc,
+                        )
+                    break
+                except BaseException as pre_save_cancel:
+                    if not cancel_out:
+                        cancel_out.append(pre_save_cancel)
+                    pre_save_state = self._probe_freeze_record_on_disk(
+                        state_file, pre_payload, cancel_out=cancel_out
+                    )
+                    if pre_save_state != "absent":
+                        break
+                    if save_attempt == 1:
+                        logger.warning(
+                            "Freeze rollback for %r interrupted twice while saving "
+                            "pre-release recovery record %s (%s); attempting best-effort "
+                            "release",
+                            record.device,
+                            state_file,
+                            pre_save_cancel,
+                        )
+            if pre_save_state == "absent":
+                release_entered = True
+                restored = self._thaw_record_best_effort(
+                    record,
+                    proc_root=proc_root,
+                    cgroup_root=cgroup_root,
+                    resumed_out=resumed_out,
+                    cancel_out=cancel_out,
+                )
+        except BaseException as gap_cancel:
+            if not cancel_out:
+                cancel_out.append(gap_cancel)
+            if not release_entered:
+                if pre_save_state == "absent":
+                    pre_save_state = self._probe_freeze_record_on_disk(
+                        state_file, pre_payload, cancel_out=cancel_out
+                    )
+                if pre_save_state == "absent":
+                    release_entered = True
+                    restored = self._thaw_record_best_effort(
+                        record,
+                        proc_root=proc_root,
+                        cgroup_root=cgroup_root,
+                        resumed_out=resumed_out,
+                        cancel_out=cancel_out,
+                    )
+        return release_entered, restored, pre_save_state
+
     def _rollback_freeze(
         self,
         record: FrozenDeviceRecord,
@@ -1906,40 +2039,21 @@ class TurboPoolMixin(TurboAutomationMixin):
                     )
                     return
         rollback_cancel: list[BaseException] = []
-
-        def _record_payload_on_disk(expected_payload: dict[str, Any]) -> bool:
-            matched = False
-            read_completed = False
-            for _ in range(2):
-                try:
-                    with defer_sigint():
-                        matched = (
-                            _read_bounded_json_file(state_file, max_bytes=_MAX_FREEZE_STATE_BYTES)
-                            == expected_payload
-                        )
-                        read_completed = True
-                    return matched
-                except BaseException as rb_cancel:
-                    if not rollback_cancel:
-                        rollback_cancel.append(rb_cancel)
-                    if read_completed:
-                        return matched
-            return matched
-
+        pre_payload: dict[str, Any] | None = None
+        pre_guard_exc: BaseException | None = None
         if intent_path is None:
             # No freeze record exists on disk yet (e.g., provisional save failed before rename).
             # Establish a durable thaw-intent guard BEFORE attempting any release so a partial
             # or cancelled rollback cannot publish an unguarded recovery record. If the guard
             # cannot be written or is interrupted, persist the un-released freeze record for the
             # full stopped set first and skip starting a partial release; only fall through to
-            # best-effort release if neither the guard nor the record can be written.
+            # best-effort release when absence of state_file is confirmed.
             pre_payload = record.to_dict()
             pre_bytes = (
                 json.dumps(pre_payload, indent=2, sort_keys=True, allow_nan=False) + "\n"
             ).encode("utf-8")
             disk_record_sha256 = hash_freeze_record_bytes(pre_bytes)
             disk_record_fp = freeze_record_fingerprint(record)
-            pre_guard_exc: BaseException | None = None
             try:
                 intent_path = _write_thaw_intent(
                     state_file.parent,
@@ -1954,74 +2068,51 @@ class TurboPoolMixin(TurboAutomationMixin):
             except BaseException as cancel_exc:
                 pre_guard_exc = cancel_exc
                 rollback_cancel.append(cancel_exc)
-            if pre_guard_exc is not None:
-                pre_saved = False
-                try:
-                    for save_attempt in range(2):
-                        try:
-                            atomic_write_json(state_file, pre_payload)
-                            pre_saved = True
-                            break
-                        except OSError as pre_save_exc:
-                            logger.warning(
-                                "Freeze rollback for %r could not write thaw-intent guard (%s) or "
-                                "pre-release recovery record %s (attempt %d: %s); attempting "
-                                "best-effort release",
-                                record.device,
-                                pre_guard_exc,
-                                state_file,
-                                save_attempt + 1,
-                                pre_save_exc,
-                            )
-                            break
-                        except BaseException as pre_save_cancel:
-                            if not rollback_cancel:
-                                rollback_cancel.append(pre_save_cancel)
-                            if _record_payload_on_disk(pre_payload):
-                                pre_saved = True
-                                break
-                            if save_attempt == 1:
-                                logger.warning(
-                                    "Freeze rollback for %r interrupted twice while saving "
-                                    "pre-release recovery record %s (%s); attempting best-effort "
-                                    "release",
-                                    record.device,
-                                    state_file,
-                                    pre_save_cancel,
-                                )
-                except BaseException as loop_cancel:
-                    if not rollback_cancel:
-                        rollback_cancel.append(loop_cancel)
-                    if not pre_saved:
-                        pre_saved = _record_payload_on_disk(pre_payload)
-                if pre_saved:
+        resumed_pids: list[int] = []
+        restored = False
+        bookkeeping_exc: BaseException | None = None
+        try:
+            if intent_path is not None:
+                restored = self._thaw_record_best_effort(
+                    record,
+                    proc_root=proc_root,
+                    cgroup_root=cgroup_root,
+                    resumed_out=resumed_pids,
+                    cancel_out=rollback_cancel,
+                )
+            else:
+                if pre_payload is None:
+                    pre_payload = record.to_dict()
+                release_entered, restored, pre_save_state = self._rollback_unguarded_pre_release(
+                    record,
+                    state_file,
+                    pre_payload=pre_payload,
+                    pre_guard_exc=pre_guard_exc,
+                    proc_root=proc_root,
+                    cgroup_root=cgroup_root,
+                    resumed_out=resumed_pids,
+                    cancel_out=rollback_cancel,
+                )
+                if not release_entered:
                     logger.warning(
                         "Skipping freeze rollback unfreeze for %r because thaw-intent guard "
-                        "could not be written (%s); saved recovery record at %s",
+                        "could not be written (%s); recovery record %s status is %s",
                         record.device,
                         pre_guard_exc,
                         state_file,
+                        pre_save_state,
                     )
-                    if rollback_cancel:
-                        raise rollback_cancel[0]
                     return
-        resumed_pids: list[int] = []
-        restored = self._thaw_record_best_effort(
-            record,
-            proc_root=proc_root,
-            cgroup_root=cgroup_root,
-            resumed_out=resumed_pids,
-            cancel_out=rollback_cancel,
-        )
-        bookkeeping_exc: BaseException | None = None
-        try:
             if restored:
                 # An atomic write can be interrupted after rename but before it returns.
-                if (
-                    saved
-                    or (disk_record is not None and disk_record.to_dict() == record.to_dict())
-                    or _record_payload_on_disk(record.to_dict())
-                ):
+                post_state: Literal["match", "absent", "inconclusive"]
+                if saved or (disk_record is not None and disk_record.to_dict() == record.to_dict()):
+                    post_state = "match"
+                else:
+                    post_state = self._probe_freeze_record_on_disk(
+                        state_file, record.to_dict(), cancel_out=rollback_cancel
+                    )
+                if post_state == "match":
                     try:
                         state_file.unlink(missing_ok=True)
                     except OSError as exc:
@@ -2093,6 +2184,13 @@ class TurboPoolMixin(TurboAutomationMixin):
                                 record_fp=disk_record_fp,
                                 record_sha256=disk_record_sha256,
                             )
+                elif post_state == "inconclusive":
+                    logger.warning(
+                        "Freeze rollback resumed %r, but post-release verification of %s was "
+                        "inconclusive; preserving file and any thaw-intent guard on disk",
+                        record.device,
+                        state_file,
+                    )
                 elif intent_path is not None or (disk_record is None and rollback_cancel):
                     if disk_record is None:
                         _restore_prior_thaw_intent_or_clear(
