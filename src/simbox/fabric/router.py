@@ -27,6 +27,7 @@ from simbox.fabric.models import (
     RouteDecision,
     RouteRequirements,
     StepKind,
+    enforce_mandatory_policy,
     is_apple_hardware_provenance,
 )
 
@@ -725,7 +726,7 @@ class PolicyRouter:
     Effective policy rule precedence for a step (strictest/fail-closed wins):
       1. Explicit ``PolicyRule.DENY`` (either on the step rule or ``default_rule``)
          -> ``PolicyRule.DENY``.
-      2. Step listed in ``policy.require_apple_hardware_for`` ->
+      2. Mandatory or user-configured Apple step ->
          ``PolicyRule.APPLE_HARDWARE_ONLY`` (cannot be weakened by ``ANY`` or
          ``LINUX_ONLY``; if ``LOCAL_ONLY`` also applies to the step, both local
          placement and genuine Apple hardware are enforced).
@@ -734,10 +735,7 @@ class PolicyRouter:
     """
 
     def __init__(self, policy: PolicyConfig | None = None) -> None:
-        if policy is None:
-            policy = PolicyConfig()
-        if not isinstance(policy, PolicyConfig):
-            raise FabricError(f"policy must be a PolicyConfig, got {type(policy).__name__}")
+        policy = enforce_mandatory_policy(policy)
         self._policy = policy
         self._step_rules: dict[StepKind, PolicyRule] = dict(policy.step_rules)
         self._apple_required_steps: frozenset[StepKind] = frozenset(

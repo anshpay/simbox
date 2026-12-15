@@ -72,7 +72,6 @@ from simbox.fabric.router import PolicyRouter
 from simbox.fabric.runner import (
     apply_spec_policies_to_manifests,
     discover_fabric_executors,
-    enforce_mandatory_policy,
     validate_executor_binding,
 )
 from simbox.fabric.simtrace import redact_sensitive_data, redact_sensitive_text
@@ -1379,10 +1378,9 @@ def _select_state_driver(
     target_node_id: str | None,
     preferred_backends: tuple[BackendKind, ...],
 ) -> tuple[NodeCapabilityManifest, StateCapableDriver]:
-    effective_policy = enforce_mandatory_policy(
+    router = PolicyRouter(
         policy if policy is not None else (spec.policy if spec is not None else None)
     )
-    router = PolicyRouter(effective_policy)
 
     if executors is not None:
         executor_map: dict[str, SimboxDriver] = {nid: drv for nid, (_, drv) in executors.items()}

@@ -57,7 +57,6 @@ from simbox.fabric.router import PolicyRouter
 from simbox.fabric.runner import (
     apply_spec_policies_to_manifests,
     discover_fabric_executors,
-    enforce_mandatory_policy,
     validate_executor_binding,
 )
 from simbox.fabric.simtrace import (
@@ -892,10 +891,9 @@ def run_differential_verify(
     if not isinstance(plan, VerifyPlan):
         raise FabricError(f"plan must be a VerifyPlan, got {type(plan).__name__}")
 
-    effective_policy = enforce_mandatory_policy(
+    router = PolicyRouter(
         policy if policy is not None else (spec.policy if spec is not None else None)
     )
-    router = PolicyRouter(effective_policy)
     if router.effective_policy_rule(StepKind.VERIFY) is PolicyRule.DENY:
         raise PolicyViolationError(
             "Step 'verify' is denied by policy.",

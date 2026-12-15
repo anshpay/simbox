@@ -38,7 +38,6 @@ from simbox.fabric.mesh_protocol import (
     verify_git_source_rev,
 )
 from simbox.fabric.models import (
-    DEFAULT_APPLE_HARDWARE_STEPS,
     VALID_ARTIFACT_KINDS,
     BackendKind,
     HardwareProvenance,
@@ -51,6 +50,7 @@ from simbox.fabric.models import (
     RouteRequirements,
     SimboxProjectSpec,
     StepKind,
+    enforce_mandatory_policy,
     validate_fabric_slug,
 )
 from simbox.fabric.protocol import (
@@ -88,23 +88,6 @@ _SAFE_LOCAL_ENV_EXACT: frozenset[str] = frozenset(
 )
 _SAFE_LOCAL_ENV_PREFIXES: tuple[str, ...] = ("XDG_", "SWIFT_")
 _SENSITIVE_ENV_SUBSTRINGS: tuple[str, ...] = ("TOKEN", "SECRET", "PASSWORD", "PASSWD", "API_KEY")
-
-
-def enforce_mandatory_policy(policy: PolicyConfig | None) -> PolicyConfig:
-    """Return a ``PolicyConfig`` that ALWAYS enforces Apple hardware for protected Apple steps.
-
-    ``simbox.toml`` may add stricter restrictions (additional Apple-hardware steps, ``DENY``,
-    ``LOCAL_ONLY``), but can never weaken ``DEFAULT_APPLE_HARDWARE_STEPS`` (``sign``,
-    ``archive``, ``release``, ``kmp-link``, ``xcode-asset``).
-    """
-    base = PolicyConfig() if policy is None else policy
-    if not isinstance(base, PolicyConfig):
-        raise FabricError(f"policy must be a PolicyConfig or None, got {type(base).__name__}")
-    merged_apple: list[StepKind] = list(DEFAULT_APPLE_HARDWARE_STEPS)
-    for step in base.require_apple_hardware_for:
-        if step not in merged_apple:
-            merged_apple.append(step)
-    return replace(base, require_apple_hardware_for=tuple(merged_apple))
 
 
 @dataclass(frozen=True)
@@ -350,7 +333,7 @@ def plan_fabric_step(
     """Route ``request`` across ``nodes`` enforcing unbypassable Apple-hardware provenance."""
     if not isinstance(request, FabricStepRequest):
         raise FabricError(f"request must be a FabricStepRequest, got {type(request).__name__}")
-    effective_policy = enforce_mandatory_policy(policy)
+    router = PolicyRouter(policy)
     node_list = list(nodes)
     known_ids = {n.node_id for n in node_list}
 
@@ -389,7 +372,6 @@ def plan_fabric_step(
         required_labels=request.required_labels,
         exclude_nodes=tuple(sorted(exclude)),
     )
-    router = PolicyRouter(effective_policy)
     return router.select_node(node_list, reqs)
 
 

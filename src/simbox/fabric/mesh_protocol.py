@@ -33,6 +33,7 @@ from simbox.fabric.models import (
     HardwareProvenance,
     NodeCapabilityManifest,
     StepKind,
+    is_apple_hardware_provenance,
     validate_fabric_slug,
 )
 from simbox.fabric.protocol import (
@@ -382,16 +383,13 @@ def check_mandatory_step_provenance(step: StepKind | str, provenance: HardwarePr
     policy overrides or direct broker submission.
     """
     step_enum = step if isinstance(step, StepKind) else StepKind(step)
-    if (
-        step_enum in DEFAULT_APPLE_HARDWARE_STEPS
-        and provenance != HardwareProvenance.APPLE_HARDWARE
-    ):
+    if step_enum in DEFAULT_APPLE_HARDWARE_STEPS and not is_apple_hardware_provenance(provenance):
         raise MeshOperationError(
             f"Policy violation: step {step_enum.value!r} requires genuine Apple hardware "
             f"(apple-hardware-only), but target node provenance is {provenance.value!r}",
             code="policy_violation",
             http_status=403,
-            hint="Route this step to an enrolled genuine Mac node with apple-hardware provenance.",
+            hint="Route this step to an Apple hardware node that supports it.",
         )
 
 

@@ -49,6 +49,7 @@ from simbox.fabric.mesh_protocol import (
     MeshJobRequest,
     MeshJobResult,
     MeshOperationError,
+    check_mandatory_step_provenance,
     compute_request_digest,
     generate_op_id,
     verify_git_source_rev,
@@ -836,6 +837,18 @@ class TestFeatureGatingAndRemoteExec:
                 reloaded.close()
         finally:
             broker.close()
+
+    @pytest.mark.parametrize("step", ["sign", "archive", "release", "kmp-link", "xcode-asset"])
+    def test_mesh_mandatory_provenance_matches_router(self, step: str) -> None:
+        for provenance in HardwareProvenance:
+            if provenance in (
+                HardwareProvenance.APPLE_HARDWARE,
+                HardwareProvenance.PHYSICAL_DEVICE,
+            ):
+                check_mandatory_step_provenance(step, provenance)
+            else:
+                with pytest.raises(MeshOperationError, match="apple-hardware-only"):
+                    check_mandatory_step_provenance(step, provenance)
 
     def test_broker_and_worker_enforce_mandatory_apple_hardware_provenance(
         self, tmp_path: Path

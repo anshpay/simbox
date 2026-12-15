@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import Any
 
@@ -798,6 +798,22 @@ class PolicyConfig:
                 "PolicyConfig.require_provenance_audit",
             ),
         )
+
+
+def enforce_mandatory_policy(policy: PolicyConfig | None) -> PolicyConfig:
+    """Return a ``PolicyConfig`` that ALWAYS enforces Apple hardware for protected Apple steps.
+
+    ``simbox.toml`` may add stricter restrictions (additional Apple-hardware steps, ``DENY``,
+    ``LOCAL_ONLY``), but can never weaken ``DEFAULT_APPLE_HARDWARE_STEPS`` (``sign``,
+    ``archive``, ``release``, ``kmp-link``, ``xcode-asset``).
+    """
+    base = PolicyConfig() if policy is None else policy
+    if not isinstance(base, PolicyConfig):
+        raise FabricError(f"policy must be a PolicyConfig or None, got {type(base).__name__}")
+    steps = tuple(dict.fromkeys((*DEFAULT_APPLE_HARDWARE_STEPS, *base.require_apple_hardware_for)))
+    if steps == base.require_apple_hardware_for:
+        return base
+    return replace(base, require_apple_hardware_for=steps)
 
 
 @dataclass(frozen=True)
@@ -2277,6 +2293,7 @@ __all__ = [
     "TopologyPlan",
     "WorkflowStepSpec",
     "canonical_simlock_resource_key",
+    "enforce_mandatory_policy",
     "is_android_transient_serial",
     "is_apple_hardware_provenance",
     "is_case_insensitive_simlock_key",
