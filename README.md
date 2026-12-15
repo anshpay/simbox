@@ -115,9 +115,9 @@ Use the Python 3.12+ CLI to inspect host readiness with `simbox doctor`, declare
 
 ## Declarative Execution Fabric (`simbox.toml` · `simbox fabric` · `simbox up`)
 
-Save the example as `simbox.toml` or generate a starter file with `simbox fabric init`. The CLI validates and inventories `[workflows.*]` entries. Running a workflow by name is planned. Today, invoke individual commands directly.
+Save the example as `simbox.toml` or generate a starter file with `simbox fabric init`. The example defines a Swift test workflow and a foldable visual sweep. Use the example file for the named commands below.
 
-`simbox up` and `simbox down` manage **local topology**. A declared node adds inventory for route evaluation. Execution requires a live driver or an enrolled worker for commands that support the mesh.
+Topology commands use local drivers by default. Declaring a node adds routing metadata. To run work there, enroll the worker with `simbox join`.
 
 ```toml
 # simbox.toml
@@ -155,8 +155,9 @@ devices = ["foldable-qa"]
 postures = ["folded", "unfolded"]
 appearances = ["light", "dark"]
 
-[workflows.verify-pr]
-kind = "verify"
+[workflows.unit]
+kind = "test"
+command = ["swift", "test"]
 device = "iphone18"
 preferred_backends = ["linux-x86sim", "mac-native"]
 ```
@@ -184,7 +185,23 @@ simbox fabric artifact verify "$ARTIFACT_ID"
 simbox down
 ```
 
-On `linux-x86sim` and `mac-native`, you can build and test apps, compare launches and screenshots with `simbox verify --bundle-id com.example.MyApp`, run visual sweeps and capture portable app state. See [backend capabilities](docs/PARITY.md) for prerequisites and the [roadmap](ROADMAP.md) for remaining work.
+From your Swift workspace, list and run the named test. For the sweep, supply your simulator app and its bundle ID. The HTML report opens offline.
+
+```bash
+simbox workflow list
+simbox workflow run unit
+simbox sweep --name pr-visual --app ./MyApp.app --bundle-id com.example.MyApp --html-report sweep.html
+```
+
+To include enrolled workers, set `SIMBOX_AUTH_TOKEN` for your console and use the same console URL throughout the topology lifecycle.
+
+```bash
+simbox fabric plan --console-url https://console.example.org
+simbox fabric up --console-url https://console.example.org
+simbox fabric down --console-url https://console.example.org
+```
+
+Use `simbox verify --bundle-id com.example.MyApp` to compare launches and screenshots. Android also supports verification and sweeps with APK identity checks. Fabric builds, tests and device state capture/restore require `linux-x86sim` or `mac-native`. See [backend capabilities](docs/PARITY.md) for prerequisites.
 
 ---
 
@@ -396,7 +413,7 @@ simbox vm standby-bench macos26 --wait-ssh
 
 **Before deploying**, verify [Apple’s hosting and hardware restrictions](https://github.com/anshpay/simbox/blob/main/NOTICE.md#apple-licensing-risks). A private cloud account does not grant permission to upload Xcode or run Apple software on Linux.
 
-Start with the authenticated console on Linux amd64. It checks your host before you choose any downloads. The image includes no Apple software. A working console does not guarantee that a simulator can boot.
+The authenticated GHCR console image runs on Linux amd64 and arm64. Local x86Sim requires x86_64. It checks your host before you choose any downloads. The image includes no Apple software. A working console does not guarantee that a simulator can boot.
 
 ### Deploy with an AI agent
 
@@ -420,10 +437,12 @@ If the console reports `dev-only`, keep its isolation settings. [Pair your own L
 
 | Launch | What to expect |
 | --- | --- |
-| [Deploy on Railway](https://railway.com/new/template/p0lBDz) | Console and persistent storage verified. Local simulators unavailable on the tested host. Open **Simbox → Variables** for `SIMBOX_AUTH_TOKEN`. [Setup and limits](deploy/README.md#railway). |
+| [Deploy on Railway](https://railway.com/new/template/p0lBDz) | Console and persistent storage verified. The [nonroot trial](deploy/railway/README.md) requires engine confirmation. Simulator boot remains unverified. Open **Simbox → Variables** for `SIMBOX_AUTH_TOKEN`. [Setup and limits](deploy/README.md#railway). |
 | [Deploy to Render](https://render.com/deploy?repo=https://github.com/anshpay/simbox) | Paid service and 40 GB disk. Get the generated `SIMBOX_AUTH_TOKEN` from the service environment. |
 | [Deploy to DigitalOcean](https://cloud.digitalocean.com/apps/new?repo=https://github.com/anshpay/simbox/tree/main) | Temporary console only. Set `SIMBOX_AUTH_TOKEN` before launch. Local data disappears on redeploy. |
-| [Docker, Coolify, Dokploy or Linux VM](deploy/README.md#self-hosted) | Use Compose or Ubuntu cloud-init for a host you control. |
+| [Coolify](deploy/coolify/README.md) | Deploy the restricted Compose template with persistent storage. |
+| [Helm](deploy/helm/simbox/README.md) or [standalone Kubernetes](deploy/kubernetes/README.md) | Run a single console writer. The chart also supports outbound workers. |
+| [Docker, Dokploy or Linux VM](deploy/README.md#self-hosted) | Use Compose or Ubuntu cloud-init for a host you control. |
 | [Fly.io or RunPod](deploy/README.md#other-providers) | Manual setup. Check storage, instance availability and permissions first. |
 
 ```bash

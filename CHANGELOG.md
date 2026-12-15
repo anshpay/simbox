@@ -7,12 +7,56 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-15
+
 ### Added
-- `simbox dev setup metal` installs the Metal shader compiler and linker through x86sim v0.13.3 or later. Thanks to @tualatrix (#58).
+
+#### Simbox Fabric (Slices 1–4A)
+
+- Declare devices, nodes and policies in `simbox.toml`. Inspect inventory, explain placement and manage topology through the CLI. Track app bundles and evidence in a SHA-256 content-addressed store (#60).
+- Enroll outbound workers with `simbox join`. The mesh broker leases jobs and journals operations for recovery. The hybrid runner routes builds and tests locally or to opted-in workers and transfers verified artifacts (#61, #62).
+- Compare launches and screenshots with `simbox verify`, save evidence in portable `.simtrace` bundles and inspect or replay runs with `simbox replay` (#62).
+- Run visual, accessibility and iPhone Duo posture sweeps with `simbox sweep`. Capture and restore portable app-container fixtures with `simbox state`. Interop adapters support simlock, agent-device, Maestro and xtool (#65).
+- Added Darwin hardware checks, boot ownership evidence, parallel probes, conditional console frame requests and drivers for tethered iOS devices, Android emulators and Apple Silicon Tart VMs. The cross-process warm pool coordinates leases, standby and recovery (#75–#78).
+
+#### Cloud and deployment (Slice 4B)
+
+- Added the authenticated `simbox serve` console, host checks, deployment templates, guided setup, Railway template checks and an outbound Linux worker for restricted consoles (#33, #46, #47, #50).
+- Added a single-service Railway trial for engine-confirmed Darling nonroot mode. A generation check prevents stale in-flight probes from repopulating `_native_cache` after setup. Simulator boot on Railway remains unverified (#57).
+- Added a restricted Coolify Compose template, a single-writer Helm chart with optional outbound workers and standalone Kubernetes manifests (#86, #88).
+- The Dockerfile supports amd64 and arm64. KVM probing checks `KVM_GET_API_VERSION`. GHCR publishing builds and smoke-tests both images on native `linux/amd64` and `linux/arm64` runners before publishing multi-architecture manifests (#90, #98).
+
+#### Workflows and evidence (Phase 4)
+
+- Resolve named `[workflows.*]` entries with `simbox workflow list` and `simbox workflow run`. The `simbox.fabric.sharding` API distributes tests deterministically across policy-eligible local and mesh nodes (#91, #94).
+- Plan, apply and tear down distributed topology with `simbox fabric plan`, `simbox fabric up` and `simbox fabric down` using `--console-url`. Recovery checks the original worker enrollment (#100).
+- Android now supports `verify` and `sweep`. A standard-library binary AXML parser reads the package identity from the APK manifest before installation. Device state capture and restore remain limited to Apple simulators (#101).
+- Export self-contained offline HTML reports with `simbox sweep --html-report` using only the Python standard library (#96).
+- Added bounded, redacted crash and network diagnostics to `.simtrace` and strictly synthetic Keychain and environment fixtures to `.simstate` (#92, #93).
+- `simbox dev setup metal` installs the Metal shader compiler and linker through x86sim v0.13.3 or later. Thanks to @tualatrix (#58, #63).
+
+### Changed
+
+- `assess_upstream_compatibility` reports upstream x86sim release drift separately from feature support (#95).
+- Split warm-pool admission, boot verification and lease commit into separate steps, reducing `_warm_or_acquire_slot` from 1,510 to 136 lines (#97).
+- Added cloud checks on pull requests, faster container smoke tests, a local test runner, duration-based test scheduling and a single-writer review handoff validator (#45, #71–#74).
+- Clarified Apple licensing and submission risks, Kotlin iOS linking requirements, cellular limits and backend capabilities. Contract tests check README examples against the CLI (#44, #51, #87).
 
 ### Fixed
-- `simbox native boot` now applies `--timeout` to startup as well as the Home Screen wait. Each phase defaults to 360 seconds to allow for slow first boots and x86sim recovery (#67). Thanks to @MSedgeMC for the startup fix (#68).
-- Dev builds and `simbox dev pod` now use a UTF-8 locale so CocoaPods can normalize project paths. Thanks to @omarmaarouf18 for diagnosing and testing the Flutter failure (#54).
+
+- `simbox native boot` applies `--timeout` to startup and the Home Screen wait, each with a 360-second default. Missing-frame diagnostics point to device status and launcher logs. Thanks to @MSedgeMC for the startup fix (#67, #68, #80).
+- Restored socket timeouts after bounded reads and enforced the remaining deadline (#81). Replaced regex matching of `QEMU_CONFIGURE` with a Bash-aware scanner (#82). Thanks to @MSedgeMC for both fixes.
+- Aligned CLI backend choices and advertised capabilities with executable steps. Verification and sweeps now share artifact identity and preflight checks (#84, #85).
+- Verified dedicated x86sim scope helpers and added a Linux pidfd syscall fallback (#79). Immediate refreeze now retries verified late `SIGSTOP` members within a bounded window (#MAIN-2, #89).
+- Prevented a canceled `debloat-macos.sh` watchdog subshell from running the parent’s `EXIT` cleanup and deleting captured output (#99).
+- Hardened Swift tool discovery, bounded command output and JSON parsing, and checked XCTest readiness (#43). Dev builds and CocoaPods now use UTF-8. Thanks to @omarmaarouf18 for diagnosing and testing the Flutter failure (#54, #63).
+- Kept runtime disk checks finite on catalog overflow, surfaced invalid home and VM paths as structured errors, and resolved the original SSH port before snapshot restore (#30, #32).
+- Made the jemalloc ABI probe test deterministic when running as root (#69).
+
+### Security
+
+- Enforced mandatory Apple-hardware policy at the `PolicyRouter` boundary for signing, archiving, release, Kotlin/Native linking and Xcode assets (#83).
+- Rejected malformed and non-default HTTPS ports during URL validation (#28).
 
 ## [0.1.1] - 2026-12-11
 
@@ -57,6 +101,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Reorganized `COMMON_ISSUES.md` by engineering topic while retaining all security, concurrency, and Bash 3.2 invariants.
 - Refactored monolithic test modules into focused per-package test suites preserving all regression coverage.
 
-[Unreleased]: https://github.com/anshpay/simbox/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/anshpay/simbox/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/anshpay/simbox/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/anshpay/simbox/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/anshpay/simbox/releases/tag/v0.1.0

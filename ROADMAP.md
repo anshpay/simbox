@@ -71,7 +71,7 @@ Connect Linux GPU/KVM workstations and team-owned Macs into a single self-hosted
   - Runs on eligible `linux-x86sim` and `mac-native` nodes. Remote execution requires worker opt-in and a configured workspace. Hardware policy alone cannot make a backend execute a step.
   - Uses SHA-256 identifiers for content-addressed artifacts.
 - **Cross-Backend Differential Verification (`simbox verify`)**
-  - Compares app launch outcomes and screenshots across eligible `linux-x86sim` and `mac-native` nodes.
+  - Compares app launches and screenshots across eligible nodes for the selected platform, including Android emulators.
 - **Portable `.simtrace` Failure Bundles (`simbox replay`)**
   - Can record execution evidence and screenshots in a portable `.simtrace` bundle for inspection and replay.
 
@@ -79,7 +79,7 @@ Connect Linux GPU/KVM workstations and team-owned Macs into a single self-hosted
 
 ## Slice 3 — Visual/Foldable Sweeps, Portable State & Ecosystem Interop *(Implemented)*
 
-Visual sweeps and device state capture/restore run on `linux-x86sim` and `mac-native`. Available UI axes depend on the runtime and driver.
+Visual sweeps run on `linux-x86sim`, `mac-native` and `android`. Available UI axes depend on the runtime and driver.
 
 - **Visual, Foldable, Liquid-Glass & Accessibility Matrix Runner (`simbox sweep`)**
   - Fans out declarative UI captures and accessibility audits across device families (iPhone, iPad, Watch, TV, Vision) and foldable **iPhone Duo** postures (`folded`, `unfolded`, `both`), light/dark/Liquid-Glass appearances, Dynamic Type scales, and locales (`simbox/fabric/sweep.py`).
@@ -110,22 +110,25 @@ The additional drivers cover device lifecycle and selected app operations. Live 
 
 ---
 
-## Slice 4B — Run-Everywhere Deployment *(Planned)*
+## Slice 4B — Cloud deployment *(Implemented)*
 
-Scale cleanly from a single developer laptop to Kubernetes and cloud clusters.
-
-- **Run-Everywhere Deployment**
-  - Official **Helm chart & Kubernetes manifests** for self-hosted control planes and GPU/KVM node pools.
-  - **Multi-arch OCI images** (`linux/amd64` and `linux/arm64`) with restricted CPU-only console compatibility preserved on every release.
-  - A dedicated **Coolify** template. Existing Compose instructions and hosted provider shortcuts are listed in the [deployment guide](deploy/README.md).
+- The GHCR publishing workflow builds and smoke-tests both console images natively on `linux/amd64` and `linux/arm64` before assembling multi-architecture manifests. Restricted CPU-only startup remains supported. KVM detection checks `KVM_GET_API_VERSION`.
+- Choose the [restricted Coolify Compose template](deploy/coolify/README.md), [single-writer Helm chart with optional outbound workers](deploy/helm/simbox/README.md) or [standalone Kubernetes manifests](deploy/kubernetes/README.md).
+- The [Railway trial](deploy/railway/README.md) checks for engine-confirmed Darling nonroot support. Local simulator boot on Railway remains unverified.
 
 ---
 
-## Phase 4 workflow follow-ups *(Planned)*
+## Phase 4 workflows and reliability *(Implemented)*
 
-- Execute named `[workflows.*]` entries. Today they are validated and inventoried, and `simbox up` / `simbox down` operate locally.
-- Add Android APK identity and sweep support before enabling Android differential verification and visual sweeps.
-- Connect Tart app operations to explicit guest sessions. Physical iOS screenshot capture remains unavailable.
+- List named `[workflows.*]` entries with `simbox workflow list` and run command steps with `simbox workflow run`. The `simbox.fabric.sharding` Python API partitions tests deterministically across eligible local and mesh nodes.
+- Use `simbox fabric plan`, `simbox fabric up` and `simbox fabric down` with `--console-url` for worker placement and recovery tied to the enrolled worker.
+- Android verification and sweeps use the APK’s binary manifest for package identity. Export a self-contained offline report with `simbox sweep --html-report`.
+- Attach bounded, redacted crash and network diagnostics to `.simtrace` bundles. Package synthetic Keychain and environment fixtures in `.simstate` archives.
+- Immediate refreeze retries late process stops within a fixed deadline. Warm-pool admission, boot verification and lease commit have separate checks. The guest watchdog preserves parent captures, and upstream compatibility checks distinguish version drift from feature support.
+
+### Remaining work
+
+Verify the Darwin and Android drivers on live hosts. Tart app operations still need explicit guest sessions. Physical iOS screenshot capture remains unavailable.
 
 ---
 

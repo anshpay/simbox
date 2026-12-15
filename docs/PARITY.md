@@ -28,7 +28,7 @@ Live results cover the measured host and operation. They do not establish end-to
 
 ## Capability & Parity Matrix
 
-**Fabric workflows.** The executable backends for `build`, `test`, `verify`, `sweep` and device `state` capture/restore are `linux-x86sim` and `mac-native`. A ready runtime, suitable tools and compatible app are still required. Offline bundle inspection needs no device.
+**Fabric workflows.** Only `linux-x86sim` and `mac-native` run all five operations (`build`, `test`, `verify`, `sweep` and device `state` capture/restore). Android also runs `verify` and `sweep`. A ready runtime, suitable tools and compatible app are still required. Offline bundle inspection needs no device.
 
 | Backend | Host or guest toolchain capability | Implemented fabric operations and limits |
 | --- | --- | --- |
@@ -37,10 +37,10 @@ Live results cover the measured host and operation. They do not establish end-to
 | `mac-native` | Installed Xcode runtimes, XCTest, signing and archiving with the appropriate credentials. Gradle and Kotlin/Native can link iOS binaries on the Mac. | Simulator inventory, creation, boot, shutdown, install, launch, screenshot and the five workflows above. Runs locally or as an outbound worker. |
 | `mac-tart-vm` | The VM image determines which Xcode tools and runtimes are available. | VM lifecycle, suspend/resume and a two-VM admission limit. Install, launch and screenshot fail closed because they require an explicit guest SSH session. The driver never substitutes the host Mac. |
 | `physical-ios` | Xcode on the paired Mac can provision and test signed apps. | Inventory, readiness checks, install and launch. Lifecycle calls protect the physical device from power changes. No driver screenshot support. |
-| `android` | ADB and the emulator provide Quick Boot, APK installation, activity launch and PNG capture. Gradle can run Android tests independently. | The Phase 1 capability contract advertises `boot` and `dev-run`. Driver support for APK installation and screenshots alone is insufficient for verification or sweeps. APK identity and sweep support are pending. |
+| `android` | ADB and the emulator provide Quick Boot, APK installation, activity launch and PNG capture. Gradle can run Android tests independently. | Supports `boot`, `dev-run`, `verify` and `sweep`. Device state capture and restore remain limited to Apple simulators. |
 | `external-interop` | Capabilities depend on the installed tool. | CLI adapters for leases, device binding, flows and xtool. No independent `SimboxDriver` lifecycle. |
 
-On revisions before the Phase 1 capability correction, Android probes can also report `verify` and `sweep`, and some CLI filters accept the Linux VM backend. Those selections cannot execute these workflows.
+For an APK, Simbox reads the authoritative package name from the binary AXML in `AndroidManifest.xml` using only the Python standard library. Verification and sweeps reject a conflicting bundle ID before installation. Live emulator sign-off remains pending.
 
 ---
 
@@ -48,7 +48,7 @@ On revisions before the Phase 1 capability correction, Android probes can also r
 
 - `enforce_mandatory_policy` requires Apple hardware for `sign`, `archive`, `release`, `kmp-link` and `xcode-asset`. Setting `require_apple_hardware_for = []` preserves all five requirements. Projects can add more.
 - Both `apple-hardware` and `physical-device` satisfy the provenance check. The backend must also support the requested step and meet routing constraints. Routing enforces hardware provenance. It cannot confer legal compliance or supply signing credentials.
-- Declared `[nodes.*]` entries contribute inventory to `simbox fabric nodes` and `simbox fabric route`. Execution needs live capabilities. Use `simbox join` to enroll outbound workers for mesh-aware commands. `simbox up` and `simbox down` manage local topology.
+- Declared `[nodes.*]` entries contribute inventory to `simbox fabric nodes` and `simbox fabric route`. Execution needs live capabilities. Use `simbox join` to enroll outbound workers for mesh-aware commands. Topology defaults to local drivers. Pass `--console-url` to `simbox fabric plan`, `simbox fabric up` and `simbox fabric down` to include enrolled workers.
 
 ---
 

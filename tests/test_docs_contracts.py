@@ -188,6 +188,7 @@ class TestDocsContracts:
         assert len(checked_commands) >= 8, (
             f"Expected fabric/up/down quickstart commands in docs, found {checked_commands!r}"
         )
+        assert any(cmd.startswith("simbox fabric plan --console-url ") for cmd in checked_commands)
         assert any(cmd.startswith("simbox fabric init") for cmd in checked_commands)
         assert any(cmd.startswith("simbox fabric validate") for cmd in checked_commands)
         assert any(cmd.startswith("simbox fabric nodes") for cmd in checked_commands)
@@ -233,9 +234,6 @@ class TestDocsContracts:
 
         for doc_path in _DOC_PATHS:
             text = doc_path.read_text(encoding="utf-8")
-            assert "simbox fabric plan" not in text, (
-                f"Removed nonexistent command 'simbox fabric plan' still present in {doc_path.name}"
-            )
             assert "simbox fabric inspect" not in text, (
                 f"Removed nonexistent command 'simbox fabric inspect' still in {doc_path.name}"
             )
