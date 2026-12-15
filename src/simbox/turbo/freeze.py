@@ -2076,9 +2076,102 @@ def _verify_cgroup_frozen_membership(
             )
 
 
+_SIGINT_DEFER_DEPTH = 0
+_SIGINT_DEFER_PENDING = False
+_SIGINT_DEFER_PREV_HANDLER: Any = None
+_SIGINT_DEFER_SHOULD_UNBLOCK = False
+
+
+def _record_deferred_sigint(_signum: int, _frame: Any) -> None:
+    global _SIGINT_DEFER_PENDING
+    _SIGINT_DEFER_PENDING = True
+
+
 @contextlib.contextmanager
 def _defer_sigint() -> Iterator[None]:
-    """Defer ``SIGINT`` across a short descriptor-close and ownership-update critical section."""
+    """Defer ``SIGINT`` across a short descriptor-close and ownership-update critical section.
+
+    On the main thread, installs a deferring Python ``SIGINT`` handler alongside thread-level
+    ``SIG_BLOCK`` so a ``SIGINT`` delivered to any thread (including an unmasked sibling thread)
+    cannot raise ``KeyboardInterrupt`` between ``os.close(fd)`` and clearing ownership. On
+    non-main threads, blocks ``SIGINT`` on the calling thread (Python only runs signal handlers
+    on the main thread).
+    """
+    global _SIGINT_DEFER_DEPTH, _SIGINT_DEFER_PENDING
+    global _SIGINT_DEFER_PREV_HANDLER, _SIGINT_DEFER_SHOULD_UNBLOCK
+
+    if threading.current_thread() is threading.main_thread():
+        if _SIGINT_DEFER_DEPTH == 0:
+            prev_handler: Any = None
+            installed_handler = False
+            should_unblock = False
+            try:
+                _SIGINT_DEFER_PENDING = False
+                cur = signal.getsignal(signal.SIGINT)
+                if callable(cur):
+                    prev_handler = signal.signal(signal.SIGINT, _record_deferred_sigint)
+                    installed_handler = True
+                if hasattr(signal, "pthread_sigmask"):
+                    try:
+                        prev_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+                        should_unblock = signal.SIGINT not in prev_mask
+                    except (OSError, ValueError):
+                        should_unblock = False
+            except BaseException:
+                pending_on_err = False
+                try:
+                    if should_unblock and hasattr(signal, "pthread_sigmask"):
+                        with contextlib.suppress(OSError, ValueError):
+                            signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT})
+                    pending_on_err = _SIGINT_DEFER_PENDING
+                    _SIGINT_DEFER_PENDING = False
+                finally:
+                    if installed_handler:
+                        with contextlib.suppress(OSError, ValueError):
+                            signal.signal(signal.SIGINT, prev_handler)
+                if _SIGINT_DEFER_PENDING:
+                    pending_on_err = True
+                    _SIGINT_DEFER_PENDING = False
+                if pending_on_err:
+                    if should_unblock or not callable(prev_handler):
+                        with contextlib.suppress(OSError, ValueError):
+                            signal.raise_signal(signal.SIGINT)
+                    else:
+                        prev_handler(signal.SIGINT, None)
+                raise
+            _SIGINT_DEFER_PREV_HANDLER = prev_handler
+            _SIGINT_DEFER_SHOULD_UNBLOCK = should_unblock
+        _SIGINT_DEFER_DEPTH += 1
+        try:
+            yield
+        finally:
+            _SIGINT_DEFER_DEPTH -= 1
+            if _SIGINT_DEFER_DEPTH == 0:
+                prev = _SIGINT_DEFER_PREV_HANDLER
+                unblock = _SIGINT_DEFER_SHOULD_UNBLOCK
+                _SIGINT_DEFER_PREV_HANDLER = None
+                _SIGINT_DEFER_SHOULD_UNBLOCK = False
+                pending = False
+                try:
+                    if unblock and hasattr(signal, "pthread_sigmask"):
+                        with contextlib.suppress(OSError, ValueError):
+                            signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT})
+                    pending = _SIGINT_DEFER_PENDING
+                    _SIGINT_DEFER_PENDING = False
+                finally:
+                    if prev is not None:
+                        with contextlib.suppress(OSError, ValueError):
+                            signal.signal(signal.SIGINT, prev)
+                if _SIGINT_DEFER_PENDING:
+                    pending = True
+                    _SIGINT_DEFER_PENDING = False
+                if pending:
+                    if unblock or not callable(prev):
+                        signal.raise_signal(signal.SIGINT)
+                    else:
+                        prev(signal.SIGINT, None)
+        return
+
     if not hasattr(signal, "pthread_sigmask"):
         yield
         return
@@ -2096,23 +2189,49 @@ def _defer_sigint() -> Iterator[None]:
                 signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT})
 
 
+def _run_deferred_drain(
+    has_remaining: Callable[[], bool],
+    drain_fn: Callable[[], None],
+    exc_box: list[BaseException],
+) -> BaseException | None:
+    """Run ``drain_fn`` under ``_defer_sigint()``, draining untouched fds on entry interrupt."""
+    for attempt in range(2):
+        if not has_remaining():
+            break
+        try:
+            with _defer_sigint():
+                drain_fn()
+        except BaseException as exc:
+            if not exc_box:
+                exc_box.append(exc)
+            if attempt == 1 and has_remaining():
+                try:
+                    drain_fn()
+                except BaseException as fb_exc:
+                    if not exc_box:
+                        exc_box.append(fb_exc)
+    return exc_box[0] if exc_box else None
+
+
 def _close_fd_slots(
     fds: list[int],
     *,
     closer: Callable[[int], None] | None = None,
 ) -> BaseException | None:
-    """Close every open descriptor in ``fds`` once with SIGINT deferred across all slots.
+    """Close every open descriptor in ``fds`` once with SIGINT deferred across close and clear.
 
-    Each slot remains owned until its close completes and is cleared to ``-1`` inside the
-    deferred critical section so a completed close is never retried. If a non-OSError
-    interruption (e.g., injected ``KeyboardInterrupt``) fires on a slot, remaining slots are
-    still drained and the interrupted slot is closed once if ``F_GETFD`` shows it is still open.
+    Each slot remains owned until its close is entered inside the SIGINT-deferred section.
+    Once ``close(fd)`` is invoked, ownership is unconditionally released and ``close(fd)`` is
+    never retried based on the numeric descriptor (which another thread may already have reused).
+    If entry into ``_defer_sigint()`` is interrupted before closing starts, untouched slots remain
+    owned and are drained before returning the first captured interruption.
     """
     if all(fd < 0 for fd in fds):
         return None
     close_fn = os.close if closer is None else closer
-    first_exc: BaseException | None = None
-    with _defer_sigint():
+    exc_box: list[BaseException] = []
+
+    def _drain() -> None:
         for idx in range(len(fds)):
             fd = fds[idx]
             if fd < 0:
@@ -2122,17 +2241,12 @@ def _close_fd_slots(
             except OSError:
                 pass
             except BaseException as exc:
-                if first_exc is None:
-                    first_exc = exc
-                try:
-                    fcntl.fcntl(fd, fcntl.F_GETFD)
-                except OSError:
-                    pass
-                else:
-                    with contextlib.suppress(BaseException):
-                        close_fn(fd)
-            fds[idx] = -1
-    return first_exc
+                if not exc_box:
+                    exc_box.append(exc)
+            finally:
+                fds[idx] = -1
+
+    return _run_deferred_drain(lambda: any(fd >= 0 for fd in fds), _drain, exc_box)
 
 
 def _close_tracked_handles(
@@ -2140,12 +2254,13 @@ def _close_tracked_handles(
     *,
     closer: Callable[[int], None] | None = None,
 ) -> None:
-    """Close every pidfd in ``handles`` once with SIGINT deferred, draining all on interrupt."""
+    """Close every pidfd in ``handles`` once with SIGINT deferred, never retrying a closed fd."""
     if not handles:
         return
     close_fn = os.close if closer is None else closer
-    first_exc: BaseException | None = None
-    with _defer_sigint():
+    exc_box: list[BaseException] = []
+
+    def _drain() -> None:
         while handles:
             _pid, _st, fd = handles[-1]
             try:
@@ -2153,16 +2268,12 @@ def _close_tracked_handles(
             except OSError:
                 pass
             except BaseException as exc:
-                if first_exc is None:
-                    first_exc = exc
-                try:
-                    fcntl.fcntl(fd, fcntl.F_GETFD)
-                except OSError:
-                    pass
-                else:
-                    with contextlib.suppress(BaseException):
-                        close_fn(fd)
-            handles.pop()
+                if not exc_box:
+                    exc_box.append(exc)
+            finally:
+                handles.pop()
+
+    first_exc = _run_deferred_drain(lambda: bool(handles), _drain, exc_box)
     if first_exc is not None:
         raise first_exc
 
@@ -2172,27 +2283,30 @@ def _pop_and_close_last_handle(
     *,
     closer: Callable[[int], None] | None = None,
 ) -> None:
-    """Close and remove the latest pidfd in ``handles`` without leaking on interrupt."""
+    """Close and remove the latest pidfd in ``handles`` without leaking or closing a reused fd."""
     if not handles:
         return
     close_fn = os.close if closer is None else closer
-    first_exc: BaseException | None = None
-    with _defer_sigint():
+    exc_box: list[BaseException] = []
+    closed_one = False
+
+    def _close_last() -> None:
+        nonlocal closed_one
+        if closed_one or not handles:
+            return
         _pid, _st, fd = handles[-1]
         try:
             close_fn(fd)
         except OSError:
             pass
         except BaseException as exc:
-            first_exc = exc
-            try:
-                fcntl.fcntl(fd, fcntl.F_GETFD)
-            except OSError:
-                pass
-            else:
-                with contextlib.suppress(BaseException):
-                    close_fn(fd)
-        handles.pop()
+            if not exc_box:
+                exc_box.append(exc)
+        finally:
+            closed_one = True
+            handles.pop()
+
+    first_exc = _run_deferred_drain(lambda: not closed_one and bool(handles), _close_last, exc_box)
     if first_exc is not None:
         raise first_exc
 
@@ -2210,30 +2324,54 @@ def _write_cgroup_freeze_value(
 ) -> tuple[int, int]:
     if value not in {"0", "1"}:
         raise HostCheckError(f"Invalid cgroup.freeze value: {value!r}")
-    fd, cg_dir_fd, cg_dev, cg_ino = _open_dedicated_cgroup_handles(
-        freeze_file,
-        device_name,
-        cgroup_root=cgroup_root,
-        open_mode=os.O_WRONLY,
-        allowed_pids=allowed_pids,
-        expected_identity=expected_identity,
-    )
-    fd_slots = [cg_dir_fd, fd]  # slot 0 = cg_dir_fd, slot 1 = freeze fd
+    fd_slots = [-1, -1]  # slot 0 = cg_dir_fd, slot 1 = freeze fd
     write_attempted = False
+    cg_dev = -1
+    cg_ino = -1
 
     def _try_revert_freeze() -> bool:
         freeze_fd = fd_slots[1]
-        if freeze_fd < 0:
-            return False
-        with contextlib.suppress(OSError):
-            os.lseek(freeze_fd, 0, os.SEEK_SET)
+        if freeze_fd >= 0:
+            with contextlib.suppress(OSError):
+                os.lseek(freeze_fd, 0, os.SEEK_SET)
+            try:
+                os.write(freeze_fd, b"0\n")
+                return True
+            except OSError:
+                return False
+        reopen_slots = [-1, -1]
         try:
-            os.write(freeze_fd, b"0\n")
+            with _defer_sigint():
+                re_fd, re_dir_fd, _re_dev, _re_ino = _open_dedicated_cgroup_handles(
+                    freeze_file,
+                    device_name,
+                    cgroup_root=cgroup_root,
+                    open_mode=os.O_WRONLY,
+                    expected_identity=(cg_dev, cg_ino),
+                )
+                reopen_slots[0] = re_dir_fd
+                reopen_slots[1] = re_fd
+            os.write(reopen_slots[1], b"0\n")
             return True
-        except OSError:
+        except _CgroupGoneError:
+            return True
+        except (SimboxError, OSError):
             return False
+        finally:
+            _close_fd_slots(reopen_slots)
 
     try:
+        with _defer_sigint():
+            fd, cg_dir_fd, cg_dev, cg_ino = _open_dedicated_cgroup_handles(
+                freeze_file,
+                device_name,
+                cgroup_root=cgroup_root,
+                open_mode=os.O_WRONLY,
+                allowed_pids=allowed_pids,
+                expected_identity=expected_identity,
+            )
+            fd_slots[0] = cg_dir_fd
+            fd_slots[1] = fd
         payload = f"{value}\n".encode("ascii")
         if value == "1" and out_identity is not None:
             out_identity.clear()

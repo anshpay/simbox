@@ -12,7 +12,7 @@ import secrets
 import signal
 import stat
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -730,97 +730,194 @@ def _refreeze_resumed_pids_best_effort(
     clean_dev: str,
     my_uid: int,
     proc_root: Path | None,
+    freeze_dir: Path | None = None,
     wait_stopped_timeout: float = 2.0,
 ) -> bool:
-    """Re-send SIGSTOP to resumed PIDs; return True only when every PID is stopped or exited."""
-    all_refrozen = True
-    signaled: list[tuple[int, int]] = []
-    for r_pid, r_start in resumed_pids:
-        fd_slot = [-1]
-        try:
-            r_pidfd = _open_verified_pidfd(r_pid, my_uid, r_start, proc_root=proc_root)
-            if r_pidfd is None:
-                try:
-                    cur = read_proc_uid_state_and_starttime(
-                        r_pid, proc_root=proc_root, raise_on_io_error=True
+    """Re-send SIGSTOP to resumed PIDs; return True only when every PID stays stopped or exited."""
+    lock_cm = (
+        _dir_advisory_lock(freeze_dir, ".freeze.lock")
+        if freeze_dir is not None
+        else contextlib.nullcontext()
+    )
+    with lock_cm:
+        all_refrozen = True
+        signaled: list[tuple[int, int]] = []
+        for r_pid, r_start in resumed_pids:
+            fd_slot = [-1]
+            body_exc: BaseException | None = None
+            try:
+                r_pidfd = _open_verified_pidfd(r_pid, my_uid, r_start, proc_root=proc_root)
+                if r_pidfd is None:
+                    try:
+                        cur = read_proc_uid_state_and_starttime(
+                            r_pid, proc_root=proc_root, raise_on_io_error=True
+                        )
+                    except OSError:
+                        cur = None
+                    if cur is None and probe_pid_liveness_independent(r_pid) == "exited":
+                        continue
+                    if cur is not None and (cur[0] != my_uid or cur[2] != r_start):
+                        continue
+                    all_refrozen = False
+                    logger.warning(
+                        "Could not verify PID %d for %r during thaw rollback",
+                        r_pid,
+                        clean_dev,
                     )
-                except OSError:
-                    cur = None
-                if cur is None and probe_pid_liveness_independent(r_pid) == "exited":
                     continue
-                if cur is not None and (cur[0] != my_uid or cur[2] != r_start):
-                    continue
+                fd_slot[0] = r_pidfd
+                signal.pidfd_send_signal(r_pidfd, signal.SIGSTOP)
+                signaled.append((r_pid, r_start))
+            except ProcessLookupError:
+                continue
+            except OSError as stop_exc:
                 all_refrozen = False
                 logger.warning(
-                    "Could not verify PID %d for %r during thaw rollback",
+                    "Failed to re-freeze PID %d for %r after thaw error: %s",
                     r_pid,
                     clean_dev,
+                    stop_exc,
                 )
-                continue
-            fd_slot[0] = r_pidfd
-            signal.pidfd_send_signal(r_pidfd, signal.SIGSTOP)
-            signaled.append((r_pid, r_start))
-        except ProcessLookupError:
-            continue
-        except OSError as stop_exc:
-            all_refrozen = False
+            except BaseException as exc:
+                body_exc = exc
+                raise
+            finally:
+                close_exc = close_fd_slots(fd_slot)
+                if close_exc is not None and body_exc is None:
+                    raise close_exc
+
+        if not all_refrozen or not signaled:
+            return all_refrozen
+        if freeze_dir is None:
             logger.warning(
-                "Failed to re-freeze PID %d for %r after thaw error: %s",
-                r_pid,
+                "Refusing to confirm re-freeze for %r without freeze-directory lock serialization",
                 clean_dev,
-                stop_exc,
             )
-        finally:
-            close_fd_slots(fd_slot)
+            return False
 
-    if not all_refrozen or not signaled:
-        return all_refrozen
-
-    deadline = time.monotonic() + max(0.0, wait_stopped_timeout)
-    while True:
-        pending: list[tuple[int, int]] = []
-        for s_pid, s_start in signaled:
+        def _classify_pid(
+            s_pid: int, s_start: int
+        ) -> Literal["stopped", "done", "running", "unverifiable"]:
             try:
                 info = read_proc_uid_state_and_starttime(
                     s_pid, proc_root=proc_root, raise_on_io_error=True
                 )
             except OSError as exc:
                 if probe_pid_liveness_independent(s_pid) == "exited":
-                    continue
+                    return "done"
                 logger.warning(
                     "Could not confirm re-frozen stopped state for PID %d (%r): %s",
                     s_pid,
                     clean_dev,
                     exc,
                 )
-                return False
+                return "unverifiable"
             if info is None:
                 if probe_pid_liveness_independent(s_pid) == "exited":
-                    continue
+                    return "done"
                 logger.warning(
                     "PID %d (%r) status/stat unavailable during thaw rollback without "
                     "confirmed exit",
                     s_pid,
                     clean_dev,
                 )
-                return False
+                return "unverifiable"
             cur_uid, cur_state, cur_st = info
-            if cur_uid != my_uid or cur_st != s_start:
-                continue
-            if cur_state in {"T", "t", "Z", "X"}:
-                continue
-            pending.append((s_pid, s_start))
-        if not pending:
-            return True
-        if time.monotonic() >= deadline:
-            logger.warning(
-                "PID(s) %r for %r did not reach stopped state within %.2fs during thaw rollback",
-                [p for p, _ in pending],
-                clean_dev,
-                wait_stopped_timeout,
-            )
+            if cur_uid != my_uid or cur_st != s_start or cur_state in {"Z", "X"}:
+                return "done"
+            if cur_state in {"T", "t"}:
+                return "stopped"
+            return "running"
+
+        confirmed_stopped: set[tuple[int, int]] = set()
+        deadline = time.monotonic() + max(0.0, wait_stopped_timeout)
+        while True:
+            pending: list[tuple[int, int]] = []
+            for s_pid, s_start in signaled:
+                status = _classify_pid(s_pid, s_start)
+                if status == "unverifiable":
+                    return False
+                if status == "done":
+                    continue
+                if status == "stopped":
+                    confirmed_stopped.add((s_pid, s_start))
+                    continue
+                if (s_pid, s_start) in confirmed_stopped:
+                    logger.warning(
+                        "PID %d for %r resumed concurrently during thaw rollback confirmation",
+                        s_pid,
+                        clean_dev,
+                    )
+                    return False
+                pending.append((s_pid, s_start))
+            if not pending:
+                # Re-verify every signaled PID in a confirmation pass so a concurrent resume
+                # of an earlier PID while checking later PIDs cannot report a stale True.
+                for s_pid, s_start in signaled:
+                    if _classify_pid(s_pid, s_start) not in {"stopped", "done"}:
+                        logger.warning(
+                            "PID %d for %r did not remain stopped during final thaw rollback "
+                            "confirmation",
+                            s_pid,
+                            clean_dev,
+                        )
+                        return False
+                return True
+            if time.monotonic() >= deadline:
+                logger.warning(
+                    "PID(s) %r for %r did not reach stopped state within %.2fs during rollback",
+                    [p for p, _ in pending],
+                    clean_dev,
+                    wait_stopped_timeout,
+                )
+                return False
+            time.sleep(0.01)
+
+
+def _resume_verified_pid(
+    pid: int,
+    starttime: int,
+    *,
+    clean_dev: str,
+    my_uid: int,
+    proc_root: Path | None,
+    maybe_resumed_pids: list[tuple[int, int]],
+    on_before_signal: Callable[[], None],
+    on_not_resumed: Callable[[], None],
+) -> bool:
+    """Send SIGCONT to one verified PID; return True if resumed or False if vanished."""
+    pidfd_slot = [-1]
+    body_exc: BaseException | None = None
+    try:
+        pidfd = _open_verified_pidfd(pid, my_uid, starttime, proc_root=proc_root)
+        if pidfd is None:
             return False
-        time.sleep(0.01)
+        pidfd_slot[0] = pidfd
+        on_before_signal()
+        maybe_resumed_pids.append((pid, starttime))
+        try:
+            signal.pidfd_send_signal(pidfd, signal.SIGCONT)
+        except ProcessLookupError:
+            maybe_resumed_pids.pop()
+            on_not_resumed()
+            return False
+        except OSError as exc:
+            maybe_resumed_pids.pop()
+            on_not_resumed()
+            raise IphoneBridgeError(f"Failed to resume PID {pid} for {clean_dev!r}: {exc}") from exc
+        return True
+    except OSError as exc:
+        body_exc = exc
+        raise IphoneBridgeError(
+            f"Failed to open handle for PID {pid} ({clean_dev!r}): {exc}"
+        ) from exc
+    except BaseException as exc:
+        body_exc = exc
+        raise
+    finally:
+        close_exc = close_fd_slots(pidfd_slot)
+        if close_exc is not None and body_exc is None:
+            raise close_exc
 
 
 def _extract_canonical_uuids(
@@ -1493,6 +1590,7 @@ class TurboPoolMixin(TurboAutomationMixin):
             record: FrozenDeviceRecord | None = None
             saved = False
             write_started = False
+            uncertain_handled = False
             cg_dev: int | None = None
             cg_ino: int | None = None
             cg_identity_box: list[tuple[int, int]] = []
@@ -1511,7 +1609,9 @@ class TurboPoolMixin(TurboAutomationMixin):
                         cg_dev, cg_ino = _write_cgroup_freeze_value(cg_file, "1", **cg_kwargs)
                     except _CgroupFreezeUncertainError as exc:
                         # Persist an actionable record so the operator can still thaw the cgroup.
-                        uncertain_record = FrozenDeviceRecord(
+                        # Keep ``record`` and ``cg_identity_box`` available until the save finishes
+                        # so an interrupt before replacement still enters guarded rollback/recovery.
+                        record = FrozenDeviceRecord(
                             device=clean_dev,
                             method="cgroup_v2",
                             frozen_at=now_iso,
@@ -1520,15 +1620,18 @@ class TurboPoolMixin(TurboAutomationMixin):
                             cgroup_dev=exc.cgroup_dev,
                             cgroup_ino=exc.cgroup_ino,
                         )
-                        cg_identity_box.clear()
                         try:
-                            atomic_write_json(state_file, uncertain_record.to_dict())
+                            atomic_write_json(state_file, record.to_dict())
                         except OSError as save_exc:
+                            uncertain_handled = True
+                            cg_identity_box.clear()
                             raise IphoneBridgeError(
                                 f"Cgroup freeze for {clean_dev!r} could not be confirmed or "
                                 f"reverted and saving recovery state {state_file} failed "
                                 f"({save_exc}); unfreeze manually with: echo 0 > {cg_file}"
                             ) from exc
+                        uncertain_handled = True
+                        cg_identity_box.clear()
                         if exc.cause is not None and not isinstance(exc.cause, Exception):
                             raise exc.cause from exc
                         raise IphoneBridgeError(exc.message) from exc
@@ -1619,36 +1722,37 @@ class TurboPoolMixin(TurboAutomationMixin):
                     )
                     _clear_thaw_repair_marker(state_file.parent, clean_dev)
             except BaseException as exc:
-                if record is None and cg_file is not None:
-                    eff_cg_dev = cg_dev
-                    eff_cg_ino = cg_ino
-                    if (eff_cg_dev is None or eff_cg_ino is None) and cg_identity_box:
-                        eff_cg_dev, eff_cg_ino = cg_identity_box[0]
-                    if eff_cg_dev is not None and eff_cg_ino is not None:
-                        record = FrozenDeviceRecord(
-                            device=clean_dev,
-                            method="cgroup_v2",
-                            frozen_at=now_iso,
-                            cgroup_freeze_file=str(cg_file),
-                            pids=tuple(pids),
-                            cgroup_dev=eff_cg_dev,
-                            cgroup_ino=eff_cg_ino,
+                if not uncertain_handled:
+                    if record is None and cg_file is not None:
+                        eff_cg_dev = cg_dev
+                        eff_cg_ino = cg_ino
+                        if (eff_cg_dev is None or eff_cg_ino is None) and cg_identity_box:
+                            eff_cg_dev, eff_cg_ino = cg_identity_box[0]
+                        if eff_cg_dev is not None and eff_cg_ino is not None:
+                            record = FrozenDeviceRecord(
+                                device=clean_dev,
+                                method="cgroup_v2",
+                                frozen_at=now_iso,
+                                cgroup_freeze_file=str(cg_file),
+                                pids=tuple(pids),
+                                cgroup_dev=eff_cg_dev,
+                                cgroup_ino=eff_cg_ino,
+                            )
+                    if record is not None and (saved or write_started or not stopped_handles):
+                        self._rollback_freeze(
+                            record,
+                            state_file,
+                            saved=saved,
+                            proc_root=proc_root,
+                            cgroup_root=cgroup_root,
                         )
-                if record is not None and (saved or write_started or not stopped_handles):
-                    self._rollback_freeze(
-                        record,
-                        state_file,
-                        saved=saved,
-                        proc_root=proc_root,
-                        cgroup_root=cgroup_root,
-                    )
-                elif stopped_handles:
-                    self._rollback_early_sigstop_handles(
-                        stopped_handles,
-                        clean_dev=clean_dev,
-                        now_iso=now_iso,
-                        state_file=state_file,
-                    )
+                    elif stopped_handles:
+                        self._rollback_early_sigstop_handles(
+                            stopped_handles,
+                            clean_dev=clean_dev,
+                            now_iso=now_iso,
+                            state_file=state_file,
+                        )
                 if isinstance(exc, OSError):
                     err_msg = (
                         f"Failed to save freeze metadata for {clean_dev!r}: {exc}"
@@ -1905,12 +2009,13 @@ class TurboPoolMixin(TurboAutomationMixin):
         my_uid = os.geteuid()
         restored = True
         for pid, starttime in record.pids:
-            pidfd: int | None = None
+            pidfd_slot = [-1]
             try:
                 pidfd = _open_verified_pidfd(pid, my_uid, starttime, proc_root=proc_root)
                 if pidfd is None:
                     restored = False
                     continue
+                pidfd_slot[0] = pidfd
                 signal.pidfd_send_signal(pidfd, signal.SIGCONT)
                 if resumed_out is not None:
                     resumed_out.append(pid)
@@ -1919,9 +2024,7 @@ class TurboPoolMixin(TurboAutomationMixin):
             except OSError:
                 restored = False
             finally:
-                if pidfd is not None and pidfd >= 0:
-                    with contextlib.suppress(OSError):
-                        os.close(pidfd)
+                close_fd_slots(pidfd_slot)
         return restored
 
     def thaw_device(
@@ -2117,50 +2220,41 @@ class TurboPoolMixin(TurboAutomationMixin):
                         raise
                 else:
                     maybe_resumed_pids: list[tuple[int, int]] = []
+
+                    def _mark_uncertain_before_first_signal() -> None:
+                        nonlocal call_left_running
+                        if not maybe_resumed_pids:
+                            call_left_running = None
+
+                    def _clear_uncertain_if_none_resumed() -> None:
+                        nonlocal call_left_running
+                        if not maybe_resumed_pids:
+                            call_left_running = False
+
                     try:
                         for pid, starttime in record.pids:
-                            pidfd: int | None = None
-                            try:
-                                pidfd = _open_verified_pidfd(
-                                    pid, my_uid, starttime, proc_root=proc_root
-                                )
-                                if pidfd is None:
-                                    continue
-                                if not maybe_resumed_pids:
-                                    call_left_running = None
-                                maybe_resumed_pids.append((pid, starttime))
-                                try:
-                                    signal.pidfd_send_signal(pidfd, signal.SIGCONT)
-                                except ProcessLookupError:
-                                    maybe_resumed_pids.pop()
-                                    if not maybe_resumed_pids:
-                                        call_left_running = False
-                                    continue
-                                except OSError as exc:
-                                    maybe_resumed_pids.pop()
-                                    if not maybe_resumed_pids:
-                                        call_left_running = False
-                                    raise IphoneBridgeError(
-                                        f"Failed to resume PID {pid} for {clean_dev!r}: {exc}"
-                                    ) from exc
+                            if _resume_verified_pid(
+                                pid,
+                                starttime,
+                                clean_dev=clean_dev,
+                                my_uid=my_uid,
+                                proc_root=proc_root,
+                                maybe_resumed_pids=maybe_resumed_pids,
+                                on_before_signal=_mark_uncertain_before_first_signal,
+                                on_not_resumed=_clear_uncertain_if_none_resumed,
+                            ):
                                 call_left_running = True
                                 self.last_thaw_left_running = True
                                 resumed_pids.append((pid, starttime))
-                            except OSError as exc:
-                                raise IphoneBridgeError(
-                                    f"Failed to open handle for PID {pid} ({clean_dev!r}): {exc}"
-                                ) from exc
-                            finally:
-                                if pidfd is not None and pidfd >= 0:
-                                    with contextlib.suppress(OSError):
-                                        os.close(pidfd)
                     except BaseException as exc:
                         if maybe_resumed_pids:
+                            self.last_thaw_left_running = True
                             all_refrozen = _refreeze_resumed_pids_best_effort(
                                 maybe_resumed_pids,
                                 clean_dev=clean_dev,
                                 my_uid=my_uid,
                                 proc_root=proc_root,
+                                freeze_dir=freeze_dir,
                             )
                             call_left_running = not all_refrozen
                             self.last_thaw_left_running = call_left_running
@@ -2250,6 +2344,7 @@ class TurboPoolMixin(TurboAutomationMixin):
                             clean_dev=clean_dev,
                             my_uid=my_uid,
                             proc_root=proc_root,
+                            freeze_dir=freeze_dir,
                         )
                         if refrozen:
                             call_left_running = False
