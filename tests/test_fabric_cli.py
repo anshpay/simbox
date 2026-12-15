@@ -1051,3 +1051,94 @@ class TestFabricPoolAndRequireBackendCli:
         payload = json.loads(capsys.readouterr().out)
         assert payload["ok"] is False
         assert payload["matched"] is False
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["build"],
+        ["test"],
+        ["verify", "--bundle-id", "com.example.app"],
+        ["state", "capture", "phone", "com.example.app", "test.simstate"],
+        ["state", "restore", "test.simstate", "phone"],
+        ["sweep"],
+    ],
+)
+def test_workflow_backend_choices(argv: list[str], capsys: pytest.CaptureFixture[str]) -> None:
+    parser = build_parser()
+    for backend in ("linux-x86sim", "mac-native"):
+        assert parser.parse_args([*argv, "--backend", backend]).backend == [backend]
+    with pytest.raises(SystemExit) as rejected:
+        parser.parse_args([*argv, "--backend", "linux-kvm-vm"])
+    assert rejected.value.code == 2
+    error = capsys.readouterr().err
+    assert "linux-kvm-vm" in error
+    if argv[0] == "sweep":
+        assert "UI configuration" in error
+
+
+@pytest.mark.parametrize("command", ["build", "test", "verify"])
+@pytest.mark.parametrize("platform", ["macos", "android"])
+def test_incompatible_platform_fails_before_dispatch(
+    command: str, platform: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    tail = ["--bundle-id", "com.example.app"] if command == "verify" else ["--", "swift", command]
+    with (
+        patch("simbox.cli.run_fabric_step") as step,
+        patch("simbox.cli.run_differential_verify") as verify,
+    ):
+        rc = main([command, "--backend", "linux-x86sim", "--platform", platform, *tail])
+    assert rc != 0
+    step.assert_not_called()
+    verify.assert_not_called()
+    error = capsys.readouterr().err
+    assert platform in error and "linux-x86sim" in error
+
+
+@pytest.mark.parametrize("command", ["build", "test", "verify"])
+def test_workflow_backend_routing(command: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("SIMBOX_CONSOLE_URL", raising=False)
+    flags = ["--backend", "linux-x86sim", "--backend", "mac-native", "--json"]
+    expected = (BackendKind.LINUX_X86SIM, BackendKind.MAC_NATIVE)
+    with patch("simbox.cli.discover_project_spec", return_value=None):
+        if command == "verify":
+            with patch("simbox.cli.run_differential_verify") as verify:
+                verify.return_value.to_dict.return_value = {"ok": True}
+                assert main([command, *flags, "--bundle-id", "com.example.app"]) == 0
+                assert verify.call_args.args[1].target_backends == expected
+        else:
+            with patch("simbox.cli.run_fabric_step") as step:
+                step.return_value.to_dict.return_value = {"ok": True}
+                assert main([command, *flags, "--platform", "macos", "--", "swift", command]) == 0
+                assert step.call_args.args[1].preferred_backends == expected
+
+
+@pytest.mark.parametrize("command", ["build", "test"])
+def test_pinned_node_allows_macos_even_when_backend_preference_is_linux(
+    command: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("SIMBOX_CONSOLE_URL", raising=False)
+    with (
+        patch("simbox.cli.discover_project_spec", return_value=None),
+        patch("simbox.cli.run_fabric_step") as step,
+    ):
+        step.return_value.to_dict.return_value = {"ok": True}
+        rc = main(
+            [
+                command,
+                "--backend",
+                "linux-x86sim",
+                "--platform",
+                "macos",
+                "--node",
+                "mac-mini-1",
+                "--json",
+                "--",
+                "swift",
+                command,
+            ]
+        )
+        assert rc == 0
+        req = step.call_args.args[1]
+        assert req.target_node_id == "mac-mini-1"
+        assert req.platform == "macos"

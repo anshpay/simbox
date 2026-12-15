@@ -1,0 +1,25 @@
+services:
+  simbox:
+    image: ghcr.io/anshpay/simbox:latest
+    restart: unless-stopped
+    expose:
+      - "8080"
+    environment:
+      PORT: "8080"
+      SIMBOX_HOME: /data/simbox
+      SIMBOX_GPU: cpu
+      SIMBOX_AUTO_BOOTSTRAP: "0"
+      SIMBOX_AUTH_TOKEN: "${SERVICE_PASSWORD_64:-${SIMBOX_AUTH_TOKEN:?Set SIMBOX_AUTH_TOKEN}}"
+    volumes:
+      - simbox_data:/data/simbox
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  simbox_data: {}

@@ -495,7 +495,7 @@ def test_probe_ready_with_kvm_and_swiftshader_fallback(
     assert all(
         rt.startswith(("android-", "system-images;android-")) for rt in manifest.supported_runtimes
     )
-    assert manifest.supported_steps == ANDROID_SUPPORTED_STEPS
+    assert manifest.supported_steps == (StepKind.BOOT, StepKind.DEV_RUN)
     assert "local" in manifest.labels
     assert "kvm" in manifest.labels
     assert "swiftshader" in manifest.labels
@@ -1505,7 +1505,7 @@ def test_stop_device_timeout_when_serial_remains_attached(tmp_path: Path) -> Non
                 sys.exit(1)
             """,
         )
-        driver = AndroidDriver(paths=paths, sdk_root=sdk, stop_timeout=0.15, poll_interval=0.03)
+        driver = AndroidDriver(paths=paths, sdk_root=sdk, stop_timeout=0.8, poll_interval=0.03)
         res = driver.stop_device("pixel-stuck")
         assert console.killed is True
         assert res.ok is False

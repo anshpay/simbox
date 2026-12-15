@@ -29,7 +29,10 @@ if TYPE_CHECKING:
 _AUTH_ENV_VAR = "SIMBOX_AUTH_TOKEN"
 _CONSOLE_ENV_VAR = "SIMBOX_CONSOLE_URL"
 _ENV_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}\Z", re.ASCII)
-_BACKEND_CHOICES: tuple[str, ...] = ("linux-x86sim", "linux-kvm-vm", "mac-native")
+_BUILD_BACKENDS = ("linux-x86sim", "mac-native")
+_TEST_BACKENDS = ("linux-x86sim", "mac-native")
+_VERIFY_BACKENDS = ("linux-x86sim", "mac-native")
+_SIMULATOR_PLATFORMS = ("ios", "ipados", "watchos", "tvos", "visionos")
 _BUILD_STEP_CHOICES: tuple[str, ...] = (
     "build",
     "kmp-link",
@@ -129,6 +132,7 @@ def _add_remote_mesh_flags(parser: argparse.ArgumentParser) -> None:
 def _add_step_runner_flags(
     parser: argparse.ArgumentParser,
     *,
+    backend_choices: tuple[str, ...],
     step_choices: tuple[str, ...],
     default_step: str,
 ) -> None:
@@ -190,9 +194,12 @@ def _add_step_runner_flags(
     parser.add_argument(
         "--backend",
         action="append",
-        choices=_BACKEND_CHOICES,
+        choices=backend_choices,
         default=[],
-        help="Preferred backend (repeatable).",
+        help=(
+            "Prefer eligible backends in order (repeatable). Policy and step capabilities "
+            "can select another backend. Use --node to pin placement."
+        ),
     )
     parser.add_argument(
         "--label",
@@ -253,7 +260,12 @@ def register_workflow_parsers(
         allow_abbrev=False,
         help="Route and execute a hybrid local/remote build, link, sign, or archive step.",
     )
-    _add_step_runner_flags(build_p, step_choices=_BUILD_STEP_CHOICES, default_step="build")
+    _add_step_runner_flags(
+        build_p,
+        backend_choices=_BUILD_BACKENDS,
+        step_choices=_BUILD_STEP_CHOICES,
+        default_step="build",
+    )
 
     test_p = subparsers.add_parser(
         "test",
@@ -261,7 +273,9 @@ def register_workflow_parsers(
         allow_abbrev=False,
         help="Route and execute a hybrid local/remote test or XCTest step.",
     )
-    _add_step_runner_flags(test_p, step_choices=_TEST_STEP_CHOICES, default_step="test")
+    _add_step_runner_flags(
+        test_p, backend_choices=_TEST_BACKENDS, step_choices=_TEST_STEP_CHOICES, default_step="test"
+    )
 
     verify_p = subparsers.add_parser(
         "verify",
@@ -280,7 +294,9 @@ def register_workflow_parsers(
         help="Pre-stored CAS artifact_id to install instead of --app.",
     )
     verify_p.add_argument("--device", default="simbox-verify", help="Target simulator device name.")
-    verify_p.add_argument("--platform", default="ios", help="Target platform (default: ios).")
+    verify_p.add_argument(
+        "--platform", default="ios", help="Apple simulator platform (default: ios)."
+    )
     verify_p.add_argument(
         "--preset", default="iphone-17-pro", help="Target device preset (default: iphone-17-pro)."
     )
@@ -326,9 +342,12 @@ def register_workflow_parsers(
     verify_p.add_argument(
         "--backend",
         action="append",
-        choices=_BACKEND_CHOICES,
+        choices=_VERIFY_BACKENDS,
         default=[],
-        help="Filter target backend (repeatable).",
+        help=(
+            "Only verify on the listed simulator backends (repeatable). "
+            "Use --node to select individual nodes."
+        ),
     )
     verify_p.add_argument(
         "--keep-running",
@@ -580,6 +599,26 @@ def _handle_replay(paths: SimboxPaths, args: argparse.Namespace) -> int:
     return 0 if result.get("ok") is True else 1
 
 
+def _check_platform(args: argparse.Namespace) -> None:
+    if args.platform is None or (args.command != "verify" and not args.backend):
+        return
+    platforms: tuple[str, ...] = _SIMULATOR_PLATFORMS
+    if args.command != "verify" and ("mac-native" in args.backend or getattr(args, "node", None)):
+        platforms += ("macos",)
+    if args.platform not in platforms:
+        backends = ", ".join(args.backend or _VERIFY_BACKENDS)
+        hint = f"Choose a supported --platform from {', '.join(platforms)}."
+        if args.command != "verify" and args.platform == "macos":
+            hint = (
+                "Use --backend mac-native, pin a Mac with --node, "
+                "or omit --backend to allow automatic routing."
+            )
+        raise FabricError(
+            f"Cannot {args.command} with --platform {args.platform!r} on {backends}",
+            hint=hint,
+        )
+
+
 def handle_workflow_command(
     paths: SimboxPaths,
     args: argparse.Namespace,
@@ -588,6 +627,8 @@ def handle_workflow_command(
 ) -> int:
     """Dispatch ``build``, ``test``, ``verify``, and ``replay`` commands."""
     _ = config
+    if args.command in {"build", "test", "verify"}:
+        _check_platform(args)
     if args.command in {"build", "test"}:
         return _handle_build_or_test(paths, args)
     if args.command == "verify":

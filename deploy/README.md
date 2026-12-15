@@ -48,6 +48,10 @@ Run one console replica and one worker process. Keep the console's `SIMBOX_HOME`
 
 ## Self-hosted
 
+### Coolify
+
+Use the [restricted Coolify template](coolify/README.md) for a CPU-only console behind the HTTPS proxy. It keeps console state on a named volume and supports outbound workers without granting host devices or extra capabilities.
+
 ### Docker Compose, Coolify and Dokploy
 
 From a checkout, choose one command below. The base configuration publishes on loopback and requests extra mount privileges for Darling. Review those permissions before deploying on a shared host. Configure your platform's HTTPS proxy to reach container port 8080.

@@ -77,8 +77,6 @@ ANDROID_SUPPORTED_PLATFORMS: tuple[str, ...] = ("android",)
 ANDROID_SUPPORTED_STEPS: tuple[StepKind, ...] = (
     StepKind.BOOT,
     StepKind.DEV_RUN,
-    StepKind.VERIFY,
-    StepKind.SWEEP,
 )
 
 VALID_ANDROID_GPU_MODES: frozenset[str] = frozenset(

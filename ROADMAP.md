@@ -17,8 +17,9 @@ flowchart TD
     D1["linux-x86sim (x86Sim Zero-VM + xtool)"]
     D2["linux-kvm-vm (reims-vgpu + QEMU KVM/TCG)"]
     D3["mac-native (Team Mac xcrun simctl + xcodebuild)"]
-    D4["Planned Drivers (mac-tart-vm · physical-ios · android · external-interop)"]
+    D4["mac-tart-vm · physical-ios · android"]
 
+    WF --> INTEROP["external-interop adapters"]
     WF --> CORE
     CORE --> DRV
     DRV --> D1
@@ -31,9 +32,9 @@ flowchart TD
 
 ---
 
-## Slice 1 — Core Spec, Policy Router & First-Class Drivers *(In Progress / Current PR)*
+## Slice 1 — Core Spec, Policy Router & First-Class Drivers *(Implemented)*
 
-Establish the foundational execution fabric cleanly inside `simbox/fabric/` while resetting upstream attribution and publishing an honest backend parity matrix.
+The core spec drives inventory, routing and local topology. See the [backend matrix](docs/PARITY.md) for operation and verification status.
 
 - **Declarative Spec (`simbox.toml`)** (`simbox/fabric/spec.py`)
   - Pure-stdlib `tomllib` parser and strict `schema_version = 1` validator for `[project]`, `[policy]`, `[devices.*]`, `[nodes.*]`, `[sweeps.*]`, and `[workflows.*]`.
@@ -41,14 +42,14 @@ Establish the foundational execution fabric cleanly inside `simbox/fabric/` whil
 - **`SimboxDriver` Protocol & Typed Models** (`simbox/fabric/protocol.py`, `simbox/fabric/models.py`)
   - Uniform structural driver contract (`probe_capabilities`, `list_devices`, `ensure_device`, `boot_device`, `stop_device`, `install_app`, `launch_app`, `screenshot`), `BackendKind` (`linux-x86sim`, `linux-kvm-vm`, `mac-native`, `mac-tart-vm`, `physical-ios`, `android`, `external-interop`), and `HardwareProvenance` (`apple-hardware`, `linux-emulated`, `linux-kvm`, `physical-device`, `android-host`, `external-provider`).
 - **Policy & Capability Router** (`simbox/fabric/router.py`)
-  - Matches requested platform, runtime, arch, GPU, labels, and policy rules (by default requiring Apple-hardware provenance — `apple-hardware` or `physical-device` — for `sign`, `archive`, `release`, `kmp-link`, and `xcode-asset`) against available drivers.
+  - Matches requested platform, runtime, arch, GPU, labels, and policy rules (always requiring Apple-hardware provenance — `apple-hardware` or `physical-device` — for `sign`, `archive`, `release`, `kmp-link`, and `xcode-asset`) against available drivers.
   - Fail-closed explanations when no eligible backend satisfies policy.
 - **Content-Addressed Artifact Graph** (`simbox/fabric/artifacts.py`)
   - SHA-256 content-addressed local store under `SIMBOX_HOME` for app bundles, screenshots, and provenance metadata with atomic staging and rollback safety.
 - **Topology & First-Class Drivers** (`simbox/fabric/topology.py`, `simbox/fabric/drivers/`)
   - `linux-x86sim` (`linux-emulated`) — wraps `simbox.native` + `simbox.turbo` (`x86Sim` zero-VM Apple 27.2 simulators + cgroup freeze/thaw; Linux Swift/`xtool` dev loop via `simbox dev`).
-  - `linux-kvm-vm` (`linux-kvm`) — manages macOS VM lifecycle in Slice 1 (`VmManager` + `reims-vgpu` + QEMU KVM/TCG + QMP standby/wake; driver app/screenshot ops require a registered guest SSH bridge, while full guest iOS simulator orchestration uses `simbox iphone`).
-  - `mac-native` (`apple-hardware`) — local macOS host driver via `xcrun simctl` and `xcodebuild` (remote outbound Mac workers arrive in Slice 2 via `simbox join`).
+  - `linux-kvm-vm` (`linux-kvm`) — manages macOS VM lifecycle (`VmManager` + `reims-vgpu` + QEMU KVM/TCG + QMP standby/wake; driver app/screenshot ops require a registered guest SSH bridge, while full guest iOS simulator orchestration uses `simbox iphone`).
+  - `mac-native` (`apple-hardware`) — local macOS host driver via `xcrun simctl` and `xcodebuild` with outbound worker enrollment via `simbox join`.
   - Declared `[nodes.*]` entries in `simbox.toml` serve as inventory metadata for `simbox fabric nodes` and `simbox fabric route` evaluation and require live probing before execution.
 - **Declarative CLI (`simbox/cli/fabric.py`)**
   - `simbox fabric init`, `simbox fabric validate`, `simbox fabric nodes`, `simbox fabric route`, `simbox fabric artifact hash`, `simbox fabric artifact list`, `simbox fabric artifact verify`, `simbox fabric status`, `simbox up` (including `simbox up --dry-run`), and `simbox down` (including `simbox down --dry-run`) — PEP 562 lazy-loaded with `--json` support.
@@ -64,27 +65,27 @@ Establish the foundational execution fabric cleanly inside `simbox/fabric/` whil
 Connect Linux GPU/KVM workstations and team-owned Macs into a single self-hosted mesh without opening inbound firewall ports.
 
 - **Outbound Multi-Node Hardware Mesh (`simbox join`)**
-  - Generalizes `simbox/deploy/relay.py` and `worker.py` from a single worker to a multi-node fleet of heterogeneous workers (Linux `x86Sim`, Linux KVM, and team-owned `mac-native` hosts).
-  - Workers authenticate over outbound HTTPS/TLS, advertise live hardware capabilities and provenance class, and pull leased jobs without exposing SSH or daemon ports publicly.
+  - The multi-node broker and worker coexist with the browser console’s single-worker relay.
+  - Workers connect outbound over HTTPS, advertise capabilities and hardware provenance, and pull leased jobs without exposing SSH or daemon ports publicly.
 - **Hybrid Build & Test Router (`simbox build` / `simbox test`)**
-  - Routes fast inner-loop builds and simulator tests to local or low-latency nodes while automatically dispatching `apple-hardware`-gated jobs (code signing, release `xcodebuild` archives, KMP final iOS linking, TestFlight prep) to enrolled team Macs.
-  - Transfers content-addressed build artifacts over the artifact graph without redundant uploads.
+  - Runs on eligible `linux-x86sim` and `mac-native` nodes. Remote execution requires worker opt-in and a configured workspace. Hardware policy alone cannot make a backend execute a step.
+  - Uses SHA-256 identifiers for content-addressed artifacts.
 - **Cross-Backend Differential Verification (`simbox verify`)**
-  - Runs the same test suite or app launch flow across multiple backends (for example, `linux-x86sim` vs. `mac-native` or `linux-kvm-vm`) and diffs exit status, accessibility trees, logs, and RFC 2083 screenshots to expose runtime/translator divergence early.
+  - Compares app launch outcomes and screenshots across eligible `linux-x86sim` and `mac-native` nodes.
 - **Portable `.simtrace` Failure Bundles (`simbox replay`)**
-  - Packages failing runs into a single deterministic, portable `.simtrace` archive containing backend provenance, `simbox.toml` snapshot, structured logs, accessibility snapshots, and verified screenshots for offline triage and replay.
+  - Can record execution evidence and screenshots in a portable `.simtrace` bundle for inspection and replay.
 
 ---
 
 ## Slice 3 — Visual/Foldable Sweeps, Portable State & Ecosystem Interop *(Implemented)*
 
-Turn the fabric into a high-leverage verification and automation platform for modern Apple UIs and AI coding agents.
+Visual sweeps and device state capture/restore run on `linux-x86sim` and `mac-native`. Available UI axes depend on the runtime and driver.
 
 - **Visual, Foldable, Liquid-Glass & Accessibility Matrix Runner (`simbox sweep`)**
   - Fans out declarative UI captures and accessibility audits across device families (iPhone, iPad, Watch, TV, Vision) and foldable **iPhone Duo** postures (`folded`, `unfolded`, `both`), light/dark/Liquid-Glass appearances, Dynamic Type scales, and locales (`simbox/fabric/sweep.py`).
-  - Produces structured visual diff reports, atomic visual/a11y baseline updates, launch/memory budget checks, optional `.simtrace` bundles, and a11y regressions without flaky host coupling.
+  - Produces structured visual diff reports, atomic visual/a11y baseline updates, launch/memory budget checks, optional `.simtrace` bundles, and a11y regressions where the backend supplies the required evidence.
 - **Portable `.simstate` Fixtures (`simbox state`)**
-  - Captures, packs, stream-verifies, diffs, extracts, and restores reproducible app container state, `UserDefaults`, and TCC permissions as deterministic, secret-redacted, tamper-evident `.simstate` bundles across `linux-x86sim` and `mac-native` (`simbox/fabric/simstate.py`).
+  - Captures and restores app container fixtures on `linux-x86sim` and `mac-native`. The CLI also packs, verifies, diffs and extracts `.simstate` bundles.
 - **Ecosystem Interop Adapters (`simbox interop`)**
   - First-class adapter hooks for peer tools so teams can mix and match without lock-in (`simbox/fabric/interop.py`):
     - `simlock` (external delegation + built-in `fcntl.flock` lease manager under `SIMBOX_HOME`)
@@ -94,14 +95,14 @@ Turn the fabric into a high-leverage verification and automation platform for mo
 
 ---
 
-## Slice 4A — Full Mobile Mesh Drivers & Fabric Speed Optimizations *(Implemented)*
+## Slice 4A — Mobile Mesh Drivers & Fabric Speed Optimizations *(Implemented)*
 
-Expand the fabric to cover the complete mobile device matrix and speed up discovery, streaming, and slot reuse.
+The additional drivers cover device lifecycle and selected app operations. Live Darwin and Android sign-off remains open.
 
-- **Full Mobile Mesh Drivers**
+- **Mobile Mesh Drivers**
   - `android` — KVM/HVF Android Emulator + ADB driver (`simbox/fabric/drivers/android.py`) with stable AVD identity, Quick Boot snapshots, binary `exec-out screencap -p`, and host GPU / SwiftShader fallback.
   - `physical-ios` — USB and Wi-Fi tethered real iOS devices hosted on team Macs via `xcrun devicectl` (`simbox/fabric/drivers/physical_ios.py`) with non-destructive lifecycle guards and explicit physical-device placement.
-  - `mac-tart-vm` — Ephemeral Apple Silicon macOS VMs on team-owned bare-metal Apple Silicon Macs via Tart (`simbox/fabric/drivers/mac_tart_vm.py`) with cross-process 2-VM-per-host SLA admission control.
+  - `mac-tart-vm` — Ephemeral Apple Silicon macOS VMs on team-owned bare-metal Apple Silicon Macs via Tart (`simbox/fabric/drivers/mac_tart_vm.py`) with a two-VM admission limit shared across processes on the host.
 - **Fabric Speed Optimizations**
   - Consolidated parallel, deadline-aware capability probing in `DriverRegistry.probe_all` (`simbox/fabric/protocol.py`).
   - Authenticated RFC 9110 ETag conditional `GET`/`HEAD /api/worker/frame` streaming with `304 Not Modified` for low-bandwidth browser consoles (`simbox/deploy/server.py`, `simbox/deploy/ui.py`).
@@ -116,7 +117,15 @@ Scale cleanly from a single developer laptop to Kubernetes and cloud clusters.
 - **Run-Everywhere Deployment**
   - Official **Helm chart & Kubernetes manifests** for self-hosted control planes and GPU/KVM node pools.
   - **Multi-arch OCI images** (`linux/amd64` and `linux/arm64`) with restricted CPU-only console compatibility preserved on every release.
-  - First-class templates and CI recipes for **Railway, Render, Fly.io, DigitalOcean, RunPod, Coolify, and GitHub Actions**.
+  - A dedicated **Coolify** template. Existing Compose instructions and hosted provider shortcuts are listed in the [deployment guide](deploy/README.md).
+
+---
+
+## Phase 4 workflow follow-ups *(Planned)*
+
+- Execute named `[workflows.*]` entries. Today they are validated and inventoried, and `simbox up` / `simbox down` operate locally.
+- Add Android APK identity and sweep support before enabling Android differential verification and visual sweeps.
+- Connect Tart app operations to explicit guest sessions. Physical iOS screenshot capture remains unavailable.
 
 ---
 

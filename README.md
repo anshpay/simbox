@@ -91,7 +91,7 @@ Every clip below was captured live at 1080p60 on a single `x86_64` Linux laptop 
 
 ## Why `simbox`?
 
-Running Apple workloads across heterogeneous Linux workstations, GPU/KVM servers, and team-owned Macs usually requires brittle shell glue, inconsistent host checks, and manual backend switching. `simbox` is the **open-source, MIT-licensed execution fabric & orchestration control plane** that unifies three first-class execution backends behind one pure-stdlib Python 3.12+ CLI, declarative `simbox.toml` spec, policy/provenance router, and `simbox doctor` preflight diagnostics (see [docs/PARITY.md](docs/PARITY.md) for the honest capability matrix and [ROADMAP.md](ROADMAP.md) for the multi-slice plan):
+Use the Python 3.12+ CLI to inspect host readiness with `simbox doctor`, declare devices in `simbox.toml`, and route work by capability and hardware provenance. The [backend matrix](docs/PARITY.md) covers all six drivers and the interop adapters.
 
 1. **`linux-x86sim` — Zero-VM Apple 27.2 Simulators & Linux Dev Loop (`simbox native` + `simbox dev` + `simbox turbo`, powered by [`x86Sim`](https://github.com/x86sim/x86sim), [`xtool`](https://github.com/xtool-org/xtool), and [`omarchy-apple-dev`](https://github.com/joshuaswarren/omarchy-apple-dev) workflows)**
    - Delegates ARM64 binary translation, Metal-over-Vulkan, Hub UI, and Apple 27.2 Simulator execution directly to [`x86Sim`](https://github.com/x86sim/x86sim) (**iOS 27.2, iPadOS 27.2, watchOS 27.2, tvOS 27.2, visionOS 27.2**, and dual-display foldable **iPhone Duo** with `V68.usdz` 3D hinge).
@@ -102,16 +102,22 @@ Running Apple workloads across heterogeneous Linux workstations, GPU/KVM servers
    - **`macos26-x64` (Tahoe KVM):** **16.2s** cold boot to SSH, **46.9 ms** QMP RAM standby at **0.00% CPU**, **316 ms** median instant wake to live SSH, 60 fps Metal, Xcode 26.
    - **`macos27-arm64` (Golden Gate):** Genuine ARM64 macOS 27 via `reims-vgpu` + Ambrosia `vmapple` + hardware Vulkan Metal (native KVM on `aarch64` Linux; 4-vCPU MTTCG + 2 GiB TB cache + QMP instant standby/wake on `x86_64`).
    - **13 built-in Mac display presets** (`macbook-air-13`, `macbook-pro-14`, `macbook-pro-16`, `mac-studio`, `studio-display`, `pro-display-xdr`, etc.), btrfs CoW reflink snapshots, OpenCore driver overlays, SSH `simctl`, Metro/Expo port forwarding, and T3 Code SSH Device Host integration.
-   - In Slice 1, the `linux-kvm-vm` fabric driver manages macOS VM lifecycle (plus guest app/screenshot delegation when a guest SSH bridge is registered), while full guest iOS simulator orchestration uses `simbox iphone`.
+   - The `linux-kvm-vm` fabric driver manages macOS VM lifecycle (plus guest app/screenshot delegation when a guest SSH bridge is registered), while full guest iOS simulator orchestration uses `simbox iphone`.
 
 3. **`mac-native` — Team-Owned Apple Hardware (`xcrun simctl` + `xcodebuild` + `xtool`)**
-   - Brings real macOS hosts into the exact same `simbox.toml` spec and policy router with explicit `apple-hardware` provenance for code signing, release archiving, TestFlight/App Store submissions, and Kotlin/Native KMP final iOS linking ([docs/PARITY.md](docs/PARITY.md)). Runs locally on macOS in Slice 1; remote outbound Mac workers arrive in Slice 2 (`simbox join`).
+   - Run locally on macOS or enroll a Mac as an outbound worker with `simbox join https://console.example.org --backend mac-native` after setting `SIMBOX_JOIN_CODE`. Remote build and test execution requires explicit opt-in with `--allow-remote-exec` and a workspace under `--exec-root`.
+   - The router checks hardware provenance for sensitive steps. You remain responsible for Apple licensing, signing credentials and submission requirements.
+
+4. **Additional targets and tools**
+   - Manage Tart VM lifecycle on Apple Silicon, launch signed apps on paired iOS devices and control Android emulators through ADB. Live Darwin and Android sign-off is pending. The interop adapters connect to peer tools including Maestro and agent-device.
 
 ---
 
 ## Declarative Execution Fabric (`simbox.toml` · `simbox fabric` · `simbox up`)
 
-Define your project devices, declared nodes, sweeps, workflows, and Apple-hardware provenance guardrails once in `simbox.toml`, inspect policy routing deterministically, and reconcile local topologies with a single command:
+Save the example as `simbox.toml` or generate a starter file with `simbox fabric init`. The CLI validates and inventories `[workflows.*]` entries. Running a workflow by name is planned. Today, invoke individual commands directly.
+
+`simbox up` and `simbox down` manage **local topology**. A declared node adds inventory for route evaluation. Execution requires a live driver or an enrolled worker for commands that support the mesh.
 
 ```toml
 # simbox.toml
@@ -121,7 +127,7 @@ schema_version = 1
 name = "my-apple-app"
 
 [policy]
-# Fail closed unless an authorized Apple-hardware backend (e.g. mac-native) is available
+# These five steps require Apple hardware even if the list is empty.
 default_rule = "any"
 require_apple_hardware_for = ["sign", "archive", "release", "kmp-link", "xcode-asset"]
 
@@ -135,19 +141,18 @@ backend = "linux-x86sim"
 platform = "ios"
 preset = "iphone-duo"
 runtime = "27.2"
-postures = ["0", "90", "180"]
+postures = ["folded", "unfolded"]
 
 # Declared node metadata for inventory & routing evaluation.
-# Local built-in drivers are probed live; declared remote nodes require live probing
-# (outbound remote workers arrive in Slice 2 via `simbox join`).
+# Enroll a worker separately with a one-time join code.
 [nodes.local-mac]
 backend = "mac-native"
 labels = ["apple-silicon", "signing"]
 enabled = true
 
 [sweeps.pr-visual]
-devices = ["iphone18", "foldable-qa"]
-postures = ["0", "90", "180"]
+devices = ["foldable-qa"]
+postures = ["folded", "unfolded"]
 appearances = ["light", "dark"]
 
 [workflows.verify-pr]
@@ -157,7 +162,7 @@ preferred_backends = ["linux-x86sim", "mac-native"]
 ```
 
 ```bash
-# Scaffold and validate simbox.toml, then inspect probed local drivers & declared nodes
+# Skip init if you saved the example above.
 simbox fabric init
 simbox fabric validate
 simbox doctor
@@ -165,6 +170,7 @@ simbox fabric nodes
 
 # Evaluate policy/provenance routing and preview topology placement before booting
 simbox fabric route dev-run --platform ios
+# Requires an eligible signing node to find a route.
 simbox fabric route sign
 simbox up --dry-run
 
@@ -173,17 +179,20 @@ simbox up
 simbox fabric status
 simbox fabric artifact hash ./MyApp.app --store
 simbox fabric artifact list
+# Set ARTIFACT_ID to the digest returned by the hash command.
 simbox fabric artifact verify "$ARTIFACT_ID"
 simbox down
 ```
 
-See [docs/PARITY.md](docs/PARITY.md) for backend capabilities, `HardwareProvenance` classes, and Slice 1 driver boundaries, and [ROADMAP.md](ROADMAP.md) for upcoming multi-node outbound mesh (`simbox join`), differential verification (`simbox verify`), `.simtrace` failure bundles, and visual/foldable sweeps (`simbox sweep`).
+On `linux-x86sim` and `mac-native`, you can build and test apps, compare launches and screenshots with `simbox verify --bundle-id com.example.MyApp`, run visual sweeps and capture portable app state. See [backend capabilities](docs/PARITY.md) for prerequisites and the [roadmap](ROADMAP.md) for remaining work.
 
 ---
 
 ## Benchmarks
 
-All numbers below were **live-verified** on an ordinary `x86_64` Linux laptop (**AMD Ryzen 7 5800H · 15 GiB RAM · integrated Radeon Vega `RADV RENOIR` + `/dev/udmabuf` · Linux 7.2**):
+These are engine and host measurements. End-to-end warm-pool CLI timings (for example, `simbox fabric pool warm iphone18 --backend linux-x86sim`) also include CLI startup, inventory checks, locking and state updates. The tables do not measure that full path.
+
+The results below were **live-verified** on an ordinary `x86_64` Linux laptop (**AMD Ryzen 7 5800H · 15 GiB RAM · integrated Radeon Vega `RADV RENOIR` + `/dev/udmabuf` · Linux 7.2**):
 
 - **Upstream [`x86Sim`](https://github.com/x86sim/x86sim) engine metrics:** All Linux zero-VM simulator boot times, RAM footprints, and Metal-on-Vulkan rendering performance below belong to upstream **`x86Sim`** (measured while orchestrated via `simbox native` / `simbox turbo`).
 - **Simbox orchestration & VM lifecycle metrics:** QMP zero-CPU standby (`46.9 ms` pause, `0.00% CPU`), sub-second VM wake to live SSH (`316 ms` median on `reims-vgpu` KVM), `simbox dev` SwiftUI/XCTest harness timings, and RFC 2083 validated screenshot/AX capture latency are measured across `simbox`'s orchestration layer.
@@ -209,7 +218,7 @@ All numbers below were **live-verified** on an ordinary `x86_64` Linux laptop (*
 | **Incremental Swift rebuild** | `simbox dev build` (warm) | `Build complete!` | **1.16 s** |
 | Cold SwiftUI build | `simbox dev build SmokeApp --device iphone18` | `SmokeApp.app` | **56.34 s** |
 | **ARM64 iOS 27.2 `XCTest`** | `simbox dev test SmokeApp --device iphone18 --xctest` | `1 passed, 0 failed` (`0.011s` in-sim) | **8.30 s** |
-| **3× Retina PNG screenshot** | `simbox native screenshot iphone18` | `1206×2622` Dynamic Island + SwiftUI | **0.28 s** |
+| **3× Retina PNG screenshot** | `simbox native screenshot iphone18 --out /tmp/iphone18.png` | `1206×2622` Dynamic Island + SwiftUI | **0.28 s** |
 | **Accessibility (AX) snapshot** | `simbox turbo snapshot iphone18 --text` | Live SwiftUI tree (`@e6`, `@e7`) | **0.46 s** |
 | Slim 9-platform Xcode 27.2 SDK | `xtool sdk install --slim` | All 9 Apple SDKs (`ready_sim: true`) | **3.1 GiB** |
 
@@ -229,6 +238,8 @@ flowchart TD
     FABRIC --> VM["Driver: linux-kvm-vm (reims-vgpu + QEMU/KVM + Ambrosia)"]
     FABRIC --> MAC["Driver: mac-native (Team Mac xcrun simctl + xcodebuild)"]
 
+    FABRIC --> OTHER["Drivers · mac-tart-vm · physical-ios · android"]
+    CLI --> INTEROP["Interop adapters · simlock · agent-device · Maestro · xtool"]
     NATIVE --> SIMS["Linux Zero-VM Apple 27.2 (iOS · iPadOS · watchOS · tvOS · visionOS · iPhone Duo)"]
     VM --> MACOS["Linux macOS Guests (macOS 26 Tahoe KVM 316ms wake · macOS 27 ARM64)"]
     MAC --> APPLEHW["Apple Hardware Provenance (Signing · Archiving · KMP Linking · Native Simulators)"]
@@ -311,7 +322,7 @@ simbox dev new MyApp
 simbox dev build ./MyApp --device iphone18max
 simbox dev test ./MyApp --device iphone18max --xctest
 
-# Instant <300ms wake via zero-CPU freeze/thaw, warm KSM pools, AX snapshots & H.264 browser view
+# Zero-CPU freeze/thaw, warm KSM pools, AX snapshots & H.264 browser view
 simbox turbo freeze iphone18max
 simbox turbo thaw iphone18max
 simbox turbo pool up 2 --model "iPhone 18 Pro" --preset lean
@@ -375,7 +386,7 @@ simbox vm standby-bench macos26 --wait-ssh
 | **AMD GPU (`RADV`)** (`x86_64`) | Zero-copy `VK_EXT_external_memory_dma_buf` via `/dev/udmabuf` | `reims-vgpu` Vulkan Metal + KVM | Mesa 4 GiB shader cache + `kvm_amd.avic` probe |
 | **Intel GPU (`ANV`)** (`x86_64`) | Vulkan Metal acceleration (`Iris Xe`, `Arc`, `UHD`) | `reims-vgpu` Vulkan Metal + KVM | Mesa 4 GiB shader cache + APICv / EPT probe |
 | **Headless / CI CPU** (`x86_64`) | Bundled `lavapipe` software Vulkan (`--gpu cpu`) | Headless QEMU (`--headless`, QMP `screendump`) | Works without `/dev/dri` or `/dev/fuse` |
-| **ARM64 Linux** (`aarch64`) | Cleanly detects `aarch64` and routes to native KVM `macos27-arm64` | **Native ARM64 KVM** `macos27-arm64` + Metal | Detects native `aarch64` KVM automatically |
+| **ARM64 Linux** (`aarch64`) | Requires `x86_64`. Use the VM backend on ARM64. | **Native ARM64 KVM** `macos27-arm64` + Metal | Detects native `aarch64` KVM automatically |
 
 ---
 

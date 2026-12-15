@@ -18,8 +18,42 @@ def check_env(env: dict[str, str]) -> None:
     assert not env.get("SIMBOX_AUTH_TOKEN")
 
 
+def check_coolify(path: Path) -> None:
+    compose = yaml.safe_load(path.read_text())
+    assert set(compose["services"]) == {"simbox"}
+    service = compose["services"]["simbox"]
+    assert service["image"] == "ghcr.io/anshpay/simbox:latest"
+    # Keep host access, accelerator reservations and command overrides out of this template.
+    assert set(service) <= {
+        "image",
+        "restart",
+        "expose",
+        "environment",
+        "volumes",
+        "cap_drop",
+        "security_opt",
+        "healthcheck",
+    }
+    assert service["cap_drop"] == ["ALL"]
+    assert service["security_opt"] == ["no-new-privileges:true"]
+    assert service["expose"] == ["8080"]
+    assert service["environment"] == {
+        "PORT": "8080",
+        "SIMBOX_HOME": "/data/simbox",
+        "SIMBOX_GPU": "cpu",
+        "SIMBOX_AUTO_BOOTSTRAP": "0",
+        "SIMBOX_AUTH_TOKEN": "${SERVICE_PASSWORD_64:-${SIMBOX_AUTH_TOKEN:?Set SIMBOX_AUTH_TOKEN}}",
+    }
+    assert compose["volumes"] == {"simbox_data": {}}
+    assert service["volumes"] == ["simbox_data:/data/simbox"]
+    health = service["healthcheck"]
+    assert not health.get("disable")
+    assert health["test"] == ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+
+
 def main() -> None:
     root = Path("deploy")
+    check_coolify(root / "coolify/docker-compose.yml")
     render = yaml.safe_load(Path("render.yaml").read_text())
     jsonschema.validate(render, json.loads(Path(sys.argv[1]).read_text()))
     web = render["services"][0]
