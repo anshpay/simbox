@@ -6,6 +6,7 @@ import hashlib
 import http.client
 import io
 import os
+import socket
 import stat
 import subprocess
 import sys
@@ -743,6 +744,50 @@ class TestCoreNetAndArchive:
                     opener_factory=lambda _hosts, h=conflict_headers: _ConflictOpener(h),
                 )
             assert not dest_conflict.exists()
+
+    @pytest.mark.parametrize(
+        ("socket_timeout", "budget"), [(2.0, 0.2), (0.1, 2.0)], ids=["deadline", "shorter-socket"]
+    )
+    def test_deadline_bounds_blocking_socket_read(
+        self, socket_timeout: float, budget: float
+    ) -> None:
+        server, client = socket.socketpair()
+        with server, client, http.client.HTTPResponse(client) as resp:
+            client.settimeout(socket_timeout)
+            # Leave the peer open without sending the promised body.
+            server.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n")
+            resp.begin()
+            started = time.monotonic()
+            with pytest.raises(EngineInstallError, match="deadline"):
+                read_bounded_stream(resp, max_bytes=1024, deadline=started + budget, url="console")
+            assert time.monotonic() - started < 0.8
+            assert client.gettimeout() == socket_timeout
+
+    @pytest.mark.parametrize("original", [12.0, None, 0.0])
+    def test_reused_connection_preserves_timeout(self, original: float | None) -> None:
+        server, client = socket.socketpair()
+        with server, client:
+            client.settimeout(original)
+            for body in (b"{}", b"[]"):
+                server.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n" + body)
+                with http.client.HTTPResponse(client) as resp:
+                    resp.begin()
+                    result = read_bounded_stream(
+                        resp, max_bytes=2, deadline=time.monotonic() + 0.2, url="console"
+                    )
+                    assert result == body
+                    assert client.gettimeout() == original
+
+    def test_size_limit_restores_explicit_socket_timeout(self) -> None:
+        server, client = socket.socketpair()
+        with server, client, client.makefile("rb") as stream:
+            client.settimeout(12.0)
+            server.sendall(b"abc")
+            with pytest.raises(EngineInstallError, match="size limit"):
+                read_bounded_stream(
+                    stream, max_bytes=2, deadline=time.monotonic() + 0.2, url="console", sock=client
+                )
+            assert client.gettimeout() == 12.0
 
 
 class TestCoreSubprocAndHost:
