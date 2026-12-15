@@ -13,6 +13,7 @@ from collections import namedtuple
 from pathlib import Path
 
 import pytest
+from apk_fixtures import apk_bytes
 
 from simbox.errors import DiskSpaceError, FabricError
 from simbox.fabric.artifacts import ArtifactStore
@@ -437,3 +438,42 @@ def test_resolve_app_artifact_rejects_directory_with_matching_plist(tmp_path: Pa
         resolve_app_artifact(
             store, app_path=None, artifact_id=manifest.artifact_id, bundle_id="com.ex.demo"
         )
+
+
+@pytest.mark.parametrize("via_cas", [True, False])
+def test_android_platform_and_identity(tmp_path: Path, via_cas: bool) -> None:
+    store = _make_store(tmp_path, "home")
+    apk = tmp_path / "Demo.apk"
+    apk.write_bytes(apk_bytes())
+    app = tmp_path / "Demo.app"
+    app.mkdir()
+    (app / "Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": "com.ex.demo"}))
+    for source, platform, bundle, error in [
+        (apk, "ios", None, "Android APK"),
+        (app, "android", None, "Android APK"),
+        (apk, "android", "com.ex.other", "does not match"),
+    ]:
+        with pytest.raises(FabricError, match=error):
+            resolve_app_artifact(
+                store,
+                app_path=None if via_cas else source,
+                artifact_id=store.put(source).artifact_id if via_cas else None,
+                bundle_id=bundle,
+                platform=platform,
+            )
+
+
+def test_apk_transfer_rechecks_identity_and_restores_suffix(tmp_path: Path) -> None:
+    src = _make_store(tmp_path, "src")
+    dst = _make_store(tmp_path, "dst")
+    source = tmp_path / "payload.bin"
+    source.write_bytes(apk_bytes())
+    manifest = src.put(source, kind="apk")
+    archive = tmp_path / "transfer.tar.gz"
+    pack_artifact_archive(src, manifest.artifact_id, archive)
+    imported = unpack_and_import_artifact_archive(
+        archive, expected_artifact_id=manifest.artifact_id, store=dst
+    )
+    assert imported.bundle_id == "com.ex.demo"
+    installed = materialize_artifact_for_install(dst, manifest.artifact_id, tmp_path / "install")
+    assert installed.suffix == ".apk" and installed.read_bytes() == source.read_bytes()

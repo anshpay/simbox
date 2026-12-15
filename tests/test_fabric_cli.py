@@ -1075,6 +1075,11 @@ def test_workflow_backend_choices(argv: list[str], capsys: pytest.CaptureFixture
     assert "linux-kvm-vm" in error
     if argv[0] == "sweep":
         assert "UI configuration" in error
+    if argv[0] in {"verify", "sweep"}:
+        assert parser.parse_args([*argv, "--backend", "android"]).backend == ["android"]
+    else:
+        with pytest.raises(SystemExit):
+            parser.parse_args([*argv, "--backend", "android"])
 
 
 @pytest.mark.parametrize("command", ["build", "test", "verify"])
@@ -1142,3 +1147,42 @@ def test_pinned_node_allows_macos_even_when_backend_preference_is_linux(
         req = step.call_args.args[1]
         assert req.target_node_id == "mac-mini-1"
         assert req.platform == "macos"
+
+
+@pytest.mark.parametrize("command", ["verify", "sweep"])
+@pytest.mark.parametrize(
+    ("platform", "backend"),
+    [("ios", "android"), ("android", "linux-x86sim"), ("android", "mac-native")],
+)
+def test_android_incompatible_cli(
+    command: str, platform: str, backend: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert (
+        main([command, "--platform", platform, "--backend", backend, "--bundle-id", "com.ex.demo"])
+        != 0
+    )
+    error = capsys.readouterr().err
+    assert platform in error and backend in error
+
+
+def test_android_verify_cli() -> None:
+    with patch("simbox.cli.run_differential_verify") as verify:
+        verify.return_value.to_dict.return_value = {"ok": True}
+        assert (
+            main(
+                [
+                    "verify",
+                    "--backend",
+                    "android",
+                    "--platform",
+                    "android",
+                    "--app",
+                    "Demo.apk",
+                    "--json",
+                ]
+            )
+            == 0
+        )
+        plan = verify.call_args.args[1]
+        assert plan.platform == "android" and plan.preset == "default"
+        assert plan.bundle_id is None and plan.target_backends == (BackendKind.ANDROID,)

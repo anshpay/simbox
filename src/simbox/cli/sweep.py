@@ -24,14 +24,14 @@ from simbox.paths import SimboxPaths
 if TYPE_CHECKING:
     from simbox.config import SimboxConfig
 
-_BACKEND_CHOICES: tuple[str, ...] = ("mac-native", "linux-x86sim")
+_BACKEND_CHOICES: tuple[str, ...] = ("mac-native", "linux-x86sim", "android")
 
 
 def _sweep_backend(value: str) -> str:
     if value not in _BACKEND_CHOICES:
         raise argparse.ArgumentTypeError(
-            f"{value!r} cannot run sweeps. UI configuration and accessibility tree capture "
-            f"require one of {', '.join(_BACKEND_CHOICES)}."
+            f"{value!r} cannot run sweeps. Choose one of {', '.join(_BACKEND_CHOICES)}. "
+            "UI configuration and accessibility tree capture depend on the backend."
         )
     return value
 
@@ -54,7 +54,9 @@ def register_sweep_parsers(
         help="Named [sweeps.<name>] table from simbox.toml (or custom sweep name).",
     )
     p.add_argument("--bundle-id", default=None, help="Target app bundle identifier.")
-    p.add_argument("--app", default=None, metavar="PATH", help="Optional local .app path.")
+    p.add_argument(
+        "--app", default=None, metavar="PATH", help="Optional local .app or Android APK path."
+    )
     p.add_argument("--artifact-id", default=None, help="Optional CAS artifact ID.")
     p.add_argument(
         "--device",
@@ -70,7 +72,7 @@ def register_sweep_parsers(
     p.add_argument(
         "--preset",
         default=None,
-        help="Fallback preset for devices not declared in simbox.toml (default: iphone-18-pro).",
+        help="Fallback preset for undeclared devices (Android uses the default AVD profile).",
     )
     p.add_argument(
         "--runtime",
@@ -202,8 +204,8 @@ def register_sweep_parsers(
         choices=_BACKEND_CHOICES,
         default=[],
         help=(
-            "Prefer a simulator backend with UI configuration and accessibility tree "
-            "capture (repeatable). Use --target-node to pin placement."
+            "Prefer a simulator backend (repeatable). Android lacks UI configuration "
+            "and accessibility capture. Use --target-node to pin placement."
         ),
     )
     p.add_argument(
@@ -337,7 +339,7 @@ def handle_sweep_command(
             artifact_id=args.artifact_id,
             devices=() if cli_devices is None else cli_devices,
             platform="ios" if args.platform is None else args.platform,
-            preset="iphone-18-pro" if args.preset is None else args.preset,
+            preset=args.preset,
             runtime=args.runtime,
             runtime_override=args.runtime,
             postures=("default",) if cli_postures is None else cli_postures,
@@ -370,6 +372,10 @@ def handle_sweep_command(
             timeout_seconds=float(args.timeout),
         )
 
+    if any((backend == "android") != (plan.platform == "android") for backend in args.backend):
+        raise FabricError(
+            f"Cannot sweep with --platform {plan.platform!r} on {', '.join(args.backend)}"
+        )
     html_out = optional_cli_path(args.html_report, "--html-report", err_cls=FabricError)
     if html_out is not None:
         from simbox.fabric.sweep_report import validate_sweep_html_path

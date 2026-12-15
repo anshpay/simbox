@@ -11,11 +11,13 @@ import os
 import plistlib
 import struct
 import sys
+import zipfile
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from apk_fixtures import apk_bytes, axml
 
 from simbox.errors import FabricError
 from simbox.fabric import artifacts as fabric_artifacts
@@ -83,7 +85,6 @@ class TestFingerprintingAndClassification:
         cases = [
             ("notes.bin", b"hello-world", "file"),
             ("Suite.xctestrun", b"<plist/>", "xctestrun"),
-            ("app-release.apk", b"PK\x03\x04apk-bytes", "apk"),
             ("MyApp.ipa", b"PK\x03\x04ipa-bytes", "ipa"),
         ]
         for filename, payload, expected_kind in cases:
@@ -205,7 +206,7 @@ class TestFingerprintingAndClassification:
         assert fingerprint_artifact(plain_dir, kind="app-bundle").kind == "app-bundle"
 
         regular = tmp_path / "data.dat"
-        regular.write_bytes(b"ok")
+        regular.write_bytes(apk_bytes())
         assert fingerprint_artifact(regular, kind="apk").kind == "apk"
 
         with pytest.raises(FabricError, match="requires a directory"):
@@ -300,7 +301,7 @@ class TestFingerprintingAndClassification:
         store = ArtifactStore(SimboxPaths.resolve(tmp_path / "simbox_home"))
 
         regular = tmp_path / "payload.dat"
-        regular.write_bytes(b"same-file-bytes")
+        regular.write_bytes(apk_bytes())
         os.chmod(regular, 0o644)
 
         m_file = store.put(regular, kind="file")
@@ -592,7 +593,7 @@ class TestArtifactStore:
     def test_put_regular_file_tamper_and_self_heal(self, tmp_path: Path) -> None:
         store = self._make_store(tmp_path)
         apk = tmp_path / "release.apk"
-        apk.write_bytes(b"PK\x03\x04deterministic-apk")
+        apk.write_bytes(apk_bytes())
         os.chmod(apk, 0o644)
 
         manifest = store.put(apk)
@@ -605,7 +606,7 @@ class TestArtifactStore:
         payload.write_bytes(b"PK\x03\x04corrupted-apk")
         assert store.verify(manifest.artifact_id) is False
         # Source file must remain untouched (copy isolation, not mutated via hardlink).
-        assert apk.read_bytes() == b"PK\x03\x04deterministic-apk"
+        assert apk.read_bytes() == apk_bytes()
 
         # Re-putting clean source atomically self-heals the corrupted cache entry.
         healed = store.put(apk)
@@ -4151,3 +4152,108 @@ def test_verified_manifest_rejects_changed_bundle_identity(tmp_path: Path) -> No
     (payload / "Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": "com.ex.other"}))
     with pytest.raises(FabricError, match="integrity"):
         store.verified_manifest(manifest.artifact_id)
+
+
+@pytest.mark.parametrize("utf8", [True, False])
+def test_apk_authoritative_package(tmp_path: Path, utf8: bool) -> None:
+    store = ArtifactStore(SimboxPaths(home=tmp_path / "home"))
+    path = tmp_path / "app.apk"
+    package = "com.Example_2." + "x" * 135
+    path.write_bytes(
+        apk_bytes(axml(package, utf8=utf8, padding="é" * (200 if utf8 else 33000)), compressed=utf8)
+    )
+    manifest = store.put(path)
+    assert manifest.bundle_id == package
+    assert store.verified_manifest(manifest.artifact_id) == manifest
+    metadata = store.manifests_dir / f"{manifest.artifact_id}.json"
+    metadata.write_text(metadata.read_text().replace(package, "com.ex.tampered"))
+    with pytest.raises(FabricError, match="integrity"):
+        store.verified_manifest(manifest.artifact_id)
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        b"PK",
+        apk_bytes(name="wrong"),
+        apk_bytes(b"<manifest/>"),
+        apk_bytes(axml()[:-1]),
+        apk_bytes().replace(b"com.ex.demo", b"com.ex.fake"),  # CRC mismatch
+        apk_bytes(axml(root="application")),
+        apk_bytes(axml(key="other")),
+        apk_bytes(axml(namespace=4)),
+        apk_bytes(axml(typ=1)),
+        apk_bytes(axml(raw=1)),
+        apk_bytes(axml(raw=1000)),
+        apk_bytes(b"0" * (4 * 1024 * 1024 + 1), compressed=True),
+        apk_bytes(b"0" * 100000, compressed=True),
+        *(
+            apk_bytes(axml(pkg))
+            for pkg in (
+                "app",
+                "a.9app",
+                "com..app",
+                "com.é",
+                "com.ab-c",
+                "a.b\n",
+                "a.b/../c",
+                "com.a\x00b",
+            )
+        ),
+    ],
+    ids=lambda data: f"archive-{len(data)}",
+)
+def test_bad_apk_fails_closed(tmp_path: Path, data: bytes) -> None:
+    path = tmp_path / "bad.apk"
+    path.write_bytes(data)
+    with pytest.raises(FabricError, match="Android APK"):
+        fingerprint_artifact(path)
+
+
+def test_apk_rejects_symlink(tmp_path: Path) -> None:
+    real = tmp_path / "real.apk"
+    real.write_bytes(apk_bytes())
+    link = tmp_path / "link.apk"
+    link.symlink_to(real)
+    with pytest.raises(FabricError):
+        fingerprint_artifact(link)
+
+
+@pytest.mark.parametrize("utf8", [True, False])
+def test_invalid_axml_bounds(tmp_path: Path, utf8: bool) -> None:
+    path = tmp_path / "bad.apk"
+    valid = axml(utf8=utf8)
+    root = valid.index(struct.pack("<HH", 0x102, 16))
+    for offset, fmt, value in (
+        (12, "I", 0),  # pool chunk size
+        (16, "I", 65537),  # pool count
+        (28, "I", 0xFFFFFFFC),  # strings start
+        (36, "I", 0xFFFFFFFF),  # string offset
+        (64, "H", 0xFFFF),  # first string length
+        (root + 24, "H", 0xFFFF),  # attribute start
+        (root + 26, "H", 0),  # attribute stride
+        (root + 28, "H", 0xFFFF),  # attribute count
+        (root + 52, "I", 1000),  # typed package value
+        (len(valid) - 4, "I", 1),  # mismatched closing namespace
+    ):
+        data = bytearray(valid)
+        struct.pack_into("<" + fmt, data, offset, value)
+        path.write_bytes(apk_bytes(bytes(data)))
+        with pytest.raises(FabricError, match="Android APK"):
+            fingerprint_artifact(path)
+
+
+def test_apk_rejects_ambiguous_manifest(tmp_path: Path) -> None:
+    path = tmp_path / "bad.apk"
+    entry = zipfile.ZipInfo("AndroidManifest.xml")
+    entry.external_attr = 0o120777 << 16
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr(entry, axml())
+    with pytest.raises(FabricError):
+        fingerprint_artifact(path)
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr(entry.filename, axml())
+        with pytest.warns(UserWarning, match="Duplicate name"):
+            archive.writestr(entry.filename, axml("com.ex.other"))
+    with pytest.raises(FabricError):
+        fingerprint_artifact(path)

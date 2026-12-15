@@ -12,10 +12,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from apk_fixtures import apk_bytes
 
 from simbox.cli import main as cli_main
 from simbox.errors import FabricError
 from simbox.fabric.artifacts import ArtifactStore
+from simbox.fabric.drivers.android import AndroidDriver
 from simbox.fabric.drivers.linux_kvm_vm import LinuxKvmVmDriver
 from simbox.fabric.drivers.linux_x86sim import LinuxX86SimDriver
 from simbox.fabric.drivers.mac_native import MacNativeDriver
@@ -446,7 +448,7 @@ def test_sweep_rejects_unverified_identity_before_setup(
     drv = _FakeSweepDriver()
     if identity == "apk":
         app = tmp_path / "Demo.apk"
-        app.write_bytes(b"apk")
+        app.write_bytes(apk_bytes())
     else:
         app = tmp_path / "Demo.app"
         app.mkdir()
@@ -3755,3 +3757,72 @@ def test_sweep_dry_run_validates_path_without_writing_and_rechecks_cas(tmp_path:
     with pytest.raises(FabricError, match="integrity"):
         run_visual_sweep(paths, replace(plan, app_path=None, artifact_id=aid), executors=executors)
     assert drv.calls == []
+
+
+def test_android_sweep_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SIMBOX_HOME", str(tmp_path / "home"))
+    monkeypatch.delenv("SIMBOX_CONSOLE_URL", raising=False)
+    android = AndroidDriver(node_id="pixel")
+    drv = _FakeSweepDriver(node_id="pixel", boot_udid=None)
+    drv.backend = BackendKind.ANDROID
+    drv.provenance = HardwareProvenance.ANDROID_HOST
+    for method in (
+        "ensure_device",
+        "boot_device",
+        "stop_device",
+        "install_app",
+        "launch_app",
+        "screenshot",
+    ):
+        monkeypatch.setattr(android, method, getattr(drv, method))
+    manifest = replace(drv.probe_capabilities(), supported_platforms=("android",))
+
+    def run(paths: SimboxPaths, plan: SweepPlan, **kwargs: Any) -> Any:
+        assert plan.preset == "default"
+        return run_visual_sweep(paths, plan, executors={drv.node_id: (manifest, android)}, **kwargs)
+
+    monkeypatch.setattr("simbox.fabric.sweep.run_visual_sweep", run)
+    apk = tmp_path / "Demo.apk"
+    apk.write_bytes(apk_bytes())
+    html = tmp_path / "report.html"
+    trace = tmp_path / "run.simtrace"
+    args = [
+        "sweep",
+        "--app",
+        str(apk),
+        "--platform",
+        "android",
+        "--backend",
+        "android",
+        "--device",
+        "pixel",
+        "--baselines-dir",
+        str(tmp_path / "baselines"),
+        "--appearance",
+        "dark",
+        "--locale",
+        "fr_FR",
+        "--allow-degraded-baselines",
+        "--a11y",
+        "--json",
+    ]
+    assert cli_main([*args, "--update-baselines"]) == 0
+    assert json.loads(capsys.readouterr().out)["baselines_updated"] == 1
+    assert (
+        cli_main(
+            [*args, "--html-report", str(html), "--always-write-trace", "--trace-out", str(trace)]
+        )
+        == 0
+    )
+    report = json.loads(capsys.readouterr().out)
+    cell = report["cells"][0]
+    assert cell["visual_diff"]["passed"]
+    assert not cell["a11y_report"]["supported"]
+    assert cell["unsupported_axes"] and cell["warnings"]
+    assert load_simtrace(trace).replay.bundle_id == "com.ex.demo"
+    assert "com.ex.demo" in html.read_text()
+    assert any(action == "install" and params[1].endswith(".apk") for action, params in drv.calls)
+    assert ("launch", ("pixel", "com.ex.demo", ())) in drv.calls

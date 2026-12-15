@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from apk_fixtures import apk_bytes
 
 from simbox.cli import build_parser, main
 from simbox.core.subproc import run_process_group_bounded
@@ -232,6 +233,7 @@ class _StubVerifyDriver:
         args: tuple[str, ...] = (),
         timeout: float = 60.0,
     ) -> DriverActionResult:
+        self.launched_package = bundle_id
         self.calls.append("launch")
         return DriverActionResult(
             ok=self.launch_ok,
@@ -2353,18 +2355,38 @@ def test_round90_remote_mesh_boot_scope_survives_repeat_restart_eviction_and_all
 
 
 @pytest.mark.parametrize("via_cas", [False, True])
-def test_verify_rejects_apk_identity(tmp_path: Path, via_cas: bool) -> None:
+def test_verify_android_apk_identity(tmp_path: Path, via_cas: bool) -> None:
     paths = SimboxPaths(home=tmp_path / "home")
     apk = tmp_path / "Demo.apk"
-    apk.write_bytes(b"apk")
+    apk.write_bytes(apk_bytes())
     plan = VerifyPlan(
         device_name="phone",
-        bundle_id="com.ex.demo",
+        platform="android",
         app_path=None if via_cas else apk,
         artifact_id=ArtifactStore(paths).put(apk).artifact_id if via_cas else None,
     )
-    with pytest.raises(FabricError, match="Android APK"):
-        run_differential_verify(paths, plan, executors={}, nodes=[])
+    nodes = [
+        _manifest(
+            name,
+            backend=BackendKind.ANDROID,
+            provenance=HardwareProvenance.ANDROID_HOST,
+            platforms=("android",),
+        )
+        for name in ("pixel1", "pixel2")
+    ]
+    drivers = {node.node_id: _StubVerifyDriver(node) for node in nodes}
+    result = run_differential_verify(paths, plan, executors=drivers, nodes=nodes)
+    assert result.ok and len(result.runs) == 2
+    for driver in drivers.values():
+        assert driver.calls == [
+            "ensure",
+            "boot",
+            "install:Demo.apk",
+            "launch",
+            "screenshot",
+            "stop",
+        ]
+        assert driver.launched_package == "com.ex.demo"
 
 
 def test_verify_rejects_android_launch_args_before_setup(tmp_path: Path) -> None:

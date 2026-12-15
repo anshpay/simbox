@@ -36,6 +36,7 @@ from simbox.core.validate import (
     strict_json_loads,
 )
 from simbox.errors import FabricError
+from simbox.fabric.apk_manifest import inspect_apk_package
 from simbox.fabric.models import (
     EMPTY_SHA256,
     VALID_ARTIFACT_KINDS,
@@ -340,7 +341,8 @@ def _hash_regular_file(
     *,
     running_total_bytes: int,
     max_total_bytes: int | None = None,
-) -> tuple[str, int, int, bytes]:
+    inspect_apk: bool = False,
+) -> tuple[str, int, int, bytes, str | None]:
     """Stream-hash a regular file opened with O_NOFOLLOW|O_NONBLOCK, returning header bytes too."""
     effective_max_bytes = MAX_ARTIFACT_TOTAL_BYTES if max_total_bytes is None else max_total_bytes
     fd, st = _open_regular_readonly(path)
@@ -369,7 +371,9 @@ def _hash_regular_file(
                 header.extend(chunk[:needed])
             digest.update(chunk)
         mode = stat.S_IMODE(st.st_mode) & 0o777
-        return digest.hexdigest(), total_read, mode, bytes(header)
+        # Bind the digest and identity to the same O_NOFOLLOW descriptor.
+        package = inspect_apk_package(fd) if inspect_apk else None
+        return digest.hexdigest(), total_read, mode, bytes(header), package
     finally:
         with contextlib.suppress(OSError):
             os.close(fd)
@@ -682,7 +686,7 @@ def _fingerprint_directory(
                     )
                 )
             elif stat.S_ISREG(st.st_mode):
-                file_sha, file_size, file_mode, _hdr = _hash_regular_file(
+                file_sha, file_size, file_mode, _hdr, _ = _hash_regular_file(
                     entry_path,
                     running_total_bytes=running_total,
                     max_total_bytes=effective_max_bytes,
@@ -752,9 +756,10 @@ def _fingerprint_artifact_internal(
         if resolved_kind == "app-bundle":
             bundle_id, arch = _inspect_app_bundle_metadata(resolved)
     else:
-        file_sha, file_size, file_mode, header = _hash_regular_file(
-            resolved,
+        file_sha, file_size, file_mode, header, bundle_id = _hash_regular_file(
+            expanded if resolved_kind == "apk" else resolved,
             running_total_bytes=0,
+            inspect_apk=resolved_kind == "apk",
         )
         rel_path = single_file_rel_path if single_file_rel_path is not None else display_name
         entry = ArtifactEntry(

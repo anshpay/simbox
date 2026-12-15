@@ -495,7 +495,12 @@ def test_probe_ready_with_kvm_and_swiftshader_fallback(
     assert all(
         rt.startswith(("android-", "system-images;android-")) for rt in manifest.supported_runtimes
     )
-    assert manifest.supported_steps == (StepKind.BOOT, StepKind.DEV_RUN)
+    assert manifest.supported_steps == (
+        StepKind.BOOT,
+        StepKind.DEV_RUN,
+        StepKind.VERIFY,
+        StepKind.SWEEP,
+    )
     assert "local" in manifest.labels
     assert "kvm" in manifest.labels
     assert "swiftshader" in manifest.labels

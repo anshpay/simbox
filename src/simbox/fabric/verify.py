@@ -8,7 +8,7 @@ import secrets
 import tempfile
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -118,9 +118,9 @@ class VerifyPlan:
     """Declarative cross-node differential verification plan."""
 
     device_name: str
-    bundle_id: str
+    bundle_id: str | None = None
     platform: str = "ios"
-    preset: str = "iphone-17-pro"
+    preset: str | None = None
     runtime: str | None = None
     app_path: Path | None = None
     artifact_id: str | None = None
@@ -140,9 +140,16 @@ class VerifyPlan:
 
     def __post_init__(self) -> None:
         clean_dev = validate_driver_device_name(self.device_name)
-        clean_bundle = validate_driver_bundle_id(self.bundle_id)
+        if self.bundle_id is None and self.app_path is None and self.artifact_id is None:
+            raise FabricError("Verification requires --bundle-id, --app or --artifact-id")
+        clean_bundle = (
+            validate_driver_bundle_id(self.bundle_id) if self.bundle_id is not None else None
+        )
         clean_plat = validate_fabric_slug(self.platform, "platform")
-        clean_preset = validate_driver_preset(self.preset)
+        default_preset = "default" if clean_plat == "android" else "iphone-17-pro"
+        clean_preset = validate_driver_preset(
+            self.preset if self.preset is not None else default_preset
+        )
         clean_args = validate_driver_launch_args(self.launch_args)
         if self.app_path is not None and self.artifact_id is not None:
             raise FabricError("Specify either app_path or artifact_id for verification, not both")
@@ -464,6 +471,9 @@ def _run_verify_on_node(
     resolved_artifact_id: str | None,
     run_id: str,
 ) -> NodeVerifyRun:
+    preset = plan.preset
+    if plan.bundle_id is None or preset is None:
+        raise FabricError("Missing resolved launch identity")
     started = time.monotonic()
     warnings: list[str] = []
     started_by_us = False
@@ -490,7 +500,7 @@ def _run_verify_on_node(
             duration_ms=_elapsed_ms(),
             device_name=plan.device_name,
             platform=plan.platform,
-            preset=plan.preset,
+            preset=preset,
             runtime=plan.runtime,
             detail=sanitize_detail(detail),
             warnings=tuple(warnings),
@@ -505,7 +515,7 @@ def _run_verify_on_node(
         spec = DeviceSpec(
             name=plan.device_name,
             platform=plan.platform,
-            preset=plan.preset,
+            preset=preset,
             runtime=plan.runtime,
         )
         ens_res = driver.ensure_device(spec)
@@ -533,7 +543,7 @@ def _run_verify_on_node(
             boot_res = call_driver_boot_device(
                 driver,
                 plan.device_name,
-                preset=plan.preset,
+                preset=preset,
                 timeout=plan.timeout_seconds if isinstance(driver, RemoteMeshDriver) else None,
                 expected_uuid=ensured_uuid,
                 expected_device_path=ensured_device_path,
@@ -734,7 +744,7 @@ def _run_verify_on_node(
             duration_ms=_elapsed_ms(),
             device_name=plan.device_name,
             platform=plan.platform,
-            preset=plan.preset,
+            preset=preset,
             runtime=plan.runtime,
             detail=(
                 f"Captured {parsed_png.width}x{parsed_png.height} screenshot on {manifest.node_id}"
@@ -912,8 +922,16 @@ def run_differential_verify(
 
     store = ArtifactStore(paths)
     artifact = resolve_app_artifact(
-        store, app_path=plan.app_path, artifact_id=plan.artifact_id, bundle_id=plan.bundle_id
+        store,
+        app_path=plan.app_path,
+        artifact_id=plan.artifact_id,
+        bundle_id=plan.bundle_id,
+        platform=plan.platform,
     )
+    if artifact is not None and plan.bundle_id is None:
+        plan = replace(plan, bundle_id=artifact.bundle_id)
+    if plan.preset is None:
+        raise FabricError("Missing resolved verification preset")
     resolved_artifact_id = artifact.artifact_id if artifact is not None else None
 
     if executors is not None and nodes is not None:
@@ -1392,7 +1410,7 @@ def replay_simtrace(
         device_name=meta.device_name,
         bundle_id=meta.bundle_id,
         platform=meta.platform or "ios",
-        preset=meta.preset or "iphone-17-pro",
+        preset=meta.preset,
         runtime=meta.runtime,
         artifact_id=meta.artifact_id,
         settle_seconds=meta.settle_seconds if meta.settle_seconds is not None else 0.0,

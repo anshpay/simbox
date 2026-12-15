@@ -755,12 +755,32 @@ def unpack_and_import_artifact_archive(
                 remove_path_force(stage_dir)
 
 
+def validate_app_platform(manifest: ArtifactManifest, platform: str) -> None:
+    """Check a verified installation payload against one target platform."""
+    if platform == "android":
+        if manifest.kind != "apk" or manifest.bundle_id is None:
+            raise FabricError(
+                f"Android requires an Android APK with a package ID, got kind={manifest.kind!r}"
+            )
+    elif platform not in {"ios", "ipados", "watchos", "tvos", "visionos"}:
+        raise FabricError(f"Unsupported app artifact platform {platform!r}")
+    elif manifest.kind == "apk":
+        raise FabricError(f"Cannot install an Android APK on {platform!r}")
+    elif manifest.kind != "app-bundle" or manifest.bundle_id is None:
+        raise FabricError(
+            f"Artifact {manifest.artifact_id[:12]} (kind={manifest.kind!r}) must be an "
+            "Apple app-bundle with an authoritative CFBundleIdentifier in Info.plist.",
+            hint="Supply an unpacked .app with a valid Info.plist or its app-bundle CAS ID.",
+        )
+
+
 def resolve_app_artifact(
     store: ArtifactStore,
     *,
     app_path: Path | None,
     artifact_id: str | None,
     bundle_id: str | None,
+    platform: str = "ios",
     dry_run: bool = False,
 ) -> ArtifactManifest | None:
     """Bind a sweep or verification launch to the app that will be installed."""
@@ -771,17 +791,7 @@ def resolve_app_artifact(
     else:
         return None  # Launch a pre-installed app.
 
-    if manifest.kind == "apk":
-        raise FabricError(
-            "Android APK identity verification is not yet supported for verify or sweep.",
-            hint="Supply an Apple .app with a valid Info.plist CFBundleIdentifier.",
-        )
-    if manifest.kind != "app-bundle" or manifest.bundle_id is None:
-        raise FabricError(
-            f"Artifact {manifest.artifact_id[:12]} (kind={manifest.kind!r}) must be an "
-            "Apple app-bundle with an authoritative CFBundleIdentifier in Info.plist.",
-            hint="Supply an unpacked .app with a valid Info.plist or its app-bundle CAS ID.",
-        )
+    validate_app_platform(manifest, platform)
     if bundle_id is not None and manifest.bundle_id != bundle_id:
         raise FabricError(
             f"Artifact {manifest.artifact_id[:12]} has bundle_id {manifest.bundle_id!r}, "
@@ -800,9 +810,8 @@ def materialize_artifact_for_install(
 ) -> Path:
     """Copy a verified CAS artifact into ``dest_parent`` with an install-safe filename.
 
-    Never mutates the immutable CAS blob. For ``app-bundle`` artifacts, guarantees the
-    materialized directory name ends with ``.app`` so ``xcrun simctl install`` and
-    ``x86sim`` accept it cleanly.
+    Preserve the immutable CAS blob and supply the suffix required by the installer
+    even for an explicitly classified artifact stored under a generic filename.
     """
     aid = validate_cas_artifact_id(artifact_id)
     manifest = store.verified_manifest(aid)
@@ -816,6 +825,8 @@ def materialize_artifact_for_install(
         target_name = f"artifact-{aid[:12]}"
     if manifest.kind == "app-bundle" and not target_name.endswith(".app"):
         target_name = f"{target_name}.app"
+    if manifest.kind == "apk" and not target_name.endswith(".apk"):
+        target_name = f"{target_name}.apk"
     target = dest_parent / target_name
     if os.path.lexists(target):
         remove_path_force(target)
@@ -867,6 +878,7 @@ __all__ = [
     "pack_artifact_archive",
     "resolve_app_artifact",
     "unpack_and_import_artifact_archive",
+    "validate_app_platform",
     "validate_cas_artifact_id",
     "validate_safe_artifact_filename",
 ]

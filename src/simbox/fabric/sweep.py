@@ -34,6 +34,7 @@ from simbox.fabric.artifacts import ArtifactStore
 from simbox.fabric.cas_transfer import (
     materialize_artifact_for_install,
     resolve_app_artifact,
+    validate_app_platform,
     validate_cas_artifact_id,
 )
 from simbox.fabric.drivers.remote_mesh import RemoteMeshClient, RemoteMeshDriver
@@ -280,7 +281,7 @@ class SweepPlan:
     artifact_id: str | None = None
     devices: tuple[str, ...] = ()
     platform: str = "ios"
-    preset: str = "iphone-18-pro"
+    preset: str | None = None
     runtime: str | None = None
     runtime_override: str | None = None
     postures: tuple[str, ...] = ("default",)
@@ -341,7 +342,11 @@ class SweepPlan:
             bool(self.preferred_backends)
             and all(b is BackendKind.MAC_TART_VM for b in self.preferred_backends)
         )
-        clean_preset = validate_driver_preset(self.preset, allow_oci_ref=allow_plan_oci_preset)
+        fallback = "default" if clean_plat == "android" else "iphone-18-pro"
+        clean_preset = validate_driver_preset(
+            self.preset if self.preset is not None else fallback,
+            allow_oci_ref=allow_plan_oci_preset,
+        )
         clean_runtime: str | None = None
         if self.runtime is not None:
             if (
@@ -811,7 +816,7 @@ def sweep_plan_from_spec(
     effective_preset = (
         default_preset
         if default_preset is not None
-        else (first_dev.preset if first_dev is not None else "iphone-18-pro")
+        else (first_dev.preset if first_dev is not None else None)
     )
     effective_runtime = (
         runtime_override
@@ -919,6 +924,8 @@ def expand_sweep_matrix(
     device_specs: dict[str, DeviceSpec] = (
         {d.name: d for d in spec.devices} if spec is not None else {}
     )
+    if plan.preset is None:
+        raise FabricError("Missing resolved sweep preset")
     device_names: tuple[str, ...]
     if plan.devices:
         device_names = plan.devices
@@ -2705,8 +2712,14 @@ def run_visual_sweep(
         app_path=plan.app_path,
         artifact_id=plan.artifact_id,
         bundle_id=plan.bundle_id,
+        platform=cells[0].platform,
         dry_run=plan.dry_run,
     )
+
+    if artifact is not None:
+        # Declared device platforms override the plan fallback, even within a single sweep.
+        for platform in {cell.platform for cell in cells} - {cells[0].platform}:
+            validate_app_platform(artifact, platform)
 
     if plan.dry_run:
         failed_planned = sum(1 for r in planned_results if not r.ok)

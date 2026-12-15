@@ -32,7 +32,7 @@ _CONSOLE_ENV_VAR = "SIMBOX_CONSOLE_URL"
 _ENV_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}\Z", re.ASCII)
 _BUILD_BACKENDS = ("linux-x86sim", "mac-native")
 _TEST_BACKENDS = ("linux-x86sim", "mac-native")
-_VERIFY_BACKENDS = ("linux-x86sim", "mac-native")
+_VERIFY_BACKENDS = ("linux-x86sim", "mac-native", "android")
 _SIMULATOR_PLATFORMS = ("ios", "ipados", "watchos", "tvos", "visionos")
 _BUILD_STEP_CHOICES: tuple[str, ...] = (
     "build",
@@ -319,9 +319,9 @@ def register_workflow_parsers(
         allow_abbrev=False,
         help="Run cross-backend differential verification and capture .simtrace on divergence.",
     )
-    verify_p.add_argument("--bundle-id", required=True, help="App bundle identifier to launch.")
+    verify_p.add_argument("--bundle-id", help="Launch ID (inferred from --app or --artifact-id).")
     verify_p.add_argument(
-        "--app", default=None, metavar="PATH", help="Local app bundle to install via CAS."
+        "--app", default=None, metavar="PATH", help="Local .app or Android APK to install via CAS."
     )
     verify_p.add_argument(
         "--artifact-id",
@@ -331,10 +331,12 @@ def register_workflow_parsers(
     )
     verify_p.add_argument("--device", default="simbox-verify", help="Target simulator device name.")
     verify_p.add_argument(
-        "--platform", default="ios", help="Apple simulator platform (default: ios)."
+        "--platform", default="ios", help="Simulator platform, including android (default: ios)."
     )
     verify_p.add_argument(
-        "--preset", default="iphone-17-pro", help="Target device preset (default: iphone-17-pro)."
+        "--preset",
+        default=None,
+        help="Target device preset (Android uses the default AVD profile).",
     )
     verify_p.add_argument("--runtime", default=None, help="Optional target OS runtime selector.")
     verify_p.add_argument(
@@ -693,6 +695,13 @@ def _check_platform(args: argparse.Namespace) -> None:
     if args.platform is None or (args.command != "verify" and not args.backend):
         return
     platforms: tuple[str, ...] = _SIMULATOR_PLATFORMS
+    if args.command == "verify":
+        if not args.backend:
+            platforms += ("android",)
+        elif "android" in args.backend:
+            if set(args.backend) != {"android"}:
+                raise FabricError("Cannot combine Android and Apple backends for verification")
+            platforms = ("android",)
     if args.command != "verify" and ("mac-native" in args.backend or getattr(args, "node", None)):
         platforms += ("macos",)
     if args.platform not in platforms:
