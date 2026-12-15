@@ -66,10 +66,10 @@ from simbox.turbo.freeze import (
     open_verified_pidfd,
     parse_thaw_intent,
     pid_uuid_binding,
+    pidfd_send_signal,
     probe_pid_liveness_independent,
     read_bounded_json_file,
     read_bounded_json_with_bytes,
-    read_proc_cmdline_args,
     read_proc_uid_state_and_starttime,
     read_regular_file_bytes_bounded,
     read_strict_freeze_json_file,
@@ -81,6 +81,7 @@ from simbox.turbo.freeze import (
     validate_non_flag_text,
     validate_safe_name,
     verify_cgroup_frozen_membership,
+    verify_pids_uuid_binding,
     wait_cgroup_frozen,
     write_cgroup_freeze_value,
 )
@@ -768,7 +769,7 @@ def _refreeze_resumed_pids_best_effort(
                         clean_dev,
                     )
                     continue
-                signal.pidfd_send_signal(fd_slot[0], signal.SIGSTOP)
+                pidfd_send_signal(fd_slot[0], signal.SIGSTOP)
                 signaled.append((r_pid, r_start))
             except ProcessLookupError:
                 continue
@@ -900,7 +901,7 @@ def _resume_verified_pid(
         on_before_signal()
         maybe_resumed_pids.append((pid, starttime))
         try:
-            signal.pidfd_send_signal(pidfd_slot[0], signal.SIGCONT)
+            pidfd_send_signal(pidfd_slot[0], signal.SIGCONT)
         except ProcessLookupError:
             maybe_resumed_pids.pop()
             on_not_resumed()
@@ -1397,22 +1398,16 @@ class TurboPoolMixin(TurboAutomationMixin):
                 cgroup_root=cgroup_root,
             )
 
-        for cand_pid, cand_st in post_pids:
-            binding = pid_uuid_binding(
-                cand_pid,
-                read_proc_cmdline_args(cand_pid, proc_root=proc_root),
-                expected_uuid=clean_expected_uuid,
-                starttime=cand_st,
-                ps_uuid_bound_pids=merged_bound,
-                proc_root=proc_root,
-            )
-            if binding != "match":
-                raise FreezeIdentityMismatchError(
-                    f"Refusing pinned freeze for native device {clean_dev!r}: "
-                    f"post-freeze PID {cand_pid} lacks verified ownership for UUID "
-                    f"{clean_expected_uuid!r} (status={binding})."
-                )
-            if record.method == "sigstop":
+        verify_pids_uuid_binding(
+            post_pids,
+            device_name=clean_dev,
+            expected_uuid=clean_expected_uuid,
+            ps_uuid_bound_pids=merged_bound,
+            proc_root=proc_root,
+            pid_uuid_binding_fn=pid_uuid_binding,
+        )
+        if record.method == "sigstop":
+            for cand_pid, cand_st in post_pids:
                 try:
                     post_info = read_proc_uid_state_and_starttime(
                         cand_pid, proc_root=proc_root, raise_on_io_error=True
@@ -1447,7 +1442,7 @@ class TurboPoolMixin(TurboAutomationMixin):
         try:
             for spid, _stime, spidfd in stopped_handles:
                 try:
-                    signal.pidfd_send_signal(spidfd, signal.SIGCONT)
+                    pidfd_send_signal(spidfd, signal.SIGCONT)
                 except ProcessLookupError:
                     unresolved_pids.pop(spid, None)
                 except OSError:
@@ -1571,21 +1566,14 @@ class TurboPoolMixin(TurboAutomationMixin):
                     hint=f"Boot it first with 'simbox native boot {clean_dev}'.",
                 )
             if clean_expected_uuid is not None:
-                for cand_pid, cand_st in pids:
-                    binding = pid_uuid_binding(
-                        cand_pid,
-                        read_proc_cmdline_args(cand_pid, proc_root=proc_root),
-                        expected_uuid=clean_expected_uuid,
-                        starttime=cand_st,
-                        ps_uuid_bound_pids=ps_uuid_bound_pids,
-                        proc_root=proc_root,
-                    )
-                    if binding != "match":
-                        raise FreezeIdentityMismatchError(
-                            f"Refusing UUID-bound freeze for native device {clean_dev!r}: "
-                            f"PID {cand_pid} lacks verified ownership for UUID "
-                            f"{clean_expected_uuid!r} (status={binding})."
-                        )
+                verify_pids_uuid_binding(
+                    pids,
+                    device_name=clean_dev,
+                    expected_uuid=clean_expected_uuid,
+                    ps_uuid_bound_pids=ps_uuid_bound_pids,
+                    proc_root=proc_root,
+                    pid_uuid_binding_fn=pid_uuid_binding,
+                )
 
             # Only use cgroup.freeze when the cgroup manager explicitly guarantees
             # exclusive device ownership across the write; otherwise use race-free pidfd handles.
@@ -1685,7 +1673,7 @@ class TurboPoolMixin(TurboAutomationMixin):
                             # transfers ownership to stopped_handles before SIGINT can surface.
                             with defer_sigint():
                                 try:
-                                    signal.pidfd_send_signal(pending_slot[0], signal.SIGSTOP)
+                                    pidfd_send_signal(pending_slot[0], signal.SIGSTOP)
                                 except ProcessLookupError:
                                     continue
                                 except OSError as sig_exc:
@@ -2363,7 +2351,7 @@ class TurboPoolMixin(TurboAutomationMixin):
                     continue
                 with defer_sigint():
                     try:
-                        signal.pidfd_send_signal(pidfd_slot[0], signal.SIGCONT)
+                        pidfd_send_signal(pidfd_slot[0], signal.SIGCONT)
                     except ProcessLookupError:
                         pid_released = True
                         if exited_out is not None:

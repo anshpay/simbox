@@ -6,6 +6,7 @@ import os
 import signal
 import struct
 import subprocess
+import sys
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
@@ -10384,3 +10385,283 @@ def test_round90_sigint_defer_retry_selection_and_exited_pid_rollback(
             g_live.discard(fd)
             with contextlib.suppress(OSError):
                 real_close(fd)
+
+
+def test_x86sim_appimage_fuse_excluded_and_launchd_name_uuid_matched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AppImage FUSE mount servers are never matched as simulator workload PIDs, while
+    XPC_SIMULATOR_LAUNCHD_NAME embedded UUIDs verify binding and unrelated env UUIDs are ignored."""
+    from simbox.turbo.freeze import (
+        FreezeIdentityMismatchError,
+        _discover_device_pids,
+        _is_x86sim_runtime_executable,
+        _pid_uuid_binding,
+    )
+
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+    unrelated_uuid = "33333333-aaaa-4bbb-8ccc-333333333333"
+    assert (
+        _is_x86sim_runtime_executable(
+            "/home/user/.local/share/simbox/engine/x86sim/releases/0.12.6/x86sim.AppImage",
+            "/home/user/.local/share/simbox/engine/x86sim/releases/0.12.6/x86sim.AppImage",
+        )
+        is False
+    )
+    assert (
+        _is_x86sim_runtime_executable(
+            "/home/user/.local/share/x86sim/app/0.12.6/tools/launcher/target/release/x86sim",
+            "",
+        )
+        is True
+    )
+
+    fake_proc = tmp_path / "proc"
+    my_uid = os.geteuid()
+    monkeypatch.setattr(os, "getpid", lambda: 99991)
+    monkeypatch.setattr(os, "getppid", lambda: 99990)
+
+    def _mk_proc(
+        pid: int,
+        *,
+        start: int,
+        cmdline: bytes,
+        env: bytes = b"",
+        cgroup: str | None = None,
+    ) -> None:
+        pdir = fake_proc / str(pid)
+        pdir.mkdir(parents=True, exist_ok=True)
+        (pdir / "status").write_text(
+            f"Name:\tx86sim\nUid:\t{my_uid}\t{my_uid}\t{my_uid}\t{my_uid}\n",
+            encoding="utf-8",
+        )
+        (pdir / "stat").write_text(
+            f"{pid} (x86sim) S " + " ".join(["0"] * 18) + f" {start} 0 0\n",
+            encoding="utf-8",
+        )
+        (pdir / "cmdline").write_bytes(cmdline)
+        (pdir / "environ").write_bytes(env)
+        if cgroup is not None:
+            (pdir / "cgroup").write_text(f"0::{cgroup}\n", encoding="utf-8")
+
+    # AppImage squashfuse server sits in caller's cgroup with no UUID — must be excluded.
+    _mk_proc(
+        70001,
+        start=100,
+        cmdline=(
+            b"/home/u/.local/share/simbox/engine/x86sim/releases/0.12.6/x86sim.AppImage\x00"
+            b"x86sim\x00start\x00/home/u/.local/share/x86sim/var/device-a64-iphone18\x00"
+        ),
+        env=f"T3CODE_THREAD_ID={unrelated_uuid}\x00".encode(),
+        cgroup="/user.slice/user-1000.slice/app.slice/t3code.scope",
+    )
+    # Real iOS daemon carrying XPC_SIMULATOR_LAUNCHD_NAME + unrelated LaunchInstanceID.
+    _mk_proc(
+        70002,
+        start=200,
+        cmdline=b"/opt/x86sim/RuntimeRoot/System/Library/CoreServices/SpringBoard\x00",
+        env=(
+            f"XPC_SIMULATOR_LAUNCHD_NAME=com.apple.CoreSimulator.SimDevice.{udid_a.upper()}\x00"
+            f"LaunchInstanceID={unrelated_uuid}\x00"
+        ).encode(),
+        cgroup="/user.slice/user-1000.slice/user@1000.service/x86sim.slice/x86sim-70000.scope",
+    )
+    assert (
+        _pid_uuid_binding(
+            70002,
+            ["/opt/x86sim/RuntimeRoot/System/Library/CoreServices/SpringBoard"],
+            expected_uuid=udid_a,
+            starttime=200,
+            proc_root=fake_proc,
+        )
+        == "match"
+    )
+    assert (
+        _pid_uuid_binding(
+            70002,
+            ["/opt/x86sim/RuntimeRoot/System/Library/CoreServices/SpringBoard"],
+            expected_uuid=udid_b,
+            starttime=200,
+            proc_root=fake_proc,
+        )
+        == "mismatch"
+    )
+    assert _discover_device_pids(
+        "iphone18",
+        ps_pids=[70002],
+        proc_root=fake_proc,
+        expected_uuid=udid_a,
+    ) == [(70002, 200)]
+
+    # Conflicting UUID in XPC_SIMULATOR_LAUNCHD_NAME still fails closed.
+    with pytest.raises(FreezeIdentityMismatchError, match="70002"):
+        _discover_device_pids(
+            "iphone18",
+            ps_pids=[70002],
+            proc_root=fake_proc,
+            expected_uuid=udid_b,
+        )
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["same_scope", "shared_cgroup", "slice_only", "other_scope", "poisoned_uuid", "poisoned_uid"],
+)
+def test_x86sim_dedicated_instance_scope_uuid_binding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """UUID-pinned freeze accepts helper daemons (mtlvk/simaudio/mdnsresponder) in the same
+    dedicated x86sim.slice/x86sim-<pid>.scope as UUID-verified simulator processes, while
+    failing closed on shared cgroups, other scopes, conflicting UUIDs, or foreign UIDs."""
+    import signal as signal_mod
+
+    from simbox.turbo import pool as turbo_pool
+    from simbox.turbo.freeze import FreezeIdentityMismatchError
+
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+    paths = SimboxPaths(home=tmp_path / "home")
+    fake_proc = tmp_path / "proc"
+    my_uid = os.geteuid()
+    monkeypatch.setattr(os, "getpid", lambda: 99991)
+    monkeypatch.setattr(os, "getppid", lambda: 99990)
+
+    scope_a = "/user.slice/user-1000.slice/user@1000.service/x86sim.slice/x86sim-80000.scope"
+    helper_cg = {
+        "same_scope": scope_a,
+        "shared_cgroup": "/user.slice/user-1000.slice/app.slice/t3code.scope",
+        "slice_only": "/user.slice/user-1000.slice/user@1000.service/x86sim.slice",
+        "other_scope": (
+            "/user.slice/user-1000.slice/user@1000.service/x86sim.slice/x86sim-99999.scope"
+        ),
+        "poisoned_uuid": scope_a,
+        "poisoned_uid": scope_a,
+    }[case]
+
+    def _mk_proc(
+        pid: int,
+        *,
+        uid: int = my_uid,
+        start: int,
+        cmdline: bytes,
+        env: bytes = b"",
+        cgroup: str | None = None,
+    ) -> Path:
+        pdir = fake_proc / str(pid)
+        pdir.mkdir(parents=True, exist_ok=True)
+        (pdir / "status").write_text(
+            f"Name:\tx86sim\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n",
+            encoding="utf-8",
+        )
+        (pdir / "stat").write_text(
+            f"{pid} (x86sim) S " + " ".join(["0"] * 18) + f" {start} 0 0\n",
+            encoding="utf-8",
+        )
+        (pdir / "cmdline").write_bytes(cmdline)
+        (pdir / "environ").write_bytes(env)
+        if cgroup is not None:
+            (pdir / "cgroup").write_text(f"0::{cgroup}\n", encoding="utf-8")
+        return pdir
+
+    # UUID-verified launchd_sim inside dedicated scope_a
+    _mk_proc(
+        80010,
+        start=101,
+        cmdline=b"/opt/x86sim/RuntimeRoot/sbin/launchd_sim\x00/var/device-a64-iphone18/plist\x00",
+        env=f"SIMULATOR_UDID={udid_a}\x00".encode(),
+        cgroup=scope_a,
+    )
+    # Device-path helper (mtlvk) with no UUID in its own env/cmdline
+    _mk_proc(
+        80020,
+        start=202,
+        cmdline=b"/home/u/.local/share/x86sim/linux/mtlvk/target/release/mtlvk\x00/home/u/.local/share/x86sim/var/run-a64-iphone18/mtlvk.sock\x00",
+        env=b"PATH=/usr/bin\x00",
+        cgroup=helper_cg,
+    )
+    if case == "poisoned_uuid":
+        _mk_proc(
+            80030,
+            start=303,
+            cmdline=b"/usr/bin/helper\x00",
+            env=f"SIMULATOR_UDID={udid_b}\x00".encode(),
+            cgroup=scope_a,
+        )
+    elif case == "poisoned_uid":
+        _mk_proc(
+            80030,
+            uid=my_uid + 1,
+            start=303,
+            cmdline=b"/usr/bin/helper\x00",
+            cgroup=scope_a,
+        )
+
+    fd_to_pid_st: dict[int, tuple[int, int]] = {}
+    signals: list[tuple[int, int]] = []
+
+    def _open_pidfd(pid: int, _uid: int, st: int, **_kw: Any) -> int:
+        fd = os.open(os.devnull, os.O_RDONLY)
+        fd_to_pid_st[fd] = (pid, st)
+        return fd
+
+    def _send_sig(fd: int, sig: int, *_a: Any) -> None:
+        pid, st = fd_to_pid_st[fd]
+        signals.append((pid, int(sig)))
+        state_ch = "T" if sig == signal_mod.SIGSTOP else "S"
+        (fake_proc / str(pid) / "stat").write_text(
+            f"{pid} (x86sim) {state_ch} " + " ".join(["0"] * 18) + f" {st} 0 0\n",
+            encoding="utf-8",
+        )
+
+    monkeypatch.setattr(turbo_pool, "_open_verified_pidfd", _open_pidfd)
+    monkeypatch.setattr(signal_mod, "pidfd_send_signal", _send_sig, raising=False)
+
+    client = NativeTurboClient(
+        paths=paths,
+        list_devices_fn=lambda: [{"name": "iphone18", "id": udid_a, "state": "Running"}],
+    )
+    monkeypatch.setattr(
+        client,
+        "ps",
+        lambda *_a, **_kw: {"phone": "iphone18", "processes": [{"host_pid": 80010}]},
+    )
+
+    if case == "same_scope":
+        rec = client.freeze_device(
+            "iphone18", proc_root=fake_proc, expected_uuid=udid_a, exclusive_cgroup=False
+        )
+        assert rec.device_uuid == udid_a
+        assert rec.pids == ((80010, 101), (80020, 202))
+        assert signals == [(80010, int(signal_mod.SIGSTOP)), (80020, int(signal_mod.SIGSTOP))]
+    else:
+        with pytest.raises(FreezeIdentityMismatchError):
+            client.freeze_device(
+                "iphone18", proc_root=fake_proc, expected_uuid=udid_a, exclusive_cgroup=False
+            )
+        assert signals == []
+        assert not (paths.native_freeze_dir / "iphone18.json").exists()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux pidfd syscalls only")
+def test_linux_pidfd_syscall_fallback_when_stdlib_attrs_absent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When standalone Linux Python builds omit os.pidfd_open / signal.pidfd_send_signal,
+    direct SYS_pidfd_open / SYS_pidfd_send_signal syscalls work and surface ESRCH properly."""
+    import signal as signal_mod
+
+    from simbox.turbo.freeze import _pidfd_open, _pidfd_send_signal
+
+    monkeypatch.delattr(os, "pidfd_open", raising=False)
+    monkeypatch.delattr(signal_mod, "pidfd_send_signal", raising=False)
+
+    fd = _pidfd_open(os.getpid(), 0)
+    try:
+        assert fd >= 0
+        _pidfd_send_signal(fd, 0)
+    finally:
+        os.close(fd)
+
+    with pytest.raises(ProcessLookupError):
+        _pidfd_open(4_194_300, 0)

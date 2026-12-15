@@ -11,10 +11,12 @@ import ipaddress
 import json
 import logging
 import os
+import platform
 import re
 import shlex
 import signal
 import stat
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -1155,6 +1157,89 @@ def _read_pidfd_pid(
     return None
 
 
+_SYS_PIDFD_SEND_SIGNAL = 424
+_SYS_PIDFD_OPEN = 434
+_UNIFIED_PIDFD_ARCHES = frozenset({"x86_64", "amd64", "aarch64", "arm64"})
+_PIDFD_LIBC: Any | None = None
+_PIDFD_LIBC_INITIALIZED = False
+_PIDFD_LIBC_LOCK = threading.Lock()
+
+
+def _load_linux_pidfd_libc() -> Any | None:
+    """Lazily load libc for Linux pidfd syscalls when Python lacks os.pidfd_open."""
+    global _PIDFD_LIBC, _PIDFD_LIBC_INITIALIZED
+    if _PIDFD_LIBC_INITIALIZED:
+        return _PIDFD_LIBC
+    with _PIDFD_LIBC_LOCK:
+        if _PIDFD_LIBC_INITIALIZED:
+            return _PIDFD_LIBC
+        if sys.platform == "linux" and platform.machine().lower() in _UNIFIED_PIDFD_ARCHES:
+            try:
+                import ctypes
+
+                libc = ctypes.CDLL(None, use_errno=True)
+                libc.syscall.restype = ctypes.c_long
+                _PIDFD_LIBC = libc
+            except OSError:
+                _PIDFD_LIBC = None
+        _PIDFD_LIBC_INITIALIZED = True
+        return _PIDFD_LIBC
+
+
+def _pidfd_open(pid: int, flags: int = 0) -> int:
+    """Open a Linux pidfd via ``os.pidfd_open`` or direct ``SYS_pidfd_open`` fallback."""
+    native = getattr(os, "pidfd_open", None)
+    if callable(native):
+        return int(native(pid, flags))
+    libc = _load_linux_pidfd_libc()
+    if libc is not None:
+        import ctypes
+
+        ctypes.set_errno(0)
+        fd = int(
+            libc.syscall(
+                ctypes.c_long(_SYS_PIDFD_OPEN),
+                ctypes.c_int(int(pid)),
+                ctypes.c_uint(int(flags)),
+            )
+        )
+        if fd < 0:
+            err = ctypes.get_errno() or errno.ENOSYS
+            raise OSError(err, os.strerror(err))
+        return fd
+    raise OSError(errno.ENOSYS, "pidfd_open is unavailable on this platform")
+
+
+def _pidfd_send_signal(pidfd: int, sig: int, flags: int = 0) -> None:
+    """Signal a Linux pidfd via ``signal.pidfd_send_signal`` or ``SYS_pidfd_send_signal``."""
+    native = getattr(signal, "pidfd_send_signal", None)
+    if callable(native):
+        if flags:
+            native(pidfd, sig, None, flags)
+        else:
+            native(pidfd, sig)
+        return
+    libc = _load_linux_pidfd_libc()
+    if libc is not None:
+        import ctypes
+
+        ctypes.set_errno(0)
+        rc = int(
+            libc.syscall(
+                ctypes.c_long(_SYS_PIDFD_SEND_SIGNAL),
+                ctypes.c_int(int(pidfd)),
+                ctypes.c_int(int(sig)),
+                ctypes.c_void_p(0),
+                ctypes.c_uint(int(flags)),
+            )
+        )
+        if rc < 0:
+            err = ctypes.get_errno() or errno.ENOSYS
+            raise OSError(err, os.strerror(err))
+        return
+    raise OSError(errno.ENOSYS, "pidfd_send_signal is unavailable on this platform")
+
+
 def _open_verified_pidfd(
     pid: int,
     expected_uid: int,
@@ -1174,7 +1259,7 @@ def _open_verified_pidfd(
     pidfd = -1
     try:
         try:
-            pidfd = os.pidfd_open(pid, 0)
+            pidfd = _pidfd_open(pid, 0)
         except ProcessLookupError:
             return None
         cur = _read_proc_uid_and_starttime(pid, proc_root=proc_root, raise_on_io_error=True)
@@ -1406,13 +1491,18 @@ def _build_device_marker_re(device_name: str) -> re.Pattern[str]:
 
 
 def _is_x86sim_runtime_executable(argv0: str, exe_target: str = "") -> bool:
+    # Never match AppImage squashfuse mount servers: on Linux they stay in the caller's
+    # cgroup serving /tmp/.mount_x86sim* (stopping a FUSE server risks D-state hangs).
+    for candidate in (exe_target, argv0):
+        if candidate and Path(candidate.lower()).name.endswith(".appimage"):
+            return False
     for candidate in (exe_target, argv0):
         if not candidate:
             continue
         low = candidate.lower()
         base = Path(low).name
         if (
-            base in {"x86sim", "x86sim.appimage", "mtlvk", "darling", "simhost", "launchd_sim"}
+            base in {"x86sim", "mtlvk", "darling", "simhost", "launchd_sim"}
             or base.startswith("x86sim-")
             or "/x86sim/" in low
             or "/runtimeroot/" in low
@@ -1447,7 +1537,16 @@ _EMBEDDED_UUID_RE = re.compile(
     r"(?<![0-9a-fA-F])[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
     r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?![0-9a-fA-F])"
 )
-_PROC_UUID_ENV_KEYS = frozenset({"SIMULATOR_UDID", "X86SIM_DEVICE_UDID", "UDID"})
+_PROC_UUID_ENV_KEYS = frozenset(
+    {
+        "SIMULATOR_UDID",
+        "SIMULATOR_DEVICE_UDID",
+        "X86SIM_DEVICE_UDID",
+        "XPC_SIMULATOR_LAUNCHD_NAME",
+        "UDID",
+    }
+)
+_X86SIM_INSTANCE_SCOPE_RE = re.compile(r"^x86sim-[0-9]+\.scope$", re.IGNORECASE)
 
 
 def _read_proc_environ(pid: int, *, proc_root: Path | None = None) -> dict[str, str]:
@@ -1522,6 +1621,9 @@ def _pid_uuid_binding(
     for val in env_map.values():
         if _CANONICAL_UUID_RE.match(val):
             observed_uuids.add(val.lower())
+        else:
+            for match in _EMBEDDED_UUID_RE.findall(val):
+                observed_uuids.add(match.lower())
     for arg in args:
         for match in _EMBEDDED_UUID_RE.findall(arg):
             observed_uuids.add(match.lower())
@@ -1533,6 +1635,139 @@ def _pid_uuid_binding(
     if ps_uuid_bound_pids and starttime is not None and ps_uuid_bound_pids.get(pid) == starttime:
         return "match"
     return "unknown"
+
+
+def _is_x86sim_instance_cgroup_relpath(relpath: str | None, device_name: str) -> bool:
+    """Return True only for a dedicated per-instance x86sim cgroup v2 path."""
+    if not relpath or not relpath.startswith("/"):
+        return False
+    parts = [part for part in relpath.split("/") if part]
+    if not parts:
+        return False
+    leaf = parts[-1]
+    if _cgroup_leaf_matches_device(leaf, device_name):
+        return True
+    return (
+        len(parts) >= 2
+        and parts[-2].lower() == "x86sim.slice"
+        and bool(_X86SIM_INSTANCE_SCOPE_RE.match(leaf))
+    )
+
+
+def _verify_pids_uuid_binding(
+    pids: Sequence[tuple[int, int]],
+    *,
+    device_name: str,
+    expected_uuid: str,
+    ps_uuid_bound_pids: Mapping[int, int] | None = None,
+    proc_root: Path | None = None,
+    cmdline_by_pid: Mapping[int, Sequence[str]] | None = None,
+    pid_uuid_binding_fn: Callable[..., Literal["match", "mismatch", "unknown"]] | None = None,
+) -> None:
+    """Verify every PID in ``pids`` is bound to ``expected_uuid`` directly or via a dedicated scope.
+
+    Each PID is checked directly first; any ``mismatch`` fails immediately. Helper PIDs inside the
+    same dedicated per-boot ``x86sim.slice/x86sim-<pid>.scope`` (or device-dedicated) cgroup v2
+    as at least one directly UUID-matched process are accepted ONLY when no process in that scope
+    carries a conflicting UUID or foreign UID.
+    """
+    if not pids:
+        return
+    root = proc_root if proc_root is not None else _PROC_ROOT
+    bind_fn = pid_uuid_binding_fn if pid_uuid_binding_fn is not None else _pid_uuid_binding
+    direct_status: dict[int, Literal["match", "unknown"]] = {}
+    unknown_pids: list[int] = []
+    for pid, starttime in pids:
+        cmd_args = (
+            cmdline_by_pid[pid]
+            if cmdline_by_pid is not None and pid in cmdline_by_pid
+            else _read_proc_cmdline_args(pid, proc_root=root)
+        )
+        status = bind_fn(
+            pid,
+            cmd_args,
+            expected_uuid=expected_uuid,
+            starttime=starttime,
+            ps_uuid_bound_pids=ps_uuid_bound_pids,
+            proc_root=root,
+        )
+        if status == "mismatch":
+            raise _FreezeIdentityMismatchError(
+                f"Refusing UUID-bound freeze for {device_name!r}: PID {pid} "
+                f"cannot be verified for UUID {expected_uuid!r} (status={status})."
+            )
+        direct_status[pid] = status
+        if status == "unknown":
+            unknown_pids.append(pid)
+
+    if not unknown_pids:
+        return
+
+    candidate_scopes: set[str] = set()
+    for pid, status in direct_status.items():
+        if status != "match":
+            continue
+        cg_rel = _read_proc_cgroup_v2_relpath(pid, proc_root=root)
+        if _is_x86sim_instance_cgroup_relpath(cg_rel, device_name) and cg_rel is not None:
+            candidate_scopes.add(cg_rel)
+
+    verified_scopes: set[str] = set()
+    if candidate_scopes:
+        verified_scopes = set(candidate_scopes)
+        my_uid = os.geteuid()
+        try:
+            entries = list(root.iterdir())
+        except OSError:
+            verified_scopes.clear()
+            entries = []
+        for entry in entries:
+            if not verified_scopes:
+                break
+            spid = _parse_bounded_ascii_int(entry.name, min_val=2, max_val=_MAX_LINUX_PID)
+            if spid is None:
+                continue
+            spid_cg = _read_proc_cgroup_v2_relpath(spid, proc_root=root)
+            if spid_cg is None or spid_cg not in verified_scopes:
+                continue
+            try:
+                sinfo = _read_proc_uid_and_starttime(spid, proc_root=root, raise_on_io_error=True)
+            except OSError:
+                if _probe_pid_liveness_independent(spid) != "exited":
+                    verified_scopes.discard(spid_cg)
+                continue
+            if sinfo is None:
+                if _probe_pid_liveness_independent(spid) != "exited":
+                    verified_scopes.discard(spid_cg)
+                continue
+            if sinfo[0] != my_uid:
+                verified_scopes.discard(spid_cg)
+                continue
+            try:
+                sargs = _read_proc_cmdline_args(
+                    spid, proc_root=root, raise_on_io_error=True, raise_on_enoent=True
+                )
+            except OSError:
+                if _probe_pid_liveness_independent(spid) != "exited":
+                    verified_scopes.discard(spid_cg)
+                continue
+            sstatus = bind_fn(
+                spid,
+                sargs,
+                expected_uuid=expected_uuid,
+                starttime=sinfo[1],
+                ps_uuid_bound_pids=ps_uuid_bound_pids,
+                proc_root=root,
+            )
+            if sstatus == "mismatch":
+                verified_scopes.discard(spid_cg)
+
+    for pid in unknown_pids:
+        cg_rel = _read_proc_cgroup_v2_relpath(pid, proc_root=root)
+        if cg_rel is None or cg_rel not in verified_scopes:
+            raise _FreezeIdentityMismatchError(
+                f"Refusing UUID-bound freeze for {device_name!r}: PID {pid} "
+                f"cannot be verified for UUID {expected_uuid!r} (status=unknown)."
+            )
 
 
 def _discover_device_pids(
@@ -1550,6 +1785,7 @@ def _discover_device_pids(
     parent_pid = os.getppid()
     excluded = {1, self_pid, parent_pid}
     found: dict[int, int] = {}
+    cmdline_by_pid: dict[int, list[str]] = {}
 
     def _read_exe(p: int) -> str:
         try:
@@ -1557,23 +1793,23 @@ def _discover_device_pids(
         except OSError:
             return ""
 
-    def _accept_uuid_binding(p: int, cmd_args: Sequence[str], starttime: int) -> bool:
-        if expected_uuid is None:
-            return True
-        status = _pid_uuid_binding(
-            p,
-            cmd_args,
-            expected_uuid=expected_uuid,
-            starttime=starttime,
-            ps_uuid_bound_pids=ps_uuid_bound_pids,
-            proc_root=root,
-        )
-        if status != "match":
-            raise _FreezeIdentityMismatchError(
-                f"Refusing UUID-bound freeze for {device_name!r}: PID {p} "
-                f"cannot be verified for UUID {expected_uuid!r} (status={status})."
+    def _record_uuid_candidate(p: int, cmd_args: list[str], starttime: int) -> None:
+        if expected_uuid is not None:
+            status = _pid_uuid_binding(
+                p,
+                cmd_args,
+                expected_uuid=expected_uuid,
+                starttime=starttime,
+                ps_uuid_bound_pids=ps_uuid_bound_pids,
+                proc_root=root,
             )
-        return True
+            if status == "mismatch":
+                raise _FreezeIdentityMismatchError(
+                    f"Refusing UUID-bound freeze for {device_name!r}: PID {p} "
+                    f"cannot be verified for UUID {expected_uuid!r} (status={status})."
+                )
+        found[p] = starttime
+        cmdline_by_pid[p] = cmd_args
 
     def _can_skip_uninspectable_pinned_pid(p: int) -> bool:
         return _probe_pid_liveness_independent(p) == "exited" or _is_verified_foreign_uid(
@@ -1626,8 +1862,7 @@ def _discover_device_pids(
                 f"cmdline could not be inspected ({exc})."
             ) from exc
         if expected_uuid is not None:
-            if _accept_uuid_binding(pid, args, info[1]):
-                found[pid] = info[1]
+            _record_uuid_candidate(pid, args, info[1])
         elif _pid_belongs_to_x86sim_device(
             args, device_name, exe_target=_read_exe(pid), from_device_ps=True
         ):
@@ -1712,11 +1947,21 @@ def _discover_device_pids(
                     )
                 continue
             found[scanned_pid] = info[1]
+            cmdline_by_pid[scanned_pid] = args
             continue
-        if _accept_uuid_binding(scanned_pid, args, info[1]):
-            found[scanned_pid] = info[1]
+        _record_uuid_candidate(scanned_pid, args, info[1])
 
-    return sorted(found.items())
+    result = sorted(found.items())
+    if expected_uuid is not None and result:
+        _verify_pids_uuid_binding(
+            result,
+            device_name=device_name,
+            expected_uuid=expected_uuid,
+            ps_uuid_bound_pids=ps_uuid_bound_pids,
+            proc_root=root,
+            cmdline_by_pid=cmdline_by_pid,
+        )
+    return result
 
 
 def _cgroup_leaf_matches_device(leaf_name: str, device_name: str) -> bool:
@@ -2626,6 +2871,8 @@ parse_thaw_repair_marker = _parse_thaw_repair_marker
 is_trusted_repaired_empty_record = _is_trusted_repaired_empty_record
 dir_advisory_lock = _dir_advisory_lock
 read_pidfd_pid = _read_pidfd_pid
+pidfd_open = _pidfd_open
+pidfd_send_signal = _pidfd_send_signal
 open_verified_pidfd = _open_verified_pidfd
 read_proc_uid_and_starttime = _read_proc_uid_and_starttime
 read_proc_uid_state_and_starttime = _read_proc_uid_state_and_starttime
@@ -2633,6 +2880,7 @@ probe_pid_liveness_independent = _probe_pid_liveness_independent
 read_proc_cmdline_args = _read_proc_cmdline_args
 read_proc_cgroup_v2_relpath = _read_proc_cgroup_v2_relpath
 pid_uuid_binding = _pid_uuid_binding
+verify_pids_uuid_binding = _verify_pids_uuid_binding
 snapshot_proc_starttimes = _snapshot_proc_starttimes
 discover_device_pids = _discover_device_pids
 open_dedicated_cgroup_handles = _open_dedicated_cgroup_handles
