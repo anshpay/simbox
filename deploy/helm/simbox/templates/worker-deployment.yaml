@@ -1,0 +1,89 @@
+{{- $worker := .Values.worker }}
+{{- if $worker.enabled }}
+{{- if not (hasPrefix "https://" $worker.consoleUrl) }}
+{{- fail "Set worker.consoleUrl to the console HTTPS origin" }}
+{{- end }}
+{{- $secrets := prepend $worker.additionalJoinCodeSecrets $worker.existingJoinCodeSecret }}
+{{- if ne (len $secrets) (len (uniq $secrets)) }}
+{{- fail "Each worker needs a different one-time join code Secret" }}
+{{- end }}
+{{- range $index, $secret := $secrets }}
+{{- $name := printf "%s-worker-%d" $.Release.Name $index }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ $name }}
+  namespace: {{ $.Release.Namespace }}
+spec:
+  accessModes: [ReadWriteOnce]
+  {{- with $.Values.persistence.storageClassName }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ $worker.storageSize | quote }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  namespace: {{ $.Release.Namespace }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ $.Release.Name | quote }}
+      app.kubernetes.io/component: worker
+      simbox.io/worker: {{ $index | quote }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/instance: {{ $.Release.Name | quote }}
+        app.kubernetes.io/component: worker
+        simbox.io/worker: {{ $index | quote }}
+    spec:
+      {{- include "simbox.podSecurity" $ | nindent 6 }}
+      nodeSelector: {{ $worker.nodeSelector | toJson }}
+      tolerations: {{ $worker.tolerations | toJson }}
+      containers:
+        - name: worker
+          {{- include "simbox.container" $ | nindent 10 }}
+          args:
+            - /bin/sh
+            - -ec
+            - |
+              if [ -f "$SIMBOX_HOME/mesh/worker-$NODE_ID.json" ]; then
+                unset SIMBOX_JOIN_CODE
+                set -- --resume
+              fi
+              exec simbox join "$CONSOLE_URL" --node-id "$NODE_ID" --backend "$BACKEND" "$@"
+          env:
+            - name: HOME
+              value: /data/simbox
+            - name: SIMBOX_HOME
+              value: /data/simbox
+            - name: NODE_ID
+              value: {{ $name | quote }}
+            - name: CONSOLE_URL
+              value: {{ $worker.consoleUrl | quote }}
+            - name: BACKEND
+              value: {{ $worker.backend | quote }}
+            - name: SIMBOX_JOIN_CODE
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "Set worker.existingJoinCodeSecret and a nonempty name per additional worker" $secret | quote }}
+                  key: {{ $worker.joinCodeKey | quote }}
+          resources:
+            {{- toYaml $worker.resources | nindent 12 }}
+          volumeMounts:
+            - name: worker-data
+              mountPath: /data
+      volumes:
+        - name: worker-data
+          persistentVolumeClaim:
+            claimName: {{ $name }}
+{{- end }}
+{{- end }}
