@@ -3862,6 +3862,14 @@ esac
             ("(--enable-spice $(printf x)#tag)", ["x#tag"]),
             ("(--enable-spice $((1 + (2 * 3))))", ["7"]),
             ("(--enable-spice $(printf x # comment )\n))", ["x"]),
+            (r"""(--enable-spice "$(case x in (x) printf x;; esac)")""", ["x"]),
+            (r"""(--enable-spice "$(case x in x) printf '"';; esac)")""", ['"']),
+            (r"""(--enable-spice "$(case x in a|b) printf ab;; *) printf z; esac)")""", ["z"]),
+            (
+                r"(--enable-spice $'--extra-cflags=\x2dmarch=znver3')",
+                ["--extra-cflags=-march=znver3"],
+            ),
+            (r"(--enable-spice $'a\055b\t\n\x3d\u0031')", ["a-b\t\n=1"]),
         ],
     )
     def test_qemu_configure_bash_parity(
@@ -3930,6 +3938,22 @@ esac
         assert _patch_install_ctl_perf_flags(
             tuned, enable_io_uring=True, host_key="Linux/aarch64"
         ) == (tuned, False)
+
+    def test_qemu_configure_ansi_c_escapes_classify_perf_and_spice_flags(self) -> None:
+        script = (
+            "Linux/x86_64)\n"
+            r"  QEMU_CONFIGURE=($'\x2d\x2denable-spice' $'--extra-cflags=\x2dmarch=znver3')"
+            "\n  ;;\n"
+        )
+        patched_spice, spice_changed = _patch_install_ctl_disable_spice(script)
+        assert spice_changed is True
+        assert "--disable-spice --enable-spice-protocol" in patched_spice
+        assert r"$'\x2d\x2denable-spice'" not in patched_spice
+
+        patched_perf, perf_changed = _patch_install_ctl_perf_flags(patched_spice, native_march=True)
+        assert perf_changed is True
+        assert "--disable-qom-cast-debug" in patched_perf
+        assert "-march=native" not in patched_perf
 
     @pytest.mark.parametrize(
         "body",

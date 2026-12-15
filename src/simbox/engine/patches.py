@@ -275,33 +275,170 @@ def _append_configure_flags(configure_block: str, flags: Sequence[str]) -> str:
     return f"{inner}{sep}{' '.join(flags)})"
 
 
+_ANSI_C_SIMPLE_ESCAPES: dict[str, str] = {
+    "a": "\a",
+    "b": "\b",
+    "e": "\x1b",
+    "E": "\x1b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "v": "\v",
+    "\\": "\\",
+    "'": "'",
+    '"': '"',
+    "?": "?",
+}
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+_OCT_DIGITS = frozenset("01234567")
+_CMD_PREFIX_KEYWORDS = frozenset({"then", "do", "else", "elif", "!"})
+
+
+def _decode_ansi_c_escape(text: str, pos: int) -> tuple[str, int]:
+    """Decode one Bash ANSI-C ``$'...'`` escape starting at ``text[pos] == '\\\\'``."""
+    nxt = text[pos + 1]
+    simple = _ANSI_C_SIMPLE_ESCAPES.get(nxt)
+    if simple is not None:
+        return simple, pos + 2
+    if nxt in _OCT_DIGITS:
+        end = pos + 2
+        while end < len(text) and end < pos + 4 and text[end] in _OCT_DIGITS:
+            end += 1
+        return chr(int(text[pos + 1 : end], 8) & 0xFF), end
+    if nxt in ("x", "u", "U"):
+        max_digits = 2 if nxt == "x" else (4 if nxt == "u" else 8)
+        start = pos + 2
+        end = start
+        while end < len(text) and end < start + max_digits and text[end] in _HEX_DIGITS:
+            end += 1
+        if end == start:
+            return text[pos : pos + 2], pos + 2
+        code = int(text[start:end], 16)
+        if nxt == "x":
+            return chr(code), end
+        if code <= 0x10FFFF and not (0xD800 <= code <= 0xDFFF):
+            return chr(code), end
+        return text[pos:end], end
+    if nxt == "c" and pos + 2 < len(text):
+        ctrl = text[pos + 2]
+        if ctrl == "\\" and pos + 3 < len(text):
+            ctrl = text[pos + 3]
+            return chr(ord(ctrl.upper()) ^ 0x40), pos + 4
+        return chr(ord(ctrl.upper()) ^ 0x40), pos + 3
+    return text[pos : pos + 2], pos + 2
+
+
+def _advance_nested_case_word(
+    nested: list[tuple[str, list[str], bool]],
+    kw: str | None,
+) -> None:
+    """Update nested ``case`` clause state after finishing one word inside ``$(...)``."""
+    enclosing_q, case_stack, cmd_pos = nested[-1]
+    if case_stack:
+        state = case_stack[-1]
+        if state == "word":
+            case_stack[-1] = "in"
+            cmd_pos = False
+        elif state == "in":
+            if kw == "in":
+                case_stack[-1] = "pattern"
+            cmd_pos = False
+        elif state == "pattern":
+            if kw == "esac":
+                case_stack.pop()
+                cmd_pos = False
+        elif state == "body":
+            if cmd_pos and kw == "esac":
+                case_stack.pop()
+                cmd_pos = False
+            elif cmd_pos and kw == "case":
+                case_stack.append("word")
+                cmd_pos = False
+            elif cmd_pos and kw in _CMD_PREFIX_KEYWORDS:
+                cmd_pos = True
+            else:
+                cmd_pos = False
+    elif cmd_pos and kw == "case":
+        case_stack.append("word")
+        cmd_pos = False
+    elif cmd_pos and kw in _CMD_PREFIX_KEYWORDS:
+        cmd_pos = True
+    else:
+        cmd_pos = False
+    nested[-1] = (enclosing_q, case_stack, cmd_pos)
+
+
 def _scan_configure_array(text: str, opening: int) -> tuple[int, list[tuple[int, int, str]]]:
     """Return the exclusive array end and source spans of its top-level shell words.
 
-    Substitutions are opaque to flag detection. Save the enclosing quote on
-    entry so a command inside double quotes gets its own shell quoting rules.
+    Substitutions are opaque to flag detection. Save the enclosing quote and
+    nested ``case`` clause state on entry so command substitutions follow their
+    own Bash quoting and syntax rules.
     """
     spans: list[tuple[int, int, str]] = []
-    nested: list[str] = []
+    # Each nested frame is (enclosing_quote, case_stack, cmd_pos).
+    nested: list[tuple[str, list[str], bool]] = []
     quote = ""
     start: int | None = None
     word: list[str] = []
     boundary = True
+    # Track the current unquoted token inside a nested substitution for case/in/esac.
+    nested_token: list[str] | None = []
+    nested_word_seen = False
+
+    def _finish_nested_word() -> None:
+        nonlocal nested_token, nested_word_seen
+        if nested and nested_word_seen:
+            kw = "".join(nested_token) if nested_token is not None else None
+            _advance_nested_case_word(nested, kw)
+        nested_token = []
+        nested_word_seen = False
+
     i = opening + 1
     while i < len(text):
         ch = text[i]
         if not quote:
-            if text.startswith((";;", ";&"), i):
+            if not nested and text.startswith((";;", ";&"), i):
                 break
+            if nested and text.startswith((";;&", ";;", ";&"), i):
+                _finish_nested_word()
+                enclosing_q, case_stack, _ = nested[-1]
+                if case_stack and case_stack[-1] == "body":
+                    case_stack[-1] = "pattern"
+                    nested[-1] = (enclosing_q, case_stack, False)
+                    boundary = True
+                    i += 3 if text.startswith(";;&", i) else 2
+                    continue
+                nested[-1] = (enclosing_q, case_stack, True)
+                boundary = True
+                i += 3 if text.startswith(";;&", i) else 2
+                continue
             if ch in _BASH_UNQUOTED_SEPARATORS or ch == ")":
-                if not nested and start is not None:
+                if nested:
+                    _finish_nested_word()
+                elif start is not None:
                     spans.append((start, i, "".join(word)))
                     word.clear()
                     start = None
                 if ch == ")":
                     if not nested:
                         return i + 1, spans
-                    quote = nested.pop()
+                    enclosing_q, case_stack, _ = nested[-1]
+                    if case_stack and case_stack[-1] in ("pattern", "pattern_paren"):
+                        case_stack[-1] = "body"
+                        nested[-1] = (enclosing_q, case_stack, True)
+                        boundary = True
+                        i += 1
+                        continue
+                    quote, _, _ = nested.pop()
+                    if nested:
+                        nested_token = None
+                        nested_word_seen = True
+                elif ch == "\n" and nested:
+                    enclosing_q, case_stack, _ = nested[-1]
+                    if not case_stack or case_stack[-1] == "body":
+                        nested[-1] = (enclosing_q, case_stack, True)
                 boundary = ch != ")"
                 i += 1
                 continue
@@ -319,24 +456,38 @@ def _scan_configure_array(text: str, opening: int) -> tuple[int, list[tuple[int,
         if not nested and start is None:
             start = i
         boundary = False
-        if ch == "\\" and quote != "'" and i + 1 < len(text):
+        if quote == "$'" and ch == "\\" and i + 1 < len(text):
+            decoded, next_i = _decode_ansi_c_escape(text, i)
+            if not nested:
+                word.append(decoded)
+            else:
+                nested_token = None
+                nested_word_seen = True
+            i = next_i
+            continue
+        if ch == "\\" and quote not in ("'", "$'") and i + 1 < len(text):
             escaped = text[i + 1]
-            if (
-                not quote
-                or (quote == '"' and escaped in '"\\$`')
-                or (quote == "$'" and escaped in "'\\")
-            ):
+            if not quote or (quote == '"' and escaped in '"\\$`'):
                 if not nested:
                     word.append(escaped)
+                else:
+                    nested_token = None
+                    nested_word_seen = True
                 i += 2
                 continue
         if quote and ch == quote[-1]:
             quote = ""
         elif not quote and text.startswith("$'", i):
             quote = "$'"
+            if nested:
+                nested_token = None
+                nested_word_seen = True
             i += 1
         elif not quote and ch in "'\"":
             quote = ch
+            if nested:
+                nested_token = None
+                nested_word_seen = True
         elif quote in ("", '"') and ch == "`":
             # Legacy substitutions end at the first unescaped backtick.
             end = i + 1
@@ -348,11 +499,25 @@ def _scan_configure_array(text: str, opening: int) -> tuple[int, list[tuple[int,
             i = end
             if not nested:
                 word.append("`...`")
+            else:
+                nested_token = None
+                nested_word_seen = True
         elif (not quote and ch == "(") or (quote in ("", '"') and text.startswith("$(", i)):
+            if not quote and ch == "(" and nested:
+                _finish_nested_word()
+                enclosing_q, case_stack, _ = nested[-1]
+                if case_stack and case_stack[-1] == "pattern":
+                    case_stack[-1] = "pattern_paren"
+                    nested[-1] = (enclosing_q, case_stack, False)
+                    boundary = True
+                    i += 1
+                    continue
             if not nested:
                 # Keep the word nonliteral without exposing command arguments as flags.
                 word.append("$(...)")
-            nested.append(quote)
+            nested.append((quote, [], True))
+            nested_token = []
+            nested_word_seen = False
             quote = ""
             boundary = True
             if ch == "$":
@@ -360,7 +525,18 @@ def _scan_configure_array(text: str, opening: int) -> tuple[int, list[tuple[int,
         elif not nested:
             word.append(ch)
         elif not quote and ch in ";&|<>":
+            _finish_nested_word()
+            if ch in ";&|":
+                enclosing_q, case_stack, _ = nested[-1]
+                if not case_stack or case_stack[-1] == "body":
+                    nested[-1] = (enclosing_q, case_stack, True)
             boundary = True
+        else:
+            nested_word_seen = True
+            if quote:
+                nested_token = None
+            elif nested_token is not None:
+                nested_token.append(ch)
         i += 1
 
     expected = quote[-1] if quote else ")"
