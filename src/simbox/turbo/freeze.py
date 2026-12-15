@@ -1504,11 +1504,15 @@ def _is_appimage_executable(argv0: str, exe_target: str = "") -> bool:
 
     On Linux, AppImage runtimes fork a squashfuse daemon that stays in the caller's
     cgroup serving /tmp/.mount_x86sim*; stopping a FUSE server risks D-state hangs.
+    Also strips the kernel's ``" (deleted)"`` suffix on unlinked ``/proc/<pid>/exe`` targets.
     """
-    return any(
-        bool(candidate) and Path(candidate.lower()).name.endswith(".appimage")
-        for candidate in (exe_target, argv0)
-    )
+    for candidate in (exe_target, argv0):
+        if not candidate:
+            continue
+        cleaned = candidate.removesuffix(" (deleted)")
+        if Path(cleaned.lower()).name.endswith(".appimage"):
+            return True
+    return False
 
 
 def _is_x86sim_runtime_executable(argv0: str, exe_target: str = "") -> bool:
@@ -1638,12 +1642,13 @@ def _pid_uuid_binding(
     starttime: int | None = None,
     ps_uuid_bound_pids: Mapping[int, int] | None = None,
     proc_root: Path | None = None,
+    env_map: Mapping[str, str] | None = None,
 ) -> Literal["match", "mismatch", "unknown"]:
     """Verify whether ``pid`` carries positive UUID-bound evidence tying it to ``expected_uuid``."""
     target = expected_uuid.strip().lower()
-    env_map = _read_proc_environ(pid, proc_root=proc_root)
+    resolved_env = env_map if env_map is not None else _read_proc_environ(pid, proc_root=proc_root)
     observed_uuids: set[str] = set()
-    for val in env_map.values():
+    for val in resolved_env.values():
         if _CANONICAL_UUID_RE.match(val):
             observed_uuids.add(val.lower())
         else:
@@ -1739,6 +1744,7 @@ def _verify_pids_uuid_binding(
             candidate_scopes.add(cg_rel)
 
     verified_scopes: set[str] = set()
+    scopes_with_live_match: set[str] = set()
     if candidate_scopes:
         verified_scopes = set(candidate_scopes)
         my_uid = os.geteuid()
@@ -1789,21 +1795,48 @@ def _verify_pids_uuid_binding(
                     verified_scopes.discard(spid_cg)
                 continue
             try:
-                _read_proc_environ(spid, proc_root=root, raise_on_io_error=True)
+                senv = _read_proc_environ(spid, proc_root=root, raise_on_io_error=True)
             except OSError:
                 if _probe_pid_liveness_independent(spid) != "exited":
                     verified_scopes.discard(spid_cg)
                 continue
-            sstatus = bind_fn(
-                spid,
-                sargs,
-                expected_uuid=expected_uuid,
-                starttime=sinfo[1],
-                ps_uuid_bound_pids=ps_uuid_bound_pids,
-                proc_root=root,
-            )
+            sstatus: Literal["match", "mismatch", "unknown"]
+            if bind_fn is _pid_uuid_binding:
+                sstatus = _pid_uuid_binding(
+                    spid,
+                    sargs,
+                    expected_uuid=expected_uuid,
+                    starttime=sinfo[1],
+                    ps_uuid_bound_pids=ps_uuid_bound_pids,
+                    proc_root=root,
+                    env_map=senv,
+                )
+            else:
+                checked_status = _pid_uuid_binding(
+                    spid,
+                    sargs,
+                    expected_uuid=expected_uuid,
+                    starttime=sinfo[1],
+                    ps_uuid_bound_pids=ps_uuid_bound_pids,
+                    proc_root=root,
+                    env_map=senv,
+                )
+                if checked_status == "mismatch":
+                    sstatus = "mismatch"
+                else:
+                    sstatus = bind_fn(
+                        spid,
+                        sargs,
+                        expected_uuid=expected_uuid,
+                        starttime=sinfo[1],
+                        ps_uuid_bound_pids=ps_uuid_bound_pids,
+                        proc_root=root,
+                    )
             if sstatus == "mismatch":
                 verified_scopes.discard(spid_cg)
+            elif sstatus == "match":
+                scopes_with_live_match.add(spid_cg)
+        verified_scopes &= scopes_with_live_match
 
     for pid in unknown_pids:
         cg_rel = _read_proc_cgroup_v2_relpath(pid, proc_root=root)

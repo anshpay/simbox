@@ -10410,6 +10410,13 @@ def test_x86sim_appimage_fuse_excluded_and_launchd_name_uuid_matched(
     )
     assert (
         _is_x86sim_runtime_executable(
+            "/usr/local/bin/x86sim",
+            "/home/u/.local/share/simbox/engine/x86sim/0.12.6/x86sim.AppImage (deleted)",
+        )
+        is False
+    )
+    assert (
+        _is_x86sim_runtime_executable(
             "/home/user/.local/share/x86sim/app/0.12.6/tools/launcher/target/release/x86sim",
             "",
         )
@@ -10517,6 +10524,7 @@ def test_x86sim_appimage_fuse_excluded_and_launchd_name_uuid_matched(
         "poisoned_uid",
         "unreadable_cgroup_live",
         "unreadable_environ_live",
+        "matched_exited_before_scan",
     ],
 )
 def test_x86sim_dedicated_instance_scope_uuid_binding(
@@ -10554,6 +10562,7 @@ def test_x86sim_dedicated_instance_scope_uuid_binding(
         "poisoned_uid": scope_a,
         "unreadable_cgroup_live": scope_a,
         "unreadable_environ_live": scope_a,
+        "matched_exited_before_scan": scope_a,
     }[case]
 
     def _mk_proc(
@@ -10661,6 +10670,24 @@ def test_x86sim_dedicated_instance_scope_uuid_binding(
             turbo_freeze,
             "_probe_pid_liveness_independent",
             lambda _p: "live",
+        )
+    elif case == "matched_exited_before_scan":
+        # Matched PID 80010 exits after supplying candidate_scopes before the scope scan reads it.
+        real_read_uid = turbo_freeze._read_proc_uid_and_starttime
+        uid_reads = [0]
+
+        def _uid_exits_on_scan(pid: int, **kw: Any) -> tuple[int, int] | None:
+            if pid == 80010:
+                uid_reads[0] += 1
+                if uid_reads[0] >= 2:
+                    return None
+            return real_read_uid(pid, **kw)
+
+        monkeypatch.setattr(turbo_freeze, "_read_proc_uid_and_starttime", _uid_exits_on_scan)
+        monkeypatch.setattr(
+            turbo_freeze,
+            "_probe_pid_liveness_independent",
+            lambda p: "exited" if p == 80010 else "live",
         )
 
     fd_to_pid_st: dict[int, tuple[int, int]] = {}
