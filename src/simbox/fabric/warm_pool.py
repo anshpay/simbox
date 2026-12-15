@@ -1662,9 +1662,11 @@ def _detect_unrelated_x86sim_freeze_conflict(
     )
     if not target_slot_uuids:
         return None
-    rec_exists, rec_uuid, _read_error = _lookup_x86sim_freeze_record(paths, dispatch_name)
-    if rec_exists and rec_uuid is not None and rec_uuid not in target_slot_uuids:
-        return rec_uuid
+    rec_exists, _confirmed_valid, owner_uuid, _read_error = _lookup_x86sim_freeze_record_status(
+        paths, dispatch_name
+    )
+    if rec_exists and owner_uuid is not None and owner_uuid not in target_slot_uuids:
+        return owner_uuid
     return None
 
 
@@ -1708,10 +1710,12 @@ def _resolve_release_manual_recovery(
         if isinstance(dispatch_target, str) and dispatch_target.strip()
         else cool_dispatch_name
     )
-    rec_exists, rec_uuid, _read_error = _lookup_x86sim_freeze_record(paths, check_name)
+    rec_exists, _confirmed_valid, owner_uuid, _read_error = _lookup_x86sim_freeze_record_status(
+        paths, check_name
+    )
     return bool(
         rec_exists
-        and (rec_uuid is None or (bool(target_slot_uuids) and rec_uuid in target_slot_uuids))
+        and (owner_uuid is None or (bool(target_slot_uuids) and owner_uuid in target_slot_uuids))
     )
 
 
@@ -2449,7 +2453,7 @@ def _build_x86sim_freeze_index(paths: SimboxPaths) -> _X86SimFreezeIndex:
                 by_name[stem] = (True, False, None, False)
             continue
         digest_taint = exists and raw_sha256 is not None and raw_sha256 in tainted_digests
-        fp_taint = exists and valid and rec_fp is not None and rec_fp in tainted_fingerprints
+        fp_taint = exists and rec_fp is not None and rec_fp in tainted_fingerprints
         unreadable_taint = (
             has_unscoped_intent_error or valid_basename in unreadable_intent_basenames
         )
@@ -2457,7 +2461,7 @@ def _build_x86sim_freeze_index(paths: SimboxPaths) -> _X86SimFreezeIndex:
         # in a damaged/empty/unreadable state, without tainting a valid replacement record for B.
         damaged_intent_taint = (
             (exists or read_error)
-            and (not valid or read_error)
+            and ((not valid and rec_fp is None) or read_error)
             and valid_basename in intent_uuids_by_filename
         )
         embedded_recovery_taint = exists and not valid and rec_uuid is not None
@@ -2592,23 +2596,43 @@ def _revalidate_x86sim_freeze_for_reconcile(
     return _build_x86sim_freeze_index(paths), freeze_dir_changed
 
 
-def _lookup_x86sim_freeze_record(
+def _lookup_x86sim_freeze_record_status(
     paths: SimboxPaths,
     device_name: str,
     freeze_index: _X86SimFreezeIndex | None = None,
-) -> tuple[bool, str | None, bool]:
-    """Look up ``(exists, rec_uuid, read_error)`` from a per-pass freeze index or disk."""
+) -> tuple[bool, bool, str | None, bool]:
+    """Return ``(exists, confirmed_valid, owner_uuid, read_error)`` for an x86sim freeze file.
+
+    Keeps parsed owner UUID attribution separate from verified-frozen status so a recovery-needed
+    or intent-tainted record for UUID B is never treated as confirmed frozen for B while still
+    excluding B's record as recovery evidence for another UUID A. Genuinely UUID-less or
+    ambiguous records return ``owner_uuid=None``.
+    """
     if freeze_index is not None:
         cached = freeze_index.by_name.get(device_name)
-        if cached is not None:
-            return cached[0], cached[2], cached[3]
-        return False, None, False
-    exists, valid, rec_uuid, read_error, raw_sha256, rec_fp, is_cleared = (
+        if cached is None:
+            return False, False, None, False
+        exists, valid, verified_uuid, read_error = cached
+        if valid:
+            return exists, True, verified_uuid, read_error
+        tainted_owners = freeze_index.tainted_basename_owners.get(f"{device_name}.json")
+        owner_uuid = (
+            next(iter(tainted_owners))
+            if tainted_owners is not None and len(tainted_owners) == 1
+            else None
+        )
+        return exists, False, owner_uuid, read_error
+    exists, valid, parsed_uuid, read_error, raw_sha256, rec_fp, is_cleared = (
         _inspect_x86sim_freeze_file_with_digest(paths.native_freeze_dir / f"{device_name}.json")
     )
     if exists or read_error or is_cleared:
+        expected_name = f"{device_name}.json"
         intent_present = False
         intent_tainted = False
+        intent_had_err = False
+        matched_intent_uuids: set[str] = set()
+        filename_intent_uuids: set[str] = set()
+        filename_intent_has_uuidless = False
         for intent_path in thaw_intent_paths(paths.native_freeze_dir, device_name):
             if not os.path.lexists(intent_path):
                 continue
@@ -2616,25 +2640,74 @@ def _lookup_x86sim_freeze_record(
             parsed, had_err = _read_x86sim_thaw_intent_file(intent_path)
             if had_err:
                 intent_tainted = True
-                break
-            if parsed is not None and (
-                is_cleared
-                or not valid
-                or read_error
-                or (
+                intent_had_err = True
+                continue
+            if parsed is None:
+                continue
+            same_filename = parsed["state_filename"] == expected_name
+            entry_matched = False
+            for entry_fp, entry_sha, entry_uuid in thaw_intent_guarded_entries(parsed):
+                if same_filename:
+                    if entry_uuid is not None:
+                        filename_intent_uuids.add(entry_uuid)
+                    else:
+                        filename_intent_has_uuidless = True
+                sha_match = (
                     raw_sha256 is not None
-                    and parsed["state_filename"] == f"{device_name}.json"
-                    and parsed["record_sha256"] == raw_sha256
+                    and same_filename
+                    and entry_sha is not None
+                    and entry_sha == raw_sha256
                 )
-                or (rec_fp is not None and parsed.get("record_fingerprint") == rec_fp)
-            ):
+                fp_match = rec_fp is not None and entry_fp is not None and entry_fp == rec_fp
+                if sha_match or fp_match:
+                    entry_matched = True
+                    if entry_uuid is not None:
+                        matched_intent_uuids.add(entry_uuid)
+            if is_cleared or not valid or read_error or entry_matched:
                 intent_tainted = True
-                break
         if is_cleared:
-            return (True, None, False) if intent_present else (False, None, False)
+            if not intent_present:
+                return False, False, None, False
+            owner_uuid = (
+                next(iter(filename_intent_uuids))
+                if not intent_had_err
+                and not filename_intent_has_uuidless
+                and len(filename_intent_uuids) == 1
+                else None
+            )
+            return True, False, owner_uuid, False
         if intent_tainted or not valid:
-            return True, None, read_error
-    return exists, (rec_uuid if valid else None), read_error
+            owners: set[str] = set()
+            if parsed_uuid is not None and not read_error:
+                owners.add(parsed_uuid)
+            owners.update(matched_intent_uuids)
+            if (
+                not owners
+                and rec_fp is None
+                and not intent_had_err
+                and not filename_intent_has_uuidless
+            ):
+                owners.update(filename_intent_uuids)
+            owner_uuid = next(iter(owners)) if len(owners) == 1 else None
+            return True, False, owner_uuid, read_error
+    return (
+        exists,
+        bool(exists and valid and not read_error),
+        (parsed_uuid if valid else None),
+        read_error,
+    )
+
+
+def _lookup_x86sim_freeze_record(
+    paths: SimboxPaths,
+    device_name: str,
+    freeze_index: _X86SimFreezeIndex | None = None,
+) -> tuple[bool, str | None, bool]:
+    """Look up ``(exists, verified_rec_uuid, read_error)`` from a per-pass freeze index or disk."""
+    exists, confirmed_valid, owner_uuid, read_error = _lookup_x86sim_freeze_record_status(
+        paths, device_name, freeze_index=freeze_index
+    )
+    return exists, (owner_uuid if confirmed_valid else None), read_error
 
 
 def _x86sim_freeze_record_matches(
@@ -2645,7 +2718,7 @@ def _x86sim_freeze_record_matches(
     freeze_index: _X86SimFreezeIndex | None = None,
 ) -> tuple[bool, bool]:
     """Return ``(confirmed_frozen, unverified_record_present)`` for an x86sim freeze file."""
-    exists, rec_uuid, read_error = _lookup_x86sim_freeze_record(
+    exists, confirmed_valid, owner_uuid, read_error = _lookup_x86sim_freeze_record_status(
         paths, device_name, freeze_index=freeze_index
     )
     if read_error:
@@ -2654,11 +2727,11 @@ def _x86sim_freeze_record_matches(
         return False, False
     if not expected_uuids:
         return False, True
-    if rec_uuid is None:
+    if owner_uuid is None:
         return False, True
-    if len(expected_uuids) == 1 and rec_uuid in expected_uuids:
-        return True, False
-    if len(expected_uuids) > 1 and rec_uuid in expected_uuids:
+    if owner_uuid in expected_uuids:
+        if confirmed_valid and len(expected_uuids) == 1:
+            return True, False
         return False, True
     return False, False
 

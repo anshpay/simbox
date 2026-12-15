@@ -2442,20 +2442,22 @@ def _write_cgroup_freeze_value(
     if value not in {"0", "1"}:
         raise HostCheckError(f"Invalid cgroup.freeze value: {value!r}")
     fd_slots = [-1, -1]  # slot 0 = cg_dir_fd, slot 1 = freeze fd
+    cleanup_handed_off = False
     write_attempted = False
     cg_dev = -1
     cg_ino = -1
 
     def _try_revert_freeze() -> bool:
-        freeze_fd = fd_slots[1]
-        if freeze_fd >= 0:
-            with contextlib.suppress(OSError):
-                os.lseek(freeze_fd, 0, os.SEEK_SET)
-            try:
-                os.write(freeze_fd, b"0\n")
-                return True
-            except OSError:
-                return False
+        if not cleanup_handed_off:
+            freeze_fd = fd_slots[1]
+            if freeze_fd >= 0:
+                with contextlib.suppress(OSError):
+                    os.lseek(freeze_fd, 0, os.SEEK_SET)
+                try:
+                    os.write(freeze_fd, b"0\n")
+                    return True
+                except OSError:
+                    return False
         reopen_slots = [-1, -1]
         try:
             with _defer_sigint():
@@ -2522,6 +2524,7 @@ def _write_cgroup_freeze_value(
                     cgroup_ino=cg_ino,
                 )
 
+        cleanup_handed_off = True
         close_exc = _close_fd_slots(fd_slots)
         if close_exc is not None:
             raise close_exc

@@ -1504,12 +1504,27 @@ class TurboPoolMixin(TurboAutomationMixin):
 
         freeze_dir = self._paths.native_freeze_dir
         with _dir_advisory_lock(freeze_dir, ".freeze.lock"):
-            existing_doc = _read_bounded_json_file(state_file, max_bytes=_MAX_FREEZE_STATE_BYTES)
-            if FrozenDeviceRecord.from_dict(existing_doc) is not None:
-                raise IphoneBridgeError(
-                    f"Native device {clean_dev!r} is already recorded as frozen",
-                    hint=f"Wake it first with 'simbox turbo thaw {clean_dev}'.",
+            existing_doc: dict[str, Any] = {}
+            if not is_trusted_repaired_empty_record(freeze_dir, state_file):
+                strict_existing = _read_strict_freeze_json_with_bytes(
+                    state_file, max_bytes=_MAX_FREEZE_STATE_BYTES
                 )
+                if strict_existing is not None:
+                    existing_doc, _existing_raw = strict_existing
+                    if FrozenDeviceRecord.from_dict(existing_doc) is not None:
+                        raise IphoneBridgeError(
+                            f"Native device {clean_dev!r} is already recorded as frozen",
+                            hint=f"Wake it first with 'simbox turbo thaw {clean_dev}'.",
+                        )
+                    if not is_thawed_tombstone(existing_doc, expected_filename=state_file.name):
+                        raise IphoneBridgeError(
+                            f"Cannot freeze native device {clean_dev!r}: existing freeze record "
+                            f"{state_file.name!r} is unusable",
+                            hint=(
+                                f"Inspect or repair freeze record {state_file} before "
+                                f"freezing {clean_dev!r}."
+                            ),
+                        )
             self._clear_stale_completion_marker_locked(
                 freeze_dir, state_file, clean_dev, existing_doc
             )
@@ -1881,7 +1896,7 @@ class TurboPoolMixin(TurboAutomationMixin):
                         record_fingerprint=disk_record_fp,
                         device_uuid=disk_record.device_uuid,
                     )
-                except SimboxError as intent_exc:
+                except (SimboxError, OSError) as intent_exc:
                     logger.warning(
                         "Skipping freeze rollback unfreeze for %r because thaw-intent guard "
                         "could not be written (%s); keeping recovery record at %s",
@@ -1890,19 +1905,21 @@ class TurboPoolMixin(TurboAutomationMixin):
                         state_file,
                     )
                     return
+        rollback_cancel: list[BaseException] = []
         if intent_path is None:
             # No freeze record exists on disk yet (e.g., provisional save failed before rename).
             # Establish a durable thaw-intent guard BEFORE attempting any release so a partial
             # or cancelled rollback cannot publish an unguarded recovery record. If the guard
-            # cannot be written (e.g., an unreadable older intent blocks publication), persist
-            # the un-released freeze record first and skip starting a partial release; only fall
-            # through to best-effort release if neither the guard nor the record can be written.
+            # cannot be written or is interrupted, persist the un-released freeze record for the
+            # full stopped set first and skip starting a partial release; only fall through to
+            # best-effort release if neither the guard nor the record can be written.
             pre_payload = record.to_dict()
             pre_bytes = (
                 json.dumps(pre_payload, indent=2, sort_keys=True, allow_nan=False) + "\n"
             ).encode("utf-8")
             disk_record_sha256 = hash_freeze_record_bytes(pre_bytes)
             disk_record_fp = freeze_record_fingerprint(record)
+            pre_guard_exc: BaseException | None = None
             try:
                 intent_path = _write_thaw_intent(
                     state_file.parent,
@@ -1912,9 +1929,16 @@ class TurboPoolMixin(TurboAutomationMixin):
                     record_fingerprint=disk_record_fp,
                     device_uuid=record.device_uuid,
                 )
-            except (SimboxError, OSError) as pre_guard_exc:
+            except (SimboxError, OSError) as exc:
+                pre_guard_exc = exc
+            except BaseException as cancel_exc:
+                pre_guard_exc = cancel_exc
+                rollback_cancel.append(cancel_exc)
+            if pre_guard_exc is not None:
+                pre_saved = False
                 try:
                     atomic_write_json(state_file, pre_payload)
+                    pre_saved = True
                 except OSError as pre_save_exc:
                     logger.warning(
                         "Freeze rollback for %r could not write thaw-intent guard (%s) or "
@@ -1924,7 +1948,29 @@ class TurboPoolMixin(TurboAutomationMixin):
                         state_file,
                         pre_save_exc,
                     )
-                else:
+                except BaseException as pre_save_cancel:
+                    if not rollback_cancel:
+                        rollback_cancel.append(pre_save_cancel)
+                    if (
+                        _read_bounded_json_file(state_file, max_bytes=_MAX_FREEZE_STATE_BYTES)
+                        == pre_payload
+                    ):
+                        pre_saved = True
+                    else:
+                        try:
+                            atomic_write_json(state_file, pre_payload)
+                            pre_saved = True
+                        except OSError as retry_save_exc:
+                            logger.warning(
+                                "Freeze rollback for %r interrupted while saving pre-release "
+                                "recovery record %s (%s); retry failed (%s); attempting "
+                                "best-effort release",
+                                record.device,
+                                state_file,
+                                pre_save_cancel,
+                                retry_save_exc,
+                            )
+                if pre_saved:
                     logger.warning(
                         "Skipping freeze rollback unfreeze for %r because thaw-intent guard "
                         "could not be written (%s); saved recovery record at %s",
@@ -1932,9 +1978,10 @@ class TurboPoolMixin(TurboAutomationMixin):
                         pre_guard_exc,
                         state_file,
                     )
+                    if rollback_cancel:
+                        raise rollback_cancel[0]
                     return
         resumed_pids: list[int] = []
-        rollback_cancel: list[BaseException] = []
         restored = self._thaw_record_best_effort(
             record,
             proc_root=proc_root,
@@ -2023,7 +2070,7 @@ class TurboPoolMixin(TurboAutomationMixin):
                                 record_fp=disk_record_fp,
                                 record_sha256=disk_record_sha256,
                             )
-                elif intent_path is not None:
+                elif intent_path is not None or (disk_record is None and rollback_cancel):
                     if disk_record is None:
                         _restore_prior_thaw_intent_or_clear(
                             state_file.parent,
