@@ -21,6 +21,12 @@ from simbox.core.fs import atomic_write_json, read_bounded_regular_bytes
 from simbox.core.validate import has_control_chars, has_surrogates, strict_json_loads
 from simbox.errors import FabricError, PolicyViolationError, ProfileError, SimboxError
 from simbox.fabric.drivers import build_default_registry
+from simbox.fabric.drivers.remote_mesh import (
+    RemoteMeshClient,
+    RemoteMeshDriver,
+    build_remote_mesh_executors,
+)
+from simbox.fabric.mesh_protocol import validate_enrollment_id
 from simbox.fabric.models import (
     MAX_JSON_DEPTH,
     MAX_SLUG_LENGTH,
@@ -63,6 +69,7 @@ from simbox.fabric.router import (
     runtime_matches,
     tart_source_satisfies_runtime,
 )
+from simbox.fabric.runner import validate_executor_binding
 from simbox.fabric.spec import validate_project_spec
 from simbox.paths import SimboxPaths
 from simbox.profiles import VmProfile, get_profile
@@ -271,10 +278,10 @@ def _build_bound_local_drivers(
     bound: dict[tuple[str, BackendKind], tuple[SimboxDriver, NodeCapabilityManifest]] = {}
     for manifest in local_manifests:
         if registry.has(manifest.backend):
-            bound[(manifest.node_id, manifest.backend)] = (
-                registry.get(manifest.backend),
-                manifest,
-            )
+            driver = registry.get(manifest.backend)
+            if isinstance(driver, RemoteMeshDriver):
+                raise FabricError("Bind remote workers through remote_client or remote_executors")
+            bound[(manifest.node_id, manifest.backend)] = driver, manifest
     return bound
 
 
@@ -329,7 +336,7 @@ def _validate_local_driver_binding(
         )
 
     driver, local_manifest = bound_entry
-    local_labels_lower = {lbl.lower() for lbl in local_manifest.labels}
+    local_labels_lower = {lbl.strip().lower() for lbl in local_manifest.labels}
     if "local" not in local_manifest.labels or "remote" in local_labels_lower:
         raise FabricError(
             f"Cannot execute {action!r} for device {device_name!r} on node "
@@ -338,7 +345,7 @@ def _validate_local_driver_binding(
         )
 
     if selected_node is not None:
-        selected_labels_lower = {lbl.lower() for lbl in selected_node.labels}
+        selected_labels_lower = {lbl.strip().lower() for lbl in selected_node.labels}
         if (
             selected_node.node_id != local_manifest.node_id
             or selected_node.backend is not local_manifest.backend
@@ -637,24 +644,101 @@ def _merge_node_manifests(
     return _apply_spec_node_policies(spec, list(by_id.values()))
 
 
+def _discover_mesh(
+    spec: SimboxProjectSpec,
+    client: RemoteMeshClient | None,
+    executors: Mapping[str, RemoteMeshDriver] | None,
+    *,
+    local: Sequence[NodeCapabilityManifest] = (),
+    supplied: Sequence[NodeCapabilityManifest] = (),
+    paths: SimboxPaths | None = None,
+) -> dict[tuple[str, BackendKind], tuple[SimboxDriver, NodeCapabilityManifest]]:
+    """Bind each worker to one live observation, never to caller-supplied capabilities."""
+    if client is None and executors is None:
+        return {}
+    if client is not None:
+        if executors is not None:
+            raise FabricError("Provide either remote_client or remote_executors")
+        drivers, manifests = build_remote_mesh_executors(client, paths=paths)
+    else:
+        drivers = dict(executors or {})
+        manifests = []
+        for key, driver in drivers.items():
+            if not isinstance(driver, RemoteMeshDriver) or key != driver.node_id:
+                raise FabricError(f"Invalid RemoteMeshDriver binding for node {key!r}")
+            if driver.enrollment_id is None:
+                raise FabricError(f"Missing remote enrollment_id for node {key!r}")
+            observed = driver.probe_capabilities()
+            if observed.node_id != key:
+                raise FabricError(f"Remote executor node_id mismatch for {key!r}")
+            if observed.status not in _OPERATIONAL_NODE_STATUSES:
+                raise FabricError(
+                    f"Cannot verify remote executor {key!r} and its enrollment_id",
+                    hint=" ".join(observed.warnings),
+                )
+            manifests.append(observed)
+
+    local_ids = {node.node_id for node in local}
+    configured = {node.name: node.backend for node in spec.nodes}
+    bound: dict[tuple[str, BackendKind], tuple[SimboxDriver, NodeCapabilityManifest]] = {}
+    seen: set[str] = set()
+    for node in manifests:
+        nid = node.node_id
+        if nid in local_ids or nid in seen:
+            raise FabricError(f"Remote mesh node_id {nid!r} collides with another node")
+        seen.add(nid)
+        if configured.get(nid, node.backend) is not node.backend:
+            raise FabricError(f"Remote mesh backend mismatch for configured node {nid!r}")
+        executor = drivers.get(nid)
+        validate_executor_binding(node, executor)
+        if not isinstance(executor, RemoteMeshDriver) or executor.enrollment_id is None:
+            raise FabricError(f"Missing remote enrollment_id for node {nid!r}")
+        bound[nid, node.backend] = executor, node
+    for candidate in supplied:
+        if candidate.node_id in drivers:
+            validate_executor_binding(candidate, drivers[candidate.node_id])
+        elif candidate.status in _OPERATIONAL_NODE_STATUSES and any(
+            label.strip().lower() == "remote" for label in candidate.labels
+        ):
+            raise FabricError(f"No bound remote executor for node {candidate.node_id!r}")
+    return bound
+
+
+def _merge_mesh_nodes(
+    nodes: Sequence[NodeCapabilityManifest], mesh: _BoundDrivers
+) -> list[NodeCapabilityManifest]:
+    if not mesh:
+        return list(nodes)
+    by_id = {node.node_id: node for node in nodes}
+    for _, manifest in mesh.values():
+        by_id[manifest.node_id] = manifest
+    return list(by_id.values())
+
+
 def collect_node_manifests(
     spec: SimboxProjectSpec,
     registry: DriverRegistry,
     *,
     extra_nodes: Sequence[NodeCapabilityManifest] = (),
+    remote_client: RemoteMeshClient | None = None,
+    remote_executors: Mapping[str, RemoteMeshDriver] | None = None,
 ) -> list[NodeCapabilityManifest]:
     """Collect and deduplicate node manifests from local drivers, ``spec.nodes``, and extras.
 
-    Probes local drivers concurrently while preserving deterministic ordering. Unprobed
-    configured ``[nodes.<name>]`` entries remain ``OFFLINE`` with empty capabilities until a
-    live probe/worker overrides them via ``extra_nodes``.
+    Probe local drivers concurrently and merge live mesh workers by node ID. Configured
+    nodes without a probe remain offline. Supply a console client or node-keyed executors.
     """
     clean_spec = _validate_spec_arg(spec)
     clean_registry = _validate_registry_arg(registry)
     clean_extras = _validate_nodes_arg(extra_nodes, field_name="extra_nodes")
 
     local_manifests = _probe_registry_parallel(clean_registry)
-    return _merge_node_manifests(clean_spec, local_manifests, extra_nodes=clean_extras)
+    mesh = _discover_mesh(
+        clean_spec, remote_client, remote_executors, local=local_manifests, supplied=clean_extras
+    )
+    return _merge_node_manifests(
+        clean_spec, local_manifests, extra_nodes=_merge_mesh_nodes(clean_extras, mesh)
+    )
 
 
 _STRICT_DEVICE_BACKENDS: frozenset[BackendKind] = frozenset(
@@ -880,6 +964,7 @@ def _select_common_node_for_pair(
     *,
     registry: DriverRegistry | None = None,
     executors: _BoundDrivers | None = None,
+    mesh: _BoundDrivers,
     remote_ids: Collection[str] = (),
 ) -> tuple[int, NodeCapabilityManifest]:
     """Select the highest-ranked common eligible node satisfying both devices in a pair."""
@@ -913,7 +998,12 @@ def _select_common_node_for_pair(
         if pair_reject_reason is not None:
             pairing_rejected.append((node.node_id, pair_reject_reason))
             continue
-        if executors is not None:
+        remote = mesh.get((node.node_id, node.backend))
+        if remote is not None:
+            if not callable(getattr(remote[0], "pair_devices", None)):
+                pairing_rejected.append((node.node_id, "mesh executor lacks pair_devices"))
+                continue
+        elif executors is not None:
             try:
                 for member in (watch_dev, phone_dev):
                     _validate_local_driver_binding(
@@ -1001,12 +1091,32 @@ def _route_paired_device_on_node(
 def plan_topology(
     spec: SimboxProjectSpec,
     *,
-    nodes: Sequence[NodeCapabilityManifest],
+    nodes: Sequence[NodeCapabilityManifest] = (),
     action: str = "up",
     registry: DriverRegistry | None = None,
+    remote_client: RemoteMeshClient | None = None,
+    remote_executors: Mapping[str, RemoteMeshDriver] | None = None,
 ) -> TopologyPlan:
     """Build a declarative :class:`TopologyPlan` for ``action`` (``"up"`` or ``"down"``)."""
-    return _plan_topology(spec, nodes=nodes, action=action, registry=registry, executors=None)
+    clean_spec = _validate_spec_arg(spec)
+    supplied = _validate_nodes_arg(nodes)
+    local: Sequence[NodeCapabilityManifest] = ()
+    if registry is not None and (remote_client is not None or remote_executors is not None):
+        local = _probe_registry_parallel(_validate_registry_arg(registry))
+    mesh = _discover_mesh(
+        clean_spec, remote_client, remote_executors, local=local, supplied=supplied
+    )
+    candidates: Sequence[NodeCapabilityManifest] = supplied
+    if not supplied and (remote_client is not None or remote_executors is not None):
+        candidates = _merge_node_manifests(clean_spec, local)
+    return _plan_topology(
+        clean_spec,
+        nodes=_merge_mesh_nodes(candidates, mesh),
+        action=action,
+        registry=registry,
+        executors=None,
+        mesh=mesh,
+    )
 
 
 def _plan_topology(
@@ -1016,6 +1126,7 @@ def _plan_topology(
     action: str,
     registry: DriverRegistry | None,
     executors: _BoundDrivers | None,
+    mesh: _BoundDrivers,
 ) -> TopologyPlan:
     clean_spec = _validate_spec_arg(spec)
     validated_nodes = _validate_nodes_arg(nodes, field_name="nodes")
@@ -1068,6 +1179,7 @@ def _plan_topology(
                         phone_dev,
                         registry=clean_registry,
                         executors=executors,
+                        mesh=mesh,
                         remote_ids=_configured_remote_node_ids(clean_spec),
                     )
                     pair_node_by_device[watch_dev.name] = chosen
@@ -1393,6 +1505,19 @@ def _validate_device_state_entry(
         "state": state_str,
         "updated_at": updated_at,
     }
+    is_remote = _validate_bool_arg(raw_entry.get("is_remote", False), f"{field_prefix}.is_remote")
+    if is_remote:
+        try:
+            provenance = HardwareProvenance(raw_entry.get("provenance", ""))
+        except (TypeError, ValueError) as exc:
+            raise FabricError(f"Invalid {field_prefix}.provenance") from exc
+        entry.update(
+            is_remote=True,
+            provenance=provenance.value,
+            enrollment_id=validate_enrollment_id(raw_entry.get("enrollment_id")),
+        )
+    elif "enrollment_id" in raw_entry or "provenance" in raw_entry:
+        raise FabricError(f"Missing remote marker for {field_prefix}")
     if raw_unconfirmed:
         entry["ownership_unconfirmed"] = True
     return entry
@@ -1705,6 +1830,7 @@ def _build_device_state_entry(
     timestamp: str,
     state: str = "running",
     ownership_unconfirmed: bool = False,
+    driver: SimboxDriver | None = None,
 ) -> dict[str, Any]:
     entry: dict[str, Any] = {
         "device_name": dev.name,
@@ -1721,6 +1847,10 @@ def _build_device_state_entry(
         "state": state,
         "updated_at": timestamp,
     }
+    if isinstance(driver, RemoteMeshDriver):
+        entry.update(
+            is_remote=True, provenance=driver.provenance.value, enrollment_id=driver.enrollment_id
+        )
     if ownership_unconfirmed:
         entry["ownership_unconfirmed"] = True
     return entry
@@ -1732,6 +1862,7 @@ def _check_recovery_capacity(
     actions: Sequence[TopologyAction],
     projects: Mapping[str, Any],
     prior: Mapping[_DeviceRecordKey, dict[str, Any]],
+    bindings: _BoundDrivers,
 ) -> None:
     """Budget for every new boot failing to roll back alongside the prior inventory."""
     devices = {dev.name: dev for dev in spec.devices}
@@ -1744,6 +1875,8 @@ def _check_recovery_capacity(
             device_id="x" * MAX_SLUG_LENGTH,
             node_id=act.node_id,
             backend=act.backend,
+            driver=bindings[act.node_id, act.backend][0],
+            ownership_unconfirmed=True,
             timestamp=stamp,
             state="partial_boot",
         )
@@ -2403,9 +2536,7 @@ def _rollback_and_persist_apply_state(
     *,
     clean_spec: SimboxProjectSpec,
     clean_paths: SimboxPaths,
-    bound_local_drivers: Mapping[
-        tuple[str, BackendKind], tuple[SimboxDriver, NodeCapabilityManifest]
-    ],
+    bound_local_drivers: _BoundDrivers,
     rollback_on_error: bool,
     record_provenance: bool,
     rollback_targets: Sequence[tuple[str, str, BackendKind, str]],
@@ -2653,7 +2784,9 @@ class _BootProvisionalTracker:
         active_devices_state: dict[_DeviceRecordKey, dict[str, Any]],
         executed_routes_by_device: dict[str, RouteDecision],
         unconfirmed_rollback_keys: set[_DeviceRecordKey] | None = None,
+        driver: SimboxDriver | None = None,
     ) -> None:
+        self._driver = driver
         self._dev = dev
         self._act = act
         self._route = route
@@ -2731,6 +2864,7 @@ class _BootProvisionalTracker:
         )
         entry = _build_device_state_entry(
             self._dev,
+            driver=self._driver,
             device_id=target_id,
             device_id_kind="uuid" if verified_uuid else "name",
             node_id=self._act.node_id,
@@ -3082,6 +3216,7 @@ def _execute_apply_boot_step(
         and (prior_same_record.get("ownership_unconfirmed") is True or ensure_observed_not_running)
     )
     provisional = _BootProvisionalTracker(
+        driver=driver,
         dev=dev,
         act=act,
         route=route,
@@ -3154,7 +3289,7 @@ def _execute_apply_boot_step(
                 other_owners_by_name=other_owners_by_name,
                 other_owners_by_id=other_owners_by_id,
                 prior_owned_devices=prior_owned_devices,
-                clear_if_unknown=True,
+                clear_if_unknown=not isinstance(driver, RemoteMeshDriver),
                 created_by_ensure=created_by_ensure,
                 boot_exc=exc,
             )
@@ -3388,6 +3523,16 @@ def _execute_apply_boot_step(
             post_boot_finalized = True
             return False
 
+        if isinstance(driver, RemoteMeshDriver) and boot_res.data.get("outcome") == "uncertain":
+            # Keep the provisional ownership quarantine. A lost reply cannot authorize stop.
+            errors.append(
+                _sanitize_error_message(
+                    f"Uncertain remote boot for {dev.name!r} on {act.node_id}: {boot_res.detail}"
+                )
+            )
+            post_boot_finalized = True
+            return False
+
         final_key = _make_device_record_key(dev.name, act.node_id, act.backend.value, device_id)
         prior_entry = prior_owned_devices.get(final_key)
         prior_is_unconfirmed = (
@@ -3437,6 +3582,7 @@ def _execute_apply_boot_step(
         )
         active_devices_state[final_key] = _build_device_state_entry(
             dev,
+            driver=driver,
             device_id=device_id,
             device_id_kind="uuid" if device_id_is_verified_uuid else "name",
             node_id=act.node_id,
@@ -3543,12 +3689,14 @@ def apply_topology(
     dry_run: bool = False,
     record_provenance: bool = True,
     rollback_on_error: bool = True,
+    remote_client: RemoteMeshClient | None = None,
+    remote_executors: Mapping[str, RemoteMeshDriver] | None = None,
 ) -> TopologyApplyResult:
     """Plan and execute declarative ``simbox up`` topology reconciliation.
 
     When ``dry_run=True``, performs zero driver mutations and zero filesystem writes.
     When ``dry_run=False``:
-    - Validates all planned actions target genuine, operational locally bound
+    - Validates all planned actions target genuine, operational bound
       ``(node_id, backend)`` drivers (rejecting remote manifest collisions and offline
       drivers upfront) and that any planned ``pair`` action's driver implements
       ``pair_devices()`` upfront before any mutation.
@@ -3573,19 +3721,40 @@ def apply_topology(
         else build_default_registry(clean_paths)
     )
 
-    local_manifests: list[NodeCapabilityManifest] | None = None
-    if nodes is None:
-        local_manifests = _probe_registry_parallel(active_registry)
+    explicit = _validate_nodes_arg(nodes) if nodes is not None else None
+    local_manifests = (
+        _probe_registry_parallel(active_registry)
+        if explicit is None
+        or not dry_run
+        or remote_client is not None
+        or remote_executors is not None
+        else []
+    )
+    if explicit is None:
         active_nodes: Sequence[NodeCapabilityManifest] = _merge_node_manifests(
             clean_spec, local_manifests
         )
     else:
-        active_nodes = _apply_spec_node_policies(
-            clean_spec, _validate_nodes_arg(nodes, field_name="nodes")
-        )
+        active_nodes = explicit
 
+    mesh = _discover_mesh(
+        clean_spec,
+        remote_client,
+        remote_executors,
+        local=local_manifests,
+        supplied=explicit or (),
+        paths=clean_paths,
+    )
+    bindings = _build_bound_local_drivers(active_registry, local_manifests)
+    plan = _plan_topology(
+        clean_spec,
+        nodes=_merge_mesh_nodes(active_nodes, mesh),
+        action="up",
+        registry=active_registry,
+        executors=None if dry_run else bindings,
+        mesh=mesh,
+    )
     if dry_run:
-        plan = plan_topology(clean_spec, nodes=active_nodes, action="up", registry=active_registry)
         return TopologyApplyResult(
             ok=True,
             dry_run=True,
@@ -3593,16 +3762,7 @@ def apply_topology(
             plan=plan,
         )
 
-    if local_manifests is None:
-        local_manifests = _probe_registry_parallel(active_registry)
-    bound_local_drivers = _build_bound_local_drivers(active_registry, local_manifests)
-    plan = _plan_topology(
-        clean_spec,
-        nodes=active_nodes,
-        action="up",
-        registry=active_registry,
-        executors=bound_local_drivers,
-    )
+    bindings.update(mesh)
     configured_remotes = _configured_remote_node_ids(clean_spec)
     configured_disabled = _configured_disabled_node_ids(clean_spec)
 
@@ -3621,17 +3781,24 @@ def apply_topology(
             continue
         planned_route = route_by_device.get(act.device_name)
         selected_node = planned_route.selected_node if planned_route is not None else None
-        driver, _ = _validate_local_driver_binding(
-            bound_local_drivers,
-            node_id=act.node_id,
-            backend=act.backend,
-            action=act.action,
-            device_name=act.device_name,
-            selected_node=selected_node,
-            device=device_map.get(act.device_name),
-            configured_remote_node_ids=configured_remotes,
-            configured_disabled_node_ids=configured_disabled,
-        )
+        remote = mesh.get((act.node_id, act.backend))
+        if remote is not None:
+            driver, live = remote
+            if selected_node is None or live.status not in _OPERATIONAL_NODE_STATUSES:
+                raise FabricError(f"Remote node {act.node_id!r} is not operational")
+            validate_executor_binding(selected_node, driver, step=StepKind.BOOT)
+        else:
+            driver, _ = _validate_local_driver_binding(
+                bindings,
+                node_id=act.node_id,
+                backend=act.backend,
+                action=act.action,
+                device_name=act.device_name,
+                selected_node=selected_node,
+                device=device_map.get(act.device_name),
+                configured_remote_node_ids=configured_remotes,
+                configured_disabled_node_ids=configured_disabled,
+            )
         if act.action == "pair" and not callable(getattr(driver, "pair_devices", None)):
             raise FabricError(
                 f"Driver {type(driver).__name__} for backend {act.backend.value!r} on node "
@@ -3662,7 +3829,7 @@ def apply_topology(
         _rollback_and_persist_apply_state(
             clean_spec=clean_spec,
             clean_paths=clean_paths,
-            bound_local_drivers=bound_local_drivers,
+            bound_local_drivers=bindings,
             rollback_on_error=rollback_on_error,
             record_provenance=record_provenance,
             rollback_targets=rollback_targets,
@@ -3702,6 +3869,9 @@ def apply_topology(
         if isinstance(existing_proj_entry, dict):
             for rec in existing_proj_entry.get("devices", []):
                 prior_owned_devices[_device_record_key(rec)] = dict(rec)
+        for rec in prior_owned_devices.values():
+            if rec["device_name"] in device_map:
+                _check_saved_binding(rec, bindings)
         prior_owned_initial_keys = set(prior_owned_devices.keys())
         state_loaded = True
 
@@ -3718,7 +3888,12 @@ def apply_topology(
 
         try:
             _check_recovery_capacity(
-                clean_paths, clean_spec, plan.actions, existing_projects, prior_owned_devices
+                clean_paths,
+                clean_spec,
+                plan.actions,
+                existing_projects,
+                prior_owned_devices,
+                bindings,
             )
         except FabricError as exc:
             errors.append(_sanitize_error_message(str(exc)))
@@ -3736,7 +3911,7 @@ def apply_topology(
                 )
                 break
 
-            driver, _ = bound_local_drivers[(act.node_id, act.backend)]
+            driver, _ = bindings[(act.node_id, act.backend)]
             if act.action == "boot":
                 ok_step = _execute_apply_boot_step(
                     clean_spec=clean_spec,
@@ -3837,12 +4012,27 @@ def apply_topology(
     )
 
 
+def _check_saved_binding(rec: Mapping[str, Any], bindings: _BoundDrivers) -> None:
+    nid = rec["node_id"]
+    bound = bindings.get((nid, BackendKind(rec["backend"])))
+    if not rec.get("is_remote"):
+        if bound and isinstance(bound[0], RemoteMeshDriver):
+            raise FabricError(f"Local ownership on {nid!r} cannot transfer to a remote executor")
+        return
+    if not bound or not isinstance(bound[0], RemoteMeshDriver):
+        raise FabricError(f"Remote node {nid!r} requires --console-url or a bound remote executor")
+    driver, manifest = bound
+    validate_executor_binding(manifest, driver, expected_enrollment_id=rec["enrollment_id"])
+    if manifest.provenance.value != rec["provenance"]:
+        raise FabricError(f"Saved remote provenance mismatch on {nid!r}")
+    if manifest.status not in _OPERATIONAL_NODE_STATUSES:
+        raise FabricError(f"Remote node {nid!r} is not operational")
+
+
 def _plan_teardown_from_state(
     spec: SimboxProjectSpec,
     existing_state: dict[str, Any],
-    bound_local_drivers: Mapping[
-        tuple[str, BackendKind], tuple[SimboxDriver, NodeCapabilityManifest]
-    ],
+    bindings: _BoundDrivers,
     *,
     supplied_nodes: Sequence[NodeCapabilityManifest] | None = None,
 ) -> tuple[TopologyPlan, list[dict[str, Any]]]:
@@ -3917,6 +4107,9 @@ def _plan_teardown_from_state(
             )
 
         selected_supplied = supplied_by_key.get((node_id, backend))
+        _check_saved_binding(rec, bindings)
+        if rec.get("is_remote") and node_id in _configured_disabled_node_ids(spec):
+            raise FabricError(f"Remote node {node_id!r} is disabled (enabled=false) in spec")
         if rec.get("ownership_unconfirmed") is True:
             if node_id in _configured_disabled_node_ids(spec):
                 raise FabricError(
@@ -3927,7 +4120,7 @@ def _plan_teardown_from_state(
                         "before executing."
                     ),
                 )
-            if node_id in _configured_remote_node_ids(spec):
+            if not rec.get("is_remote") and node_id in _configured_remote_node_ids(spec):
                 raise FabricError(
                     f"Cannot execute 'stop' for device {dev_name!r} on node "
                     f"{node_id!r} ({backend.value}): node is configured as remote in spec",
@@ -3968,7 +4161,7 @@ def _plan_teardown_from_state(
                         "before executing."
                     ),
                 )
-            if node_id in _configured_remote_node_ids(spec):
+            if not rec.get("is_remote") and node_id in _configured_remote_node_ids(spec):
                 raise FabricError(
                     f"Cannot execute 'stop' for device {dev_name!r} on node "
                     f"{node_id!r} ({backend.value}): node is configured as remote in spec",
@@ -3991,16 +4184,17 @@ def _plan_teardown_from_state(
             )
             continue
 
-        _validate_local_driver_binding(
-            bound_local_drivers,
-            node_id=node_id,
-            backend=backend,
-            action="stop",
-            device_name=dev_name,
-            selected_node=selected_supplied,
-            configured_remote_node_ids=_configured_remote_node_ids(spec),
-            configured_disabled_node_ids=_configured_disabled_node_ids(spec),
-        )
+        if not rec.get("is_remote"):
+            _validate_local_driver_binding(
+                bindings,
+                node_id=node_id,
+                backend=backend,
+                action="stop",
+                device_name=dev_name,
+                selected_node=selected_supplied,
+                configured_remote_node_ids=_configured_remote_node_ids(spec),
+                configured_disabled_node_ids=_configured_disabled_node_ids(spec),
+            )
 
         actions.append(
             TopologyAction(
@@ -4030,12 +4224,14 @@ def teardown_topology(
     registry: DriverRegistry | None = None,
     nodes: Sequence[NodeCapabilityManifest] | None = None,
     dry_run: bool = False,
+    remote_client: RemoteMeshClient | None = None,
+    remote_executors: Mapping[str, RemoteMeshDriver] | None = None,
 ) -> TopologyApplyResult:
     """Plan and execute declarative ``simbox down`` topology teardown using persisted state.
 
     Loads and validates ``topology-state.json`` BEFORE issuing any stop command, holds the
     exclusive flock across the entire mutating lifecycle, stops only devices recorded as owned
-    by ``spec.project_name`` on locally bound operational drivers, retains any device whose stop
+    by ``spec.project_name`` on bound operational drivers, retains any device whose stop
     failed, and preserves all unrelated projects untouched.
     """
     clean_spec = _validate_spec_arg(spec)
@@ -4047,22 +4243,31 @@ def teardown_topology(
         if registry is not None
         else build_default_registry(clean_paths)
     )
-    validated_nodes = (
-        tuple(_apply_spec_node_policies(clean_spec, _validate_nodes_arg(nodes, field_name="nodes")))
-        if nodes is not None
-        else None
-    )
+    validated_nodes = _validate_nodes_arg(nodes) if nodes is not None else None
 
     local_manifests = _probe_registry_parallel(active_registry)
-    bound_local_drivers = _build_bound_local_drivers(active_registry, local_manifests)
+    bindings = _build_bound_local_drivers(active_registry, local_manifests)
+
+    bindings.update(
+        _discover_mesh(
+            clean_spec,
+            remote_client,
+            remote_executors,
+            local=local_manifests,
+            supplied=validated_nodes or (),
+            paths=clean_paths,
+        )
+    )
 
     def _run_teardown() -> TopologyApplyResult:
         existing_state = load_topology_state(clean_paths)
         plan, ordered_targets = _plan_teardown_from_state(
             clean_spec,
             existing_state,
-            bound_local_drivers,
-            supplied_nodes=validated_nodes,
+            bindings,
+            supplied_nodes=(
+                _apply_spec_node_policies(clean_spec, validated_nodes) if validated_nodes else None
+            ),
         )
 
         results: list[DriverActionResult] = []
@@ -4180,7 +4385,7 @@ def teardown_topology(
                     confirmed_stopped.add(_device_record_key(rec))
                     continue
 
-                driver, _ = bound_local_drivers[(node_id, backend)]
+                driver, _ = bindings[(node_id, backend)]
 
                 try:
                     stop_by_uuid = rec.get("device_id_kind") == "uuid" and is_uuid_identifier(
@@ -4271,6 +4476,9 @@ def teardown_topology(
         return _run_teardown()
 
 
+apply_topology_up = apply_topology
+apply_topology_down = teardown_topology
+
 __all__ = [
     "MAX_TOPOLOGY_STATE_BYTES",
     "PROVENANCE_LOG_FILENAME",
@@ -4278,6 +4486,8 @@ __all__ = [
     "TOPOLOGY_STATE_FILENAME",
     "TOPOLOGY_STATE_SCHEMA_VERSION",
     "apply_topology",
+    "apply_topology_down",
+    "apply_topology_up",
     "collect_node_manifests",
     "load_topology_state",
     "plan_topology",

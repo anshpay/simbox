@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import os
+import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -13,11 +15,13 @@ from simbox.cli.common import (
     require_cli_path,
     resolve_attr,
 )
+from simbox.cli.fabric_common import AUTH_ENV_VAR, validate_env_name
 from simbox.errors import FabricError, SimboxError
 from simbox.paths import SimboxPaths
 
 if TYPE_CHECKING:
     from simbox.config import SimboxConfig
+    from simbox.fabric.drivers.remote_mesh import RemoteMeshClient
     from simbox.fabric.models import (
         ArtifactManifest,
         BackendKind,
@@ -337,6 +341,51 @@ def _format_topology_apply(verb: str, result: TopologyApplyResult) -> str:
     return "\n".join(lines)
 
 
+def _add_mesh_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--console-url",
+        "--console",
+        metavar="URL",
+        help="Include enrolled mesh workers from this console.",
+    )
+    parser.add_argument(
+        "--token-env",
+        default=AUTH_ENV_VAR,
+        help="Console token environment variable (default SIMBOX_AUTH_TOKEN, '-' for stdin).",
+    )
+    parser.add_argument(
+        "--mesh-timeout",
+        type=float,
+        default=30.0,
+        help="Mesh client timeout in seconds (default 30).",
+    )
+
+
+def _mesh_client(args: argparse.Namespace) -> RemoteMeshClient | None:
+    url = _optional_non_empty_str(args.console_url, "--console-url")
+    if url is None:
+        return None
+    name = validate_env_name(args.token_env, "--token-env", allow_dash=True)
+    if name == "-":
+        if sys.stdin is None:
+            raise FabricError("Cannot read console token without stdin")
+        try:
+            token = sys.stdin.readline(512).strip()
+        except (OSError, ValueError) as exc:
+            raise FabricError("Cannot read console token from stdin") from exc
+    else:
+        token = os.environ.get(name, "").strip()
+    if not token:
+        raise FabricError(
+            "Missing console bearer token",
+            hint="Set the variable named by --token-env or use --token-env - for stdin.",
+        )
+    client: RemoteMeshClient = resolve_attr("RemoteMeshClient")(
+        url.strip(), token, timeout=args.mesh_timeout
+    )
+    return client
+
+
 def register_fabric_parsers(
     subparsers: argparse._SubParsersAction[Any],
     json_parent: argparse.ArgumentParser,
@@ -347,6 +396,15 @@ def register_fabric_parsers(
         help="Manage declarative simbox.toml specs, fabric nodes, policy routing, and artifacts.",
     )
     fabric_sub = fabric_p.add_subparsers(dest="fabric_cmd", required=True)
+
+    register_topology_parsers(fabric_sub, json_parent)
+    plan_p = fabric_sub.add_parser(
+        "plan",
+        parents=[json_parent],
+        help="Preview topology placement without mutating devices or state.",
+    )
+    plan_p.add_argument("--spec", metavar="PATH", help="Path to simbox.toml.")
+    _add_mesh_flags(plan_p)
 
     # simbox fabric init
     init_p = fabric_sub.add_parser(
@@ -401,6 +459,7 @@ def register_fabric_parsers(
         parents=[json_parent],
         help="Probe local built-in drivers and list configured fabric nodes.",
     )
+    _add_mesh_flags(nodes_p)
     nodes_p.add_argument(
         "--spec",
         default=None,
@@ -515,11 +574,13 @@ def register_fabric_parsers(
     art_verify.add_argument("artifact_id", help="64-character lowercase hex SHA-256 artifact ID.")
 
     # simbox fabric status
-    fabric_sub.add_parser(
+    status_p = fabric_sub.add_parser(
         "status",
         parents=[json_parent],
         help="Show persisted active fabric topology state.",
     )
+
+    _add_mesh_flags(status_p)
 
     # simbox fabric pool {status,warm,cool,acquire,release,reconcile}
     pool_p = fabric_sub.add_parser(
@@ -706,6 +767,7 @@ def register_topology_parsers(
         parents=[json_parent],
         help="Plan and apply declarative device topology from simbox.toml.",
     )
+    _add_mesh_flags(up_p)
     up_p.add_argument(
         "--spec",
         default=None,
@@ -728,6 +790,7 @@ def register_topology_parsers(
         parents=[json_parent],
         help="Tear down active topology devices declared in simbox.toml.",
     )
+    _add_mesh_flags(down_p)
     down_p.add_argument(
         "--spec",
         default=None,
@@ -790,7 +853,9 @@ def _handle_fabric_nodes(paths: SimboxPaths, args: argparse.Namespace) -> int:
     spec_path = optional_cli_path(args.spec, "--spec", err_cls=FabricError)
     spec = _load_optional_spec(spec_path)
     registry = resolve_attr("build_default_registry")(paths)
-    manifests: list[NodeCapabilityManifest] = resolve_attr("collect_node_manifests")(spec, registry)
+    manifests: list[NodeCapabilityManifest] = resolve_attr("collect_node_manifests")(
+        spec, registry, remote_client=_mesh_client(args)
+    )
     if args.json:
         _emit_json({"ok": True, "nodes": [m.to_dict() for m in manifests]})
     else:
@@ -935,6 +1000,8 @@ def _handle_fabric_artifact(paths: SimboxPaths, args: argparse.Namespace) -> int
 
 def _handle_fabric_status(paths: SimboxPaths, args: argparse.Namespace) -> int:
     state: dict[str, Any] = resolve_attr("load_topology_state")(paths)
+    client = _mesh_client(args)
+    workers = client.list_nodes() if client is not None else []
     if args.json:
         projects = state.get("projects") if isinstance(state, dict) else None
         if isinstance(projects, dict):
@@ -948,11 +1015,15 @@ def _handle_fabric_status(paths: SimboxPaths, args: argparse.Namespace) -> int:
                 "ok": True,
                 "active": active,
                 "has_state": bool(state),
+                **({"mesh_nodes": [worker.to_dict() for worker in workers]} if client else {}),
                 "state": state,
             }
         )
     else:
         print_output(_format_topology_status(state))
+        for worker in workers:
+            status = "online" if worker.online else "offline"
+            print_output(f"{worker.node_id} ({worker.backend.value}) {status}")
     return 0
 
 
@@ -1132,6 +1203,8 @@ def handle_fabric_command(
 ) -> int:
     """Dispatch ``simbox fabric <subcommand>``."""
     _ = config
+    if args.fabric_cmd in ("plan", "up", "down"):
+        return handle_topology_command(paths, args)
     if args.fabric_cmd == "init":
         return _handle_fabric_init(args)
     if args.fabric_cmd == "validate":
@@ -1168,12 +1241,15 @@ def handle_topology_command(
     spec_path = optional_cli_path(args.spec, "--spec", err_cls=FabricError)
     spec: SimboxProjectSpec = resolve_attr("load_project_spec")(spec_path)
 
-    if args.command == "up":
+    verb = args.fabric_cmd if args.command == "fabric" else args.command
+    client = _mesh_client(args)
+    if verb in ("plan", "up"):
         result: TopologyApplyResult = resolve_attr("apply_topology")(
             spec,
             paths=paths,
-            dry_run=bool(args.dry_run),
-            rollback_on_error=not bool(args.no_rollback),
+            remote_client=client,
+            dry_run=verb == "plan" or bool(args.dry_run),
+            rollback_on_error=verb == "plan" or not bool(args.no_rollback),
         )
         if args.json:
             _emit_json(_topology_json_payload(result))
@@ -1181,9 +1257,10 @@ def handle_topology_command(
             print_output(_format_topology_apply("up", result))
         return 0 if result.ok else 1
 
-    if args.command == "down":
+    if verb == "down":
         result = resolve_attr("teardown_topology")(
             spec,
+            remote_client=client,
             paths=paths,
             dry_run=bool(args.dry_run),
         )

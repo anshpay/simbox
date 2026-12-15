@@ -959,10 +959,10 @@ class RemoteMeshDriver:
                         f"{self._client.origin}"
                     ),
                 )
-            if (
-                self._enrollment_id is not None
-                and record.enrollment_id is not None
-                and record.enrollment_id != self._enrollment_id
+            if self._enrollment_id is not None and (
+                record.enrollment_id != self._enrollment_id
+                or record.backend is not self._backend
+                or record.provenance is not self._provenance
             ):
                 return _offline_remote_manifest(
                     node_id=self._node_id,
@@ -970,8 +970,8 @@ class RemoteMeshDriver:
                     provenance=self._provenance,
                     labels=forced,
                     warning=(
-                        f"Remote mesh node {self._node_id!r} was re-enrolled under a different "
-                        "enrollment_id"
+                        f"Remote mesh node {self._node_id!r} no longer matches the pinned "
+                        "enrollment_id, backend or provenance"
                     ),
                 )
             combined = merge_labels(forced, _strip_local_labels(record.labels))
