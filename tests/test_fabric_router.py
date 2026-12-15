@@ -35,6 +35,7 @@ from simbox.fabric.router import (
     route_step,
     runtime_matches,
 )
+from simbox.fabric.spec import parse_project_spec_toml
 
 
 def _make_node(
@@ -103,6 +104,36 @@ def _make_node(
 
 class TestAppleHardwareCompliance:
     """Verify Apple-hardware-only enforcement for signing/release/Xcode steps."""
+
+    @pytest.mark.parametrize("step", ["sign", "archive", "release", "kmp-link", "xcode-asset"])
+    def test_empty_apple_list_cannot_weaken_routing(self, step: str) -> None:
+        spec = parse_project_spec_toml("[policy]\nrequire_apple_hardware_for = []")
+        router = PolicyRouter(spec.policy)
+        reqs = RouteRequirements(step=StepKind(step))
+        linux = _make_node("local-linux")
+        explanation = router.explain_route([linux], reqs)
+        assert explanation["policy_rule"] == "apple-hardware-only"
+        assert explanation["selected_node_id"] is None
+        assert explanation["error_type"] == "PolicyViolationError"
+        with pytest.raises(PolicyViolationError):
+            router.select_node([linux], reqs)
+        mac = _make_node("mac", backend=BackendKind.MAC_NATIVE)
+        assert router.select_node([linux, mac], reqs).selected_node == mac
+
+    def test_additional_apple_steps_and_local_default_compose(self) -> None:
+        spec = parse_project_spec_toml(
+            '[policy]\ndefault_rule = "local-only"\nrequire_apple_hardware_for = ["build"]'
+        )
+        router = PolicyRouter(spec.policy)
+        linux = _make_node("local-linux")
+        remote = _make_node("remote-mac", backend=BackendKind.MAC_NATIVE, labels=("remote",))
+        local = _make_node("local-mac", backend=BackendKind.MAC_NATIVE)
+        for step in (StepKind.BUILD, StepKind.SIGN):
+            reqs = RouteRequirements(step=step)
+            with pytest.raises(PolicyViolationError):
+                router.select_node([linux, remote], reqs)
+            assert router.select_node([local], reqs).selected_node == local
+        assert router.effective_policy_rule(StepKind.TEST) is PolicyRule.LOCAL_ONLY
 
     @pytest.mark.parametrize("step", DEFAULT_APPLE_HARDWARE_STEPS)
     def test_apple_required_steps_reject_linux_nodes(self, step: StepKind) -> None:

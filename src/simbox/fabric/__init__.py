@@ -118,6 +118,7 @@ from simbox.fabric.models import (
     TopologyApplyResult,
     TopologyPlan,
     WorkflowStepSpec,
+    enforce_mandatory_policy,
 )
 from simbox.fabric.protocol import (
     AppTerminateCapableDriver,
@@ -136,7 +137,6 @@ from simbox.fabric.runner import (
     ExecutionReceipt,
     FabricStepRequest,
     discover_fabric_executors,
-    enforce_mandatory_policy,
     plan_fabric_step,
     run_fabric_step,
 )

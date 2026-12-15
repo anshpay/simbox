@@ -71,7 +71,6 @@ from simbox.fabric.router import PolicyRouter
 from simbox.fabric.runner import (
     apply_spec_policies_to_manifests,
     discover_fabric_executors,
-    enforce_mandatory_policy,
     validate_executor_binding,
 )
 from simbox.native import (
@@ -4093,10 +4092,9 @@ def bind_agent_device_session(
                 preset = dspec.preset
                 break
 
-    effective_policy = enforce_mandatory_policy(
+    router = PolicyRouter(
         policy if policy is not None else (spec.policy if spec is not None else None)
     )
-    router = PolicyRouter(effective_policy)
     executor_map, manifests = _discover_nodes_for_interop(
         paths,
         spec=spec,
@@ -5627,10 +5625,9 @@ def run_maestro_flow(
         else (paths.home / "interop" / "maestro-screenshots")
     )
 
-    effective_policy = enforce_mandatory_policy(
+    router = PolicyRouter(
         policy if policy is not None else (spec.policy if spec is not None else None)
     )
-    router = PolicyRouter(effective_policy)
     executor_map, manifests = _discover_nodes_for_interop(
         paths,
         spec=spec,
@@ -6130,10 +6127,9 @@ def run_xtool_command(
     clean_timeout = validate_mesh_timeout(timeout_seconds, field_name="timeout_seconds")
 
     step = _XTOOL_SUBCOMMAND_STEPS[subcommand]
-    effective_policy = enforce_mandatory_policy(
+    router = PolicyRouter(
         policy if policy is not None else (spec.policy if spec is not None else None)
     )
-    router = PolicyRouter(effective_policy)
     executor_map, manifests = _discover_nodes_for_interop(
         paths,
         spec=spec,

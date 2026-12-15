@@ -698,7 +698,8 @@ class NativeSimulatorClient:
         start_args = ["start", target_selector]
         if clean_wait_slot > 0:
             start_args.extend(["--wait", str(clean_wait_slot)])
-        start_proc = self._run(start_args, timeout=max(60.0, float(clean_wait_slot) + 60.0))
+        start_timeout = min(_MAX_TIMEOUT_SECONDS, clean_wait_slot + max(60.0, clean_home_timeout))
+        start_proc = self._run(start_args, timeout=start_timeout)
 
         if not wait_home:
             elapsed = time.monotonic() - t0
@@ -715,10 +716,20 @@ class NativeSimulatorClient:
         # x86sim may report success before the home screen is actually ready.
         wait_started = time.monotonic()
         wait_secs = max(1, math.ceil(clean_home_timeout))
-        self._run(
-            ["--phone", target_selector, "wait", "home", str(wait_secs)],
-            timeout=min(_MAX_TIMEOUT_SECONDS, clean_home_timeout + 30.0),
-        )
+        try:
+            self._run(
+                ["--phone", target_selector, "wait", "home", str(wait_secs)],
+                timeout=min(_MAX_TIMEOUT_SECONDS, clean_home_timeout + 30.0),
+            )
+        except SubprocessError as exc:
+            if exc.returncode == 1 and (exc.stderr.strip() or exc.stdout.strip()) == "no frame":
+                exc.hint = (
+                    "Check 'simbox native devices --json' before retrying. "
+                    "If the device is still starting, give it time to finish. "
+                    "If it stopped or hung, check the x86sim boot log "
+                    "(AppImage default: ~/.cache/x86sim/launcher-boot-<device-id>.log)."
+                )
+            raise
         reached_home = False
         dev_info: X86SimDevice | None = None
         accepted_uuid: str | None = None

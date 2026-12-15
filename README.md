@@ -285,6 +285,15 @@ simbox native screenshot iphone18max --out /tmp/iphone18max.png
 simbox native benchmark iphone18max
 ```
 
+The first boot can take several minutes, especially with CPU rendering. By default,
+Simbox allows 360 seconds for startup and another 360 for the Home Screen. Use
+`simbox native boot iphone18max --timeout 600` for a longer wait.
+
+If x86sim reports `no frame`, run `simbox native devices --json` before starting
+the device again. A device still marked `starting` may be recovering. If it stops
+or hangs, check `~/.cache/x86sim/launcher-boot-<device-id>.log` with the `id` from
+the device list (default AppImage location). Save the log before retrying.
+
 ---
 
 ## Mac-Free Apple Dev Loop (`simbox dev` & `simbox turbo`)

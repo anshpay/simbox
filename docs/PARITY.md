@@ -69,7 +69,7 @@ Not every backend has the same technical capabilities—or the same legal and li
 
 `simbox` uses the `BackendKind` and `HardwareProvenance` metadata in this matrix inside `simbox/fabric/router.py` so teams never accidentally run release-critical or licensing-sensitive jobs on the wrong backend:
 
-- **Default safety boundary (`StepKind`):** Steps `sign`, `archive`, `release`, `kmp-link`, and `xcode-asset` require genuine Apple-hardware provenance (`apple-hardware` or `physical-device` — i.e., `mac-native`, and later `mac-tart-vm` / `physical-ios`) unless explicitly overridden by the user in `simbox.toml`.
+- **Mandatory Apple hardware** — `sign`, `archive`, `release`, `kmp-link`, and `xcode-asset` always require genuine Apple hardware and a backend that supports the step. The `require_apple_hardware_for` list in `simbox.toml` can add steps. An empty list keeps all five protections.
 - **Declared `[nodes.*]` vs. live probing:** Local built-in drivers (`linux-x86sim`, `linux-kvm-vm`, `mac-native`) are probed live on the host. Declared `[nodes.<name>]` entries in `simbox.toml` contribute inventory metadata for `simbox fabric nodes` and `simbox fabric route` evaluation, and require live probing (or Slice 2 outbound `simbox join` workers) before execution.
 - **Fail-closed diagnostics:** If no eligible backend satisfies both the requested platform/capabilities and the policy provenance rule, `simbox fabric route`, `simbox up --dry-run`, and `simbox up` fail cleanly with an actionable explanation instead of silently falling back to a `linux-emulated` or `linux-kvm` backend.
 

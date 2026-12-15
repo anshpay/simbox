@@ -3728,3 +3728,83 @@ def test_device_path_through_regular_file_invalidates_uuid(tmp_path: Path) -> No
     device = {"id": uid, "path": str(path / "device")}
     assert inspect_x86sim_device_identity(device) == ("invalid", None)
     assert x86sim_device_claims_uuid(device, uid)
+
+
+def test_start_device_start_timeout_tracks_boot_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression for issue #67: x86sim start must get the boot timeout budget.
+
+    The start subprocess used to be hard-coded to 60 s while --timeout only
+    applied to the later wait-home step, so a first boot taking longer than a
+    minute failed with: x86sim command timed out after 60.0s: start <name>.
+    """
+    fake_exe = tmp_path / "x86sim"
+    fake_exe.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_exe.chmod(0o755)
+    client = NativeSimulatorClient(binary_path=fake_exe)
+    start_timeouts: list[float] = []
+
+    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if "start" in cmd:
+            timeout = kwargs.get("timeout")
+            assert isinstance(timeout, float)
+            start_timeouts.append(timeout)
+        return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
+
+    monkeypatch.setattr("simbox.native.models.run_bounded", fake_run)
+    client.start_device("iphone18", wait_home=False)
+    client.start_device("iphone18", wait_home=False, home_timeout=180.0)
+    client.start_device("iphone18", wait_home=False, wait_slot_seconds=30, home_timeout=420.0)
+    client.start_device("iphone18", wait_home=False, wait_slot_seconds=30, home_timeout=5.0)
+    client.start_device("iphone18", wait_home=False, wait_slot_seconds=30, home_timeout=86_400.0)
+    assert start_timeouts == [360.0, 180.0, 450.0, 90.0, 86_400.0]
+
+
+def test_native_boot_allows_late_frame_and_reports_missing_frame(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Replay #67 through the CLI, including x86sim's exit-1 stdout diagnostic."""
+    from simbox.cli import main
+    from simbox.x86sim import DEFAULT_X86SIM_BOOT_TIMEOUT
+
+    exe = tmp_path / "x86sim"
+    exe.write_text(
+        """#!/bin/sh
+echo "$*" >> "$HOME/calls"
+case "$*" in
+    "start iphone18max") echo "booting (pid 123)" ;;
+    "--phone iphone18max wait home "*)
+        if [ "$5" -lt 301 ]; then echo "no frame"; exit 1; fi ;;
+    "device list --json")
+        echo '{"schema":1,"phones":[{"name":"iphone18max","id":"device-a64-iphone18max",
+            "state":"running","home":true,"hung":false}]}' ;;
+    *) exit 2 ;;
+esac
+""",
+        encoding="utf-8",
+    )
+    exe.chmod(0o700)
+    monkeypatch.setenv("SIMBOX_X86SIM_BIN", str(exe))
+    args = ["native", "boot", "iphone18max", "--json"]
+    calls = Path.home() / "calls"
+    assert main([*args, "--timeout", "180"]) == 1
+    failure = json.loads(capsys.readouterr().out)
+    assert failure["ok"] is False
+    assert failure["type"] == "SubprocessError"
+    assert "wait home 180 failed with exit code 1: no frame" in failure["error"]
+    assert "simbox native devices --json" in failure["hint"]
+    assert calls.read_text().splitlines() == [
+        "start iphone18max",
+        "--phone iphone18max wait home 180",
+    ]
+
+    calls.unlink()
+    assert main(args) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["reached_home"] is True
+    assert calls.read_text().splitlines() == [
+        "start iphone18max",
+        f"--phone iphone18max wait home {DEFAULT_X86SIM_BOOT_TIMEOUT:g}",
+        "device list --json",
+    ]

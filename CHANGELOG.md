@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `simbox dev setup metal` installs the Metal shader compiler and linker through x86sim v0.13.3 or later. Thanks to @tualatrix (#58).
 
 ### Fixed
+- `simbox native boot` now applies `--timeout` to startup as well as the Home Screen wait. Each phase defaults to 360 seconds to allow for slow first boots and x86sim recovery (#67). Thanks to @MSedgeMC for the startup fix (#68).
 - Dev builds and `simbox dev pod` now use a UTF-8 locale so CocoaPods can normalize project paths. Thanks to @omarmaarouf18 for diagnosing and testing the Flutter failure (#54).
 
 ## [0.1.1] - 2026-12-11

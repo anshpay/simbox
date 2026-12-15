@@ -46,7 +46,8 @@ _strict_json_loads = strict_json_loads
 X86SIM_RELEASES_API = "https://api.github.com/repos/x86sim/x86sim/releases"
 DEFAULT_X86SIM_TIMEOUT = 30.0
 DEFAULT_X86SIM_FETCH_TIMEOUT = 3600.0
-DEFAULT_X86SIM_BOOT_TIMEOUT = 180.0
+# x86sim 0.12.9 can begin stall recovery at 180s. CPU first boots can take five minutes.
+DEFAULT_X86SIM_BOOT_TIMEOUT = 360.0
 DEFAULT_X86SIM_MIN_RUNTIME_FREE_GB = 45.0
 RUNTIME_PEAK_FREE_GB_BY_PLATFORM: dict[str, float] = {
     "watchos": 13.0,

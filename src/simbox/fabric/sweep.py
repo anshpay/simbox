@@ -79,7 +79,6 @@ from simbox.fabric.router import PolicyRouter, parse_runtime_token
 from simbox.fabric.runner import (
     apply_spec_policies_to_manifests,
     discover_fabric_executors,
-    enforce_mandatory_policy,
     validate_executor_binding,
 )
 from simbox.fabric.simtrace import (
@@ -2557,10 +2556,9 @@ def run_visual_sweep(
     if plan.a11y_baselines_dir is not None:
         _validate_dir_no_symlink(plan.a11y_baselines_dir, "a11y_baselines_dir")
 
-    effective_policy = enforce_mandatory_policy(
+    router = PolicyRouter(
         policy if policy is not None else (spec.policy if spec is not None else None)
     )
-    router = PolicyRouter(effective_policy)
 
     if executors is not None:
         executor_map: dict[str, SimboxDriver] = {nid: drv for nid, (_, drv) in executors.items()}

@@ -474,6 +474,31 @@ class TestFabricNodesAndRoute:
         assert main(["fabric", "nodes", "--spec", "", "--json"]) == 1
         assert json.loads(capsys.readouterr().out)["ok"] is False
 
+    def test_route_sign_cannot_opt_out_of_apple_hardware(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "simbox.toml").write_text(
+            "[policy]\nrequire_apple_hardware_for = []\n", encoding="utf-8"
+        )
+        registry = DriverRegistry()
+        registry.register(
+            _FakeDriver(
+                backend=BackendKind.LINUX_X86SIM,
+                provenance=HardwareProvenance.LINUX_EMULATED,
+                node_id="local-linux-x86sim",
+                supported_steps=(StepKind.SIGN,),
+            )
+        )
+        with patch("simbox.cli.build_default_registry", return_value=registry):
+            assert main(["fabric", "route", "sign"]) == 1
+            assert "Policy: apple-hardware-only" in " ".join(capsys.readouterr().out.split())
+            assert main(["fabric", "route", "sign", "--json"]) == 1
+            result = json.loads(capsys.readouterr().out)
+            assert result["policy_rule"] == "apple-hardware-only"
+            assert result["selected_node_id"] is None
+            assert result["error_type"] == "PolicyViolationError"
+
     def test_fabric_route_matched_policy_violation_and_validation(
         self,
         tmp_path: Path,
@@ -639,6 +664,28 @@ class TestFabricArtifacts:
 
 
 class TestTopologyUpDownAndStatus:
+    def test_up_dry_run_preserves_mandatory_steps_and_extra_boot_rule(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        path = tmp_path / "simbox.toml"
+        spec = (
+            "[policy]\nrequire_apple_hardware_for = []\n"
+            '[devices.phone]\nplatform = "ios"\npreset = "iphone-18-pro"\n'
+        )
+        path.write_text(spec, encoding="utf-8")
+        registry, driver = _make_linux_registry()
+        with patch("simbox.fabric.topology.build_default_registry", return_value=registry):
+            assert main(["up", "--dry-run", "--json"]) == 0
+            plan = json.loads(capsys.readouterr().out)["plan"]
+            assert any(
+                "sign" in warning and "xcode-asset" in warning for warning in plan["warnings"]
+            )
+            path.write_text(spec.replace("[]", '["boot"]'), encoding="utf-8")
+            assert main(["up", "--dry-run", "--json"]) == 1
+            assert "apple-hardware-only" in json.loads(capsys.readouterr().out)["error"]
+        assert driver.calls == []
+
     def test_up_down_dry_run_apply_and_status(
         self,
         tmp_path: Path,

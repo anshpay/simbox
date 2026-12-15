@@ -36,6 +36,7 @@ from simbox.fabric.models import (
     StepKind,
     SweepAxisSpec,
     WorkflowStepSpec,
+    enforce_mandatory_policy,
     validate_fabric_slug,
 )
 
@@ -866,33 +867,29 @@ def validate_project_spec(spec: SimboxProjectSpec) -> list[str]:
                         f"{partner.name!r} (preset={partner.preset!r})."
                     )
 
-    apple_only_steps: list[str] = [step.value for step in spec.policy.require_apple_hardware_for]
-    for step, rule in spec.policy.step_rules:
+    policy = enforce_mandatory_policy(spec.policy)
+    apple_only_steps: list[str] = [step.value for step in policy.require_apple_hardware_for]
+    for step, rule in policy.step_rules:
         if rule == PolicyRule.APPLE_HARDWARE_ONLY and step.value not in apple_only_steps:
             apple_only_steps.append(step.value)
-    requires_apple_hw = spec.policy.default_rule == PolicyRule.APPLE_HARDWARE_ONLY or bool(
-        apple_only_steps
-    )
     has_enabled_apple_node = any(
         node.enabled and node.backend in _APPLE_HARDWARE_BACKENDS for node in spec.nodes
     )
-    if requires_apple_hw and not has_enabled_apple_node:
-        step_summary = (
-            ", ".join(apple_only_steps) if apple_only_steps else "default_rule=apple-hardware-only"
-        )
+    if not has_enabled_apple_node:
+        step_summary = ", ".join(apple_only_steps)
         warnings.append(
             f"Apple-hardware-only steps configured ({step_summary}) but no enabled Apple "
             "hardware node (mac-native, mac-tart-vm, physical-ios) is declared in [nodes]."
         )
 
-    if not spec.policy.allow_linux_emulation and any(
+    if not policy.allow_linux_emulation and any(
         node.enabled and node.backend == BackendKind.LINUX_X86SIM for node in spec.nodes
     ):
         warnings.append(
             "An enabled linux-x86sim node is declared while policy.allow_linux_emulation is false."
         )
 
-    if not spec.policy.allow_linux_kvm and any(
+    if not policy.allow_linux_kvm and any(
         node.enabled and node.backend == BackendKind.LINUX_KVM_VM for node in spec.nodes
     ):
         warnings.append(
@@ -1137,7 +1134,7 @@ def render_default_simbox_toml(
         "",
         "# Hardware-provenance compliance policy.",
         "# Signing, archiving, release, KMP linking, and Xcode asset compilation",
-        "# require genuine Apple hardware nodes by default.",
+        "# always require genuine Apple hardware. Add other steps below.",
         "[policy]",
         'default_rule = "any"',
         f"require_apple_hardware_for = [{apple_steps}]",

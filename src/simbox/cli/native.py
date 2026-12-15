@@ -288,8 +288,11 @@ def register_native_parsers(
     native_boot.add_argument(
         "--timeout",
         type=float,
-        default=180.0,
-        help="Seconds to wait for Home Screen readiness (default: 180).",
+        default=360.0,
+        help=(
+            "Seconds per phase for startup (minimum 60, plus --wait-slot) and then "
+            "Home Screen readiness (default: %(default)g)."
+        ),
     )
     native_boot.add_argument(
         "--gpu",
