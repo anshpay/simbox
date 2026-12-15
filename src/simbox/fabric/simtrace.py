@@ -19,10 +19,11 @@ import tempfile
 import tomllib
 import zlib
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, date, datetime, time
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from simbox import get_version
 from simbox._png import parse_and_validate_png_bytes
@@ -52,6 +53,11 @@ SIMTRACE_SCHEMA_VERSION = 1
 MAX_SIMTRACE_WIRE_BYTES = 64 * 1024 * 1024  # 64 MiB
 MAX_SIMTRACE_UNCOMPRESSED_BYTES = 128 * 1024 * 1024  # 128 MiB
 MAX_SIMTRACE_MEMBERS = 512
+MAX_SIMTRACE_CRASH_LOGS = 32
+MAX_SIMTRACE_CRASH_LOG_BYTES = 256 * 1024
+MAX_SIMTRACE_NETWORK_ENTRIES = 256
+_NETWORK_MEMBER = "network/summary.json"
+_DIAGNOSTIC_MANIFEST = "manifest.json"
 MAX_SIMTRACE_JSON_BYTES = 4 * 1024 * 1024  # 4 MiB
 
 REDACTED_PLACEHOLDER = "[REDACTED]"
@@ -1451,6 +1457,213 @@ class SimtraceReplayMetadata:
         )
 
 
+# Free-form diagnostics can embed whole headers, URLs or identifiers inside
+# messages. Drop the entire affected line, including secondary cookie values.
+_DIAGNOSTIC_SECRET = re.compile(
+    r"authorization|cookie|bearer|token|secret|passw|api[ _-]?key|apple[ _-]?id|"
+    r"private[ _-]?key|@|://|[?&][^\s=?&]+=|(?:request|response)[ _-]?body|"
+    r"\b(?:sk-|ghp_|eyJ)[A-Za-z0-9_-]+",
+    re.IGNORECASE,
+)
+
+
+# Network libraries sometimes put a response body directly in an exception
+# message. Only retain known transport/status descriptions after redaction.
+_NETWORK_ERROR = re.compile(
+    r"timeout|(?:request |connection |read |connect )?timed out|"
+    r"connection (?:reset(?: by peer)?|refused|closed|lost|failed)|"
+    r"(?:dns|tls|ssl|certificate|network) (?:error|failure|failed)|"
+    r"network unreachable|offline|cancell?ed|http [1-5][0-9]{2}|"
+    r"ETIMEDOUT|ECONNRESET|ECONNREFUSED|ENOTFOUND",
+    re.IGNORECASE | re.ASCII,
+)
+
+
+def _diagnostic_text(text: str) -> str:
+    clean = redact_sensitive_text(text)
+    return "".join(
+        REDACTED_PLACEHOLDER + line[len(line.rstrip("\r\n")) :]
+        if _DIAGNOSTIC_SECRET.search(line)
+        else line
+        for line in clean.splitlines(keepends=True)
+    )
+
+
+@dataclass(frozen=True)
+class SimtraceCrashLog:
+    """A redacted UTF-8 crash report. Byte counts refer to the original input."""
+
+    run_id: str
+    name: str
+    content: str
+    truncated: bool = False
+    original_bytes: int | None = None
+
+    def __post_init__(self) -> None:
+        validate_fabric_slug(self.run_id, "SimtraceCrashLog.run_id")
+        validate_fabric_slug(self.name, "SimtraceCrashLog.name")
+        _validate_bool(self.truncated, "SimtraceCrashLog.truncated")
+        if self.original_bytes is not None:
+            _validate_byte_count(self.original_bytes, "original_bytes")
+        if not isinstance(self.content, str) or has_surrogates(self.content):
+            raise FabricError("Crash content must be UTF-8 text")
+        limit = MAX_SIMTRACE_CRASH_LOG_BYTES
+        # Count without allocating a second copy of a potentially huge report.
+        size = sum(
+            len(self.content[i : i + limit].encode()) for i in range(0, len(self.content), limit)
+        )
+        prefix = self.content[:limit]
+        _validate_str(prefix, "crash content", allow_empty=True, allow_newlines=True, max_len=limit)
+        clean = _diagnostic_text(prefix).encode()
+        if size > limit or len(clean) > limit:
+            object.__setattr__(self, "truncated", True)
+            if self.original_bytes is None:
+                object.__setattr__(self, "original_bytes", size)
+        object.__setattr__(self, "content", clean[:limit].decode("utf-8", errors="ignore"))
+
+    @property
+    def member(self) -> str:
+        return f"crashes/{self.run_id}/{self.name}.log"
+
+
+def _validate_byte_count(value: int, label: str) -> None:
+    validate_int_range(value, label=label, minimum=0, maximum=2**63 - 1, error_cls=FabricError)
+
+
+def _http_origin(url: str) -> str:
+    """Discard the entire path because even an ordinary-looking segment can be a token."""
+    _validate_str(url, "network URL", max_len=_MAX_SUMMARY_LEN)
+    try:
+        parts = urlsplit(url)
+        host, port = parts.hostname, parts.port
+    except ValueError:
+        raise FabricError("Invalid network URL") from None
+    if parts.scheme not in ("http", "https") or not host or len(host) > 253:
+        raise FabricError("Expected an HTTP(S) origin")
+    if ":" in host:
+        if "%" in host:
+            raise FabricError("Scoped network addresses are not supported")
+        host = f"[{host}]"
+    elif not re.fullmatch(r"[a-z0-9.-]+", host):
+        raise FabricError("Invalid network hostname")
+    return f"{parts.scheme}://{host}" + (f":{port}" if port is not None else "")
+
+
+@dataclass(frozen=True)
+class SimtraceNetworkEntry:
+    """Origin and transfer metrics only. Headers and payloads are never captured."""
+
+    run_id: str
+    method: str
+    url: str
+    status_code: int | None = None
+    duration_ms: float = 0.0
+    request_bytes: int = 0
+    response_bytes: int = 0
+    error: str | None = None
+
+    def __post_init__(self) -> None:
+        validate_fabric_slug(self.run_id, "SimtraceNetworkEntry.run_id")
+        if not isinstance(self.method, str) or not re.fullmatch(
+            r"[A-Z][A-Z0-9_-]{0,31}", self.method
+        ):
+            raise FabricError("Invalid uppercase HTTP method")
+        object.__setattr__(self, "url", _http_origin(self.url))
+        if self.status_code is not None:
+            validate_int_range(
+                self.status_code,
+                label="status_code",
+                minimum=100,
+                maximum=599,
+                error_cls=FabricError,
+            )
+        duration = validate_finite_float(
+            self.duration_ms, label="duration_ms", minimum=0, error_cls=FabricError
+        )
+        object.__setattr__(self, "duration_ms", duration)
+        _validate_byte_count(self.request_bytes, "request_bytes")
+        _validate_byte_count(self.response_bytes, "response_bytes")
+        if self.error is not None:
+            _validate_str(self.error, "network error", allow_newlines=True, max_len=2048)
+            clean = redact_sensitive_text(self.error)
+            if not _NETWORK_ERROR.fullmatch(clean):
+                clean = REDACTED_PLACEHOLDER
+            object.__setattr__(self, "error", clean)
+
+
+def _diagnostic_json(data: object) -> bytes:
+    payload = json.dumps(data, sort_keys=True, allow_nan=False, ensure_ascii=False).encode()
+    if len(payload) > MAX_SIMTRACE_JSON_BYTES:
+        raise FabricError("Diagnostic JSON exceeds MAX_SIMTRACE_JSON_BYTES")
+    return payload
+
+
+def _diagnostic_members(
+    logs: Sequence[SimtraceCrashLog],
+    entries: Sequence[SimtraceNetworkEntry],
+    *,
+    source_hashes: Mapping[str, str] | None = None,
+) -> dict[str, bytes]:
+    """Keep trace.json v1 unchanged. It hashes the diagnostic manifest and each payload."""
+
+    def digest(path: str) -> str:
+        if source_hashes is not None:
+            return source_hashes[path]
+        return hashlib.sha256(members[path]).hexdigest()
+
+    members: dict[str, bytes] = {}
+    manifest: dict[str, Any] = {}
+    reports = []
+    for log in logs:
+        payload = log.content.encode()
+        members[log.member] = payload
+        reports.append(
+            dict(
+                run_id=log.run_id,
+                name=log.name,
+                truncated=log.truncated,
+                original_bytes=log.original_bytes,
+                sha256=digest(log.member),
+            )
+        )
+    if reports:
+        manifest["crash_logs"] = reports
+    if entries:
+        payload = _diagnostic_json([asdict(entry) for entry in entries])
+        members[_NETWORK_MEMBER] = payload
+        manifest["network"] = {"count": len(entries), "sha256": digest(_NETWORK_MEMBER)}
+    if manifest:
+        members[_DIAGNOSTIC_MANIFEST] = _diagnostic_json(manifest)
+    return members
+
+
+def _validate_diagnostics(
+    logs: Sequence[SimtraceCrashLog], entries: Sequence[SimtraceNetworkEntry], run_ids: set[str]
+) -> None:
+    if (
+        not isinstance(logs, Sequence)
+        or isinstance(logs, (str, bytes))
+        or len(logs) > MAX_SIMTRACE_CRASH_LOGS
+    ):
+        raise FabricError("Expected at most MAX_SIMTRACE_CRASH_LOGS crash logs")
+    if (
+        not isinstance(entries, Sequence)
+        or isinstance(entries, (str, bytes))
+        or len(entries) > MAX_SIMTRACE_NETWORK_ENTRIES
+    ):
+        raise FabricError("Expected at most MAX_SIMTRACE_NETWORK_ENTRIES network entries")
+    seen = set()
+    for log in logs:
+        if type(log) is not SimtraceCrashLog or log.run_id not in run_ids:
+            raise FabricError("Invalid crash log or unknown run_id")
+        if log.member in seen:
+            raise FabricError("Duplicate crash log member")
+        seen.add(log.member)
+    for entry in entries:
+        if type(entry) is not SimtraceNetworkEntry or entry.run_id not in run_ids:
+            raise FabricError("Invalid network entry or unknown run_id")
+
+
 @dataclass(frozen=True)
 class SimtraceBundle:
     """Top-level manifest stored as ``trace.json`` inside a tamper-evident ``.simtrace`` bundle."""
@@ -1468,6 +1681,8 @@ class SimtraceBundle:
     runs: tuple[SimtraceRun, ...]
     diffs: tuple[SimtraceDiff, ...]
     member_hashes: dict[str, str]
+    crash_logs: tuple[SimtraceCrashLog, ...] = ()
+    network_entries: tuple[SimtraceNetworkEntry, ...] = ()
 
     def __post_init__(self) -> None:
         version = validate_int_range(
@@ -1571,6 +1786,10 @@ class SimtraceBundle:
                         f"member_hashes[{run.screenshot_member!r}]"
                     )
 
+        if not isinstance(self.crash_logs, tuple) or not isinstance(self.network_entries, tuple):
+            raise FabricError("Bundle diagnostics must be tuples")
+        _validate_diagnostics(self.crash_logs, self.network_entries, run_ids)
+
         pair_ids: set[str] = set()
         for idx, diff in enumerate(self.diffs):
             if not isinstance(diff, SimtraceDiff):
@@ -1597,6 +1816,7 @@ class SimtraceBundle:
                 )
 
     def to_dict(self) -> dict[str, Any]:
+        """Serialize trace.json only. Diagnostic payloads live in hashed archive members."""
         return {
             "schema_version": self.schema_version,
             "trace_id": self.trace_id,
@@ -1729,6 +1949,8 @@ def create_simtrace(
     diff_pngs: Mapping[str, bytes] | None = None,
     trace_id: str | None = None,
     created_at: str | None = None,
+    crash_logs: Sequence[SimtraceCrashLog] = (),
+    network_entries: Sequence[SimtraceNetworkEntry] = (),
 ) -> SimtraceBundle:
     """Redact, hash, and atomically write a deterministic tamper-evident ``.simtrace`` bundle."""
     dest = _validate_local_path(dest_path, "dest_path")
@@ -1808,7 +2030,8 @@ def create_simtrace(
         if key not in pair_id_set:
             raise FabricError(f"diff_pngs contains unknown pair_id {key!r}")
 
-    embedded: dict[str, bytes] = {}
+    _validate_diagnostics(crash_logs, network_entries, run_id_set)
+    embedded = _diagnostic_members(crash_logs, network_entries)
     spec_member: str | None = None
     spec_sha256: str | None = None
     if spec_toml_text is not None:
@@ -1939,6 +2162,8 @@ def create_simtrace(
         runs=tuple(final_runs),
         diffs=tuple(final_diffs),
         member_hashes=member_hashes,
+        crash_logs=tuple(crash_logs),
+        network_entries=tuple(network_entries),
     )
 
     trace_json_bytes = (
@@ -2083,6 +2308,61 @@ def _open_staged_member_file(stage_dir: Path, rel_path: str) -> int:
     return os.open(target, flags, 0o644)
 
 
+def _read_diagnostics(
+    bundle: SimtraceBundle, members: dict[str, bytes], *, extracting: bool
+) -> SimtraceBundle:
+    if not members:
+        return bundle
+    if _DIAGNOSTIC_MANIFEST not in members:
+        raise FabricError("Missing diagnostic manifest")
+    logs: list[SimtraceCrashLog] = []
+    entries: list[SimtraceNetworkEntry] = []
+    try:
+        manifest = _require_mapping(
+            strict_json_loads(members[_DIAGNOSTIC_MANIFEST].decode()), "diagnostic manifest"
+        )
+        reports = _require_sequence_items(manifest.get("crash_logs", ()), "crash_logs")
+        if len(reports) > MAX_SIMTRACE_CRASH_LOGS:
+            raise FabricError("Too many crash logs")
+        for report in reports:
+            item = _require_mapping(report, "crash log")
+            run_id = validate_fabric_slug(item.get("run_id"), "crash run_id")
+            name = validate_fabric_slug(item.get("name"), "crash name")
+            path = f"crashes/{run_id}/{name}.log"
+            if path not in members:
+                raise FabricError("Missing crash log")
+            logs.append(
+                SimtraceCrashLog(
+                    run_id,
+                    name,
+                    members[path].decode(),
+                    item.get("truncated", False),
+                    item.get("original_bytes"),
+                )
+            )
+        if _NETWORK_MEMBER in members:
+            rows = strict_json_loads(members[_NETWORK_MEMBER].decode())
+            if not isinstance(rows, list) or not 1 <= len(rows) <= MAX_SIMTRACE_NETWORK_ENTRIES:
+                raise FabricError("Invalid network entry count")
+            for row in rows:
+                fields = _require_mapping(row, "network entry")
+                entries.append(SimtraceNetworkEntry(**fields))
+    except (ValueError, TypeError, RecursionError):
+        raise FabricError("Invalid simtrace diagnostic payload") from None
+
+    result = replace(bundle, crash_logs=tuple(logs), network_entries=tuple(entries))
+    # Compare metadata against verified source bytes, even when the reader
+    # had to scrub sensitive data left behind by a different producer.
+    expected = _diagnostic_members(logs, entries, source_hashes=bundle.member_hashes)
+    if members.keys() != expected.keys():
+        raise FabricError("Unexpected diagnostic members")
+    if members[_DIAGNOSTIC_MANIFEST] != expected[_DIAGNOSTIC_MANIFEST]:
+        raise FabricError("Diagnostic manifest mismatch")
+    if extracting and members != expected:
+        raise FabricError("Refusing to extract noncanonical or unredacted diagnostics")
+    return result
+
+
 def _stream_verify_simtrace(
     bundle_path: Path,
     *,
@@ -2114,6 +2394,8 @@ def _stream_verify_simtrace(
         raise FabricError(f"Failed to open simtrace archive {bundle_path}: {exc}") from exc
 
     trace_json_bytes: bytes | None = None
+    diagnostics: dict[str, bytes] = {}
+    crash_count = 0
     actual_hashes: dict[str, str] = {}
     validated_pngs: set[str] = set()
     seen_paths: set[str] = set()
@@ -2181,6 +2463,17 @@ def _stream_verify_simtrace(
                         seen_paths.add(norm_path)
 
                         is_trace_json = norm_path == "trace.json"
+                        is_crash = norm_path.startswith("crashes/")
+                        is_diagnostic_json = norm_path in (_DIAGNOSTIC_MANIFEST, _NETWORK_MEMBER)
+                        if is_crash:
+                            crash_count += 1
+                            if (
+                                crash_count > MAX_SIMTRACE_CRASH_LOGS
+                                or member.size > MAX_SIMTRACE_CRASH_LOG_BYTES
+                            ):
+                                raise FabricError("Crash logs exceed count or byte limit")
+                        if is_diagnostic_json and member.size > json_limit:
+                            raise FabricError("Diagnostic JSON exceeds MAX_SIMTRACE_JSON_BYTES")
                         is_png = norm_path.lower().endswith(".png")
                         if is_trace_json and member.size > json_limit:
                             raise FabricError(
@@ -2206,7 +2499,9 @@ def _stream_verify_simtrace(
 
                         hasher = hashlib.sha256()
                         mem_buf: bytearray | None = (
-                            bytearray() if (is_trace_json or is_png) else None
+                            bytearray()
+                            if (is_trace_json or is_png or is_crash or is_diagnostic_json)
+                            else None
                         )
                         out_fd = -1
                         member_read = 0
@@ -2229,11 +2524,6 @@ def _stream_verify_simtrace(
                                             "Simtrace archive uncompressed size exceeds "
                                             "MAX_SIMTRACE_UNCOMPRESSED_BYTES "
                                             f"({uncompressed_limit})"
-                                        )
-                                    if is_trace_json and member_read > json_limit:
-                                        raise FabricError(
-                                            f"Simtrace trace.json exceeds "
-                                            f"MAX_SIMTRACE_JSON_BYTES ({json_limit})"
                                         )
                                     hasher.update(chunk)
                                     if mem_buf is not None:
@@ -2264,6 +2554,8 @@ def _stream_verify_simtrace(
                             trace_json_bytes = bytes(mem_buf) if mem_buf is not None else b""
                         else:
                             actual_hashes[norm_path] = hasher.hexdigest()
+                            if (is_crash or is_diagnostic_json) and mem_buf is not None:
+                                diagnostics[norm_path] = bytes(mem_buf)
                             if is_png:
                                 png_data = bytes(mem_buf) if mem_buf is not None else b""
                                 _validate_png_payload(png_data, f"simtrace member {norm_path!r}")
@@ -2287,7 +2579,7 @@ def _stream_verify_simtrace(
     try:
         decoded_json = trace_json_bytes.decode("utf-8")
         parsed_obj = strict_json_loads(decoded_json)
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
         raise FabricError(f"Invalid trace.json in simtrace archive: {exc}") from exc
 
     bundle = SimtraceBundle.from_dict(_require_mapping(parsed_obj, "trace.json"))
@@ -2326,13 +2618,30 @@ def _stream_verify_simtrace(
                 "was not a valid PNG"
             )
 
-    return bundle
+    return _read_diagnostics(bundle, diagnostics, extracting=stage_dir is not None)
 
 
 def load_simtrace(bundle_path: Path | str) -> SimtraceBundle:
     """Stream-validate a ``.simtrace`` bundle (hashes + PNGs) and return its manifest."""
     clean_bundle = _validate_local_path(bundle_path, "bundle_path")
     return _stream_verify_simtrace(clean_bundle, stage_dir=None)
+
+
+write_simtrace = create_simtrace
+read_simtrace = verify_simtrace = load_simtrace
+
+
+def inspect_simtrace(bundle_path: Path | str) -> dict[str, int]:
+    """Count verified diagnostics. HTTP errors and transport errors count once each."""
+    bundle = load_simtrace(bundle_path)
+    return {
+        "crash_log_count": len(bundle.crash_logs),
+        "network_entry_count": len(bundle.network_entries),
+        "failed_network_count": sum(
+            entry.error is not None or (entry.status_code or 0) >= 400
+            for entry in bundle.network_entries
+        ),
+    }
 
 
 def _reject_symlinks_along_path(abs_path: Path) -> None:
@@ -2523,19 +2832,28 @@ def extract_simtrace(
 
 
 __all__ = [
+    "MAX_SIMTRACE_CRASH_LOGS",
+    "MAX_SIMTRACE_CRASH_LOG_BYTES",
     "MAX_SIMTRACE_JSON_BYTES",
     "MAX_SIMTRACE_MEMBERS",
+    "MAX_SIMTRACE_NETWORK_ENTRIES",
     "MAX_SIMTRACE_UNCOMPRESSED_BYTES",
     "MAX_SIMTRACE_WIRE_BYTES",
     "REDACTED_PLACEHOLDER",
     "SIMTRACE_SCHEMA_VERSION",
     "SimtraceBundle",
+    "SimtraceCrashLog",
     "SimtraceDiff",
+    "SimtraceNetworkEntry",
     "SimtraceReplayMetadata",
     "SimtraceRun",
     "create_simtrace",
     "extract_simtrace",
+    "inspect_simtrace",
     "load_simtrace",
+    "read_simtrace",
     "redact_sensitive_data",
     "redact_sensitive_text",
+    "verify_simtrace",
+    "write_simtrace",
 ]

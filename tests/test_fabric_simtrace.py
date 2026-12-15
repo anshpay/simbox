@@ -21,7 +21,9 @@ from simbox.fabric.simtrace import (
     REDACTED_PLACEHOLDER,
     SIMTRACE_SCHEMA_VERSION,
     SimtraceBundle,
+    SimtraceCrashLog,
     SimtraceDiff,
+    SimtraceNetworkEntry,
     SimtraceReplayMetadata,
     SimtraceRun,
     create_simtrace,
@@ -1358,3 +1360,247 @@ class TestReplayMetadataSecurityBoundary:
                 spec_toml_text='[broken\nsecret = "never_write"\n',
             )
         assert not bad_bundle.exists()
+
+
+class TestSimtraceDiagnostics:
+    def _create(
+        self,
+        path: Path,
+        logs: tuple[SimtraceCrashLog, ...] = (),
+        entries: tuple[SimtraceNetworkEntry, ...] = (),
+    ) -> SimtraceBundle:
+        return create_simtrace(
+            path,
+            classification=DivergenceKind.PASS,
+            summary="demo",
+            runs=_sample_runs(),
+            crash_logs=logs,
+            network_entries=entries,
+            trace_id="demo",
+            created_at="2026-05-01T00:00:00Z",
+        )
+
+    def test_legacy_layout(self, tmp_path: Path) -> None:
+        path = tmp_path / "legacy.simtrace"
+        self._create(path)
+        [(info, payload)] = _read_raw_tar_gz_members(path)
+        assert info.name == "trace.json"
+        manifest = json.loads(payload)
+        assert manifest["schema_version"] == 1
+        assert manifest["member_hashes"] == {}
+        assert {"crash_logs", "network_entries"}.isdisjoint(manifest)
+        bundle = simtrace.verify_simtrace(path)
+        assert bundle.crash_logs == bundle.network_entries == ()
+        assert simtrace.inspect_simtrace(path) == {
+            "crash_log_count": 0,
+            "network_entry_count": 0,
+            "failed_network_count": 0,
+        }
+
+    def test_round_trip_and_raw_tar(self, tmp_path: Path) -> None:
+        linux, mac = _sample_runs()
+        path = tmp_path / "extended.simtrace"
+        raw = (
+            "SIGABRT\nAuthorization: Bearer privateBearer\nX-API-Key: apiValue\n"
+            "Cookie: sid=cookieOne; csrf=cookieTwo\r\nApple ID: user42@example.com\n"
+            "accessToken=privateToken\n"
+            "-----BEGIN PRIVATE KEY-----\npemData\n-----END PRIVATE KEY-----\n" + "€" * 100000
+        )
+        logs = (
+            SimtraceCrashLog(mac.run_id, "Demo.ips", raw),
+            SimtraceCrashLog(linux.run_id, "tombstone", "signal 11"),
+        )
+        entries = (
+            SimtraceNetworkEntry(
+                mac.run_id,
+                "POST",
+                "https://alice:secret@api.example.com/v1/pathKey?token=xyz&foo=bar#frag",
+                503,
+                12.5,
+                40,
+                72,
+                error="Authorization: Bearer errorKey",
+            ),
+            SimtraceNetworkEntry(linux.run_id, "GET", "https://example.org:8443", 200),
+            SimtraceNetworkEntry(linux.run_id, "HEAD", "http://[::1]/", error="timeout"),
+            SimtraceNetworkEntry(mac.run_id, "GET", "https://example.org/", 404),
+        )
+        created = self._create(path, logs, entries)
+        second = tmp_path / "second.simtrace"
+        self._create(second, logs, entries)
+        assert path.read_bytes() == second.read_bytes()
+        unpacked = gzip.decompress(path.read_bytes())
+        for secret in (
+            "privateBearer",
+            "apiValue",
+            "cookieOne",
+            "cookieTwo",
+            "user42",
+            "privateToken",
+            "pemData",
+            "alice",
+            "secret",
+            "pathKey",
+            "token=xyz",
+            "foo=bar",
+            "frag",
+            "errorKey",
+            "Authorization",
+            "Cookie",
+        ):
+            assert secret.encode() not in unpacked
+        loaded = simtrace.read_simtrace(path)
+        assert loaded == created
+        report, small = loaded.crash_logs
+        assert report.truncated and report.original_bytes == len(raw.encode())
+        assert report.content.startswith("SIGABRT\n[REDACTED]")
+        assert (
+            simtrace.MAX_SIMTRACE_CRASH_LOG_BYTES - 2
+            <= len(report.content.encode())
+            <= simtrace.MAX_SIMTRACE_CRASH_LOG_BYTES
+        )
+        assert small.content == "signal 11" and not small.truncated
+        assert loaded.network_entries[0].url == "https://api.example.com"
+        assert loaded.network_entries[0].error == REDACTED_PLACEHOLDER
+        assert loaded.network_entries[2].error == "timeout"
+        assert simtrace.inspect_simtrace(path) == {
+            "crash_log_count": 2,
+            "network_entry_count": 4,
+            "failed_network_count": 3,
+        }
+        extracted, dest = extract_simtrace(path, tmp_path / "out")
+        assert extracted == created
+        assert (dest / "crashes/mac-native-1/Demo.ips.log").read_text() == report.content.replace(
+            "\r\n", "\n"
+        )
+        metadata = json.loads((dest / "manifest.json").read_bytes())
+        assert metadata["network"]["sha256"] == loaded.member_hashes["network/summary.json"]
+        assert metadata["crash_logs"][0]["sha256"] == loaded.member_hashes[report.member]
+        assert set(json.loads((dest / "network/summary.json").read_bytes())[0]) == {
+            "run_id",
+            "method",
+            "url",
+            "status_code",
+            "duration_ms",
+            "request_bytes",
+            "response_bytes",
+            "error",
+        }
+
+    @pytest.mark.parametrize(
+        "name", ["../oops", "a/b", "a\\b", "bad\n", "\ud800", ".", "-flag", "a" * 129]
+    )
+    def test_unsafe_name(self, name: str) -> None:
+        with pytest.raises(FabricError):
+            SimtraceCrashLog("run", name, "text")
+
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ("duration_ms", math.inf),
+            ("duration_ms", math.nan),
+            ("duration_ms", -1),
+            ("duration_ms", 10**400),
+            ("request_bytes", -1),
+            ("response_bytes", -1),
+            ("request_bytes", True),
+            ("status_code", 99),
+            ("status_code", 600),
+            ("method", "get"),
+            ("method", "GÉT"),
+            ("method", "GET\n"),
+            ("url", "file:///tmp/log"),
+            ("url", "https://[bad"),
+            ("url", "https://example.com:bad"),
+        ],
+    )
+    def test_invalid_network(self, field: str, value: object) -> None:
+        entry = SimtraceNetworkEntry("run", "GET", "https://example.com")
+        with pytest.raises(FabricError):
+            dataclasses.replace(entry, **{field: value})
+
+    @pytest.mark.parametrize(
+        "error", ["unlabelled response content", '{"payload":"value"}', "timeout\nprivate"]
+    )
+    def test_network_error_cannot_carry_response_body(self, error: str) -> None:
+        entry = SimtraceNetworkEntry("run", "POST", "https://example.org", error=error)
+        assert entry.error == REDACTED_PLACEHOLDER
+
+    def test_limits_and_run_binding(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        path = tmp_path / "limits.simtrace"
+        log = SimtraceCrashLog("mac-native-1", "app.crash", "a" * 5000)
+        entry = SimtraceNetworkEntry("mac-native-1", "GET", "https://example.com")
+        with pytest.raises(FabricError, match="MAX_SIMTRACE_CRASH_LOGS"):
+            self._create(path, (log,) * 33)
+        with pytest.raises(FabricError, match="MAX_SIMTRACE_NETWORK_ENTRIES"):
+            self._create(path, entries=(entry,) * 257)
+        with pytest.raises(FabricError, match="Duplicate"):
+            self._create(path, (log, log))
+        with pytest.raises(FabricError, match="unknown run_id"):
+            self._create(path, (dataclasses.replace(log, run_id="other"),))
+        with pytest.raises(FabricError, match="unknown run_id"):
+            self._create(path, entries=(dataclasses.replace(entry, run_id="other"),))
+        assert not path.exists()
+        self._create(path, (log,))
+        with monkeypatch.context() as patch:
+            patch.setattr(simtrace, "MAX_SIMTRACE_CRASH_LOG_BYTES", 4999)
+            with pytest.raises(FabricError, match="byte limit"):
+                load_simtrace(path)
+        monkeypatch.setattr(simtrace, "MAX_SIMTRACE_UNCOMPRESSED_BYTES", 5000)
+        with pytest.raises(FabricError, match="MAX_SIMTRACE_UNCOMPRESSED_BYTES"):
+            self._create(path, (log,), (entry,))
+        with pytest.raises(FabricError, match="MAX_SIMTRACE_UNCOMPRESSED_BYTES"):
+            load_simtrace(path)
+
+    @pytest.mark.parametrize(
+        "member", ["crashes/mac-native-1/Demo.ips.log", "network/summary.json", "manifest.json"]
+    )
+    def test_hash_verification(self, tmp_path: Path, member: str) -> None:
+        path = tmp_path / "bad.simtrace"
+        self._create(
+            path,
+            (SimtraceCrashLog("mac-native-1", "Demo.ips", "crash"),),
+            (SimtraceNetworkEntry("mac-native-1", "GET", "https://example.com"),),
+        )
+        rows = _read_raw_tar_gz_members(path)
+        _write_raw_tar_gz(
+            path, [(info, b"!" + data[1:] if info.name == member else data) for info, data in rows]
+        )
+        with pytest.raises(FabricError, match="SHA-256 mismatch"):
+            simtrace.verify_simtrace(path)
+
+    @pytest.mark.parametrize("extra", [False, True])
+    def test_rehashed_network_payload(self, tmp_path: Path, extra: bool) -> None:
+        path = tmp_path / "foreign.simtrace"
+        self._create(
+            path, entries=(SimtraceNetworkEntry("mac-native-1", "GET", "https://example.com"),)
+        )
+        data = {info.name: payload for info, payload in _read_raw_tar_gz_members(path)}
+        rows = json.loads(data["network/summary.json"])
+        rows[0].update(url="https://me:pw@example.com/path?key=unsafe", error="Cookie: sid=opaque")
+        if extra:
+            rows[0]["body"] = "unexpected"
+        data["network/summary.json"] = json.dumps(rows).encode()
+        metadata = json.loads(data["manifest.json"])
+        metadata["network"]["sha256"] = hashlib.sha256(data["network/summary.json"]).hexdigest()
+        data["manifest.json"] = json.dumps(metadata, sort_keys=True).encode()
+        trace = json.loads(data["trace.json"])
+        for name in trace["member_hashes"]:
+            trace["member_hashes"][name] = hashlib.sha256(data[name]).hexdigest()
+        data["trace.json"] = json.dumps(trace).encode()
+        members = []
+        for name, payload in data.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(payload)
+            members.append((info, payload))
+        _write_raw_tar_gz(path, members)
+        if extra:
+            with pytest.raises(FabricError, match="diagnostic payload"):
+                load_simtrace(path)
+        else:
+            (entry,) = load_simtrace(path).network_entries
+            assert entry.url == "https://example.com"
+            assert entry.error == REDACTED_PLACEHOLDER
+            with pytest.raises(FabricError, match="unredacted"):
+                extract_simtrace(path, tmp_path / "out")
+            assert not (tmp_path / "out").exists()
