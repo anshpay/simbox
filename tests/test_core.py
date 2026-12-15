@@ -11,6 +11,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -788,6 +789,59 @@ class TestCoreNetAndArchive:
                     stream, max_bytes=2, deadline=time.monotonic() + 0.2, url="console", sock=client
                 )
             assert client.gettimeout() == 12.0
+
+    def test_nonblocking_socket_waits_for_delayed_undeclared_length_body(self) -> None:
+        server, client = socket.socketpair()
+        headers_sent = threading.Event()
+
+        def peer() -> None:
+            server.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+            headers_sent.set()
+            time.sleep(0.05)
+            server.sendall(b"delayed-body")
+            server.shutdown(socket.SHUT_WR)
+
+        writer = threading.Thread(target=peer, daemon=True)
+        writer.start()
+        try:
+            with server, client, http.client.HTTPResponse(client) as resp:
+                assert headers_sent.wait(timeout=1.0)
+                client.settimeout(2.0)
+                resp.begin()
+                client.settimeout(0.0)
+                body = read_bounded_stream(
+                    resp, max_bytes=1024, deadline=time.monotonic() + 1.0, url="console"
+                )
+                assert body == b"delayed-body"
+                assert client.gettimeout() == 0.0
+        finally:
+            writer.join(timeout=2.0)
+
+    def test_nonblocking_socket_stalled_undeclared_length_body_times_out(self) -> None:
+        server, client = socket.socketpair()
+        with server, client, http.client.HTTPResponse(client) as resp:
+            server.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+            client.settimeout(2.0)
+            resp.begin()
+            client.settimeout(0.0)
+            with pytest.raises(EngineInstallError, match="deadline"):
+                read_bounded_stream(
+                    resp, max_bytes=1024, deadline=time.monotonic() + 0.15, url="console"
+                )
+            assert client.gettimeout() == 0.0
+
+    def test_nonblocking_stream_returning_none_raises_instead_of_truncating(self) -> None:
+        class _NoneStream:
+            def __init__(self) -> None:
+                self.headers: dict[str, str] = {}
+
+            def read1(self, _n: int) -> bytes | None:
+                return None
+
+        with pytest.raises(EngineInstallError, match="nonblocking stream"):
+            read_bounded_stream(
+                _NoneStream(), max_bytes=1024, deadline=time.monotonic() + 1.0, url="console"
+            )
 
 
 class TestCoreSubprocAndHost:

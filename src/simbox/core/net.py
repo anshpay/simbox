@@ -282,8 +282,10 @@ def read_bounded_stream(
             if remaining_time <= 0.0:
                 raise EngineInstallError(f"Download from {url} exceeded wall-clock deadline")
             if active_sock is not None:
-                # None allows blocking until the deadline. Zero stays nonblocking.
-                if orig_timeout is not None:
+                # None or nonblocking (0.0) wait up to the remaining deadline so a
+                # nonblocking read1() returning None/b"" on EAGAIN never silently truncates
+                # an undeclared-length body; finally: always restores orig_timeout.
+                if orig_timeout is not None and orig_timeout > 0.0:
                     remaining_time = min(orig_timeout, remaining_time)
                 with contextlib.suppress(OSError):
                     active_sock.settimeout(remaining_time)
@@ -293,6 +295,10 @@ def read_bounded_stream(
                 raise EngineInstallError(
                     f"Download from {url} exceeded wall-clock deadline"
                 ) from exc
+            if chunk is None:
+                raise EngineInstallError(
+                    f"Download from {url} failed: nonblocking stream returned no data before EOF"
+                )
             if not chunk:
                 break
             total_bytes += len(chunk)
