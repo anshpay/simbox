@@ -500,7 +500,14 @@ class DriverRegistry:
     def _fallback_node_id(driver: SimboxDriver, backend: BackendKind) -> str:
         try:
             raw_node_id = getattr(driver, "node_id", None)
-        except (SimboxError, OSError, ValueError, RuntimeError, AttributeError):
+        except (
+            SimboxError,
+            OSError,
+            subprocess.TimeoutExpired,
+            ValueError,
+            RuntimeError,
+            AttributeError,
+        ):
             raw_node_id = None
         if isinstance(raw_node_id, str) and raw_node_id:
             try:

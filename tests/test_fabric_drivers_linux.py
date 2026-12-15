@@ -5663,3 +5663,46 @@ class TestLinuxKvmVmDriver:
         assert qmp_ok.last_resume_sent is False
         qmp_ok.last_resume_sent = True
         assert qmp_ok.last_resume_sent is True
+
+    def test_boot_device_checks_hybrid_build_before_wake_on_absent_and_existing_vm(
+        self, tmp_path: Path
+    ) -> None:
+        paths = SimboxPaths(home=tmp_path / "home")
+        mock_mgr = MagicMock()
+        driver = LinuxKvmVmDriver(paths=paths, vm_manager=mock_mgr)
+
+        # Case 1: Absent hybrid VM passes macos=27.2.1 to create_vm and refuses wake on mismatch.
+        mock_mgr.list_vms.side_effect = [
+            [],
+            [
+                {
+                    "name": "hybrid-vm",
+                    "state": "stopped",
+                    "profile": "macos27-x64-hybrid",
+                    "reims": {"macos_build": "25A999", "macos_version": "26.0"},
+                }
+            ],
+        ]
+        res_absent = driver.boot_device("hybrid-vm", preset="macos27-x64-hybrid")
+        assert res_absent.ok is False
+        assert res_absent.data["conflict_field"] == "runtime"
+        mock_mgr.create_vm.assert_called_once_with(
+            "hybrid-vm", "macos27-x64-hybrid", macos="27.2.1"
+        )
+        mock_mgr.wake_vm.assert_not_called()
+
+        # Case 2: Existing stopped hybrid VM refuses wake when engine build mismatches.
+        mock_mgr.reset_mock()
+        mock_mgr.list_vms.side_effect = None
+        mock_mgr.list_vms.return_value = [
+            {
+                "name": "hybrid-vm",
+                "state": "stopped",
+                "profile": "macos27-x64-hybrid",
+                "reims": {"macos_build": "25A999", "macos_version": "26.0"},
+            }
+        ]
+        res_existing = driver.boot_device("hybrid-vm")
+        assert res_existing.ok is False
+        assert res_existing.data["conflict_field"] == "runtime"
+        mock_mgr.wake_vm.assert_not_called()

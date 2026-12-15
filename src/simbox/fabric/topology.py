@@ -346,6 +346,7 @@ def _validate_local_driver_binding(
         if (
             selected_node.node_id != local_manifest.node_id
             or selected_node.backend is not local_manifest.backend
+            or selected_node.host_os != local_manifest.host_os
             or "local" not in selected_node.labels
             or "remote" in selected_labels_lower
             or selected_node.provenance is not local_manifest.provenance
@@ -887,7 +888,7 @@ def _select_common_node_for_pair(
                         executors,
                         node_id=node.node_id,
                         backend=node.backend,
-                        action="pair",
+                        action="boot",
                         device_name=member.name,
                         selected_node=node,
                         device=member,
@@ -1330,6 +1331,7 @@ def _validate_and_normalize_topology_state(
         migrated_ts = top_updated or utc_now_iso()
         normalized_devices: list[dict[str, Any]] = []
         seen_names: set[str] = set()
+        seen_v1_physical_identities: set[tuple[str, str, str]] = set()
         for dev_key, dev_val in raw_devices.items():
             clean_key = validate_fabric_slug(dev_key, f"{state_path}.devices key")
             if clean_key in seen_names:
@@ -1344,6 +1346,18 @@ def _validate_and_normalize_topology_state(
                 fallback_name=clean_key,
                 fallback_updated_at=migrated_ts,
             )
+            v1_physical_key = (
+                entry["node_id"],
+                entry["backend"],
+                _normalize_physical_id(entry["device_id"]),
+            )
+            if v1_physical_key in seen_v1_physical_identities:
+                raise FabricError(
+                    f"Duplicate device {entry['device_name']!r} ({entry['device_id']!r} on "
+                    f"{entry['node_id']}/{entry['backend']}) in v1 topology state {state_path}",
+                    hint="Remove the corrupted topology-state.json file and re-run 'simbox up'.",
+                )
+            seen_v1_physical_identities.add(v1_physical_key)
             normalized_devices.append(entry)
 
         source_path = payload.get("source_path")
@@ -1352,8 +1366,10 @@ def _validate_and_normalize_topology_state(
                 f"Invalid v1 topology state in {state_path}: source_path must be a string or null"
             )
         raw_status = payload.get("status", "active" if normalized_devices else "stopped")
-        if not isinstance(raw_status, str):
-            raise FabricError(f"Invalid v1 topology state in {state_path}: status must be a string")
+        if not isinstance(raw_status, str) or not raw_status.strip():
+            raise FabricError(
+                f"Invalid v1 topology state in {state_path}: status must be a non-empty string"
+            )
 
         projects: dict[str, Any] = {}
         if normalized_devices:

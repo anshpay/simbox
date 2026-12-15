@@ -530,12 +530,13 @@ class LinuxKvmVmDriver:
 
     def _hybrid_mismatch(
         self,
-        spec: DeviceSpec,
+        device_name: str,
         profile: VmProfile,
         entry: Mapping[str, Any] | None,
         *,
         created: bool,
         started: float,
+        action: str = "ensure-device",
     ) -> DriverActionResult | None:
         """Verify actual engine metadata independently of the registered profile."""
         engine = entry.get("reims") if entry is not None else None
@@ -547,9 +548,9 @@ class LinuxKvmVmDriver:
             ok=False,
             backend=self.backend,
             node_id=self._node_id,
-            action="ensure-device",
-            device=spec.name,
-            detail=f"Cannot verify macOS build {profile.macos_build} for VM {spec.name!r}."
+            action=action,
+            device=device_name,
+            detail=f"Cannot verify macOS build {profile.macos_build} for VM {device_name!r}. "
             "Inspect the engine metadata before booting.",
             duration_ms=self._duration_ms(started),
             data={
@@ -715,7 +716,7 @@ class LinuxKvmVmDriver:
                     )
                 if profile.name == "macos27-x64-hybrid":
                     mismatch = self._hybrid_mismatch(
-                        spec, profile, existing, created=False, started=started
+                        spec.name, profile, existing, created=False, started=started
                     )
                     if mismatch:
                         return mismatch
@@ -746,7 +747,7 @@ class LinuxKvmVmDriver:
                 except (SimboxError, OSError):
                     matches = []
                 mismatch = self._hybrid_mismatch(
-                    spec,
+                    spec.name,
                     profile,
                     matches[0] if len(matches) == 1 else None,
                     created=True,
@@ -1046,10 +1047,69 @@ class LinuxKvmVmDriver:
                         },
                     )
 
+            hybrid_profile: VmProfile | None = None
+            target_profile_name: str | None = clean_preset
+            if target_profile_name is None and existing is not None:
+                raw_existing_profile = existing.get("profile")
+                if isinstance(raw_existing_profile, str) and raw_existing_profile.strip():
+                    target_profile_name = _normalize_existing_vm_profile(
+                        raw_existing_profile.strip()
+                    )
+                else:
+                    try:
+                        vm_rec = get_vm_record(self.paths, clean_name)
+                    except (VmError, OSError):
+                        vm_rec = None
+                    rec_prof = getattr(vm_rec, "profile", None) if vm_rec is not None else None
+                    if isinstance(rec_prof, str) and rec_prof.strip():
+                        target_profile_name = _normalize_existing_vm_profile(rec_prof.strip())
+            if (
+                target_profile_name is not None
+                and target_profile_name.lower() == "macos27-x64-hybrid"
+            ):
+                hybrid_profile = _validate_kvm_profile_preset("macos27-x64-hybrid")
+
             if existing_prior_state == "absent" and clean_preset is not None:
-                mgr.create_vm(clean_name, clean_preset)
+                if hybrid_profile is not None:
+                    mgr.create_vm(clean_name, clean_preset, macos=hybrid_profile.macos_version)
+                else:
+                    mgr.create_vm(clean_name, clean_preset)
                 created_vm = True
                 boot_ctx["created_vm"] = True
+                if hybrid_profile is not None:
+                    try:
+                        created_matches = [
+                            row
+                            for row in mgr.list_vms()
+                            if isinstance(row, Mapping) and row.get("name") == clean_name
+                        ]
+                    except (SimboxError, OSError):
+                        created_matches = []
+                    mismatch = self._hybrid_mismatch(
+                        clean_name,
+                        hybrid_profile,
+                        created_matches[0] if len(created_matches) == 1 else None,
+                        created=True,
+                        started=started,
+                        action="boot-device",
+                    )
+                    if mismatch is not None:
+                        boot_ctx["finalized"] = True
+                        self._active_boot_ctx = None
+                        return mismatch
+            elif hybrid_profile is not None:
+                mismatch = self._hybrid_mismatch(
+                    clean_name,
+                    hybrid_profile,
+                    existing,
+                    created=False,
+                    started=started,
+                    action="boot-device",
+                )
+                if mismatch is not None:
+                    boot_ctx["finalized"] = True
+                    self._active_boot_ctx = None
+                    return mismatch
 
             reset_wake = getattr(mgr, "reset_wake_tracking", None)
             if callable(reset_wake):

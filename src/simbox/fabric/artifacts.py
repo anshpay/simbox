@@ -938,6 +938,10 @@ def _copy_regular_file_safe(
             os.fchmod(dst_fd, stat.S_IMODE(src_st.st_mode) & 0o777)
         except OSError as exc:
             raise FabricError(f"Failed setting permissions on staged file {dst}: {exc}") from exc
+        try:
+            os.fsync(dst_fd)
+        except OSError as exc:
+            raise FabricError(f"Failed syncing staged artifact file {dst}: {exc}") from exc
         return copied
     finally:
         if dst_fd >= 0:
@@ -945,6 +949,26 @@ def _copy_regular_file_safe(
                 os.close(dst_fd)
         with contextlib.suppress(OSError):
             os.close(src_fd)
+
+
+def _fsync_dir_strict(path: Path) -> None:
+    """Sync a staged directory strictly, raising :class:`FabricError` on failure."""
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = -1
+    try:
+        fd = os.open(path, flags)
+        os.fsync(fd)
+    except OSError as exc:
+        raise FabricError(f"Failed syncing staged artifact directory {path}: {exc}") from exc
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
 
 
 def _stage_artifact_payload(
@@ -1065,15 +1089,17 @@ def _stage_artifact_payload(
             else:
                 raise FabricError(f"Unsupported special file in artifact: {src_entry}")
 
-    # Restore exact directory permissions bottom-up so read-only directories (e.g., 0o500)
-    # do not block staging their children while still matching the canonical digest.
+    # Sync directory entries bottom-up before applying restrictive modes (e.g. 0o500),
+    # then restore exact directory permissions so they still match the canonical digest.
     for dir_path, dir_mode in reversed(staged_dir_modes):
+        _fsync_dir_strict(dir_path)
         try:
             os.chmod(dir_path, dir_mode)
         except OSError as exc:
             raise FabricError(
                 f"Failed setting permissions on staged directory {dir_path}: {exc}"
             ) from exc
+    _fsync_dir_strict(staged_payload)
 
 
 def _probe_path_stat(path: Path) -> tuple[os.stat_result | None, OSError | None]:
@@ -1466,14 +1492,8 @@ class ArtifactStore:
             )
         return manifest
 
-    def verify(self, artifact_id: str) -> bool:
-        """Re-hash the stored payload and compare against its stored :class:`ArtifactManifest`."""
-        aid = _validate_artifact_id(artifact_id)
-        try:
-            manifest = self.get_manifest(aid)
-        except FabricError:
-            return False
-
+    def _verify_loaded_manifest(self, aid: str, manifest: ArtifactManifest) -> bool:
+        """Verify ``manifest`` and its stored payload without re-reading the manifest file."""
         if (
             _compute_artifact_id(
                 manifest.entries,
@@ -1494,6 +1514,15 @@ class ArtifactStore:
             return False
         return verify_artifact_path(payload, manifest)
 
+    def verify(self, artifact_id: str) -> bool:
+        """Re-hash the stored payload and compare against its stored :class:`ArtifactManifest`."""
+        aid = _validate_artifact_id(artifact_id)
+        try:
+            manifest = self.get_manifest(aid)
+        except FabricError:
+            return False
+        return self._verify_loaded_manifest(aid, manifest)
+
     def put(self, source: Path | str, *, kind: str | None = None) -> ArtifactManifest:
         """Fingerprint, atomically stage, verify, and store ``source`` in the artifact cache."""
         manifest = fingerprint_artifact(source, kind=kind, clock=self._clock)
@@ -1511,13 +1540,12 @@ class ArtifactStore:
         dest_manifest_path = self._manifest_path(aid)
 
         with _store_advisory_lock(self.root):
-            if (
-                os.path.lexists(dest_manifest_path)
-                and os.path.lexists(dest_blob_dir / "payload")
-                and self.verify(aid)
-            ):
-                existing = self.get_manifest(aid)
-                if existing.kind == manifest.kind and existing.root_type == manifest.root_type:
+            if os.path.lexists(dest_manifest_path) and os.path.lexists(dest_blob_dir / "payload"):
+                existing, _ = self._verify_matching_manifest(
+                    dest_manifest_path,
+                    expected_manifest=manifest,
+                )
+                if existing is not None and self._verify_loaded_manifest(aid, existing):
                     return existing
 
             (
@@ -1923,6 +1951,7 @@ class ArtifactStore:
                 f"Staged artifact digest verification failed for {source}",
                 hint="Ensure the source artifact is not being modified concurrently.",
             )
+        _fsync_dir_strict(staged_blob_dir)
         return _dir_identity(staged_blob_dir)
 
     def _publish_or_reuse_manifest(

@@ -5150,3 +5150,158 @@ class TestAstraReviewFixes:
         )
         with pytest.raises(FabricError, match="macos27-arm64"):
             plan_topology(arm_no_runtime_spec, nodes=[no_qemu_kvm], action="up")
+
+    def test_live_binding_rejects_spoofed_host_os(self, tmp_path: Path) -> None:
+        darwin_driver = _FakeDriver(
+            BackendKind.MAC_NATIVE,
+            HardwareProvenance.APPLE_HARDWARE,
+            node_id="local-mac-native",
+            host_os="darwin",
+            host_arch="arm64",
+            supported_platforms=("ios",),
+            supported_runtimes=("iOS 27.2",),
+        )
+        reg = DriverRegistry()
+        reg.register(darwin_driver)
+        spoofed_linux_manifest = _make_manifest(
+            "local-mac-native",
+            BackendKind.MAC_NATIVE,
+            HardwareProvenance.APPLE_HARDWARE,
+            host_os="linux",
+            host_arch="arm64",
+            platforms=("ios",),
+            runtimes=("iOS 27.2",),
+            labels=("local",),
+        )
+        spec = SimboxProjectSpec(
+            project_name="host-os-mismatch",
+            devices=(DeviceSpec(name="phone", platform="ios", preset="iphone-18-pro"),),
+        )
+        with pytest.raises(FabricError, match="collides with local driver identity"):
+            apply_topology(
+                spec,
+                paths=_make_paths(tmp_path / "host-os"),
+                registry=reg,
+                nodes=(spoofed_linux_manifest,),
+                dry_run=False,
+                record_provenance=False,
+            )
+        assert [c for c in darwin_driver.calls if c[0] in ("ensure_device", "boot_device")] == []
+
+    def test_pair_selection_skips_local_node_lacking_boot_runtime_for_fallback(
+        self, tmp_path: Path
+    ) -> None:
+        # Primary local driver lacks required runtime iOS 27.2 (though supplied manifest spoofs it);
+        # secondary degraded local driver actually supports both runtimes and pairing.
+        bad_primary = _FakeDriver(
+            BackendKind.MAC_NATIVE,
+            HardwareProvenance.APPLE_HARDWARE,
+            node_id="local-mac-native",
+            host_os="darwin",
+            host_arch="arm64",
+            supported_platforms=("ios", "watchos"),
+            supported_runtimes=("iOS 26.0", "watchOS 26.0"),
+        )
+        good_fallback = _FakeDriver(
+            BackendKind.LINUX_X86SIM,
+            HardwareProvenance.LINUX_EMULATED,
+            node_id="local-linux-x86sim",
+            host_os="linux",
+            host_arch="x86_64",
+            status=NodeStatus.DEGRADED,
+            supported_platforms=("ios", "watchos"),
+            supported_runtimes=("iOS 27.2", "watchOS 27.2"),
+        )
+        reg = DriverRegistry()
+        reg.register(bad_primary)
+        reg.register(good_fallback)
+        spoofed_primary = _make_manifest(
+            "local-mac-native",
+            BackendKind.MAC_NATIVE,
+            HardwareProvenance.APPLE_HARDWARE,
+            host_os="darwin",
+            host_arch="arm64",
+            status=NodeStatus.READY,
+            platforms=("ios", "watchos"),
+            runtimes=("iOS 27.2", "watchOS 27.2"),
+            labels=("local",),
+        )
+        fallback_manifest = good_fallback.probe_capabilities()
+        spec = SimboxProjectSpec(
+            project_name="pair-fallback",
+            devices=(
+                DeviceSpec(
+                    name="phone", platform="ios", preset="iphone-18-pro", runtime="iOS 27.2"
+                ),
+                DeviceSpec(
+                    name="watch",
+                    platform="watchos",
+                    preset="apple-watch-s11",
+                    runtime="watchOS 27.2",
+                    paired_with="phone",
+                ),
+            ),
+        )
+        res = apply_topology(
+            spec,
+            paths=_make_paths(tmp_path / "pair-fb"),
+            registry=reg,
+            nodes=(spoofed_primary, fallback_manifest),
+            dry_run=False,
+            record_provenance=False,
+        )
+        assert res.ok is True
+        assert [c for c in bad_primary.calls if c[0] in ("ensure_device", "boot_device")] == []
+        assert any(c[0] == "pair_devices" for c in good_fallback.calls)
+
+    def test_v1_topology_migration_rejects_duplicate_physical_id_and_blank_status(
+        self, tmp_path: Path
+    ) -> None:
+        paths = _make_paths(tmp_path / "v1-dup")
+        state_path = paths.home / "fabric" / "topology-state.json"
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        dup_v1 = {
+            "schema_version": 1,
+            "project_name": "legacy-proj",
+            "status": "active",
+            "devices": {
+                "phone-a": {
+                    "platform": "ios",
+                    "preset": "iphone-18-pro",
+                    "node_id": "local-mac-native",
+                    "backend": "mac-native",
+                    "device_id": "AAAAAAAA-0000-0000-0000-00000000000A",
+                    "state": "running",
+                },
+                "phone-b": {
+                    "platform": "ios",
+                    "preset": "iphone-18-pro",
+                    "node_id": "local-mac-native",
+                    "backend": "mac-native",
+                    "device_id": "aaaaaaaa-0000-0000-0000-00000000000a",
+                    "state": "running",
+                },
+            },
+        }
+        state_path.write_text(json.dumps(dup_v1), encoding="utf-8")
+        with pytest.raises(FabricError, match="Duplicate device"):
+            load_topology_state(paths)
+
+        blank_status_v1 = {
+            "schema_version": 1,
+            "project_name": "legacy-proj",
+            "status": "   ",
+            "devices": {
+                "phone-a": {
+                    "platform": "ios",
+                    "preset": "iphone-18-pro",
+                    "node_id": "local-mac-native",
+                    "backend": "mac-native",
+                    "device_id": "AAAAAAAA-0000-0000-0000-00000000000A",
+                    "state": "running",
+                },
+            },
+        }
+        state_path.write_text(json.dumps(blank_status_v1), encoding="utf-8")
+        with pytest.raises(FabricError, match="non-empty string"):
+            load_topology_state(paths)

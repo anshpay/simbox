@@ -4080,3 +4080,61 @@ class TestArtifactStore:
         assert (int(cur_st.st_dev), int(cur_st.st_ino)) == winner_id[0]
         assert store.verify(aid) is True
         assert [p for p in store.root.iterdir() if p.name.startswith(".staging-")] == []
+
+    def test_put_fast_path_returns_verified_snapshot_and_rejects_arch_drift(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store = self._make_store(tmp_path)
+        src = tmp_path / "cached.bin"
+        src.write_bytes(b"stable-payload")
+        os.chmod(src, 0o644)
+        first = store.put(src)
+        aid = first.artifact_id
+
+        # If a manifest has drifted metadata (e.g. arch), put() must NOT return the stale
+        # unverified snapshot via the fast path; it must repair it to match the incoming put.
+        mpath = store.manifests_dir / f"{aid}.json"
+        drifted = first.to_dict()
+        drifted["arch"] = "arm64"
+        mpath.write_text(json.dumps(drifted), encoding="utf-8")
+        repaired = store.put(src)
+        assert repaired.arch == first.arch
+
+        # On a clean cache hit, put() must return the verified snapshot without a second
+        # get_manifest() read that could observe a concurrent swap.
+        real_verify = store._verify_loaded_manifest
+
+        def verify_and_swap(target_aid: str, snap: fabric_artifacts.ArtifactManifest) -> bool:
+            ok = real_verify(target_aid, snap)
+            swapped = snap.to_dict()
+            swapped["arch"] = "arm64"
+            mpath.write_text(json.dumps(swapped), encoding="utf-8")
+            return ok
+
+        monkeypatch.setattr(store, "_verify_loaded_manifest", verify_and_swap)
+        returned = store.put(src)
+        assert returned.arch == first.arch
+
+    def test_put_aborts_before_publication_when_staged_fsync_fails(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        store = self._make_store(tmp_path)
+        src_dir = tmp_path / "bundle_dir"
+        (src_dir / "nested").mkdir(parents=True)
+        (src_dir / "nested" / "app.bin").write_bytes(b"durable-bytes")
+        expected = fingerprint_artifact(src_dir)
+
+        real_fsync = os.fsync
+        fsync_calls: list[int] = []
+
+        def fail_first_fsync(fd: int) -> None:
+            fsync_calls.append(fd)
+            raise OSError(errno.EIO, "simulated fsync I/O error")
+
+        monkeypatch.setattr(os, "fsync", fail_first_fsync)
+        with pytest.raises(FabricError, match="Failed syncing staged artifact"):
+            store.put(src_dir)
+        assert len(fsync_calls) >= 1
+        assert not os.path.lexists(store.blobs_dir / expected.artifact_id)
+        assert not os.path.lexists(store.manifests_dir / f"{expected.artifact_id}.json")
+        monkeypatch.setattr(os, "fsync", real_fsync)

@@ -1305,3 +1305,26 @@ class TestProtocolSanitizationAndProbeAll:
         )
         with pytest.raises(KeyboardInterrupt, match="ctrl-c"):
             probe_driver_defensively(kb_driver)
+
+        class _TimeoutNodeIdDriver(_StubProbeDriver):
+            @property
+            def node_id(self) -> str:
+                raise subprocess.TimeoutExpired(cmd=["hostname"], timeout=1.0)
+
+        timeout_nid_driver = _TimeoutNodeIdDriver(
+            BackendKind.LINUX_X86SIM,
+            HardwareProvenance.LINUX_EMULATED,
+            probe_exc=OSError("probe failed"),
+        )
+        healthy_driver = _StubProbeDriver(
+            BackendKind.LINUX_KVM_VM,
+            HardwareProvenance.LINUX_KVM,
+            node_id="healthy-kvm",
+            expose_node_id=True,
+        )
+        reg2 = DriverRegistry()
+        reg2.register(timeout_nid_driver)
+        reg2.register(healthy_driver)
+        manifests = reg2.probe_all()
+        assert [m.node_id for m in manifests] == ["local-linux-x86sim", "healthy-kvm"]
+        assert manifests[0].status is NodeStatus.OFFLINE
