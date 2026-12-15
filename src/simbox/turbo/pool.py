@@ -1931,22 +1931,40 @@ class TurboPoolMixin(TurboAutomationMixin):
         except BaseException as gap_cancel:
             if not cancel_out:
                 cancel_out.append(gap_cancel)
-            if restored or resumed_out:
+            if restored:
                 release_entered = True
             elif not release_entered:
-                if pre_save_state == "absent":
-                    pre_save_state = self._probe_freeze_record_on_disk(
-                        state_file, pre_payload, cancel_out=cancel_out
+                if record.method == "sigstop" and resumed_out:
+                    resumed_set = frozenset(resumed_out)
+                    outstanding_pids = tuple(
+                        (pid, st) for pid, st in record.pids if pid not in resumed_set
                     )
-                if pre_save_state == "absent":
-                    restored = self._thaw_record_best_effort(
-                        record,
-                        proc_root=proc_root,
-                        cgroup_root=cgroup_root,
-                        resumed_out=resumed_out,
-                        cancel_out=cancel_out,
-                    )
-                    release_entered = True
+                    if not outstanding_pids:
+                        restored = True
+                        release_entered = True
+                    else:
+                        restored = self._thaw_record_best_effort(
+                            replace(record, pids=outstanding_pids),
+                            proc_root=proc_root,
+                            cgroup_root=cgroup_root,
+                            resumed_out=resumed_out,
+                            cancel_out=cancel_out,
+                        )
+                        release_entered = True
+                else:
+                    if pre_save_state == "absent":
+                        pre_save_state = self._probe_freeze_record_on_disk(
+                            state_file, pre_payload, cancel_out=cancel_out
+                        )
+                    if pre_save_state == "absent":
+                        restored = self._thaw_record_best_effort(
+                            record,
+                            proc_root=proc_root,
+                            cgroup_root=cgroup_root,
+                            resumed_out=resumed_out,
+                            cancel_out=cancel_out,
+                        )
+                        release_entered = True
         return release_entered, restored, pre_save_state
 
     def _rollback_freeze(

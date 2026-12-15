@@ -9286,3 +9286,115 @@ def test_round86_inconclusive_post_release_and_gap_cancellation_recovery(
             handoff_live.discard(fd)
             with contextlib.suppress(OSError):
                 real_close(fd)
+
+
+def test_round88_partial_release_interrupt_resumes_only_outstanding_pids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR R88 PRRT_kwDOWLcHvc7EOTgo:
+    1. When a KeyboardInterrupt escapes _thaw_record_best_effort() after PID A has resumed
+       (and disk is full so recovery write would fail), _rollback_unguarded_pre_release()
+       releases ONLY outstanding PID B without re-signaling PID A, then propagates KI.
+    2. When all recorded PIDs are already in resumed_out when the interrupt fires, no PID is
+       signaled a second time before KeyboardInterrupt propagates."""
+    import errno as errno_mod
+    import signal as signal_mod
+
+    import simbox.turbo.pool as turbo_pool
+
+    real_close = os.close
+    monkeypatch.setattr(os, "getpid", lambda: 99991)
+    monkeypatch.setattr(os, "getppid", lambda: 99990)
+
+    for interrupt_after_count in (1, 2):
+        paths = SimboxPaths(home=tmp_path / f"partial-rel-{interrupt_after_count}")
+        fds: dict[int, int] = {}
+        live: set[int] = set()
+        sigs: list[tuple[int, int]] = []
+        thaw_calls = [0]
+
+        def _open_fn(
+            pid: int,
+            *_a: Any,
+            _fds: dict[int, int] = fds,
+            _live: set[int] = live,
+            **_kw: Any,
+        ) -> int:
+            fd = os.open(os.devnull, os.O_RDONLY)
+            _fds[fd] = pid
+            _live.add(fd)
+            return fd
+
+        def _send_fn(
+            fd: int,
+            sig: int,
+            *_a: Any,
+            _fds: dict[int, int] = fds,
+            _sigs: list[tuple[int, int]] = sigs,
+        ) -> None:
+            _sigs.append((_fds[fd], int(sig)))
+
+        def _close_fn(fd: int, *, _live: set[int] = live) -> None:
+            _live.discard(fd)
+            real_close(fd)
+
+        client = NativeTurboClient(paths=paths, list_devices_fn=lambda: [])
+        real_best_effort = client._thaw_record_best_effort
+
+        def _partial_best_effort(
+            rec: Any,
+            *a: Any,
+            _calls: list[int] = thaw_calls,
+            _after: int = interrupt_after_count,
+            _real: Any = real_best_effort,
+            **kw: Any,
+        ) -> bool:
+            _calls[0] += 1
+            if _calls[0] == 1:
+                from dataclasses import replace as dc_replace
+
+                # Simulate resuming the first _after PID(s) and then taking a KeyboardInterrupt
+                # at the loop boundary before _thaw_record_best_effort() returns.
+                partial_rec = dc_replace(rec, pids=rec.pids[:_after])
+                _real(partial_rec, *a, **kw)
+                raise KeyboardInterrupt(f"loop boundary KI after {_after} PID(s)")
+            return bool(_real(rec, *a, **kw))
+
+        try:
+            with monkeypatch.context() as mp:
+                mp.setattr(
+                    turbo_pool,
+                    "_discover_device_pids",
+                    lambda *_a, **_kw: [(98401, 989), (98402, 990)],
+                )
+                mp.setattr(turbo_pool, "_open_verified_pidfd", _open_fn)
+                mp.setattr(turbo_pool.signal, "pidfd_send_signal", _send_fn, raising=False)
+                mp.setattr(
+                    turbo_pool,
+                    "_write_thaw_intent",
+                    lambda *_a, **_kw: (_ for _ in ()).throw(IphoneBridgeError("guard unwritable")),
+                )
+                mp.setattr(
+                    turbo_pool,
+                    "atomic_write_json",
+                    lambda *_a, **_kw: (_ for _ in ()).throw(
+                        OSError(errno_mod.ENOSPC, "disk full")
+                    ),
+                )
+                mp.setattr(client, "_thaw_record_best_effort", _partial_best_effort)
+                mp.setattr(client, "ps", lambda *_a, **_kw: {})
+                mp.setattr(os, "close", _close_fn)
+                with pytest.raises(KeyboardInterrupt, match="loop boundary KI"):
+                    client.freeze_device("phone", exclusive_cgroup=False)
+            assert live == set()
+            cont_pids = [pid for pid, sig in sigs if sig == int(signal_mod.SIGCONT)]
+            # Both PIDs MUST be resumed, and NEITHER PID may be signaled more than once!
+            assert cont_pids == [98401, 98402]
+            expected_calls = 2 if interrupt_after_count == 1 else 1
+            assert thaw_calls[0] == expected_calls
+            assert not (paths.native_freeze_dir / "phone.json").exists()
+        finally:
+            for fd in list(live):
+                live.discard(fd)
+                with contextlib.suppress(OSError):
+                    real_close(fd)
