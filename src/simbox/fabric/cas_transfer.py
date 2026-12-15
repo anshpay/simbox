@@ -284,12 +284,7 @@ def pack_artifact_archive(
     unpacking reproduces the exact ``artifact_id``.
     """
     aid = validate_cas_artifact_id(artifact_id)
-    if not store.verify(aid):
-        raise FabricError(
-            f"Refusing to pack unverified or missing CAS artifact {aid}",
-            hint="Store and verify the artifact locally before transferring.",
-        )
-    manifest = store.get_manifest(aid)
+    manifest = store.verified_manifest(aid)
     if manifest.total_bytes > MAX_CAS_UNCOMPRESSED_BYTES:
         raise FabricError(
             f"Artifact {aid} expanded size ({manifest.total_bytes} bytes) exceeds "
@@ -760,6 +755,42 @@ def unpack_and_import_artifact_archive(
                 remove_path_force(stage_dir)
 
 
+def resolve_app_artifact(
+    store: ArtifactStore,
+    *,
+    app_path: Path | None,
+    artifact_id: str | None,
+    bundle_id: str | None,
+    dry_run: bool = False,
+) -> ArtifactManifest | None:
+    """Bind a sweep or verification launch to the app that will be installed."""
+    if app_path is not None:
+        manifest = fingerprint_artifact(app_path) if dry_run else store.put(app_path)
+    elif artifact_id is not None:
+        manifest = store.verified_manifest(artifact_id)
+    else:
+        return None  # Launch a pre-installed app.
+
+    if manifest.kind == "apk":
+        raise FabricError(
+            "Android APK identity verification is not yet supported for verify or sweep.",
+            hint="Supply an Apple .app with a valid Info.plist CFBundleIdentifier.",
+        )
+    if manifest.kind != "app-bundle" or manifest.bundle_id is None:
+        raise FabricError(
+            f"Artifact {manifest.artifact_id[:12]} (kind={manifest.kind!r}) must be an "
+            "Apple app-bundle with an authoritative CFBundleIdentifier in Info.plist.",
+            hint="Supply an unpacked .app with a valid Info.plist or its app-bundle CAS ID.",
+        )
+    if bundle_id is not None and manifest.bundle_id != bundle_id:
+        raise FabricError(
+            f"Artifact {manifest.artifact_id[:12]} has bundle_id {manifest.bundle_id!r}, "
+            f"which does not match requested bundle_id {bundle_id!r}",
+            hint="Pass the matching --bundle-id for the supplied --app or --artifact-id.",
+        )
+    return manifest
+
+
 def materialize_artifact_for_install(
     store: ArtifactStore,
     artifact_id: str,
@@ -774,9 +805,7 @@ def materialize_artifact_for_install(
     ``x86sim`` accept it cleanly.
     """
     aid = validate_cas_artifact_id(artifact_id)
-    if not store.verify(aid):
-        raise FabricError(f"CAS artifact {aid} is missing or failed integrity verification")
-    manifest = store.get_manifest(aid)
+    manifest = store.verified_manifest(aid)
     src = store.payload_path(aid)
     dest_parent.mkdir(mode=0o700, parents=True, exist_ok=True)
 
@@ -836,6 +865,7 @@ __all__ = [
     "MAX_CAS_WIRE_BYTES",
     "materialize_artifact_for_install",
     "pack_artifact_archive",
+    "resolve_app_artifact",
     "unpack_and_import_artifact_archive",
     "validate_cas_artifact_id",
     "validate_safe_artifact_filename",

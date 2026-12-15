@@ -16,8 +16,12 @@ from simbox._png import parse_and_validate_png_bytes
 from simbox.core.fs import MAX_PNG_FILE_BYTES, read_bounded_regular_bytes
 from simbox.core.validate import validate_finite_float, validate_int_range
 from simbox.errors import FabricError, PolicyViolationError, SimboxError
-from simbox.fabric.artifacts import ArtifactStore, inspect_app_bundle_id
-from simbox.fabric.cas_transfer import materialize_artifact_for_install, validate_cas_artifact_id
+from simbox.fabric.artifacts import ArtifactStore
+from simbox.fabric.cas_transfer import (
+    materialize_artifact_for_install,
+    resolve_app_artifact,
+    validate_cas_artifact_id,
+)
 from simbox.fabric.drivers.remote_mesh import RemoteMeshClient, RemoteMeshDriver
 from simbox.fabric.mesh_protocol import MeshOperationError, validate_mesh_timeout
 from simbox.fabric.models import (
@@ -357,10 +361,16 @@ def _evaluate_verify_candidate(
             "env_mismatch",
         )
 
-    if plan.launch_args and manifest.backend == BackendKind.LINUX_X86SIM:
+    if plan.launch_args and manifest.backend in {
+        BackendKind.LINUX_X86SIM,
+        BackendKind.ANDROID,
+        BackendKind.MAC_TART_VM,
+        BackendKind.LINUX_KVM_VM,
+    }:
         return (
             False,
-            f"Node {manifest.node_id!r} (linux-x86sim) does not support forwarding app launch_args",
+            f"Node {manifest.node_id!r} ({manifest.backend.value}) "
+            "does not support forwarding app launch_args",
             False,
             "env_mismatch",
         )
@@ -901,43 +911,10 @@ def run_differential_verify(
         )
 
     store = ArtifactStore(paths)
-    resolved_artifact_id: str | None = None
-    if plan.app_path is not None:
-        if not plan.app_path.exists():
-            raise FabricError(
-                f"App path does not exist: {plan.app_path}",
-                hint="Build the app bundle before running 'simbox verify'.",
-            )
-        resolved_artifact_id = store.put(plan.app_path).artifact_id
-    elif plan.artifact_id is not None:
-        if not store.verify(plan.artifact_id):
-            raise FabricError(
-                f"CAS artifact {plan.artifact_id!r} is missing or failed local integrity check",
-                hint="Store or build the artifact into local CAS before running verification.",
-            )
-        resolved_artifact_id = plan.artifact_id
-
-    if resolved_artifact_id is not None:
-        art_manifest = store.get_manifest(resolved_artifact_id)
-        resolved_bundle_id = art_manifest.bundle_id
-        if resolved_bundle_id is None and art_manifest.root_type == "directory":
-            resolved_bundle_id = inspect_app_bundle_id(store.payload_path(resolved_artifact_id))
-        if resolved_bundle_id is None:
-            raise FabricError(
-                f"Verification artifact {resolved_artifact_id[:12]} does not declare an "
-                "authoritative CFBundleIdentifier in Info.plist",
-                hint=(
-                    "Supply an app bundle with a valid Info.plist CFBundleIdentifier matching "
-                    "--bundle-id so Simbox cannot install one app and launch another."
-                ),
-            )
-        if resolved_bundle_id != plan.bundle_id:
-            raise FabricError(
-                f"Verification artifact {resolved_artifact_id[:12]} has bundle_id "
-                f"{resolved_bundle_id!r}, which does not match requested "
-                f"bundle_id {plan.bundle_id!r}",
-                hint="Pass the matching --bundle-id for the supplied --app or --artifact-id.",
-            )
+    artifact = resolve_app_artifact(
+        store, app_path=plan.app_path, artifact_id=plan.artifact_id, bundle_id=plan.bundle_id
+    )
+    resolved_artifact_id = artifact.artifact_id if artifact is not None else None
 
     if executors is not None and nodes is not None:
         active_executors: dict[str, SimboxDriver] = dict(executors)

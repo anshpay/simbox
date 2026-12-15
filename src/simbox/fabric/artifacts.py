@@ -1514,14 +1514,24 @@ class ArtifactStore:
             return False
         return verify_artifact_path(payload, manifest)
 
+    def verified_manifest(self, artifact_id: str) -> ArtifactManifest:
+        """Return the exact manifest checked against the stored payload."""
+        manifest = self.get_manifest(artifact_id)
+        if not self._verify_loaded_manifest(artifact_id, manifest):
+            raise FabricError(
+                f"CAS artifact {artifact_id!r} failed local integrity verification",
+                hint="Store or build the artifact again before installing it.",
+            )
+        return manifest
+
     def verify(self, artifact_id: str) -> bool:
         """Re-hash the stored payload and compare against its stored :class:`ArtifactManifest`."""
         aid = _validate_artifact_id(artifact_id)
         try:
-            manifest = self.get_manifest(aid)
+            self.verified_manifest(aid)
         except FabricError:
             return False
-        return self._verify_loaded_manifest(aid, manifest)
+        return True
 
     def put(self, source: Path | str, *, kind: str | None = None) -> ArtifactManifest:
         """Fingerprint, atomically stage, verify, and store ``source`` in the artifact cache."""

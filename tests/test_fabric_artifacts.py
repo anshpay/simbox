@@ -4138,3 +4138,16 @@ class TestArtifactStore:
         assert not os.path.lexists(store.blobs_dir / expected.artifact_id)
         assert not os.path.lexists(store.manifests_dir / f"{expected.artifact_id}.json")
         monkeypatch.setattr(os, "fsync", real_fsync)
+
+
+def test_verified_manifest_rejects_changed_bundle_identity(tmp_path: Path) -> None:
+    store = ArtifactStore(SimboxPaths(home=tmp_path / "home"))
+    app = tmp_path / "Demo.app"
+    app.mkdir()
+    (app / "Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": "com.ex.demo"}))
+    manifest = store.put(app)
+    assert store.verified_manifest(manifest.artifact_id) == manifest
+    payload = store.payload_path(manifest.artifact_id)
+    (payload / "Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": "com.ex.other"}))
+    with pytest.raises(FabricError, match="integrity"):
+        store.verified_manifest(manifest.artifact_id)

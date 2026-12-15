@@ -30,8 +30,12 @@ from simbox.core.validate import (
     validate_int_range,
 )
 from simbox.errors import FabricError, PolicyViolationError, SimboxError
-from simbox.fabric.artifacts import ArtifactStore, inspect_app_bundle_id
-from simbox.fabric.cas_transfer import materialize_artifact_for_install, validate_cas_artifact_id
+from simbox.fabric.artifacts import ArtifactStore
+from simbox.fabric.cas_transfer import (
+    materialize_artifact_for_install,
+    resolve_app_artifact,
+    validate_cas_artifact_id,
+)
 from simbox.fabric.drivers.remote_mesh import RemoteMeshClient, RemoteMeshDriver
 from simbox.fabric.mesh_protocol import MeshOperationError, validate_mesh_timeout
 from simbox.fabric.models import (
@@ -1724,19 +1728,17 @@ def _setup_device_group(
         workload_targets[(node_id, dev_name)] = workload_target
 
     # 3. Install app if provided
-    if resolved_artifact_id is None and plan.app_path is None:
+    if resolved_artifact_id is None:
         return None
     try:
         if isinstance(driver, RemoteMeshDriver):
-            if resolved_artifact_id is None:
-                raise FabricError("Remote mesh sweep install requires a CAS artifact_id")
             inst_res = driver.install_artifact(
                 workload_target,
                 resolved_artifact_id,
                 store=store,
                 timeout=plan.timeout_seconds,
             )
-        elif resolved_artifact_id is not None:
+        else:
             slug = f"install-{_slug_component(node_id)}-{_slug_component(dev_name)}"
             inst_dir = tmp_root / slug
             inst_dir.mkdir(parents=True, exist_ok=True)
@@ -1744,12 +1746,6 @@ def _setup_device_group(
             inst_res = driver.install_app(
                 workload_target, materialized, timeout=plan.timeout_seconds
             )
-        elif plan.app_path is not None:
-            inst_res = driver.install_app(
-                workload_target, plan.app_path, timeout=plan.timeout_seconds
-            )
-        else:
-            return None
         if not inst_res.ok:
             return inst_res.detail or f"install_app failed for {dev_name!r} on {node_id}"
     except (SimboxError, OSError, ValueError) as exc:
@@ -2647,6 +2643,26 @@ def run_visual_sweep(
             executor_map.get(selected_id),
             step=StepKind.SWEEP,
         )
+        if plan.launch_args and chosen_manifest.backend in {
+            BackendKind.LINUX_X86SIM,
+            BackendKind.ANDROID,
+            BackendKind.MAC_TART_VM,
+            BackendKind.LINUX_KVM_VM,
+        }:
+            raise FabricError(
+                f"Node {selected_id!r} ({chosen_manifest.backend.value}) "
+                "does not support forwarding app launch_args",
+                hint="Remove launch arguments or select a backend that supports them.",
+            )
+        if (
+            (plan.app_path is not None or plan.artifact_id is not None)
+            and isinstance(chosen_driver, RemoteMeshDriver)
+            and "cas-install" not in chosen_driver.mesh_features
+        ):
+            raise FabricError(
+                f"Remote mesh node {selected_id!r} does not advertise 'cas-install' capability "
+                "required to install the sweep artifact"
+            )
         cell_routes[cell.cell_id] = (chosen_manifest, chosen_driver)
         if plan.dry_run:
             planned_results.append(
@@ -2664,6 +2680,15 @@ def run_visual_sweep(
                     ),
                 )
             )
+
+    store = ArtifactStore(paths)
+    artifact = resolve_app_artifact(
+        store,
+        app_path=plan.app_path,
+        artifact_id=plan.artifact_id,
+        bundle_id=plan.bundle_id,
+        dry_run=plan.dry_run,
+    )
 
     if plan.dry_run:
         failed_planned = sum(1 for r in planned_results if not r.ok)
@@ -2683,20 +2708,8 @@ def run_visual_sweep(
             ),
         )
 
-    resolved_bundle_id = plan.bundle_id
-    resolved_artifact_id = plan.artifact_id
-    store = ArtifactStore(paths)
-    if plan.app_path is not None:
-        if resolved_bundle_id is None:
-            resolved_bundle_id = inspect_app_bundle_id(plan.app_path)
-            if resolved_bundle_id is None:
-                raise FabricError(
-                    f"Could not infer bundle_id from {plan.app_path}",
-                    hint="Pass --bundle-id <reverse-dns-id> explicitly.",
-                )
-        if any(isinstance(driver, RemoteMeshDriver) for _, driver in cell_routes.values()):
-            resolved_artifact_id = store.put(plan.app_path, kind="app-bundle").artifact_id
-
+    resolved_bundle_id = artifact.bundle_id if artifact is not None else plan.bundle_id
+    resolved_artifact_id = artifact.artifact_id if artifact is not None else None
     if resolved_bundle_id is None:
         raise FabricError(
             "Sweep execution requires bundle_id (or an .app bundle with Info.plist)",

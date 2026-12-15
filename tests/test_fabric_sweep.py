@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import array
 import json
+import plistlib
 import subprocess
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -13,9 +15,11 @@ import pytest
 
 from simbox.cli import main as cli_main
 from simbox.errors import FabricError
+from simbox.fabric.artifacts import ArtifactStore
 from simbox.fabric.drivers.linux_kvm_vm import LinuxKvmVmDriver
 from simbox.fabric.drivers.linux_x86sim import LinuxX86SimDriver
 from simbox.fabric.drivers.mac_native import MacNativeDriver
+from simbox.fabric.drivers.remote_mesh import RemoteMeshClient, RemoteMeshDriver
 from simbox.fabric.models import (
     BackendKind,
     DeviceSpec,
@@ -423,6 +427,73 @@ def test_accessibility_tree_audit_detects_all_violation_classes() -> None:
         "missing_baseline_element",
     } <= kinds
     assert "button:Settings" in report.missing_baseline_labels
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize("via_cas", [True, False])
+@pytest.mark.parametrize(
+    ("identity", "error"),
+    [
+        ("com.ex.other", "does not match requested bundle_id"),
+        (None, "authoritative CFBundleIdentifier"),
+        ("apk", "Android APK"),
+    ],
+)
+def test_sweep_rejects_unverified_identity_before_setup(
+    tmp_path: Path, dry_run: bool, via_cas: bool, identity: str | None, error: str
+) -> None:
+    paths = SimboxPaths(home=tmp_path / "home")
+    drv = _FakeSweepDriver()
+    if identity == "apk":
+        app = tmp_path / "Demo.apk"
+        app.write_bytes(b"apk")
+    else:
+        app = tmp_path / "Demo.app"
+        app.mkdir()
+        metadata = {"CFBundleIdentifier": identity} if identity else {}
+        (app / "Info.plist").write_bytes(plistlib.dumps(metadata))
+    plan = SweepPlan(
+        devices=("duo",),
+        bundle_id="com.ex.demo",
+        dry_run=dry_run,
+        app_path=None if via_cas else app,
+        artifact_id=ArtifactStore(paths).put(app).artifact_id if via_cas else None,
+    )
+    with pytest.raises(FabricError, match=error):
+        run_visual_sweep(paths, plan, executors={drv.node_id: (drv.probe_capabilities(), drv)})
+    assert drv.calls == []
+    if dry_run and not via_cas:
+        assert not paths.home.exists()
+
+
+@pytest.mark.parametrize("via_cas", [True, False])
+def test_sweep_infers_identity_from_verified_app(tmp_path: Path, via_cas: bool) -> None:
+    paths = SimboxPaths(home=tmp_path / "home")
+    app = tmp_path / "Demo.app"
+    app.mkdir()
+    (app / "Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": "com.ex.demo"}))
+    drv = _FakeSweepDriver()
+    plan = SweepPlan(
+        devices=("duo",),
+        app_path=None if via_cas else app,
+        artifact_id=ArtifactStore(paths).put(app).artifact_id if via_cas else None,
+    )
+    report = run_visual_sweep(paths, plan, executors={drv.node_id: (drv.probe_capabilities(), drv)})
+    assert report.ok
+    assert [args[1] for op, args in drv.calls if op == "launch"] == ["com.ex.demo"]
+    assert [Path(args[1]).name for op, args in drv.calls if op == "install"] == ["Demo.app"]
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_sweep_rejects_unsupported_launch_args_before_setup(tmp_path: Path, dry_run: bool) -> None:
+    paths = SimboxPaths(home=tmp_path / "home")
+    drv = _FakeSweepDriver()
+    plan = SweepPlan(
+        devices=("duo",), bundle_id="com.ex.demo", launch_args=("--debug",), dry_run=dry_run
+    )
+    with pytest.raises(FabricError, match=r"linux-x86sim.*launch_args"):
+        run_visual_sweep(paths, plan, executors={drv.node_id: (drv.probe_capabilities(), drv)})
+    assert drv.calls == []
 
 
 def test_run_visual_sweep_dry_run_makes_zero_mutations(tmp_path: Path) -> None:
@@ -2376,7 +2447,6 @@ def test_round69_tart_oci_preset_preserved_and_sweep_pins_ensured_target(
       concurrent name reassignment or sim.env rewrites refuse before start_device."""
     from unittest.mock import Mock
 
-    from simbox.fabric.artifacts import ArtifactStore
     from simbox.fabric.drivers import LinuxX86SimDriver
     from simbox.fabric.models import DeviceSpec, NodeCapabilityManifest, SimboxProjectSpec
     from simbox.fabric.sweep import SweepCell, _setup_device_group
@@ -3179,7 +3249,6 @@ def test_round89_sweep_and_verify_ensure_mismatch_bad_path_and_inline_op_conflic
     from dataclasses import replace as dc_replace
 
     from simbox.fabric import verify as verify_mod
-    from simbox.fabric.artifacts import ArtifactStore
     from simbox.fabric.mesh_protocol import validate_mesh_device_path
     from simbox.fabric.protocol import reconcile_boot_cleanup
 
@@ -3308,7 +3377,6 @@ def test_round90_inline_op_id_conflict_beats_matching_embedded_transition(
     """CR R90 PRRT_kwDOWLcHvc7EPNzE: An inline transition with conflicting op_id is rejected
     before embedded/lookup evidence is selected, suppressing workload calls and cleanup stops."""
     from simbox.fabric import verify as verify_mod
-    from simbox.fabric.artifacts import ArtifactStore
 
     udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
     paths = SimboxPaths(home=tmp_path / "box")
@@ -3439,14 +3507,13 @@ def test_round90_mac_native_workload_uses_verified_uuid_across_name_swap(
     UUID after boot even if the logical name is reassigned to another simulator, while keeping
     logical names in reports/baselines and deciding cleanup separately."""
     from simbox.fabric import verify as verify_mod
-    from simbox.fabric.artifacts import ArtifactStore
 
     udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
     udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
     paths = SimboxPaths(home=tmp_path / "box")
     app_bundle = tmp_path / "Demo.app"
     app_bundle.mkdir()
-    (app_bundle / "Info.plist").write_text("plist", encoding="utf-8")
+    (app_bundle / "Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": "com.ex.app"}))
 
     class _MacNameSwapDriver(_FakeSweepDriver):
         def __init__(self) -> None:
@@ -3650,3 +3717,41 @@ def test_round90_mac_native_workload_uses_verified_uuid_across_name_swap(
     assert all(target == udid_a for _, target in drv.workload_targets)
     assert len(drv.transition_reads) <= 1
     assert drv.stop_calls == ([] if already_running else [(udid_a, True, False)])
+
+
+@pytest.mark.parametrize("cas_install", [True, False])
+def test_remote_sweep_checks_install_capability_and_kind(tmp_path: Path, cas_install: bool) -> None:
+    paths = SimboxPaths(home=tmp_path / "home")
+    manifest = replace(_FakeSweepDriver().probe_capabilities(), labels=("remote",))
+    driver = RemoteMeshDriver(
+        RemoteMeshClient("http://127.0.0.1:9999", "test"),
+        node_id=manifest.node_id,
+        backend=manifest.backend,
+        provenance=manifest.provenance,
+        mesh_features=("cas-install",) if cas_install else (),
+    )
+    app = tmp_path / ("Demo" if cas_install else "Demo.app")
+    app.mkdir()
+    (app / "Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": "com.ex.demo"}))
+    plan = SweepPlan(devices=("duo",), app_path=app, bundle_id="com.ex.demo", dry_run=True)
+    with pytest.raises(FabricError, match="kind='directory'" if cas_install else "cas-install"):
+        run_visual_sweep(paths, plan, executors={manifest.node_id: (manifest, driver)})
+    assert not paths.home.exists()
+
+
+def test_sweep_dry_run_validates_path_without_writing_and_rechecks_cas(tmp_path: Path) -> None:
+    paths = SimboxPaths(home=tmp_path / "home")
+    drv = _FakeSweepDriver()
+    executors = {drv.node_id: (drv.probe_capabilities(), drv)}
+    app = tmp_path / "Demo.app"
+    app.mkdir()
+    (app / "Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": "com.ex.demo"}))
+    plan = SweepPlan(devices=("duo",), app_path=app, bundle_id="com.ex.demo", dry_run=True)
+    assert run_visual_sweep(paths, plan, executors=executors).ok
+    assert not paths.home.exists()
+    store = ArtifactStore(paths)
+    aid = store.put(app).artifact_id
+    (store.payload_path(aid) / "Info.plist").unlink()
+    with pytest.raises(FabricError, match="integrity"):
+        run_visual_sweep(paths, replace(plan, app_path=None, artifact_id=aid), executors=executors)
+    assert drv.calls == []

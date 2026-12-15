@@ -6,6 +6,7 @@ import gzip
 import io
 import json
 import os
+import plistlib
 import stat
 import tarfile
 from collections import namedtuple
@@ -18,6 +19,7 @@ from simbox.fabric.artifacts import ArtifactStore
 from simbox.fabric.cas_transfer import (
     materialize_artifact_for_install,
     pack_artifact_archive,
+    resolve_app_artifact,
     unpack_and_import_artifact_archive,
     validate_cas_artifact_id,
     validate_safe_artifact_filename,
@@ -423,3 +425,15 @@ class TestCasSecurityRejection:
             sys.unraisablehook = orig_hook
 
         assert unraisables == []
+
+
+def test_resolve_app_artifact_rejects_directory_with_matching_plist(tmp_path: Path) -> None:
+    store = _make_store(tmp_path, "home")
+    app = tmp_path / "Demo.app"
+    app.mkdir()
+    (app / "Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": "com.ex.demo"}))
+    manifest = store.put(app, kind="directory")
+    with pytest.raises(FabricError, match="kind='directory'"):
+        resolve_app_artifact(
+            store, app_path=None, artifact_id=manifest.artifact_id, bundle_id="com.ex.demo"
+        )

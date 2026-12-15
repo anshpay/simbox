@@ -2350,3 +2350,40 @@ def test_round90_remote_mesh_boot_scope_survives_repeat_restart_eviction_and_all
         assert _inspect_action_data_identity(
             spoofed.data, backend=BackendKind.LINUX_X86SIM, driver=direct_drv
         ) == ((), True)
+
+
+@pytest.mark.parametrize("via_cas", [False, True])
+def test_verify_rejects_apk_identity(tmp_path: Path, via_cas: bool) -> None:
+    paths = SimboxPaths(home=tmp_path / "home")
+    apk = tmp_path / "Demo.apk"
+    apk.write_bytes(b"apk")
+    plan = VerifyPlan(
+        device_name="phone",
+        bundle_id="com.ex.demo",
+        app_path=None if via_cas else apk,
+        artifact_id=ArtifactStore(paths).put(apk).artifact_id if via_cas else None,
+    )
+    with pytest.raises(FabricError, match="Android APK"):
+        run_differential_verify(paths, plan, executors={}, nodes=[])
+
+
+def test_verify_rejects_android_launch_args_before_setup(tmp_path: Path) -> None:
+    paths = SimboxPaths(home=tmp_path / "home")
+    node = _manifest(
+        "android",
+        backend=BackendKind.ANDROID,
+        provenance=HardwareProvenance.LINUX_EMULATED,
+        platforms=("android",),
+    )
+    driver = _StubVerifyDriver(node)
+    plan = VerifyPlan(
+        device_name="phone",
+        bundle_id="com.ex.demo",
+        platform="android",
+        target_node_ids=(node.node_id,),
+        launch_args=("--debug",),
+    )
+    result = run_differential_verify(paths, plan, executors={node.node_id: driver}, nodes=[node])
+    assert result.classification == DivergenceKind.ENV_MISMATCH
+    assert "launch_args" in result.runs[0].detail
+    assert driver.calls == []
