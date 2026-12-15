@@ -823,10 +823,15 @@ def materialize_artifact_for_install(
         target_name = validate_safe_artifact_filename(raw_name, field_name="artifact_name")
     except FabricError:
         target_name = f"artifact-{aid[:12]}"
-    if manifest.kind == "app-bundle" and not target_name.endswith(".app"):
-        target_name = f"{target_name}.app"
-    if manifest.kind == "apk" and not target_name.endswith(".apk"):
-        target_name = f"{target_name}.apk"
+    required_suffix = (
+        ".app" if manifest.kind == "app-bundle" else ".apk" if manifest.kind == "apk" else ""
+    )
+    if required_suffix and not target_name.endswith(required_suffix):
+        candidate = f"{target_name}{required_suffix}"
+        if len(candidate.encode("utf-8")) > 255:
+            target_name = f"artifact-{aid[:12]}{required_suffix}"
+        else:
+            target_name = candidate
     target = dest_parent / target_name
     if os.path.lexists(target):
         remove_path_force(target)

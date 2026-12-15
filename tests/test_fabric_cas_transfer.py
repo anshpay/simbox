@@ -477,3 +477,15 @@ def test_apk_transfer_rechecks_identity_and_restores_suffix(tmp_path: Path) -> N
     assert imported.bundle_id == "com.ex.demo"
     installed = materialize_artifact_for_install(dst, manifest.artifact_id, tmp_path / "install")
     assert installed.suffix == ".apk" and installed.read_bytes() == source.read_bytes()
+
+
+def test_apk_materialize_reserves_filename_space_before_appending_suffix(tmp_path: Path) -> None:
+    store = _make_store(tmp_path, "store")
+    long_name = ("x" * 251) + ".bin"
+    source = tmp_path / long_name
+    source.write_bytes(apk_bytes())
+    manifest = store.put(source, kind="apk")
+    installed = materialize_artifact_for_install(store, manifest.artifact_id, tmp_path / "install")
+    assert installed.suffix == ".apk"
+    assert len(installed.name.encode("utf-8")) <= 255
+    assert installed.read_bytes() == source.read_bytes()

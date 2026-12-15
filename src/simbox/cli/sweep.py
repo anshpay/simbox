@@ -372,10 +372,24 @@ def handle_sweep_command(
             timeout_seconds=float(args.timeout),
         )
 
-    if any((backend == "android") != (plan.platform == "android") for backend in args.backend):
-        raise FabricError(
-            f"Cannot sweep with --platform {plan.platform!r} on {', '.join(args.backend)}"
+    if args.backend:
+        from simbox.fabric.sweep import expand_sweep_matrix
+
+        resolved_platforms = tuple(
+            dict.fromkeys(cell.platform for cell in expand_sweep_matrix(plan, spec=spec))
         )
+        incompatible = [
+            platform
+            for platform in resolved_platforms
+            if not any(
+                (backend == "android") == (platform == "android") for backend in args.backend
+            )
+        ]
+        if incompatible:
+            raise FabricError(
+                f"Cannot sweep platform(s) {', '.join(repr(p) for p in incompatible)} "
+                f"on {', '.join(args.backend)}"
+            )
     html_out = optional_cli_path(args.html_report, "--html-report", err_cls=FabricError)
     if html_out is not None:
         from simbox.fabric.sweep_report import validate_sweep_html_path

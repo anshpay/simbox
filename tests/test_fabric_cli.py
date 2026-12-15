@@ -1186,3 +1186,52 @@ def test_android_verify_cli() -> None:
         plan = verify.call_args.args[1]
         assert plan.platform == "android" and plan.preset == "default"
         assert plan.bundle_id is None and plan.target_backends == (BackendKind.ANDROID,)
+
+
+def test_sweep_cli_validates_resolved_spec_cell_platforms(tmp_path: Path) -> None:
+    spec_file = tmp_path / "simbox.toml"
+    spec_file.write_text(
+        '[project]\nname = "demo"\n\n[devices.pixel]\nplatform = "android"\npreset = "pixel_8"\n',
+        encoding="utf-8",
+    )
+    with patch("simbox.cli.run_visual_sweep") as sweep:
+        sweep.return_value.to_dict.return_value = {"ok": True}
+        sweep.return_value.dry_run = True
+        assert (
+            main(
+                [
+                    "sweep",
+                    "--spec",
+                    str(spec_file),
+                    "--device",
+                    "pixel",
+                    "--platform",
+                    "ios",
+                    "--backend",
+                    "android",
+                    "--bundle-id",
+                    "com.ex.demo",
+                    "--dry-run",
+                    "--json",
+                ]
+            )
+            == 0
+        )
+    assert (
+        main(
+            [
+                "sweep",
+                "--spec",
+                str(spec_file),
+                "--device",
+                "pixel",
+                "--backend",
+                "linux-x86sim",
+                "--bundle-id",
+                "com.ex.demo",
+                "--dry-run",
+                "--json",
+            ]
+        )
+        != 0
+    )
