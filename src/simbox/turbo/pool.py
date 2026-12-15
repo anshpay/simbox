@@ -90,6 +90,8 @@ logger = logging.getLogger("simbox.turbo")
 
 _MAX_FREEZE_STATE_BYTES = MAX_FREEZE_STATE_BYTES
 _MAX_LINUX_PID = MAX_LINUX_PID
+_SIGSTOP_RETRIES = 2
+_SIGSTOP_RETRY_SECONDS = 0.5
 _find_dedicated_cgroup_freeze_file = find_dedicated_cgroup_freeze_file
 _validate_non_flag_text = validate_non_flag_text
 _VALID_KSM_MODES = VALID_KSM_MODES
@@ -987,6 +989,63 @@ def _match_unique_inventory_uuid(devices: Sequence[Any], device_name: str) -> st
     return resolved_target
 
 
+def _freeze_budget(timeout: float, deadline: float | None) -> float:
+    if deadline is None:
+        return timeout
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise FreezeIdentityMismatchError("SIGSTOP convergence deadline expired.")
+    return min(timeout, remaining)
+
+
+def _stop_verified_pids(
+    pids: Sequence[tuple[int, int]],
+    stopped_handles: list[tuple[int, int, int]],
+    *,
+    proc_root: Path | None,
+    deadline: float | None = None,
+) -> None:
+    """Transfer pidfd ownership before delivery, retaining all uncertain stops for rollback."""
+    my_uid = os.geteuid()
+    for pid, starttime in pids:
+        pending_slot = [-1]
+        acq_exc: BaseException | None = None
+        try:
+            with defer_sigint():
+                pidfd = _open_verified_pidfd(pid, my_uid, starttime, proc_root=proc_root)
+                if pidfd is not None:
+                    pending_slot[0] = pidfd
+            if pidfd is None:
+                if deadline is not None:
+                    raise FreezeIdentityMismatchError(f"Lost identity of late PID {pid}.")
+                continue
+            with defer_sigint():
+                _freeze_budget(_SIGSTOP_RETRY_SECONDS, deadline)
+                stopped_handles.append((pid, starttime, pidfd))
+                pending_slot[0] = -1
+                try:
+                    pidfd_send_signal(pidfd, signal.SIGSTOP)
+                except OSError as exc:
+                    # Only a definite non-delivery can relinquish rollback ownership.
+                    if isinstance(exc, ProcessLookupError) or exc.errno in {
+                        errno.ESRCH,
+                        errno.EPERM,
+                        errno.EACCES,
+                        errno.EBADF,
+                        errno.EINVAL,
+                    }:
+                        pending_slot[0] = stopped_handles.pop()[2]
+                    if not isinstance(exc, ProcessLookupError):
+                        raise
+        except BaseException as exc:
+            acq_exc = exc
+            raise
+        finally:
+            close_exc = close_fd_slots(pending_slot)
+            if close_exc is not None and acq_exc is None:
+                raise close_exc
+
+
 class TurboPoolMixin(TurboAutomationMixin):
     """Warm simulator pool, zero-CPU freeze/thaw, and saved snapshot methods."""
 
@@ -1305,13 +1364,14 @@ class TurboPoolMixin(TurboAutomationMixin):
         pre_ps_uuid_bound_pids: Mapping[int, int],
         proc_root: Path | None,
         cgroup_root: Path | None,
-    ) -> None:
-        """Confirm every process bound to ``clean_expected_uuid`` is stopped and recorded."""
+        retry_deadline: float | None = None,
+    ) -> list[tuple[int, int]]:
+        """Verify the full snapshot and return only verified new running SIGSTOP targets."""
         my_uid = os.geteuid()
         frozen_pid_set = frozenset(record.pids)
 
         if record.method == "sigstop":
-            deadline = time.monotonic() + min(clean_timeout, 2.0)
+            deadline = time.monotonic() + min(_freeze_budget(clean_timeout, retry_deadline), 2.0)
             while True:
                 pending: list[int] = []
                 for pid, st in record.pids:
@@ -1347,11 +1407,11 @@ class TurboPoolMixin(TurboAutomationMixin):
                         f"PID(s) {pending!r} bound to UUID {clean_expected_uuid!r} did not enter "
                         "stopped state after SIGSTOP."
                     )
-                time.sleep(0.01)
+                time.sleep(min(0.01, _freeze_budget(clean_timeout, retry_deadline)))
 
         post_ps_pids, _post_ps_uuids, post_ps_uuid_bound_pids = self._collect_ps_discovery_hints(
             clean_dev,
-            clean_timeout=clean_timeout,
+            clean_timeout=_freeze_budget(clean_timeout, retry_deadline),
             clean_expected_uuid=clean_expected_uuid,
             proc_root=proc_root,
         )
@@ -1370,7 +1430,10 @@ class TurboPoolMixin(TurboAutomationMixin):
                 f"no frozen Linux processes remain verified for UUID {clean_expected_uuid!r}."
             )
         unstopped = [item for item in post_pids if item not in frozen_pid_set]
-        if unstopped:
+        recorded_pids = {pid for pid, _ in record.pids}
+        if unstopped and (
+            record.method != "sigstop" or any(pid in recorded_pids for pid, _ in unstopped)
+        ):
             raise FreezeIdentityMismatchError(
                 f"Refusing pinned freeze for native device {clean_dev!r}: "
                 f"unstopped process(es) {unstopped!r} bound to UUID {clean_expected_uuid!r} "
@@ -1417,17 +1480,20 @@ class TurboPoolMixin(TurboAutomationMixin):
                         f"Refusing pinned freeze for native device {clean_dev!r}: "
                         f"could not confirm post-freeze stopped state for PID {cand_pid} ({exc})."
                     ) from exc
+                # A pre-stopped newcomer is not ours to resume on rollback or thaw.
+                allowed_states = {"T", "t"} if cand_pid in recorded_pids else {"R", "S", "D", "I"}
                 if (
                     post_info is None
                     or post_info[0] != my_uid
                     or post_info[2] != cand_st
-                    or post_info[1] not in {"T", "t"}
+                    or post_info[1] not in allowed_states
                 ):
                     raise FreezeIdentityMismatchError(
                         f"Refusing pinned freeze for native device {clean_dev!r}: "
-                        f"post-freeze PID {cand_pid} is not confirmed stopped "
+                        f"post-freeze PID {cand_pid} has unexpected identity or state "
                         f"(observed={post_info!r})."
                     )
+        return unstopped
 
     @staticmethod
     def _rollback_early_sigstop_handles(
@@ -1653,54 +1719,7 @@ class TurboPoolMixin(TurboAutomationMixin):
                         cgroup_ino=cg_ino,
                     )
                 else:
-                    my_uid = os.geteuid()
-                    for pid, starttime in pids:
-                        pending_slot = [-1]
-                        acq_exc: BaseException | None = None
-                        try:
-                            with defer_sigint():
-                                pidfd = _open_verified_pidfd(
-                                    pid, my_uid, starttime, proc_root=proc_root
-                                )
-                                if pidfd is not None:
-                                    pending_slot[0] = pidfd
-                            if pending_slot[0] < 0:
-                                continue
-                            # Keep SIGINT deferred across SIGSTOP delivery and ownership transfer
-                            # into stopped_handles so an interrupt before SIGSTOP closes
-                            # pending_slot without adding the PID to stopped_handles (rollback
-                            # never SIGCONTs an un-stopped PID), while any attempted SIGSTOP
-                            # transfers ownership to stopped_handles before SIGINT can surface.
-                            with defer_sigint():
-                                try:
-                                    pidfd_send_signal(pending_slot[0], signal.SIGSTOP)
-                                except ProcessLookupError:
-                                    continue
-                                except OSError as sig_exc:
-                                    if sig_exc.errno in {
-                                        errno.ESRCH,
-                                        errno.EPERM,
-                                        errno.EACCES,
-                                        errno.EBADF,
-                                        errno.EINVAL,
-                                    }:
-                                        raise
-                                    stopped_handles.append((pid, starttime, pending_slot[0]))
-                                    pending_slot[0] = -1
-                                    raise
-                                except BaseException:
-                                    stopped_handles.append((pid, starttime, pending_slot[0]))
-                                    pending_slot[0] = -1
-                                    raise
-                                stopped_handles.append((pid, starttime, pending_slot[0]))
-                                pending_slot[0] = -1
-                        except BaseException as exc:
-                            acq_exc = exc
-                            raise
-                        finally:
-                            close_exc = close_fd_slots(pending_slot)
-                            if close_exc is not None and acq_exc is None:
-                                raise close_exc
+                    _stop_verified_pids(pids, stopped_handles, proc_root=proc_root)
                     stopped = [(p, st) for p, st, _fd in stopped_handles]
                     if not stopped:
                         raise IphoneBridgeError(
@@ -1713,28 +1732,33 @@ class TurboPoolMixin(TurboAutomationMixin):
                         cgroup_freeze_file=None,
                         pids=tuple(stopped),
                     )
-                # Persist the provisional thaw record BEFORE closing pidfds so any interrupt
-                # prior to save rolls back/recovers via live handles, and any interrupt after
-                # save hands off seamlessly to guarded _rollback_freeze().
-                write_started = True
-                atomic_write_json(state_file, record.to_dict())
-                saved = True
-                close_tracked_handles(stopped_handles)
-                _clear_thaw_intent_if_unneeded(
-                    state_file.parent, clean_dev, exclude_name=state_file.name
-                )
-                _clear_thaw_repair_marker(state_file.parent, clean_dev)
+                retry_deadline: float | None = None
                 observed_uuid: str | None = None
-                if clean_expected_uuid is not None or pre_freeze_uuid is not None:
-                    observed_uuid = self._probe_device_uuid(clean_dev, timeout=clean_timeout)
-                    if clean_expected_uuid is not None and observed_uuid != clean_expected_uuid:
+                for attempt in range(_SIGSTOP_RETRIES + 1):
+                    # Each sweep must have a provisional thaw record before releasing pidfds.
+                    # Probe inventory before rediscovery so forks during the probe are included.
+                    write_started = True
+                    atomic_write_json(state_file, record.to_dict())
+                    saved = True
+                    close_tracked_handles(stopped_handles)
+                    if attempt == 0:
+                        _clear_thaw_intent_if_unneeded(
+                            state_file.parent, clean_dev, exclude_name=state_file.name
+                        )
+                        _clear_thaw_repair_marker(state_file.parent, clean_dev)
+                    if clean_expected_uuid is not None or pre_freeze_uuid is not None:
+                        observed_uuid = self._probe_device_uuid(
+                            clean_dev, timeout=_freeze_budget(clean_timeout, retry_deadline)
+                        )
+                    if clean_expected_uuid is None:
+                        break
+                    if observed_uuid != clean_expected_uuid:
                         raise FreezeIdentityMismatchError(
                             f"Refusing pinned freeze for native device {clean_dev!r}: "
                             f"post-freeze inventory resolved UUID {observed_uuid!r} "
                             f"(expected {clean_expected_uuid!r})."
                         )
-                if clean_expected_uuid is not None:
-                    self._verify_pinned_freeze_membership(
+                    late = self._verify_pinned_freeze_membership(
                         clean_dev=clean_dev,
                         clean_expected_uuid=clean_expected_uuid,
                         clean_timeout=clean_timeout,
@@ -1743,6 +1767,25 @@ class TurboPoolMixin(TurboAutomationMixin):
                         pre_ps_uuid_bound_pids=ps_uuid_bound_pids,
                         proc_root=proc_root,
                         cgroup_root=cgroup_root,
+                        retry_deadline=retry_deadline,
+                    )
+                    _freeze_budget(clean_timeout, retry_deadline)
+                    if not late:
+                        break
+                    if attempt == _SIGSTOP_RETRIES:
+                        raise FreezeIdentityMismatchError(
+                            f"Refusing pinned freeze for {clean_dev!r}: unstopped "
+                            f"process(es) {late!r} after SIGSTOP retries."
+                        )
+                    if retry_deadline is None:
+                        retry_deadline = time.monotonic() + min(
+                            clean_timeout, _SIGSTOP_RETRY_SECONDS
+                        )
+                    _stop_verified_pids(
+                        late, stopped_handles, proc_root=proc_root, deadline=retry_deadline
+                    )
+                    record = replace(
+                        record, pids=record.pids + tuple((p, st) for p, st, _ in stopped_handles)
                     )
                 expected_post_uuid = (
                     clean_expected_uuid if clean_expected_uuid is not None else pre_freeze_uuid
@@ -1772,6 +1815,12 @@ class TurboPoolMixin(TurboAutomationMixin):
                                 cgroup_ino=eff_cg_ino,
                             )
                     if record is not None and (saved or write_started or not stopped_handles):
+                        if saved and stopped_handles:
+                            # A retry can be interrupted inside SIGSTOP, before record replacement
+                            # or while closing already recorded handles. Include each identity once.
+                            tracked = dict(record.pids)
+                            tracked.update((pid, st) for pid, st, _ in stopped_handles)
+                            record = replace(record, pids=tuple(tracked.items()))
                         self._rollback_freeze(
                             record,
                             state_file,

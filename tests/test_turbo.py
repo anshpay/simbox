@@ -5237,7 +5237,7 @@ def test_round76_pinned_freeze_permission_denied_unmatched_ps_membership_and_ear
     2. Explicit ps_pids whose status/stat raises OSError with live kill(0) fail closed even
        when cmdline does not match _pid_belongs_to_x86sim_device.
     3. UUID-pinned freeze re-verifies process membership and stopped state after SIGSTOP and
-       cgroup freeze, rolling back whenever a late-spawning or unstopped matching process exists.
+       cgroup freeze, allowing bounded retries only for verified late SIGSTOP targets.
     4. Each PID handle enters stopped_handles before SIGSTOP so a KeyboardInterrupt right after
        kernel delivery rolls back or persists a recovery record for that PID."""
     import errno as errno_mod
@@ -5363,6 +5363,7 @@ def test_round76_pinned_freeze_permission_denied_unmatched_ps_membership_and_ear
         proc_dir = case_dir / "proc"
         _mk_proc(proc_dir, 42001, start=100, env=f"SIMULATOR_UDID={udid_a}\x00".encode())
 
+        clock = [0.0]
         sig_log: list[tuple[int, int]] = []
         fd_map: dict[int, tuple[int, int]] = {}
 
@@ -5380,18 +5381,31 @@ def test_round76_pinned_freeze_permission_denied_unmatched_ps_membership_and_ear
             (proc_dir / str(pid) / "stat").write_text(
                 f"{pid} (x86sim) {state_ch} " + " ".join(["0"] * 18) + f" {st} 0 0\n"
             )
-            if sig == signal_mod.SIGSTOP and pid == 42001:
-                if case == "late_sibling":
-                    _mk_proc(
-                        proc_dir, 42002, start=200, env=f"SIMULATOR_UDID={udid_a}\x00".encode()
+            if sig != signal_mod.SIGSTOP or case == "all_stopped":
+                return
+            if pid == 42002 and case == "interrupt":
+                raise KeyboardInterrupt
+            if pid == 42002 and case == "deadline":
+                clock[0] += 1.0
+            if pid == 42001 or case == "storm":
+                _mk_proc(
+                    proc_dir,
+                    pid + 1,
+                    start=st + 100,
+                    state="T" if case == "already_stopped" else "S",
+                    env=f"SIMULATOR_UDID={udid_a}\x00".encode(),
+                )
+                if case in {"unknown", "mismatch"}:
+                    # One unverified sibling must veto the entire batch, including 42002.
+                    env = (
+                        b"PATH=/bin\x00"
+                        if case == "unknown"
+                        else b"SIMULATOR_UDID=22222222-aaaa-4bbb-8ccc-222222222222\x00"
                     )
+                    _mk_proc(proc_dir, 42003, start=300, env=env)
                 elif case == "late_helper_no_name":
-                    _mk_proc(
-                        proc_dir,
-                        42002,
-                        start=200,
-                        cmdline=b"/usr/bin/launchd_sim\x00--bootstrap\x00",
-                        env=f"SIMULATOR_UDID={udid_a}\x00".encode(),
+                    (proc_dir / "42002/cmdline").write_bytes(
+                        b"/usr/bin/launchd_sim\x00--bootstrap\x00"
                     )
 
         client = NativeTurboClient(
@@ -5405,33 +5419,61 @@ def test_round76_pinned_freeze_permission_denied_unmatched_ps_membership_and_ear
             mp.setattr(turbo_pool, "_open_verified_pidfd", _open_pidfd)
             mp.setattr(turbo_pool.signal, "pidfd_send_signal", _send_sig, raising=False)
             mp.setattr(client, "ps", lambda *_a, **_kw: {})
-            if case == "all_stopped":
+            if case == "deadline":
+                mp.setattr(turbo_pool.time, "monotonic", lambda: clock[0])
+            state_file = paths.native_freeze_dir / "phone.json"
+            if case in {"all_stopped", "late_sibling", "late_helper_no_name"}:
                 rec = client.freeze_device(
                     "phone",
                     proc_root=proc_dir,
                     expected_uuid=udid_a,
                     exclusive_cgroup=False,
-                    timeout=0.1,
+                )
+                expected = (
+                    ((42001, 100),) if case == "all_stopped" else ((42001, 100), (42002, 200))
                 )
                 assert rec.device_uuid == udid_a
-                assert rec.pids == ((42001, 100),)
-                assert sig_log == [(42001, int(signal_mod.SIGSTOP))]
+                assert rec.pids == expected
+                assert json.loads(state_file.read_text()) == rec.to_dict()
+                assert sig_log == [(pid, signal_mod.SIGSTOP) for pid, _ in expected]
             else:
-                with pytest.raises(FreezeIdentityMismatchError):
+                error = KeyboardInterrupt if case == "interrupt" else FreezeIdentityMismatchError
+                pattern = {
+                    "storm": "unstopped",
+                    "deadline": "deadline",
+                    "unknown": "42003",
+                    "mismatch": "42003",
+                }.get(case)
+                with pytest.raises(error, match=pattern):
                     client.freeze_device(
                         "phone",
                         proc_root=proc_dir,
                         expected_uuid=udid_a,
                         exclusive_cgroup=False,
-                        timeout=0.05,
+                        timeout=0.05 if case == "not_stopped" else 30.0,
                     )
-                assert sig_log == [
-                    (42001, int(signal_mod.SIGSTOP)),
-                    (42001, int(signal_mod.SIGCONT)),
+                stopped = [42001]
+                if case in {"storm", "interrupt", "deadline"}:
+                    stopped.append(42002)
+                if case == "storm":
+                    stopped.append(42003)
+                assert sig_log == [(pid, signal_mod.SIGSTOP) for pid in stopped] + [
+                    (pid, signal_mod.SIGCONT) for pid in stopped
                 ]
-                assert not (paths.native_freeze_dir / "phone.json").exists()
+                assert not state_file.exists()
 
-    for mcase in ("late_sibling", "late_helper_no_name", "not_stopped", "all_stopped"):
+    for mcase in (
+        "late_sibling",
+        "late_helper_no_name",
+        "already_stopped",
+        "not_stopped",
+        "all_stopped",
+        "unknown",
+        "mismatch",
+        "storm",
+        "interrupt",
+        "deadline",
+    ):
         _run_membership_case(mcase)
 
     # 3d. Pinned cgroup_v2 freeze also fails and rolls back if an unstopped sibling spawns outside.
@@ -5606,7 +5648,7 @@ def test_round77_ps_bound_helpers_post_probe_membership_and_continuous_recovery_
        marker or env UUID in both explicit-PID and scan passes, refuses unverified or
        reused reported helpers, and preserves unpinned name matching.
     2. Final process membership verification runs AFTER the final inventory probe so a
-       process spawned during the inventory probe still triggers rollback.
+       verified process spawned during the inventory probe is included in the freeze.
     3. One continuous recovery scope spans the first freeze effect through provisional
        save and pidfd cleanup (both SIGSTOP and cgroup_v2), so interrupts during pidfd
        close or between cgroup freeze and provisional save roll back or persist recovery."""
@@ -5750,7 +5792,7 @@ def test_round77_ps_bound_helpers_post_probe_membership_and_continuous_recovery_
         ) -> list[dict[str, Any]]:
             _lc[0] += 1
             # On the final post-freeze inventory probe (after SIGSTOP), spawn a late member.
-            if _case == "spawn_during_probe" and _sl:
+            if _case == "spawn_during_probe" and _sl and not (_pd / "52002").exists():
                 _mk_proc(
                     _pd,
                     52002,
@@ -5772,30 +5814,17 @@ def test_round77_ps_bound_helpers_post_probe_membership_and_continuous_recovery_
             mp.setattr(turbo_pool, "_open_verified_pidfd", _open_p)
             mp.setattr(turbo_pool.signal, "pidfd_send_signal", _send_p, raising=False)
             mp.setattr(client, "ps", _ps_devs)
-            if probe_case == "stable":
-                rec = client.freeze_device(
-                    "phone",
-                    proc_root=proc_dir,
-                    expected_uuid=udid_a,
-                    exclusive_cgroup=False,
-                    timeout=0.5,
-                )
-                assert rec.device_uuid == udid_a
-                assert sig_log == [(52001, int(signal_mod.SIGSTOP))]
-            else:
-                with pytest.raises(FreezeIdentityMismatchError, match="unstopped"):
-                    client.freeze_device(
-                        "phone",
-                        proc_root=proc_dir,
-                        expected_uuid=udid_a,
-                        exclusive_cgroup=False,
-                        timeout=0.5,
-                    )
-                assert sig_log == [
-                    (52001, int(signal_mod.SIGSTOP)),
-                    (52001, int(signal_mod.SIGCONT)),
-                ]
-                assert not (paths.native_freeze_dir / "phone.json").exists()
+            rec = client.freeze_device(
+                "phone",
+                proc_root=proc_dir,
+                expected_uuid=udid_a,
+                exclusive_cgroup=False,
+                timeout=0.5,
+            )
+            assert rec.device_uuid == udid_a
+            expected = ((52001, 101),) if probe_case == "stable" else ((52001, 101), (52002, 202))
+            assert rec.pids == expected
+            assert sig_log == [(pid, signal_mod.SIGSTOP) for pid, _ in expected]
 
     # --- 3. Outside #1 (pool.py:1508-1511) & R78/R79: Continuous recovery scope across
     # handle close (both pre-close interruption and completed-close + fd-reuse interruption) ---
