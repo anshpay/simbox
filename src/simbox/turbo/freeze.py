@@ -2088,8 +2088,8 @@ def _record_deferred_sigint(_signum: int, _frame: Any) -> None:
 
 
 @contextlib.contextmanager
-def _defer_sigint() -> Iterator[None]:
-    """Defer ``SIGINT`` across a short descriptor-close and ownership-update critical section.
+def _defer_sigint_core() -> Iterator[None]:
+    """Defer ``SIGINT`` across a short descriptor-open/close and ownership-update section.
 
     On the main thread, installs a deferring Python ``SIGINT`` handler alongside thread-level
     ``SIG_BLOCK`` so a ``SIGINT`` delivered to any thread (including an unmasked sibling thread)
@@ -2189,27 +2189,42 @@ def _defer_sigint() -> Iterator[None]:
                 signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT})
 
 
+@contextlib.contextmanager
+def _defer_sigint() -> Iterator[None]:
+    """Defer ``SIGINT`` across a short descriptor-open/close and ownership-update section."""
+    with _defer_sigint_core():
+        yield
+
+
 def _run_deferred_drain(
     has_remaining: Callable[[], bool],
     drain_fn: Callable[[], None],
     exc_box: list[BaseException],
 ) -> BaseException | None:
-    """Run ``drain_fn`` under ``_defer_sigint()``, draining untouched fds on entry interrupt."""
-    for attempt in range(2):
+    """Run ``drain_fn`` only while SIGINT is deferred; never run an unprotected fallback.
+
+    Untouched descriptors remain owned whenever deferral entry is interrupted before
+    ``drain_fn`` starts, and retries always run under ``_defer_sigint()`` or the protected
+    ``_defer_sigint_core()`` fallback so an interrupt cannot clear ownership before ``close``.
+    """
+    for _ in range(2):
         if not has_remaining():
-            break
+            return exc_box[0] if exc_box else None
         try:
             with _defer_sigint():
                 drain_fn()
         except BaseException as exc:
             if not exc_box:
                 exc_box.append(exc)
-            if attempt == 1 and has_remaining():
-                try:
-                    drain_fn()
-                except BaseException as fb_exc:
-                    if not exc_box:
-                        exc_box.append(fb_exc)
+    for _ in range(8):
+        if not has_remaining():
+            break
+        try:
+            with _defer_sigint_core():
+                drain_fn()
+        except BaseException as exc:
+            if not exc_box:
+                exc_box.append(exc)
     return exc_box[0] if exc_box else None
 
 
@@ -2519,6 +2534,7 @@ open_dedicated_cgroup_freeze_fd = _open_dedicated_cgroup_freeze_fd
 read_cgroup_events_frozen = _read_cgroup_events_frozen
 wait_cgroup_frozen = _wait_cgroup_frozen
 find_dedicated_cgroup_freeze_file = _find_dedicated_cgroup_freeze_file
+defer_sigint = _defer_sigint
 close_fd_slots = _close_fd_slots
 close_tracked_handles = _close_tracked_handles
 pop_and_close_last_handle = _pop_and_close_last_handle

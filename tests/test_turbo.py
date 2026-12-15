@@ -6543,7 +6543,9 @@ def test_round79_fd_reuse_cgroup_rollback_uncertain_save_and_refreeze_safety(
         for helper_kind in ("fd_slots", "tracked_handles", "pop_last"):
             fd0 = os.open(os.devnull, os.O_RDONLY)
             fd1 = os.open(os.devnull, os.O_RDONLY)
+            owned_fds: set[int] = {fd0, fd1}
             reused_holder: list[int] = []
+            reused_owned: set[int] = set()
             sib_ready = threading_mod.Event()
             sib_go = threading_mod.Event()
             sib_done = threading_mod.Event()
@@ -6553,11 +6555,14 @@ def test_round79_fd_reuse_cgroup_rollback_uncertain_save_and_refreeze_safety(
                 _go: threading_mod.Event = sib_go,
                 _done: threading_mod.Event = sib_done,
                 _reused: list[int] = reused_holder,
+                _reused_owned: set[int] = reused_owned,
             ) -> None:
                 # Thread starts BEFORE main thread masks SIGINT so SIGINT is unmasked here.
                 _ready.set()
                 _go.wait(timeout=5.0)
-                _reused.append(os.open(os.devnull, os.O_RDONLY))
+                new_fd = os.open(os.devnull, os.O_RDONLY)
+                _reused.append(new_fd)
+                _reused_owned.add(new_fd)
                 os.kill(os.getpid(), signal_mod.SIGINT)
                 _done.set()
 
@@ -6575,8 +6580,10 @@ def test_round79_fd_reuse_cgroup_rollback_uncertain_save_and_refreeze_safety(
                 _trig: list[bool] = triggered,
                 _go: threading_mod.Event = sib_go,
                 _done: threading_mod.Event = sib_done,
+                _owned: set[int] = owned_fds,
                 _rc: Any = real_close,
             ) -> None:
+                _owned.discard(fd)
                 _rc(fd)
                 if fd == _first and not _trig[0]:
                     _trig[0] = True
@@ -6601,6 +6608,7 @@ def test_round79_fd_reuse_cgroup_rollback_uncertain_save_and_refreeze_safety(
                     assert handles == [(1001, 11, fd0)]
                     # Remaining untouched handle still open and owned until closed.
                     assert fcntl_mod.fcntl(fd0, fcntl_mod.F_GETFD) >= 0
+                    owned_fds.discard(fd0)
                     real_close(fd0)
                 sib.join(timeout=5.0)
                 assert len(reused_holder) == 1
@@ -6619,15 +6627,21 @@ def test_round79_fd_reuse_cgroup_rollback_uncertain_save_and_refreeze_safety(
                         signal_mod.SIG_BLOCK, set()
                     )
             finally:
-                for rfd in reused_holder:
+                for rfd in list(reused_owned):
+                    reused_owned.discard(rfd)
                     with contextlib.suppress(OSError):
                         real_close(rfd)
-                for fd in (fd0, fd1):
-                    if fd not in reused_holder:
-                        with contextlib.suppress(OSError):
-                            real_close(fd)
+                for fd in list(owned_fds):
+                    owned_fds.discard(fd)
+                    with contextlib.suppress(OSError):
+                        real_close(fd)
     finally:
         signal_mod.signal(signal_mod.SIGINT, orig_sigint_handler)
+
+    # Isolate synthetic PIDs from test runner PID/PPID for cgroup and pool fixtures below
+    # (kept below Case 1 so the real-SIGINT sibling test uses the actual process PID).
+    monkeypatch.setattr(os, "getpid", lambda: 99991)
+    monkeypatch.setattr(os, "getppid", lambda: 99990)
 
     # --- 2. PRRT_kwDOWLcHvc7ELuiS: Close-interrupted cgroup rollback refuses replaced inode ---
     rep_dir = tmp_path / "cg-close-replaced-inode"
@@ -6685,10 +6699,6 @@ def test_round79_fd_reuse_cgroup_rollback_uncertain_save_and_refreeze_safety(
     assert (rep_leaf / "cgroup.freeze").read_text(encoding="utf-8").strip() == "1"
     # Verify original stat was captured so we know identity actually changed.
     assert (os.stat(rep_leaf).st_dev, os.stat(rep_leaf).st_ino) != (orig_st.st_dev, orig_st.st_ino)
-
-    # Isolate synthetic PIDs from test runner PID/PPID for pool tests below.
-    monkeypatch.setattr(os, "getpid", lambda: 99991)
-    monkeypatch.setattr(os, "getppid", lambda: 99990)
 
     def _mk_proc(root: Path, pid: int, *, start: int, state: str = "T") -> Path:
         pdir = root / str(pid)
@@ -7062,3 +7072,352 @@ def test_round79_fd_reuse_cgroup_rollback_uncertain_save_and_refreeze_safety(
     t1_done_idx = s_events.index("t1:refreeze_done:True")
     t2_indices = [i for i, ev in enumerate(s_events) if ev.startswith("t2:")]
     assert t2_indices and all(i > t1_done_idx for i in t2_indices)
+
+
+def test_round80_protected_drain_fallback_pidfd_acq_defer_and_rollback_cancel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR R80 Additional #1, PRRT_kwDOWLcHvc7EMJzS, and PRRT_kwDOWLcHvc7EMJzX:
+    1. _run_deferred_drain never runs an unprotected fallback after repeated _defer_sigint entry
+       interrupts: the fallback runs under protected _defer_sigint_core(), and if even
+       _defer_sigint_core() cannot enter, untouched descriptors stay owned rather than cleared.
+    2. SIGINT delivered during _open_verified_pidfd across _refreeze_resumed_pids_best_effort,
+       _resume_verified_pid, _thaw_record_best_effort, and freeze_device's initial SIGSTOP loop
+       is deferred until the returned pidfd is registered, so cleanup closes it without leaking.
+    3. Cancellation intercepted by close_fd_slots() inside _thaw_record_best_effort propagates
+       through _rollback_freeze after finishing bookkeeping for already-resumed/remaining PIDs."""
+    import errno as errno_mod
+    import fcntl as fcntl_mod
+    import signal as signal_mod
+
+    import simbox.turbo.freeze as turbo_freeze
+    import simbox.turbo.pool as turbo_pool
+    from simbox.turbo.freeze import (
+        FreezeIdentityMismatchError,
+        FrozenDeviceRecord,
+        close_fd_slots,
+        close_tracked_handles,
+        pop_and_close_last_handle,
+        thaw_intent_paths,
+    )
+
+    real_close = os.close
+    real_kill = os.kill
+    real_pid = os.getpid()
+    my_uid = os.geteuid()
+    udid_a = "33333333-aaaa-4bbb-8ccc-333333333333"
+
+    orig_sigint = signal_mod.getsignal(signal_mod.SIGINT)
+    signal_mod.signal(signal_mod.SIGINT, signal_mod.default_int_handler)
+    try:
+        # --- 1a. Double _defer_sigint entry KI still runs protected _defer_sigint_core() ---
+        for helper_kind in ("fd_slots", "tracked_handles", "pop_last"):
+            fd_a = os.open(os.devnull, os.O_RDONLY)
+            fd_b = os.open(os.devnull, os.O_RDONLY)
+            owned = {fd_a, fd_b}
+            handlers_seen: list[Any] = []
+            entry_calls = [0]
+
+            @contextlib.contextmanager
+            def _always_fail_defer(_calls: list[int] = entry_calls) -> Iterator[None]:
+                _calls[0] += 1
+                raise KeyboardInterrupt(f"entry interrupt #{_calls[0]}")
+                yield  # pragma: no cover
+
+            def _spy_close(
+                fd: int,
+                *,
+                _owned: set[int] = owned,
+                _seen: list[Any] = handlers_seen,
+            ) -> None:
+                _seen.append(signal_mod.getsignal(signal_mod.SIGINT))
+                _owned.discard(fd)
+                real_close(fd)
+
+            try:
+                with monkeypatch.context() as mp:
+                    mp.setattr(turbo_freeze, "_defer_sigint", _always_fail_defer)
+                    if helper_kind == "fd_slots":
+                        slots = [fd_a, fd_b]
+                        exc = close_fd_slots(slots, closer=_spy_close)
+                        assert isinstance(exc, KeyboardInterrupt)
+                        assert slots == [-1, -1]
+                        assert len(handlers_seen) == 2
+                    elif helper_kind == "tracked_handles":
+                        handles = [(101, 1, fd_a), (102, 2, fd_b)]
+                        with pytest.raises(KeyboardInterrupt, match="entry interrupt #1"):
+                            close_tracked_handles(handles, closer=_spy_close)
+                        assert handles == []
+                        assert len(handlers_seen) == 2
+                    else:
+                        handles = [(101, 1, fd_a), (102, 2, fd_b)]
+                        with pytest.raises(KeyboardInterrupt, match="entry interrupt #1"):
+                            pop_and_close_last_handle(handles, closer=_spy_close)
+                        assert handles == [(101, 1, fd_a)]
+                        assert len(handlers_seen) == 1
+                        assert fd_a in owned
+                assert entry_calls[0] == 2
+                # Every close inside the fallback ran with the deferring handler installed.
+                assert all(h is turbo_freeze._record_deferred_sigint for h in handlers_seen)
+            finally:
+                for fd in list(owned):
+                    owned.discard(fd)
+                    with contextlib.suppress(OSError):
+                        real_close(fd)
+
+        # --- 1b. If even _defer_sigint_core() cannot enter, untouched fds stay owned ---
+        fd_keep = os.open(os.devnull, os.O_RDONLY)
+        owned_keep = {fd_keep}
+        closed_keep: list[int] = []
+
+        @contextlib.contextmanager
+        def _never_enter() -> Iterator[None]:
+            raise KeyboardInterrupt("cannot enter deferral")
+            yield  # pragma: no cover
+
+        try:
+            slots_keep = [fd_keep]
+            handles_keep = [(201, 1, fd_keep)]
+            with monkeypatch.context() as mp:
+                mp.setattr(turbo_freeze, "_defer_sigint", _never_enter)
+                mp.setattr(turbo_freeze, "_defer_sigint_core", _never_enter)
+                exc_k = close_fd_slots(slots_keep, closer=closed_keep.append)
+                assert isinstance(exc_k, KeyboardInterrupt)
+                with pytest.raises(KeyboardInterrupt, match="cannot enter deferral"):
+                    close_tracked_handles(handles_keep, closer=closed_keep.append)
+                with pytest.raises(KeyboardInterrupt, match="cannot enter deferral"):
+                    pop_and_close_last_handle(handles_keep, closer=closed_keep.append)
+            assert closed_keep == []
+            assert slots_keep == [fd_keep]
+            assert handles_keep == [(201, 1, fd_keep)]
+            assert fcntl_mod.fcntl(fd_keep, fcntl_mod.F_GETFD) >= 0
+        finally:
+            for fd in list(owned_keep):
+                owned_keep.discard(fd)
+                with contextlib.suppress(OSError):
+                    real_close(fd)
+
+        # --- 2. PRRT_kwDOWLcHvc7EMJzS: Real SIGINT during pidfd acquisition never leaks ---
+        monkeypatch.setattr(os, "getpid", lambda: 99991)
+        monkeypatch.setattr(os, "getppid", lambda: 99990)
+
+        for site in ("refreeze", "resume", "thaw_best_effort", "freeze_sigstop"):
+            site_paths = SimboxPaths(home=tmp_path / f"acq-sigint-{site}")
+            site_paths.native_freeze_dir.mkdir(parents=True, exist_ok=True)
+            opened_site_fds: list[int] = []
+            closed_site_fds: list[int] = []
+            live_site_fds: set[int] = set()
+            sigs_site: list[tuple[int, int]] = []
+
+            def _open_with_sigint(
+                pid: int,
+                *_a: Any,
+                _opened: list[int] = opened_site_fds,
+                _live: set[int] = live_site_fds,
+                **_kw: Any,
+            ) -> int:
+                fd = os.open(os.devnull, os.O_RDONLY)
+                _opened.append(fd)
+                _live.add(fd)
+                # Queue a real SIGINT while inside defer_sigint(): must wait until fd is registered.
+                real_kill(real_pid, signal_mod.SIGINT)
+                return fd
+
+            def _track_close(
+                fd: int,
+                *,
+                _live: set[int] = live_site_fds,
+                _closed: list[int] = closed_site_fds,
+            ) -> None:
+                if fd in _live:
+                    _live.discard(fd)
+                    _closed.append(fd)
+                real_close(fd)
+
+            site_client = NativeTurboClient(paths=site_paths, list_devices_fn=lambda: [])
+            try:
+                with monkeypatch.context() as mp:
+                    mp.setattr(turbo_pool, "_open_verified_pidfd", _open_with_sigint)
+                    mp.setattr(
+                        turbo_pool.signal,
+                        "pidfd_send_signal",
+                        lambda fd, sig, _s=sigs_site: _s.append((fd, int(sig))),
+                        raising=False,
+                    )
+                    mp.setattr(os, "close", _track_close)
+                    if site == "refreeze":
+                        with pytest.raises(KeyboardInterrupt):
+                            turbo_pool._refreeze_resumed_pids_best_effort(
+                                [(80001, 801)],
+                                clean_dev="phone",
+                                my_uid=my_uid,
+                                proc_root=tmp_path,
+                                freeze_dir=site_paths.native_freeze_dir,
+                            )
+                    elif site == "resume":
+                        maybe_res: list[tuple[int, int]] = []
+                        with pytest.raises(KeyboardInterrupt):
+                            turbo_pool._resume_verified_pid(
+                                80001,
+                                801,
+                                clean_dev="phone",
+                                my_uid=my_uid,
+                                proc_root=tmp_path,
+                                maybe_resumed_pids=maybe_res,
+                                on_before_signal=lambda: None,
+                                on_not_resumed=lambda: None,
+                            )
+                        assert maybe_res == []
+                    elif site == "thaw_best_effort":
+                        rec_t = FrozenDeviceRecord(
+                            device="phone",
+                            method="sigstop",
+                            frozen_at="2026-12-15T00:00:00+00:00",
+                            cgroup_freeze_file=None,
+                            pids=((80001, 801),),
+                        )
+                        with pytest.raises(KeyboardInterrupt):
+                            site_client._thaw_record_best_effort(rec_t, proc_root=tmp_path)
+                    else:
+                        mp.setattr(
+                            turbo_pool,
+                            "_discover_device_pids",
+                            lambda *_a, **_kw: [(80001, 801)],
+                        )
+                        mp.setattr(site_client, "ps", lambda *_a, **_kw: {})
+                        with pytest.raises(KeyboardInterrupt):
+                            site_client.freeze_device("phone", exclusive_cgroup=False)
+                        assert not (site_paths.native_freeze_dir / "phone.json").exists()
+                assert len(opened_site_fds) == 1
+                assert closed_site_fds == opened_site_fds
+                assert live_site_fds == set()
+                assert sigs_site == []
+                with pytest.raises(OSError, match=r"\S") as fd_err:
+                    fcntl_mod.fcntl(opened_site_fds[0], fcntl_mod.F_GETFD)
+                assert fd_err.value.errno == errno_mod.EBADF
+            finally:
+                for fd in list(live_site_fds):
+                    live_site_fds.discard(fd)
+                    with contextlib.suppress(OSError):
+                        real_close(fd)
+    finally:
+        signal_mod.signal(signal_mod.SIGINT, orig_sigint)
+
+    # --- 3. PRRT_kwDOWLcHvc7EMJzX: Cancellation in _thaw_record_best_effort cleanup propagates ---
+    for pid_count in (1, 2):
+        rb_dir = tmp_path / f"rb-cancel-{pid_count}"
+        rb_paths = SimboxPaths(home=rb_dir / "home")
+        rb_proc = rb_dir / "proc"
+        rb_pids = [(81001, 811)] if pid_count == 1 else [(81001, 811), (81002, 812)]
+        for rpid, rst in rb_pids:
+            pdir = rb_proc / str(rpid)
+            pdir.mkdir(parents=True, exist_ok=True)
+            (pdir / "status").write_text(
+                f"Name:\tx86sim\nUid:\t{my_uid}\t{my_uid}\t{my_uid}\t{my_uid}\n"
+            )
+            (pdir / "stat").write_text(
+                f"{rpid} (x86sim) S " + " ".join(["0"] * 18) + f" {rst} 0 0\n"
+            )
+            (pdir / "cmdline").write_bytes(b"/usr/bin/x86sim\x00--device\x00device-a64-phone\x00")
+            (pdir / "environ").write_bytes(f"SIMULATOR_UDID={udid_a}\x00".encode())
+        rb_fds: dict[int, int] = {}
+        rb_cont_fds: set[int] = set()
+        rb_sigs: list[tuple[int, int]] = []
+        rb_ki_fired = [False]
+        rb_live_fds: set[int] = set()
+
+        def _rb_open(
+            pid: int,
+            *_a: Any,
+            _m: dict[int, int] = rb_fds,
+            _live: set[int] = rb_live_fds,
+            **_kw: Any,
+        ) -> int:
+            fd = os.open(os.devnull, os.O_RDONLY)
+            _m[fd] = pid
+            _live.add(fd)
+            return fd
+
+        def _rb_send(
+            fd: int,
+            sig: int,
+            *_a: Any,
+            _m: dict[int, int] = rb_fds,
+            _sigs: list[tuple[int, int]] = rb_sigs,
+            _cf: set[int] = rb_cont_fds,
+        ) -> None:
+            _sigs.append((_m[fd], int(sig)))
+            if sig == signal_mod.SIGCONT:
+                _cf.add(fd)
+
+        def _rb_close(
+            fd: int,
+            *,
+            _cf: set[int] = rb_cont_fds,
+            _fired: list[bool] = rb_ki_fired,
+            _live: set[int] = rb_live_fds,
+        ) -> None:
+            _live.discard(fd)
+            real_close(fd)
+            if fd in _cf and not _fired[0]:
+                _fired[0] = True
+                raise KeyboardInterrupt("cancelled closing rollback pidfd")
+
+        rb_client = NativeTurboClient(paths=rb_paths, list_devices_fn=lambda: [])
+        probe_calls = [0]
+
+        def _rb_probe(
+            _dev: str,
+            *,
+            timeout: float = 10.0,
+            _pc: list[int] = probe_calls,
+        ) -> str:
+            _pc[0] += 1
+            # Match expected UUID pre-freeze, mismatch post-freeze to trigger rollback.
+            return udid_a if _pc[0] <= 2 else "44444444-aaaa-4bbb-8ccc-444444444444"
+
+        try:
+            with monkeypatch.context() as mp:
+                mp.setattr(os, "kill", lambda pid, sig: None)
+                mp.setattr(
+                    turbo_pool,
+                    "_discover_device_pids",
+                    lambda *_a, _p=rb_pids, **_kw: list(_p),
+                )
+                mp.setattr(turbo_pool, "_open_verified_pidfd", _rb_open)
+                mp.setattr(turbo_pool.signal, "pidfd_send_signal", _rb_send, raising=False)
+                mp.setattr(rb_client, "ps", lambda *_a, **_kw: {})
+                mp.setattr(rb_client, "_probe_device_uuid", _rb_probe)
+                mp.setattr(os, "close", _rb_close)
+                with pytest.raises(KeyboardInterrupt, match="rollback pidfd") as ki_rb:
+                    rb_client.freeze_device(
+                        "phone",
+                        proc_root=rb_proc,
+                        expected_uuid=udid_a,
+                        exclusive_cgroup=False,
+                    )
+            assert rb_ki_fired[0] is True
+            assert isinstance(ki_rb.value.__context__, FreezeIdentityMismatchError)
+            assert rb_live_fds == set()
+            state_f = rb_paths.native_freeze_dir / "phone.json"
+            intents_rb = [
+                p for p in thaw_intent_paths(rb_paths.native_freeze_dir, "phone") if p.exists()
+            ]
+            if pid_count == 1:
+                # Single PID was already resumed before close cancellation: bookkeeping cleaned up
+                # phone.json and thaw intent, then propagated KeyboardInterrupt.
+                assert (81001, int(signal_mod.SIGCONT)) in rb_sigs
+                assert not state_f.exists()
+                assert not intents_rb
+            else:
+                # Cancellation after PID 1 stopped rollback before PID 2: recovery state and
+                # thaw intent remain on disk so PID 2 stays recoverable, then KI propagated.
+                assert (81001, int(signal_mod.SIGCONT)) in rb_sigs
+                assert (81002, int(signal_mod.SIGCONT)) not in rb_sigs
+                assert state_f.exists()
+                assert intents_rb
+        finally:
+            for fd in list(rb_live_fds):
+                rb_live_fds.discard(fd)
+                with contextlib.suppress(OSError):
+                    real_close(fd)

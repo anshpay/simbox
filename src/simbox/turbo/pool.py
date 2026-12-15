@@ -52,6 +52,7 @@ from simbox.turbo.freeze import (
     check_json_nesting_depth,
     close_fd_slots,
     close_tracked_handles,
+    defer_sigint,
     dir_advisory_lock,
     discover_device_pids,
     find_dedicated_cgroup_freeze_file,
@@ -746,8 +747,11 @@ def _refreeze_resumed_pids_best_effort(
             fd_slot = [-1]
             body_exc: BaseException | None = None
             try:
-                r_pidfd = _open_verified_pidfd(r_pid, my_uid, r_start, proc_root=proc_root)
-                if r_pidfd is None:
+                with defer_sigint():
+                    r_pidfd = _open_verified_pidfd(r_pid, my_uid, r_start, proc_root=proc_root)
+                    if r_pidfd is not None:
+                        fd_slot[0] = r_pidfd
+                if fd_slot[0] < 0:
                     try:
                         cur = read_proc_uid_state_and_starttime(
                             r_pid, proc_root=proc_root, raise_on_io_error=True
@@ -765,8 +769,7 @@ def _refreeze_resumed_pids_best_effort(
                         clean_dev,
                     )
                     continue
-                fd_slot[0] = r_pidfd
-                signal.pidfd_send_signal(r_pidfd, signal.SIGSTOP)
+                signal.pidfd_send_signal(fd_slot[0], signal.SIGSTOP)
                 signaled.append((r_pid, r_start))
             except ProcessLookupError:
                 continue
@@ -889,14 +892,16 @@ def _resume_verified_pid(
     pidfd_slot = [-1]
     body_exc: BaseException | None = None
     try:
-        pidfd = _open_verified_pidfd(pid, my_uid, starttime, proc_root=proc_root)
-        if pidfd is None:
+        with defer_sigint():
+            pidfd = _open_verified_pidfd(pid, my_uid, starttime, proc_root=proc_root)
+            if pidfd is not None:
+                pidfd_slot[0] = pidfd
+        if pidfd_slot[0] < 0:
             return False
-        pidfd_slot[0] = pidfd
         on_before_signal()
         maybe_resumed_pids.append((pid, starttime))
         try:
-            signal.pidfd_send_signal(pidfd, signal.SIGCONT)
+            signal.pidfd_send_signal(pidfd_slot[0], signal.SIGCONT)
         except ProcessLookupError:
             maybe_resumed_pids.pop()
             on_not_resumed()
@@ -1647,14 +1652,32 @@ class TurboPoolMixin(TurboAutomationMixin):
                 else:
                     my_uid = os.geteuid()
                     for pid, starttime in pids:
-                        pidfd = _open_verified_pidfd(pid, my_uid, starttime, proc_root=proc_root)
-                        if pidfd is None:
-                            continue
-                        # Record each handle before sending SIGSTOP so an interrupt right
-                        # after kernel delivery still rolls back or persists recovery state.
-                        stopped_handles.append((pid, starttime, pidfd))
+                        pending_slot = [-1]
+                        acq_exc: BaseException | None = None
                         try:
-                            signal.pidfd_send_signal(pidfd, signal.SIGSTOP)
+                            with defer_sigint():
+                                pidfd = _open_verified_pidfd(
+                                    pid, my_uid, starttime, proc_root=proc_root
+                                )
+                                if pidfd is not None:
+                                    pending_slot[0] = pidfd
+                            if pending_slot[0] < 0:
+                                continue
+                            # Transfer ownership to stopped_handles with SIGINT deferred right
+                            # before SIGSTOP so an interrupt before SIGSTOP closes the unused
+                            # pidfd cleanly without falsely recording an un-stopped PID.
+                            with defer_sigint():
+                                stopped_handles.append((pid, starttime, pending_slot[0]))
+                                pending_slot[0] = -1
+                        except BaseException as exc:
+                            acq_exc = exc
+                            raise
+                        finally:
+                            close_exc = close_fd_slots(pending_slot)
+                            if close_exc is not None and acq_exc is None:
+                                raise close_exc
+                        try:
+                            signal.pidfd_send_signal(stopped_handles[-1][2], signal.SIGSTOP)
                         except ProcessLookupError:
                             pop_and_close_last_handle(stopped_handles)
                             continue
@@ -1861,122 +1884,134 @@ class TurboPoolMixin(TurboAutomationMixin):
                     )
                     return
         resumed_pids: list[int] = []
+        rollback_cancel: list[BaseException] = []
         restored = self._thaw_record_best_effort(
             record,
             proc_root=proc_root,
             cgroup_root=cgroup_root,
             resumed_out=resumed_pids,
+            cancel_out=rollback_cancel,
         )
-        if restored:
-            # An atomic write can be interrupted after rename but before it returns.
-            if (
-                saved
-                or (disk_record is not None and disk_record.to_dict() == record.to_dict())
-                or _read_bounded_json_file(state_file, max_bytes=_MAX_FREEZE_STATE_BYTES)
-                == record.to_dict()
-            ):
-                try:
-                    state_file.unlink(missing_ok=True)
-                except OSError as exc:
-                    logger.warning("Failed to remove freeze state file %s: %s", state_file, exc)
-                    inv_status, inv_exc = _finalize_in_place_invalidation(
-                        state_file.parent,
-                        record.device,
-                        state_file,
-                        intent_path,
-                        record_fp=disk_record_fp,
-                        record_sha256=disk_record_sha256,
-                    )
-                    if inv_status == "confirmed":
-                        logger.warning(
-                            "Invalidated un-unlinkable freeze state file %s in place during "
-                            "freeze rollback",
-                            state_file,
-                        )
-                    elif inv_status == "uncertain":
-                        guard_note = (
-                            "keeping thaw-intent guard on disk"
-                            if intent_path is not None
-                            else "no thaw-intent guard was recorded"
-                        )
-                        logger.warning(
-                            "Freeze rollback resumed %r, but durability of in-place clearing for "
-                            "%s is uncertain (%s); %s",
-                            record.device,
-                            state_file,
-                            inv_exc,
-                            guard_note,
-                        )
-                    else:
-                        guard_note = (
-                            "keeping thaw-intent guard on disk"
-                            if intent_path is not None
-                            else "no thaw-intent guard was recorded"
-                        )
-                        logger.warning(
-                            "Freeze rollback resumed %r, but %s remained intact after in-place "
-                            "clearing failed (%s); %s",
-                            record.device,
-                            state_file,
-                            inv_exc,
-                            guard_note,
-                        )
-                else:
+        bookkeeping_exc: BaseException | None = None
+        try:
+            if restored:
+                # An atomic write can be interrupted after rename but before it returns.
+                if (
+                    saved
+                    or (disk_record is not None and disk_record.to_dict() == record.to_dict())
+                    or _read_bounded_json_file(state_file, max_bytes=_MAX_FREEZE_STATE_BYTES)
+                    == record.to_dict()
+                ):
                     try:
-                        fsync_dir_strict(state_file.parent)
-                    except OSError as sync_exc:
-                        guard_note = (
-                            "keeping thaw-intent guard on disk"
-                            if intent_path is not None
-                            else "no thaw-intent guard was recorded"
-                        )
-                        logger.warning(
-                            "Freeze rollback unlinked %s, but confirming directory removal "
-                            "durability failed (%s); %s",
-                            state_file,
-                            sync_exc,
-                            guard_note,
-                        )
-                    else:
-                        _clear_thaw_intent_if_unneeded(
+                        state_file.unlink(missing_ok=True)
+                    except OSError as exc:
+                        logger.warning("Failed to remove freeze state file %s: %s", state_file, exc)
+                        inv_status, inv_exc = _finalize_in_place_invalidation(
                             state_file.parent,
                             record.device,
+                            state_file,
                             intent_path,
-                            exclude_name=state_file.name,
                             record_fp=disk_record_fp,
                             record_sha256=disk_record_sha256,
                         )
-            elif intent_path is not None:
-                _clear_thaw_intent_if_unneeded(
+                        if inv_status == "confirmed":
+                            logger.warning(
+                                "Invalidated un-unlinkable freeze state file %s in place during "
+                                "freeze rollback",
+                                state_file,
+                            )
+                        elif inv_status == "uncertain":
+                            guard_note = (
+                                "keeping thaw-intent guard on disk"
+                                if intent_path is not None
+                                else "no thaw-intent guard was recorded"
+                            )
+                            logger.warning(
+                                "Freeze rollback resumed %r, but durability of in-place clearing "
+                                "for %s is uncertain (%s); %s",
+                                record.device,
+                                state_file,
+                                inv_exc,
+                                guard_note,
+                            )
+                        else:
+                            guard_note = (
+                                "keeping thaw-intent guard on disk"
+                                if intent_path is not None
+                                else "no thaw-intent guard was recorded"
+                            )
+                            logger.warning(
+                                "Freeze rollback resumed %r, but %s remained intact after in-place "
+                                "clearing failed (%s); %s",
+                                record.device,
+                                state_file,
+                                inv_exc,
+                                guard_note,
+                            )
+                    else:
+                        try:
+                            fsync_dir_strict(state_file.parent)
+                        except OSError as sync_exc:
+                            guard_note = (
+                                "keeping thaw-intent guard on disk"
+                                if intent_path is not None
+                                else "no thaw-intent guard was recorded"
+                            )
+                            logger.warning(
+                                "Freeze rollback unlinked %s, but confirming directory removal "
+                                "durability failed (%s); %s",
+                                state_file,
+                                sync_exc,
+                                guard_note,
+                            )
+                        else:
+                            _clear_thaw_intent_if_unneeded(
+                                state_file.parent,
+                                record.device,
+                                intent_path,
+                                exclude_name=state_file.name,
+                                record_fp=disk_record_fp,
+                                record_sha256=disk_record_sha256,
+                            )
+                elif intent_path is not None:
+                    _clear_thaw_intent_if_unneeded(
+                        state_file.parent,
+                        record.device,
+                        intent_path,
+                        exclude_name="",
+                        record_fp=disk_record_fp,
+                        record_sha256=disk_record_sha256,
+                    )
+                return
+            if not resumed_pids and not rollback_cancel and intent_path is not None:
+                _restore_prior_thaw_intent_or_clear(
                     state_file.parent,
                     record.device,
                     intent_path,
-                    exclude_name="",
-                    record_fp=disk_record_fp,
-                    record_sha256=disk_record_sha256,
+                    exclude_name=state_file.name,
+                    drop_fp=disk_record_fp,
+                    drop_sha256=disk_record_sha256,
                 )
-            return
-        if not resumed_pids and intent_path is not None:
-            _restore_prior_thaw_intent_or_clear(
-                state_file.parent,
+            if not saved:
+                # Retry the initial write if storage failed and the device is still paused.
+                try:
+                    atomic_write_json(state_file, record.to_dict())
+                except OSError as exc:
+                    logger.error(
+                        "Freeze rollback and recovery write to %s failed: %s", state_file, exc
+                    )
+                    return
+            logger.warning(
+                "Freeze rollback incomplete. Recovery record at %s for 'simbox turbo thaw %s'.",
+                state_file,
                 record.device,
-                intent_path,
-                exclude_name=state_file.name,
-                drop_fp=disk_record_fp,
-                drop_sha256=disk_record_sha256,
             )
-        if not saved:
-            # Retry the initial write if storage failed and the device is still paused.
-            try:
-                atomic_write_json(state_file, record.to_dict())
-            except OSError as exc:
-                logger.error("Freeze rollback and recovery write to %s failed: %s", state_file, exc)
-                return
-        logger.warning(
-            "Freeze rollback incomplete. Recovery record at %s for 'simbox turbo thaw %s'.",
-            state_file,
-            record.device,
-        )
+        except BaseException as exc:
+            bookkeeping_exc = exc
+            raise
+        finally:
+            if rollback_cancel and bookkeeping_exc is None:
+                raise rollback_cancel[0]
 
     def _thaw_record_best_effort(
         self,
@@ -1985,6 +2020,7 @@ class TurboPoolMixin(TurboAutomationMixin):
         proc_root: Path | None = None,
         cgroup_root: Path | None = None,
         resumed_out: list[int] | None = None,
+        cancel_out: list[BaseException] | None = None,
     ) -> bool:
         """Return True only when the cgroup or every recorded PID was released."""
         if record.method == "cgroup_v2" and record.cgroup_freeze_file:
@@ -2005,26 +2041,49 @@ class TurboPoolMixin(TurboAutomationMixin):
                 return True
             except (SimboxError, OSError):
                 return False
+            except BaseException as exc:
+                if cancel_out is not None:
+                    cancel_out.append(exc)
+                    return False
+                raise
             return True
         my_uid = os.geteuid()
         restored = True
-        for pid, starttime in record.pids:
+        pending_cancel: BaseException | None = None
+        for idx, (pid, starttime) in enumerate(record.pids):
             pidfd_slot = [-1]
             try:
-                pidfd = _open_verified_pidfd(pid, my_uid, starttime, proc_root=proc_root)
-                if pidfd is None:
+                with defer_sigint():
+                    pidfd = _open_verified_pidfd(pid, my_uid, starttime, proc_root=proc_root)
+                    if pidfd is not None:
+                        pidfd_slot[0] = pidfd
+                if pidfd_slot[0] < 0:
                     restored = False
                     continue
-                pidfd_slot[0] = pidfd
-                signal.pidfd_send_signal(pidfd, signal.SIGCONT)
+                signal.pidfd_send_signal(pidfd_slot[0], signal.SIGCONT)
                 if resumed_out is not None:
                     resumed_out.append(pid)
             except ProcessLookupError:
                 continue
             except OSError:
                 restored = False
+            except BaseException as exc:
+                restored = False
+                if pending_cancel is None:
+                    pending_cancel = exc
             finally:
-                close_fd_slots(pidfd_slot)
+                close_exc = close_fd_slots(pidfd_slot)
+                if close_exc is not None and pending_cancel is None:
+                    pending_cancel = close_exc
+            if pending_cancel is not None:
+                if idx + 1 < len(record.pids):
+                    restored = False
+                break
+        if pending_cancel is not None:
+            if cancel_out is not None:
+                cancel_out.append(pending_cancel)
+                return restored
+            raise pending_cancel
         return restored
 
     def thaw_device(
