@@ -1188,7 +1188,10 @@ def test_android_verify_cli() -> None:
         assert plan.bundle_id is None and plan.target_backends == (BackendKind.ANDROID,)
 
 
-def test_sweep_cli_validates_resolved_spec_cell_platforms(tmp_path: Path) -> None:
+def test_sweep_cli_validates_resolved_spec_cell_platforms(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("SIMBOX_CONSOLE_URL", raising=False)
     spec_file = tmp_path / "simbox.toml"
     spec_file.write_text(
         '[project]\nname = "demo"\n\n[devices.pixel]\nplatform = "android"\npreset = "pixel_8"\n',
