@@ -6650,9 +6650,9 @@ for helper_kind in ("fd_slots", "tracked_handles", "pop_last"):
             with contextlib.suppress(OSError):
                 real_close(fd)
 """
-    sub_env = {**os.environ, "PYTHONOPTIMIZE": "1", "LC_ALL": "C"}
+    sub_env = {"LC_ALL": "C"}
     sub_res = subprocess.run(
-        [sys_mod.executable, "-E", "-c", sub_script, src_root],
+        [sys_mod.executable, "-I", "-S", "-O", "-c", sub_script, src_root],
         env=sub_env,
         capture_output=True,
         text=True,
@@ -8556,3 +8556,247 @@ def test_round83_cgroup_handoff_revert_unusable_record_guard_ki_and_owner_uuid(
                 assert warm_pool_mod._x86sim_freeze_record_matches(
                     w_paths, "phone", frozenset({udid_a}), freeze_index=idx_arg
                 ) == (False, True)
+
+
+def test_round84_ambiguous_indexed_owner_double_ki_retry_and_surviving_copy_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR R84 Outside #1-#3:
+    1. A damaged (or cleared) freeze record whose same-filename thaw intent lists UUID B plus
+       a UUID-less retained guard yields owner_uuid=None on BOTH direct and indexed lookups so
+       expected owner A retains an unverified recovery result while B keeps tainted tracking.
+    2. A second KeyboardInterrupt during the pre-release recovery save retry uses identical
+       cancellation bookkeeping: keeping a published record (zero SIGCONT) or falling through
+       to best-effort release before propagating KeyboardInterrupt if nothing was published.
+    3. When rollback is cancelled during guard publication and resumes all PIDs while a
+       sibling copy of the same freeze record survives on disk, cleanup retains the guard so
+       strict listing still reports thaw_recovery_needed=True on the surviving copy."""
+    import errno as errno_mod
+    import signal as signal_mod
+
+    import simbox.fabric.warm_pool as warm_pool_mod
+    import simbox.turbo.pool as turbo_pool
+    from simbox.turbo.freeze import thaw_intent_paths
+
+    real_close = os.close
+    real_write_intent = turbo_pool._write_thaw_intent
+    real_atomic_write = turbo_pool.atomic_write_json
+
+    monkeypatch.setattr(os, "getpid", lambda: 99991)
+    monkeypatch.setattr(os, "getppid", lambda: 99990)
+
+    # --- 1. Outside #1 (warm_pool.py:2618-2624): Ambiguous mixed-UUID intent parity ---
+    udid_a = "aaaaaaaa-1111-4222-8333-aaaaaaaaaaaa"
+    udid_b = "bbbbbbbb-1111-4222-8333-bbbbbbbbbbbb"
+    for file_kind in ("damaged", "cleared_tombstone"):
+        amb_paths = SimboxPaths(home=tmp_path / f"amb-{file_kind}")
+        amb_paths.native_freeze_dir.mkdir(parents=True, exist_ok=True)
+        amb_state = amb_paths.native_freeze_dir / "phone.json"
+        if file_kind == "damaged":
+            amb_state.write_text("{corrupt-freeze-record", encoding="utf-8")
+        else:
+            amb_state.write_text(
+                json.dumps(
+                    {
+                        "device": "phone",
+                        "thawed": True,
+                        "thawed_at": "2026-12-15T00:00:00+00:00",
+                    }
+                ),
+                encoding="utf-8",
+            )
+        primary_intent, _ = thaw_intent_paths(amb_paths.native_freeze_dir, "phone")
+        primary_intent.write_text(
+            json.dumps(
+                {
+                    "device": "phone",
+                    "device_uuid": udid_b,
+                    "state_filename": "phone.json",
+                    "record_sha256": "1" * 64,
+                    "record_fingerprint": "2" * 64,
+                    "started_at": "2026-12-15T00:00:00+00:00",
+                    "retained_records": [
+                        {
+                            "device_uuid": None,
+                            "record_sha256": "3" * 64,
+                            "record_fingerprint": "4" * 64,
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        amb_idx = warm_pool_mod._build_x86sim_freeze_index(amb_paths)
+        direct_status = warm_pool_mod._lookup_x86sim_freeze_record_status(amb_paths, "phone")
+        indexed_status = warm_pool_mod._lookup_x86sim_freeze_record_status(
+            amb_paths, "phone", freeze_index=amb_idx
+        )
+        assert direct_status == (True, False, None, False)
+        assert indexed_status == direct_status
+        assert "phone.json" not in amb_idx.tainted_basename_owners
+        assert amb_idx.tainted_uuid_basenames.get(udid_b) == ("phone.json",)
+        for idx_arg in (None, amb_idx):
+            assert warm_pool_mod._x86sim_freeze_record_matches(
+                amb_paths, "phone", frozenset({udid_a}), freeze_index=idx_arg
+            ) == (False, True)
+        check_a = warm_pool_mod._check_x86sim_freeze_records(
+            amb_paths, ["phone"], frozenset({udid_a}), freeze_index=amb_idx
+        )
+        assert check_a.confirmed is False
+        assert check_a.unverified is True
+
+    # --- 2. Outside #2 (pool.py:1963): Double KI during recovery save retry ---
+    for retry_publishes in (False, True):
+        r_paths = SimboxPaths(home=tmp_path / f"double-ki-{retry_publishes}")
+        r_fds: dict[int, int] = {}
+        r_live: set[int] = set()
+        r_sigs: list[tuple[int, int]] = []
+        r_writes = [0]
+
+        def _r_open(
+            pid: int,
+            *_a: Any,
+            _fds: dict[int, int] = r_fds,
+            _live: set[int] = r_live,
+            **_kw: Any,
+        ) -> int:
+            fd = os.open(os.devnull, os.O_RDONLY)
+            _fds[fd] = pid
+            _live.add(fd)
+            return fd
+
+        def _r_send(
+            fd: int,
+            sig: int,
+            *_a: Any,
+            _fds: dict[int, int] = r_fds,
+            _sigs: list[tuple[int, int]] = r_sigs,
+        ) -> None:
+            _sigs.append((_fds[fd], int(sig)))
+
+        def _r_close(fd: int, *, _live: set[int] = r_live) -> None:
+            _live.discard(fd)
+            real_close(fd)
+
+        def _r_write(
+            path: Path,
+            payload: Any,
+            *,
+            _pub: bool = retry_publishes,
+            _wc: list[int] = r_writes,
+        ) -> None:
+            _wc[0] += 1
+            if _wc[0] == 1:
+                raise OSError(errno_mod.EIO, "provisional save failed")
+            if _wc[0] == 2:
+                raise KeyboardInterrupt("first pre-release save interrupted")
+            if _wc[0] == 3:
+                if _pub:
+                    real_atomic_write(path, payload)
+                raise KeyboardInterrupt("second pre-release save retry interrupted")
+            real_atomic_write(path, payload)
+
+        r_client = NativeTurboClient(paths=r_paths, list_devices_fn=lambda: [])
+        try:
+            with monkeypatch.context() as mp:
+                mp.setattr(
+                    turbo_pool,
+                    "_discover_device_pids",
+                    lambda *_a, **_kw: [(95001, 951), (95002, 952)],
+                )
+                mp.setattr(turbo_pool, "_open_verified_pidfd", _r_open)
+                mp.setattr(turbo_pool.signal, "pidfd_send_signal", _r_send, raising=False)
+                mp.setattr(
+                    turbo_pool,
+                    "_write_thaw_intent",
+                    lambda *_a, **_kw: (_ for _ in ()).throw(
+                        IphoneBridgeError("guard write failed")
+                    ),
+                )
+                mp.setattr(turbo_pool, "atomic_write_json", _r_write)
+                mp.setattr(r_client, "ps", lambda *_a, **_kw: {})
+                mp.setattr(os, "close", _r_close)
+                with pytest.raises(KeyboardInterrupt, match="first pre-release save interrupted"):
+                    r_client.freeze_device("phone", exclusive_cgroup=False)
+            assert r_live == set()
+            r_state = r_paths.native_freeze_dir / "phone.json"
+            if retry_publishes:
+                # Retry published phone.json before the second KI -> kept without SIGCONT.
+                assert not any(sig == int(signal_mod.SIGCONT) for _, sig in r_sigs)
+                assert r_state.exists()
+                (rec_r,) = r_client.list_frozen_devices(strict=True)
+                assert rec_r.pids == ((95001, 951), (95002, 952))
+            else:
+                # Nothing published -> fell through to best-effort release of both stopped PIDs!
+                assert (95001, int(signal_mod.SIGCONT)) in r_sigs
+                assert (95002, int(signal_mod.SIGCONT)) in r_sigs
+                assert not r_state.exists()
+        finally:
+            for fd in list(r_live):
+                r_live.discard(fd)
+                with contextlib.suppress(OSError):
+                    real_close(fd)
+
+    # --- 3. Outside #3 (pool.py:2073): Keep guard for surviving sibling copy on cancel ---
+    s_paths = SimboxPaths(home=tmp_path / "surviving-copy-guard")
+    s_fds: dict[int, int] = {}
+    s_live: set[int] = set()
+    s_sigs: list[tuple[int, int]] = []
+    s_writes = [0]
+    copy_state = s_paths.native_freeze_dir / "copy.json"
+
+    def _s_open(pid: int, *_a: Any, **_kw: Any) -> int:
+        fd = os.open(os.devnull, os.O_RDONLY)
+        s_fds[fd] = pid
+        s_live.add(fd)
+        return fd
+
+    def _s_send(fd: int, sig: int, *_a: Any) -> None:
+        s_sigs.append((s_fds[fd], int(sig)))
+
+    def _s_close(fd: int) -> None:
+        s_live.discard(fd)
+        real_close(fd)
+
+    def _s_write(path: Path, payload: Any) -> None:
+        s_writes[0] += 1
+        if s_writes[0] == 1:
+            # Simulate an identical sibling freeze copy already on disk before provisional fail.
+            real_atomic_write(copy_state, payload)
+            raise OSError(errno_mod.EIO, "provisional save failed")
+        raise OSError(errno_mod.ENOSPC, "pre-release save failed")
+
+    def _s_intent(*a: Any, **kw: Any) -> Path:
+        real_write_intent(*a, **kw)
+        raise KeyboardInterrupt("guard write interrupted before return")
+
+    s_client = NativeTurboClient(paths=s_paths, list_devices_fn=lambda: [])
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                turbo_pool,
+                "_discover_device_pids",
+                lambda *_a, **_kw: [(96001, 961), (96002, 962)],
+            )
+            mp.setattr(turbo_pool, "_open_verified_pidfd", _s_open)
+            mp.setattr(turbo_pool.signal, "pidfd_send_signal", _s_send, raising=False)
+            mp.setattr(turbo_pool, "_write_thaw_intent", _s_intent)
+            mp.setattr(turbo_pool, "atomic_write_json", _s_write)
+            mp.setattr(s_client, "ps", lambda *_a, **_kw: {})
+            mp.setattr(os, "close", _s_close)
+            with pytest.raises(KeyboardInterrupt, match="guard write interrupted before return"):
+                s_client.freeze_device("phone", exclusive_cgroup=False)
+        assert s_live == set()
+        assert (96001, int(signal_mod.SIGCONT)) in s_sigs
+        assert (96002, int(signal_mod.SIGCONT)) in s_sigs
+        assert not (s_paths.native_freeze_dir / "phone.json").exists()
+        assert copy_state.exists()
+        # Guard must still exist for copy.json and strict listing must mark recovery needed!
+        assert [p for p in thaw_intent_paths(s_paths.native_freeze_dir, "phone") if p.exists()]
+        (rec_copy,) = s_client.list_frozen_devices(strict=True)
+        assert rec_copy.thaw_recovery_needed is True
+    finally:
+        for fd in list(s_live):
+            s_live.discard(fd)
+            with contextlib.suppress(OSError):
+                real_close(fd)

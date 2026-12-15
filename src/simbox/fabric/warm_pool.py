@@ -2299,6 +2299,7 @@ def _build_x86sim_freeze_index(paths: SimboxPaths) -> _X86SimFreezeIndex:
     tainted_digests: dict[str, set[str]] = {}
     tainted_fingerprints: dict[str, set[str]] = {}
     intent_uuids_by_filename: dict[str, set[str]] = {}
+    intent_uuidless_filenames: set[str] = set()
     unreadable_intent_basenames: set[str] = set()
     has_unscoped_intent_error = False
     parsed_json_records: list[
@@ -2327,6 +2328,8 @@ def _build_x86sim_freeze_index(paths: SimboxPaths) -> _X86SimFreezeIndex:
         for entry_fp, entry_sha, entry_uuid in thaw_intent_guarded_entries(parsed):
             if isinstance(entry_uuid, str):
                 fname_uuids.add(entry_uuid)
+            else:
+                intent_uuidless_filenames.add(fname)
             if isinstance(entry_sha, str):
                 sha_uuids = tainted_digests.setdefault(entry_sha, set())
                 if isinstance(entry_uuid, str):
@@ -2446,7 +2449,12 @@ def _build_x86sim_freeze_index(paths: SimboxPaths) -> _X86SimFreezeIndex:
                     t_list = tainted_uuid_basenames_lists.setdefault(t_uid, [])
                     if valid_basename not in t_list:
                         t_list.append(valid_basename)
-                if cleared_taint_uuids:
+                if (
+                    cleared_taint_uuids
+                    and not has_unscoped_intent_error
+                    and valid_basename not in unreadable_intent_basenames
+                    and valid_basename not in intent_uuidless_filenames
+                ):
                     tainted_basename_owners_sets.setdefault(valid_basename, set()).update(
                         cleared_taint_uuids
                     )
@@ -2485,8 +2493,22 @@ def _build_x86sim_freeze_index(paths: SimboxPaths) -> _X86SimFreezeIndex:
                 t_list = tainted_uuid_basenames_lists.setdefault(t_uid, [])
                 if valid_basename not in t_list:
                     t_list.append(valid_basename)
-            if taint_uuids:
-                tainted_basename_owners_sets.setdefault(valid_basename, set()).update(taint_uuids)
+            owner_uuids: set[str] = set()
+            if digest_taint and raw_sha256 is not None:
+                owner_uuids.update(tainted_digests.get(raw_sha256, ()))
+            if fp_taint and rec_fp is not None:
+                owner_uuids.update(tainted_fingerprints.get(rec_fp, ()))
+            if rec_uuid is not None and not read_error:
+                owner_uuids.add(rec_uuid)
+            if (
+                not owner_uuids
+                and rec_fp is None
+                and not unreadable_taint
+                and valid_basename not in intent_uuidless_filenames
+            ):
+                owner_uuids.update(intent_uuids_by_filename.get(valid_basename, ()))
+            if owner_uuids:
+                tainted_basename_owners_sets.setdefault(valid_basename, set()).update(owner_uuids)
             valid = False
             rec_uuid = None
         if read_error:

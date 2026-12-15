@@ -1936,39 +1936,40 @@ class TurboPoolMixin(TurboAutomationMixin):
                 rollback_cancel.append(cancel_exc)
             if pre_guard_exc is not None:
                 pre_saved = False
-                try:
-                    atomic_write_json(state_file, pre_payload)
-                    pre_saved = True
-                except OSError as pre_save_exc:
-                    logger.warning(
-                        "Freeze rollback for %r could not write thaw-intent guard (%s) or "
-                        "pre-release recovery record %s (%s); attempting best-effort release",
-                        record.device,
-                        pre_guard_exc,
-                        state_file,
-                        pre_save_exc,
-                    )
-                except BaseException as pre_save_cancel:
-                    if not rollback_cancel:
-                        rollback_cancel.append(pre_save_cancel)
-                    if (
-                        _read_bounded_json_file(state_file, max_bytes=_MAX_FREEZE_STATE_BYTES)
-                        == pre_payload
-                    ):
+                for save_attempt in range(2):
+                    try:
+                        atomic_write_json(state_file, pre_payload)
                         pre_saved = True
-                    else:
-                        try:
-                            atomic_write_json(state_file, pre_payload)
+                        break
+                    except OSError as pre_save_exc:
+                        logger.warning(
+                            "Freeze rollback for %r could not write thaw-intent guard (%s) or "
+                            "pre-release recovery record %s (attempt %d: %s); attempting "
+                            "best-effort release",
+                            record.device,
+                            pre_guard_exc,
+                            state_file,
+                            save_attempt + 1,
+                            pre_save_exc,
+                        )
+                        break
+                    except BaseException as pre_save_cancel:
+                        if not rollback_cancel:
+                            rollback_cancel.append(pre_save_cancel)
+                        if (
+                            _read_bounded_json_file(state_file, max_bytes=_MAX_FREEZE_STATE_BYTES)
+                            == pre_payload
+                        ):
                             pre_saved = True
-                        except OSError as retry_save_exc:
+                            break
+                        if save_attempt == 1:
                             logger.warning(
-                                "Freeze rollback for %r interrupted while saving pre-release "
-                                "recovery record %s (%s); retry failed (%s); attempting "
-                                "best-effort release",
+                                "Freeze rollback for %r interrupted twice while saving "
+                                "pre-release recovery record %s (%s); attempting best-effort "
+                                "release",
                                 record.device,
                                 state_file,
                                 pre_save_cancel,
-                                retry_save_exc,
                             )
                 if pre_saved:
                     logger.warning(
@@ -2077,8 +2078,6 @@ class TurboPoolMixin(TurboAutomationMixin):
                             record.device,
                             intent_path,
                             exclude_name="",
-                            drop_fp=disk_record_fp,
-                            drop_sha256=disk_record_sha256,
                         )
                     else:
                         _clear_thaw_intent_if_unneeded(
