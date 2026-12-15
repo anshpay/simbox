@@ -27,7 +27,7 @@ from simbox.paths import SimboxPaths
 if TYPE_CHECKING:
     from simbox.config import SimboxConfig
 
-_BACKEND_CHOICES: tuple[str, ...] = ("linux-x86sim", "linux-kvm-vm", "mac-native")
+_BACKEND_CHOICES: tuple[str, ...] = ("linux-x86sim", "mac-native")
 _MAX_DEFAULTS_JSON_BYTES = 4 * 1024 * 1024
 
 
@@ -39,7 +39,7 @@ def _add_node_flags(parser: argparse.ArgumentParser) -> None:
         action="append",
         choices=_BACKEND_CHOICES,
         default=[],
-        help="Preferred backend (repeatable).",
+        help="Prefer a backend with app state capture and restore (repeatable).",
     )
     parser.add_argument(
         "--timeout",

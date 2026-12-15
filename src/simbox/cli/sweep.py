@@ -26,6 +26,15 @@ if TYPE_CHECKING:
 _BACKEND_CHOICES: tuple[str, ...] = ("mac-native", "linux-x86sim")
 
 
+def _sweep_backend(value: str) -> str:
+    if value not in _BACKEND_CHOICES:
+        raise argparse.ArgumentTypeError(
+            f"{value!r} cannot run sweeps. UI configuration and accessibility tree capture "
+            f"require one of {', '.join(_BACKEND_CHOICES)}."
+        )
+    return value
+
+
 def register_sweep_parsers(
     subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
     json_parent: argparse.ArgumentParser,
@@ -188,9 +197,13 @@ def register_sweep_parsers(
     p.add_argument(
         "--backend",
         action="append",
+        type=_sweep_backend,
         choices=_BACKEND_CHOICES,
         default=[],
-        help="Preferred backend (repeatable).",
+        help=(
+            "Prefer a simulator backend with UI configuration and accessibility tree "
+            "capture (repeatable). Use --target-node to pin placement."
+        ),
     )
     p.add_argument(
         "--label",
