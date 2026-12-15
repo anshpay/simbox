@@ -540,6 +540,7 @@ def _run_verify_on_node(
                 boot_res=None,
                 boot_exc=boot_exc,
                 created_by_ensure=created_by_ensure,
+                expected_uuid=ensured_uuid,
             )
             if isinstance(boot_exc, MeshOperationError):
                 outcome_run = _finish_fail(
@@ -566,6 +567,7 @@ def _run_verify_on_node(
             boot_res=boot_res,
             boot_exc=None,
             created_by_ensure=created_by_ensure,
+            expected_uuid=ensured_uuid,
         )
 
         if boot_uncertain:

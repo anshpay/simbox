@@ -1677,6 +1677,7 @@ def _setup_device_group(
             boot_res=None,
             boot_exc=boot_exc,
             created_by_ensure=created_by_ensure,
+            expected_uuid=ensured_uuid,
         )
         if started:
             stop_target = verified_uuid or dev_name
@@ -1690,6 +1691,7 @@ def _setup_device_group(
         boot_res=boot_res,
         boot_exc=None,
         created_by_ensure=created_by_ensure,
+        expected_uuid=ensured_uuid,
     )
     if boot_uncertain:
         extra_detail = f" ({boot_res.detail})" if (not boot_res.ok and boot_res.detail) else ""

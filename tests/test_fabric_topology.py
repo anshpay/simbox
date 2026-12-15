@@ -2119,12 +2119,18 @@ class TestRound2RegressionFixes:
         paths = _make_paths(tmp_path)
         u_kb1 = "11111111-1111-4111-8111-111111110001"
         u_kb2 = "22222222-2222-4222-8222-222222220002"
+        kb2_exc = KeyboardInterrupt("simulated ctrl-c")
+        object.__setattr__(
+            kb2_exc,
+            "boot_transition",
+            {"udid": u_kb2, "did_transition": True, "prior_state": "stopped"},
+        )
         driver = _FakeDriver(
             BackendKind.LINUX_X86SIM,
             HardwareProvenance.LINUX_EMULATED,
             ensure_data_by_device={"dev2": {"udid": u_kb2, "state": "shutdown"}},
             boot_data_by_device={"dev1": {"lifecycle_transition": "started", "udid": u_kb1}},
-            raise_boot_devices={u_kb2: KeyboardInterrupt("simulated ctrl-c")},
+            raise_boot_devices={u_kb2: kb2_exc},
         )
         registry = DriverRegistry()
         registry.register(driver)
@@ -2151,12 +2157,18 @@ class TestRound2RegressionFixes:
         # KeyboardInterrupt is still re-raised.
         paths_degraded = _make_paths(tmp_path / "kb-degraded")
         u_kb_fail = "33333333-3333-4333-8333-333333330002"
+        kb2_fail_exc = KeyboardInterrupt("ctrl-c with stop failure")
+        object.__setattr__(
+            kb2_fail_exc,
+            "boot_transition",
+            {"udid": u_kb2, "did_transition": True, "prior_state": "stopped"},
+        )
         driver_fail_stop = _FakeDriver(
             BackendKind.LINUX_X86SIM,
             HardwareProvenance.LINUX_EMULATED,
             ensure_data_by_device={"dev2": {"udid": u_kb2, "state": "shutdown"}},
             boot_data_by_device={"dev1": {"lifecycle_transition": "started", "udid": u_kb_fail}},
-            raise_boot_devices={u_kb2: KeyboardInterrupt("ctrl-c with stop failure")},
+            raise_boot_devices={u_kb2: kb2_fail_exc},
             fail_stop_devices={u_kb_fail},
         )
         reg_fail_stop = DriverRegistry()
@@ -2472,15 +2484,21 @@ class TestRound3RegressionFixes:
     def test_keyboard_interrupt_during_inflight_boot_stops_and_persists_degraded(
         self, tmp_path: Path
     ) -> None:
-        # 1. Single device with concrete UDID: KeyboardInterrupt mid-boot triggers
-        # stop_device(resolved_id) and re-raises cleanly.
+        # 1. Single device with concrete UDID: KeyboardInterrupt mid-boot with transition
+        # evidence triggers stop_device(resolved_id) and re-raises cleanly.
         paths_ok = _make_paths(tmp_path / "inflight-ok")
         udid = "10101010-2020-3030-4040-505050505050"
+        inflight_ok_exc = KeyboardInterrupt("ctrl-c mid-boot")
+        object.__setattr__(
+            inflight_ok_exc,
+            "boot_transition",
+            {"udid": udid, "did_transition": True, "prior_state": "stopped"},
+        )
         driver_ok = _FakeDriver(
             BackendKind.LINUX_X86SIM,
             HardwareProvenance.LINUX_EMULATED,
             ensure_data_by_device={"phone": {"udid": udid, "state": "shutdown"}},
-            raise_boot_devices={udid: KeyboardInterrupt("ctrl-c mid-boot")},
+            raise_boot_devices={udid: inflight_ok_exc},
         )
         reg_ok = DriverRegistry()
         reg_ok.register(driver_ok)
@@ -2498,11 +2516,17 @@ class TestRound3RegressionFixes:
         # 2. If that rollback stop fails during KeyboardInterrupt, degraded ownership is persisted
         # with the concrete resolved_id before re-raising KeyboardInterrupt!
         paths_degraded = _make_paths(tmp_path / "inflight-degraded")
+        inflight_fail_exc = KeyboardInterrupt("ctrl-c with stop failure")
+        object.__setattr__(
+            inflight_fail_exc,
+            "boot_transition",
+            {"udid": udid, "did_transition": True, "prior_state": "stopped"},
+        )
         driver_fail_stop = _FakeDriver(
             BackendKind.LINUX_X86SIM,
             HardwareProvenance.LINUX_EMULATED,
             ensure_data_by_device={"phone": {"udid": udid, "state": "shutdown"}},
-            raise_boot_devices={udid: KeyboardInterrupt("ctrl-c with stop failure")},
+            raise_boot_devices={udid: inflight_fail_exc},
             fail_stop_devices={udid},
         )
         reg_fail_stop = DriverRegistry()
@@ -3292,7 +3316,9 @@ class TestRound4RegressionFixes:
         assert load_topology_state(paths_stale_true) == {}
 
         # 4b. When device 2 clears last_boot_transition to unknown (None) mid-boot, it does
-        # NOT inherit device 1's did_transition=False -> dev2 IS rolled back, dev1 is NOT.
+        # NOT inherit device 1's did_transition=False: dev2 is durably quarantined with
+        # ownership_unconfirmed=True (never dropped cleanly like 4a, and never stopped without
+        # transition evidence), while already-running dev1 is untouched.
         paths_stale = _make_paths(tmp_path / "stale-transition")
         stale_driver = _TransitionFakeDriver(
             BackendKind.MAC_NATIVE,
@@ -3330,9 +3356,16 @@ class TestRound4RegressionFixes:
                 dry_run=False,
                 record_provenance=False,
             )
-        assert [args for name, args in stale_driver.calls if name == "stop_device"] == [
-            (udid_2, False)
-        ]
+        assert [c for c in stale_driver.calls if c[0] == "stop_device"] == []
+        stale_state = load_topology_state(paths_stale)
+        stale_proj = stale_state["projects"]["stale-trans-proj"]
+        assert stale_proj["status"] == "degraded"
+        assert [
+            (d["device_id"], d.get("ownership_unconfirmed")) for d in stale_proj["devices"]
+        ] == [(udid_2, True)]
+        down_stale = teardown_topology(two_dev_spec, paths=paths_stale, registry=stale_reg)
+        assert down_stale.ok is False
+        assert [c for c in stale_driver.calls if c[0] == "stop_device"] == []
 
     @pytest.mark.parametrize("mode", ["missing-ensure-id", "explicit-id-mismatch"])
     def test_failed_rollback_after_rebinding_retains_both_prior_and_new_device(
@@ -4428,6 +4461,12 @@ class TestCodeRabbitTopologyFixes:
         u1 = "11111111-1111-4111-8111-111111110201"
         u2 = "22222222-2222-4222-8222-222222220202"
         u3 = "33333333-3333-4333-8333-333333330203"
+        u3_exc = KeyboardInterrupt("first ctrl-c booting dev3")
+        object.__setattr__(
+            u3_exc,
+            "boot_transition",
+            {"udid": u3, "did_transition": True, "prior_state": "stopped"},
+        )
         driver_a = _InterruptOnStopDriver(
             BackendKind.LINUX_X86SIM,
             HardwareProvenance.LINUX_EMULATED,
@@ -4436,7 +4475,7 @@ class TestCodeRabbitTopologyFixes:
                 "dev1": {"lifecycle_transition": "started", "udid": u1},
                 "dev2": {"lifecycle_transition": "started", "udid": u2},
             },
-            raise_boot_devices={u3: KeyboardInterrupt("first ctrl-c booting dev3")},
+            raise_boot_devices={u3: u3_exc},
             interrupt_stop_devices={u2},
         )
         reg_a = DriverRegistry()
@@ -6008,6 +6047,10 @@ def test_round70_topology_rollback_requires_transition_or_non_running_ensure(
         assert devs[0]["device_id"] == udid_a
         assert devs[0]["device_id_kind"] == "uuid"
         assert devs[0]["state"] == "degraded"
+        assert devs[0].get("ownership_unconfirmed") is True
+        down_res = teardown_topology(spec, paths=paths, registry=reg)
+        assert down_res.ok is False
+        assert drv.stop_calls == []
     else:
         res = apply_topology(spec, paths=paths, registry=reg)
         assert not res.ok
@@ -6062,3 +6105,213 @@ def test_round71_topology_scoped_boot_transition_conflict_vetoes_rollback(
     res = apply_topology(spec, paths=paths, registry=reg)
     assert not res.ok
     assert drv.stop_calls == ([(udid_a, True, False, False)] if mode == "matching_scoped" else [])
+
+
+@pytest.mark.parametrize("backend", [BackendKind.LINUX_X86SIM, BackendKind.MAC_NATIVE])
+@pytest.mark.parametrize("ensure_state", ["unknown", "shutdown", "running"])
+def test_round89_unconfirmed_interrupt_quarantine_teardown_and_reapply_verification(
+    tmp_path: Path, backend: BackendKind, ensure_state: str
+) -> None:
+    """R89 teardown quarantine:
+    - A pre-transition KeyboardInterrupt after ensure state='unknown' or 'shutdown' NEVER
+      triggers automatic rollback stop on apply OR automatic teardown stop later; uncertainty
+      is durably persisted via ownership_unconfirmed=True until a confirmed boot transition
+      verifies ownership (reapplying with already_running preserves uncertainty).
+    - Running ensure control makes zero stop calls and leaves no state."""
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    paths = _make_paths(tmp_path / f"{backend.value}-{ensure_state}")
+    is_mac = backend is BackendKind.MAC_NATIVE
+    drv_kwargs: dict[str, Any] = {
+        "node_id": "local-mac-native" if is_mac else "local-linux-x86sim",
+        "host_os": "darwin" if is_mac else "linux",
+        "host_arch": "arm64" if is_mac else "x86_64",
+    }
+    prov = HardwareProvenance.APPLE_HARDWARE if is_mac else HardwareProvenance.LINUX_EMULATED
+    drv = _FakeDriver(
+        backend,
+        prov,
+        ensure_data_by_device={"phone": {"udid": udid_a, "state": ensure_state}},
+        **drv_kwargs,
+    )
+
+    def _interrupt_boot(device_name: str, **_kw: Any) -> DriverActionResult:
+        del device_name
+        raise KeyboardInterrupt("before dispatch")
+
+    drv.boot_device = _interrupt_boot  # type: ignore[method-assign]
+    reg = DriverRegistry()
+    reg.register(drv)
+    spec = SimboxProjectSpec(
+        project_name="quarantine-proj",
+        devices=(DeviceSpec(name="phone", platform="ios", preset="iphone-18-pro"),),
+    )
+
+    with pytest.raises(KeyboardInterrupt, match="before dispatch"):
+        apply_topology(spec, paths=paths, registry=reg, record_provenance=False)
+    assert drv.stop_calls == []
+
+    if ensure_state == "running":
+        assert load_topology_state(paths) == {}
+        return
+
+    # Both unknown and shutdown persist ownership_unconfirmed=True and exclude teardown stop.
+    saved = load_topology_state(paths)
+    dev_row = saved["projects"]["quarantine-proj"]["devices"][0]
+    assert dev_row["device_id"] == udid_a
+    assert dev_row["state"] == "degraded"
+    assert dev_row.get("ownership_unconfirmed") is True
+
+    down_unverified = teardown_topology(spec, paths=paths, registry=reg)
+    assert down_unverified.ok is False
+    assert drv.stop_calls == []
+    assert [act.action for act in down_unverified.plan.actions] == ["noop"]
+    assert down_unverified.results[0].data.get("ownership_unconfirmed") is True
+    assert down_unverified.results[0].data.get("manual_recovery_required") is True
+    still_saved = load_topology_state(paths)
+    assert (
+        still_saved["projects"]["quarantine-proj"]["devices"][0].get("ownership_unconfirmed")
+        is True
+    )
+
+    # Reapplying when boot sees already_running (no transition) preserves uncertainty!
+    drv_already = _FakeDriver(
+        backend,
+        prov,
+        ensure_data_by_device={"phone": {"udid": udid_a, "state": "running"}},
+        boot_data_by_device={
+            udid_a: {
+                "udid": udid_a,
+                "lifecycle_transition": "already_running",
+                "prior_state": "running",
+            },
+            "phone": {
+                "udid": udid_a,
+                "lifecycle_transition": "already_running",
+                "prior_state": "running",
+            },
+        },
+        **drv_kwargs,
+    )
+    reg_already = DriverRegistry()
+    reg_already.register(drv_already)
+    reapply_already = apply_topology(
+        spec, paths=paths, registry=reg_already, record_provenance=False
+    )
+    assert reapply_already.ok is True
+    after_already = load_topology_state(paths)["projects"]["quarantine-proj"]
+    assert after_already["status"] == "degraded"
+    assert after_already["devices"][0].get("ownership_unconfirmed") is True
+    assert teardown_topology(spec, paths=paths, registry=reg_already).ok is False
+    assert drv_already.stop_calls == []
+
+    # Reapplying with a genuine start transition verifies ownership and enables clean teardown!
+    drv_verified = _FakeDriver(
+        backend,
+        prov,
+        ensure_data_by_device={"phone": {"udid": udid_a, "state": "shutdown"}},
+        boot_data_by_device={
+            udid_a: {"udid": udid_a, "lifecycle_transition": "started", "prior_state": "stopped"},
+            "phone": {"udid": udid_a, "lifecycle_transition": "started", "prior_state": "stopped"},
+        },
+        **drv_kwargs,
+    )
+    reg_verified = DriverRegistry()
+    reg_verified.register(drv_verified)
+    reapply_verified = apply_topology(
+        spec, paths=paths, registry=reg_verified, record_provenance=False
+    )
+    assert reapply_verified.ok is True
+    after_verified = load_topology_state(paths)["projects"]["quarantine-proj"]
+    assert after_verified["status"] == "active"
+    assert "ownership_unconfirmed" not in after_verified["devices"][0]
+    down_verified = teardown_topology(spec, paths=paths, registry=reg_verified)
+    assert down_verified.ok is True
+    assert len(drv_verified.stop_calls) == 1
+    assert load_topology_state(paths)["projects"] == {}
+
+
+def test_round89_mixed_teardown_invalid_unconfirmed_flag_and_bad_ensure_path(
+    tmp_path: Path,
+) -> None:
+    """R89 topology edge controls:
+    1. Teardown on a project with one confirmed device and one ownership_unconfirmed device stops
+       ONLY the confirmed device and retains ONLY the unconfirmed device durably.
+    2. Non-bool ownership_unconfirmed in topology-state.json fails closed with FabricError.
+    3. Malformed explicit device_path in ensure_device fails cleanly before calling boot_device."""
+    udid_1 = "11111111-1111-4111-8111-111111111111"
+    udid_2 = "22222222-2222-4222-8222-222222222222"
+    paths = _make_paths(tmp_path / "mixed-teardown")
+    drv = _FakeDriver(
+        BackendKind.LINUX_X86SIM,
+        HardwareProvenance.LINUX_EMULATED,
+        ensure_data_by_device={
+            "dev1": {"udid": udid_1, "state": "shutdown"},
+            "dev2": {"udid": udid_2, "state": "shutdown"},
+        },
+        boot_data_by_device={
+            udid_1: {"udid": udid_1, "lifecycle_transition": "started"},
+            "dev1": {"udid": udid_1, "lifecycle_transition": "started"},
+        },
+        raise_boot_devices={udid_2: KeyboardInterrupt("before dev2 transition")},
+        fail_stop_devices={udid_1},
+    )
+    reg = DriverRegistry()
+    reg.register(drv)
+    spec = SimboxProjectSpec(
+        project_name="mixed-proj",
+        devices=(
+            DeviceSpec(name="dev1", platform="ios", preset="iphone-18-pro"),
+            DeviceSpec(name="dev2", platform="ios", preset="iphone-18-pro"),
+        ),
+    )
+    with pytest.raises(KeyboardInterrupt, match="before dev2 transition"):
+        apply_topology(spec, paths=paths, registry=reg, record_provenance=False)
+    # Apply rollback tried ONLY confirmed dev1 (failed), skipped unconfirmed dev2.
+    assert [c[0] for c in drv.stop_calls] == [udid_1]
+    state = load_topology_state(paths)
+    by_id = {d["device_id"]: d for d in state["projects"]["mixed-proj"]["devices"]}
+    assert set(by_id.keys()) == {udid_1, udid_2}
+    assert "ownership_unconfirmed" not in by_id[udid_1]
+    assert by_id[udid_2].get("ownership_unconfirmed") is True
+
+    # Teardown with healthy driver stops ONLY confirmed dev1 and retains unconfirmed dev2.
+    drv_ok = _FakeDriver(BackendKind.LINUX_X86SIM, HardwareProvenance.LINUX_EMULATED)
+    reg_ok = DriverRegistry()
+    reg_ok.register(drv_ok)
+    down = teardown_topology(spec, paths=paths, registry=reg_ok)
+    assert down.ok is False
+    assert [c[0] for c in drv_ok.stop_calls] == [udid_1]
+    after = load_topology_state(paths)["projects"]["mixed-proj"]["devices"]
+    assert [(d["device_id"], d.get("ownership_unconfirmed")) for d in after] == [(udid_2, True)]
+
+    # Non-bool ownership_unconfirmed in persisted JSON fails closed.
+    state_file = paths.home / "fabric" / TOPOLOGY_STATE_FILENAME
+    raw = json.loads(state_file.read_text(encoding="utf-8"))
+    raw["projects"]["mixed-proj"]["devices"][0]["ownership_unconfirmed"] = "yes"
+    state_file.write_text(json.dumps(raw), encoding="utf-8")
+    with pytest.raises(FabricError, match="ownership_unconfirmed"):
+        load_topology_state(paths)
+
+    # Malformed explicit ensure device_path fails cleanly before boot_device is called.
+    for bad_path in (
+        "  ",
+        "/worker/device-a64-phone ",
+        "/worker/device-a64-phone\n",
+        "relative/dir",
+    ):
+        p_bad = _make_paths(tmp_path / f"bad-path-{abs(hash(bad_path))}")
+        drv_bad = _FakeDriver(
+            BackendKind.LINUX_X86SIM,
+            HardwareProvenance.LINUX_EMULATED,
+            ensure_data_by_device={"phone": {"device_path": bad_path}},
+        )
+        reg_bad = DriverRegistry()
+        reg_bad.register(drv_bad)
+        spec_bad = SimboxProjectSpec(
+            project_name="bad-path-proj",
+            devices=(DeviceSpec(name="phone", platform="ios", preset="iphone-18-pro"),),
+        )
+        res_bad = apply_topology(spec_bad, paths=p_bad, registry=reg_bad, record_provenance=False)
+        assert res_bad.ok is False
+        assert [c for c in drv_bad.calls if c[0] == "boot_device"] == []
+        assert drv_bad.stop_calls == []

@@ -3059,3 +3059,145 @@ def test_round74_flagless_exception_veto_and_sweep_plan_positional_args() -> Non
         preset_backend=BackendKind.MAC_TART_VM,
     )
     assert plan_kw.preset_backend is BackendKind.MAC_TART_VM
+
+
+@pytest.mark.parametrize("via", ["sweep", "verify"])
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "ok",
+        "ensure_a_boot_b",
+        "inline_foreign",
+        "inline_same",
+        "path_blank",
+        "path_space",
+        "path_newline",
+        "path_ok",
+    ],
+)
+def test_round89_sweep_and_verify_ensure_mismatch_bad_path_and_inline_op_conflict(
+    tmp_path: Path, via: str, mode: str
+) -> None:
+    """Independent review findings #1-#3 on sweep & verify:
+    1. ensure=A followed by ok boot=B + transition=B fails cleanly with ZERO stop calls.
+    2. Malformed/whitespace explicit ensure device_path fails before boot instead of stripping
+       or dropping the pin, while a valid absolute worker path succeeds.
+    3. Direct inline did_transition with boot_op_id != op_id fails cleanly with ZERO stop calls,
+       while matching inline boot_op_id == op_id succeeds and cleans up."""
+    from dataclasses import replace as dc_replace
+
+    from simbox.fabric import verify as verify_mod
+    from simbox.fabric.artifacts import ArtifactStore
+    from simbox.fabric.mesh_protocol import validate_mesh_device_path
+    from simbox.fabric.protocol import reconcile_boot_cleanup
+
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+    paths = SimboxPaths(home=tmp_path / f"{via}-{mode}")
+    drv = _FakeSweepDriver(boot_udid=udid_a)
+    manifest = drv.probe_capabilities()
+    orig_ensure = drv.ensure_device
+
+    def _ensure(spec: Any) -> DriverActionResult:
+        data: dict[str, Any] = {"created": False, "udid": udid_a}
+        if mode.startswith("path_"):
+            data = {
+                "created": False,
+                "device_path": {
+                    "path_ok": "/worker/device-a64-alpha",
+                    "path_blank": "  ",
+                    "path_space": "/worker/device-a64-alpha ",
+                    "path_newline": "/worker/device-a64-alpha\n",
+                }[mode],
+            }
+        return dc_replace(orig_ensure(spec), data=data)
+
+    boot_pins: list[tuple[str | None, str | None]] = []
+
+    def _boot(
+        name: str,
+        *,
+        preset: str | None = None,
+        dry_run: bool = False,
+        expected_uuid: str | None = None,
+        expected_device_path: str | None = None,
+    ) -> DriverActionResult:
+        del preset, dry_run
+        if expected_device_path is not None:
+            validate_mesh_device_path(expected_device_path)
+        boot_pins.append((expected_uuid, expected_device_path))
+        uid = udid_b if mode == "ensure_a_boot_b" else udid_a
+        data: dict[str, Any] = {
+            "udid": uid,
+            "boot_op_id": "one",
+            "did_transition": True,
+            "prior_state": "stopped",
+            "lifecycle_transition": "started",
+        }
+        if mode.startswith("inline_"):
+            data["op_id"] = "two" if mode == "inline_foreign" else "one"
+        else:
+            data["boot_transition"] = {"udid": uid, "op_id": "one", "did_transition": True}
+        return DriverActionResult(
+            ok=True,
+            action="boot-device",
+            backend=BackendKind.LINUX_X86SIM,
+            node_id=manifest.node_id,
+            device=name,
+            data=data,
+        )
+
+    drv.ensure_device = _ensure  # type: ignore[method-assign]
+    drv.boot_device = _boot  # type: ignore[method-assign]
+
+    if via == "sweep":
+        plan = SweepPlan(
+            name="r89-check",
+            bundle_id="com.ex.app",
+            devices=("phone",),
+            appearances=("light",),
+            baselines_dir=tmp_path / "base",
+            a11y_baselines_dir=tmp_path / "a11y",
+            update_baselines=True,
+            audit_accessibility=False,
+        )
+        res: Any = run_visual_sweep(paths, plan, executors={manifest.node_id: (manifest, drv)})
+    else:
+        res = verify_mod._run_verify_on_node(
+            drv,
+            manifest,
+            plan=verify_mod.VerifyPlan("phone", "com.ex.app"),
+            store=ArtifactStore(paths),
+            resolved_artifact_id=None,
+            run_id="r89-check",
+        )
+
+    if mode in ("ok", "inline_same", "path_ok"):
+        assert res.ok is True
+        assert drv.stop_calls == [(udid_a, True, False)]
+    elif mode.startswith("path_"):
+        assert res.ok is False
+        assert boot_pins == []
+        assert drv.stop_calls == []
+    else:
+        assert res.ok is False
+        assert drv.stop_calls == []
+
+    # Exception-path expected_uuid conflict in reconcile_boot_cleanup also fails closed.
+    if via == "sweep" and mode == "ensure_a_boot_b":
+        exc = RuntimeError("boot interrupted")
+        object.__setattr__(
+            exc,
+            "boot_transition",
+            {"udid": udid_b, "op_id": "one", "did_transition": True},
+        )
+        should_stop, _, boot_uncertain, _, target = reconcile_boot_cleanup(
+            drv,
+            boot_res=None,
+            boot_exc=exc,
+            created_by_ensure=False,
+            expected_uuid=udid_a,
+        )
+        assert should_stop is False
+        assert boot_uncertain is True
+        assert target is None

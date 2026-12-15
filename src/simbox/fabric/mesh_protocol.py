@@ -14,7 +14,7 @@ import shutil
 import subprocess
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -45,6 +45,7 @@ from simbox.fabric.protocol import (
     validate_driver_label,
     validate_driver_launch_args,
     validate_driver_preset,
+    validate_worker_device_path,
 )
 
 MESH_PROTOCOL_VERSION = 2
@@ -828,28 +829,7 @@ def _validate_bool_param(value: object, name: str) -> bool:
 
 def validate_mesh_device_path(raw: object, field_name: str = "expected_device_path") -> str:
     """Validate an absolute worker-side device path without trimming or sender ``~`` expansion."""
-    if isinstance(raw, Path):
-        text = str(raw)
-    elif isinstance(raw, str):
-        text = raw
-    else:
-        raise FabricError(f"{field_name} must be a path string, got {type(raw).__name__}")
-    if not text:
-        raise FabricError(f"{field_name} must not be empty")
-    if len(text) > 4096:
-        raise FabricError(f"{field_name} exceeds maximum length of 4096 characters")
-    if "\x00" in text or has_control_chars(text) or has_surrogates(text):
-        raise FabricError(f"{field_name} contains invalid control, NUL, or surrogate characters")
-    if text != text.strip():
-        raise FabricError(f"{field_name} must not contain leading or trailing whitespace: {text!r}")
-    if text.startswith("~") or not text.startswith("/"):
-        raise FabricError(
-            f"{field_name} must be an absolute worker path without '~' expansion: {text!r}"
-        )
-    posix = PurePosixPath(text)
-    if ".." in posix.parts:
-        raise FabricError(f"{field_name} must not contain '..' path traversal segments")
-    return str(posix)
+    return validate_worker_device_path(raw, field_name=field_name)
 
 
 def _validate_mesh_op_params(op: str, raw_params: object) -> dict[str, Any]:

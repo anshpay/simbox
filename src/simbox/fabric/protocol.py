@@ -23,7 +23,7 @@ import xml.parsers.expat
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Protocol, runtime_checkable
 
 from simbox.core.fs import (
@@ -1520,6 +1520,8 @@ def resolve_boot_transition_record(
             ):
                 return shared
             if "did_transition" in res_data:
+                if _op_id_conflicts(res_data, res_op_id):
+                    return {"did_transition": None, "_op_id_conflict": True}
                 return res_data
             return None
         if "did_transition" in res_data:
@@ -1575,16 +1577,42 @@ def extract_verified_result_uuid(res: DriverActionResult | None) -> str | None:
     return None
 
 
+def validate_worker_device_path(raw: object, field_name: str = "device_path") -> str:
+    """Validate an absolute worker-side device path without trimming or sender ``~`` expansion."""
+    if isinstance(raw, Path):
+        text = str(raw)
+    elif isinstance(raw, str):
+        text = raw
+    else:
+        raise FabricError(f"{field_name} must be a path string, got {type(raw).__name__}")
+    if not text:
+        raise FabricError(f"{field_name} must not be empty")
+    if len(text) > 4096:
+        raise FabricError(f"{field_name} exceeds maximum length of 4096 characters")
+    if "\x00" in text or has_control_chars(text) or has_surrogates(text):
+        raise FabricError(f"{field_name} contains invalid control, NUL, or surrogate characters")
+    if text != text.strip():
+        raise FabricError(f"{field_name} must not contain leading or trailing whitespace: {text!r}")
+    if text.startswith("~") or not text.startswith("/"):
+        raise FabricError(
+            f"{field_name} must be an absolute worker path without '~' expansion: {text!r}"
+        )
+    posix = PurePosixPath(text)
+    if ".." in posix.parts:
+        raise FabricError(f"{field_name} must not contain '..' path traversal segments")
+    return str(posix)
+
+
 def extract_verified_result_device_path(res: DriverActionResult | None) -> str | None:
-    """Extract an explicitly published validated device folder path from ``res.data``."""
+    """Extract and validate an explicitly published device folder path from ``res.data``."""
     if res is None or not isinstance(res.data, Mapping):
         return None
+    if "device_path" not in res.data:
+        return None
     raw = res.data.get("device_path")
-    if isinstance(raw, str):
-        cleaned = raw.strip()
-        if cleaned:
-            return cleaned
-    return None
+    if raw is None:
+        return None
+    return validate_worker_device_path(raw, field_name="device_path")
 
 
 def _collect_boot_uuids_from_records(
@@ -1622,8 +1650,9 @@ def extract_verified_boot_uuid(
     *,
     boot_res: DriverActionResult | None = None,
     boot_exc: BaseException | None = None,
+    expected_uuid: str | None = None,
 ) -> str | None:
-    """Extract a canonical UUID only when ``boot_res`` and its scoped transition record agree."""
+    """Extract a canonical UUID only when ``boot_res``, transition record, and pin agree."""
     transition_rec = resolve_boot_transition_record(
         driver,
         boot_res=boot_res,
@@ -1636,6 +1665,15 @@ def extract_verified_boot_uuid(
         boot_exc=boot_exc,
         transition_rec=transition_rec,
     )
+    expected_norm = (
+        expected_uuid.strip().lower()
+        if isinstance(expected_uuid, str)
+        and expected_uuid.strip()
+        and is_uuid_identifier(expected_uuid.strip())
+        else None
+    )
+    if expected_norm is not None and any(uid != expected_norm for uid in found):
+        return None
     if len(found) == 1:
         return next(iter(found))
     return None
@@ -1647,6 +1685,7 @@ def reconcile_boot_cleanup(
     boot_res: DriverActionResult | None,
     boot_exc: BaseException | None,
     created_by_ensure: bool,
+    expected_uuid: str | None = None,
 ) -> tuple[bool, bool, bool, bool, str | None]:
     """Reconcile boot ownership and verified cleanup UUID from a single transition read.
 
@@ -1667,6 +1706,15 @@ def reconcile_boot_cleanup(
         transition_rec=transition_rec,
     )
     if len(found_uuids) > 1:
+        return (False, False, True, False, None)
+    expected_norm = (
+        expected_uuid.strip().lower()
+        if isinstance(expected_uuid, str)
+        and expected_uuid.strip()
+        and is_uuid_identifier(expected_uuid.strip())
+        else None
+    )
+    if expected_norm is not None and any(uid != expected_norm for uid in found_uuids):
         return (False, False, True, False, None)
     verified_uuid = next(iter(found_uuids)) if len(found_uuids) == 1 else None
 
@@ -2830,4 +2878,5 @@ __all__ = [
     "validate_ui_appearance",
     "validate_ui_locale",
     "validate_ui_posture",
+    "validate_worker_device_path",
 ]
