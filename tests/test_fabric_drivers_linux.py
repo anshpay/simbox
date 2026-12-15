@@ -9823,6 +9823,7 @@ def test_round74_pre_dispatch_thaw_interrupt_and_path_only_post_start_uuid(
             expected_uuid: str | None = None,
         ) -> NativeBootResult:
             del expected_uuid
+            assert device_path == folder_p
             self._started = True
             return NativeBootResult(
                 device=name,
@@ -9882,6 +9883,7 @@ def test_round74_pre_dispatch_thaw_interrupt_and_path_only_post_start_uuid(
             expected_uuid: str | None = None,
         ) -> NativeBootResult:
             del expected_uuid
+            assert device_path == folder_noenv
             self._started = True
             return NativeBootResult(
                 device=name,
@@ -10023,6 +10025,7 @@ def test_round76_path_only_adapter_failed_and_interrupted_starts_withhold_owners
             expected_uuid: str | None = None,
         ) -> NativeBootResult:
             del expected_uuid
+            assert device_path == folder
             self._started = True
             if self._outcome == "raises":
                 raise FabricError("readiness wait failed")
@@ -10110,6 +10113,145 @@ def test_round76_path_only_adapter_failed_and_interrupted_starts_withhold_owners
         turbo_client=turbo,
     )
     res_uid = drv_uid.boot_device("phone", expected_device_path=folder)
+    assert res_uid.ok is True
+    assert res_uid.data.get("udid") == udid_a
+    assert "rollback_unauthorized" not in res_uid.data
+    s_uid, _, u_uid, _, uid_uid = reconcile_boot_cleanup(
+        drv_uid, boot_res=res_uid, boot_exc=None, created_by_ensure=False
+    )
+    assert s_uid is True and u_uid is False and uid_uid == udid_a
+
+
+def test_round77_adapter_created_device_withholds_ownership_without_uuid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR R77 PRRT_kwDOWLcHvc7ELDQg: An injected (non-NativeSimulatorClient) adapter that
+    creates a device records rollback_unauthorized before dispatch so exceptions, non-ready
+    returns, and KeyboardInterrupts never claim cleanup ownership without a verified UUID,
+    while a ready boot without a readiness UUID succeeds without adopting a later UUID and a
+    readiness UUID confirmed by final inventory still promotes ownership."""
+    from dataclasses import replace
+
+    from simbox.fabric.protocol import reconcile_boot_cleanup
+
+    monkeypatch.setattr("simbox.fabric.drivers.linux_x86sim.has_usable_fuse", lambda: True)
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+    turbo = MagicMock(spec=["list_frozen_devices"])
+    turbo.list_frozen_devices.return_value = []
+
+    class _CreatingAdapterClient:
+        def __init__(self, outcome: str) -> None:
+            self._outcome = outcome
+            self._created = False
+            self._started = False
+
+        def list_devices(self) -> list[Any]:
+            if not self._created:
+                return []
+            if not self._started:
+                return [_make_x86sim_device("phone", state="Stopped", home=False)]
+            if self._outcome == "non_ready":
+                return [_make_x86sim_device("phone", state="Running", home=False)]
+            if self._outcome == "ready_uuid_a":
+                return [
+                    replace(_make_x86sim_device("phone", state="Running", home=True), id=udid_a)
+                ]
+            # Even if final inventory later reports UUID B, ready_no_uuid must not adopt it.
+            return [replace(_make_x86sim_device("phone", state="Running", home=True), id=udid_b)]
+
+        def create_device(self, name: str, preset: str) -> Any:
+            del preset
+            self._created = True
+            return _make_x86sim_device(name, state="Stopped", home=False)
+
+        def start_device(self, name: str, **_kw: Any) -> NativeBootResult:
+            self._started = True
+            if self._outcome == "raises":
+                raise FabricError("readiness wait failed")
+            if self._outcome == "interrupt":
+                raise KeyboardInterrupt("interrupted during created start")
+            if self._outcome == "non_ready":
+                return NativeBootResult(
+                    device=name,
+                    state="Running",
+                    reached_home=False,
+                    elapsed_seconds=0.1,
+                    device_uuid=None,
+                )
+            return NativeBootResult(
+                device=name,
+                state="Running",
+                reached_home=True,
+                elapsed_seconds=0.1,
+                device_uuid=udid_a if self._outcome == "ready_uuid_a" else None,
+            )
+
+    # 1. Start raises FabricError -> no cleanup ownership claimed.
+    drv_err = LinuxX86SimDriver(
+        paths=_make_paths(tmp_path / "r77-create-err"),
+        client=_CreatingAdapterClient("raises"),
+        turbo_client=turbo,
+    )
+    res_err = drv_err.boot_device("phone", preset="iphone-18-pro")
+    assert res_err.ok is False
+    assert res_err.data.get("partial_boot") is False
+    assert res_err.data.get("rollback_unauthorized") is True
+    s_e, _, u_e, _, uid_e = reconcile_boot_cleanup(
+        drv_err, boot_res=res_err, boot_exc=None, created_by_ensure=False
+    )
+    assert s_e is False and u_e is False and uid_e is None
+
+    # 2. Start returns non-ready -> no cleanup ownership claimed.
+    drv_nr = LinuxX86SimDriver(
+        paths=_make_paths(tmp_path / "r77-create-nr"),
+        client=_CreatingAdapterClient("non_ready"),
+        turbo_client=turbo,
+    )
+    res_nr = drv_nr.boot_device("phone", preset="iphone-18-pro")
+    assert res_nr.ok is False
+    assert res_nr.data.get("partial_boot") is False
+    assert res_nr.data.get("rollback_unauthorized") is True
+    s_nr, _, u_nr, _, uid_nr = reconcile_boot_cleanup(
+        drv_nr, boot_res=res_nr, boot_exc=None, created_by_ensure=False
+    )
+    assert s_nr is False and u_nr is False and uid_nr is None
+
+    # 3. Start raises KeyboardInterrupt -> withholds cleanup ownership.
+    drv_ki = LinuxX86SimDriver(
+        paths=_make_paths(tmp_path / "r77-create-ki"),
+        client=_CreatingAdapterClient("interrupt"),
+        turbo_client=turbo,
+    )
+    with pytest.raises(KeyboardInterrupt, match="interrupted during created start") as ki_info:
+        drv_ki.boot_device("phone", preset="iphone-18-pro")
+    s_ki, _, u_ki, _, uid_ki = reconcile_boot_cleanup(
+        drv_ki, boot_res=None, boot_exc=ki_info.value, created_by_ensure=False
+    )
+    assert s_ki is False and u_ki is False and uid_ki is None
+
+    # 4. Ready without readiness UUID -> succeeds, withholds ownership, does not adopt UUID B.
+    drv_ok = LinuxX86SimDriver(
+        paths=_make_paths(tmp_path / "r77-create-ok"),
+        client=_CreatingAdapterClient("ready_no_uuid"),
+        turbo_client=turbo,
+    )
+    res_ok = drv_ok.boot_device("phone", preset="iphone-18-pro")
+    assert res_ok.ok is True
+    assert "udid" not in res_ok.data
+    assert res_ok.data.get("rollback_unauthorized") is True
+    s_ok, _, u_ok, _, uid_ok = reconcile_boot_cleanup(
+        drv_ok, boot_res=res_ok, boot_exc=None, created_by_ensure=False
+    )
+    assert s_ok is False and u_ok is False and uid_ok is None
+
+    # 5. Ready WITH readiness UUID A confirmed by final inventory -> promotes ownership.
+    drv_uid = LinuxX86SimDriver(
+        paths=_make_paths(tmp_path / "r77-create-uid"),
+        client=_CreatingAdapterClient("ready_uuid_a"),
+        turbo_client=turbo,
+    )
+    res_uid = drv_uid.boot_device("phone", preset="iphone-18-pro")
     assert res_uid.ok is True
     assert res_uid.data.get("udid") == udid_a
     assert "rollback_unauthorized" not in res_uid.data

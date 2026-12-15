@@ -1270,6 +1270,46 @@ class TurboPoolMixin(TurboAutomationMixin):
                         f"(observed={post_info!r})."
                     )
 
+    @staticmethod
+    def _rollback_early_sigstop_handles(
+        stopped_handles: Sequence[tuple[int, int, int]],
+        *,
+        clean_dev: str,
+        now_iso: str,
+        state_file: Path,
+    ) -> None:
+        """Resume stopped pidfds or persist an unverified recovery record on failure/interrupt."""
+        unresolved_pids: dict[int, int] = {spid: stime for spid, stime, _fd in stopped_handles}
+        try:
+            for spid, _stime, spidfd in stopped_handles:
+                try:
+                    signal.pidfd_send_signal(spidfd, signal.SIGCONT)
+                except ProcessLookupError:
+                    unresolved_pids.pop(spid, None)
+                except OSError:
+                    pass
+                else:
+                    unresolved_pids.pop(spid, None)
+        finally:
+            if unresolved_pids:
+                recovery_record = FrozenDeviceRecord(
+                    device=clean_dev,
+                    method="sigstop",
+                    frozen_at=now_iso,
+                    cgroup_freeze_file=None,
+                    pids=tuple(unresolved_pids.items()),
+                    device_uuid=None,
+                )
+                try:
+                    atomic_write_json(state_file, recovery_record.to_dict())
+                except OSError as save_exc:
+                    logger.warning(
+                        "Failed to save early SIGSTOP recovery record %s for %r: %s",
+                        state_file,
+                        clean_dev,
+                        save_exc,
+                    )
+
     def freeze_device(
         self,
         device: str,
@@ -1387,149 +1427,124 @@ class TurboPoolMixin(TurboAutomationMixin):
             now_iso = datetime.now(UTC).isoformat()
             allowed_pid_set = frozenset(p for p, _ in pids)
 
-            if cg_file is not None:
-                try:
-                    cg_dev, cg_ino = _write_cgroup_freeze_value(
-                        cg_file,
-                        "1",
-                        device_name=clean_dev,
-                        cgroup_root=cgroup_root,
-                        allowed_pids=allowed_pid_set,
-                        wait_frozen_timeout=min(clean_timeout, 5.0),
-                    )
-                except _CgroupFreezeUncertainError as exc:
-                    # Persist an actionable record so the operator can still thaw the cgroup.
-                    uncertain_record = FrozenDeviceRecord(
+            record: FrozenDeviceRecord | None = None
+            saved = False
+            write_started = False
+            cg_dev: int | None = None
+            cg_ino: int | None = None
+            stopped_handles: list[tuple[int, int, int]] = []
+            try:
+                if cg_file is not None:
+                    try:
+                        cg_dev, cg_ino = _write_cgroup_freeze_value(
+                            cg_file,
+                            "1",
+                            device_name=clean_dev,
+                            cgroup_root=cgroup_root,
+                            allowed_pids=allowed_pid_set,
+                            wait_frozen_timeout=min(clean_timeout, 5.0),
+                        )
+                    except _CgroupFreezeUncertainError as exc:
+                        # Persist an actionable record so the operator can still thaw the cgroup.
+                        uncertain_record = FrozenDeviceRecord(
+                            device=clean_dev,
+                            method="cgroup_v2",
+                            frozen_at=now_iso,
+                            cgroup_freeze_file=str(cg_file),
+                            pids=tuple(pids),
+                            cgroup_dev=exc.cgroup_dev,
+                            cgroup_ino=exc.cgroup_ino,
+                        )
+                        try:
+                            atomic_write_json(state_file, uncertain_record.to_dict())
+                        except OSError as save_exc:
+                            raise IphoneBridgeError(
+                                f"Cgroup freeze for {clean_dev!r} could not be confirmed or "
+                                f"reverted and saving recovery state {state_file} failed "
+                                f"({save_exc}); unfreeze manually with: echo 0 > {cg_file}"
+                            ) from exc
+                        if exc.cause is not None and not isinstance(exc.cause, Exception):
+                            raise exc.cause from exc
+                        raise IphoneBridgeError(exc.message) from exc
+                    record = FrozenDeviceRecord(
                         device=clean_dev,
                         method="cgroup_v2",
                         frozen_at=now_iso,
                         cgroup_freeze_file=str(cg_file),
                         pids=tuple(pids),
-                        cgroup_dev=exc.cgroup_dev,
-                        cgroup_ino=exc.cgroup_ino,
+                        cgroup_dev=cg_dev,
+                        cgroup_ino=cg_ino,
                     )
-                    try:
-                        atomic_write_json(state_file, uncertain_record.to_dict())
-                    except OSError as save_exc:
-                        raise IphoneBridgeError(
-                            f"Cgroup freeze for {clean_dev!r} could not be confirmed or reverted "
-                            f"and saving recovery state {state_file} failed ({save_exc}); "
-                            f"unfreeze manually with: echo 0 > {cg_file}"
-                        ) from exc
-                    if exc.cause is not None and not isinstance(exc.cause, Exception):
-                        raise exc.cause from exc
-                    raise IphoneBridgeError(exc.message) from exc
-                record = FrozenDeviceRecord(
-                    device=clean_dev,
-                    method="cgroup_v2",
-                    frozen_at=now_iso,
-                    cgroup_freeze_file=str(cg_file),
-                    pids=tuple(pids),
-                    cgroup_dev=cg_dev,
-                    cgroup_ino=cg_ino,
-                )
-            else:
-                my_uid = os.geteuid()
-                stopped_handles: list[tuple[int, int, int]] = []
-                try:
-                    try:
-                        for pid, starttime in pids:
-                            pidfd = _open_verified_pidfd(
-                                pid, my_uid, starttime, proc_root=proc_root
-                            )
-                            if pidfd is None:
-                                continue
-                            # Record each handle before sending SIGSTOP so an interrupt right
-                            # after kernel delivery still rolls back or persists recovery state.
-                            stopped_handles.append((pid, starttime, pidfd))
+                else:
+                    my_uid = os.geteuid()
+                    for pid, starttime in pids:
+                        pidfd = _open_verified_pidfd(pid, my_uid, starttime, proc_root=proc_root)
+                        if pidfd is None:
+                            continue
+                        # Record each handle before sending SIGSTOP so an interrupt right
+                        # after kernel delivery still rolls back or persists recovery state.
+                        stopped_handles.append((pid, starttime, pidfd))
+                        try:
+                            signal.pidfd_send_signal(pidfd, signal.SIGSTOP)
+                        except ProcessLookupError:
                             try:
-                                signal.pidfd_send_signal(pidfd, signal.SIGSTOP)
-                            except ProcessLookupError:
+                                stopped_handles.pop()
+                            finally:
+                                with contextlib.suppress(OSError):
+                                    os.close(pidfd)
+                            continue
+                        except OSError as sig_exc:
+                            if sig_exc.errno in {
+                                errno.ESRCH,
+                                errno.EPERM,
+                                errno.EACCES,
+                                errno.EBADF,
+                                errno.EINVAL,
+                            }:
                                 try:
                                     stopped_handles.pop()
                                 finally:
                                     with contextlib.suppress(OSError):
                                         os.close(pidfd)
-                                continue
-                            except OSError as sig_exc:
-                                if sig_exc.errno in {
-                                    errno.ESRCH,
-                                    errno.EPERM,
-                                    errno.EACCES,
-                                    errno.EBADF,
-                                    errno.EINVAL,
-                                }:
-                                    try:
-                                        stopped_handles.pop()
-                                    finally:
-                                        with contextlib.suppress(OSError):
-                                            os.close(pidfd)
-                                raise
-                    except BaseException as exc:
-                        unresolved_pids: dict[int, int] = {
-                            spid: stime for spid, stime, _fd in stopped_handles
-                        }
-                        try:
-                            for spid, _stime, spidfd in stopped_handles:
-                                try:
-                                    signal.pidfd_send_signal(spidfd, signal.SIGCONT)
-                                except ProcessLookupError:
-                                    unresolved_pids.pop(spid, None)
-                                except OSError:
-                                    pass
-                                else:
-                                    unresolved_pids.pop(spid, None)
-                        finally:
-                            if unresolved_pids:
-                                recovery_record = FrozenDeviceRecord(
-                                    device=clean_dev,
-                                    method="sigstop",
-                                    frozen_at=now_iso,
-                                    cgroup_freeze_file=None,
-                                    pids=tuple(unresolved_pids.items()),
-                                    device_uuid=None,
-                                )
-                                try:
-                                    atomic_write_json(state_file, recovery_record.to_dict())
-                                except OSError as save_exc:
-                                    logger.warning(
-                                        "Failed to save early SIGSTOP recovery record %s "
-                                        "for %r: %s",
-                                        state_file,
-                                        clean_dev,
-                                        save_exc,
-                                    )
-                        if isinstance(exc, OSError):
-                            raise IphoneBridgeError(
-                                f"Failed to freeze native device {clean_dev!r}: {exc}"
-                            ) from exc
-                        raise
+                            raise
                     stopped = [(p, st) for p, st, _fd in stopped_handles]
-                finally:
-                    for _spid, _stime, spidfd in stopped_handles:
-                        with contextlib.suppress(OSError):
-                            os.close(spidfd)
-                if not stopped:
-                    raise IphoneBridgeError(
-                        f"All processes for native device {clean_dev!r} exited before freeze"
+                    if not stopped:
+                        raise IphoneBridgeError(
+                            f"All processes for native device {clean_dev!r} exited before freeze"
+                        )
+                    record = FrozenDeviceRecord(
+                        device=clean_dev,
+                        method="sigstop",
+                        frozen_at=now_iso,
+                        cgroup_freeze_file=None,
+                        pids=tuple(stopped),
                     )
-                record = FrozenDeviceRecord(
-                    device=clean_dev,
-                    method="sigstop",
-                    frozen_at=now_iso,
-                    cgroup_freeze_file=None,
-                    pids=tuple(stopped),
-                )
-            # A post-freeze inventory read can fail or be interrupted. Persist a usable
-            # thaw record first, without claiming a UUID that has not yet been verified.
-            saved = False
-            try:
+                # Persist the provisional thaw record BEFORE closing pidfds so any interrupt
+                # prior to save rolls back/recovers via live handles, and any interrupt after
+                # save hands off seamlessly to guarded _rollback_freeze().
+                write_started = True
                 atomic_write_json(state_file, record.to_dict())
                 saved = True
+                while stopped_handles:
+                    spidfd = stopped_handles[-1][2]
+                    try:
+                        stopped_handles.pop()
+                    finally:
+                        with contextlib.suppress(OSError):
+                            os.close(spidfd)
                 _clear_thaw_intent_if_unneeded(
                     state_file.parent, clean_dev, exclude_name=state_file.name
                 )
                 _clear_thaw_repair_marker(state_file.parent, clean_dev)
+                observed_uuid: str | None = None
+                if clean_expected_uuid is not None or pre_freeze_uuid is not None:
+                    observed_uuid = self._probe_device_uuid(clean_dev, timeout=clean_timeout)
+                    if clean_expected_uuid is not None and observed_uuid != clean_expected_uuid:
+                        raise FreezeIdentityMismatchError(
+                            f"Refusing pinned freeze for native device {clean_dev!r}: "
+                            f"post-freeze inventory resolved UUID {observed_uuid!r} "
+                            f"(expected {clean_expected_uuid!r})."
+                        )
                 if clean_expected_uuid is not None:
                     self._verify_pinned_freeze_membership(
                         clean_dev=clean_dev,
@@ -1541,33 +1556,63 @@ class TurboPoolMixin(TurboAutomationMixin):
                         proc_root=proc_root,
                         cgroup_root=cgroup_root,
                     )
-                if clean_expected_uuid is not None or pre_freeze_uuid is not None:
-                    expected_post_uuid = (
-                        clean_expected_uuid if clean_expected_uuid is not None else pre_freeze_uuid
-                    )
-                    observed_uuid = self._probe_device_uuid(clean_dev, timeout=clean_timeout)
-                    if observed_uuid == expected_post_uuid and observed_uuid is not None:
-                        record = replace(record, device_uuid=observed_uuid)
-                        atomic_write_json(state_file, record.to_dict())
-                        _clear_thaw_intent_if_unneeded(
-                            state_file.parent, clean_dev, exclude_name=state_file.name
-                        )
-                        _clear_thaw_repair_marker(state_file.parent, clean_dev)
-                    elif clean_expected_uuid is not None:
-                        raise FreezeIdentityMismatchError(
-                            f"Refusing pinned freeze for native device {clean_dev!r}: "
-                            f"post-freeze inventory resolved UUID {observed_uuid!r} "
-                            f"(expected {clean_expected_uuid!r})."
-                        )
-            except BaseException as exc:
-                self._rollback_freeze(
-                    record, state_file, saved=saved, proc_root=proc_root, cgroup_root=cgroup_root
+                expected_post_uuid = (
+                    clean_expected_uuid if clean_expected_uuid is not None else pre_freeze_uuid
                 )
+                if observed_uuid is not None and observed_uuid == expected_post_uuid:
+                    record = replace(record, device_uuid=observed_uuid)
+                    atomic_write_json(state_file, record.to_dict())
+                    _clear_thaw_intent_if_unneeded(
+                        state_file.parent, clean_dev, exclude_name=state_file.name
+                    )
+                    _clear_thaw_repair_marker(state_file.parent, clean_dev)
+            except BaseException as exc:
+                if (
+                    record is None
+                    and cg_file is not None
+                    and cg_dev is not None
+                    and cg_ino is not None
+                ):
+                    record = FrozenDeviceRecord(
+                        device=clean_dev,
+                        method="cgroup_v2",
+                        frozen_at=now_iso,
+                        cgroup_freeze_file=str(cg_file),
+                        pids=tuple(pids),
+                        cgroup_dev=cg_dev,
+                        cgroup_ino=cg_ino,
+                    )
+                if record is not None and (saved or write_started or not stopped_handles):
+                    self._rollback_freeze(
+                        record,
+                        state_file,
+                        saved=saved,
+                        proc_root=proc_root,
+                        cgroup_root=cgroup_root,
+                    )
+                elif stopped_handles:
+                    self._rollback_early_sigstop_handles(
+                        stopped_handles,
+                        clean_dev=clean_dev,
+                        now_iso=now_iso,
+                        state_file=state_file,
+                    )
                 if isinstance(exc, OSError):
-                    raise IphoneBridgeError(
+                    err_msg = (
                         f"Failed to save freeze metadata for {clean_dev!r}: {exc}"
-                    ) from exc
+                        if write_started
+                        else f"Failed to freeze native device {clean_dev!r}: {exc}"
+                    )
+                    raise IphoneBridgeError(err_msg) from exc
                 raise
+            finally:
+                while stopped_handles:
+                    spidfd = stopped_handles[-1][2]
+                    try:
+                        stopped_handles.pop()
+                    finally:
+                        with contextlib.suppress(OSError):
+                            os.close(spidfd)
             with contextlib.suppress(OSError):
                 (state_file.parent / f".{clean_dev}.fallback-refused").unlink(missing_ok=True)
                 fsync_dir(state_file.parent)

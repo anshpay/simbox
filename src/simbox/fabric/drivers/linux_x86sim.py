@@ -3668,8 +3668,8 @@ class LinuxX86SimDriver:
                     return collision_res
                 # x86sim device create prints the new folder path; bind directly instead of
                 # reacquiring the newly created simulator by mutable display name.
+                boot_transition["rollback_unauthorized"] = True
                 if isinstance(client, NativeSimulatorClient):
-                    boot_transition["rollback_unauthorized"] = True
                     target_device_path, expected_start_uuid = (
                         self._validate_native_folder_before_start(
                             created, clean_name, context="newly created"

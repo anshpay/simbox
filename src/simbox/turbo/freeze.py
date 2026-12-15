@@ -1622,9 +1622,12 @@ def _discover_device_pids(
                 f"Refusing UUID-bound freeze for {device_name!r}: PID {pid} "
                 f"cmdline could not be inspected ({exc})."
             ) from exc
-        if _pid_belongs_to_x86sim_device(
+        if expected_uuid is not None:
+            if _accept_uuid_binding(pid, args, info[1]):
+                found[pid] = info[1]
+        elif _pid_belongs_to_x86sim_device(
             args, device_name, exe_target=_read_exe(pid), from_device_ps=True
-        ) and _accept_uuid_binding(pid, args, info[1]):
+        ):
             found[pid] = info[1]
 
     # 2. Scan proc_root for x86sim/darling/simhost executables strictly matching device-a64-<name>.
@@ -1661,21 +1664,12 @@ def _discover_device_pids(
         matches_device_name = _pid_belongs_to_x86sim_device(
             args, device_name, exe_target=exe_target, from_device_ps=False
         )
-        if not matches_device_name:
-            if expected_uuid is None or not _is_x86sim_runtime_executable(
-                args[0] if args else "", exe_target
-            ):
-                continue
-            if (
-                _pid_uuid_binding(
-                    scanned_pid,
-                    args,
-                    expected_uuid=expected_uuid,
-                    proc_root=root,
-                )
-                != "match"
-            ):
-                continue
+        is_runtime_helper = _is_x86sim_runtime_executable(args[0] if args else "", exe_target)
+        in_ps_bound = bool(ps_uuid_bound_pids and scanned_pid in ps_uuid_bound_pids)
+        if not matches_device_name and (
+            expected_uuid is None or not (is_runtime_helper or in_ps_bound)
+        ):
+            continue
         try:
             info = _read_proc_uid_and_starttime(
                 scanned_pid,
@@ -1696,7 +1690,27 @@ def _discover_device_pids(
                     "status/stat unavailable in procfs without confirmed exit or foreign UID."
                 )
             continue
-        if info[0] == my_uid and _accept_uuid_binding(scanned_pid, args, info[1]):
+        if info[0] != my_uid:
+            continue
+        if not matches_device_name and expected_uuid is not None:
+            helper_status = _pid_uuid_binding(
+                scanned_pid,
+                args,
+                expected_uuid=expected_uuid,
+                starttime=info[1],
+                ps_uuid_bound_pids=ps_uuid_bound_pids,
+                proc_root=root,
+            )
+            if helper_status != "match":
+                if in_ps_bound:
+                    raise _FreezeIdentityMismatchError(
+                        f"Refusing UUID-bound freeze for {device_name!r}: PID {scanned_pid} "
+                        f"cannot be verified for UUID {expected_uuid!r} (status={helper_status})."
+                    )
+                continue
+            found[scanned_pid] = info[1]
+            continue
+        if _accept_uuid_binding(scanned_pid, args, info[1]):
             found[scanned_pid] = info[1]
 
     return sorted(found.items())
@@ -2082,22 +2096,35 @@ def _write_cgroup_freeze_value(
         expected_identity=expected_identity,
     )
     try:
+
+        def _try_revert_freeze() -> bool:
+            with contextlib.suppress(OSError):
+                os.lseek(fd, 0, os.SEEK_SET)
+            try:
+                os.write(fd, b"0\n")
+                return True
+            except OSError:
+                return False
+
         try:
             os.write(fd, f"{value}\n".encode("ascii"))
         except OSError as exc:
             raise IphoneBridgeError(f"Failed to write {value!r} to {freeze_file}: {exc}") from exc
+        except BaseException as write_exc:
+            if value == "1":
+                if _try_revert_freeze():
+                    raise
+                raise _CgroupFreezeUncertainError(
+                    f"Interrupted while writing freeze to cgroup {freeze_file.parent} "
+                    "and failed to revert cgroup.freeze to 0; freeze state was recorded so "
+                    f"you can recover with 'simbox turbo thaw {device_name}'",
+                    cgroup_dev=cg_dev,
+                    cgroup_ino=cg_ino,
+                    cause=write_exc,
+                ) from write_exc
+            raise
 
         if value == "1" and wait_frozen_timeout is not None:
-
-            def _try_revert_freeze() -> bool:
-                with contextlib.suppress(OSError):
-                    os.lseek(fd, 0, os.SEEK_SET)
-                try:
-                    os.write(fd, b"0\n")
-                    return True
-                except OSError:
-                    return False
-
             try:
                 reached = _wait_cgroup_frozen(cg_dir_fd, timeout=wait_frozen_timeout)
             except BaseException as wait_exc:
@@ -2125,12 +2152,35 @@ def _write_cgroup_freeze_value(
                     cgroup_dev=cg_dev,
                     cgroup_ino=cg_ino,
                 )
+        # Close handles while keeping a BaseException rollback/recovery guard if value == "1".
+        try:
+            dir_fd_to_close, cg_dir_fd = cg_dir_fd, -1
+            with contextlib.suppress(OSError):
+                os.close(dir_fd_to_close)
+            freeze_fd_to_close, fd = fd, -1
+            with contextlib.suppress(OSError):
+                os.close(freeze_fd_to_close)
+        except BaseException as close_exc:
+            if value == "1":
+                if fd >= 0 and _try_revert_freeze():
+                    raise
+                raise _CgroupFreezeUncertainError(
+                    f"Interrupted while finalizing cgroup freeze handles for {freeze_file.parent}; "
+                    f"freeze state was recorded so you can recover with "
+                    f"'simbox turbo thaw {device_name}'",
+                    cgroup_dev=cg_dev,
+                    cgroup_ino=cg_ino,
+                    cause=close_exc,
+                ) from close_exc
+            raise
         return cg_dev, cg_ino
     finally:
-        with contextlib.suppress(OSError):
-            os.close(fd)
-        with contextlib.suppress(OSError):
-            os.close(cg_dir_fd)
+        if cg_dir_fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(cg_dir_fd)
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
 
 
 # Public aliases for clean sibling imports
