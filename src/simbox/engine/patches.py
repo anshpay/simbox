@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import platform
 import re
-import shlex
 import shutil
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
@@ -20,10 +19,6 @@ from simbox.engine.models import (
 from simbox.errors import EngineInstallError
 
 _CASE_ARM_BODY_RE = r"(?:(?!;;|;&|^[ \t]*esac(?:\s|;|#|$)).)*?"
-_LINUX_X64_CASE_RE = re.compile(
-    rf"(^[ \t]*Linux/x86_64\){_CASE_ARM_BODY_RE}^[ \t]*QEMU_CONFIGURE=)(\([^)]*\))",
-    flags=re.DOTALL | re.MULTILINE,
-)
 _MARCH_FLAG_RE = re.compile(r"(?:^|\s)-march=(\S+)")
 _RUSTFLAGS_TARGET_CPU_RE = re.compile(r"(?:^|\s)(?:-C\s*|--codegen(?:\s+|=))target[-_]cpu=")
 _TARGET_CPU_PREFIXES: tuple[str, ...] = ("target-cpu=", "target_cpu=")
@@ -280,69 +275,109 @@ def _append_configure_flags(configure_block: str, flags: Sequence[str]) -> str:
     return f"{inner}{sep}{' '.join(flags)})"
 
 
-def _scan_configure_block_spans(configure_block: str) -> list[tuple[int, int, str]] | None:
-    """Scan standalone bash array elements inside `(...)`, returning ``(start, end, value)``."""
-    if not (configure_block.startswith("(") and configure_block.endswith(")")):
-        return None
+def _scan_configure_array(text: str, opening: int) -> tuple[int, list[tuple[int, int, str]]]:
+    """Return the exclusive array end and source spans of its top-level shell words.
+
+    Substitutions are opaque to flag detection. Save the enclosing quote on
+    entry so a command inside double quotes gets its own shell quoting rules.
+    """
     spans: list[tuple[int, int, str]] = []
-    i = 1
-    end = len(configure_block) - 1
-    while i < end:
-        ch = configure_block[i]
-        if ch in _BASH_UNQUOTED_SEPARATORS:
-            i += 1
-            continue
-        if ch == "\\" and i + 1 < end and configure_block[i + 1] == "\n":
+    nested: list[str] = []
+    quote = ""
+    start: int | None = None
+    word: list[str] = []
+    boundary = True
+    i = opening + 1
+    while i < len(text):
+        ch = text[i]
+        if not quote:
+            if text.startswith((";;", ";&"), i):
+                break
+            if ch in _BASH_UNQUOTED_SEPARATORS or ch == ")":
+                if not nested and start is not None:
+                    spans.append((start, i, "".join(word)))
+                    word.clear()
+                    start = None
+                if ch == ")":
+                    if not nested:
+                        return i + 1, spans
+                    quote = nested.pop()
+                boundary = ch != ")"
+                i += 1
+                continue
+            if boundary and ch == "#":
+                newline = text.find("\n", i)
+                if newline < 0:
+                    break
+                i = newline
+                continue
+
+        # A removed continuation cannot start a word or change whether # is literal.
+        if quote in ("", '"') and text.startswith("\\\n", i):
             i += 2
             continue
-        if ch == "#":
-            while i < end and configure_block[i] != "\n":
+        if not nested and start is None:
+            start = i
+        boundary = False
+        if ch == "\\" and quote != "'" and i + 1 < len(text):
+            escaped = text[i + 1]
+            if (
+                not quote
+                or (quote == '"' and escaped in '"\\$`')
+                or (quote == "$'" and escaped in "'\\")
+            ):
+                if not nested:
+                    word.append(escaped)
+                i += 2
+                continue
+        if quote and ch == quote[-1]:
+            quote = ""
+        elif not quote and text.startswith("$'", i):
+            quote = "$'"
+            i += 1
+        elif not quote and ch in "'\"":
+            quote = ch
+        elif quote in ("", '"') and ch == "`":
+            # Legacy substitutions end at the first unescaped backtick.
+            end = i + 1
+            while end < len(text) and text[end] != "`":
+                end += 2 if text[end] == "\\" else 1
+            if end >= len(text):
+                quote = "`"
+                break
+            i = end
+            if not nested:
+                word.append("`...`")
+        elif (not quote and ch == "(") or (quote in ("", '"') and text.startswith("$(", i)):
+            if not nested:
+                # Keep the word nonliteral without exposing command arguments as flags.
+                word.append("$(...)")
+            nested.append(quote)
+            quote = ""
+            boundary = True
+            if ch == "$":
                 i += 1
-            continue
-        start = i
-        buf: list[str] = []
-        while i < end and configure_block[i] not in _BASH_UNQUOTED_SEPARATORS:
-            cur = configure_block[i]
-            if cur == "'":
-                i += 1
-                while i < end and configure_block[i] != "'":
-                    buf.append(configure_block[i])
-                    i += 1
-                if i >= end:
-                    return None
-                i += 1
-            elif cur == '"':
-                i += 1
-                while i < end and configure_block[i] != '"':
-                    if configure_block[i] == "\\" and i + 1 < end:
-                        nxt = configure_block[i + 1]
-                        if nxt == "\n":
-                            i += 2
-                            continue
-                        if nxt in ('"', "\\", "$", "`"):
-                            buf.append(nxt)
-                            i += 2
-                            continue
-                    buf.append(configure_block[i])
-                    i += 1
-                if i >= end:
-                    return None
-                i += 1
-            elif cur == "\\":
-                if i + 1 < end:
-                    nxt = configure_block[i + 1]
-                    if nxt == "\n":
-                        i += 2
-                        continue
-                    buf.append(nxt)
-                    i += 2
-                else:
-                    buf.append("\\")
-                    i += 1
-            else:
-                buf.append(cur)
-                i += 1
-        spans.append((start, i, "".join(buf)))
+        elif not nested:
+            word.append(ch)
+        elif not quote and ch in ";&|<>":
+            boundary = True
+        i += 1
+
+    expected = quote[-1] if quote else ")"
+    raise EngineInstallError(
+        f"Unterminated QEMU_CONFIGURE array in scripts/install-ctl.sh "
+        f"at line {text.count(chr(10), 0, opening) + 1}",
+        hint=f"Check quotes, substitutions and the closing parenthesis. Expected {expected!r}.",
+    )
+
+
+def _scan_configure_block_spans(configure_block: str) -> list[tuple[int, int, str]]:
+    """Scan a complete Bash configure array, returning (start, end, value) per word."""
+    if not configure_block.startswith("("):
+        raise EngineInstallError("Expected QEMU_CONFIGURE array opening '('")
+    end, spans = _scan_configure_array(configure_block, 0)
+    if end != len(configure_block):
+        raise EngineInstallError("Unexpected text after QEMU_CONFIGURE array")
     return spans
 
 
@@ -362,50 +397,27 @@ def _patch_install_ctl_disable_spice(
 
     prefix = match.group(1)
     configure_block = match.group(2)
-    tokens = _tokenize_configure_block(configure_block)
+    spans = _scan_configure_block_spans(configure_block)
+    tokens = [value for _, _, value in spans]
     if _configure_tri_state_flag(tokens, "--disable-spice", "--enable-spice") is True:
         return script_text, False
 
-    has_enable_spice = "--enable-spice" in tokens
     has_protocol = "--enable-spice-protocol" in tokens
-    fallback_flags = (
-        ["--disable-spice", "--enable-spice-protocol"]
-        if (has_enable_spice and not has_protocol)
-        else ["--disable-spice"]
-    )
-
-    new_block: str | None = None
-    if has_enable_spice:
-        spans = _scan_configure_block_spans(configure_block)
-        matching_spans = (
-            [(start, end) for start, end, value in spans if value == "--enable-spice"]
-            if spans is not None
-            else []
-        )
-        if matching_spans:
-            pieces: list[str] = []
-            cursor = 0
-            for idx, (span_start, span_end) in enumerate(matching_spans):
-                pieces.append(configure_block[cursor:span_start])
-                if idx == 0 and not has_protocol:
-                    pieces.append("--disable-spice --enable-spice-protocol")
-                else:
-                    pieces.append("--disable-spice")
-                cursor = span_end
-            pieces.append(configure_block[cursor:])
-            candidate_block = "".join(pieces)
-            if (
-                _configure_tri_state_flag(
-                    _tokenize_configure_block(candidate_block),
-                    "--disable-spice",
-                    "--enable-spice",
-                )
-                is True
-            ):
-                new_block = candidate_block
-
-    if new_block is None:
-        new_block = _append_configure_flags(configure_block, fallback_flags)
+    pieces: list[str] = []
+    cursor = 0
+    for start, end, value in spans:
+        if value == "--enable-spice":
+            pieces.append(configure_block[cursor:start])
+            pieces.append("--disable-spice")
+            if not has_protocol:
+                pieces.append(" --enable-spice-protocol")
+                has_protocol = True
+            cursor = end
+    if pieces:
+        pieces.append(configure_block[cursor:])
+        new_block = "".join(pieces)
+    else:
+        new_block = _append_configure_flags(configure_block, ["--disable-spice"])
 
     patched = script_text[: match.start()] + prefix + new_block + script_text[match.end() :]
     return patched, patched != script_text
@@ -633,24 +645,7 @@ def _tokenize_configure_block(configure_block: str) -> list[str]:
         if configure_block.startswith("(") and configure_block.endswith(")")
         else f"({configure_block})"
     )
-    spans = _scan_configure_block_spans(wrapped)
-    if spans is not None:
-        return [value for _, _, value in spans]
-
-    body = wrapped[1:-1]
-    try:
-        return shlex.split(body, comments=True, posix=True)
-    except ValueError:
-        tokens: list[str] = []
-        for line in body.splitlines():
-            stripped = line.split("#", 1)[0].strip()
-            if not stripped:
-                continue
-            for part in stripped.split():
-                cleaned = part.strip("'\"")
-                if cleaned:
-                    tokens.append(cleaned)
-        return tokens
+    return [value for _, _, value in _scan_configure_block_spans(wrapped)]
 
 
 def _configure_tri_state_flag(
@@ -711,13 +706,14 @@ def _find_qemu_configure_block(
     """Locate the QEMU_CONFIGURE=(...) block for host_key in scripts/install-ctl.sh."""
     if not host_key:
         return None
-    if host_key == "Linux/x86_64":
-        return _LINUX_X64_CASE_RE.search(script_text)
-    pattern = re.compile(
-        rf"(^[ \t]*{re.escape(host_key)}\){_CASE_ARM_BODY_RE}^[ \t]*QEMU_CONFIGURE=)(\([^)]*\))",
-        flags=re.DOTALL | re.MULTILINE,
-    )
-    return pattern.search(script_text)
+    prefix = rf"(^[ \t]*{re.escape(host_key)}\){_CASE_ARM_BODY_RE}^[ \t]*QEMU_CONFIGURE=)"
+    flags = re.DOTALL | re.MULTILINE
+    match = re.search(prefix + r"(?=\()", script_text, flags)
+    if match is None:
+        return None
+    end, _ = _scan_configure_array(script_text, match.end())
+    # Preserve the Match API, limiting group 2 to the span already scanned.
+    return re.compile(prefix + r"(\(.*\))", flags).fullmatch(script_text, match.start(), end)
 
 
 def _patch_install_ctl_perf_flags(

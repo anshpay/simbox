@@ -4,6 +4,7 @@ import contextlib
 import json
 import os
 import shlex
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -3846,6 +3847,115 @@ esac
             )
             bash_tokens = proc.stdout.decode("utf-8").split("\x00")[:-1]
             assert bash_tokens == expected_tokens
+
+    @pytest.mark.parametrize(
+        ("block", "expected"),
+        [
+            ("(# ignored )\n--enable-spice # --disable-spice )\n)", []),
+            (r"(--enable-spice $'it\'s' $'a\\' 'literal\')", ["it's", "a\\", "literal\\"]),
+            (r"(--enable-spice --with-pkgversion=custom\ #tag)", ["--with-pkgversion=custom #tag"]),
+            ("(--enable-spice a\\\n#tag \\\n# comment )\nb)", ["a#tag", "b"]),
+            (r'(--enable-spice "a\" ) \\ b" custom\(build\))', ['a" ) \\ b', "custom(build)"]),
+            ('(--enable-spice "a\\\nb)")', ["ab)"]),
+            (r"""(--enable-spice "$(printf "%s" "$(printf ')')")")""", [")"]),
+            (r"""(--enable-spice "`printf "%s" ')'`")""", [")"]),
+            ("(--enable-spice $(printf x)#tag)", ["x#tag"]),
+            ("(--enable-spice $((1 + (2 * 3))))", ["7"]),
+            ("(--enable-spice $(printf x # comment )\n))", ["x"]),
+        ],
+    )
+    def test_qemu_configure_bash_parity(
+        self, block: str, expected: list[str], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Restore the real lookup masked by the host-isolation fixture.
+        monkeypatch.setattr(shutil, "which", _REAL_SHUTIL_WHICH)
+        bash = shutil.which("bash")
+        if bash is None:
+            pytest.skip("bash unavailable")
+
+        def bash_words(source: str) -> list[str]:
+            result = subprocess.run(
+                [bash, "-c", source + '\nprintf "%s\\0" "${QEMU_CONFIGURE[@]}"'],
+                capture_output=True,
+                check=True,
+                timeout=10,
+                env={"LC_ALL": "C"},
+            )
+            return result.stdout.decode().split("\0")[:-1]
+
+        prefix = "case Linux/x86_64 in\n  Linux/x86_64)\n    QEMU_CONFIGURE="
+        suffix = "\n    ;;\nesac\n# unrelated )\n"
+        script = prefix + block + suffix
+        match = _find_qemu_configure_block(script)
+        assert match is not None
+        assert match.group(2) == block
+        assert script[match.end() :] == suffix
+        assert (
+            bash_words(script)
+            == bash_words("QEMU_CONFIGURE=" + match.group(2))
+            == ["--enable-spice", *expected]
+        )
+        if "$(" not in block and "`" not in block:
+            assert _tokenize_configure_block(block) == ["--enable-spice", *expected]
+        patched, changed = _patch_install_ctl_disable_spice(script)
+        assert changed
+        patched, changed = _patch_install_ctl_perf_flags(patched)
+        assert changed
+        assert bash_words(patched) == [
+            "--disable-spice",
+            "--enable-spice-protocol",
+            *expected,
+            "--disable-qom-cast-debug",
+        ]
+
+    def test_qemu_configure_nested_flags_are_opaque(self) -> None:
+        block = """( --with-pkgversion=$(printf %s --enable-spice --disable-qom-cast-debug )
+  # --enable-spice-protocol --enable-linux-io-uring )
+  --enable-spice
+)"""
+        prefix = "Linux/aarch64)\n  QEMU_CONFIGURE="
+        script = prefix + block + "\n  ;;\n"
+        patched, changed = _patch_install_ctl_disable_spice(script, host_key="Linux/aarch64")
+        assert changed
+        assert patched == script.replace(
+            "\n  --enable-spice\n", "\n  --disable-spice --enable-spice-protocol\n"
+        )
+        tuned, changed = _patch_install_ctl_perf_flags(
+            patched, enable_io_uring=True, host_key="Linux/aarch64"
+        )
+        assert changed
+        assert tuned == patched.replace(
+            "\n)", "\n  --disable-qom-cast-debug\n  --enable-linux-io-uring\n)"
+        )
+        assert _patch_install_ctl_perf_flags(
+            tuned, enable_io_uring=True, host_key="Linux/aarch64"
+        ) == (tuned, False)
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "--flag",
+            "'open)",
+            '"open)',
+            "$'open)",
+            "`printf x)",
+            "`printf x))",
+            "$(printf x",
+            "$(printf x)",
+            '"$(printf x',
+            "(nested)",
+            "a\\)",
+        ],
+    )
+    def test_qemu_configure_unterminated(self, body: str) -> None:
+        script = (
+            f"Linux/x86_64)\n  QEMU_CONFIGURE=({body}\n  ;;\n"
+            "Linux/aarch64)\n  QEMU_CONFIGURE=()\n  ;;\nesac\n"
+        )
+        for patcher in (_patch_install_ctl_disable_spice, _patch_install_ctl_perf_flags):
+            with pytest.raises(EngineInstallError, match="Unterminated QEMU_CONFIGURE") as exc:
+                patcher(script)
+            assert exc.value.hint
 
     def test_wave3_round7_pkg_config_override_and_no_optimize_tcg_scoping(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
