@@ -4,9 +4,8 @@ Read [the repository rules](../../AGENTS.md), [past failures](../../COMMON_ISSUE
 
 ## Integration baseline
 
-The default branch (`main`) contains the native simulator, VM, and deployment paths. Dependent execution-fabric layers land strictly bottom-up onto `main` rather than stacking unmerged monoliths:
+`main` includes Slices 1–4A. The spec, policy router and local topology support the outbound mesh, hybrid build/test, differential verification, sweeps, portable state, interop adapters and the modular warm pool. Android, physical iOS and Tart drivers have landed. Check the [capability matrix](../PARITY.md) for execution limits and live evidence.
 
-1. Land base fabric slices (`#60` → `#61` → `#62` → `#65`) cleanly onto `main` first.
-2. Land Slice 4A as bounded, single-subsystem PRs on `main` (core/turbo/ETag streaming, host driver hardening, Android/physical iOS drivers, Tart VM driver, and the modular `warm_pool` package) rather than one monolith diff.
+The [two-role ownership decision](architecture-decisions/001-review-ownership.md) remains authoritative. One Builder/Publisher owns edits, publication and the PR watch. A distinct Post-Push Independent Verifier reviews the exact pushed, CI-green SHA and returns one consolidated verdict.
 
-Read [open risks](known-issues.md) and [the integration sequence](roadmap.md). For each change identify the [invariant](invariants.md) being modified and the matching [verification](verification-matrix.md). Follow [the single-writer ownership decision](architecture-decisions/001-review-ownership.md) across sessions.
+Read [open risks](known-issues.md) and the [engineering roadmap](roadmap.md). Identify the affected [invariant](invariants.md) and matching [verification](verification-matrix.md) before starting.

@@ -9,13 +9,14 @@ from pathlib import Path
 
 import pytest
 
-from simbox.cli import build_parser
+from simbox.cli import build_parser, main
 from simbox.fabric.models import (
     DEFAULT_APPLE_HARDWARE_STEPS,
     BackendKind,
     HardwareProvenance,
 )
 from simbox.fabric.spec import parse_project_spec_toml, validate_project_spec
+from simbox.fabric.sweep import sweep_plan_from_spec
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 README_PATH = REPO_ROOT / "README.md"
@@ -62,20 +63,13 @@ def _is_simbox_toml_block(body: str) -> bool:
     return any(marker in body for marker in _SIMBOX_TOML_MARKERS)
 
 
-def _extract_shell_fabric_commands(markdown: str) -> list[str]:
+def _extract_shell_commands(markdown: str) -> list[str]:
     commands: list[str] = []
     for block in _extract_fenced_blocks(markdown, frozenset({"bash", "sh", "shell"})):
-        for raw_line in block.splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith("#"):
-                continue
-            if (
-                line.startswith("simbox fabric")
-                or line == "simbox up"
-                or line.startswith("simbox up ")
-                or line == "simbox down"
-                or line.startswith("simbox down ")
-            ):
+        for raw_line in block.replace("\\\n", " ").splitlines():
+            # Include commented runtime alternatives as well as active examples.
+            line = raw_line.strip().removeprefix("# ")
+            if line.startswith("simbox "):
                 commands.append(line)
     return commands
 
@@ -128,19 +122,15 @@ def _parse_backend_status_table(parity_md: str) -> list[tuple[str, str]]:
 
 
 class TestDocsContracts:
-    def test_published_simbox_toml_blocks_parse_and_validate(self) -> None:
+    def test_published_simbox_toml_blocks_parse_and_validate(self, tmp_path: Path) -> None:
         readme_text = README_PATH.read_text(encoding="utf-8")
-        readme_toml_blocks = [
-            block
-            for block in _extract_fenced_blocks(readme_text, frozenset({"toml"}))
-            if _is_simbox_toml_block(block)
-        ]
+        readme_toml_blocks = _extract_fenced_blocks(readme_text, frozenset({"toml"}))
         assert len(readme_toml_blocks) >= 1, "README.md must include at least one simbox.toml block"
 
         for doc_path in _DOC_PATHS:
             text = doc_path.read_text(encoding="utf-8")
             for idx, block in enumerate(_extract_fenced_blocks(text, frozenset({"toml"}))):
-                if not _is_simbox_toml_block(block):
+                if doc_path != README_PATH and not _is_simbox_toml_block(block):
                     continue
                 spec = parse_project_spec_toml(block, source_path=f"{doc_path.name}#toml-{idx}")
                 warnings = validate_project_spec(spec)
@@ -149,11 +139,18 @@ class TestDocsContracts:
                     f"{doc_path.name} simbox.toml block #{idx} should define at least one device"
                 )
                 if doc_path == README_PATH:
+                    path = tmp_path / "simbox.toml"
+                    path.write_text(block, encoding="utf-8")
+                    assert main(["fabric", "validate", "--spec", str(path)]) == 0
+                    for sweep in spec.sweeps:
+                        sweep_plan_from_spec(
+                            spec, sweep.name, bundle_id="com.example.MyApp", spec_toml_text=block
+                        )
                     assert warnings == [], (
                         f"README.md simbox.toml block #{idx} emitted warnings: {warnings}"
                     )
 
-    def test_shell_fabric_up_down_commands_parse_with_build_parser(self) -> None:
+    def test_shell_commands_parse_with_build_parser(self) -> None:
         parser = build_parser()
         top_choices = _subparser_choices(parser)
         assert {"fabric", "up", "down"} <= set(top_choices)
@@ -163,8 +160,8 @@ class TestDocsContracts:
         checked_commands: list[str] = []
         for doc_path in _DOC_PATHS:
             text = doc_path.read_text(encoding="utf-8")
-            for cmd in _extract_shell_fabric_commands(text):
-                argv = shlex.split(cmd)
+            for cmd in _extract_shell_commands(text):
+                argv = shlex.split(cmd, comments=True)
                 assert argv[0] == "simbox"
                 if argv[1] == "fabric":
                     assert len(argv) >= 3, f"Incomplete fabric command in {doc_path.name}: {cmd!r}"
@@ -184,8 +181,9 @@ class TestDocsContracts:
                         f"CLI command in {doc_path.name} failed build_parser(): {cmd!r} "
                         f"(exit={exc.code})"
                     )
-                assert parsed.command in {"fabric", "up", "down"}
-                checked_commands.append(cmd)
+                assert parsed.command == argv[1]
+                if parsed.command in {"fabric", "up", "down"}:
+                    checked_commands.append(cmd)
 
         assert len(checked_commands) >= 8, (
             f"Expected fabric/up/down quickstart commands in docs, found {checked_commands!r}"
@@ -198,6 +196,28 @@ class TestDocsContracts:
         assert any(cmd.startswith("simbox up --dry-run") for cmd in checked_commands)
         assert any(cmd == "simbox up" for cmd in checked_commands)
         assert any(cmd == "simbox down" for cmd in checked_commands)
+
+    def test_readme_inline_commands_parse(self) -> None:
+        parser = build_parser()
+        text = _FENCED_BLOCK_RE.sub("", README_PATH.read_text(encoding="utf-8"))
+        for snippet in _INLINE_CODE_RE.findall(text):
+            if not snippet.startswith("simbox "):
+                continue
+            args = shlex.split(snippet)[1:]
+            # Headings and credits also name command groups, e.g. "simbox native".
+            group = parser
+            for arg in args:
+                child = _subparser_choices(group).get(arg)
+                if child is None:
+                    break
+                group = child
+            else:
+                if _subparser_choices(group):
+                    continue
+            try:
+                parser.parse_args(args)
+            except SystemExit as exc:
+                pytest.fail(f"Invalid README command {snippet!r} (exit={exc.code})")
 
     def test_inline_fabric_up_down_commands_match_argparse_choices(self) -> None:
         parser = build_parser()
@@ -293,6 +313,14 @@ class TestDocsContracts:
 
     def test_readme_legal_and_deploy_invariants_preserved(self) -> None:
         readme_text = README_PATH.read_text(encoding="utf-8")
+        for upstream in (
+            "x86sim/x86sim",
+            "steelbrain/reims-vgpu",
+            "qemu.org",
+            "xtool-org/xtool",
+            "joshuaswarren/omarchy-apple-dev",
+        ):
+            assert upstream in readme_text.split("## Live Demos")[0]
         assert "MIT" in readme_text
         assert "TRADEMARK.md" in readme_text
         assert "NOTICE.md#apple-licensing-risks" in readme_text
