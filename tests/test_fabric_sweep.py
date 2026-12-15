@@ -2804,3 +2804,158 @@ def test_round72_mesh_path_no_trim_tart_source_routing_and_rollback_veto_conflic
     )
     assert started_ok is False
     assert uncertain_ok is False
+
+
+def test_round73_embedded_boot_uuid_conflict_and_generic_macos_tart_routing(
+    tmp_path: Path,
+) -> None:
+    """CR R73 PRRT_kwDOWLcHvc7EJVmm & PRRT_kwDOWLcHvc7EJVmp:
+    1. Embedded boot_transition UUID without transition flags still participates in cleanup
+       conflict detection when ownership comes from get_boot_transition lookup.
+    2. Generic runtime='macos' routes to a Tart node advertising 'macos' even when the OCI
+       preset carries no version token, while version-specific requests still require
+       source-version evidence."""
+    from simbox.fabric.protocol import (
+        DriverRegistry,
+        extract_verified_boot_uuid,
+        reconcile_boot_cleanup,
+    )
+
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+
+    class _LookupDriver:
+        backend = BackendKind.LINUX_X86SIM
+        node_id = "n-lookup"
+
+        def get_boot_transition(self, op_id: str) -> dict[str, Any]:
+            return {"op_id": op_id, "udid": udid_a, "did_transition": True}
+
+    drv = _LookupDriver()
+    # Result reports UUID A + embedded flagless transition with UUID B; lookup reports A + True.
+    res_conflict = DriverActionResult(
+        ok=True,
+        backend=BackendKind.LINUX_X86SIM,
+        node_id="n-lookup",
+        action="boot-device",
+        device="phone",
+        data={
+            "boot_op_id": "op-r73",
+            "udid": udid_a,
+            "boot_transition": {"op_id": "op-r73", "udid": udid_b},
+        },
+    )
+    s_c, _, u_c, _, uid_c = reconcile_boot_cleanup(
+        drv,  # type: ignore[arg-type]
+        boot_res=res_conflict,
+        boot_exc=None,
+        created_by_ensure=False,
+    )
+    assert s_c is False
+    assert u_c is True
+    assert uid_c is None
+    assert extract_verified_boot_uuid(drv, boot_res=res_conflict) is None  # type: ignore[arg-type]
+
+    # Exception carrying flagless embedded transition with UUID B while lookup reports A + True.
+    exc_conflict = RuntimeError("interrupted")
+    exc_conflict.boot_op_id = "op-r73"  # type: ignore[attr-defined]
+    exc_conflict.boot_transition = {"op_id": "op-r73", "udid": udid_b}  # type: ignore[attr-defined]
+    s_ec, _, u_ec, _, uid_ec = reconcile_boot_cleanup(
+        drv,  # type: ignore[arg-type]
+        boot_res=None,
+        boot_exc=exc_conflict,
+        created_by_ensure=False,
+    )
+    assert s_ec is False
+    assert u_ec is True
+    assert uid_ec is None
+
+    # Positive control: all records agree on A -> lookup establishes ownership with A.
+    res_agree = DriverActionResult(
+        ok=True,
+        backend=BackendKind.LINUX_X86SIM,
+        node_id="n-lookup",
+        action="boot-device",
+        device="phone",
+        data={
+            "boot_op_id": "op-r73",
+            "udid": udid_a,
+            "boot_transition": {"op_id": "op-r73", "udid": udid_a},
+        },
+    )
+    s_ok, _, u_ok, _, uid_ok = reconcile_boot_cleanup(
+        drv,  # type: ignore[arg-type]
+        boot_res=res_agree,
+        boot_exc=None,
+        created_by_ensure=False,
+    )
+    assert s_ok is True
+    assert u_ok is False
+    assert uid_ok == udid_a
+    assert extract_verified_boot_uuid(drv, boot_res=res_agree) == udid_a  # type: ignore[arg-type]
+
+    # 2. Generic macOS runtime routing with unversioned OCI preset on Tart node.
+    generic_manifest = NodeCapabilityManifest(
+        node_id="mac-tart-generic",
+        backend=BackendKind.MAC_TART_VM,
+        provenance=HardwareProvenance.APPLE_HARDWARE,
+        status=NodeStatus.READY,
+        host_os="darwin",
+        host_arch="arm64",
+        cpu_cores=8,
+        memory_gb=16.0,
+        supported_platforms=("macos",),
+        supported_runtimes=("macos",),
+        supported_steps=(StepKind.SWEEP,),
+        labels=("local",),
+    )
+
+    class _GenericTartDriver(_FakeSweepDriver):
+        backend = BackendKind.MAC_TART_VM
+        provenance = HardwareProvenance.APPLE_HARDWARE
+
+        def __init__(self) -> None:
+            super().__init__(node_id="mac-tart-generic", supported_runtimes=("macos",))
+
+        def probe_capabilities(self, **_kw: Any) -> NodeCapabilityManifest:
+            return generic_manifest
+
+    reg = DriverRegistry()
+    reg.register(_GenericTartDriver())
+    generic_plan = SweepPlan(
+        devices=("mac-vm",),
+        postures=("default",),
+        appearances=("light",),
+        platform="macos",
+        runtime="macos",
+        preset="ghcr.io/acme/custom:latest",
+        preferred_backends=(BackendKind.MAC_TART_VM,),
+        dry_run=True,
+    )
+    rep_generic = run_visual_sweep(
+        SimboxPaths(home=tmp_path / "generic-macos"),
+        generic_plan,
+        registry=reg,
+    )
+    assert rep_generic.ok is True
+    assert len(rep_generic.cells) == 1
+    assert rep_generic.cells[0].node_id == "mac-tart-generic"
+    assert rep_generic.cells[0].backend is BackendKind.MAC_TART_VM
+
+    # Version-specific request with unversioned OCI preset still fails routing.
+    versioned_plan = SweepPlan(
+        devices=("mac-vm",),
+        postures=("default",),
+        appearances=("light",),
+        platform="macos",
+        runtime="macos-26.2",
+        preset="ghcr.io/acme/custom:latest",
+        preferred_backends=(BackendKind.MAC_TART_VM,),
+        dry_run=True,
+    )
+    rep_versioned = run_visual_sweep(
+        SimboxPaths(home=tmp_path / "versioned-macos"),
+        versioned_plan,
+        registry=reg,
+    )
+    assert rep_versioned.ok is False

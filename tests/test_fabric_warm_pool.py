@@ -18433,8 +18433,19 @@ class TestWarmPoolRound27Regressions:
                 obj = {"schema": 1, "phones": devices}
             return subprocess.CompletedProcess(cmd, 0, json.dumps(obj), "")
 
-        def fake_pidfd_send_signal(_fd: int, sig: int, *_args: Any, **_kw: Any) -> None:
-            sent_signals.append(int(sig))
+        fd_targets: dict[int, tuple[int, int]] = {}
+
+        def fake_open_verified_pidfd(
+            pid: int, expected_uid: int, expected_starttime: int, **_kw: Any
+        ) -> int | None:
+            assert expected_uid == os.geteuid()
+            fd = os.open(os.devnull, os.O_RDONLY)
+            fd_targets[fd] = (pid, expected_starttime)
+            return fd
+
+        def fake_pidfd_send_signal(fd: int, sig: int, *_args: Any, **_kw: Any) -> None:
+            pid, starttime = fd_targets[fd]
+            sent_signals.append((pid, starttime, int(sig)))
 
         fake_proc = tmp_path / "proc"
         uid = os.geteuid()
@@ -18449,9 +18460,7 @@ class TestWarmPoolRound27Regressions:
         monkeypatch.setattr(
             turbo_pool, "_discover_device_pids", lambda *_a, **_kw: [(42424, 98765)]
         )
-        monkeypatch.setattr(
-            turbo_pool, "_open_verified_pidfd", lambda *_a, **_kw: os.open(os.devnull, os.O_RDONLY)
-        )
+        monkeypatch.setattr(turbo_pool, "_open_verified_pidfd", fake_open_verified_pidfd)
         monkeypatch.setattr(
             turbo_pool.signal, "pidfd_send_signal", fake_pidfd_send_signal, raising=False
         )
@@ -18473,7 +18482,7 @@ class TestWarmPoolRound27Regressions:
         assert after is not None
 
         if mode in ("stable", "unrelated"):
-            assert sent_signals == [int(signal_mod.SIGSTOP)]
+            assert sent_signals == [(42424, 98765, int(signal_mod.SIGSTOP))]
             disk_doc = json.loads(
                 (paths.native_freeze_dir / "phone.json").read_text(encoding="utf-8")
             )
@@ -18493,11 +18502,14 @@ class TestWarmPoolRound27Regressions:
                 cool_after=True,
             )
             assert retry.ok is True and retry.transition == "noop"
-            assert sent_signals == [int(signal_mod.SIGSTOP)]
+            assert sent_signals == [(42424, 98765, int(signal_mod.SIGSTOP))]
         else:
             # CR R72 PRRT_kwDOWLcHvc7EIoG9: Pinned freeze refuses to report success with an
             # unbound record; it rolls back (SIGCONT + unlink) and reports identity_mismatch.
-            assert sent_signals == [int(signal_mod.SIGSTOP), int(signal_mod.SIGCONT)]
+            assert sent_signals == [
+                (42424, 98765, int(signal_mod.SIGSTOP)),
+                (42424, 98765, int(signal_mod.SIGCONT)),
+            ]
             assert not (paths.native_freeze_dir / "phone.json").exists()
             assert res.ok is False and res.data.get("cool_failed") is True
             assert res.data.get("cool_completed") is False

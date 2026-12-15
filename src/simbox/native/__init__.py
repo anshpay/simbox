@@ -83,6 +83,7 @@ from simbox.native.models import (
     validate_timeout,
     validate_url,
     validate_x86sim_device_path,
+    x86sim_device_claims_uuid,
 )
 from simbox.native.parsers import (
     parse_x86sim_check_json,
@@ -224,4 +225,5 @@ __all__ = [
     "validate_url",
     "validate_x86sim_device_path",
     "x86sim_data_dir",
+    "x86sim_device_claims_uuid",
 ]

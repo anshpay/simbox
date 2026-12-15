@@ -792,8 +792,7 @@ def test_round71_blank_path_fallback_unbound_freeze_mismatch_pending_aliases_and
             return [{"name": "plain", "id": "plain-legacy", "state": "Running", "home": True}]
 
         def freeze_device(self, device_name: str) -> DriverActionResult:
-            del device_name
-            return DriverActionResult(ok=True, backend=LINUX, node_id="local", action="freeze")
+            raise AssertionError(f"unpinned dry-run must not invoke freeze_device({device_name!r})")
 
     assert (
         cool_pool_device(
@@ -959,12 +958,14 @@ def test_round71_blank_path_fallback_unbound_freeze_mismatch_pending_aliases_and
 
 
 def test_round72_abandoned_reservation_reconcile_retries_after_inner_warm_commit(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """CR R72 Outside #3: when an outer reconcile snapshots an abandoned pending_op (dead owner),
     an overlapping reconcile clears pending_op and commits warm (advancing inventory_generation),
     and the emulator exits, the outer pass queues a fresh pass and records cold rather than
     keeping warm."""
+    import simbox.fabric.warm_pool as warm_pool_mod
+
     android = BackendKind.ANDROID
     paths = SimboxPaths(home=tmp_path / "android-box")
     abandoned = WarmPoolSlot(
@@ -982,22 +983,40 @@ def test_round72_abandoned_reservation_reconcile_retries_after_inner_warm_commit
     sf.parent.mkdir(parents=True, exist_ok=True)
     atomic_write_json(sf, WarmPoolSnapshot(slots=(abandoned,)).to_dict(), mode=0o600)
 
+    liveness_checks: list[int | None] = []
+
+    def _stub_owner_alive(slot: WarmPoolSlot) -> bool:
+        liveness_checks.append(slot.pending_op_pid)
+        return False
+
+    monkeypatch.setattr(warm_pool_mod, "_is_pending_op_owner_alive", _stub_owner_alive)
+
+    running_row: dict[str, object] = {
+        "name": "pixel",
+        "avd": "pixel",
+        "serial": "emulator-5554",
+        "state": "Running",
+    }
     inner_drv = Mock(spec=["list_devices"])
-    inner_drv.list_devices.return_value = [
-        {"name": "pixel", "avd": "pixel", "serial": "emulator-5554", "state": "Running"}
-    ]
+    inner_drv.list_devices.return_value = [running_row]
     outer_calls = [0]
 
     def _outer_list() -> list[dict[str, object]]:
         outer_calls[0] += 1
         if outer_calls[0] == 1:
             reconcile_warm_pool(paths, drivers={android: inner_drv})
+            mid = get_warm_pool_status(paths).slots[0]
+            assert mid.state == "warm"
+            assert mid.pending_op is None
+            assert mid.inventory_generation > 0
+            return [running_row]
         return []
 
     outer_drv = Mock(spec=["list_devices"])
     outer_drv.list_devices.side_effect = _outer_list
     reconcile_warm_pool(paths, drivers={android: outer_drv})
     assert outer_calls[0] >= 2
+    assert 999999999 in liveness_checks
     slot_after = get_warm_pool_status(paths).slots[0]
     assert slot_after.state == "cold"
     assert slot_after.pending_op is None

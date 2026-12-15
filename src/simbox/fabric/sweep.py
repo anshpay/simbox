@@ -74,7 +74,7 @@ from simbox.fabric.protocol import (
     validate_ui_locale,
     validate_ui_posture,
 )
-from simbox.fabric.router import PolicyRouter
+from simbox.fabric.router import PolicyRouter, parse_runtime_token
 from simbox.fabric.runner import (
     apply_spec_policies_to_manifests,
     discover_fabric_executors,
@@ -2564,12 +2564,18 @@ def run_visual_sweep(
                     f"Target node {plan.target_node_id!r} not found in discovered fabric nodes",
                     hint="Inspect nodes with 'simbox fabric nodes' or 'simbox mesh nodes'.",
                 )
+        req_rt_parsed = parse_runtime_token(cell.runtime) if cell.runtime is not None else None
         req = RouteRequirements(
             step=StepKind.SWEEP,
             platform=cell.platform,
             runtime=cell.runtime,
             source_preset=(
-                cell.preset if cell.preferred_backend is BackendKind.MAC_TART_VM else None
+                cell.preset
+                if (
+                    cell.preferred_backend is BackendKind.MAC_TART_VM
+                    and (req_rt_parsed is None or req_rt_parsed.normalized != "macos")
+                )
+                else None
             ),
             preferred_backends=preferred,
             required_backends=(

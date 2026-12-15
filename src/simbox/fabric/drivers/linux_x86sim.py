@@ -63,7 +63,6 @@ from simbox.native import (
     NativeSimulatorClient,
     X86SimReadiness,
     X86SimRuntime,
-    collect_x86sim_device_path_uuid_claims,
     extract_x86sim_uuid,
     get_x86sim_status,
     has_usable_fuse,
@@ -77,6 +76,7 @@ from simbox.native import (
     resolve_x86sim_device_uuid,
     validate_x86sim_device_path,
     x86sim_data_dir,
+    x86sim_device_claims_uuid,
 )
 from simbox.paths import SimboxPaths, atomic_write_json
 from simbox.turbo.client import NativeTurboClient
@@ -344,33 +344,8 @@ def _device_uuid(dev: Any) -> str | None:
     return resolve_x86sim_device_uuid(dev)
 
 
-def _explicit_claims_uuid(dev: Any, target_uuid: str) -> bool:
-    if dev is None:
-        return False
-    if isinstance(dev, Mapping):
-        return any(
-            _extract_x86sim_uuid(dev.get(k)) == target_uuid
-            for k in ("udid", "uuid", "device_uuid", "id", "device_id")
-        )
-    return any(
-        _extract_x86sim_uuid(getattr(dev, k, None)) == target_uuid
-        for k in ("udid", "uuid", "device_uuid", "id", "device_id")
-    )
-
-
 def _row_claims_uuid(dev: Any, target_uuid: str) -> bool:
-    if _explicit_claims_uuid(dev, target_uuid) or _device_uuid(dev) == target_uuid:
-        return True
-    raw_path = dev.get("path") if isinstance(dev, Mapping) else getattr(dev, "path", None)
-    if raw_path:
-        raw_id = dev.get("id") if isinstance(dev, Mapping) else getattr(dev, "id", None)
-        if target_uuid in collect_x86sim_device_path_uuid_claims(
-            raw_path, expected_id=raw_id if isinstance(raw_id, str) else None
-        ):
-            return True
-        if target_uuid in collect_x86sim_device_path_uuid_claims(raw_path):
-            return True
-    return False
+    return x86sim_device_claims_uuid(dev, target_uuid)
 
 
 def _device_path(dev: Any) -> Path | None:
@@ -1026,9 +1001,8 @@ class LinuxX86SimDriver:
                         )
 
                 existing_uuid = _device_uuid(existing)
-                if (
-                    existing_uuid is not None
-                    and sum(1 for d in inventory if _device_uuid(d) == existing_uuid) != 1
+                if existing_uuid is not None and any(
+                    _row_claims_uuid(d, existing_uuid) for d in inventory if d is not existing
                 ):
                     existing_uuid = None
                 existing_path = _device_path(existing)
@@ -1280,7 +1254,7 @@ class LinuxX86SimDriver:
                     (
                         d
                         for d in locked_inventory
-                        if _device_uuid(d) == target_uuid and d.name != device_name
+                        if _row_claims_uuid(d, target_uuid) and d.name != device_name
                     ),
                     None,
                 )
@@ -2891,20 +2865,15 @@ class LinuxX86SimDriver:
                 d
                 for i, d in enumerate(devices)
                 if row_uuids[i] == expected_post_thaw_uuid
-                or (i != candidate_idx and _explicit_claims_uuid(d, expected_post_thaw_uuid))
+                or (i != candidate_idx and _row_claims_uuid(d, expected_post_thaw_uuid))
             ]
             if expected_post_thaw_uuid is not None
             else []
         )
-        candidate_uuid_dup = candidate_uuid is not None and (
-            1
-            + sum(
-                1
-                for i, d in enumerate(devices)
-                if i != candidate_idx
-                and (row_uuids[i] == candidate_uuid or _explicit_claims_uuid(d, candidate_uuid))
-            )
-            > 1
+        candidate_uuid_dup = candidate_uuid is not None and any(
+            i != candidate_idx
+            and (row_uuids[i] == candidate_uuid or _row_claims_uuid(d, candidate_uuid))
+            for i, d in enumerate(devices)
         )
         candidate_path_dup = candidate_path is not None and (
             1
@@ -3232,33 +3201,26 @@ class LinuxX86SimDriver:
                 expected_uuid=expected_uuid,
                 expected_device_path=expected_device_path,
             )
-        except BaseException as exc:
-            snapshot = self._store_boot_transition(boot_op_id, boot_transition)
-            with contextlib.suppress(AttributeError, TypeError):
-                exc.boot_op_id = boot_op_id  # type: ignore[attr-defined]
-                exc.boot_transition = snapshot  # type: ignore[attr-defined]
-            raise
-        boot_transition["device"] = clean_name
-        started = time.monotonic()
-        if dry_run:
-            self.last_boot_transition = None
-            return DriverActionResult(
-                ok=True,
-                backend=self.backend,
-                node_id=self._node_id,
-                action="boot-device",
-                device=clean_name,
-                detail=f"Dry-run: would boot x86sim device {clean_name!r}",
-                duration_ms=self._duration_ms(started),
-                data={
-                    "dry_run": True,
-                    "preset": clean_preset,
-                    "lifecycle_transition": "noop",
-                    "prior_state": "unknown",
-                },
-            )
-        self._store_boot_transition(boot_op_id, boot_transition)
-        try:
+            boot_transition["device"] = clean_name
+            started = time.monotonic()
+            if dry_run:
+                self.last_boot_transition = None
+                return DriverActionResult(
+                    ok=True,
+                    backend=self.backend,
+                    node_id=self._node_id,
+                    action="boot-device",
+                    device=clean_name,
+                    detail=f"Dry-run: would boot x86sim device {clean_name!r}",
+                    duration_ms=self._duration_ms(started),
+                    data={
+                        "dry_run": True,
+                        "preset": clean_preset,
+                        "lifecycle_transition": "noop",
+                        "prior_state": "unknown",
+                    },
+                )
+            self._store_boot_transition(boot_op_id, boot_transition)
             res = self._boot_device_impl(
                 clean_name=clean_name,
                 clean_preset=clean_preset,
@@ -3367,8 +3329,11 @@ class LinuxX86SimDriver:
                         by_name_rec=by_name_rec,
                     )
                     thaw_res = turbo_client.thaw_device(clean_name, **thaw_kwargs)
-                except BaseException:
-                    raw_left_running = getattr(turbo_client, "last_thaw_left_running", None)
+                except BaseException as thaw_exc:
+                    if hasattr(thaw_exc, "thaw_left_running"):
+                        raw_left_running = getattr(thaw_exc, "thaw_left_running", None)
+                    else:
+                        raw_left_running = getattr(turbo_client, "last_thaw_left_running", None)
                     left_running = raw_left_running if isinstance(raw_left_running, bool) else None
                     if left_running is False and active_guard_token is not None:
                         self._clear_fallback_refusal_guard(
@@ -4096,7 +4061,11 @@ class LinuxX86SimDriver:
                 and post_env_valid
                 and (
                     post_name_uuid is None
-                    or len([d for d in post_devices if _device_uuid(d) == post_name_uuid]) == 1
+                    or not any(
+                        _row_claims_uuid(d, post_name_uuid)
+                        for d in post_devices
+                        if d is not post_by_name
+                    )
                 )
             ):
                 return post_name_uuid, None
@@ -4105,15 +4074,17 @@ class LinuxX86SimDriver:
                 boot_res_uuid is None or boot_res_uuid == expected_start_uuid
             ) and boot_res_path_ok
             expected_matches = [d for d in post_devices if _device_uuid(d) == expected_start_uuid]
+            selected = expected_matches[0] if len(expected_matches) == 1 else None
+            sibling_claims_expected = selected is not None and any(
+                _row_claims_uuid(d, expected_start_uuid) for d in post_devices if d is not selected
+            )
             expected_unique_ready = (
-                len(expected_matches) == 1
-                and _is_ready(expected_matches[0])
+                selected is not None
+                and not sibling_claims_expected
+                and _is_ready(selected)
                 and (
                     expected_device_path is None
-                    or (
-                        _device_path(expected_matches[0]) == expected_device_path
-                        and expected_path_unique
-                    )
+                    or (_device_path(selected) == expected_device_path and expected_path_unique)
                 )
             )
             name_taken_by_other = any(
@@ -4227,7 +4198,17 @@ class LinuxX86SimDriver:
                 if target_uuid is not None:
                     inventory = list(client.list_devices())
                     matches = [d for d in inventory if _device_uuid(d) == target_uuid]
-                    if len(matches) > 1:
+                    sibling_claims = (
+                        [
+                            d
+                            for d in inventory
+                            if d is not matches[0] and _row_claims_uuid(d, target_uuid)
+                        ]
+                        if len(matches) == 1
+                        else []
+                    )
+                    if len(matches) > 1 or sibling_claims:
+                        claim_count = len(matches) + len(sibling_claims)
                         return DriverActionResult(
                             ok=False,
                             backend=self.backend,
@@ -4236,7 +4217,7 @@ class LinuxX86SimDriver:
                             device=clean_name,
                             detail=(
                                 f"Refusing to stop x86sim device UUID {target_uuid}: "
-                                f"multiple devices matched ({len(matches)})."
+                                f"multiple devices matched ({claim_count})."
                             ),
                             duration_ms=self._duration_ms(started),
                             data={
@@ -4248,6 +4229,32 @@ class LinuxX86SimDriver:
                             },
                         )
                     if not matches:
+                        unresolved_claims = [
+                            d for d in inventory if _row_claims_uuid(d, target_uuid)
+                        ]
+                        if unresolved_claims:
+                            return DriverActionResult(
+                                ok=False,
+                                backend=self.backend,
+                                node_id=self._node_id,
+                                action="stop-device",
+                                device=clean_name,
+                                detail=(
+                                    f"Refusing to stop x86sim device UUID {target_uuid}: "
+                                    "an inventory row claims that UUID with unresolved or "
+                                    "conflicting identity."
+                                ),
+                                duration_ms=self._duration_ms(started),
+                                data={
+                                    "lifecycle_transition": "noop",
+                                    "prior_state": "unknown",
+                                    "udid": target_uuid,
+                                    "device_uuid": target_uuid,
+                                    "selector_mode": "uuid",
+                                    "identity_conflict": True,
+                                    "dispatched": False,
+                                },
+                            )
                         return DriverActionResult(
                             ok=True,
                             backend=self.backend,
@@ -4375,8 +4382,8 @@ class LinuxX86SimDriver:
                     existing = name_matches[0]
                     resolved_device_name = clean_name
                     resolved_uuid = _device_uuid(existing)
-                    if resolved_uuid is not None and (
-                        len([d for d in inventory if _device_uuid(d) == resolved_uuid]) > 1
+                    if resolved_uuid is not None and any(
+                        _row_claims_uuid(d, resolved_uuid) for d in inventory if d is not existing
                     ):
                         return DriverActionResult(
                             ok=False,
@@ -4439,8 +4446,11 @@ class LinuxX86SimDriver:
                             plain_inventory is not None
                             and resolved_uuid is not None
                             and (not allow_ambiguous_cli or has_exclusive_uuid_stop)
-                            and sum(1 for d in plain_inventory if _device_uuid(d) == resolved_uuid)
-                            > 1
+                            and any(
+                                _row_claims_uuid(d, resolved_uuid)
+                                for d in plain_inventory
+                                if d is not existing
+                            )
                         ):
                             return DriverActionResult(
                                 ok=False,

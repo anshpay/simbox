@@ -4397,17 +4397,30 @@ def test_round72_rollback_fingerprints_saved_bytes_and_thaw_waits_for_cgroup_ref
 
     observed_timeouts: list[float | None] = []
     real_write_cg = turbo_pool._write_cgroup_freeze_value
-    fail_refreeze = [True]
 
     def _spy_write_cg(path: Path, val: str, **kw: Any) -> tuple[int, int]:
         if val == "1":
             observed_timeouts.append(kw.get("wait_frozen_timeout"))
-            if fail_refreeze[0]:
-                raise IphoneBridgeError("Timed out waiting for cgroup to reach frozen=1")
-            return real_write_cg(path, val, **kw)
         return real_write_cg(path, val, **kw)
 
+    import simbox.turbo.freeze as turbo_freeze
+
+    clock = [0.0]
+    sleep_polls = [0]
+    flip_on_sleep = [False]
+
+    def _fake_monotonic() -> float:
+        clock[0] += 2.0
+        return clock[0]
+
+    def _fake_sleep(_dt: float) -> None:
+        sleep_polls[0] += 1
+        if flip_on_sleep[0] and cg_freeze.read_text(encoding="utf-8").strip() == "1":
+            cg_events.write_text("frozen 1\n", encoding="utf-8")
+
     monkeypatch.setattr(turbo_pool, "_write_cgroup_freeze_value", _spy_write_cg)
+    monkeypatch.setattr(turbo_freeze.time, "monotonic", _fake_monotonic)
+    monkeypatch.setattr(turbo_freeze.time, "sleep", _fake_sleep)
     monkeypatch.setattr(
         turbo_pool,
         "_finalize_in_place_invalidation",
@@ -4422,19 +4435,243 @@ def test_round72_rollback_fingerprints_saved_bytes_and_thaw_waits_for_cgroup_ref
 
     monkeypatch.setattr(Path, "unlink", _deny_state_unlink)
     client2 = NativeTurboClient(paths=paths2, list_devices_fn=lambda: [])
-    with pytest.raises(IphoneBridgeError, match="may still be running"):
+    # Negative case: cgroup.events stays frozen 0 through the deadline in real _wait_cgroup_frozen.
+    with pytest.raises(IphoneBridgeError, match="may still be running") as exc_neg:
         client2.thaw_device("phone", cgroup_root=cg_root)
     assert observed_timeouts and observed_timeouts[0] is not None and observed_timeouts[0] > 0
+    assert sleep_polls[0] >= 1
     assert client2.last_thaw_left_running is True
+    assert getattr(exc_neg.value, "thaw_left_running", None) is True
     assert any(p.exists() for p in thaw_intent_paths(paths2.native_freeze_dir, "phone"))
 
-    # Positive control: when cgroup.events confirms frozen 1 (without prior unresolved intent),
-    # rollback retires the thaw intent and sets last_thaw_left_running = False.
+    # Positive control: start with frozen 0, flip cgroup.events to frozen 1 only after the
+    # real re-freeze writer writes "1" to cgroup.freeze and _wait_cgroup_frozen polls.
     for ip in thaw_intent_paths(paths2.native_freeze_dir, "phone"):
         ip.unlink(missing_ok=True)
-    cg_events.write_text("frozen 1\n", encoding="utf-8")
-    fail_refreeze[0] = False
-    with pytest.raises(IphoneBridgeError, match="device was re-frozen"):
+    cg_events.write_text("frozen 0\n", encoding="utf-8")
+    sleep_polls[0] = 0
+    flip_on_sleep[0] = True
+    with pytest.raises(IphoneBridgeError, match="device was re-frozen") as exc_pos:
         client2.thaw_device("phone", cgroup_root=cg_root)
+    assert sleep_polls[0] >= 1
+    assert cg_events.read_text(encoding="utf-8").strip() == "frozen 1"
     assert client2.last_thaw_left_running is False
+    assert getattr(exc_pos.value, "thaw_left_running", None) is False
     assert not any(p.exists() for p in thaw_intent_paths(paths2.native_freeze_dir, "phone"))
+
+
+def test_round73_turbo_pinned_freeze_eio_sibling_claims_depth_and_thaw_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR R73 PRRT_kwDOWLcHvc7EJVmx, PRRT_kwDOWLcHvc7EJVm3, PRRT_kwDOWLcHvc7EJVm6, Outside #1:
+    1. Pinned freeze refuses before signaling when a matching live candidate's status read
+       returns EIO in either the explicit-PID or procfs-scan branch, while preserving
+       confirmed exits (ENOENT), verified foreign UIDs, and unpinned freeze behavior.
+    2. Turbo's inventory UUID uniqueness check counts conflicting sim.env sibling claims
+       (rejects A/B sibling, allows C/D control).
+    3. Rollback record depth check runs on JSON text before strict_json_loads and handles
+       RecursionError in the same recovery branch without unfreezing.
+    4. thaw_device binds thaw_left_running to the individual call and never resets
+       last_thaw_left_running before acquiring .freeze.lock."""
+    import errno as errno_mod
+
+    import simbox.turbo.freeze as turbo_freeze
+    import simbox.turbo.pool as turbo_pool
+    from simbox.native.models import X86SimDevice
+    from simbox.turbo.freeze import (
+        MAX_FREEZE_JSON_DEPTH,
+        FreezeIdentityMismatchError,
+        FrozenDeviceRecord,
+        _discover_device_pids,
+    )
+    from simbox.turbo.pool import _match_unique_inventory_uuid
+
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+    udid_c = "33333333-aaaa-4bbb-8ccc-333333333333"
+    udid_d = "44444444-aaaa-4bbb-8ccc-444444444444"
+
+    # 1. PRRT_kwDOWLcHvc7EJVmx: EIO on second matching process status refuses pinned discovery.
+    fake_proc = tmp_path / "proc"
+    my_uid = os.geteuid()
+
+    def _mk_proc(pid: int, *, uid: int = my_uid, start: int = 1000, uuid_env: str = udid_a) -> Path:
+        pdir = fake_proc / str(pid)
+        pdir.mkdir(parents=True, exist_ok=True)
+        (pdir / "status").write_text(f"Name:\tx86sim\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
+        (pdir / "stat").write_text(f"{pid} (x86sim) S " + " ".join(["0"] * 18) + f" {start} 0 0\n")
+        (pdir / "cmdline").write_bytes(b"/usr/bin/x86sim\x00--device\x00device-a64-phone\x00")
+        (pdir / "environ").write_bytes(f"SIMULATOR_UDID={uuid_env}\x00".encode())
+        return pdir
+
+    _mk_proc(20001, start=1111)
+    p2_dir = _mk_proc(20002, start=2222)
+    p2_status = p2_dir / "status"
+
+    real_read_sysfs = turbo_freeze._read_bounded_sysfs_text
+
+    def _eio_on_p2_status(path: Path, **kw: Any) -> str | None:
+        if path == p2_status:
+            if kw.get("raise_on_io_error"):
+                raise OSError(errno_mod.EIO, "simulated procfs EIO")
+            return None
+        return real_read_sysfs(path, **kw)
+
+    monkeypatch.setattr(turbo_freeze, "_read_bounded_sysfs_text", _eio_on_p2_status)
+
+    # Branch 1 (explicit ps_pids): pinned freeze fails closed before any signal.
+    with pytest.raises(FreezeIdentityMismatchError, match="20002"):
+        _discover_device_pids(
+            "phone",
+            ps_pids=[20001, 20002],
+            proc_root=fake_proc,
+            expected_uuid=udid_a,
+        )
+
+    # Branch 2 (procfs scan with ps_pids=()): pinned freeze also fails closed on PID 20002.
+    with pytest.raises(FreezeIdentityMismatchError, match="20002"):
+        _discover_device_pids(
+            "phone",
+            ps_pids=[],
+            proc_root=fake_proc,
+            expected_uuid=udid_a,
+        )
+
+    # Unpinned discovery preserves prior behavior (skips unreadable 20002, returns 20001).
+    assert _discover_device_pids("phone", ps_pids=[20001, 20002], proc_root=fake_proc) == [
+        (20001, 1111)
+    ]
+
+    # Confirmed exit (ENOENT) and verified foreign UID both allow pinned freeze of PID 20001.
+    monkeypatch.setattr(turbo_freeze, "_read_bounded_sysfs_text", real_read_sysfs)
+    p2_status.unlink()
+    assert _discover_device_pids(
+        "phone", ps_pids=[20001, 20002], proc_root=fake_proc, expected_uuid=udid_a
+    ) == [(20001, 1111)]
+
+    _mk_proc(20003, uid=my_uid + 1, start=3333)
+    assert _discover_device_pids(
+        "phone", ps_pids=[20001, 20003], proc_root=fake_proc, expected_uuid=udid_a
+    ) == [(20001, 1111)]
+
+    # 2. PRRT_kwDOWLcHvc7EJVm3: Turbo's UUID uniqueness check counts conflicting sim.env claims.
+    folder_a = tmp_path / "device-a64-phone"
+    (folder_a / "data").mkdir(parents=True)
+    (folder_a / "sim.env").write_text(f"SIMULATOR_UDID={udid_a}\n", encoding="utf-8")
+
+    folder_ab = tmp_path / "device-a64-sib-ab"
+    (folder_ab / "data").mkdir(parents=True)
+    (folder_ab / "sim.env").write_text(
+        f"SIMULATOR_UDID={udid_a}\nSIMULATOR_UDID={udid_b}\n", encoding="utf-8"
+    )
+
+    folder_cd = tmp_path / "device-a64-sib-cd"
+    (folder_cd / "data").mkdir(parents=True)
+    (folder_cd / "sim.env").write_text(
+        f"SIMULATOR_UDID={udid_c}\nSIMULATOR_UDID={udid_d}\n", encoding="utf-8"
+    )
+
+    dev_phone = X86SimDevice(
+        name="phone",
+        id="device-a64-phone",
+        model="iPhone 18 Pro",
+        os_version="iOS 27.2",
+        state="Running",
+        installed=True,
+        home=True,
+        responsive=True,
+        hung=False,
+        memory_mb=128.0,
+        gpu_memory_mb=0.0,
+        cpu_pct=0.0,
+        processes=1,
+        uptime_ms=10,
+        path=str(folder_a),
+    )
+    sib_ab = X86SimDevice(
+        name="other",
+        id=udid_b,
+        model="iPhone 18 Pro",
+        os_version="iOS 27.2",
+        state="Stopped",
+        installed=True,
+        home=False,
+        responsive=None,
+        hung=False,
+        memory_mb=0.0,
+        gpu_memory_mb=0.0,
+        cpu_pct=0.0,
+        processes=0,
+        uptime_ms=0,
+        path=str(folder_ab),
+    )
+    sib_cd = X86SimDevice(
+        name="other2",
+        id=udid_c,
+        model="iPhone 18 Pro",
+        os_version="iOS 27.2",
+        state="Stopped",
+        installed=True,
+        home=False,
+        responsive=None,
+        hung=False,
+        memory_mb=0.0,
+        gpu_memory_mb=0.0,
+        cpu_pct=0.0,
+        processes=0,
+        uptime_ms=0,
+        path=str(folder_cd),
+    )
+    assert _match_unique_inventory_uuid([dev_phone, sib_ab], "phone") is None
+    assert _match_unique_inventory_uuid([dev_phone, sib_cd], "phone") == udid_a
+
+    # 3. PRRT_kwDOWLcHvc7EJVm6: depth check runs on raw JSON text before strict_json_loads,
+    #    and RecursionError is caught cleanly without unfreezing.
+    paths3 = SimboxPaths(home=tmp_path / "depth-rb")
+    paths3.native_freeze_dir.mkdir(parents=True, exist_ok=True)
+    rb_state = paths3.native_freeze_dir / "phone.json"
+    deep_depth = MAX_FREEZE_JSON_DEPTH + 10
+    rb_state.write_text("[" * deep_depth + "]" * deep_depth, encoding="utf-8")
+    rb_rec = FrozenDeviceRecord(
+        device="phone",
+        method="sigstop",
+        frozen_at="2026-01-01T00:00:00+00:00",
+        cgroup_freeze_file=None,
+        pids=((12345, 67890),),
+    )
+    client3 = NativeTurboClient(paths=paths3, list_devices_fn=lambda: [])
+    thaw_invoked = [False]
+    monkeypatch.setattr(
+        client3,
+        "_thaw_record_best_effort",
+        lambda *_a, **_kw: thaw_invoked.__setitem__(0, True) or True,
+    )
+    strict_called = [False]
+    real_strict_loads = turbo_pool.strict_json_loads
+
+    def _spy_strict_loads(text: str) -> Any:
+        strict_called[0] = True
+        return real_strict_loads(text)
+
+    monkeypatch.setattr(turbo_pool, "strict_json_loads", _spy_strict_loads)
+    client3._rollback_freeze(rb_rec, rb_state, saved=True, proc_root=None, cgroup_root=None)
+    assert strict_called == [False]
+    assert thaw_invoked == [False]
+
+    # Direct RecursionError from strict_json_loads is also caught in the same branch.
+    rb_state.write_text('{"device": "phone"}', encoding="utf-8")
+    monkeypatch.setattr(
+        turbo_pool,
+        "strict_json_loads",
+        lambda _text: (_ for _ in ()).throw(RecursionError("nested")),
+    )
+    client3._rollback_freeze(rb_rec, rb_state, saved=True, proc_root=None, cgroup_root=None)
+    assert thaw_invoked == [False]
+    monkeypatch.setattr(turbo_pool, "strict_json_loads", real_strict_loads)
+
+    # 4. Outside #1 (Turbo layer): pre-lock validation failure preserves last_thaw_left_running.
+    client3.last_thaw_left_running = True
+    with pytest.raises(IphoneBridgeError) as bad_exc:
+        client3.thaw_device("phone", expected_uuid="not-a-uuid")
+    assert getattr(bad_exc.value, "thaw_left_running", None) is False
+    assert client3.last_thaw_left_running is True

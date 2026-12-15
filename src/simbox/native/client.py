@@ -81,7 +81,6 @@ from simbox.native.models import (
     build_x86sim_env,
     classify_gpu_vendor,
     coerce_finite_float,
-    collect_x86sim_device_path_uuid_claims,
     extract_x86sim_uuid,
     inspect_x86sim_device_identity,
     inspect_x86sim_device_udid_from_path,
@@ -104,6 +103,7 @@ from simbox.native.models import (
     validate_timeout,
     validate_url,
     validate_x86sim_device_path,
+    x86sim_device_claims_uuid,
 )
 from simbox.native.parsers import (
     parse_x86sim_devices_json,
@@ -776,36 +776,23 @@ class NativeSimulatorClient:
                 validated_path is not None or clean_expected_uuid is not None
             ):
                 break
+            if clean_expected_uuid is not None and (
+                found_identity_status != "ok" or found_uuid != clean_expected_uuid
+            ):
+                break
+            target_unique_uuid: str | None = None
             if clean_expected_uuid is not None:
-                if found_identity_status != "ok" or found_uuid != clean_expected_uuid:
-                    break
-
-                def _sibling_claims_uuid(dev_obj: Any, target_uuid: str) -> bool:
-                    for attr in ("udid", "uuid", "device_uuid", "id", "device_id"):
-                        if extract_x86sim_uuid(getattr(dev_obj, attr, None)) == target_uuid:
-                            return True
-                    raw_path = getattr(dev_obj, "path", None)
-                    if raw_path:
-                        raw_id = getattr(dev_obj, "id", None)
-                        if target_uuid in collect_x86sim_device_path_uuid_claims(
-                            raw_path, expected_id=raw_id if isinstance(raw_id, str) else None
-                        ):
-                            return True
-                        if target_uuid in collect_x86sim_device_path_uuid_claims(raw_path):
-                            return True
-                    return resolve_x86sim_device_uuid(dev_obj) == target_uuid
-
-                uuid_matches = [
-                    d
-                    for d in devices
-                    if (
-                        found_uuid == clean_expected_uuid
-                        if d is found
-                        else _sibling_claims_uuid(d, clean_expected_uuid)
-                    )
-                ]
-                if len(uuid_matches) != 1:
-                    break
+                target_unique_uuid = clean_expected_uuid
+            elif (
+                validated_path is not None
+                and found_identity_status == "ok"
+                and found_uuid is not None
+            ):
+                target_unique_uuid = found_uuid
+            if target_unique_uuid is not None and any(
+                x86sim_device_claims_uuid(d, target_unique_uuid) for d in devices if d is not found
+            ):
+                break
             dev_info = found
             accepted_uuid = found_uuid
             state_norm = dev_info.state.strip().lower()

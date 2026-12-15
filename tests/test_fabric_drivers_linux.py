@@ -9310,6 +9310,9 @@ def test_round72_exclusive_start_enforces_folder_pin_and_op_scoped_transitions(
         assert c_refuse.start_calls == []
 
     # Post-thaw zero-resume fallback with folder pin P also refuses (no name-based fallback).
+    paths_fb = _make_paths(tmp_path / "refuse-fb")
+    paths_fb.native_freeze_dir.mkdir(parents=True, exist_ok=True)
+    fb_state_file = paths_fb.native_freeze_dir / "phone.json"
     dev_fb = replace(
         _make_x86sim_device("phone", state="Stopped", home=False),
         id=udid_a,
@@ -9324,19 +9327,26 @@ def test_round72_exclusive_start_enforces_folder_pin_and_op_scoped_transitions(
         pids=((1234, 99),),
         device_uuid=udid_a,
     )
+    fb_state_file.write_text(json.dumps(rec_a.to_dict()), encoding="utf-8")
+    fb_frozen_list: list[FrozenDeviceRecord] = [rec_a]
+
+    def _thaw_zero_resume(*_a: Any, **_kw: Any) -> dict[str, Any]:
+        fb_state_file.unlink(missing_ok=True)
+        fb_frozen_list.clear()
+        return {
+            "device": "phone",
+            "method": "sigstop",
+            "recorded_pids": 1,
+            "resumed_processes": 0,
+            "wake_ms": 1.0,
+        }
+
     t_fb = MagicMock(spec=NativeTurboClient)
-    t_fb.list_frozen_devices.return_value = [rec_a]
-    t_fb.thaw_device.return_value = {
-        "device": "phone",
-        "method": "sigstop",
-        "recorded_pids": 1,
-        "resumed_processes": 0,
-        "wake_ms": 1.0,
-    }
-    drv_fb = LinuxX86SimDriver(
-        paths=_make_paths(tmp_path / "refuse-fb"), client=c_fb, turbo_client=t_fb
-    )
+    t_fb.list_frozen_devices.side_effect = lambda **_kw: list(fb_frozen_list)
+    t_fb.thaw_device.side_effect = _thaw_zero_resume
+    drv_fb = LinuxX86SimDriver(paths=paths_fb, client=c_fb, turbo_client=t_fb)
     res_fb = drv_fb.boot_device("phone", expected_uuid=udid_a, expected_device_path=folder_p)
+    t_fb.thaw_device.assert_called_once()
     assert res_fb.ok is False
     assert c_fb.exclusive_calls == []
     assert c_fb.start_calls == []
@@ -9439,3 +9449,285 @@ def test_round72_exclusive_start_enforces_folder_pin_and_op_scoped_transitions(
     assert isinstance(ki_op_id, str)
     tr_ki = resolve_boot_transition_record(shared_drv, boot_exc=ki_info.value)
     assert tr_ki is not None and tr_ki["op_id"] == ki_op_id
+
+
+def test_round73_linux_driver_thaw_isolation_setup_interrupt_and_sibling_claims(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR R73 Outside #1, #2, #3, #4:
+    1. Overlapping thaw_device calls on a shared NativeTurboClient cannot wipe Boot A's
+       rollback ownership or fallback refusal guard via shared last_thaw_left_running.
+    2. KeyboardInterrupt during boot_device post-validation setup attaches boot_op_id and
+       boot_transition so Boot B's transition is never attributed to Boot A; successful
+       dry runs stay out of _boot_transitions.
+    3. Final post-start verification rejects a conflicting sibling sim.env claiming the
+       selected UUID in both expected-UUID and name-only branches while allowing unrelated
+       siblings.
+    4. stop_device(by_uuid=True) refuses unresolved UUID claims without dispatch instead
+       of returning already_stopped, while keeping already_stopped when no row claims it."""
+    from dataclasses import replace
+
+    import simbox.fabric.drivers.linux_x86sim as linux_mod
+    import simbox.turbo.pool as turbo_pool
+    from simbox.fabric.protocol import reconcile_boot_cleanup, resolve_boot_transition_record
+
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+    udid_c = "33333333-aaaa-4bbb-8ccc-333333333333"
+    udid_d = "44444444-aaaa-4bbb-8ccc-444444444444"
+
+    # 1. Outside #1: Concurrent thaw on same turbo_client resets last_thaw_left_running=False,
+    #    but Boot A uses call-scoped exc.thaw_left_running=True and keeps guard + ownership.
+    paths1 = _make_paths(tmp_path / "iso-thaw")
+    paths1.native_freeze_dir.mkdir(parents=True, exist_ok=True)
+    cg_root = tmp_path / "cg"
+    cg_dir = cg_root / "x86sim-phone-a"
+    cg_dir.mkdir(parents=True)
+    cg_freeze = cg_dir / "cgroup.freeze"
+    cg_freeze.write_text("1\n", encoding="utf-8")
+    cg_events = cg_dir / "cgroup.events"
+    cg_events.write_text("frozen 0\n", encoding="utf-8")
+    cg_st = cg_dir.stat()
+    rec_a = FrozenDeviceRecord(
+        device="phone-a",
+        method="cgroup_v2",
+        frozen_at="2026-01-01T00:00:00+00:00",
+        cgroup_freeze_file=str(cg_freeze),
+        pids=(),
+        cgroup_dev=cg_st.st_dev,
+        cgroup_ino=cg_st.st_ino,
+        device_uuid=udid_a,
+    )
+    state_a = paths1.native_freeze_dir / "phone-a.json"
+    state_a.write_text(json.dumps(rec_a.to_dict()), encoding="utf-8")
+
+    turbo1 = NativeTurboClient(paths=paths1, list_devices_fn=lambda: [])
+    real_thaw = turbo1.thaw_device
+
+    observed_exc_flags: list[object] = []
+
+    def _overlapping_thaw(device: str, **kw: Any) -> dict[str, Any]:
+        if device == "phone-a":
+            try:
+                return real_thaw(device, cgroup_root=cg_root, **kw)
+            except BaseException as exc:
+                # Simulate overlapping Boot B entering thaw_device and resetting shared attribute.
+                with pytest.raises(IphoneBridgeError):
+                    real_thaw("phone-b")
+                assert turbo1.last_thaw_left_running is False
+                observed_exc_flags.append(getattr(exc, "thaw_left_running", None))
+                raise
+        return real_thaw(device, **kw)
+
+    monkeypatch.setattr(turbo1, "thaw_device", _overlapping_thaw)
+    monkeypatch.setattr(
+        turbo_pool,
+        "_finalize_in_place_invalidation",
+        lambda *_a, **_kw: ("failed", PermissionError("denied")),
+    )
+    real_cg_write = turbo_pool._write_cgroup_freeze_value
+
+    def _fail_refreeze(path: Path, val: str, **kw: Any) -> tuple[int, int]:
+        if val == "1":
+            raise IphoneBridgeError("refreeze failed")
+        return real_cg_write(path, val, **kw)
+
+    monkeypatch.setattr(turbo_pool, "_write_cgroup_freeze_value", _fail_refreeze)
+    real_unlink = Path.unlink
+
+    def _deny_a_unlink(self: Path, *a: Any, **kw: Any) -> None:
+        if self == state_a:
+            raise PermissionError("unlink denied")
+        real_unlink(self, *a, **kw)
+
+    monkeypatch.setattr(Path, "unlink", _deny_a_unlink)
+
+    dev_a_stopped = replace(_make_x86sim_device("phone-a", state="Stopped", home=False), id=udid_a)
+    client1 = MagicMock(spec=["list_devices", "start_device"])
+    client1.list_devices.return_value = [dev_a_stopped]
+    drv1 = LinuxX86SimDriver(paths=paths1, client=client1, turbo_client=turbo1)
+    res_thaw_fail = drv1.boot_device("phone-a", expected_uuid=udid_a)
+    assert observed_exc_flags == [True]
+    assert res_thaw_fail.ok is False
+    assert res_thaw_fail.data["partial_boot"] is True
+    assert res_thaw_fail.data["udid"] == udid_a
+    tr_thaw = resolve_boot_transition_record(drv1, boot_res=res_thaw_fail)
+    assert tr_thaw is not None
+    assert tr_thaw["did_transition"] is True
+    assert tr_thaw["udid"] == udid_a
+    # Fallback refusal guard must remain on disk (NOT cleared by Boot B's shared attribute reset).
+    guard_files = [
+        p
+        for p in paths1.native_freeze_dir.iterdir()
+        if "phone-a" in p.name and "fallback" in p.name
+    ]
+    assert guard_files
+    monkeypatch.setattr(Path, "unlink", real_unlink)
+
+    # 2. Outside #2: KeyboardInterrupt at time.monotonic() during post-validation setup attaches
+    #    boot_op_id + boot_transition, preventing Boot B's ownership from leaking onto Boot A;
+    #    successful dry runs are not recorded in _boot_transitions.
+    paths2 = _make_paths(tmp_path / "setup-ki")
+    dev_b = replace(_make_x86sim_device("phone-b", state="Stopped", home=False), id=udid_b)
+    dev_b_run = replace(dev_b, state="Running", home=True)
+    client2 = MagicMock(spec=["list_devices", "start_device"])
+    client2.list_devices.side_effect = [[dev_b], [dev_b], [dev_b_run], [dev_b_run]]
+    client2.start_device.return_value = NativeBootResult(
+        device="phone-b",
+        state="Running",
+        reached_home=True,
+        elapsed_seconds=0.1,
+        device_uuid=udid_b,
+    )
+    turbo2 = MagicMock(spec=NativeTurboClient)
+    turbo2.list_frozen_devices.return_value = []
+    drv2 = LinuxX86SimDriver(paths=paths2, client=client2, turbo_client=turbo2)
+
+    dry_res = drv2.boot_device("phone-a", dry_run=True)
+    assert dry_res.ok is True
+    assert drv2._boot_transitions == {}
+
+    real_mono = linux_mod.time.monotonic
+    fail_once = [True]
+
+    def _interrupt_first_monotonic() -> float:
+        if fail_once[0]:
+            fail_once[0] = False
+            raise KeyboardInterrupt("ctrl-c at clock read")
+        return real_mono()
+
+    monkeypatch.setattr(linux_mod.time, "monotonic", _interrupt_first_monotonic)
+    with pytest.raises(KeyboardInterrupt) as ki_setup:
+        drv2.boot_device("phone-a")
+    monkeypatch.setattr(linux_mod.time, "monotonic", real_mono)
+    assert isinstance(getattr(ki_setup.value, "boot_op_id", None), str)
+    # Boot B now runs on the same driver and publishes did_transition=True for udid_b.
+    drv2.last_boot_transition = {
+        "op_id": "op-boot-b",
+        "device": "phone-b",
+        "prior_state": "stopped",
+        "did_transition": True,
+        "udid": udid_b,
+    }
+    started_a, _, uncertain_a, _, uuid_a = reconcile_boot_cleanup(
+        drv2,
+        boot_res=None,
+        boot_exc=ki_setup.value,
+        created_by_ensure=False,
+    )
+    assert started_a is False
+    assert uncertain_a is False
+    assert uuid_a is None
+
+    # 3. Outside #3: Post-start identity check rejects conflicting sibling sim.env claiming A
+    #    in BOTH expected-UUID and name-only branches while allowing unrelated C/D sibling.
+    folder_a = tmp_path / "device-a64-phone"
+    (folder_a / "data").mkdir(parents=True)
+    (folder_a / "sim.env").write_text(f"SIMULATOR_UDID={udid_a}\n", encoding="utf-8")
+
+    folder_conflict = tmp_path / "device-a64-conflict"
+    (folder_conflict / "data").mkdir(parents=True)
+    (folder_conflict / "sim.env").write_text(
+        f"SIMULATOR_UDID={udid_a}\nSIMULATOR_UDID={udid_b}\n", encoding="utf-8"
+    )
+
+    folder_unrelated = tmp_path / "device-a64-unrelated"
+    (folder_unrelated / "data").mkdir(parents=True)
+    (folder_unrelated / "sim.env").write_text(
+        f"SIMULATOR_UDID={udid_c}\nSIMULATOR_UDID={udid_d}\n", encoding="utf-8"
+    )
+
+    dev_a_ready = replace(
+        _make_x86sim_device("phone", state="Running", home=True),
+        id="device-a64-phone",
+        path=str(folder_a),
+    )
+    sib_ab = replace(
+        _make_x86sim_device("other", state="Stopped", home=False),
+        id=udid_b,
+        path=str(folder_conflict),
+    )
+    sib_cd = replace(
+        _make_x86sim_device("other2", state="Stopped", home=False),
+        id=udid_c,
+        path=str(folder_unrelated),
+    )
+    boot_ok = NativeBootResult(
+        device="phone",
+        state="Running",
+        reached_home=True,
+        elapsed_seconds=0.1,
+        device_uuid=udid_a,
+        device_path=str(folder_a),
+    )
+    client3_bad = MagicMock(spec=["list_devices"])
+    client3_bad.list_devices.return_value = [dev_a_ready, sib_ab]
+    client3_ok = MagicMock(spec=["list_devices"])
+    client3_ok.list_devices.return_value = [dev_a_ready, sib_cd]
+    drv3 = LinuxX86SimDriver(
+        paths=_make_paths(tmp_path / "post-check"), client=client3_bad, turbo_client=turbo2
+    )
+    for exp_uuid in (udid_a, None):
+        tr_bad: dict[str, Any] = {"did_transition": True}
+        uid_bad, err_bad = drv3._verify_post_start_identity(
+            client=client3_bad,
+            clean_name="phone",
+            expected_start_uuid=exp_uuid,
+            expected_device_path=folder_a,
+            used_exclusive_start=False,
+            boot_res=boot_ok,
+            prior_state="stopped",
+            started=real_mono(),
+            boot_transition=tr_bad,
+            thaw_fallback_payload=None,
+        )
+        assert uid_bad is None
+        assert err_bad is not None and err_bad.ok is False
+        assert err_bad.data["lifecycle_transition"] == "identity_mismatch"
+
+        tr_ok: dict[str, Any] = {"did_transition": True}
+        uid_ok, err_ok = drv3._verify_post_start_identity(
+            client=client3_ok,
+            clean_name="phone",
+            expected_start_uuid=exp_uuid,
+            expected_device_path=folder_a,
+            used_exclusive_start=False,
+            boot_res=boot_ok,
+            prior_state="stopped",
+            started=real_mono(),
+            boot_transition=tr_ok,
+            thaw_fallback_payload=None,
+        )
+        assert err_ok is None
+        assert uid_ok == udid_a
+
+    # 4. Outside #4: stop_device(by_uuid=True) refuses unresolved/conflicting claims on A
+    #    without dispatch, while keeping already_stopped when no row claims A.
+    dev_unresolved_a = replace(
+        _make_x86sim_device("phone", state="Running", home=True),
+        id=udid_a,
+        path=str(folder_conflict),
+    )
+    client4 = MagicMock(spec=["list_devices", "stop_device"])
+    drv4 = LinuxX86SimDriver(
+        paths=_make_paths(tmp_path / "stop-check"), client=client4, turbo_client=turbo2
+    )
+    client4.list_devices.return_value = [dev_unresolved_a]
+    stop_conflict = drv4.stop_device(udid_a, by_uuid=True)
+    assert stop_conflict.ok is False
+    assert stop_conflict.data["identity_conflict"] is True
+    assert stop_conflict.data["dispatched"] is False
+    client4.stop_device.assert_not_called()
+
+    # Sibling conflicting claim alongside a strictly resolved row also refuses stop.
+    client4.list_devices.return_value = [dev_a_ready, sib_ab]
+    stop_dup = drv4.stop_device(udid_a, by_uuid=True)
+    assert stop_dup.ok is False
+    client4.stop_device.assert_not_called()
+
+    # Absence control: only unrelated C/D row -> already_stopped (ok=True).
+    client4.list_devices.return_value = [sib_cd]
+    stop_absent = drv4.stop_device(udid_a, by_uuid=True)
+    assert stop_absent.ok is True
+    assert stop_absent.data["lifecycle_transition"] == "already_stopped"
+    client4.stop_device.assert_not_called()

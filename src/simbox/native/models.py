@@ -426,6 +426,37 @@ def collect_x86sim_device_path_uuid_claims(
     return claims
 
 
+def x86sim_device_claims_uuid(dev: Any, target_uuid: str) -> bool:
+    """Return True if ``dev`` claims ``target_uuid`` via explicit fields or ``sim.env``.
+
+    Checks explicit identity fields first, then reads ``sim.env`` at most once without
+    ``expected_id`` restriction so siblings with mismatched folder IDs or conflicting
+    ``sim.env`` declarations are still counted as competing UUID claims.
+    """
+    if dev is None:
+        return False
+    clean_target = extract_x86sim_uuid(target_uuid)
+    if clean_target is None:
+        return False
+    if isinstance(dev, Mapping):
+        for key in ("udid", "uuid", "device_uuid", "id", "device_id"):
+            if extract_x86sim_uuid(dev.get(key)) == clean_target:
+                return True
+        raw_paths: tuple[object, ...] = (dev.get("path"), dev.get("device_path"))
+    else:
+        for attr in ("udid", "uuid", "device_uuid", "id", "device_id"):
+            if extract_x86sim_uuid(getattr(dev, attr, None)) == clean_target:
+                return True
+        raw_paths = (getattr(dev, "path", None), getattr(dev, "device_path", None))
+    checked_paths: list[str | Path] = []
+    for raw_path in raw_paths:
+        if isinstance(raw_path, (str, Path)) and raw_path and raw_path not in checked_paths:
+            checked_paths.append(raw_path)
+            if clean_target in collect_x86sim_device_path_uuid_claims(raw_path):
+                return True
+    return False
+
+
 def inspect_x86sim_device_udid_from_path(
     raw_path: object,
     *,

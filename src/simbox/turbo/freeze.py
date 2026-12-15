@@ -1274,7 +1274,12 @@ def _read_proc_uid_and_starttime(
     return uid_val, start_ticks
 
 
-def _read_proc_cmdline_args(pid: int, *, proc_root: Path | None = None) -> list[str]:
+def _read_proc_cmdline_args(
+    pid: int,
+    *,
+    proc_root: Path | None = None,
+    raise_on_io_error: bool = False,
+) -> list[str]:
     if isinstance(pid, bool) or not isinstance(pid, int) or not (1 < pid <= _MAX_LINUX_PID):
         return []
     root = proc_root if proc_root is not None else _PROC_ROOT
@@ -1291,7 +1296,9 @@ def _read_proc_cmdline_args(pid: int, *, proc_root: Path | None = None) -> list[
         if not raw:
             return []
         return [part.decode("utf-8", errors="replace") for part in raw.split(b"\x00") if part]
-    except OSError:
+    except OSError as exc:
+        if raise_on_io_error and exc.errno not in {errno.ENOENT, errno.ESRCH}:
+            raise
         return []
     finally:
         if fd >= 0:
@@ -1500,10 +1507,35 @@ def _discover_device_pids(
             or pid in excluded
         ):
             continue
-        info = _read_proc_uid_and_starttime(pid, proc_root=root)
+        try:
+            info = _read_proc_uid_and_starttime(
+                pid,
+                proc_root=root,
+                raise_on_io_error=expected_uuid is not None,
+            )
+        except OSError as exc:
+            probe_args = _read_proc_cmdline_args(pid, proc_root=root)
+            if probe_args and not _pid_belongs_to_x86sim_device(
+                probe_args, device_name, exe_target=_read_exe(pid), from_device_ps=True
+            ):
+                continue
+            raise _FreezeIdentityMismatchError(
+                f"Refusing UUID-bound freeze for {device_name!r}: PID {pid} "
+                f"status/stat could not be inspected ({exc})."
+            ) from exc
         if info is None or info[0] != my_uid:
             continue
-        args = _read_proc_cmdline_args(pid, proc_root=root)
+        try:
+            args = _read_proc_cmdline_args(
+                pid,
+                proc_root=root,
+                raise_on_io_error=expected_uuid is not None,
+            )
+        except OSError as exc:
+            raise _FreezeIdentityMismatchError(
+                f"Refusing UUID-bound freeze for {device_name!r}: PID {pid} "
+                f"cmdline could not be inspected ({exc})."
+            ) from exc
         if _pid_belongs_to_x86sim_device(
             args, device_name, exe_target=_read_exe(pid), from_device_ps=True
         ) and _accept_uuid_binding(pid, args, info[1]):
@@ -1523,7 +1555,17 @@ def _discover_device_pids(
             args, device_name, exe_target=_read_exe(scanned_pid), from_device_ps=False
         ):
             continue
-        info = _read_proc_uid_and_starttime(scanned_pid, proc_root=root)
+        try:
+            info = _read_proc_uid_and_starttime(
+                scanned_pid,
+                proc_root=root,
+                raise_on_io_error=expected_uuid is not None,
+            )
+        except OSError as exc:
+            raise _FreezeIdentityMismatchError(
+                f"Refusing UUID-bound freeze for {device_name!r}: PID {scanned_pid} "
+                f"status/stat could not be inspected ({exc})."
+            ) from exc
         if (
             info is not None
             and info[0] == my_uid

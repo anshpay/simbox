@@ -29,6 +29,7 @@ from simbox.native import (
     validate_model_name,
     validate_non_neg_int,
     validate_timeout,
+    x86sim_device_claims_uuid,
 )
 from simbox.paths import atomic_write_json
 from simbox.turbo.automation import TurboAutomationMixin
@@ -813,12 +814,7 @@ def _match_unique_inventory_uuid(devices: Sequence[Any], device_name: str) -> st
     for other_item, other_entry in normalized_entries:
         if other_item is matched_item and other_entry is matched_entry:
             continue
-        if resolve_x86sim_device_uuid(other_entry) == resolved_target:
-            return None
-        other_explicit = _extract_canonical_uuids(
-            other_entry, keys=("udid", "uuid", "device_uuid", "id", "device_id")
-        )
-        if resolved_target in other_explicit:
+        if x86sim_device_claims_uuid(other_entry, resolved_target):
             return None
     return resolved_target
 
@@ -1402,14 +1398,21 @@ class TurboPoolMixin(TurboAutomationMixin):
                     return
             else:
                 try:
-                    parsed_raw = strict_json_loads(raw_state.decode("utf-8"))
-                    check_json_nesting_depth(parsed_raw, max_depth=MAX_FREEZE_JSON_DEPTH)
+                    raw_text = raw_state.decode("utf-8")
+                    check_json_nesting_depth(raw_text, max_depth=MAX_FREEZE_JSON_DEPTH)
+                    parsed_raw = strict_json_loads(raw_text)
                     if not isinstance(parsed_raw, dict):
                         raise ValueError("Freeze record JSON root must be an object")
                     disk_record = FrozenDeviceRecord.from_dict(parsed_raw)
                     if disk_record is None:
                         raise ValueError("Freeze record JSON could not be parsed")
-                except (SimboxError, UnicodeDecodeError, ValueError, TypeError) as parse_exc:
+                except (
+                    SimboxError,
+                    UnicodeDecodeError,
+                    ValueError,
+                    TypeError,
+                    RecursionError,
+                ) as parse_exc:
                     logger.warning(
                         "Skipping freeze rollback unfreeze for %r because recovery record %s "
                         "could not be parsed (%s); keeping simulator frozen",
@@ -1617,216 +1620,141 @@ class TurboPoolMixin(TurboAutomationMixin):
         reject_duplicate_for_uuid: str | None = None,
     ) -> dict[str, Any]:
         """Instantaneously wake a frozen native device (<300ms)."""
-        self.last_thaw_left_running = False
-        clean_dev = _validate_device_name(device)
-        clean_expected_uuid: str | None = None
-        if expected_uuid is not None:
-            if not isinstance(expected_uuid, str) or not _CANONICAL_UUID_RE.match(
-                expected_uuid.strip()
-            ):
-                raise IphoneBridgeError(
-                    f"Invalid expected_uuid {expected_uuid!r}; expected canonical UUID"
-                )
-            clean_expected_uuid = expected_uuid.strip().lower()
-        clean_dup_uuid: str | None = None
-        if reject_duplicate_for_uuid is not None:
-            if not isinstance(reject_duplicate_for_uuid, str) or not _CANONICAL_UUID_RE.match(
-                reject_duplicate_for_uuid.strip()
-            ):
-                raise IphoneBridgeError(
-                    f"Invalid reject_duplicate_for_uuid {reject_duplicate_for_uuid!r}; "
-                    "expected canonical UUID"
-                )
-            clean_dup_uuid = reject_duplicate_for_uuid.strip().lower()
-        norm_expected_record: FrozenDeviceRecord | None = None
-        if expected_record is not None:
-            if not isinstance(expected_record, FrozenDeviceRecord):
-                raise IphoneBridgeError(
-                    "Invalid expected_record: expected FrozenDeviceRecord, "
-                    f"got {type(expected_record).__name__}"
-                )
-            norm_expected_record = replace(
-                expected_record,
-                device_uuid=(
-                    expected_record.device_uuid.strip().lower()
-                    if isinstance(expected_record.device_uuid, str)
-                    and expected_record.device_uuid.strip()
-                    else None
-                ),
-            )
-        t0 = time.monotonic()
-        state_file = self._paths.native_freeze_dir / f"{clean_dev}.json"
-        cgroup_unfrozen: bool | None = None
-        stale_record_retired = False
-        resumed: int | None = None
-        resumed_pids: list[tuple[int, int]] = []
-        my_uid = os.geteuid()
-        freeze_dir = self._paths.native_freeze_dir
-        with _dir_advisory_lock(freeze_dir, ".freeze.lock"):
-            raw_state_bytes: bytes | None = None
-            doc: dict[str, Any] = {}
-            try:
-                raw_state_bytes = read_regular_file_bytes_bounded(
-                    state_file, max_bytes=_MAX_FREEZE_STATE_BYTES
-                )
-            except (SimboxError, OSError):
-                raw_state_bytes = None
-            if raw_state_bytes is not None:
-                try:
-                    raw_text = raw_state_bytes.decode("utf-8")
-                    check_json_nesting_depth(raw_text)
-                    parsed_doc = strict_json_loads(raw_text)
-                    if isinstance(parsed_doc, dict):
-                        doc = parsed_doc
-                except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
-                    doc = {}
-            record = FrozenDeviceRecord.from_dict(doc)
-            if record is None or record.device != clean_dev:
-                if is_thawed_tombstone(
-                    doc, expected_filename=state_file.name
-                ) or is_trusted_repaired_empty_record(freeze_dir, state_file):
+        call_left_running: bool | None = False
+        try:
+            clean_dev = _validate_device_name(device)
+            clean_expected_uuid: str | None = None
+            if expected_uuid is not None:
+                if not isinstance(expected_uuid, str) or not _CANONICAL_UUID_RE.match(
+                    expected_uuid.strip()
+                ):
                     raise IphoneBridgeError(
-                        f"Native device {clean_dev!r} was already thawed, but stale freeze state "
-                        f"file {state_file} could not be removed",
-                        hint=f"Remove stale freeze state file {state_file} manually.",
+                        f"Invalid expected_uuid {expected_uuid!r}; expected canonical UUID"
                     )
-                raise IphoneBridgeError(
-                    f"Native device {clean_dev!r} is not recorded as frozen",
-                    hint="Run 'simbox turbo frozen' to list currently frozen devices.",
-                )
-            if clean_expected_uuid is not None:
-                actual_uuid = (
-                    record.device_uuid.strip().lower()
-                    if isinstance(record.device_uuid, str) and record.device_uuid.strip()
-                    else None
-                )
-                if actual_uuid != clean_expected_uuid:
+                clean_expected_uuid = expected_uuid.strip().lower()
+            clean_dup_uuid: str | None = None
+            if reject_duplicate_for_uuid is not None:
+                if not isinstance(reject_duplicate_for_uuid, str) or not _CANONICAL_UUID_RE.match(
+                    reject_duplicate_for_uuid.strip()
+                ):
                     raise IphoneBridgeError(
-                        f"Freeze record for {clean_dev!r} belongs to UUID {actual_uuid!r}, "
-                        f"not expected UUID {clean_expected_uuid!r}; refusing thaw",
-                        hint="Inspect 'simbox turbo frozen' before thawing manually.",
+                        f"Invalid reject_duplicate_for_uuid {reject_duplicate_for_uuid!r}; "
+                        "expected canonical UUID"
                     )
-            if norm_expected_record is not None:
-                norm_actual_record = replace(
-                    record,
+                clean_dup_uuid = reject_duplicate_for_uuid.strip().lower()
+            norm_expected_record: FrozenDeviceRecord | None = None
+            if expected_record is not None:
+                if not isinstance(expected_record, FrozenDeviceRecord):
+                    raise IphoneBridgeError(
+                        "Invalid expected_record: expected FrozenDeviceRecord, "
+                        f"got {type(expected_record).__name__}"
+                    )
+                norm_expected_record = replace(
+                    expected_record,
                     device_uuid=(
+                        expected_record.device_uuid.strip().lower()
+                        if isinstance(expected_record.device_uuid, str)
+                        and expected_record.device_uuid.strip()
+                        else None
+                    ),
+                )
+            t0 = time.monotonic()
+            state_file = self._paths.native_freeze_dir / f"{clean_dev}.json"
+            cgroup_unfrozen: bool | None = None
+            stale_record_retired = False
+            resumed: int | None = None
+            resumed_pids: list[tuple[int, int]] = []
+            my_uid = os.geteuid()
+            freeze_dir = self._paths.native_freeze_dir
+            with _dir_advisory_lock(freeze_dir, ".freeze.lock"):
+                self.last_thaw_left_running = False
+                raw_state_bytes: bytes | None = None
+                doc: dict[str, Any] = {}
+                try:
+                    raw_state_bytes = read_regular_file_bytes_bounded(
+                        state_file, max_bytes=_MAX_FREEZE_STATE_BYTES
+                    )
+                except (SimboxError, OSError):
+                    raw_state_bytes = None
+                if raw_state_bytes is not None:
+                    try:
+                        raw_text = raw_state_bytes.decode("utf-8")
+                        check_json_nesting_depth(raw_text)
+                        parsed_doc = strict_json_loads(raw_text)
+                        if isinstance(parsed_doc, dict):
+                            doc = parsed_doc
+                    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
+                        doc = {}
+                record = FrozenDeviceRecord.from_dict(doc)
+                if record is None or record.device != clean_dev:
+                    if is_thawed_tombstone(
+                        doc, expected_filename=state_file.name
+                    ) or is_trusted_repaired_empty_record(freeze_dir, state_file):
+                        raise IphoneBridgeError(
+                            f"Native device {clean_dev!r} was already thawed, but stale freeze "
+                            f"state file {state_file} could not be removed",
+                            hint=f"Remove stale freeze state file {state_file} manually.",
+                        )
+                    raise IphoneBridgeError(
+                        f"Native device {clean_dev!r} is not recorded as frozen",
+                        hint="Run 'simbox turbo frozen' to list currently frozen devices.",
+                    )
+                if clean_expected_uuid is not None:
+                    actual_uuid = (
                         record.device_uuid.strip().lower()
                         if isinstance(record.device_uuid, str) and record.device_uuid.strip()
                         else None
-                    ),
-                    thaw_recovery_needed=False,
-                )
-                if norm_actual_record != replace(norm_expected_record, thaw_recovery_needed=False):
-                    raise IphoneBridgeError(
-                        f"Freeze record for {clean_dev!r} changed before thaw; refusing thaw",
-                        hint="Inspect 'simbox turbo frozen' before thawing manually.",
                     )
-            if clean_dup_uuid is not None:
-                self._check_no_duplicate_freeze_locked(
+                    if actual_uuid != clean_expected_uuid:
+                        raise IphoneBridgeError(
+                            f"Freeze record for {clean_dev!r} belongs to UUID {actual_uuid!r}, "
+                            f"not expected UUID {clean_expected_uuid!r}; refusing thaw",
+                            hint="Inspect 'simbox turbo frozen' before thawing manually.",
+                        )
+                if norm_expected_record is not None:
+                    norm_actual_record = replace(
+                        record,
+                        device_uuid=(
+                            record.device_uuid.strip().lower()
+                            if isinstance(record.device_uuid, str) and record.device_uuid.strip()
+                            else None
+                        ),
+                        thaw_recovery_needed=False,
+                    )
+                    if norm_actual_record != replace(
+                        norm_expected_record, thaw_recovery_needed=False
+                    ):
+                        raise IphoneBridgeError(
+                            f"Freeze record for {clean_dev!r} changed before thaw; refusing thaw",
+                            hint="Inspect 'simbox turbo frozen' before thawing manually.",
+                        )
+                if clean_dup_uuid is not None:
+                    self._check_no_duplicate_freeze_locked(
+                        clean_dev=clean_dev,
+                        state_filename=state_file.name,
+                        target_uuid=clean_dup_uuid,
+                    )
+                if raw_state_bytes is None:
+                    raise IphoneBridgeError(
+                        f"Native device {clean_dev!r} is not recorded as frozen",
+                        hint="Run 'simbox turbo frozen' to list currently frozen devices.",
+                    )
+                record_sha256 = hash_freeze_record_bytes(raw_state_bytes)
+                record_fp = freeze_record_fingerprint(record)
+                prior_intent_active = _record_has_active_or_unreadable_thaw_intent(
+                    freeze_dir, state_file, record, raw_state_bytes
+                )
+                intent_path = _write_thaw_intent(
+                    freeze_dir,
                     clean_dev=clean_dev,
-                    state_filename=state_file.name,
-                    target_uuid=clean_dup_uuid,
+                    state_file=state_file,
+                    record_sha256=record_sha256,
+                    record_fingerprint=record_fp,
+                    device_uuid=record.device_uuid,
                 )
-            if raw_state_bytes is None:
-                raise IphoneBridgeError(
-                    f"Native device {clean_dev!r} is not recorded as frozen",
-                    hint="Run 'simbox turbo frozen' to list currently frozen devices.",
-                )
-            record_sha256 = hash_freeze_record_bytes(raw_state_bytes)
-            record_fp = freeze_record_fingerprint(record)
-            prior_intent_active = _record_has_active_or_unreadable_thaw_intent(
-                freeze_dir, state_file, record, raw_state_bytes
-            )
-            intent_path = _write_thaw_intent(
-                freeze_dir,
-                clean_dev=clean_dev,
-                state_file=state_file,
-                record_sha256=record_sha256,
-                record_fingerprint=record_fp,
-                device_uuid=record.device_uuid,
-            )
-            if record.method == "cgroup_v2":
-                if not record.cgroup_freeze_file:
-                    if not prior_intent_active:
-                        _restore_prior_thaw_intent_or_clear(
-                            freeze_dir,
-                            clean_dev,
-                            intent_path,
-                            exclude_name=state_file.name,
-                            drop_fp=record_fp,
-                            drop_sha256=record_sha256,
-                        )
-                    raise IphoneBridgeError(
-                        f"Corrupted cgroup freeze state for {clean_dev!r}: missing cgroup path"
-                    )
-                expected_id = (
-                    (record.cgroup_dev, record.cgroup_ino)
-                    if record.cgroup_dev is not None and record.cgroup_ino is not None
-                    else None
-                )
-                try:
-                    _write_cgroup_freeze_value(
-                        Path(record.cgroup_freeze_file),
-                        "0",
-                        device_name=clean_dev,
-                        cgroup_root=cgroup_root,
-                        expected_identity=expected_id,
-                    )
-                    cgroup_unfrozen = True
-                    self.last_thaw_left_running = True
-                except _CgroupGoneError:
-                    # Confirmed gone (host rebooted or empty frozen cgroup removed): retire record.
-                    cgroup_unfrozen = False
-                    stale_record_retired = True
-                except (SimboxError, OSError):
-                    if not self.last_thaw_left_running and not prior_intent_active:
-                        _restore_prior_thaw_intent_or_clear(
-                            freeze_dir,
-                            clean_dev,
-                            intent_path,
-                            exclude_name=state_file.name,
-                            drop_fp=record_fp,
-                            drop_sha256=record_sha256,
-                        )
-                    raise
-            else:
-                try:
-                    for pid, starttime in record.pids:
-                        pidfd: int | None = None
-                        try:
-                            pidfd = _open_verified_pidfd(
-                                pid, my_uid, starttime, proc_root=proc_root
-                            )
-                            if pidfd is None:
-                                continue
-                            try:
-                                signal.pidfd_send_signal(pidfd, signal.SIGCONT)
-                            except ProcessLookupError:
-                                continue
-                            except OSError as exc:
-                                raise IphoneBridgeError(
-                                    f"Failed to resume PID {pid} for {clean_dev!r}: {exc}"
-                                ) from exc
-                            self.last_thaw_left_running = True
-                            resumed_pids.append((pid, starttime))
-                        except OSError as exc:
-                            raise IphoneBridgeError(
-                                f"Failed to open handle for PID {pid} ({clean_dev!r}): {exc}"
-                            ) from exc
-                        finally:
-                            if pidfd is not None and pidfd >= 0:
-                                with contextlib.suppress(OSError):
-                                    os.close(pidfd)
-                except BaseException as exc:
-                    if resumed_pids:
-                        all_refrozen = _refreeze_resumed_pids_best_effort(
-                            resumed_pids,
-                            clean_dev=clean_dev,
-                            my_uid=my_uid,
-                            proc_root=proc_root,
-                        )
-                        self.last_thaw_left_running = not all_refrozen
-                        if all_refrozen and not prior_intent_active:
+                if record.method == "cgroup_v2":
+                    if not record.cgroup_freeze_file:
+                        if not prior_intent_active:
                             _restore_prior_thaw_intent_or_clear(
                                 freeze_dir,
                                 clean_dev,
@@ -1835,7 +1763,179 @@ class TurboPoolMixin(TurboAutomationMixin):
                                 drop_fp=record_fp,
                                 drop_sha256=record_sha256,
                             )
-                    elif isinstance(exc, (SimboxError, OSError)) and not prior_intent_active:
+                        raise IphoneBridgeError(
+                            f"Corrupted cgroup freeze state for {clean_dev!r}: missing cgroup path"
+                        )
+                    expected_id = (
+                        (record.cgroup_dev, record.cgroup_ino)
+                        if record.cgroup_dev is not None and record.cgroup_ino is not None
+                        else None
+                    )
+                    try:
+                        call_left_running = None
+                        _write_cgroup_freeze_value(
+                            Path(record.cgroup_freeze_file),
+                            "0",
+                            device_name=clean_dev,
+                            cgroup_root=cgroup_root,
+                            expected_identity=expected_id,
+                        )
+                        cgroup_unfrozen = True
+                        call_left_running = True
+                        self.last_thaw_left_running = True
+                    except _CgroupGoneError:
+                        # Confirmed gone (reboot or removed empty cgroup): retire record.
+                        cgroup_unfrozen = False
+                        call_left_running = False
+                        stale_record_retired = True
+                    except (SimboxError, OSError):
+                        call_left_running = False
+                        if not prior_intent_active:
+                            _restore_prior_thaw_intent_or_clear(
+                                freeze_dir,
+                                clean_dev,
+                                intent_path,
+                                exclude_name=state_file.name,
+                                drop_fp=record_fp,
+                                drop_sha256=record_sha256,
+                            )
+                        raise
+                else:
+                    try:
+                        for pid, starttime in record.pids:
+                            pidfd: int | None = None
+                            try:
+                                pidfd = _open_verified_pidfd(
+                                    pid, my_uid, starttime, proc_root=proc_root
+                                )
+                                if pidfd is None:
+                                    continue
+                                if not resumed_pids:
+                                    call_left_running = None
+                                try:
+                                    signal.pidfd_send_signal(pidfd, signal.SIGCONT)
+                                except ProcessLookupError:
+                                    if not resumed_pids:
+                                        call_left_running = False
+                                    continue
+                                except OSError as exc:
+                                    if not resumed_pids:
+                                        call_left_running = False
+                                    raise IphoneBridgeError(
+                                        f"Failed to resume PID {pid} for {clean_dev!r}: {exc}"
+                                    ) from exc
+                                call_left_running = True
+                                self.last_thaw_left_running = True
+                                resumed_pids.append((pid, starttime))
+                            except OSError as exc:
+                                raise IphoneBridgeError(
+                                    f"Failed to open handle for PID {pid} ({clean_dev!r}): {exc}"
+                                ) from exc
+                            finally:
+                                if pidfd is not None and pidfd >= 0:
+                                    with contextlib.suppress(OSError):
+                                        os.close(pidfd)
+                    except BaseException as exc:
+                        if resumed_pids:
+                            all_refrozen = _refreeze_resumed_pids_best_effort(
+                                resumed_pids,
+                                clean_dev=clean_dev,
+                                my_uid=my_uid,
+                                proc_root=proc_root,
+                            )
+                            call_left_running = not all_refrozen
+                            self.last_thaw_left_running = call_left_running
+                            if all_refrozen and not prior_intent_active:
+                                _restore_prior_thaw_intent_or_clear(
+                                    freeze_dir,
+                                    clean_dev,
+                                    intent_path,
+                                    exclude_name=state_file.name,
+                                    drop_fp=record_fp,
+                                    drop_sha256=record_sha256,
+                                )
+                        elif isinstance(exc, (SimboxError, OSError)):
+                            call_left_running = False
+                            self.last_thaw_left_running = False
+                            if not prior_intent_active:
+                                _restore_prior_thaw_intent_or_clear(
+                                    freeze_dir,
+                                    clean_dev,
+                                    intent_path,
+                                    exclude_name=state_file.name,
+                                    drop_fp=record_fp,
+                                    drop_sha256=record_sha256,
+                                )
+                        raise
+                    resumed = len(resumed_pids)
+                try:
+                    state_file.unlink(missing_ok=True)
+                except OSError as unlink_exc:
+                    logger.warning(
+                        "Failed to remove freeze state file %s: %s", state_file, unlink_exc
+                    )
+                    inv_status, invalidate_exc = _finalize_in_place_invalidation(
+                        freeze_dir,
+                        clean_dev,
+                        state_file,
+                        intent_path,
+                        record_fp=record_fp,
+                        record_sha256=record_sha256,
+                    )
+                    if inv_status == "confirmed":
+                        raise IphoneBridgeError(
+                            f"Thawed native device {clean_dev!r} and invalidated freeze state "
+                            f"file {state_file} in place, but could not unlink it: {unlink_exc}",
+                            hint=(
+                                f"Remove stale freeze state file {state_file} once permissions "
+                                "allow."
+                            ),
+                        ) from unlink_exc
+                    if inv_status == "uncertain":
+                        raise IphoneBridgeError(
+                            f"Thawed native device {clean_dev!r}, could not unlink freeze state "
+                            f"file {state_file} ({unlink_exc}), and in-place clearing durability "
+                            f"is uncertain after sync failure ({invalidate_exc})",
+                            hint=(
+                                f"Inspect and remove stale freeze state file {state_file} manually."
+                            ),
+                        ) from unlink_exc
+                    refrozen = False
+                    if cgroup_unfrozen and record.cgroup_freeze_file:
+                        expected_id = (
+                            (record.cgroup_dev, record.cgroup_ino)
+                            if record.cgroup_dev is not None and record.cgroup_ino is not None
+                            else None
+                        )
+                        try:
+                            _write_cgroup_freeze_value(
+                                Path(record.cgroup_freeze_file),
+                                "1",
+                                device_name=clean_dev,
+                                cgroup_root=cgroup_root,
+                                expected_identity=expected_id,
+                                wait_frozen_timeout=5.0,
+                            )
+                            refrozen = True
+                            call_left_running = False
+                            self.last_thaw_left_running = False
+                        except (SimboxError, OSError) as refreeze_exc:
+                            logger.warning(
+                                "Failed to re-freeze cgroup for %r after unlink error: %s",
+                                clean_dev,
+                                refreeze_exc,
+                            )
+                    elif record.method == "sigstop" and resumed_pids:
+                        refrozen = _refreeze_resumed_pids_best_effort(
+                            resumed_pids,
+                            clean_dev=clean_dev,
+                            my_uid=my_uid,
+                            proc_root=proc_root,
+                        )
+                        if refrozen:
+                            call_left_running = False
+                            self.last_thaw_left_running = False
+                    if refrozen and not prior_intent_active:
                         _restore_prior_thaw_intent_or_clear(
                             freeze_dir,
                             clean_dev,
@@ -1844,117 +1944,53 @@ class TurboPoolMixin(TurboAutomationMixin):
                             drop_fp=record_fp,
                             drop_sha256=record_sha256,
                         )
-                    raise
-                resumed = len(resumed_pids)
-            try:
-                state_file.unlink(missing_ok=True)
-            except OSError as unlink_exc:
-                logger.warning("Failed to remove freeze state file %s: %s", state_file, unlink_exc)
-                inv_status, invalidate_exc = _finalize_in_place_invalidation(
+                    status_note = (
+                        "device was re-frozen to match the retained record"
+                        if refrozen
+                        else "device may still be running with a stale freeze record on disk"
+                    )
+                    raise IphoneBridgeError(
+                        f"Failed to remove freeze state file {state_file} after thaw "
+                        f"({unlink_exc}) and in-place clearing failed ({invalidate_exc}); "
+                        f"{status_note}",
+                        hint=f"Fix permissions on {state_file} and inspect 'simbox turbo frozen'.",
+                    ) from unlink_exc
+                try:
+                    fsync_dir_strict(state_file.parent)
+                except OSError as sync_exc:
+                    raise IphoneBridgeError(
+                        f"Thawed native device {clean_dev!r} and unlinked freeze state file "
+                        f"{state_file}, but confirming directory removal durability failed "
+                        f"({sync_exc}); keeping thaw-intent guard on disk",
+                        hint=(
+                            f"Verify {state_file} is removed and inspect 'simbox turbo frozen' "
+                            "before retrying."
+                        ),
+                    ) from sync_exc
+                _clear_thaw_intent_if_unneeded(
                     freeze_dir,
                     clean_dev,
-                    state_file,
                     intent_path,
+                    exclude_name=state_file.name,
                     record_fp=record_fp,
                     record_sha256=record_sha256,
                 )
-                if inv_status == "confirmed":
-                    raise IphoneBridgeError(
-                        f"Thawed native device {clean_dev!r} and invalidated freeze state "
-                        f"file {state_file} in place, but could not unlink it: {unlink_exc}",
-                        hint=f"Remove stale freeze state file {state_file} once permissions allow.",
-                    ) from unlink_exc
-                if inv_status == "uncertain":
-                    raise IphoneBridgeError(
-                        f"Thawed native device {clean_dev!r}, could not unlink freeze state "
-                        f"file {state_file} ({unlink_exc}), and in-place clearing durability is "
-                        f"uncertain after sync failure ({invalidate_exc})",
-                        hint=f"Inspect and remove stale freeze state file {state_file} manually.",
-                    ) from unlink_exc
-                refrozen = False
-                if cgroup_unfrozen and record.cgroup_freeze_file:
-                    expected_id = (
-                        (record.cgroup_dev, record.cgroup_ino)
-                        if record.cgroup_dev is not None and record.cgroup_ino is not None
-                        else None
-                    )
-                    try:
-                        _write_cgroup_freeze_value(
-                            Path(record.cgroup_freeze_file),
-                            "1",
-                            device_name=clean_dev,
-                            cgroup_root=cgroup_root,
-                            expected_identity=expected_id,
-                            wait_frozen_timeout=5.0,
-                        )
-                        refrozen = True
-                        self.last_thaw_left_running = False
-                    except (SimboxError, OSError) as refreeze_exc:
-                        logger.warning(
-                            "Failed to re-freeze cgroup for %r after unlink error: %s",
-                            clean_dev,
-                            refreeze_exc,
-                        )
-                elif record.method == "sigstop" and resumed_pids:
-                    refrozen = _refreeze_resumed_pids_best_effort(
-                        resumed_pids,
-                        clean_dev=clean_dev,
-                        my_uid=my_uid,
-                        proc_root=proc_root,
-                    )
-                    if refrozen:
-                        self.last_thaw_left_running = False
-                if refrozen and not prior_intent_active:
-                    _restore_prior_thaw_intent_or_clear(
-                        freeze_dir,
-                        clean_dev,
-                        intent_path,
-                        exclude_name=state_file.name,
-                        drop_fp=record_fp,
-                        drop_sha256=record_sha256,
-                    )
-                status_note = (
-                    "device was re-frozen to match the retained record"
-                    if refrozen
-                    else "device may still be running with a stale freeze record on disk"
-                )
-                raise IphoneBridgeError(
-                    f"Failed to remove freeze state file {state_file} after thaw ({unlink_exc}) "
-                    f"and in-place clearing failed ({invalidate_exc}); {status_note}",
-                    hint=f"Fix permissions on {state_file} and inspect 'simbox turbo frozen'.",
-                ) from unlink_exc
-            try:
-                fsync_dir_strict(state_file.parent)
-            except OSError as sync_exc:
-                raise IphoneBridgeError(
-                    f"Thawed native device {clean_dev!r} and unlinked freeze state file "
-                    f"{state_file}, but confirming directory removal durability failed "
-                    f"({sync_exc}); keeping thaw-intent guard on disk",
-                    hint=(
-                        f"Verify {state_file} is removed and inspect 'simbox turbo frozen' "
-                        "before retrying."
-                    ),
-                ) from sync_exc
-            _clear_thaw_intent_if_unneeded(
-                freeze_dir,
-                clean_dev,
-                intent_path,
-                exclude_name=state_file.name,
-                record_fp=record_fp,
-                record_sha256=record_sha256,
-            )
-        elapsed_ms = (time.monotonic() - t0) * 1000.0
-        result: dict[str, Any] = {
-            "device": clean_dev,
-            "method": record.method,
-            "recorded_pids": len(record.pids),
-            "resumed_processes": resumed,
-            "wake_ms": round(elapsed_ms, 2),
-        }
-        if record.method == "cgroup_v2":
-            result["cgroup_unfrozen"] = bool(cgroup_unfrozen)
-            result["stale_record_retired"] = stale_record_retired
-        return result
+            elapsed_ms = (time.monotonic() - t0) * 1000.0
+            result: dict[str, Any] = {
+                "device": clean_dev,
+                "method": record.method,
+                "recorded_pids": len(record.pids),
+                "resumed_processes": resumed,
+                "wake_ms": round(elapsed_ms, 2),
+            }
+            if record.method == "cgroup_v2":
+                result["cgroup_unfrozen"] = bool(cgroup_unfrozen)
+                result["stale_record_retired"] = stale_record_retired
+            return result
+        except BaseException as exc:
+            with contextlib.suppress(AttributeError, TypeError):
+                exc.thaw_left_running = call_left_running  # type: ignore[attr-defined]
+            raise
 
     def _check_no_duplicate_freeze_locked(
         self,

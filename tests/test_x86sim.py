@@ -3439,7 +3439,8 @@ def test_round72_sibling_sim_env_conflicting_declarations_block_target_readiness
 
     client = NativeSimulatorClient(binary_path=exe, paths=SimboxPaths(home=tmp_path / "home"))
     monkeypatch.setattr(
-        "simbox.native.models.run_bounded",
+        client,
+        "_run",
         lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "ok\n", ""),
     )
     monkeypatch.setattr(client, "list_devices", lambda **_kw: [dev_a, sibling])
@@ -3456,3 +3457,150 @@ def test_round72_sibling_sim_env_conflicting_declarations_block_target_readiness
     else:
         assert res.reached_home is True
         assert res.device_uuid == udid_a
+
+
+def test_round73_start_device_path_only_checks_discovered_uuid_and_single_claim_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR R73 PRRT_kwDOWLcHvc7EJVmt + Nitpick #1: path-only start_device checks sibling claims
+    for any discovered UUID, still allows a first boot with no observed UUID, and reads each
+    sibling's sim.env at most once per poll."""
+    import simbox.native.models as native_models
+
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+    udid_c = "33333333-aaaa-4bbb-8ccc-333333333333"
+    udid_d = "44444444-aaaa-4bbb-8ccc-444444444444"
+
+    exe = tmp_path / "x86sim"
+    exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    exe.chmod(0o755)
+
+    folder_a = tmp_path / "device-a64-phone"
+    (folder_a / "data").mkdir(parents=True)
+    (folder_a / "sim.env").write_text(f"SIMULATOR_UDID={udid_a}\n", encoding="utf-8")
+
+    folder_conflict = tmp_path / "device-a64-conflict"
+    (folder_conflict / "data").mkdir(parents=True)
+    (folder_conflict / "sim.env").write_text(
+        f"SIMULATOR_UDID={udid_a}\nSIMULATOR_UDID={udid_b}\n", encoding="utf-8"
+    )
+
+    folder_unrelated = tmp_path / "device-a64-unrelated"
+    (folder_unrelated / "data").mkdir(parents=True)
+    (folder_unrelated / "sim.env").write_text(
+        f"SIMULATOR_UDID={udid_c}\nSIMULATOR_UDID={udid_d}\n", encoding="utf-8"
+    )
+
+    folder_first = tmp_path / "device-a64-first"
+    (folder_first / "data").mkdir(parents=True)
+
+    dev_a = X86SimDevice(
+        name="phone",
+        id="device-a64-phone",
+        model="iPhone 18 Pro",
+        os_version="iOS 27.2",
+        state="Running",
+        installed=True,
+        home=True,
+        responsive=True,
+        hung=False,
+        memory_mb=128.0,
+        gpu_memory_mb=0.0,
+        cpu_pct=0.0,
+        processes=1,
+        uptime_ms=10,
+        path=str(folder_a),
+    )
+    sib_conflict = X86SimDevice(
+        name="other",
+        id=udid_b,
+        model="iPhone 18 Pro",
+        os_version="iOS 27.2",
+        state="Stopped",
+        installed=True,
+        home=False,
+        responsive=None,
+        hung=False,
+        memory_mb=0.0,
+        gpu_memory_mb=0.0,
+        cpu_pct=0.0,
+        processes=0,
+        uptime_ms=0,
+        path=str(folder_conflict),
+    )
+    sib_unrelated = X86SimDevice(
+        name="other2",
+        id="device-a64-other2",
+        model="iPhone 18 Pro",
+        os_version="iOS 27.2",
+        state="Stopped",
+        installed=True,
+        home=False,
+        responsive=None,
+        hung=False,
+        memory_mb=0.0,
+        gpu_memory_mb=0.0,
+        cpu_pct=0.0,
+        processes=0,
+        uptime_ms=0,
+        path=str(folder_unrelated),
+    )
+    dev_first = X86SimDevice(
+        name="phone",
+        id="device-a64-first",
+        model="iPhone 18 Pro",
+        os_version="iOS 27.2",
+        state="Running",
+        installed=True,
+        home=True,
+        responsive=True,
+        hung=False,
+        memory_mb=128.0,
+        gpu_memory_mb=0.0,
+        cpu_pct=0.0,
+        processes=1,
+        uptime_ms=10,
+        path=str(folder_first),
+    )
+
+    client = NativeSimulatorClient(binary_path=exe, paths=SimboxPaths(home=tmp_path / "home"))
+    monkeypatch.setattr(
+        client,
+        "_run",
+        lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "ok\n", ""),
+    )
+
+    # 1. Path-only boot rejects discovered UUID A when sibling also claims A.
+    monkeypatch.setattr(client, "list_devices", lambda **_kw: [dev_a, sib_conflict])
+    res_conflict = client.start_device(
+        "phone", device_path=folder_a, expected_uuid=None, wait_home=True, home_timeout=0.02
+    )
+    assert res_conflict.reached_home is False
+    assert res_conflict.device_uuid is None
+
+    # 2. Path-only boot succeeds with unrelated sibling and reads sibling sim.env once.
+    read_calls: list[object] = []
+    real_collect = native_models.collect_x86sim_device_path_uuid_claims
+
+    def _spy_collect(raw_path: object, **kw: object) -> frozenset[str]:
+        read_calls.append(raw_path)
+        return real_collect(raw_path, **kw)
+
+    monkeypatch.setattr(native_models, "collect_x86sim_device_path_uuid_claims", _spy_collect)
+    monkeypatch.setattr(client, "list_devices", lambda **_kw: [dev_a, sib_unrelated])
+    res_ok = client.start_device(
+        "phone", device_path=folder_a, expected_uuid=None, wait_home=True, home_timeout=0.02
+    )
+    assert res_ok.reached_home is True
+    assert res_ok.device_uuid == udid_a
+    assert read_calls == [str(folder_unrelated)]
+
+    # 3. Path-only first boot with no sim.env yet succeeds on valid path evidence.
+    monkeypatch.setattr(client, "list_devices", lambda **_kw: [dev_first, sib_unrelated])
+    res_first = client.start_device(
+        "phone", device_path=folder_first, expected_uuid=None, wait_home=True, home_timeout=0.02
+    )
+    assert res_first.reached_home is True
+    assert res_first.device_uuid is None
+    assert res_first.device_path == str(folder_first)

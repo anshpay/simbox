@@ -1590,13 +1590,21 @@ def extract_verified_result_device_path(res: DriverActionResult | None) -> str |
 def _collect_boot_uuids_from_records(
     *,
     boot_res: DriverActionResult | None = None,
+    boot_exc: BaseException | None = None,
     transition_rec: Mapping[str, Any] | None = None,
 ) -> set[str]:
-    """Collect all canonical lowercase UUIDs from ``boot_res`` and a resolved transition record."""
+    """Collect canonical lowercase UUIDs from ``boot_res``, ``boot_exc``, and ``transition_rec``."""
     found: set[str] = set()
     sources: list[Mapping[str, Any]] = []
     if boot_res is not None and isinstance(boot_res.data, Mapping):
         sources.append(boot_res.data)
+        embedded_res = boot_res.data.get("boot_transition")
+        if isinstance(embedded_res, Mapping):
+            sources.append(embedded_res)
+    if boot_exc is not None:
+        embedded_exc = getattr(boot_exc, "boot_transition", None)
+        if isinstance(embedded_exc, Mapping):
+            sources.append(embedded_exc)
     if isinstance(transition_rec, Mapping):
         sources.append(transition_rec)
     for src in sources:
@@ -1623,7 +1631,11 @@ def extract_verified_boot_uuid(
     )
     if isinstance(transition_rec, Mapping) and transition_rec.get("_op_id_conflict") is True:
         return None
-    found = _collect_boot_uuids_from_records(boot_res=boot_res, transition_rec=transition_rec)
+    found = _collect_boot_uuids_from_records(
+        boot_res=boot_res,
+        boot_exc=boot_exc,
+        transition_rec=transition_rec,
+    )
     if len(found) == 1:
         return next(iter(found))
     return None
@@ -1649,7 +1661,11 @@ def reconcile_boot_cleanup(
     if isinstance(transition_rec, Mapping) and transition_rec.get("_op_id_conflict") is True:
         return (False, False, True, False, None)
 
-    found_uuids = _collect_boot_uuids_from_records(boot_res=boot_res, transition_rec=transition_rec)
+    found_uuids = _collect_boot_uuids_from_records(
+        boot_res=boot_res,
+        boot_exc=boot_exc,
+        transition_rec=transition_rec,
+    )
     if len(found_uuids) > 1:
         return (False, False, True, False, None)
     verified_uuid = next(iter(found_uuids)) if len(found_uuids) == 1 else None
