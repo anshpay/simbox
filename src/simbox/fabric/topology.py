@@ -56,6 +56,7 @@ from simbox.fabric.protocol import (
 from simbox.fabric.router import (
     PolicyRouter,
     append_provenance_audit,
+    parse_runtime_token,
     runtime_matches,
     tart_source_satisfies_runtime,
 )
@@ -382,10 +383,12 @@ def _validate_local_driver_binding(
                     ),
                 )
             if device.runtime is not None:
+                req_rt_parsed = parse_runtime_token(device.runtime)
                 if (
                     backend is BackendKind.MAC_TART_VM
                     and isinstance(device.preset, str)
                     and "/" in device.preset
+                    and (req_rt_parsed is None or req_rt_parsed.normalized != "macos")
                 ):
                     local_rt_ok = bool(local_manifest.supported_runtimes) and (
                         tart_source_satisfies_runtime(
@@ -663,13 +666,21 @@ def _route_requirements_for_device(dev: DeviceSpec) -> RouteRequirements:
     required_backends = (
         (dev.backend,) if dev.backend is not None and dev.backend in _STRICT_DEVICE_BACKENDS else ()
     )
+    req_rt_parsed = parse_runtime_token(dev.runtime) if dev.runtime is not None else None
     return RouteRequirements(
         step=StepKind.BOOT,
         platform=dev.platform,
         runtime=dev.runtime,
         preferred_backends=(dev.backend,) if dev.backend is not None else (),
         required_backends=required_backends,
-        source_preset=dev.preset if dev.backend is BackendKind.MAC_TART_VM else None,
+        source_preset=(
+            dev.preset
+            if (
+                dev.backend is BackendKind.MAC_TART_VM
+                and (req_rt_parsed is None or req_rt_parsed.normalized != "macos")
+            )
+            else None
+        ),
     )
 
 
@@ -1700,13 +1711,18 @@ def _resolve_transition_device_target(
     fallback_id: str,
     *,
     fallback_is_verified_uuid: bool = False,
+    embedded_transition: Mapping[str, Any] | None = None,
 ) -> tuple[str, bool] | None:
     """Resolve ``(target_id, is_verified_uuid)`` from transition metadata, or ``None``."""
     explicit_ids: list[str] = []
-    for key in ("udid", "device_id", "device_uuid"):
-        cleaned = _clean_transition_token(transition.get(key))
-        if cleaned is not None:
-            explicit_ids.append(cleaned)
+    sources: list[Mapping[str, Any]] = [transition]
+    if isinstance(embedded_transition, Mapping) and embedded_transition is not transition:
+        sources.append(embedded_transition)
+    for src in sources:
+        for key in ("udid", "device_id", "device_uuid"):
+            cleaned = _clean_transition_token(src.get(key))
+            if cleaned is not None:
+                explicit_ids.append(cleaned)
     if explicit_ids:
         norm_ids = {_normalize_physical_id(tok) for tok in explicit_ids}
         if len(norm_ids) > 1:
@@ -1792,6 +1808,25 @@ def _is_ensure_already_running(result: DriverActionResult) -> bool:
     return isinstance(raw_state, str) and raw_state.strip().lower() in {"booted", "running"}
 
 
+def _is_ensure_observed_not_running(result: DriverActionResult) -> bool:
+    """Return True iff ``ensure_device`` positively observed a non-running state."""
+    if _is_ensure_already_running(result):
+        return False
+    data = result.data if isinstance(result.data, dict) else {}
+    for key in ("state", "prior_state"):
+        raw = data.get(key)
+        if isinstance(raw, str) and raw.strip().lower() in {
+            "shutdown",
+            "stopped",
+            "absent",
+            "frozen",
+            "paused",
+            "creating",
+        }:
+            return True
+    return False
+
+
 def _is_partial_boot_result(result: DriverActionResult) -> bool:
     data = result.data if isinstance(result.data, dict) else {}
     if _is_prior_running(data):
@@ -1850,30 +1885,34 @@ def _extract_scoped_boot_udid(
     data = res.data if (res is not None and isinstance(res.data, Mapping)) else {}
     raw_op_id = data.get("boot_op_id")
     clean_op_id = raw_op_id if isinstance(raw_op_id, str) and raw_op_id else None
+    embedded_rec = data.get("boot_transition")
     effective_rec = (
         transition_rec
         if isinstance(transition_rec, Mapping)
-        else (
-            data.get("boot_transition")
-            if isinstance(data.get("boot_transition"), Mapping)
-            else None
-        )
+        else (embedded_rec if isinstance(embedded_rec, Mapping) else None)
     )
-    if clean_op_id is not None and isinstance(effective_rec, Mapping):
-        rec_op = effective_rec.get("op_id")
-        if rec_op is not None and (not isinstance(rec_op, str) or rec_op != clean_op_id):
-            raise FabricError(
-                f"Driver boot transition op_id {rec_op!r} disagrees with boot_op_id {clean_op_id!r}"
-            )
+    records_to_check: list[tuple[str, Mapping[str, Any]]] = []
+    if isinstance(embedded_rec, Mapping):
+        records_to_check.append(("boot_transition", embedded_rec))
+    if isinstance(effective_rec, Mapping) and effective_rec is not embedded_rec:
+        records_to_check.append(("transition", effective_rec))
+    if clean_op_id is not None:
+        for _label, rec in records_to_check:
+            rec_op = rec.get("op_id")
+            if rec_op is not None and (not isinstance(rec_op, str) or rec_op != clean_op_id):
+                raise FabricError(
+                    f"Driver boot transition op_id {rec_op!r} disagrees with "
+                    f"boot_op_id {clean_op_id!r}"
+                )
     resolved_top_id = top_id if top_id_preextracted else _extract_result_udid(res)
     found: list[tuple[str, str]] = []
     if resolved_top_id is not None:
         found.append(("result", resolved_top_id))
-    if isinstance(effective_rec, Mapping):
+    for label, rec in records_to_check:
         for key in ("udid", "device_id", "device_uuid"):
-            raw = effective_rec.get(key)
+            raw = rec.get(key)
             if isinstance(raw, str) and raw.strip():
-                found.append((f"boot_transition.{key}", raw.strip()))
+                found.append((f"{label}.{key}", raw.strip()))
     if not found:
         return None
     norm_vals = {_normalize_physical_id(val) for _k, val in found}
@@ -1894,6 +1933,7 @@ def _should_rollback_boot_result(
     result: DriverActionResult,
     *,
     transition_rec: Mapping[str, Any] | None = None,
+    require_affirmative: bool = False,
 ) -> bool:
     """Return True iff ``result`` and its scoped transition authorize rollback of this run."""
     data = result.data if isinstance(result.data, dict) else {}
@@ -1901,8 +1941,21 @@ def _should_rollback_boot_result(
         return False
     if _is_rollback_unauthorized(data):
         return False
+    if data.get("cleanup_succeeded") is True:
+        return False
     if not result.ok and (_boot_result_cleaned_up(data) or _forbids_stop_rollback(data)):
         return False
+    transition = data.get("lifecycle_transition")
+    if isinstance(transition, str) and transition == "already_running":
+        return False
+    wake_data = data.get("wake")
+    wake_action = wake_data.get("action") if isinstance(wake_data, dict) else None
+    if wake_action == "already_running":
+        return False
+    if "did_transition" in data:
+        outer_did = data.get("did_transition")
+        if outer_did is None or outer_did is False:
+            return False
     try:
         _extract_scoped_boot_udid(result, transition_rec)
     except FabricError:
@@ -1913,36 +1966,58 @@ def _should_rollback_boot_result(
         if isinstance(transition_rec, Mapping)
         else (embedded_rec if isinstance(embedded_rec, Mapping) else None)
     )
+    records_to_check: list[Mapping[str, Any]] = []
+    if isinstance(embedded_rec, Mapping):
+        records_to_check.append(embedded_rec)
+    if isinstance(effective_rec, Mapping) and effective_rec is not embedded_rec:
+        records_to_check.append(effective_rec)
+    for rec in records_to_check:
+        if rec.get("rollback_unauthorized") is True:
+            return False
+        if rec.get("cleanup_succeeded") is True:
+            return False
+        if not result.ok and _forbids_stop_rollback(rec):
+            return False
+        if _is_prior_running(rec):
+            return False
+        rec_lifecycle = rec.get("lifecycle_transition")
+        if isinstance(rec_lifecycle, str) and rec_lifecycle == "already_running":
+            return False
+        rec_wake = rec.get("wake")
+        if isinstance(rec_wake, dict) and rec_wake.get("action") == "already_running":
+            return False
+        if "did_transition" in rec:
+            did_trans = rec.get("did_transition")
+            if did_trans is None:
+                return False
+            rec_is_authoritative = (
+                rec is embedded_rec
+                or (isinstance(rec.get("op_id"), str) and bool(rec.get("op_id")))
+                or rec.get("prior_state") != "unknown"
+            )
+            if did_trans is False and (
+                rec_is_authoritative or data.get("partial_boot") is not True
+            ):
+                return False
     if isinstance(effective_rec, Mapping):
-        if effective_rec.get("rollback_unauthorized") is True:
-            return False
-        if effective_rec.get("cleanup_succeeded") is True:
-            return False
-        if not result.ok and _forbids_stop_rollback(effective_rec):
-            return False
-        rec_is_authoritative = (
-            effective_rec is embedded_rec
-            or (isinstance(effective_rec.get("op_id"), str) and bool(effective_rec.get("op_id")))
-            or effective_rec.get("prior_state") != "unknown"
-        )
-        if effective_rec.get("did_transition") is False and (
-            rec_is_authoritative or data.get("partial_boot") is not True
-        ):
-            return False
-    transition = data.get("lifecycle_transition")
-    if isinstance(transition, str) and transition == "already_running":
-        return False
+        if effective_rec.get("did_transition") is True:
+            return True
+        if effective_rec.get("started_by_us") is True:
+            return True
+    if data.get("did_transition") is True:
+        return True
     if data.get("partial_boot") is True:
+        return True
+    if data.get("started_by_us") is True or (
+        "already_booted" in data and data.get("already_booted") is False
+    ):
         return True
     if isinstance(transition, str):
         return transition in _ROLLBACK_LIFECYCLE_TRANSITIONS
-    wake_data = data.get("wake")
-    if isinstance(wake_data, dict):
-        wake_action = wake_data.get("action")
-        if wake_action == "already_running":
-            return False
-        if wake_action in {"started", "resumed", "woken"}:
-            return True
+    if wake_action in {"started", "resumed", "woken"}:
+        return True
+    if require_affirmative:
+        return False
     return bool(result.ok)
 
 
@@ -2566,6 +2641,51 @@ class _BootProvisionalTracker:
             boot_res=None,
             boot_exc=boot_exc,
         )
+        embedded_exc_rec = (
+            getattr(boot_exc, "boot_transition", None) if boot_exc is not None else None
+        )
+        if isinstance(transition, Mapping) and transition.get("_op_id_conflict") is True:
+            self.remove_rollback()
+            self.remove_active()
+            return
+        if isinstance(embedded_exc_rec, Mapping):
+            raw_exc_op = getattr(boot_exc, "boot_op_id", None)
+            clean_exc_op = raw_exc_op if isinstance(raw_exc_op, str) and raw_exc_op else None
+            emb_op = embedded_exc_rec.get("op_id")
+            if (
+                clean_exc_op is not None
+                and emb_op is not None
+                and (not isinstance(emb_op, str) or emb_op != clean_exc_op)
+            ):
+                self.remove_rollback()
+                self.remove_active()
+                return
+            if (
+                _forbids_stop_rollback(embedded_exc_rec)
+                or _is_rollback_unauthorized(embedded_exc_rec)
+                or _is_prior_running(embedded_exc_rec)
+                or embedded_exc_rec.get("cleanup_succeeded") is True
+            ):
+                self.remove_rollback()
+                self.remove_active()
+                if embedded_exc_rec.get("cleanup_succeeded") is True:
+                    cleaned_target = _resolve_transition_device_target(
+                        transition if isinstance(transition, Mapping) else embedded_exc_rec,
+                        resolved_id,
+                        fallback_is_verified_uuid=resolved_is_verified_uuid,
+                        embedded_transition=embedded_exc_rec,
+                    )
+                    if cleaned_target is not None:
+                        prior_owned_devices.pop(
+                            _make_device_record_key(
+                                self._dev.name,
+                                self._act.node_id,
+                                self._act.backend.value,
+                                cleaned_target[0],
+                            ),
+                            None,
+                        )
+                return
         if isinstance(transition, Mapping):
             if transition.get("_op_id_conflict") is True:
                 self.remove_rollback()
@@ -2591,6 +2711,9 @@ class _BootProvisionalTracker:
                     transition,
                     resolved_id,
                     fallback_is_verified_uuid=resolved_is_verified_uuid,
+                    embedded_transition=(
+                        embedded_exc_rec if isinstance(embedded_exc_rec, Mapping) else None
+                    ),
                 )
                 if resolved_target is None:
                     self.remove_rollback()
@@ -2680,7 +2803,15 @@ class _BootProvisionalTracker:
         target_key = _make_device_record_key(
             self._dev.name, self._act.node_id, self._act.backend.value, target_id
         )
-        if not _should_rollback_boot_result(boot_res, transition_rec=effective_transition):
+        prior_entry = prior_owned_devices.get(target_key)
+        prior_is_unconfirmed = (
+            isinstance(prior_entry, Mapping) and prior_entry.get("ownership_unconfirmed") is True
+        )
+        if not _should_rollback_boot_result(
+            boot_res,
+            transition_rec=effective_transition,
+            require_affirmative=prior_is_unconfirmed,
+        ):
             self.remove_rollback()
             self.remove_active()
             self._active_devices_state.pop(target_key, None)
@@ -2807,8 +2938,10 @@ def _execute_apply_boot_step(
         )
         else None
     )
+    ensure_observed_not_running = _is_ensure_observed_not_running(ensure_res)
     can_write_provisional_active = not prior_recs or (
-        prior_same_record is not None and prior_same_record.get("ownership_unconfirmed") is True
+        prior_same_record is not None
+        and (prior_same_record.get("ownership_unconfirmed") is True or ensure_observed_not_running)
     )
     provisional = _BootProvisionalTracker(
         dev=dev,
@@ -3115,8 +3248,15 @@ def _execute_apply_boot_step(
             post_boot_finalized = True
             return False
 
+        final_key = _make_device_record_key(dev.name, act.node_id, act.backend.value, device_id)
+        prior_entry = prior_owned_devices.get(final_key)
+        prior_is_unconfirmed = (
+            isinstance(prior_entry, Mapping) and prior_entry.get("ownership_unconfirmed") is True
+        )
         did_confirm_transition = _should_rollback_boot_result(
-            boot_res, transition_rec=boot_transition_rec
+            boot_res,
+            transition_rec=boot_transition_rec,
+            require_affirmative=prior_is_unconfirmed,
         )
         if did_confirm_transition:
             provisional.set_rollback(device_id)
@@ -3152,12 +3292,8 @@ def _execute_apply_boot_step(
                 return False
 
         provisional.remove_active()
-        final_key = _make_device_record_key(dev.name, act.node_id, act.backend.value, device_id)
-        prior_entry = prior_owned_devices.get(final_key)
-        preserve_unconfirmed = (
-            not did_confirm_transition
-            and isinstance(prior_entry, Mapping)
-            and prior_entry.get("ownership_unconfirmed") is True
+        preserve_unconfirmed = not did_confirm_transition and (
+            prior_is_unconfirmed or ensure_observed_not_running
         )
         active_devices_state[final_key] = _build_device_state_entry(
             dev,

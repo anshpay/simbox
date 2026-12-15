@@ -1023,3 +1023,91 @@ def test_round72_abandoned_reservation_reconcile_retries_after_inner_warm_commit
     assert not acquire_warm_slot(
         paths, device_name="pixel", backend=android, owner="bob", auto_warm=False
     ).ok
+
+
+@pytest.mark.parametrize("ack", [False, True])
+def test_round90_x86sim_stop_only_cooldown_pins_uuid_and_refuses_unpinned_driver(
+    tmp_path: Path, ack: bool
+) -> None:
+    """Stop84 pool cooldown: UUID-bound stop-only x86sim cooldown dispatches by verified UUID
+    with by_uuid=True and allow_ambiguous_cli=False (preventing name-reassignment stop of B),
+    preserves backend UUID confirmation for name-origin cooldown, and refuses stop drivers that
+    do not declare both by_uuid and allow_ambiguous_cli on dry-run and real dispatch."""
+    from simbox.fabric.models import DriverActionResult
+    from simbox.fabric.warm_pool import cool_pool_device
+
+    udid_a = "aaaaaaaa-1111-4222-8333-444444444444"
+    udid_b = "bbbbbbbb-1111-4222-8333-444444444444"
+    linux = BackendKind.LINUX_X86SIM
+    effects: list[str] = []
+
+    class _PinnedStopOnlyDriver:
+        backend = linux
+
+        def list_devices(self) -> list[dict[str, str]]:
+            return [{"name": "phone", "id": udid_a, "state": "Running"}]
+
+        def stop_device(
+            self,
+            name: str,
+            *,
+            by_uuid: bool | None = None,
+            allow_ambiguous_cli: bool = True,
+        ) -> DriverActionResult:
+            assert by_uuid is True
+            assert allow_ambiguous_cli is False
+            # Simulate name reassignment between inventory read and dispatch.
+            actual = name if by_uuid is True else {"phone": udid_b, udid_a: udid_b}[name]
+            effects.append(actual)
+            return DriverActionResult(
+                ok=True,
+                backend=linux,
+                node_id="remote",
+                action="stop-device",
+                device=name,
+                detail="Stopped",
+                data={"device_uuid": actual} if ack else {},
+            )
+
+    res = cool_pool_device(
+        SimboxPaths(home=tmp_path / f"pinned-{ack}"),
+        backend=linux,
+        device_name="phone",
+        driver=_PinnedStopOnlyDriver(),  # type: ignore[arg-type]
+        allow_stop=True,
+    )
+    assert effects == [udid_a]
+    assert res.ok is ack
+
+    # Unpinned stop-only drivers (lacking explicit by_uuid or allow_ambiguous_cli) fail closed
+    # on both dry_run=True and dry_run=False with zero dispatch.
+    class _UnpinnedStopOnlyDriver:
+        backend = linux
+
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def list_devices(self) -> list[dict[str, str]]:
+            return [{"name": "phone", "id": udid_a, "state": "Running"}]
+
+        def stop_device(self, name: str, *, allow_ambiguous_cli: bool = True) -> DriverActionResult:
+            del allow_ambiguous_cli
+            self.calls.append(name)
+            return DriverActionResult(
+                ok=True, backend=linux, node_id="remote", action="stop-device", device=name
+            )
+
+    for dry_run in (True, False):
+        unpinned_drv = _UnpinnedStopOnlyDriver()
+        refused = cool_pool_device(
+            SimboxPaths(home=tmp_path / f"unpinned-{ack}-{dry_run}"),
+            backend=linux,
+            device_name="phone",
+            driver=unpinned_drv,  # type: ignore[arg-type]
+            allow_stop=True,
+            dry_run=dry_run,
+        )
+        assert refused.ok is False
+        assert refused.transition == "unsupported"
+        assert refused.data.get("dispatched") is False
+        assert unpinned_drv.calls == []

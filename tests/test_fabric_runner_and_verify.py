@@ -1927,3 +1927,173 @@ def test_round72_non_x86sim_kwargs_boot_refused_and_mac_stop_selector_guards() -
     assert call_driver_stop_device(mac, "phone", by_uuid=False).ok is True
     assert call_driver_stop_device(mac, "phone").ok is True
     assert mac.stop_calls == [udid_a, "phone", "phone"]
+
+
+@pytest.mark.parametrize("mode", ["timeout", "busy"])
+@pytest.mark.parametrize("cached", [False, True])
+def test_round90_probe_early_exit_does_not_read_driver_properties(
+    monkeypatch: pytest.MonkeyPatch, mode: str, cached: bool
+) -> None:
+    """CR R90 PRRT_kwDOWLcHvc7EPNzJ: Expired-deadline and busy early-exit responses in
+    probe_driver_defensively never read blocking driver.node_id or driver.provenance properties."""
+    import time
+
+    from simbox.fabric import protocol as proto_mod
+    from simbox.fabric.protocol import probe_driver_defensively
+
+    reads: list[str] = []
+
+    class _PropertyDriver:
+        backend = BackendKind.LINUX_X86SIM
+
+        @property
+        def node_id(self) -> str:
+            reads.append("node_id")
+            return "blocking-node"
+
+        @property
+        def provenance(self) -> HardwareProvenance:
+            reads.append("provenance")
+            return HardwareProvenance.LINUX_EMULATED
+
+        def probe_capabilities(self) -> NodeCapabilityManifest:
+            raise AssertionError("probe_capabilities must not be invoked on early exit")
+
+    drv = _PropertyDriver()
+    if mode == "busy":
+        monkeypatch.setattr(proto_mod, "_claim_driver_probe", lambda _key: (False, False))
+
+    manifest = probe_driver_defensively(
+        drv,  # type: ignore[arg-type]
+        backend=BackendKind.LINUX_X86SIM,
+        deadline=(time.monotonic() - 1.0) if mode == "timeout" else None,
+        fallback_node_id="cached-node" if cached else None,
+        fallback_provenance=HardwareProvenance.APPLE_HARDWARE if cached else None,
+    )
+    assert reads == []
+    assert manifest.status is NodeStatus.OFFLINE
+    if cached:
+        assert manifest.node_id == "cached-node"
+        assert manifest.provenance is HardwareProvenance.APPLE_HARDWARE
+    else:
+        assert manifest.node_id == f"local-{BackendKind.LINUX_X86SIM.value}"
+        assert manifest.provenance is HardwareProvenance.LINUX_EMULATED
+
+
+def test_round90_mesh_worker_and_stop_wrapper_refuse_unenforceable_x86sim_by_uuid(
+    tmp_path: Path,
+) -> None:
+    """Stop85 worker boundary: call_driver_stop_device and execute_mesh_job refuse by_uuid=True
+    (and by_uuid=False on UUID-shaped targets) when a LINUX_X86SIM driver accepts
+    allow_ambiguous_cli but lacks by_uuid support."""
+    from simbox.deploy.mesh_worker import execute_mesh_job
+    from simbox.fabric.mesh_protocol import MeshJobRequest
+    from simbox.fabric.protocol import call_driver_stop_device
+
+    udid_a = "aaaaaaaa-1111-4222-8333-444444444444"
+    calls: list[tuple[str, bool]] = []
+
+    class _LegacyStopX86Driver:
+        backend = BackendKind.LINUX_X86SIM
+
+        def stop_device(
+            self,
+            device_name: str,
+            *,
+            dry_run: bool = False,
+            allow_ambiguous_cli: bool = True,
+        ) -> DriverActionResult:
+            del dry_run
+            calls.append((device_name, allow_ambiguous_cli))
+            return DriverActionResult(
+                ok=True,
+                backend=self.backend,
+                node_id="worker",
+                action="stop-device",
+                device=device_name,
+            )
+
+    drv = _LegacyStopX86Driver()
+    req = MeshJobRequest(
+        node_id="worker",
+        op="stop_device",
+        params={"device_name": udid_a, "by_uuid": True, "allow_ambiguous_cli": False},
+    )
+    res = execute_mesh_job(drv, req, node_id="worker", work_dir=tmp_path)  # type: ignore[arg-type]
+    assert res.ok is False
+    assert "by_uuid" in res.detail
+    assert calls == []
+
+    with pytest.raises(FabricError, match="by_uuid=True"):
+        call_driver_stop_device(drv, udid_a, by_uuid=True, allow_ambiguous_cli=False)
+    with pytest.raises(FabricError, match="by_uuid=False"):
+        call_driver_stop_device(drv, udid_a, by_uuid=False, allow_ambiguous_cli=False)
+    assert calls == []
+    # Display-name stop with by_uuid=False on a non-UUID name remains allowed when
+    # allow_ambiguous_cli is enforced.
+    assert call_driver_stop_device(drv, "phone", by_uuid=False, allow_ambiguous_cli=False).ok
+    assert calls == [("phone", False)]
+
+
+@pytest.mark.parametrize("transport", ["direct", "remote"])
+@pytest.mark.parametrize("scope", ["agree", "foreign", "omitted"])
+@pytest.mark.parametrize("embedded", [True, False])
+def test_round90_remote_mesh_boot_distinguishes_job_op_id_from_worker_inline_op_id(
+    transport: str, scope: str, embedded: bool
+) -> None:
+    """Mesh-op87 adapter boundary: RemoteMeshDriver._to_action_result validates worker inline
+    and nested boot transition op_ids BEFORE overwriting public data['op_id'] with the transport
+    job ID, preserves public data['op_id'] for delivery recovery, allows valid remote boots to
+    retain ownership, and never trusts an arbitrary outcome field as proof of remote origin."""
+    from unittest.mock import Mock
+
+    from simbox.fabric.drivers.remote_mesh import RemoteMeshClient, RemoteMeshDriver
+    from simbox.fabric.mesh_protocol import MeshJobResult
+    from simbox.fabric.protocol import reconcile_boot_cleanup
+
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    data: dict[str, Any] = {
+        "udid": udid_a,
+        "boot_op_id": "boot-id",
+        "did_transition": True,
+        "outcome": "completed",
+    }
+    if scope != "omitted":
+        data["op_id"] = "other-id" if scope == "foreign" else "boot-id"
+    if embedded:
+        data["boot_transition"] = {"op_id": "boot-id", "udid": udid_a, "did_transition": True}
+
+    if transport == "remote":
+        client = Mock(spec=RemoteMeshClient)
+        driver: Any = RemoteMeshDriver(
+            client,
+            node_id="worker",
+            backend=BackendKind.LINUX_X86SIM,
+            provenance=HardwareProvenance.LINUX_EMULATED,
+        )
+        client.submit_job.return_value = MeshJobResult.from_dict(
+            "boot_device",
+            MeshJobResult(ok=True, op="boot_device", data=data, outcome="completed").to_dict(),
+        )
+        result = driver.boot_device("phone")
+        assert result.data["op_id"] == client.submit_job.call_args.args[0].op_id
+    else:
+        driver = Mock(spec=[])
+        result = DriverActionResult(
+            ok=True,
+            backend=BackendKind.LINUX_X86SIM,
+            action="boot-device",
+            node_id="worker",
+            data=data,
+        )
+
+    owned, _, uncertain, _, uid = reconcile_boot_cleanup(
+        driver,
+        boot_res=result,
+        boot_exc=None,
+        created_by_ensure=False,
+    )
+    if scope == "foreign":
+        assert (owned, uncertain, uid) == (False, True, None)
+    else:
+        assert (owned, uncertain, uid) == (True, False, udid_a)

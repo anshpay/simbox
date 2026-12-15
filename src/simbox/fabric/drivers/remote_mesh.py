@@ -7,7 +7,9 @@ import json
 import os
 import secrets
 import tempfile
+import threading
 import time
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -830,6 +832,8 @@ class RemoteMeshDriver:
         )
         self._paths = paths
         self._mesh_features = validate_mesh_features(mesh_features)
+        self._boot_op_lock = threading.Lock()
+        self._boot_transport_inline_ops: OrderedDict[str, tuple[bool, Any, bool]] = OrderedDict()
 
     @property
     def node_id(self) -> str:
@@ -854,6 +858,41 @@ class RemoteMeshDriver:
     def _resolve_op_id(self, op_id: str | None) -> str:
         return validate_op_id(op_id) if op_id is not None else generate_op_id()
 
+    def resolve_boot_inline_op_id(
+        self, result_data: Mapping[str, Any]
+    ) -> tuple[bool, Any, bool] | None:
+        """Return ``(worker_op_present, worker_op_id, has_conflict)`` for a remote boot result.
+
+        Distinguishes the mesh transport job ID stored in public ``data["op_id"]`` (retained for
+        delivery recovery) from any worker-supplied inline boot transition ``op_id`` validated
+        before ``_to_action_result`` overwrites ``data["op_id"]``.
+        """
+        raw_op = result_data.get("op_id")
+        if not isinstance(raw_op, str) or not raw_op:
+            return None
+        with self._boot_op_lock:
+            return self._boot_transport_inline_ops.get(raw_op)
+
+    def _record_boot_inline_op(
+        self,
+        transport_op_id: object,
+        *,
+        worker_op_present: bool,
+        worker_op_id: Any,
+        has_conflict: bool,
+    ) -> None:
+        if not isinstance(transport_op_id, str) or not transport_op_id:
+            return
+        with self._boot_op_lock:
+            self._boot_transport_inline_ops[transport_op_id] = (
+                worker_op_present,
+                worker_op_id,
+                has_conflict,
+            )
+            self._boot_transport_inline_ops.move_to_end(transport_op_id)
+            while len(self._boot_transport_inline_ops) > 1024:
+                self._boot_transport_inline_ops.popitem(last=False)
+
     def _to_action_result(
         self,
         res: MeshJobResult,
@@ -869,6 +908,41 @@ class RemoteMeshDriver:
         merged_data: dict[str, Any] = dict(res.data)
         if extra_data:
             merged_data.update(extra_data)
+        boot_inline_meta: tuple[bool, Any, bool] | None = None
+        if action == "boot-device":
+            worker_op_present = "op_id" in merged_data
+            worker_op_id = merged_data.get("op_id")
+            raw_boot_op = merged_data.get("boot_op_id")
+            observed_ops: set[str] = set()
+            has_empty_op = False
+            has_conflict = False
+
+            def _check_op(raw_val: object) -> None:
+                nonlocal has_conflict, has_empty_op
+                if raw_val is None:
+                    return
+                if not isinstance(raw_val, str):
+                    has_conflict = True
+                    return
+                if not raw_val:
+                    has_empty_op = True
+                    return
+                observed_ops.add(raw_val)
+
+            if isinstance(raw_boot_op, str):
+                if raw_boot_op:
+                    observed_ops.add(raw_boot_op)
+            elif raw_boot_op is not None:
+                has_conflict = True
+            if "did_transition" in merged_data:
+                _check_op(worker_op_id)
+            for nested_key in ("boot_transition", "boot"):
+                nested_val = merged_data.get(nested_key)
+                if isinstance(nested_val, Mapping):
+                    _check_op(nested_val.get("op_id"))
+            if len(observed_ops) > 1 or (has_empty_op and bool(observed_ops)):
+                has_conflict = True
+            boot_inline_meta = (worker_op_present, worker_op_id, has_conflict)
         merged_data["outcome"] = res.outcome
         merged_data["op_id"] = res.op_id or op_id
         if res.lease_generation is not None:
@@ -882,6 +956,14 @@ class RemoteMeshDriver:
             if res.ok
             else (res.error or res.detail or f"Remote {action} failed on {self._node_id!r}")
         )
+        sanitized_data = sanitize_json_data(merged_data)
+        if boot_inline_meta is not None:
+            self._record_boot_inline_op(
+                sanitized_data.get("op_id"),
+                worker_op_present=boot_inline_meta[0],
+                worker_op_id=boot_inline_meta[1],
+                has_conflict=boot_inline_meta[2],
+            )
         return DriverActionResult(
             ok=res.ok,
             backend=self._backend,
@@ -891,7 +973,7 @@ class RemoteMeshDriver:
             detail=sanitize_detail(detail),
             duration_ms=_duration_ms(started),
             artifacts=artifacts,
-            data=sanitize_json_data(merged_data),
+            data=sanitized_data,
         )
 
     def probe_capabilities(

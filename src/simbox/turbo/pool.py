@@ -1870,6 +1870,7 @@ class TurboPoolMixin(TurboAutomationMixin):
         proc_root: Path | None,
         cgroup_root: Path | None,
         resumed_out: list[int],
+        exited_out: list[int],
         cancel_out: list[BaseException],
     ) -> tuple[bool, bool, Literal["match", "absent", "inconclusive"]]:
         """Persist recovery state on guard failure, or release only when absence is confirmed.
@@ -1927,6 +1928,7 @@ class TurboPoolMixin(TurboAutomationMixin):
                     proc_root=proc_root,
                     cgroup_root=cgroup_root,
                     resumed_out=resumed_out,
+                    exited_out=exited_out,
                     cancel_out=cancel_out,
                 )
                 release_entered = True
@@ -1936,57 +1938,72 @@ class TurboPoolMixin(TurboAutomationMixin):
 
         # Route both an escaped cancellation (release_entered=False) and an incomplete
         # cancelled return from _thaw_record_best_effort() (not restored with a new
-        # cancellation during thaw) through one retry path that releases only outstanding
-        # PIDs (never repeating PIDs already recorded in resumed_out) and captures any second
-        # cancellation so _rollback_freeze() can still persist a recovery record before
-        # re-raising.
-        thaw_interrupted = len(cancel_out) > cancels_before_thaw
-        if restored:
-            release_entered = True
-        elif pre_save_state == "absent" and (not release_entered or thaw_interrupted):
-            if record.method == "sigstop" and resumed_out:
-                resumed_set = frozenset(resumed_out)
-                outstanding_pids = tuple(
-                    (pid, st) for pid, st in record.pids if pid not in resumed_set
-                )
-                if not outstanding_pids:
-                    restored = True
-                    release_entered = True
-                else:
-                    try:
+        # cancellation during thaw) through one protected retry scope so:
+        # 1. PIDs already resumed or confirmed exited are never signaled again.
+        # 2. A second cancellation during retry selection or execution never bypasses
+        #    _rollback_freeze()'s recovery record write.
+        # 3. If every original PID is already confirmed released/exited after retry,
+        #    take the completed-release path instead of writing an unneeded recovery file.
+        def _all_sigstop_pids_released() -> bool:
+            if record.method != "sigstop" or not record.pids:
+                return False
+            released = frozenset(resumed_out) | frozenset(exited_out)
+            return all(pid in released for pid, _ in record.pids)
+
+        try:
+            thaw_interrupted = len(cancel_out) > cancels_before_thaw
+            if restored or _all_sigstop_pids_released():
+                restored = True
+                release_entered = True
+            elif pre_save_state == "absent" and (not release_entered or thaw_interrupted):
+                if record.method == "sigstop" and (resumed_out or exited_out):
+                    released_set = frozenset(resumed_out) | frozenset(exited_out)
+                    outstanding_pids = tuple(
+                        (pid, st) for pid, st in record.pids if pid not in released_set
+                    )
+                    if not outstanding_pids:
+                        restored = True
+                    else:
                         restored = self._thaw_record_best_effort(
                             replace(record, pids=outstanding_pids),
                             proc_root=proc_root,
                             cgroup_root=cgroup_root,
                             resumed_out=resumed_out,
+                            exited_out=exited_out,
                             cancel_out=cancel_out,
                         )
-                    except BaseException as retry_cancel:
-                        cancel_out.append(retry_cancel)
-                        restored = False
                     release_entered = True
-            else:
-                if not release_entered and pre_save_state == "absent":
-                    try:
-                        pre_save_state = self._probe_freeze_record_on_disk(
-                            state_file, pre_payload, cancel_out=cancel_out
-                        )
-                    except BaseException as probe_cancel:
-                        cancel_out.append(probe_cancel)
-                        pre_save_state = "inconclusive"
-                if pre_save_state == "absent":
-                    try:
+                else:
+                    if not release_entered and pre_save_state == "absent":
+                        try:
+                            pre_save_state = self._probe_freeze_record_on_disk(
+                                state_file, pre_payload, cancel_out=cancel_out
+                            )
+                        except BaseException as probe_cancel:
+                            cancel_out.append(probe_cancel)
+                            pre_save_state = "inconclusive"
+                    if pre_save_state == "absent":
                         restored = self._thaw_record_best_effort(
                             record,
                             proc_root=proc_root,
                             cgroup_root=cgroup_root,
                             resumed_out=resumed_out,
+                            exited_out=exited_out,
                             cancel_out=cancel_out,
                         )
-                    except BaseException as retry_cancel:
-                        cancel_out.append(retry_cancel)
-                        restored = False
+                        release_entered = True
+        except BaseException as retry_cancel:
+            cancel_out.append(retry_cancel)
+            restored = False
+            if pre_save_state == "absent":
+                release_entered = True
+        if not restored:
+            try:
+                if _all_sigstop_pids_released():
+                    restored = True
                     release_entered = True
+            except BaseException as check_cancel:
+                cancel_out.append(check_cancel)
         return release_entered, restored, pre_save_state
 
     def _rollback_freeze(
@@ -2111,6 +2128,7 @@ class TurboPoolMixin(TurboAutomationMixin):
                 pre_guard_exc = cancel_exc
                 rollback_cancel.append(cancel_exc)
         resumed_pids: list[int] = []
+        exited_pids: list[int] = []
         restored = False
         bookkeeping_exc: BaseException | None = None
         try:
@@ -2120,6 +2138,7 @@ class TurboPoolMixin(TurboAutomationMixin):
                     proc_root=proc_root,
                     cgroup_root=cgroup_root,
                     resumed_out=resumed_pids,
+                    exited_out=exited_pids,
                     cancel_out=rollback_cancel,
                 )
             else:
@@ -2133,6 +2152,7 @@ class TurboPoolMixin(TurboAutomationMixin):
                     proc_root=proc_root,
                     cgroup_root=cgroup_root,
                     resumed_out=resumed_pids,
+                    exited_out=exited_pids,
                     cancel_out=rollback_cancel,
                 )
                 if not release_entered:
@@ -2293,6 +2313,7 @@ class TurboPoolMixin(TurboAutomationMixin):
         proc_root: Path | None = None,
         cgroup_root: Path | None = None,
         resumed_out: list[int] | None = None,
+        exited_out: list[int] | None = None,
         cancel_out: list[BaseException] | None = None,
     ) -> bool:
         """Return True only when the cgroup or every recorded PID was released."""
@@ -2325,23 +2346,42 @@ class TurboPoolMixin(TurboAutomationMixin):
         pending_cancel: BaseException | None = None
         for idx, (pid, starttime) in enumerate(record.pids):
             pidfd_slot = [-1]
+            pid_released = False
             try:
                 with defer_sigint():
                     pidfd = _open_verified_pidfd(pid, my_uid, starttime, proc_root=proc_root)
                     if pidfd is not None:
                         pidfd_slot[0] = pidfd
-                if pidfd_slot[0] < 0:
-                    restored = False
+                    else:
+                        # _open_verified_pidfd() returns None only when the recorded PID is
+                        # confirmed exited or replaced; treat as released (tracked separately
+                        # from SIGCONT delivery so intent/recovery decisions stay accurate).
+                        pid_released = True
+                        if exited_out is not None:
+                            exited_out.append(pid)
+                if pid_released:
                     continue
-                signal.pidfd_send_signal(pidfd_slot[0], signal.SIGCONT)
-                if resumed_out is not None:
-                    resumed_out.append(pid)
+                with defer_sigint():
+                    try:
+                        signal.pidfd_send_signal(pidfd_slot[0], signal.SIGCONT)
+                    except ProcessLookupError:
+                        pid_released = True
+                        if exited_out is not None:
+                            exited_out.append(pid)
+                    else:
+                        pid_released = True
+                        if resumed_out is not None:
+                            resumed_out.append(pid)
             except ProcessLookupError:
+                pid_released = True
+                if exited_out is not None:
+                    exited_out.append(pid)
                 continue
             except OSError:
                 restored = False
             except BaseException as exc:
-                restored = False
+                if not pid_released:
+                    restored = False
                 if pending_cancel is None:
                     pending_cancel = exc
             finally:

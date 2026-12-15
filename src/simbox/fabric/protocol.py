@@ -1497,6 +1497,31 @@ def resolve_boot_transition_record(
         res_data = boot_res.data
         raw_res_op_id = res_data.get("boot_op_id")
         res_op_id = raw_res_op_id if isinstance(raw_res_op_id, str) and raw_res_op_id else None
+        resolve_inline_fn = getattr(driver, "resolve_boot_inline_op_id", None)
+        remote_inline = resolve_inline_fn(res_data) if callable(resolve_inline_fn) else None
+        if (
+            isinstance(remote_inline, tuple)
+            and len(remote_inline) == 3
+            and isinstance(remote_inline[0], bool)
+            and isinstance(remote_inline[2], bool)
+        ):
+            worker_op_present, worker_op_id, pre_overwrite_conflict = remote_inline
+            if pre_overwrite_conflict:
+                return {"did_transition": None, "_op_id_conflict": True}
+            inline_copy: dict[str, Any] = dict(res_data)
+            if worker_op_present:
+                inline_copy["op_id"] = worker_op_id
+            else:
+                inline_copy.pop("op_id", None)
+            inline_data: Mapping[str, Any] = inline_copy
+        else:
+            inline_data = res_data
+        if (
+            res_op_id is not None
+            and "did_transition" in inline_data
+            and _op_id_conflicts(inline_data, res_op_id)
+        ):
+            return {"did_transition": None, "_op_id_conflict": True}
         res_rec = res_data.get("boot_transition")
         if isinstance(res_rec, Mapping):
             if res_op_id is not None and _op_id_conflicts(res_rec, res_op_id):
@@ -1519,13 +1544,13 @@ def resolve_boot_transition_record(
                 and _has_boot_transition_evidence(shared)
             ):
                 return shared
-            if "did_transition" in res_data:
-                if _op_id_conflicts(res_data, res_op_id):
+            if "did_transition" in inline_data:
+                if _op_id_conflicts(inline_data, res_op_id):
                     return {"did_transition": None, "_op_id_conflict": True}
-                return res_data
+                return inline_data
             return None
-        if "did_transition" in res_data:
-            return res_data
+        if "did_transition" in inline_data:
+            return inline_data
 
     shared = getattr(driver, "last_boot_transition", None)
     if isinstance(shared, Mapping) and _has_boot_transition_evidence(shared):
@@ -1645,25 +1670,33 @@ def _collect_boot_uuids_from_records(
     return found
 
 
+_TRANSITION_UNSET: Any = object()
+
+
 def extract_verified_boot_uuid(
     driver: SimboxDriver,
     *,
     boot_res: DriverActionResult | None = None,
     boot_exc: BaseException | None = None,
     expected_uuid: str | None = None,
+    transition_rec: Any = _TRANSITION_UNSET,
 ) -> str | None:
     """Extract a canonical UUID only when ``boot_res``, transition record, and pin agree."""
-    transition_rec = resolve_boot_transition_record(
-        driver,
-        boot_res=boot_res,
-        boot_exc=boot_exc,
+    resolved_rec = (
+        resolve_boot_transition_record(
+            driver,
+            boot_res=boot_res,
+            boot_exc=boot_exc,
+        )
+        if transition_rec is _TRANSITION_UNSET
+        else transition_rec
     )
-    if isinstance(transition_rec, Mapping) and transition_rec.get("_op_id_conflict") is True:
+    if isinstance(resolved_rec, Mapping) and resolved_rec.get("_op_id_conflict") is True:
         return None
     found = _collect_boot_uuids_from_records(
         boot_res=boot_res,
         boot_exc=boot_exc,
-        transition_rec=transition_rec,
+        transition_rec=resolved_rec if isinstance(resolved_rec, Mapping) else None,
     )
     expected_norm = (
         expected_uuid.strip().lower()
@@ -1686,17 +1719,23 @@ def reconcile_boot_cleanup(
     boot_exc: BaseException | None,
     created_by_ensure: bool,
     expected_uuid: str | None = None,
+    transition_rec: Any = _TRANSITION_UNSET,
 ) -> tuple[bool, bool, bool, bool, str | None]:
     """Reconcile boot ownership and verified cleanup UUID from a single transition read.
 
     Returns ``(started_by_us, already_booted, boot_uncertain, ownership_unknown, verified_uuid)``.
     """
     is_failed_or_exc = boot_exc is not None or (boot_res is not None and not boot_res.ok)
-    transition_rec = resolve_boot_transition_record(
-        driver,
-        boot_res=boot_res,
-        boot_exc=boot_exc,
+    resolved_transition = (
+        resolve_boot_transition_record(
+            driver,
+            boot_res=boot_res,
+            boot_exc=boot_exc,
+        )
+        if transition_rec is _TRANSITION_UNSET
+        else transition_rec
     )
+    transition_rec = resolved_transition if isinstance(resolved_transition, Mapping) else None
     if isinstance(transition_rec, Mapping) and transition_rec.get("_op_id_conflict") is True:
         return (False, False, True, False, None)
 
@@ -2107,17 +2146,22 @@ def _offline_probe_manifest(
     status: NodeStatus = NodeStatus.OFFLINE,
     fallback_node_id: str | None = None,
     fallback_provenance: HardwareProvenance | None = None,
+    allow_driver_property_reads: bool = True,
 ) -> NodeCapabilityManifest:
-    node_id = (
-        fallback_node_id
-        if fallback_node_id is not None
-        else DriverRegistry._fallback_node_id(driver, backend)
-    )
-    provenance = (
-        fallback_provenance
-        if fallback_provenance is not None
-        else _capture_driver_fallback_provenance(driver, backend)
-    )
+    if fallback_node_id is not None:
+        node_id = fallback_node_id
+    elif allow_driver_property_reads:
+        node_id = DriverRegistry._fallback_node_id(driver, backend)
+    else:
+        node_id = f"local-{backend.value}"
+    if fallback_provenance is not None:
+        provenance = fallback_provenance
+    elif allow_driver_property_reads:
+        provenance = _capture_driver_fallback_provenance(driver, backend)
+    else:
+        provenance = _CONSERVATIVE_BACKEND_PROVENANCE.get(
+            backend, HardwareProvenance.EXTERNAL_PROVIDER
+        )
     return NodeCapabilityManifest(
         node_id=node_id,
         backend=backend,
@@ -2524,6 +2568,7 @@ class DriverRegistry:
                             ),
                             fallback_node_id=slot["fallback_node_id"],
                             fallback_provenance=slot["fallback_provenance"],
+                            allow_driver_property_reads=False,
                         )
                     )
                     continue
@@ -2538,6 +2583,7 @@ class DriverRegistry:
                             f"Capability probe timed out for {slot['backend'].value}",
                             fallback_node_id=slot["fallback_node_id"],
                             fallback_provenance=slot["fallback_provenance"],
+                            allow_driver_property_reads=False,
                         )
                     )
                     continue
@@ -2558,6 +2604,7 @@ class DriverRegistry:
                                 f"Capability probe timed out for {slot['backend'].value}",
                                 fallback_node_id=slot["fallback_node_id"],
                                 fallback_provenance=slot["fallback_provenance"],
+                                allow_driver_property_reads=False,
                             )
                         )
                         continue
@@ -2578,6 +2625,7 @@ class DriverRegistry:
                             f"Capability probe timed out for {slot['backend'].value}",
                             fallback_node_id=slot["fallback_node_id"],
                             fallback_provenance=slot["fallback_provenance"],
+                            allow_driver_property_reads=False,
                         )
                     )
                 else:
@@ -2623,6 +2671,7 @@ def probe_driver_defensively(
             f"Capability probe timed out before starting for {resolved_backend.value}",
             fallback_node_id=fallback_node_id,
             fallback_provenance=fallback_provenance,
+            allow_driver_property_reads=False,
         )
 
     driver_key = id(driver)
@@ -2638,6 +2687,7 @@ def probe_driver_defensively(
             ),
             fallback_node_id=fallback_node_id,
             fallback_provenance=fallback_provenance,
+            allow_driver_property_reads=False,
         )
 
     try:
@@ -2800,6 +2850,22 @@ def call_driver_stop_device(
         raise FabricError(
             f"Refusing unattended x86sim stop for {target_id!r}: the driver cannot "
             "enforce an identity-exclusive stop. Inspect the device and stop it explicitly."
+        )
+    if by_uuid is True and x86sim and "by_uuid" not in kwargs:
+        raise FabricError(
+            f"Refusing UUID-pinned x86sim stop for {target_id!r}: the driver cannot "
+            "enforce by_uuid=True. Inspect the device and stop it explicitly."
+        )
+    if (
+        by_uuid is False
+        and x86sim
+        and "by_uuid" not in kwargs
+        and isinstance(target_id, str)
+        and is_uuid_identifier(target_id.strip())
+    ):
+        raise FabricError(
+            f"Refusing display-name x86sim stop for UUID-shaped target {target_id!r}: "
+            "the driver cannot enforce by_uuid=False."
         )
     if (
         getattr(driver, "backend", None) is BackendKind.MAC_NATIVE

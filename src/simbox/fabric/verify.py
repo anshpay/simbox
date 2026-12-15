@@ -40,10 +40,12 @@ from simbox.fabric.protocol import (
     SimboxDriver,
     call_driver_boot_device,
     call_driver_stop_device,
+    extract_verified_boot_uuid,
     extract_verified_result_device_path,
     extract_verified_result_uuid,
     reconcile_boot_cleanup,
     reconcile_boot_ownership,
+    resolve_boot_transition_record,
     sanitize_detail,
     sanitize_json_data,
     validate_driver_bundle_id,
@@ -556,6 +558,11 @@ def _run_verify_on_node(
                 return outcome_run
             raise
 
+        boot_transition_rec = resolve_boot_transition_record(
+            driver,
+            boot_res=boot_res,
+            boot_exc=None,
+        )
         (
             started_by_us,
             already_booted,
@@ -568,6 +575,7 @@ def _run_verify_on_node(
             boot_exc=None,
             created_by_ensure=created_by_ensure,
             expected_uuid=ensured_uuid,
+            transition_rec=boot_transition_rec,
         )
 
         if boot_uncertain:
@@ -586,13 +594,30 @@ def _run_verify_on_node(
             )
             return outcome_run
 
+        workload_uuid = (
+            verified_boot_uuid
+            or extract_verified_boot_uuid(
+                driver,
+                boot_res=boot_res,
+                boot_exc=None,
+                expected_uuid=ensured_uuid,
+                transition_rec=boot_transition_rec,
+            )
+            or ensured_uuid
+        )
+        workload_target = (
+            workload_uuid
+            if manifest.backend is BackendKind.MAC_NATIVE and workload_uuid is not None
+            else plan.device_name
+        )
+
         # 3. Install app artifact (optional when verifying a pre-installed bundle_id)
         if resolved_artifact_id is not None:
             stage = "install"
             if isinstance(driver, RemoteMeshDriver):
                 try:
                     inst_res = driver.install_artifact(
-                        plan.device_name,
+                        workload_target,
                         resolved_artifact_id,
                         store=store,
                         timeout=plan.timeout_seconds,
@@ -636,7 +661,7 @@ def _run_verify_on_node(
                         )
                         return outcome_run
                     inst_res = driver.install_app(
-                        plan.device_name, materialized, timeout=plan.timeout_seconds
+                        workload_target, materialized, timeout=plan.timeout_seconds
                     )
             if not inst_res.ok:
                 uncertain = inst_res.data.get("outcome") == "uncertain"
@@ -652,7 +677,7 @@ def _run_verify_on_node(
         # 4. Launch app
         stage = "launch"
         launch_res = driver.launch_app(
-            plan.device_name,
+            workload_target,
             plan.bundle_id,
             args=plan.launch_args,
             timeout=plan.timeout_seconds,
@@ -675,7 +700,7 @@ def _run_verify_on_node(
         stage = "screenshot"
         with tempfile.TemporaryDirectory(prefix="simbox-verify-shot-") as tmp_shot:
             shot_path = Path(tmp_shot) / f"{run_id}.png"
-            shot_res = driver.screenshot(plan.device_name, shot_path, timeout=plan.timeout_seconds)
+            shot_res = driver.screenshot(workload_target, shot_path, timeout=plan.timeout_seconds)
             if not shot_res.ok:
                 uncertain = shot_res.data.get("outcome") == "uncertain"
                 outcome_run = _finish_fail(

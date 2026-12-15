@@ -9736,3 +9736,362 @@ def test_round89_cancelled_return_retry_and_retry_interrupt_recovery(
             p_live.discard(fd)
             with contextlib.suppress(OSError):
                 real_close(fd)
+
+
+def test_round90_sigint_defer_retry_selection_and_exited_pid_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR R90 #8, #9, #10 + F90-2 & F90-3:
+    1. Live SIGINT handler firing during SIGCONT delivery is deferred until PID A is recorded
+       in resumed_out so retry signals ONLY PID B (never [A, A, B]).
+    2. Second KeyboardInterrupt during retry selection (constructing the outstanding subset)
+       still reaches recovery write #3 with thaw_recovery_needed=True and propagates the first KI.
+    3. Second KeyboardInterrupt after retry has released every original PID writes NO recovery
+       record and propagates the first KI.
+    4. Confirmed-exited PID (_open_verified_pidfd -> None) completes rollback cleanly without
+       leaving phone.json, whereas OSError(EIO) still retains phone.json."""
+    import errno as errno_mod
+    import signal as signal_mod
+
+    from simbox.turbo import pool as turbo_pool
+
+    real_close = os.close
+    real_atomic = turbo_pool.atomic_write_json
+
+    # --- 1. PRRT_kwDOWLcHvc7EPNzo / F90-3: Live SIGINT handler during SIGCONT delivery ---
+    h_paths = SimboxPaths(home=tmp_path / "sigint-during-sigcont")
+    h_fds: dict[int, int] = {}
+    h_live: set[int] = set()
+    h_sigs: list[tuple[int, int]] = []
+    h_fired = [False]
+
+    def _h_open(pid: int, *_a: Any, **_kw: Any) -> int:
+        fd = os.open(os.devnull, os.O_RDONLY)
+        h_fds[fd] = pid
+        h_live.add(fd)
+        return fd
+
+    def _h_send(fd: int, sig: int, *_a: Any) -> None:
+        pid = h_fds[fd]
+        h_sigs.append((pid, int(sig)))
+        if sig == signal_mod.SIGCONT and pid == 98801 and not h_fired[0]:
+            h_fired[0] = True
+            handler = signal_mod.getsignal(signal_mod.SIGINT)
+            assert callable(handler)
+            handler(signal_mod.SIGINT, None)
+
+    def _h_close(fd: int) -> None:
+        h_live.discard(fd)
+        real_close(fd)
+
+    h_client = NativeTurboClient(paths=h_paths, list_devices_fn=lambda: [])
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                turbo_pool,
+                "_discover_device_pids",
+                lambda *_a, **_kw: [(98801, 1001), (98802, 1002)],
+            )
+            mp.setattr(turbo_pool, "_open_verified_pidfd", _h_open)
+            mp.setattr(turbo_pool.signal, "pidfd_send_signal", _h_send, raising=False)
+            mp.setattr(
+                turbo_pool,
+                "_write_thaw_intent",
+                lambda *_a, **_kw: (_ for _ in ()).throw(IphoneBridgeError("guard unwritable")),
+            )
+            mp.setattr(
+                turbo_pool,
+                "atomic_write_json",
+                lambda *_a, **_kw: (_ for _ in ()).throw(OSError(errno_mod.ENOSPC, "disk full")),
+            )
+            mp.setattr(h_client, "ps", lambda *_a, **_kw: {})
+            mp.setattr(os, "close", _h_close)
+            with pytest.raises(KeyboardInterrupt):
+                h_client.freeze_device("phone", exclusive_cgroup=False)
+        assert h_fired[0] is True
+        assert h_live == set()
+        assert [pid for pid, sig in h_sigs if sig == int(signal_mod.SIGCONT)] == [98801, 98802]
+        assert not (h_paths.native_freeze_dir / "phone.json").exists()
+    finally:
+        for fd in list(h_live):
+            h_live.discard(fd)
+            with contextlib.suppress(OSError):
+                real_close(fd)
+
+    # --- 2. F90-2: Second KI during retry selection still reaches recovery write #3 ---
+    s_paths = SimboxPaths(home=tmp_path / "retry-selection-ki")
+    s_fds: dict[int, int] = {}
+    s_live: set[int] = set()
+    s_writes = [0]
+    s_replace_calls = [0]
+    real_replace = turbo_pool.replace
+
+    def _s_open(pid: int, *_a: Any, **_kw: Any) -> int:
+        fd = os.open(os.devnull, os.O_RDONLY)
+        s_fds[fd] = pid
+        s_live.add(fd)
+        return fd
+
+    def _s_send(fd: int, sig: int, *_a: Any) -> None:
+        del fd, sig
+
+    def _s_close(fd: int) -> None:
+        s_live.discard(fd)
+        real_close(fd)
+
+    def _s_write(path: Path, payload: Any) -> None:
+        s_writes[0] += 1
+        if s_writes[0] <= 2:
+            raise OSError(errno_mod.EIO, f"transient write failure #{s_writes[0]}")
+        real_atomic(path, payload)
+
+    def _s_replace(obj: Any, /, **changes: Any) -> Any:
+        if "pids" in changes and s_replace_calls[0] == 0:
+            s_replace_calls[0] += 1
+            raise KeyboardInterrupt("second KI during retry selection")
+        return real_replace(obj, **changes)
+
+    s_client = NativeTurboClient(paths=s_paths, list_devices_fn=lambda: [])
+    real_s_best = s_client._thaw_record_best_effort
+
+    def _s_best(rec: Any, *a: Any, **kw: Any) -> bool:
+        partial_rec = real_replace(rec, pids=rec.pids[:1])
+        real_s_best(partial_rec, *a, **kw)
+        cancel_list = kw.get("cancel_out")
+        if isinstance(cancel_list, list):
+            cancel_list.append(KeyboardInterrupt("first KI on close"))
+        return False
+
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                turbo_pool,
+                "_discover_device_pids",
+                lambda *_a, **_kw: [(98811, 1003), (98812, 1004)],
+            )
+            mp.setattr(turbo_pool, "_open_verified_pidfd", _s_open)
+            mp.setattr(turbo_pool.signal, "pidfd_send_signal", _s_send, raising=False)
+            mp.setattr(turbo_pool, "atomic_write_json", _s_write)
+            mp.setattr(turbo_pool, "replace", _s_replace)
+            mp.setattr(
+                turbo_pool,
+                "_write_thaw_intent",
+                lambda *_a, **_kw: (_ for _ in ()).throw(IphoneBridgeError("guard unwritable")),
+            )
+            mp.setattr(s_client, "_thaw_record_best_effort", _s_best)
+            mp.setattr(s_client, "ps", lambda *_a, **_kw: {})
+            mp.setattr(os, "close", _s_close)
+            with pytest.raises(KeyboardInterrupt, match="first KI on close"):
+                s_client.freeze_device("phone", exclusive_cgroup=False)
+        assert s_live == set()
+        assert s_replace_calls[0] == 1
+        assert s_writes[0] == 3
+        s_state = s_paths.native_freeze_dir / "phone.json"
+        assert s_state.exists()
+        s_doc = json.loads(s_state.read_text(encoding="utf-8"))
+        assert s_doc.get("thaw_recovery_needed") is True
+    finally:
+        for fd in list(s_live):
+            s_live.discard(fd)
+            with contextlib.suppress(OSError):
+                real_close(fd)
+
+    # --- 3. PRRT_kwDOWLcHvc7EPNzu: Interrupted retry that released all PIDs writes NO record ---
+    c_paths = SimboxPaths(home=tmp_path / "retry-complete-ki")
+    c_fds: dict[int, int] = {}
+    c_live: set[int] = set()
+    c_writes = [0]
+    c_calls = [0]
+
+    def _c_open(pid: int, *_a: Any, **_kw: Any) -> int:
+        fd = os.open(os.devnull, os.O_RDONLY)
+        c_fds[fd] = pid
+        c_live.add(fd)
+        return fd
+
+    def _c_send(fd: int, sig: int, *_a: Any) -> None:
+        del fd, sig
+
+    def _c_close(fd: int) -> None:
+        c_live.discard(fd)
+        real_close(fd)
+
+    def _c_write(path: Path, payload: Any) -> None:
+        c_writes[0] += 1
+        if c_writes[0] <= 2:
+            raise OSError(errno_mod.EIO, f"transient write failure #{c_writes[0]}")
+        real_atomic(path, payload)
+
+    c_client = NativeTurboClient(paths=c_paths, list_devices_fn=lambda: [])
+    real_c_best = c_client._thaw_record_best_effort
+
+    def _c_best(rec: Any, *a: Any, **kw: Any) -> bool:
+        c_calls[0] += 1
+        if c_calls[0] == 1:
+            partial_rec = real_replace(rec, pids=rec.pids[:1])
+            real_c_best(partial_rec, *a, **kw)
+            cancel_list = kw.get("cancel_out")
+            if isinstance(cancel_list, list):
+                cancel_list.append(KeyboardInterrupt("first KI after PID A"))
+            return False
+        real_c_best(rec, *a, **kw)
+        raise KeyboardInterrupt("second KI after retry released PID B")
+
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                turbo_pool,
+                "_discover_device_pids",
+                lambda *_a, **_kw: [(98821, 1005), (98822, 1006)],
+            )
+            mp.setattr(turbo_pool, "_open_verified_pidfd", _c_open)
+            mp.setattr(turbo_pool.signal, "pidfd_send_signal", _c_send, raising=False)
+            mp.setattr(turbo_pool, "atomic_write_json", _c_write)
+            mp.setattr(
+                turbo_pool,
+                "_write_thaw_intent",
+                lambda *_a, **_kw: (_ for _ in ()).throw(IphoneBridgeError("guard unwritable")),
+            )
+            mp.setattr(c_client, "_thaw_record_best_effort", _c_best)
+            mp.setattr(c_client, "ps", lambda *_a, **_kw: {})
+            mp.setattr(os, "close", _c_close)
+            with pytest.raises(KeyboardInterrupt, match="first KI after PID A"):
+                c_client.freeze_device("phone", exclusive_cgroup=False)
+        assert c_live == set()
+        assert c_calls[0] == 2
+        assert c_writes[0] == 2
+        assert not (c_paths.native_freeze_dir / "phone.json").exists()
+    finally:
+        for fd in list(c_live):
+            c_live.discard(fd)
+            with contextlib.suppress(OSError):
+                real_close(fd)
+
+    # --- 4. PRRT_kwDOWLcHvc7EPNzz: Confirmed-exited PID (None) vs unreadable procfs (EIO) ---
+    for probe_mode in ("exited_none", "eio_error"):
+        e_paths = SimboxPaths(home=tmp_path / f"exited-pid-{probe_mode}")
+        e_fds: dict[int, int] = {}
+        e_live: set[int] = set()
+        e_open_counts: dict[int, int] = {}
+
+        def _e_open(
+            pid: int,
+            *_a: Any,
+            _mode: str = probe_mode,
+            _fds: dict[int, int] = e_fds,
+            _live: set[int] = e_live,
+            _counts: dict[int, int] = e_open_counts,
+            **_kw: Any,
+        ) -> int | None:
+            _counts[pid] = _counts.get(pid, 0) + 1
+            # First open is during freeze SIGSTOP; second open is during rollback SIGCONT.
+            if pid == 98832 and _counts[pid] >= 2:
+                if _mode == "exited_none":
+                    return None
+                raise OSError(errno_mod.EIO, "procfs unreadable")
+            fd = os.open(os.devnull, os.O_RDONLY)
+            _fds[fd] = pid
+            _live.add(fd)
+            return fd
+
+        def _e_send(fd: int, sig: int, *_a: Any) -> None:
+            del fd, sig
+
+        def _e_close(fd: int, *, _live: set[int] = e_live) -> None:
+            _live.discard(fd)
+            real_close(fd)
+
+        e_writes = [0]
+
+        def _e_write(path: Path, payload: Any, *, _w: list[int] = e_writes) -> None:
+            _w[0] += 1
+            if _w[0] == 1:
+                raise OSError(errno_mod.EIO, "initial metadata save failed")
+            real_atomic(path, payload)
+
+        e_client = NativeTurboClient(paths=e_paths, list_devices_fn=lambda: [])
+        try:
+            with monkeypatch.context() as mp:
+                mp.setattr(
+                    turbo_pool,
+                    "_discover_device_pids",
+                    lambda *_a, **_kw: [(98831, 1007), (98832, 1008)],
+                )
+                mp.setattr(turbo_pool, "_open_verified_pidfd", _e_open)
+                mp.setattr(turbo_pool.signal, "pidfd_send_signal", _e_send, raising=False)
+                mp.setattr(turbo_pool, "atomic_write_json", _e_write)
+                mp.setattr(e_client, "ps", lambda *_a, **_kw: {})
+                mp.setattr(os, "close", _e_close)
+                with pytest.raises(IphoneBridgeError):
+                    e_client.freeze_device("phone", exclusive_cgroup=False)
+            assert e_live == set()
+            state_file = e_paths.native_freeze_dir / "phone.json"
+            if probe_mode == "exited_none":
+                assert not state_file.exists()
+            else:
+                assert state_file.exists()
+                e_doc = json.loads(state_file.read_text(encoding="utf-8"))
+                assert [p["pid"] for p in e_doc["pids"]] == [98831, 98832]
+        finally:
+            for fd in list(e_live):
+                e_live.discard(fd)
+                with contextlib.suppress(OSError):
+                    real_close(fd)
+
+    # --- 5. Guarded-path SIGINT during SIGCONT on the final PID still unlinks phone.json ---
+    g_paths = SimboxPaths(home=tmp_path / "guarded-last-pid-sigint")
+    g_fds: dict[int, int] = {}
+    g_live: set[int] = set()
+    g_sigs: list[tuple[int, int]] = []
+    g_fired = [False]
+    g_writes = [0]
+
+    def _g_open(pid: int, *_a: Any, **_kw: Any) -> int:
+        fd = os.open(os.devnull, os.O_RDONLY)
+        g_fds[fd] = pid
+        g_live.add(fd)
+        return fd
+
+    def _g_send(fd: int, sig: int, *_a: Any) -> None:
+        pid = g_fds[fd]
+        g_sigs.append((pid, int(sig)))
+        if sig == signal_mod.SIGCONT and pid == 98842 and not g_fired[0]:
+            g_fired[0] = True
+            handler = signal_mod.getsignal(signal_mod.SIGINT)
+            assert callable(handler)
+            handler(signal_mod.SIGINT, None)
+
+    def _g_close(fd: int) -> None:
+        g_live.discard(fd)
+        real_close(fd)
+
+    def _g_write(path: Path, payload: Any) -> None:
+        g_writes[0] += 1
+        if g_writes[0] == 1:
+            raise OSError(errno_mod.EIO, "initial metadata save failed")
+        real_atomic(path, payload)
+
+    g_client = NativeTurboClient(paths=g_paths, list_devices_fn=lambda: [])
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                turbo_pool,
+                "_discover_device_pids",
+                lambda *_a, **_kw: [(98841, 1009), (98842, 1010)],
+            )
+            mp.setattr(turbo_pool, "_open_verified_pidfd", _g_open)
+            mp.setattr(turbo_pool.signal, "pidfd_send_signal", _g_send, raising=False)
+            mp.setattr(turbo_pool, "atomic_write_json", _g_write)
+            mp.setattr(g_client, "ps", lambda *_a, **_kw: {})
+            mp.setattr(os, "close", _g_close)
+            with pytest.raises(KeyboardInterrupt):
+                g_client.freeze_device("phone", exclusive_cgroup=False)
+        assert g_fired[0] is True
+        assert g_live == set()
+        assert [pid for pid, sig in g_sigs if sig == int(signal_mod.SIGCONT)] == [98841, 98842]
+        assert not (g_paths.native_freeze_dir / "phone.json").exists()
+    finally:
+        for fd in list(g_live):
+            g_live.discard(fd)
+            with contextlib.suppress(OSError):
+                real_close(fd)

@@ -3166,12 +3166,40 @@ def _extract_entry_identity(
     return raw_uuid, norm_uuid, _merge_aliases(names, backend=backend, max_items=None)
 
 
+def _collect_inline_boot_op_id(driver: Any, data: Mapping[str, Any], op_ids: set[str]) -> bool:
+    """Record inline boot ``op_id`` (distinguishing mesh job IDs); return True on conflict."""
+    resolve_inline_fn = (
+        getattr(driver, "resolve_boot_inline_op_id", None) if driver is not None else None
+    )
+    remote_inline = resolve_inline_fn(data) if callable(resolve_inline_fn) else None
+    if (
+        isinstance(remote_inline, tuple)
+        and len(remote_inline) == 3
+        and isinstance(remote_inline[0], bool)
+        and isinstance(remote_inline[2], bool)
+    ):
+        worker_op_present, worker_op_id, pre_overwrite_conflict = remote_inline
+        if pre_overwrite_conflict:
+            return True
+        if "did_transition" in data and worker_op_present and isinstance(worker_op_id, str):
+            cleaned = worker_op_id.strip()
+            if cleaned:
+                op_ids.add(cleaned)
+        return False
+    if "did_transition" in data:
+        raw_op = data.get("op_id")
+        if isinstance(raw_op, str) and raw_op.strip():
+            op_ids.add(raw_op.strip())
+    return False
+
+
 def _inspect_action_data_identity(
     data: Mapping[str, Any],
     *,
     backend: BackendKind,
     ambiguous_names: frozenset[str] = frozenset(),
     check_readiness: bool = False,
+    driver: Any = None,
 ) -> tuple[tuple[str, ...], bool]:
     """Extract safe persistent aliases from action ``data``, reporting any identity conflict.
 
@@ -3249,10 +3277,8 @@ def _inspect_action_data_identity(
         return True
 
     _record_op_id(data.get("boot_op_id"))
-    # Only treat top-level `op_id` as a boot-transition op ID when inline transition fields
-    # (`did_transition`) are present; a mesh envelope `op_id` is separate from driver boot ops.
-    if "did_transition" in data:
-        _record_op_id(data.get("op_id"))
+    if _collect_inline_boot_op_id(driver, data, op_ids):
+        return (), True
     if not _collect_strict_uuid_fields(data) or not _inspect_path_fields(data):
         return (), True
     if check_readiness and _has_unready_claim(data):
@@ -5951,7 +5977,30 @@ def _execute_backend_cool(
                 )
             raw = stop_fn(device_name, expected_serials=expected_android_serials)
         elif backend is BackendKind.LINUX_X86SIM:
-            raw = call_driver_stop_device(driver, device_name, allow_ambiguous_cli=False)
+            if expected_x86sim_uuid is not None:
+                if not callable(stop_fn) or not (
+                    _callable_declares_kwarg(stop_fn, "by_uuid")
+                    and _callable_declares_kwarg(stop_fn, "allow_ambiguous_cli")
+                ):
+                    return (
+                        False,
+                        previous_state,
+                        "unsupported",
+                        (
+                            f"Refusing UUID-bound x86sim stop for {device_name!r}: driver "
+                            "stop_device does not declare by_uuid and allow_ambiguous_cli support."
+                        ),
+                        (),
+                        {"dispatched": False, "expected_uuid": expected_x86sim_uuid},
+                    )
+                raw = call_driver_stop_device(
+                    driver,
+                    expected_x86sim_uuid,
+                    by_uuid=True,
+                    allow_ambiguous_cli=False,
+                )
+            else:
+                raw = call_driver_stop_device(driver, device_name, allow_ambiguous_cli=False)
         else:
             raw = driver.stop_device(device_name)
         if backend is BackendKind.ANDROID:
@@ -8675,6 +8724,7 @@ def _warm_or_acquire_slot(
             backend=clean_backend,
             ambiguous_names=probe.ambiguous_names,
             check_readiness=ok,
+            driver=resolved_driver,
         )
         post_aliases = (
             ()
@@ -10269,8 +10319,8 @@ def _check_x86sim_freeze_pin_support(
     clean_dry_run: bool,
     started: float,
 ) -> WarmPoolActionResult | None:
-    """Refuse UUID-bound x86sim freeze before dry-run or reservation if driver lacks pin support."""
-    if selected_op != "freeze" or clean_backend is not BackendKind.LINUX_X86SIM:
+    """Refuse UUID-bound x86sim cool before dry-run or reservation if driver lacks pin support."""
+    if selected_op not in {"freeze", "stop"} or clean_backend is not BackendKind.LINUX_X86SIM:
         return None
     slot_uuids = (
         frozenset(u for a in existing_slot.all_aliases() if (u := _extract_uuid(a)) is not None)
@@ -10283,10 +10333,25 @@ def _check_x86sim_freeze_pin_support(
         pre_cool_slot_uuids=slot_uuids,
         direct_uuid=direct_uuid,
     )
-    if expected_uuid is None or _callable_declares_kwarg(
-        resolved_driver.freeze_device, "expected_uuid"
-    ):
+    if expected_uuid is None:
         return None
+    if selected_op == "freeze":
+        if _callable_declares_kwarg(resolved_driver.freeze_device, "expected_uuid"):
+            return None
+        refusal_detail = (
+            f"Refusing UUID-bound x86sim freeze for {target_device_name!r}: driver "
+            "freeze_device does not declare expected_uuid support."
+        )
+    else:
+        stop_fn = getattr(resolved_driver, "stop_device", None)
+        if _callable_declares_kwarg(stop_fn, "by_uuid") and _callable_declares_kwarg(
+            stop_fn, "allow_ambiguous_cli"
+        ):
+            return None
+        refusal_detail = (
+            f"Refusing UUID-bound x86sim stop for {target_device_name!r}: driver "
+            "stop_device does not declare by_uuid and allow_ambiguous_cli support."
+        )
     return WarmPoolActionResult(
         ok=False,
         action="cool",
@@ -10296,10 +10361,7 @@ def _check_x86sim_freeze_pin_support(
         state=previous_state,
         previous_state=previous_state,
         transition="unsupported",
-        detail=(
-            f"Refusing UUID-bound x86sim freeze for {target_device_name!r}: driver "
-            "freeze_device does not declare expected_uuid support."
-        ),
+        detail=refusal_detail,
         slot=existing_slot,
         duration_ms=_duration_ms(started),
         data={

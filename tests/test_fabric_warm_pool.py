@@ -133,10 +133,13 @@ class _FakeDriver:
         device_name: str,
         *,
         dry_run: bool = False,
+        by_uuid: bool | None = None,
         allow_ambiguous_cli: bool = True,
         expected_serials: Collection[str] | None = None,
     ) -> DriverActionResult:
         call_kwargs: dict[str, Any] = {"dry_run": dry_run}
+        if by_uuid is not None:
+            call_kwargs["by_uuid"] = by_uuid
         if expected_serials is not None:
             call_kwargs["expected_serials"] = frozenset(s.lower() for s in expected_serials)
         self.calls.append(("stop_device", (device_name,), call_kwargs))
@@ -151,7 +154,20 @@ class _FakeDriver:
                 device=device_name,
                 detail="Simulated stop failure",
             )
-        self.devices[device_name] = {"name": device_name, "state": "Stopped"}
+        updated_existing = False
+        if by_uuid is True:
+            target_norm = device_name.lower()
+            for key, rec in list(self.devices.items()):
+                rec_ids = {
+                    str(rec.get(k) or "").lower()
+                    for k in ("id", "udid", "device_uuid", "uuid")
+                    if rec.get(k)
+                }
+                if key.lower() == target_norm or target_norm in rec_ids:
+                    self.devices[key] = {**rec, "state": "Stopped"}
+                    updated_existing = True
+        if not updated_existing:
+            self.devices[device_name] = {"name": device_name, "state": "Stopped"}
         return DriverActionResult(
             ok=True,
             backend=self._backend,
@@ -18324,11 +18340,16 @@ class TestWarmPoolRound27Regressions:
                 device_name: str,
                 *,
                 dry_run: bool = False,
+                by_uuid: bool | None = None,
                 allow_ambiguous_cli: bool = True,
                 expected_serials: Collection[str] | None = None,
             ) -> DriverActionResult:
                 res = super().stop_device(
-                    device_name, dry_run=dry_run, expected_serials=expected_serials
+                    device_name,
+                    dry_run=dry_run,
+                    by_uuid=by_uuid,
+                    allow_ambiguous_cli=allow_ambiguous_cli,
+                    expected_serials=expected_serials,
                 )
                 return replace(res, data=payload_map[payload_mode])
 
@@ -19130,7 +19151,7 @@ class TestWarmPoolRound27Regressions:
             assert cool_res["data"].get("stale_release") is True
             assert drv.calls == []
         elif mode == "failed":
-            assert [c[1][0] for c in drv.calls if c[0] == "stop_device"] == ["phone"]
+            assert [c[1][0] for c in drv.calls if c[0] == "stop_device"] == [udid_a]
             assert cool_res["ok"] is False and cool_res["transition"] == "failed"
             assert cool_res["data"].get("selected_op") == "stop"
             assert not cool_res["data"].get("backend_cool_ok")
@@ -19138,7 +19159,7 @@ class TestWarmPoolRound27Regressions:
             assert "retry" in res.detail.lower()
         else:
             assert mode == "unconfirmed"
-            assert [c[1][0] for c in drv.calls if c[0] == "stop_device"] == ["phone"]
+            assert [c[1][0] for c in drv.calls if c[0] == "stop_device"] == [udid_a]
             assert cool_res["ok"] is False and cool_res["transition"] == "identity_unresolved"
             assert cool_res["data"].get("selected_op") == "stop"
             assert cool_res["data"].get("backend_cool_ok") is True
@@ -19521,8 +19542,20 @@ class TestWarmPoolRound27Regressions:
         state_path.chmod(0o600)
 
         class _SpoofingStopDriver(_FakeDriver):
-            def stop_device(self, device_name: str, **kw: Any) -> Any:
-                ret = super().stop_device(device_name, **kw)
+            def stop_device(
+                self,
+                device_name: str,
+                *,
+                by_uuid: bool | None = None,
+                allow_ambiguous_cli: bool = True,
+                **kw: Any,
+            ) -> Any:
+                ret = super().stop_device(
+                    device_name,
+                    by_uuid=by_uuid,
+                    allow_ambiguous_cli=allow_ambiguous_cli,
+                    **kw,
+                )
                 payload: dict[str, Any] = {"device_uuid": udid_a} if mode == "verified" else {}
                 if inject_flags:
                     payload["manual_recovery_required"] = True
@@ -19543,7 +19576,7 @@ class TestWarmPoolRound27Regressions:
             cool_after=True,
             allow_stop=True,
         )
-        assert [c[1][0] for c in drv.calls if c[0] == "stop_device"] == ["phone"]
+        assert [c[1][0] for c in drv.calls if c[0] == "stop_device"] == [udid_a]
         cool_res = res.data["cool_result"]
         assert cool_res["data"].get("selected_op") == "stop"
         assert "manual_recovery_required" not in cool_res["data"]
@@ -20986,8 +21019,20 @@ class TestWarmPoolRound27Regressions:
         state_path.chmod(0o600)
 
         class _SpoofStopDriver(_FakeDriver):
-            def stop_device(self, device_name: str, **kwargs: Any) -> DriverActionResult:
-                base = super().stop_device(device_name, **kwargs)
+            def stop_device(
+                self,
+                device_name: str,
+                *,
+                by_uuid: bool | None = None,
+                allow_ambiguous_cli: bool = True,
+                **kwargs: Any,
+            ) -> DriverActionResult:
+                base = super().stop_device(
+                    device_name,
+                    by_uuid=by_uuid,
+                    allow_ambiguous_cli=allow_ambiguous_cli,
+                    **kwargs,
+                )
                 return replace(base, data=dict(spoofed))
 
         drv = _SpoofStopDriver(
@@ -21004,7 +21049,7 @@ class TestWarmPoolRound27Regressions:
             cool_after=True,
             allow_stop=True,
         )
-        assert [c[1][0] for c in drv.calls if c[0] == "stop_device"] == ["phone"]
+        assert [c[1][0] for c in drv.calls if c[0] == "stop_device"] == [udid_a]
         assert res.data["cool_result"]["data"]["selected_op"] == "stop"
         assert res.ok is False
         assert "unrelated" not in res.detail.lower()
@@ -21686,8 +21731,20 @@ class TestWarmPoolRound27Regressions:
         state_path.chmod(0o600)
 
         class _SpoofControlStopDriver(_FakeDriver):
-            def stop_device(self, device_name: str, **kwargs: Any) -> DriverActionResult:
-                base = super().stop_device(device_name, **kwargs)
+            def stop_device(
+                self,
+                device_name: str,
+                *,
+                by_uuid: bool | None = None,
+                allow_ambiguous_cli: bool = True,
+                **kwargs: Any,
+            ) -> DriverActionResult:
+                base = super().stop_device(
+                    device_name,
+                    by_uuid=by_uuid,
+                    allow_ambiguous_cli=allow_ambiguous_cli,
+                    **kwargs,
+                )
                 payload: dict[str, Any] = {"device_uuid": udid_a} if mode == "verified" else {}
                 if key != "neither":
                     payload[key] = True
@@ -21707,7 +21764,7 @@ class TestWarmPoolRound27Regressions:
             cool_after=True,
             allow_stop=True,
         )
-        assert [c[1][0] for c in drv.calls if c[0] == "stop_device"] == ["phone"]
+        assert [c[1][0] for c in drv.calls if c[0] == "stop_device"] == [udid_a]
         cool_res = res.data["cool_result"]
         assert cool_res["data"]["selected_op"] == "stop"
         assert res.ok is (mode == "verified")
