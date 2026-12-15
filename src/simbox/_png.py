@@ -140,8 +140,19 @@ def read_regular_png_bytes(
     return data, err
 
 
-def parse_and_validate_png_bytes(data: bytes) -> tuple[ParsedPng | None, dict[str, Any]]:  # noqa: C901
+def parse_and_validate_png_bytes(  # noqa: C901
+    data: bytes,
+    *,
+    max_pixels: int | None = None,
+) -> tuple[ParsedPng | None, dict[str, Any]]:
     """Validate raw PNG bytes per RFC 2083 (structure, CRCs, zlib, scanline filter bytes)."""
+    if max_pixels is None:
+        effective_max_pixels = MAX_PNG_PIXELS
+    else:
+        if isinstance(max_pixels, bool) or not isinstance(max_pixels, int) or max_pixels <= 0:
+            return None, {"reason": "invalid_max_pixels"}
+        effective_max_pixels = min(MAX_PNG_PIXELS, max_pixels)
+
     if len(data) < MIN_PNG_BYTES:
         return None, {"reason": "file_too_small", "file_size": len(data)}
     if len(data) > MAX_PNG_FILE_BYTES:
@@ -278,7 +289,6 @@ def parse_and_validate_png_bytes(data: bytes) -> tuple[ParsedPng | None, dict[st
     if (
         width <= 0
         or height <= 0
-        or width * height > MAX_PNG_PIXELS
         or channels is None
         or valid_depths is None
         or bit_depth not in valid_depths
@@ -292,6 +302,15 @@ def parse_and_validate_png_bytes(data: bytes) -> tuple[ParsedPng | None, dict[st
             "height": height,
             "bit_depth": bit_depth,
             "color_type": color_type,
+            "file_size": len(data),
+        }
+
+    if width * height > effective_max_pixels:
+        return None, {
+            "reason": "image_too_large",
+            "width": width,
+            "height": height,
+            "max_pixels": effective_max_pixels,
             "file_size": len(data),
         }
 
@@ -383,12 +402,17 @@ def parse_and_validate_png_file(
     path: Path | str,
     *,
     dir_fd: int | None = None,
+    max_pixels: int | None = None,
 ) -> tuple[ParsedPng | None, dict[str, Any]]:
     """Read a regular PNG file (<= 100 MiB) and perform full RFC 2083 structural validation."""
+    if max_pixels is not None and (
+        isinstance(max_pixels, bool) or not isinstance(max_pixels, int) or max_pixels <= 0
+    ):
+        return None, {"reason": "invalid_max_pixels"}
     data, read_err = read_regular_png_bytes(path, dir_fd=dir_fd)
     if data is None:
         return None, read_err
-    return parse_and_validate_png_bytes(data)
+    return parse_and_validate_png_bytes(data, max_pixels=max_pixels)
 
 
 def validate_png_file_with_identity(

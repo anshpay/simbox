@@ -1,0 +1,21 @@
+{
+  "pr": null,
+  "base_branch": "",
+  "base": "",
+  "head": "",
+  "review_ref": "",
+  "report_sha256": "",
+  "unresolved_threads": null,
+  "owner": "",
+  "revision": 1,
+  "risks": [],
+  "coverage": {
+    "inline": "",
+    "body": "",
+    "outside_diff": "",
+    "resolved_replies": "",
+    "overflow": ""
+  },
+  "checks": {"ci": null, "review": null, "independent": null, "infra": null, "stack": null},
+  "findings": []
+}

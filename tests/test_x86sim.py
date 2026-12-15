@@ -2542,3 +2542,1269 @@ def test_review_r3_dual_rollback_unlink_and_lstat_errors(
             IphoneBridgeError, match=r"could not inspect newly created .*shot-folded\.png"
         ):
             client.screenshot_dual("duo", dir_f / "shot.png", settle_seconds=0.0)
+
+
+def test_start_device_settles_transient_starting_state_after_wait_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    exe = tmp_path / "x86sim"
+    exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    exe.chmod(0o755)
+    client = NativeSimulatorClient(binary_path=exe)
+
+    run_calls: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        run_calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
+
+    list_states = iter(["starting", "starting", "running"])
+
+    def fake_list_devices() -> list[X86SimDevice]:
+        state = next(list_states, "running")
+        return [
+            X86SimDevice(
+                id="dev-1",
+                name="iphone18",
+                model="iPhone 18 Pro",
+                os_version="27.2",
+                installed=True,
+                state=state,
+                home=True,
+                responsive=True,
+                hung=False,
+                memory_mb=512.0,
+                gpu_memory_mb=64.0,
+                cpu_pct=1.0,
+                processes=12,
+                uptime_ms=1000,
+                path=str(tmp_path / "iphone18"),
+            )
+        ]
+
+    clock = [100.0]
+
+    def fake_monotonic() -> float:
+        return clock[0]
+
+    def fake_sleep(seconds: float) -> None:
+        clock[0] += max(0.0, float(seconds))
+
+    monkeypatch.setattr(client, "_run", fake_run)
+    monkeypatch.setattr(client, "list_devices", fake_list_devices)
+    monkeypatch.setattr("simbox.native.client.time.monotonic", fake_monotonic)
+    monkeypatch.setattr("simbox.native.client.time.sleep", fake_sleep)
+
+    boot = client.start_device("iphone18", wait_home=True, home_timeout=5.0)
+    assert boot.reached_home is True
+    assert boot.state == "running"
+    assert len(run_calls) == 2
+
+    # If a follow-up settle list_devices() raises SimboxError, preserve the last observed state
+    # (never fabricate "running"), and propagate bounded timeout into timeout-aware list_devices().
+    observed_timeouts: list[float] = []
+    calls = 0
+
+    def failing_retry_list(*, timeout: float = 30.0) -> list[X86SimDevice]:
+        nonlocal calls
+        observed_timeouts.append(timeout)
+        calls += 1
+        if calls == 1:
+            return [
+                X86SimDevice(
+                    id="dev-1",
+                    name="iphone18",
+                    model="iPhone 18 Pro",
+                    os_version="27.2",
+                    installed=True,
+                    state="starting",
+                    home=True,
+                    responsive=True,
+                    hung=False,
+                    memory_mb=512.0,
+                    gpu_memory_mb=64.0,
+                    cpu_pct=1.0,
+                    processes=12,
+                    uptime_ms=1000,
+                    path=str(tmp_path / "iphone18"),
+                )
+            ]
+        raise IphoneBridgeError("transient list_devices failure")
+
+    monkeypatch.setattr(client, "list_devices", failing_retry_list)
+    boot_preserved = client.start_device("iphone18", wait_home=True, home_timeout=5.0)
+    assert boot_preserved.state == "starting"
+    assert len(observed_timeouts) == 2
+    assert all(0.0 < t <= 5.0 for t in observed_timeouts)
+
+
+def test_start_device_bounded_settle_fail_closed_and_slow_restart_readiness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Stage 2 #66-2 + settle fail-closed regressions:
+    1. Slow real-host x86sim back-to-back restart where ``wait home`` returns early while
+       ``device list --json`` (~2.1s/poll) reports ``starting/home=False`` for +21s settles cleanly
+       to ``running/home=True`` within the bounded post-wait budget.
+    2. Initial timeout, missing target, ``starting -> missing``, ``starting -> timeout``,
+       ``running/home=False``, ``running/hung=True``, and terminal ``off`` NEVER fabricate
+       ``running`` / ready in ``NativeSimulatorClient`` or ``LinuxX86SimDriver.boot_device()``.
+    3. ``wait_home=False`` still returns immediately without calling ``list_devices``.
+    """
+    from typing import Any
+
+    from simbox.fabric.drivers.linux_x86sim import LinuxX86SimDriver
+
+    exe = tmp_path / "x86sim"
+    exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    exe.chmod(0o700)
+    paths = SimboxPaths(home=tmp_path / "home")
+
+    folder = tmp_path / "device-a64-iphone18"
+    folder.mkdir()
+    (folder / "data").mkdir()
+    (folder / "sim.env").write_text(
+        "SIMULATOR_UDID=11111111-aaaa-4bbb-8ccc-111111111111\n", encoding="utf-8"
+    )
+
+    def _run_driver_case(
+        steps: list[str],
+        *,
+        wait_elapsed: float = 0.0,
+        home_timeout: float = 180.0,
+    ) -> tuple[Any, list[tuple[str, float]]]:
+        clock = [100.0]
+
+        def _advance(sec: float) -> None:
+            clock[0] += max(0.0, float(sec))
+
+        monkeypatch.setattr("simbox.native.client.time.monotonic", lambda: clock[0])
+        monkeypatch.setattr("simbox.native.client.time.sleep", _advance)
+        target = "iphone18" if home_timeout != 180.0 else str(folder)
+        # The driver independently verifies the final inventory after native settle.
+        sequence = ["off", *steps] if home_timeout == 180.0 else list(steps)
+        if steps[-1] == "ready":
+            sequence.append("ready")
+        seq = iter(sequence)
+        polls: list[tuple[str, float]] = []
+
+        def _fake_run_bounded(
+            argv: list[str], *, timeout: float = 30.0, **_kw: object
+        ) -> subprocess.CompletedProcess[str]:
+            args = list(argv[1:])
+            if args == ["device", "list", "--json"]:
+                step = next(seq, "missing")
+                polls.append((step, round(timeout, 2)))
+                if step == "timeout":
+                    _advance(timeout)
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                if step in {"starting", "running_no_home", "running_hung"}:
+                    _advance(min(2.1, timeout))
+                if step == "missing":
+                    rows: list[dict[str, object]] = []
+                elif step == "ready":
+                    rows = [
+                        {
+                            "name": "iphone18",
+                            "id": folder.name,
+                            "path": str(folder),
+                            "installed": True,
+                            "state": "running",
+                            "home": True,
+                            "hung": False,
+                        }
+                    ]
+                elif step == "running_no_home":
+                    rows = [
+                        {
+                            "name": "iphone18",
+                            "id": folder.name,
+                            "path": str(folder),
+                            "installed": True,
+                            "state": "running",
+                            "home": False,
+                            "hung": False,
+                        }
+                    ]
+                elif step == "running_hung":
+                    rows = [
+                        {
+                            "name": "iphone18",
+                            "id": folder.name,
+                            "path": str(folder),
+                            "installed": True,
+                            "state": "running",
+                            "home": True,
+                            "hung": True,
+                        }
+                    ]
+                else:
+                    rows = [
+                        {
+                            "name": "iphone18",
+                            "id": folder.name,
+                            "path": str(folder),
+                            "installed": True,
+                            "state": step,
+                            "home": False,
+                            "hung": False,
+                        }
+                    ]
+                return subprocess.CompletedProcess(
+                    argv, 0, json.dumps({"schema": 1, "phones": rows}), ""
+                )
+            if args[:4] == ["--phone", target, "wait", "home"]:
+                _advance(wait_elapsed)
+                return subprocess.CompletedProcess(argv, 0, "ok\n", "")
+            if args == ["start", target]:
+                return subprocess.CompletedProcess(argv, 0, "ok\n", "")
+            raise AssertionError(f"Unexpected argv: {argv}")
+
+        monkeypatch.setattr("simbox.native.models.run_bounded", _fake_run_bounded)
+        monkeypatch.setattr("simbox.fabric.drivers.linux_x86sim.has_usable_fuse", lambda: True)
+        native = NativeSimulatorClient(binary_path=exe, paths=paths)
+        if home_timeout != 180.0:
+            return native.start_device("iphone18", wait_home=True, home_timeout=home_timeout), polls
+        return LinuxX86SimDriver(paths=paths, client=native).boot_device("iphone18"), polls
+
+    # 1. Slow real-host restart (+21s of starting/home=False across 10 x 2.1s polls -> ready).
+    slow_res, slow_polls = _run_driver_case(["starting"] * 10 + ["ready"], wait_elapsed=13.5)
+    assert slow_res.ok is True
+    assert slow_res.data["boot"]["state"] == "running"
+    assert slow_res.data["boot"]["reached_home"] is True
+    assert [s for s, _t in slow_polls] == ["off", *(["starting"] * 10), "ready", "ready"]
+
+    # 2. Positive transition from running/home=False -> running/home=True.
+    no_home_then_ready, nh_polls = _run_driver_case(["running_no_home", "ready"])
+    assert no_home_then_ready.ok is True
+    assert [s for s, _t in nh_polls] == ["off", "running_no_home", "ready", "ready"]
+
+    # 3. Fail-closed cases: none may report ok=True or fabricate state="running"!
+    for fail_steps, expected_state in (
+        (["timeout"], "unknown"),
+        (["missing"], "unknown"),
+        (["starting", "timeout"], "starting"),
+        (["starting", "missing"], "starting"),
+        (["off"], "off"),
+        (["running_no_home", "timeout"], "running"),
+        (["running_hung", "timeout"], "running"),
+    ):
+        res, seen_polls = _run_driver_case(fail_steps)
+        assert res.ok is False, (fail_steps, res.detail, res.data)
+        assert res.data["boot"]["state"] == expected_state, (fail_steps, res.data)
+        assert res.data["boot"]["reached_home"] is False
+        assert [s for s, _t in seen_polls] == ["off", *fail_steps]
+
+    # 4. Huge home_timeout still caps post-wait settle strictly at 60s and query_timeout at 30s.
+    capped_boot, capped_polls = _run_driver_case(["starting"] * 40, home_timeout=86_400.0)
+    assert capped_boot.state == "starting"
+    assert capped_boot.reached_home is False
+    assert all(0.0 < t <= 30.0 for _s, t in capped_polls)
+    assert capped_boot.elapsed_seconds == pytest.approx(60.0, abs=0.001)
+
+    # 5. wait_home=False keeps existing immediate return with zero list_devices calls.
+    no_wait_calls: list[list[str]] = []
+    monkeypatch.setattr(
+        "simbox.native.models.run_bounded",
+        lambda argv, **_kw: (
+            no_wait_calls.append(list(argv[1:])) or subprocess.CompletedProcess(argv, 0, "ok\n", "")
+        ),
+    )
+    nw_boot = NativeSimulatorClient(binary_path=exe, paths=paths).start_device(
+        "iphone18", wait_home=False
+    )
+    assert nw_boot.reached_home is False
+    assert nw_boot.state == "running"
+    assert no_wait_calls == [["start", "iphone18"]]
+
+
+@pytest.mark.parametrize(
+    ("state", "home", "no_wait", "ok"),
+    [
+        ("unknown", False, False, False),
+        ("off", True, False, False),
+        ("starting", True, False, False),
+        ("running", False, False, False),
+        ("running", True, False, True),
+        ("Booted", True, False, True),
+        ("running", False, True, True),
+    ],
+)
+def test_native_boot_reports_readiness(
+    state: str, home: bool, no_wait: bool, ok: bool, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from unittest.mock import patch
+
+    from simbox.cli import main
+
+    result = NativeBootResult("phone", 2.0, home, state)
+    args = ["native", "boot", "phone", "--json"]
+    if no_wait:
+        args.append("--no-wait-home")
+    with patch.object(NativeSimulatorClient, "start_device", return_value=result):
+        code = main(args)
+    payload = json.loads(capsys.readouterr().out)
+    assert (code == 0) is ok
+    assert payload["ok"] is ok
+    if ok:
+        assert payload["state"] == state and payload["reached_home"] is home
+    else:
+        assert payload["type"] == "IphoneBridgeError"
+        assert state in payload["error"]
+        assert "simbox native devices" in payload["hint"]
+
+
+def test_x86sim_device_path_validation_and_sim_env_udid_resolution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Validate x86sim v0.12.6 folder-ID path checks, sim.env UDID parsing, and symlink guards."""
+    from simbox.native import (
+        read_x86sim_device_udid_from_path,
+        resolve_x86sim_device_uuid,
+        validate_x86sim_device_path,
+    )
+
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+
+    alpha = tmp_path / "device-a64-alpha"
+    alpha.mkdir()
+    (alpha / "data").mkdir()
+    (alpha / "sim.env").write_text(
+        f"# x86sim env\nexport SIMULATOR_UDID='{udid_a.upper()}'\n",
+        encoding="utf-8",
+    )
+    assert validate_x86sim_device_path(str(alpha), expected_id="device-a64-alpha") == alpha
+    assert validate_x86sim_device_path(str(alpha), expected_id="device-a64-other") is None
+    assert read_x86sim_device_udid_from_path(str(alpha), expected_id="device-a64-alpha") == udid_a
+
+    dev = X86SimDevice(
+        id="device-a64-alpha",
+        name="phone",
+        model="iPhone 18 Pro",
+        os_version="27.2",
+        installed=True,
+        state="off",
+        home=False,
+        responsive=None,
+        hung=False,
+        memory_mb=0.0,
+        gpu_memory_mb=0.0,
+        cpu_pct=0.0,
+        processes=0,
+        uptime_ms=0,
+        path=str(alpha),
+    )
+    assert resolve_x86sim_device_uuid(dev) == udid_a
+
+    # Symlink device directory and symlink sim.env fail closed.
+    link_dir = tmp_path / "device-a64-link"
+    link_dir.symlink_to(alpha)
+    assert validate_x86sim_device_path(str(link_dir), expected_id="device-a64-link") is None
+    assert read_x86sim_device_udid_from_path(str(link_dir), expected_id="device-a64-link") is None
+
+    sym_dev = tmp_path / "device-a64-symenv"
+    sym_dev.mkdir()
+    (sym_dev / "data").mkdir()
+    (sym_dev / "sim.env").symlink_to(alpha / "sim.env")
+    assert validate_x86sim_device_path(str(sym_dev), expected_id="device-a64-symenv") is None
+    assert read_x86sim_device_udid_from_path(str(sym_dev), expected_id="device-a64-symenv") is None
+
+    # Conflicting SIMULATOR_UDID lines fail closed.
+    bad_env = tmp_path / "device-a64-conflict"
+    bad_env.mkdir()
+    (bad_env / "data").mkdir()
+    (bad_env / "sim.env").write_text(
+        f"SIMULATOR_UDID={udid_a}\nSIMULATOR_UDID={udid_b}\n",
+        encoding="utf-8",
+    )
+    assert (
+        read_x86sim_device_udid_from_path(str(bad_env), expected_id="device-a64-conflict") is None
+    )
+
+    # Direct NativeSimulatorClient.start_device(..., expected_uuid=...) binds start+wait to path
+    # and rejects an explicit invalid/mismatched device_path before dispatching start.
+    exe = tmp_path / "x86sim"
+    exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    exe.chmod(0o700)
+    client = NativeSimulatorClient(binary_path=exe)
+    called: list[list[str]] = []
+    monkeypatch.setattr(
+        client,
+        "_run",
+        lambda args, **_kw: (
+            called.append(list(args)) or subprocess.CompletedProcess(args, 0, "", "")
+        ),
+    )
+    monkeypatch.setattr(
+        client,
+        "list_devices",
+        lambda **_kw: [
+            X86SimDevice(
+                id="device-a64-alpha",
+                name="phone",
+                model="iPhone 18 Pro",
+                os_version="27.2",
+                installed=True,
+                state="running",
+                home=True,
+                responsive=True,
+                hung=False,
+                memory_mb=100.0,
+                gpu_memory_mb=10.0,
+                cpu_pct=1.0,
+                processes=10,
+                uptime_ms=1000,
+                path=str(alpha),
+            )
+        ],
+    )
+    with pytest.raises(IphoneBridgeError, match="Invalid or unreadable x86sim device path"):
+        client.start_device("phone", device_path=link_dir)
+    with pytest.raises(IphoneBridgeError, match=udid_b):
+        client.start_device("phone", expected_uuid=udid_b, device_path=alpha)
+    assert called == []
+
+    boot = client.start_device("phone", expected_uuid=udid_a)
+    assert boot.reached_home is True
+    assert boot.device_uuid == udid_a
+    assert boot.device_path == str(alpha)
+    assert called[0] == ["start", str(alpha)]
+    assert called[1][:4] == ["--phone", str(alpha), "wait", "home"]
+
+
+@pytest.mark.parametrize(
+    "mode", ["bound", "name", "no_path", "empty", "no_env", "other", "flip", "stable"]
+)
+def test_round68_native_sim_env_nonblock_bound_gpu_and_accepted_uuid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """CR R68 #11/#12/#13 & body findings: inspect_x86sim_device_udid_from_path uses O_NONBLOCK
+    and distinguishes absent vs conflicting/malformed sim.env; UUID-bound start_device verifies
+    target before GPU/start, binds GPU commands to the validated path, and returns the accepted
+    readiness UUID without re-reading sim.env."""
+    from dataclasses import replace
+    from typing import Any
+
+    import simbox.native.client as native_client_mod
+    from simbox.native import (
+        inspect_x86sim_device_udid_from_path,
+        resolve_x86sim_device_uuid,
+    )
+
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+    exe = tmp_path / "x86sim"
+    exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    exe.chmod(0o700)
+
+    folder = tmp_path / "device-a64-alpha"
+    folder.mkdir()
+    (folder / "data").mkdir()
+    if mode == "no_env":
+        pass
+    elif mode == "other":
+        (folder / "sim.env").write_text(f"SIMULATOR_UDID={udid_b}\n", encoding="utf-8")
+    else:
+        (folder / "sim.env").write_text(f"SIMULATOR_UDID={udid_a}\n", encoding="utf-8")
+
+    # Verify O_NONBLOCK open flag & conflicting sim.env rejection on models helper.
+    if mode == "bound":
+        open_flags: list[int] = []
+        orig_open = os.open
+
+        def _capture_open(target: Any, flag: int, *args: Any, **kwargs: Any) -> int:
+            if target == "sim.env":
+                open_flags.append(flag)
+            return orig_open(target, flag, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", _capture_open)
+        assert inspect_x86sim_device_udid_from_path(folder) == ("ok", udid_a)
+        assert open_flags and all(fl & os.O_NONBLOCK for fl in open_flags)
+        monkeypatch.setattr(os, "open", orig_open)
+
+        conflict_dir = tmp_path / "device-a64-conflict"
+        conflict_dir.mkdir()
+        (conflict_dir / "data").mkdir()
+        (conflict_dir / "sim.env").write_text(
+            f"SIMULATOR_UDID={udid_a}\nSIMULATOR_UDID={udid_b}\n", encoding="utf-8"
+        )
+        assert inspect_x86sim_device_udid_from_path(conflict_dir) == ("invalid", None)
+        assert resolve_x86sim_device_uuid({"id": udid_a, "path": str(conflict_dir)}) is None
+
+    dev = X86SimDevice(
+        id=folder.name,
+        name="phone",
+        model="iPhone 18 Pro",
+        os_version="27.2",
+        installed=True,
+        state="running",
+        home=True,
+        responsive=True,
+        hung=False,
+        memory_mb=100.0,
+        gpu_memory_mb=10.0,
+        cpu_pct=1.0,
+        processes=10,
+        uptime_ms=1000,
+        path=str(folder),
+    )
+    client = NativeSimulatorClient(binary_path=exe, paths=SimboxPaths(home=tmp_path / "home"))
+    calls: list[list[str]] = []
+
+    def _fake_run_bounded(argv: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        args = list(argv[1:])
+        calls.append(args)
+        out = (
+            json.dumps(
+                {
+                    "schema": 1,
+                    "phone": "list",
+                    "gpu": "cpu",
+                    "gpu_label": "CPU",
+                    "renders_on": "AMD",
+                    "running": True,
+                    "changed": False,
+                    "needs_restart": False,
+                    "gpus": [{"index": 0, "type": "cpu", "name": "llvmpipe", "auto": False}],
+                }
+            )
+            if "gpu" in args and "set" not in args
+            else ""
+        )
+        return subprocess.CompletedProcess(argv, 0, out, "")
+
+    monkeypatch.setattr("simbox.native.models.run_bounded", _fake_run_bounded)
+    monkeypatch.setattr(
+        client,
+        "list_devices",
+        lambda **_kw: (
+            [] if mode == "empty" else [replace(dev, path="")] if mode == "no_path" else [dev]
+        ),
+    )
+    reads: list[tuple[str, str | None]] = []
+    orig_inspect = native_client_mod.inspect_x86sim_device_identity
+
+    def _inspect_flip(x: Any) -> tuple[str, str | None]:
+        res = orig_inspect(x)
+        reads.append(res)
+        if mode == "flip" and len(reads) == 1:
+            (folder / "sim.env").write_text(f"SIMULATOR_UDID={udid_b}\n", encoding="utf-8")
+        return res
+
+    monkeypatch.setattr(native_client_mod, "inspect_x86sim_device_identity", _inspect_flip)
+    boot_result: NativeBootResult | None = None
+    try:
+        boot_result = client.start_device(
+            "phone",
+            device_path=None if mode in {"name", "no_path", "empty"} else folder,
+            expected_uuid=None if mode == "name" else udid_a,
+            wait_home=mode in {"flip", "stable"},
+            gpu="cpu",
+        )
+    except IphoneBridgeError:
+        boot_result = None
+
+    if mode in {"no_path", "empty", "no_env", "other"}:
+        assert calls == [] and boot_result is None
+    elif mode in {"stable", "flip"}:
+        assert boot_result is not None
+        assert boot_result.reached_home is True
+        assert boot_result.device_uuid == udid_a
+    else:
+        assert boot_result is not None
+        expected_sel = "phone" if mode == "name" else str(folder)
+        assert calls == [
+            ["--phone", expected_sel, "gpu", "set", "cpu"],
+            ["--phone", expected_sel, "gpu", "--json"],
+            ["start", expected_sel],
+        ]
+
+
+def test_round69_enotdir_path_is_invalid_and_single_sim_env_read_during_readiness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR R69 PRRT_kwDOWLcHvc7EE_FP & PRRT_kwDOWLcHvc7EE_FJ:
+    - ENOTDIR when traversing through a regular file returns ('invalid', None) rather than
+      'absent', preventing explicit-UUID fallback from accepting broken path evidence.
+    - Readiness polling reads sim.env once per observation so a concurrent rewrite cannot split
+      validation and UUID resolution."""
+    from dataclasses import replace
+
+    from simbox.native import models as native_models_mod
+    from simbox.native.models import (
+        inspect_x86sim_device_identity,
+        inspect_x86sim_device_udid_from_path,
+        resolve_x86sim_device_uuid,
+    )
+
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+
+    # 1. ENOTDIR through a regular file is invalid, never absent.
+    blocker = tmp_path / "regular-file"
+    blocker.write_text("not-a-dir", encoding="utf-8")
+    enotdir_path = blocker / "device-a64-alpha"
+    assert inspect_x86sim_device_udid_from_path(enotdir_path) == ("invalid", None)
+    assert resolve_x86sim_device_uuid({"id": udid_a, "path": str(enotdir_path)}) is None
+    assert inspect_x86sim_device_identity({"id": udid_a, "path": str(enotdir_path)}) == (
+        "invalid",
+        None,
+    )
+
+    # 2. Single sim.env read during readiness polling returns A and never re-reads after rewrite.
+    folder = tmp_path / "device-a64-single"
+    folder.mkdir()
+    (folder / "data").mkdir()
+    (folder / "sim.env").write_text(f"SIMULATOR_UDID={udid_a}\n", encoding="utf-8")
+    exe = tmp_path / "x86sim"
+    exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    exe.chmod(0o755)
+
+    dev = X86SimDevice(
+        id=folder.name,
+        name="phone",
+        model="iPhone 18 Pro",
+        os_version="27.2",
+        installed=True,
+        state="Running",
+        home=True,
+        responsive=True,
+        hung=False,
+        memory_mb=100.0,
+        gpu_memory_mb=10.0,
+        cpu_pct=1.0,
+        processes=5,
+        uptime_ms=1000,
+        path=str(folder),
+    )
+    client = NativeSimulatorClient(binary_path=exe, paths=SimboxPaths(home=tmp_path / "home"))
+    monkeypatch.setattr(
+        "simbox.native.models.run_bounded",
+        lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "ok\n", ""),
+    )
+    poll_count = [0]
+
+    def _list(**_kw: object) -> list[X86SimDevice]:
+        poll_count[0] += 1
+        if poll_count[0] == 1:
+            return [replace(dev, state="Running", home=True)]
+        return [replace(dev, state="Running", home=True)]
+
+    monkeypatch.setattr(client, "list_devices", _list)
+    env_reads = [0]
+    orig_path_reader = native_models_mod.inspect_x86sim_device_udid_from_path
+
+    def _counting_path_reader(
+        raw_path: object, *, expected_id: str | None = None
+    ) -> tuple[str, str | None]:
+        env_reads[0] += 1
+        result = orig_path_reader(raw_path, expected_id=expected_id)
+        if env_reads[0] == 1:
+            (folder / "sim.env").write_text(f"SIMULATOR_UDID={udid_b}\n", encoding="utf-8")
+        return result
+
+    monkeypatch.setattr(
+        native_models_mod, "inspect_x86sim_device_udid_from_path", _counting_path_reader
+    )
+    res = client.start_device("phone", device_path=folder, wait_home=True, home_timeout=0.05)
+    assert res.reached_home is True
+    assert res.device_uuid == udid_a
+    assert env_reads[0] == 1
+
+
+@pytest.mark.parametrize("sibling_same_uuid", [True, False])
+def test_round70_sibling_explicit_uuid_claim_blocks_readiness_with_invalid_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sibling_same_uuid: bool
+) -> None:
+    """CR R70 PRRT_kwDOWLcHvc7EGyJ2: explicit sibling UUID claims count toward ambiguity even
+    when the sibling's device path / sim.env is malformed, while unrelated invalid siblings do
+    not block a uniquely resolved target."""
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+
+    folder_a = tmp_path / "device-a64-a"
+    folder_a.mkdir()
+    (folder_a / "data").mkdir()
+    (folder_a / "sim.env").write_text(f"SIMULATOR_UDID={udid_a}\n", encoding="utf-8")
+
+    folder_bad = tmp_path / "device-a64-bad"
+    folder_bad.mkdir()
+    (folder_bad / "data").mkdir()
+    (folder_bad / "sim.env").write_text("SIMULATOR_UDID=not-a-uuid\n", encoding="utf-8")
+
+    exe = tmp_path / "x86sim"
+    exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    exe.chmod(0o755)
+
+    dev_a = X86SimDevice(
+        id=udid_a,
+        name="phone",
+        model="iPhone 18 Pro",
+        os_version="27.2",
+        installed=True,
+        state="Running",
+        home=True,
+        responsive=True,
+        hung=False,
+        memory_mb=100.0,
+        gpu_memory_mb=10.0,
+        cpu_pct=1.0,
+        processes=5,
+        uptime_ms=1000,
+        path=str(folder_a),
+    )
+    sibling = X86SimDevice(
+        id=udid_a if sibling_same_uuid else udid_b,
+        name="other",
+        model="iPhone 18 Pro",
+        os_version="27.2",
+        installed=True,
+        state="Stopped",
+        home=False,
+        responsive=None,
+        hung=False,
+        memory_mb=0.0,
+        gpu_memory_mb=0.0,
+        cpu_pct=0.0,
+        processes=0,
+        uptime_ms=0,
+        path=str(folder_bad),
+    )
+    client = NativeSimulatorClient(binary_path=exe, paths=SimboxPaths(home=tmp_path / "home"))
+    monkeypatch.setattr(
+        "simbox.native.models.run_bounded",
+        lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "ok\n", ""),
+    )
+    monkeypatch.setattr(client, "list_devices", lambda **_kw: [dev_a, sibling])
+
+    res = client.start_device(
+        "phone",
+        device_path=folder_a,
+        expected_uuid=udid_a,
+        wait_home=True,
+        home_timeout=0.02,
+    )
+    if sibling_same_uuid:
+        assert res.reached_home is False
+        assert res.device_uuid is None
+    else:
+        assert res.reached_home is True
+        assert res.device_uuid == udid_a
+
+
+@pytest.mark.parametrize("sibling_env_claims_a", [True, False])
+def test_round71_conflicting_sibling_folder_sim_env_blocks_uuid_readiness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sibling_env_claims_a: bool
+) -> None:
+    """CR R71 PRRT_kwDOWLcHvc7EHzpr: a sibling whose explicit id disagrees with its sim.env
+    still counts as an ambiguous claim to expected_uuid A when sim.env declares A."""
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+
+    folder_a = tmp_path / "device-a64-a"
+    folder_a.mkdir()
+    (folder_a / "data").mkdir()
+    (folder_a / "sim.env").write_text(f"SIMULATOR_UDID={udid_a}\n", encoding="utf-8")
+
+    folder_sib = tmp_path / "device-a64-sib"
+    folder_sib.mkdir()
+    (folder_sib / "data").mkdir()
+    sib_env_uuid = udid_a if sibling_env_claims_a else udid_b
+    (folder_sib / "sim.env").write_text(f"SIMULATOR_UDID={sib_env_uuid}\n", encoding="utf-8")
+
+    exe = tmp_path / "x86sim"
+    exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    exe.chmod(0o755)
+
+    dev_a = X86SimDevice(
+        id=udid_a,
+        name="phone",
+        model="iPhone 18 Pro",
+        os_version="27.2",
+        installed=True,
+        state="Running",
+        home=True,
+        responsive=True,
+        hung=False,
+        memory_mb=100.0,
+        gpu_memory_mb=10.0,
+        cpu_pct=1.0,
+        processes=5,
+        uptime_ms=1000,
+        path=str(folder_a),
+    )
+    sibling = X86SimDevice(
+        id=udid_b,
+        name="other",
+        model="iPhone 18 Pro",
+        os_version="27.2",
+        installed=True,
+        state="Stopped",
+        home=False,
+        responsive=None,
+        hung=False,
+        memory_mb=0.0,
+        gpu_memory_mb=0.0,
+        cpu_pct=0.0,
+        processes=0,
+        uptime_ms=0,
+        path=str(folder_sib),
+    )
+    client = NativeSimulatorClient(binary_path=exe, paths=SimboxPaths(home=tmp_path / "home"))
+    monkeypatch.setattr(
+        "simbox.native.models.run_bounded",
+        lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "ok\n", ""),
+    )
+    monkeypatch.setattr(client, "list_devices", lambda **_kw: [dev_a, sibling])
+    res = client.start_device(
+        "phone",
+        device_path=folder_a,
+        expected_uuid=udid_a,
+        wait_home=True,
+        home_timeout=0.02,
+    )
+    assert res.reached_home is (not sibling_env_claims_a)
+    assert res.device_uuid == (None if sibling_env_claims_a else udid_a)
+
+
+@pytest.mark.parametrize("sibling_mode", ["conflicting_with_a", "unrelated_only"])
+def test_round72_sibling_sim_env_conflicting_declarations_block_target_readiness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sibling_mode: str
+) -> None:
+    """CR R72 PRRT_kwDOWLcHvc7EIoGl: a sibling reporting id=B whose sim.env declares BOTH A and B
+    still blocks readiness for A while strict positive identity resolution still rejects the
+    conflicting sim.env; unrelated UUID declarations do not block A."""
+    import subprocess
+
+    from simbox.native.models import resolve_x86sim_device_uuid
+
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+    udid_c = "33333333-aaaa-4bbb-8ccc-333333333333"
+    udid_d = "44444444-aaaa-4bbb-8ccc-444444444444"
+    exe = tmp_path / "x86sim"
+    exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    exe.chmod(0o755)
+    folder_a = tmp_path / "device-a64-phone"
+    folder_a.mkdir()
+    (folder_a / "data").mkdir()
+    (folder_a / "sim.env").write_text(f"SIMULATOR_UDID={udid_a}\n", encoding="utf-8")
+    folder_sib = tmp_path / "device-a64-other"
+    folder_sib.mkdir()
+    (folder_sib / "data").mkdir()
+    if sibling_mode == "conflicting_with_a":
+        (folder_sib / "sim.env").write_text(
+            f"SIMULATOR_UDID={udid_a}\nSIMULATOR_UDID={udid_b}\n", encoding="utf-8"
+        )
+    else:
+        (folder_sib / "sim.env").write_text(
+            f"SIMULATOR_UDID={udid_c}\nSIMULATOR_UDID={udid_d}\n", encoding="utf-8"
+        )
+    dev_a = X86SimDevice(
+        name="phone",
+        id=folder_a.name,
+        model="iPhone 18 Pro",
+        os_version="iOS 27.2",
+        state="Running",
+        installed=True,
+        home=True,
+        responsive=True,
+        hung=False,
+        memory_mb=512.0,
+        gpu_memory_mb=64.0,
+        cpu_pct=0.0,
+        processes=1,
+        uptime_ms=10,
+        path=str(folder_a),
+    )
+    sibling = X86SimDevice(
+        name="other",
+        id=udid_b,
+        model="iPhone 18 Pro",
+        os_version="iOS 27.2",
+        state="Stopped",
+        installed=True,
+        home=False,
+        responsive=None,
+        hung=False,
+        memory_mb=0.0,
+        gpu_memory_mb=0.0,
+        cpu_pct=0.0,
+        processes=0,
+        uptime_ms=0,
+        path=str(folder_sib),
+    )
+    # Positive identity resolution stays strict and rejects conflicting sim.env.
+    assert resolve_x86sim_device_uuid(sibling) is None
+
+    client = NativeSimulatorClient(binary_path=exe, paths=SimboxPaths(home=tmp_path / "home"))
+    monkeypatch.setattr(
+        client,
+        "_run",
+        lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "ok\n", ""),
+    )
+    monkeypatch.setattr(client, "list_devices", lambda **_kw: [dev_a, sibling])
+    res = client.start_device(
+        "phone",
+        device_path=folder_a,
+        expected_uuid=udid_a,
+        wait_home=True,
+        home_timeout=0.02,
+    )
+    if sibling_mode == "conflicting_with_a":
+        assert res.reached_home is False
+        assert res.device_uuid is None
+    else:
+        assert res.reached_home is True
+        assert res.device_uuid == udid_a
+
+
+def test_round73_start_device_path_only_checks_discovered_uuid_and_single_claim_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR R73 PRRT_kwDOWLcHvc7EJVmt + Nitpick #1: path-only start_device checks sibling claims
+    for any discovered UUID, still allows a first boot with no observed UUID, and reads each
+    sibling's sim.env at most once per poll."""
+    import simbox.native.models as native_models
+
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    udid_b = "22222222-aaaa-4bbb-8ccc-222222222222"
+    udid_c = "33333333-aaaa-4bbb-8ccc-333333333333"
+    udid_d = "44444444-aaaa-4bbb-8ccc-444444444444"
+
+    exe = tmp_path / "x86sim"
+    exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    exe.chmod(0o755)
+
+    folder_a = tmp_path / "device-a64-phone"
+    (folder_a / "data").mkdir(parents=True)
+    (folder_a / "sim.env").write_text(f"SIMULATOR_UDID={udid_a}\n", encoding="utf-8")
+
+    folder_conflict = tmp_path / "device-a64-conflict"
+    (folder_conflict / "data").mkdir(parents=True)
+    (folder_conflict / "sim.env").write_text(
+        f"SIMULATOR_UDID={udid_a}\nSIMULATOR_UDID={udid_b}\n", encoding="utf-8"
+    )
+
+    folder_unrelated = tmp_path / "device-a64-unrelated"
+    (folder_unrelated / "data").mkdir(parents=True)
+    (folder_unrelated / "sim.env").write_text(
+        f"SIMULATOR_UDID={udid_c}\nSIMULATOR_UDID={udid_d}\n", encoding="utf-8"
+    )
+
+    folder_first = tmp_path / "device-a64-first"
+    (folder_first / "data").mkdir(parents=True)
+
+    dev_a = X86SimDevice(
+        name="phone",
+        id="device-a64-phone",
+        model="iPhone 18 Pro",
+        os_version="iOS 27.2",
+        state="Running",
+        installed=True,
+        home=True,
+        responsive=True,
+        hung=False,
+        memory_mb=128.0,
+        gpu_memory_mb=0.0,
+        cpu_pct=0.0,
+        processes=1,
+        uptime_ms=10,
+        path=str(folder_a),
+    )
+    sib_conflict = X86SimDevice(
+        name="other",
+        id=udid_b,
+        model="iPhone 18 Pro",
+        os_version="iOS 27.2",
+        state="Stopped",
+        installed=True,
+        home=False,
+        responsive=None,
+        hung=False,
+        memory_mb=0.0,
+        gpu_memory_mb=0.0,
+        cpu_pct=0.0,
+        processes=0,
+        uptime_ms=0,
+        path=str(folder_conflict),
+    )
+    sib_unrelated = X86SimDevice(
+        name="other2",
+        id="device-a64-other2",
+        model="iPhone 18 Pro",
+        os_version="iOS 27.2",
+        state="Stopped",
+        installed=True,
+        home=False,
+        responsive=None,
+        hung=False,
+        memory_mb=0.0,
+        gpu_memory_mb=0.0,
+        cpu_pct=0.0,
+        processes=0,
+        uptime_ms=0,
+        path=str(folder_unrelated),
+    )
+    dev_first = X86SimDevice(
+        name="phone",
+        id="device-a64-first",
+        model="iPhone 18 Pro",
+        os_version="iOS 27.2",
+        state="Running",
+        installed=True,
+        home=True,
+        responsive=True,
+        hung=False,
+        memory_mb=128.0,
+        gpu_memory_mb=0.0,
+        cpu_pct=0.0,
+        processes=1,
+        uptime_ms=10,
+        path=str(folder_first),
+    )
+
+    client = NativeSimulatorClient(binary_path=exe, paths=SimboxPaths(home=tmp_path / "home"))
+    monkeypatch.setattr(
+        client,
+        "_run",
+        lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "ok\n", ""),
+    )
+
+    # 1. Path-only boot rejects discovered UUID A when sibling also claims A.
+    monkeypatch.setattr(client, "list_devices", lambda **_kw: [dev_a, sib_conflict])
+    res_conflict = client.start_device(
+        "phone", device_path=folder_a, expected_uuid=None, wait_home=True, home_timeout=0.02
+    )
+    assert res_conflict.reached_home is False
+    assert res_conflict.device_uuid is None
+
+    # 2. Path-only boot succeeds with unrelated sibling and reads sibling sim.env once.
+    read_calls: list[object] = []
+    real_collect = native_models.collect_x86sim_device_path_uuid_claims
+
+    def _spy_collect(raw_path: object, **kw: object) -> frozenset[str]:
+        read_calls.append(raw_path)
+        return real_collect(raw_path, **kw)
+
+    monkeypatch.setattr(native_models, "collect_x86sim_device_path_uuid_claims", _spy_collect)
+    monkeypatch.setattr(client, "list_devices", lambda **_kw: [dev_a, sib_unrelated])
+    res_ok = client.start_device(
+        "phone", device_path=folder_a, expected_uuid=None, wait_home=True, home_timeout=0.02
+    )
+    assert res_ok.reached_home is True
+    assert res_ok.device_uuid == udid_a
+    assert read_calls == [str(folder_unrelated)]
+
+    # 3. Path-only first boot with no sim.env yet succeeds on valid path evidence.
+    monkeypatch.setattr(client, "list_devices", lambda **_kw: [dev_first, sib_unrelated])
+    res_first = client.start_device(
+        "phone", device_path=folder_first, expected_uuid=None, wait_home=True, home_timeout=0.02
+    )
+    assert res_first.reached_home is True
+    assert res_first.device_uuid is None
+    assert res_first.device_path == str(folder_first)
+
+
+def test_round74_sibling_claim_kept_when_other_folder_marker_invalid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """CR R74 PRRT_kwDOWLcHvc7EJ39X: competing-claim checks still read regular bounded sim.env
+    files when another folder marker (e.g. 'data' as a regular file) is invalid, while strict
+    identity and path validation continue rejecting the malformed folder."""
+    from simbox.native import (
+        collect_x86sim_device_path_uuid_claims,
+        resolve_x86sim_device_uuid,
+        validate_x86sim_device_path,
+        x86sim_device_claims_uuid,
+    )
+
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    udid_c = "33333333-aaaa-4bbb-8ccc-333333333333"
+
+    exe = tmp_path / "x86sim"
+    exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    exe.chmod(0o755)
+
+    folder_a = tmp_path / "device-a64-phone"
+    (folder_a / "data").mkdir(parents=True)
+    (folder_a / "sim.env").write_text(f"SIMULATOR_UDID={udid_a}\n", encoding="utf-8")
+
+    # Sibling with invalid 'data' marker (regular file instead of dir) + readable sim.env.
+    folder_sib_a = tmp_path / "device-a64-badmarker-a"
+    folder_sib_a.mkdir()
+    (folder_sib_a / "data").write_text("not-a-directory\n", encoding="utf-8")
+    (folder_sib_a / "sim.env").write_text(f"SIMULATOR_UDID={udid_a}\n", encoding="utf-8")
+
+    folder_sib_c = tmp_path / "device-a64-badmarker-c"
+    folder_sib_c.mkdir()
+    (folder_sib_c / "data").write_text("not-a-directory\n", encoding="utf-8")
+    (folder_sib_c / "sim.env").write_text(f"SIMULATOR_UDID={udid_c}\n", encoding="utf-8")
+
+    dev_a = X86SimDevice(
+        name="phone",
+        id="device-a64-phone",
+        model="iPhone 18 Pro",
+        os_version="iOS 27.2",
+        state="Running",
+        installed=True,
+        home=True,
+        responsive=True,
+        hung=False,
+        memory_mb=128.0,
+        gpu_memory_mb=0.0,
+        cpu_pct=0.0,
+        processes=1,
+        uptime_ms=10,
+        path=str(folder_a),
+    )
+    sib_a = X86SimDevice(
+        name="other",
+        id="device-a64-badmarker-a",
+        model="iPhone 18 Pro",
+        os_version="iOS 27.2",
+        state="Stopped",
+        installed=True,
+        home=False,
+        responsive=None,
+        hung=False,
+        memory_mb=0.0,
+        gpu_memory_mb=0.0,
+        cpu_pct=0.0,
+        processes=0,
+        uptime_ms=0,
+        path=str(folder_sib_a),
+    )
+    sib_c = X86SimDevice(
+        name="other2",
+        id="device-a64-badmarker-c",
+        model="iPhone 18 Pro",
+        os_version="iOS 27.2",
+        state="Stopped",
+        installed=True,
+        home=False,
+        responsive=None,
+        hung=False,
+        memory_mb=0.0,
+        gpu_memory_mb=0.0,
+        cpu_pct=0.0,
+        processes=0,
+        uptime_ms=0,
+        path=str(folder_sib_c),
+    )
+
+    # Strict validation rejects the malformed folder, but competing-claim check still sees A.
+    assert validate_x86sim_device_path(folder_sib_a) is None
+    assert resolve_x86sim_device_uuid(sib_a) is None
+    assert collect_x86sim_device_path_uuid_claims(folder_sib_a) == frozenset({udid_a})
+    assert x86sim_device_claims_uuid(sib_a, udid_a) is True
+    assert x86sim_device_claims_uuid(sib_c, udid_a) is False
+
+    client = NativeSimulatorClient(binary_path=exe, paths=SimboxPaths(home=tmp_path / "home"))
+    monkeypatch.setattr(
+        client, "_run", lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, "ok\n", "")
+    )
+    monkeypatch.setattr(client, "list_devices", lambda **_kw: [dev_a, sib_a])
+    res_block = client.start_device(
+        "phone", device_path=folder_a, expected_uuid=udid_a, wait_home=True, home_timeout=0.02
+    )
+    assert res_block.reached_home is False
+    assert res_block.device_uuid is None
+
+    monkeypatch.setattr(client, "list_devices", lambda **_kw: [dev_a, sib_c])
+    res_allow = client.start_device(
+        "phone", device_path=folder_a, expected_uuid=udid_a, wait_home=True, home_timeout=0.02
+    )
+    assert res_allow.reached_home is True
+    assert res_allow.device_uuid == udid_a
+
+
+def test_device_path_through_regular_file_invalidates_uuid(tmp_path: Path) -> None:
+    from simbox.native.models import inspect_x86sim_device_identity, x86sim_device_claims_uuid
+
+    uid = "11111111-aaaa-4bbb-8ccc-111111111111"
+    path = tmp_path / "file"
+    path.touch()
+    device = {"id": uid, "path": str(path / "device")}
+    assert inspect_x86sim_device_identity(device) == ("invalid", None)
+    assert x86sim_device_claims_uuid(device, uid)
+
+
+def test_start_device_start_timeout_tracks_boot_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression for issue #67: x86sim start must get the boot timeout budget.
+
+    The start subprocess used to be hard-coded to 60 s while --timeout only
+    applied to the later wait-home step, so a first boot taking longer than a
+    minute failed with: x86sim command timed out after 60.0s: start <name>.
+    """
+    fake_exe = tmp_path / "x86sim"
+    fake_exe.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_exe.chmod(0o755)
+    client = NativeSimulatorClient(binary_path=fake_exe)
+    start_timeouts: list[float] = []
+
+    def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if "start" in cmd:
+            timeout = kwargs.get("timeout")
+            assert isinstance(timeout, float)
+            start_timeouts.append(timeout)
+        return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
+
+    monkeypatch.setattr("simbox.native.models.run_bounded", fake_run)
+    client.start_device("iphone18", wait_home=False)
+    client.start_device("iphone18", wait_home=False, home_timeout=180.0)
+    client.start_device("iphone18", wait_home=False, wait_slot_seconds=30, home_timeout=420.0)
+    client.start_device("iphone18", wait_home=False, wait_slot_seconds=30, home_timeout=5.0)
+    client.start_device("iphone18", wait_home=False, wait_slot_seconds=30, home_timeout=86_400.0)
+    assert start_timeouts == [360.0, 180.0, 450.0, 90.0, 86_400.0]
+
+
+def test_native_boot_allows_late_frame_and_reports_missing_frame(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Replay #67 through the CLI, including x86sim's exit-1 stdout diagnostic."""
+    from simbox.cli import main
+    from simbox.x86sim import DEFAULT_X86SIM_BOOT_TIMEOUT
+
+    exe = tmp_path / "x86sim"
+    exe.write_text(
+        """#!/bin/sh
+echo "$*" >> "$HOME/calls"
+case "$*" in
+    "start iphone18max") echo "booting (pid 123)" ;;
+    "--phone iphone18max wait home "*)
+        if [ "$5" -lt 301 ]; then echo "no frame"; exit 1; fi ;;
+    "device list --json")
+        echo '{"schema":1,"phones":[{"name":"iphone18max","id":"device-a64-iphone18max",
+            "state":"running","home":true,"hung":false}]}' ;;
+    *) exit 2 ;;
+esac
+""",
+        encoding="utf-8",
+    )
+    exe.chmod(0o700)
+    monkeypatch.setenv("SIMBOX_X86SIM_BIN", str(exe))
+    args = ["native", "boot", "iphone18max", "--json"]
+    calls = Path.home() / "calls"
+    assert main([*args, "--timeout", "180"]) == 1
+    failure = json.loads(capsys.readouterr().out)
+    assert failure["ok"] is False
+    assert failure["type"] == "SubprocessError"
+    assert "wait home 180 failed with exit code 1: no frame" in failure["error"]
+    assert "simbox native devices --json" in failure["hint"]
+    assert calls.read_text().splitlines() == [
+        "start iphone18max",
+        "--phone iphone18max wait home 180",
+    ]
+
+    calls.unlink()
+    assert main(args) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["reached_home"] is True
+    assert calls.read_text().splitlines() == [
+        "start iphone18max",
+        f"--phone iphone18max wait home {DEFAULT_X86SIM_BOOT_TIMEOUT:g}",
+        "device list --json",
+    ]

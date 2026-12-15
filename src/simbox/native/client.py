@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import inspect
 import json
 import logging
 import math
@@ -80,7 +81,11 @@ from simbox.native.models import (
     build_x86sim_env,
     classify_gpu_vendor,
     coerce_finite_float,
+    extract_x86sim_uuid,
+    inspect_x86sim_device_identity,
+    inspect_x86sim_device_udid_from_path,
     resolve_x86sim_binary,
+    resolve_x86sim_device_uuid,
     run_x86sim,
     run_x86sim_interactive,
     validate_build_id,
@@ -97,6 +102,8 @@ from simbox.native.models import (
     validate_target_selector,
     validate_timeout,
     validate_url,
+    validate_x86sim_device_path,
+    x86sim_device_claims_uuid,
 )
 from simbox.native.parsers import (
     parse_x86sim_devices_json,
@@ -132,6 +139,11 @@ _strict_json_loads = strict_json_loads
 _coerce_finite_float = coerce_finite_float
 _build_x86sim_env = build_x86sim_env
 _open_dir_fd_no_follow = open_dir_fd_no_follow
+_POST_WAIT_HOME_SETTLE_CAP_SECONDS = 60.0
+_POST_WAIT_HOME_READY_STATES = frozenset({"running", "booted"})
+_POST_WAIT_HOME_SETTLING_STATES = frozenset(
+    {"starting", "booting", "booting...", "running", "booted"}
+)
 _MAX_TIMEOUT_SECONDS = MAX_TIMEOUT_SECONDS
 _VALID_RUNTIME_PLATFORMS = VALID_RUNTIME_PLATFORMS
 _RUNTIME_PLATFORM_CLI_MAP = RUNTIME_PLATFORM_CLI_MAP
@@ -223,17 +235,16 @@ class NativeSimulatorClient:
             env_overrides=self._env_overrides,
         )
 
-    def set_gpu(
+    def _set_gpu_for_selector(
         self,
-        device: str,
+        selector: str,
         gpu_selector: str,
         *,
         timeout: float = DEFAULT_X86SIM_TIMEOUT,
     ) -> X86SimGpuReport:
-        clean_dev = _validate_device_name(device)
         clean_gpu = _validate_gpu_selector(gpu_selector)
         set_proc = self._run(
-            ["--phone", clean_dev, "gpu", "set", clean_gpu],
+            ["--phone", selector, "gpu", "set", clean_gpu],
             timeout=timeout,
         )
         # Future x86sim builds may emit structured JSON directly; otherwise preserve
@@ -242,7 +253,7 @@ class NativeSimulatorClient:
         if stripped.startswith("{"):
             with contextlib.suppress(HostCheckError):
                 return parse_x86sim_gpu_json(stripped)
-        report = self.list_gpus(device=clean_dev, timeout=timeout)
+        report = self.list_gpus(device=selector, timeout=timeout)
         combined = f"{set_proc.stdout}\n{set_proc.stderr}".lower()
         needs_restart = report.needs_restart or ("restart" in combined)
         unchanged_cue = ("already" in combined) or ("unchanged" in combined)
@@ -250,6 +261,16 @@ class NativeSimulatorClient:
         if changed != report.changed or needs_restart != report.needs_restart:
             return replace(report, changed=changed, needs_restart=needs_restart)
         return report
+
+    def set_gpu(
+        self,
+        device: str,
+        gpu_selector: str,
+        *,
+        timeout: float = DEFAULT_X86SIM_TIMEOUT,
+    ) -> X86SimGpuReport:
+        clean_dev = _validate_device_name(device)
+        return self._set_gpu_for_selector(clean_dev, gpu_selector, timeout=timeout)
 
     def list_models(
         self,
@@ -613,33 +634,75 @@ class NativeSimulatorClient:
         wait_slot_seconds: int = 0,
         home_timeout: float = DEFAULT_X86SIM_BOOT_TIMEOUT,
         gpu: str | None = None,
+        expected_uuid: str | None = None,
+        device_path: Path | str | None = None,
     ) -> NativeBootResult:
         clean_name = _validate_device_name(name)
+        clean_expected_uuid: str | None = None
+        if expected_uuid is not None:
+            clean_expected_uuid = extract_x86sim_uuid(expected_uuid)
+            if clean_expected_uuid is None:
+                raise IphoneBridgeError(
+                    f"Invalid expected simulator UUID for {clean_name!r}: {expected_uuid!r}"
+                )
         clean_wait_slot = _validate_non_neg_int(
             wait_slot_seconds, label="wait_slot_seconds", max_value=3600
         )
         clean_home_timeout = _validate_timeout(home_timeout, label="home_timeout")
 
+        validated_path: Path | None = None
+        if device_path is not None:
+            validated_path = validate_x86sim_device_path(device_path)
+            if validated_path is None:
+                raise IphoneBridgeError(
+                    f"Invalid or unreadable x86sim device path for {clean_name!r}: {device_path!r}"
+                )
+            env_status, _env_udid = inspect_x86sim_device_udid_from_path(validated_path)
+            if env_status == "invalid":
+                raise IphoneBridgeError(
+                    f"Refusing to start x86sim device {clean_name!r}: invalid or conflicting "
+                    f"sim.env under {validated_path}."
+                )
+        elif clean_expected_uuid is not None:
+            pre_devices = self.list_devices()
+            pre_name_matches = [d for d in pre_devices if d.name == clean_name]
+            if len(pre_name_matches) == 1:
+                cand = pre_name_matches[0]
+                if resolve_x86sim_device_uuid(cand) == clean_expected_uuid:
+                    validated_path = validate_x86sim_device_path(cand.path, expected_id=cand.id)
+        if clean_expected_uuid is not None:
+            if validated_path is None:
+                raise IphoneBridgeError(
+                    f"Cannot verify x86sim device {clean_name!r} at a validated path "
+                    f"for UUID {clean_expected_uuid}."
+                )
+            env_status, env_udid = inspect_x86sim_device_udid_from_path(validated_path)
+            if env_status != "ok" or env_udid != clean_expected_uuid:
+                raise IphoneBridgeError(
+                    f"Cannot verify x86sim device {clean_name!r} at {validated_path} "
+                    f"for UUID {clean_expected_uuid}."
+                )
+
+        # Upstream x86sim v0.12.6 routes `--phone` and `start` through `instance::pick`,
+        # which accepts an absolute device directory path (preventing ordinary display-name
+        # swaps from targeting a different existing simulator folder). Paths alone do not
+        # guarantee UUID exclusivity across delete/recreate, so callers still verify UUIDs.
+        target_selector = str(validated_path) if validated_path is not None else clean_name
         if gpu is not None:
-            self.set_gpu(clean_name, gpu)
+            if validated_path is not None:
+                self._set_gpu_for_selector(target_selector, gpu)
+            else:
+                self.set_gpu(clean_name, gpu)
 
         t0 = time.monotonic()
-        start_args = ["start", clean_name]
+        start_args = ["start", target_selector]
         if clean_wait_slot > 0:
             start_args.extend(["--wait", str(clean_wait_slot)])
-        start_proc = self._run(start_args, timeout=max(60.0, float(clean_wait_slot) + 60.0))
+        start_timeout = min(_MAX_TIMEOUT_SECONDS, clean_wait_slot + max(60.0, clean_home_timeout))
+        start_proc = self._run(start_args, timeout=start_timeout)
 
-        reached_home = False
-        if wait_home:
-            wait_secs = max(1, math.ceil(clean_home_timeout))
-            self._run(
-                ["--phone", clean_name, "wait", "home", str(wait_secs)],
-                timeout=min(_MAX_TIMEOUT_SECONDS, clean_home_timeout + 30.0),
-            )
-            reached_home = True
-
-        elapsed = time.monotonic() - t0
         if not wait_home:
+            elapsed = time.monotonic() - t0
             return NativeBootResult(
                 device=clean_name,
                 elapsed_seconds=elapsed,
@@ -648,20 +711,126 @@ class NativeSimulatorClient:
                 memory_mb=None,
                 gpu_name=None,
                 output=start_proc.stdout.strip(),
+                device_path=str(validated_path) if validated_path is not None else None,
             )
-        dev_info: X86SimDevice | None = None
+        # x86sim may report success before the home screen is actually ready.
+        wait_started = time.monotonic()
+        wait_secs = max(1, math.ceil(clean_home_timeout))
         try:
-            dev_info = next((d for d in self.list_devices() if d.name == clean_name), None)
-        except SimboxError:
-            dev_info = None
+            self._run(
+                ["--phone", target_selector, "wait", "home", str(wait_secs)],
+                timeout=min(_MAX_TIMEOUT_SECONDS, clean_home_timeout + 30.0),
+            )
+        except SubprocessError as exc:
+            if exc.returncode == 1 and (exc.stderr.strip() or exc.stdout.strip()) == "no frame":
+                exc.hint = (
+                    "Check 'simbox native devices --json' before retrying. "
+                    "If the device is still starting, give it time to finish. "
+                    "If it stopped or hung, check the x86sim boot log "
+                    "(AppImage default: ~/.cache/x86sim/launcher-boot-<device-id>.log)."
+                )
+            raise
+        reached_home = False
+        dev_info: X86SimDevice | None = None
+        accepted_uuid: str | None = None
+        wait_elapsed = max(0.0, time.monotonic() - wait_started)
+        remaining_home_budget = max(0.0, clean_home_timeout - wait_elapsed)
+        min_settle = min(clean_home_timeout, 5.0)
+        settle_budget = min(
+            _POST_WAIT_HOME_SETTLE_CAP_SECONDS,
+            max(0.5, min_settle, remaining_home_budget),
+        )
+        settle_deadline = time.monotonic() + settle_budget
+        try:
+            list_sig = inspect.signature(self.list_devices)
+            list_accepts_timeout = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD or p.name == "timeout"
+                for p in list_sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            list_accepts_timeout = False
+
+        first_attempt = True
+        while True:
+            rem_query = settle_deadline - time.monotonic()
+            if not first_attempt and rem_query <= 0.0:
+                break
+            first_attempt = False
+            query_timeout = max(0.05, min(DEFAULT_X86SIM_TIMEOUT, max(rem_query, 0.05)))
+            try:
+                devices = (
+                    self.list_devices(timeout=query_timeout)
+                    if list_accepts_timeout
+                    else self.list_devices()
+                )
+            except SimboxError:
+                # Preserve the last successful observation instead of clearing dev_info.
+                break
+            name_matches = [d for d in devices if d.name == clean_name]
+            if len(name_matches) != 1:
+                # Preserve any prior observation; never fabricate "running" on absence/ambiguity.
+                break
+            found = name_matches[0]
+            if validated_path is not None:
+                found_path = validate_x86sim_device_path(found.path, expected_id=found.id)
+                if found_path is None or found_path != validated_path:
+                    break
+                path_matches = [
+                    d
+                    for d in devices
+                    if validate_x86sim_device_path(d.path, expected_id=d.id) == validated_path
+                ]
+                if len(path_matches) != 1:
+                    break
+            found_identity_status, found_uuid = inspect_x86sim_device_identity(found)
+            if found_identity_status == "invalid" and (
+                validated_path is not None or clean_expected_uuid is not None
+            ):
+                break
+            if clean_expected_uuid is not None and (
+                found_identity_status != "ok" or found_uuid != clean_expected_uuid
+            ):
+                break
+            target_unique_uuid: str | None = None
+            if clean_expected_uuid is not None:
+                target_unique_uuid = clean_expected_uuid
+            elif (
+                validated_path is not None
+                and found_identity_status == "ok"
+                and found_uuid is not None
+            ):
+                target_unique_uuid = found_uuid
+            if target_unique_uuid is not None and any(
+                x86sim_device_claims_uuid(d, target_unique_uuid) for d in devices if d is not found
+            ):
+                break
+            dev_info = found
+            accepted_uuid = found_uuid
+            state_norm = dev_info.state.strip().lower()
+            if state_norm in _POST_WAIT_HOME_READY_STATES and dev_info.home and not dev_info.hung:
+                reached_home = True
+                break
+            if state_norm not in _POST_WAIT_HOME_SETTLING_STATES:
+                break
+            rem_sleep = settle_deadline - time.monotonic()
+            if rem_sleep <= 0.0:
+                break
+            time.sleep(min(0.25, rem_sleep))
+        elapsed = time.monotonic() - t0
+        observed_uuid = accepted_uuid if dev_info is not None else None
+        observed_path = (
+            str(validated_path) if (dev_info is not None and validated_path is not None) else None
+        )
         return NativeBootResult(
             device=clean_name,
             elapsed_seconds=elapsed,
-            reached_home=reached_home or (dev_info.home if dev_info else False),
-            state=dev_info.state if dev_info else "running",
-            memory_mb=dev_info.memory_mb if dev_info else None,
-            gpu_name=dev_info.gpu_name if dev_info else None,
+            reached_home=reached_home,
+            state=dev_info.state if dev_info is not None else "unknown",
+            memory_mb=dev_info.memory_mb if dev_info is not None else None,
+            gpu_name=dev_info.gpu_name if dev_info is not None else None,
             output=start_proc.stdout.strip(),
+            device_uuid=observed_uuid,
+            device_path=observed_path,
         )
 
     def stop_device(self, name: str, *, timeout: float = 60.0) -> str:

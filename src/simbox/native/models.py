@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import logging
 import math
 import os
@@ -13,7 +14,7 @@ import subprocess
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from simbox.core.subproc import run_bounded
 from simbox.core.validate import (
@@ -45,7 +46,8 @@ _strict_json_loads = strict_json_loads
 X86SIM_RELEASES_API = "https://api.github.com/repos/x86sim/x86sim/releases"
 DEFAULT_X86SIM_TIMEOUT = 30.0
 DEFAULT_X86SIM_FETCH_TIMEOUT = 3600.0
-DEFAULT_X86SIM_BOOT_TIMEOUT = 180.0
+# x86sim 0.12.9 can begin stall recovery at 180s. CPU first boots can take five minutes.
+DEFAULT_X86SIM_BOOT_TIMEOUT = 360.0
 DEFAULT_X86SIM_MIN_RUNTIME_FREE_GB = 45.0
 RUNTIME_PEAK_FREE_GB_BY_PLATFORM: dict[str, float] = {
     "watchos": 13.0,
@@ -204,6 +206,354 @@ _BUNDLE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{1,254}\Z")
 _URL_SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.-]*://[^\s\x00-\x1f\x7f]+\Z")
 _GPU_SELECTOR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:,\-/ ()]{0,127}\Z")
 _FPS_NUMBER_RE = re.compile(r"\b([0-9]+(?:\.[0-9]+)?)\s*fps\b", re.IGNORECASE)
+_CANONICAL_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z"
+)
+_MAX_SIM_ENV_BYTES = 65_536
+
+
+def extract_x86sim_uuid(raw: object) -> str | None:
+    """Return a canonical lowercase UUID if ``raw`` is a UUID string, else ``None``."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not _CANONICAL_UUID_RE.fullmatch(cleaned):
+        return None
+    return cleaned.lower()
+
+
+def _open_x86sim_device_dir_fd_with_status(
+    raw_path: object,
+    *,
+    expected_id: str | None = None,
+    require_all_markers_valid: bool = True,
+) -> tuple[Literal["ok", "absent", "invalid"], Path | None, int | None]:
+    """Validate an x86sim device path and return ``(status, path, dir_fd)`` via ``O_NOFOLLOW``."""
+    if raw_path is None:
+        return "absent", None, None
+    if isinstance(raw_path, Path):
+        raw_str = str(raw_path)
+    elif isinstance(raw_path, str):
+        raw_str = raw_path
+    else:
+        return "invalid", None, None
+    if not raw_str:
+        return "absent", None, None
+    if raw_str != raw_str.strip() or raw_str.startswith("-") or _has_control_chars(raw_str):
+        return "invalid", None, None
+    candidate = Path(raw_str)
+    if not candidate.is_absolute() or ".." in candidate.parts or candidate == candidate.parent:
+        return "invalid", None, None
+    if isinstance(expected_id, str):
+        clean_id = expected_id.strip()
+        if clean_id and extract_x86sim_uuid(clean_id) is None and candidate.name != clean_id:
+            return "invalid", None, None
+    try:
+        st_path = os.lstat(candidate)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            return "absent", None, None
+        return "invalid", None, None
+    if not stat.S_ISDIR(st_path.st_mode):
+        return "invalid", None, None
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_DIRECTORY", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+        dir_fd = os.open(candidate, flags)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            return "absent", None, None
+        return "invalid", None, None
+    try:
+        st_dir = os.fstat(dir_fd)
+        if not stat.S_ISDIR(st_dir.st_mode):
+            os.close(dir_fd)
+            return "invalid", None, None
+        if require_all_markers_valid:
+            has_marker = False
+            for marker_name, expect_dir in (
+                ("data", True),
+                ("sim.env", False),
+                ("name", False),
+                ("model", False),
+            ):
+                try:
+                    m_st = os.stat(marker_name, dir_fd=dir_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    os.close(dir_fd)
+                    return "invalid", None, None
+                if expect_dir:
+                    if not stat.S_ISDIR(m_st.st_mode):
+                        os.close(dir_fd)
+                        return "invalid", None, None
+                    has_marker = True
+                else:
+                    if not stat.S_ISREG(m_st.st_mode):
+                        os.close(dir_fd)
+                        return "invalid", None, None
+                    has_marker = True
+            if not has_marker:
+                os.close(dir_fd)
+                return "invalid", None, None
+    except BaseException:
+        os.close(dir_fd)
+        raise
+    return "ok", candidate, dir_fd
+
+
+def _open_x86sim_device_dir_fd(
+    raw_path: object,
+    *,
+    expected_id: str | None = None,
+) -> tuple[Path, int] | None:
+    """Validate an x86sim device path and return ``(path, dir_fd)`` anchored via O_NOFOLLOW."""
+    status, candidate, dir_fd = _open_x86sim_device_dir_fd_with_status(
+        raw_path, expected_id=expected_id
+    )
+    if status != "ok" or candidate is None or dir_fd is None:
+        return None
+    return candidate, dir_fd
+
+
+def validate_x86sim_device_path(
+    raw_path: object,
+    *,
+    expected_id: str | None = None,
+) -> Path | None:
+    """Return a validated absolute x86sim device directory ``Path``, or ``None``."""
+    opened = _open_x86sim_device_dir_fd(raw_path, expected_id=expected_id)
+    if opened is None:
+        return None
+    candidate, dir_fd = opened
+    os.close(dir_fd)
+    return candidate
+
+
+def _read_x86sim_sim_env_bytes(
+    raw_path: object,
+    *,
+    expected_id: str | None = None,
+    require_all_markers_valid: bool = True,
+) -> tuple[Literal["ok", "absent", "invalid"], bytes | None]:
+    """Read bounded ``<device_path>/sim.env`` bytes via anchored ``dir_fd``."""
+    dir_status, _candidate, dir_fd = _open_x86sim_device_dir_fd_with_status(
+        raw_path,
+        expected_id=expected_id,
+        require_all_markers_valid=require_all_markers_valid,
+    )
+    if dir_status != "ok" or dir_fd is None:
+        return dir_status, None
+    fd: int | None = None
+    try:
+        file_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+        )
+        try:
+            fd = os.open("sim.env", file_flags, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return "absent", None
+        except OSError:
+            return "invalid", None
+        try:
+            st = os.fstat(fd)
+        except OSError:
+            return "invalid", None
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_SIM_ENV_BYTES:
+            return "invalid", None
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            try:
+                chunk = os.read(fd, _MAX_SIM_ENV_BYTES + 1 - total)
+            except OSError:
+                return "invalid", None
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > _MAX_SIM_ENV_BYTES:
+                return "invalid", None
+    finally:
+        if fd is not None:
+            os.close(fd)
+        os.close(dir_fd)
+    return "ok", b"".join(chunks)
+
+
+def _parse_sim_env_uuid_lines(raw_bytes: bytes) -> tuple[frozenset[str], bool]:
+    """Return ``(canonical_uuids, saw_malformed_declaration)`` from ``sim.env`` bytes."""
+    text = raw_bytes.decode("utf-8", errors="replace")
+    found_uuids: set[str] = set()
+    saw_malformed = False
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].lstrip()
+        key, sep, val = line.partition("=")
+        if sep != "=" or key.strip() != "SIMULATOR_UDID":
+            continue
+        cleaned_val = val.strip()
+        if len(cleaned_val) >= 2 and cleaned_val[0] == cleaned_val[-1] and cleaned_val[0] in "'\"":
+            cleaned_val = cleaned_val[1:-1].strip()
+        uid = extract_x86sim_uuid(cleaned_val)
+        if uid is None:
+            saw_malformed = True
+        else:
+            found_uuids.add(uid)
+    return frozenset(found_uuids), saw_malformed
+
+
+def collect_x86sim_device_path_uuid_claims(
+    raw_path: object,
+    *,
+    expected_id: str | None = None,
+) -> frozenset[str]:
+    """Collect every canonical UUID declared in ``<device_path>/sim.env`` for duplicate detection.
+
+    Unlike ``inspect_x86sim_device_udid_from_path`` (which rejects conflicting declarations for
+    positive identity resolution), this helper retains every valid canonical UUID claim even when
+    ``sim.env`` contains multiple conflicting declarations.
+    """
+    status, raw_bytes = _read_x86sim_sim_env_bytes(
+        raw_path, expected_id=expected_id, require_all_markers_valid=False
+    )
+    if status != "ok" or raw_bytes is None:
+        return frozenset()
+    claims, _saw_malformed = _parse_sim_env_uuid_lines(raw_bytes)
+    return claims
+
+
+def x86sim_device_claims_uuid(dev: Any, target_uuid: str) -> bool:
+    """Return True if ``dev`` claims ``target_uuid`` via explicit fields or ``sim.env``.
+
+    Checks explicit identity fields first, then reads ``sim.env`` at most once without
+    ``expected_id`` restriction so siblings with mismatched folder IDs or conflicting
+    ``sim.env`` declarations are still counted as competing UUID claims.
+    """
+    if dev is None:
+        return False
+    clean_target = extract_x86sim_uuid(target_uuid)
+    if clean_target is None:
+        return False
+    if isinstance(dev, Mapping):
+        for key in ("udid", "uuid", "device_uuid", "id", "device_id"):
+            if extract_x86sim_uuid(dev.get(key)) == clean_target:
+                return True
+        raw_paths: tuple[object, ...] = (dev.get("path"), dev.get("device_path"))
+    else:
+        for attr in ("udid", "uuid", "device_uuid", "id", "device_id"):
+            if extract_x86sim_uuid(getattr(dev, attr, None)) == clean_target:
+                return True
+        raw_paths = (getattr(dev, "path", None), getattr(dev, "device_path", None))
+    checked_paths: list[str | Path] = []
+    for raw_path in raw_paths:
+        if isinstance(raw_path, (str, Path)) and raw_path and raw_path not in checked_paths:
+            checked_paths.append(raw_path)
+            if clean_target in collect_x86sim_device_path_uuid_claims(raw_path):
+                return True
+    return False
+
+
+def inspect_x86sim_device_udid_from_path(
+    raw_path: object,
+    *,
+    expected_id: str | None = None,
+) -> tuple[Literal["ok", "absent", "invalid"], str | None]:
+    """Inspect ``<device_path>/sim.env`` via anchored ``dir_fd`` with fail-closed status.
+
+    Returns:
+    - ``("ok", uuid)`` when the folder validates and ``sim.env`` defines one valid UUID.
+    - ``("absent", None)`` when no path/folder exists or ``sim.env`` is genuinely absent.
+    - ``("invalid", None)`` when path/ID/marker validation fails or ``sim.env`` exists but is
+      unreadable, non-regular, empty, malformed, oversized, or declares conflicting UUIDs.
+    """
+    status, raw_bytes = _read_x86sim_sim_env_bytes(raw_path, expected_id=expected_id)
+    if status != "ok" or raw_bytes is None:
+        return status, None
+    found_uuids, saw_malformed = _parse_sim_env_uuid_lines(raw_bytes)
+    if saw_malformed or len(found_uuids) != 1:
+        return "invalid", None
+    return "ok", next(iter(found_uuids))
+
+
+def read_x86sim_device_udid_from_path(
+    raw_path: object,
+    *,
+    expected_id: str | None = None,
+) -> str | None:
+    """Read ``SIMULATOR_UDID`` safely from ``<device_path>/sim.env`` via anchored ``dir_fd``."""
+    status, uid = inspect_x86sim_device_udid_from_path(raw_path, expected_id=expected_id)
+    return uid if status == "ok" else None
+
+
+def inspect_x86sim_device_identity(
+    dev: Any,
+) -> tuple[Literal["ok", "absent", "invalid"], str | None]:
+    """Inspect and resolve a canonical lowercase simulator UUID from one ``sim.env`` read.
+
+    Returns:
+    - ``("ok", uuid)`` when explicit UUID fields and/or ``<device.path>/sim.env`` agree on
+      exactly one canonical lowercase UUID.
+    - ``("absent", None)`` when no explicit UUID is present and ``sim.env``/path metadata is
+      genuinely absent.
+    - ``("invalid", None)`` when multiple explicit UUIDs disagree, path/``sim.env`` metadata is
+      invalid/corrupt/conflicting, or an explicit UUID disagrees with ``sim.env``.
+    """
+    if dev is None:
+        return "absent", None
+    explicit_uuids: set[str] = set()
+    if isinstance(dev, Mapping):
+        for key in ("udid", "uuid", "device_uuid", "id", "device_id"):
+            uid = extract_x86sim_uuid(dev.get(key))
+            if uid is not None:
+                explicit_uuids.add(uid)
+        raw_path = dev.get("path")
+        raw_id = dev.get("id")
+    else:
+        for attr in ("udid", "uuid", "device_uuid", "id", "device_id"):
+            uid = extract_x86sim_uuid(getattr(dev, attr, None))
+            if uid is not None:
+                explicit_uuids.add(uid)
+        raw_path = getattr(dev, "path", None)
+        raw_id = getattr(dev, "id", None)
+    if len(explicit_uuids) > 1:
+        return "invalid", None
+    expected_id = raw_id if isinstance(raw_id, str) else None
+    env_status, env_uid = inspect_x86sim_device_udid_from_path(raw_path, expected_id=expected_id)
+    if env_status == "invalid":
+        return "invalid", None
+    if explicit_uuids:
+        explicit_uid = next(iter(explicit_uuids))
+        if env_status == "ok" and env_uid != explicit_uid:
+            return "invalid", None
+        return "ok", explicit_uid
+    if env_status == "ok" and env_uid is not None:
+        return "ok", env_uid
+    return "absent", None
+
+
+def resolve_x86sim_device_uuid(dev: Any) -> str | None:
+    """Resolve a canonical lowercase simulator UUID from an x86sim device or mapping.
+
+    Supports both explicit UUID fields (``udid``, ``uuid``, ``device_uuid``, ``id``, ``device_id``)
+    and x86sim v0.12.6 schema-1 folder IDs (``device-a64-<slug>``) whose canonical
+    ``SIMULATOR_UDID`` lives in ``<device.path>/sim.env``. Returns ``None`` on ambiguity,
+    invalid/conflicting ``sim.env`` or path evidence, or disagreement between explicit fields
+    and ``sim.env``.
+    """
+    status, uid = inspect_x86sim_device_identity(dev)
+    return uid if status == "ok" else None
 
 
 def _validate_timeout(
@@ -981,9 +1331,20 @@ class NativeBootResult:
     memory_mb: float | None = None
     gpu_name: str | None = None
     output: str = ""
+    device_uuid: str | None = None
+    device_path: str | None = None
+
+    def require_ready(self) -> None:
+        """Require a confirmed home screen before reporting a completed boot."""
+        if not self.reached_home or self.state.strip().lower() not in {"running", "booted"}:
+            raise IphoneBridgeError(
+                f"Could not confirm home screen readiness for {self.device!r} "
+                f"(state={self.state!r}, elapsed={self.elapsed_seconds:.2f}s).",
+                hint="Check 'simbox native devices' before retrying the boot.",
+            )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "device": self.device,
             "elapsed_seconds": round(self.elapsed_seconds, 2),
             "reached_home": self.reached_home,
@@ -992,6 +1353,11 @@ class NativeBootResult:
             "gpu_name": self.gpu_name,
             "output": self.output,
         }
+        if self.device_uuid is not None:
+            out["device_uuid"] = self.device_uuid
+        if self.device_path is not None:
+            out["device_path"] = self.device_path
+        return out
 
 
 @dataclass(frozen=True)
@@ -1227,6 +1593,14 @@ def _run_x86sim(
     explicit_extract_env = "APPIMAGE_EXTRACT_AND_RUN" in os.environ or (
         env_overrides is not None and "APPIMAGE_EXTRACT_AND_RUN" in env_overrides
     )
+    # CocoaPods normalizes project paths in Ruby. LC_ALL=C overrides x86sim's
+    # UTF-8 LANG fallback and makes those paths binary strings.
+    if (
+        len(args) >= 2
+        and args[0] == "dev"
+        and args[1] in {"build", "run", "test", "ship", "flutter", "pod"}
+    ):
+        env_overrides = {"LC_ALL": "C.UTF-8", **(env_overrides or {})}
     env = _build_x86sim_env(binary_path, env_overrides)
 
     def _exec_once(run_env: dict[str, str]) -> subprocess.CompletedProcess[str]:

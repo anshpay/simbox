@@ -231,6 +231,16 @@ def _validate_declared_content_length(resp: Any, *, max_bytes: int, url: str) ->
     return declared
 
 
+def _extract_response_socket(resp: Any) -> Any:
+    """Best-effort lookup of the underlying socket for per-read deadline enforcement."""
+    fp = getattr(resp, "fp", None)
+    raw = getattr(fp, "raw", None) if fp is not None else None
+    sock = getattr(raw, "_sock", None) if raw is not None else None
+    if sock is not None and callable(getattr(sock, "settimeout", None)):
+        return sock
+    return None
+
+
 def read_bounded_stream(
     resp: Any,
     *,
@@ -238,6 +248,7 @@ def read_bounded_stream(
     deadline: float,
     url: str,
     sink: BinaryIO | None = None,
+    sock: Any = None,
 ) -> bytes:
     """Stream from an HTTP response with strict byte limit, deadline, and Content-Length checks."""
     declared = _validate_declared_content_length(resp, max_bytes=max_bytes, url=url)
@@ -250,28 +261,64 @@ def read_bounded_stream(
         and getattr(resp, "length", -1) is None
     ):
         resp.length = declared
+    active_sock = (
+        sock
+        if (sock is not None and callable(getattr(sock, "settimeout", None)))
+        else _extract_response_socket(resp)
+    )
+    read_fn = resp.read1 if callable(getattr(resp, "read1", None)) else resp.read
     chunks: list[bytes] = []
     total_bytes = 0
-    while True:
-        if time.monotonic() > deadline:
-            raise EngineInstallError(f"Download from {url} exceeded wall-clock deadline")
-        chunk = resp.read(DOWNLOAD_CHUNK_SIZE)
-        if not chunk:
-            break
-        total_bytes += len(chunk)
-        if total_bytes > max_bytes:
-            raise EngineInstallError(
-                f"Response from {url} exceeded size limit of {max_bytes} bytes"
-            )
-        if declared is not None and total_bytes > declared:
-            raise EngineInstallError(
-                f"Download from {url} exceeded declared Content-Length: received {total_bytes} "
-                f"of {declared} bytes"
-            )
-        if sink is not None:
-            sink.write(chunk)
-        else:
-            chunks.append(chunk)
+    orig_timeout: float | None = None
+    if active_sock is not None:
+        try:
+            orig_timeout = active_sock.gettimeout()
+        except (AttributeError, OSError):
+            # Leave the socket untouched if its original mode cannot be restored.
+            active_sock = None
+    try:
+        while True:
+            remaining_time = deadline - time.monotonic()
+            if remaining_time <= 0.0:
+                raise EngineInstallError(f"Download from {url} exceeded wall-clock deadline")
+            if active_sock is not None:
+                # None or nonblocking (0.0) wait up to the remaining deadline so a
+                # nonblocking read1() returning None/b"" on EAGAIN never silently truncates
+                # an undeclared-length body; finally: always restores orig_timeout.
+                if orig_timeout is not None and orig_timeout > 0.0:
+                    remaining_time = min(orig_timeout, remaining_time)
+                with contextlib.suppress(OSError):
+                    active_sock.settimeout(remaining_time)
+            try:
+                chunk = read_fn(DOWNLOAD_CHUNK_SIZE)
+            except TimeoutError as exc:
+                raise EngineInstallError(
+                    f"Download from {url} exceeded wall-clock deadline"
+                ) from exc
+            if chunk is None:
+                raise EngineInstallError(
+                    f"Download from {url} failed: nonblocking stream returned no data before EOF"
+                )
+            if not chunk:
+                break
+            total_bytes += len(chunk)
+            if total_bytes > max_bytes:
+                raise EngineInstallError(
+                    f"Response from {url} exceeded size limit of {max_bytes} bytes"
+                )
+            if declared is not None and total_bytes > declared:
+                raise EngineInstallError(
+                    f"Download from {url} exceeded declared Content-Length: received {total_bytes} "
+                    f"of {declared} bytes"
+                )
+            if sink is not None:
+                sink.write(chunk)
+            else:
+                chunks.append(chunk)
+    finally:
+        if active_sock is not None:
+            with contextlib.suppress(OSError):
+                active_sock.settimeout(orig_timeout)
     if declared is not None and total_bytes < declared:
         raise EngineInstallError(
             f"Download from {url} was truncated: received {total_bytes} of "

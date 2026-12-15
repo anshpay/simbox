@@ -2459,12 +2459,19 @@ class TestWave4JemallocAndExtraEnvAndLegacyHda:
             # 1. ldconfig -p filters native x86-64 ABI, skips 32-bit, wrong-arch, non-ET_DYN,
             #    unreadable, untrusted, world-writable, and symlink escape, returning verified
             #    regular native 64-bit ET_DYN ELF.
+            # Root can read a 0o000 file, so only list the unreadable candidate for
+            # unprivileged runs (mirrors the euid guard in the fallback checks below).
+            unreadable_line = (
+                f"\tlibjemalloc.so.2 (libc6,x86-64) => {bad_unreadable}\n"
+                if os.geteuid() != 0
+                else ""
+            )
             ldconfig_out = (
                 f"\tlibjemalloc.so.2 (libc6) => {good_link}\n"
                 f"\tlibjemalloc.so.2 (libc6,x86-64) => {bad_elf32}\n"
                 f"\tlibjemalloc.so.2 (libc6,x86-64) => {bad_arm64}\n"
                 f"\tlibjemalloc.so.2 (libc6,x86-64) => {bad_exec}\n"
-                f"\tlibjemalloc.so.2 (libc6,x86-64) => {bad_unreadable}\n"
+                f"{unreadable_line}"
                 f"\tlibjemalloc.so.2 (libc6,x86-64) => {world_writable}\n"
                 f"\tlibjemalloc.so.2 (libc6,x86-64) => {escape_link}\n"
                 f"\tlibjemalloc.so.2 (libc6,x86-64) => {evil_so}\n"

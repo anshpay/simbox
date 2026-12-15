@@ -43,7 +43,9 @@ from simbox.native.models import (
     run_x86sim,
     validate_device_name,
     validate_timeout,
+    validate_x86sim_device_path,
 )
+from simbox.native.presets import infer_runtime_platform
 from simbox.native.xcode import x86sim_data_dir
 from simbox.paths import SimboxPaths
 
@@ -368,13 +370,17 @@ def parse_x86sim_runtimes_json(raw_json: str) -> list[X86SimRuntime]:
             or size_gb <= 0.0
         ):
             continue
+        raw_platform = row.get("platform")
+        platform_str = raw_platform.strip() if isinstance(raw_platform, str) else ""
+        if not platform_str:
+            platform_str = infer_runtime_platform(build) or ""
         runtimes.append(
             X86SimRuntime(
                 build=build,
                 name=name.strip(),
                 size_gb=size_gb,
                 version=str(row.get("version") or ""),
-                platform=str(row.get("platform") or "ios"),
+                platform=platform_str,
                 beta=bool(row.get("beta")) if isinstance(row.get("beta"), bool) else False,
                 alt_of=str(row.get("alt_of") or ""),
                 downloaded=(
@@ -694,7 +700,17 @@ def probe_x86sim_gpu_report(
     resolved = resolve_x86sim_binary(binary_path, paths=paths)
     args: list[str] = []
     if device is not None:
-        args.extend(["--phone", _validate_device_name(device)])
+        validated_device_path = (
+            validate_x86sim_device_path(device)
+            if isinstance(device, str) and device.startswith("/")
+            else None
+        )
+        phone_selector = (
+            str(validated_device_path)
+            if validated_device_path is not None
+            else _validate_device_name(device)
+        )
+        args.extend(["--phone", phone_selector])
     args.extend(["gpu", "--json"])
     proc = _run_x86sim(
         resolved,

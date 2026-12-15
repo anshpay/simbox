@@ -288,8 +288,11 @@ def register_native_parsers(
     native_boot.add_argument(
         "--timeout",
         type=float,
-        default=180.0,
-        help="Seconds to wait for Home Screen readiness (default: 180).",
+        default=360.0,
+        help=(
+            "Seconds per phase for startup (minimum 60, plus --wait-slot) and then "
+            "Home Screen readiness (default: %(default)g)."
+        ),
     )
     native_boot.add_argument(
         "--gpu",
@@ -970,6 +973,8 @@ def handle_native_command(
             home_timeout=args.timeout,
             gpu=eff_gpu,
         )
+        if not args.no_wait_home:
+            boot_res.require_ready()
         if args.json:
             _print_json({"ok": True, **boot_res.to_dict()})
         else:

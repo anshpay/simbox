@@ -5,8 +5,8 @@ from __future__ import annotations
 import argparse
 import os
 import sys
-from collections.abc import Sequence
-from typing import Any
+from collections.abc import Iterable, Sequence
+from typing import Any, TypeVar, overload
 
 from simbox import get_version
 from simbox.cli.common import add_verbosity_flags, make_json_parent, print_json
@@ -15,10 +15,20 @@ from simbox.cli.dev import handle_dev_command, register_dev_parsers
 from simbox.cli.doctor import handle_doctor_command, register_doctor_parser
 from simbox.cli.drivers import handle_drivers_command, register_drivers_parsers
 from simbox.cli.engine import handle_engine_command, register_engine_parsers
+from simbox.cli.fabric import (
+    handle_fabric_command,
+    handle_topology_command,
+    register_fabric_parsers,
+    register_topology_parsers,
+)
+from simbox.cli.interop import handle_interop_command, register_interop_parsers
 from simbox.cli.iphone import handle_iphone_command, register_iphone_parsers
+from simbox.cli.mesh import handle_mesh_command, register_mesh_parsers
 from simbox.cli.native import handle_native_command, register_native_parsers
 from simbox.cli.profiles import handle_profiles_command, register_profiles_parsers
 from simbox.cli.serve import handle_serve_command, register_serve_parsers
+from simbox.cli.state import handle_state_command, register_state_parsers
+from simbox.cli.sweep import handle_sweep_command, register_sweep_parsers
 from simbox.cli.turbo import (
     handle_host_command,
     handle_turbo_command,
@@ -30,6 +40,7 @@ from simbox.cli.vm import (
     register_snapshot_parsers,
     register_vm_parsers,
 )
+from simbox.cli.workflow import handle_workflow_command, register_workflow_parsers
 from simbox.config import load_config
 from simbox.errors import ExitCode, SimboxError, classify_error_exit_code
 from simbox.logging_setup import configure_logging
@@ -87,8 +98,65 @@ class _LazyVersionAction(argparse.Action):
         parser.exit()
 
 
+_N = TypeVar("_N")
+
+
+class _SimboxArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser preserving ``--`` forwarded tails consistently across CPython 3.12.0+."""
+
+    double_dash_tail_dest: str | None = None
+
+    @overload
+    def parse_known_args(
+        self,
+        args: Iterable[str] | None = None,
+        namespace: None = None,
+    ) -> tuple[argparse.Namespace, list[str]]: ...
+
+    @overload
+    def parse_known_args(
+        self,
+        args: Iterable[str] | None,
+        namespace: _N,
+    ) -> tuple[_N, list[str]]: ...
+
+    @overload
+    def parse_known_args(
+        self,
+        *,
+        namespace: _N,
+    ) -> tuple[_N, list[str]]: ...
+
+    def parse_known_args(
+        self,
+        args: Iterable[str] | None = None,
+        namespace: Any = None,
+    ) -> tuple[Any, list[str]]:
+        dest = self.double_dash_tail_dest
+        if isinstance(dest, str) and dest and args is not None:
+            arg_list = list(args)
+            tail: list[str] = []
+            if "--" in arg_list:
+                sep_idx = arg_list.index("--")
+                head = arg_list[:sep_idx]
+                tail = arg_list[sep_idx + 1 :]
+            else:
+                head = arg_list
+            ns, extras = super().parse_known_args(head, namespace)
+            # CPython 3.12.0-3.12.6 pops nargs='*' positionals when seeing an option
+            # before them, stranding subsequent non-option positionals in ``extras``.
+            if extras and all(self._parse_optional(tok) is None for tok in extras):
+                tail = [*extras, *tail]
+                extras = []
+            if tail:
+                existing = list(getattr(ns, dest, None) or [])
+                setattr(ns, dest, [*existing, *tail])
+            return ns, extras
+        return super().parse_known_args(args, namespace)
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser: argparse.ArgumentParser = _SimboxArgumentParser(
         prog="simbox",
         description=_CLI_DESCRIPTION,
         epilog=_CLI_EPILOG,
@@ -112,6 +180,13 @@ def build_parser() -> argparse.ArgumentParser:
     register_dev_parsers(subparsers, json_parent)
     register_drivers_parsers(subparsers, json_parent)
     register_serve_parsers(subparsers, json_parent)
+    register_fabric_parsers(subparsers, json_parent)
+    register_topology_parsers(subparsers, json_parent)
+    register_mesh_parsers(subparsers, json_parent)
+    register_workflow_parsers(subparsers, json_parent)
+    register_sweep_parsers(subparsers, json_parent)
+    register_state_parsers(subparsers, json_parent)
+    register_interop_parsers(subparsers, json_parent)
 
     return parser
 
@@ -154,6 +229,27 @@ def _handle_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -
 
     if args.command == "serve":
         return handle_serve_command(paths, args, config=config)
+
+    if args.command == "fabric":
+        return handle_fabric_command(paths, args, config=config)
+
+    if args.command in {"up", "down"}:
+        return handle_topology_command(paths, args, config=config)
+
+    if args.command in {"join", "mesh"}:
+        return handle_mesh_command(paths, args, config=config)
+
+    if args.command in {"build", "test", "verify", "replay"}:
+        return handle_workflow_command(paths, args, config=config)
+
+    if args.command == "sweep":
+        return handle_sweep_command(paths, args, config=config)
+
+    if args.command == "state":
+        return handle_state_command(paths, args, config=config)
+
+    if args.command == "interop":
+        return handle_interop_command(paths, args, config=config)
 
     if args.command == "doctor":
         rc = handle_doctor_command(paths, args, config=config)

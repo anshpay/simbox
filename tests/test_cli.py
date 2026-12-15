@@ -2464,6 +2464,11 @@ def test_cli_dev_extended_subcommands(
     assert calls[-1][2]["ipsw"] == "24B8117"
     assert calls[-1][2]["device_model"] == "iPhone18,2"
 
+    assert main(["dev", "setup", "metal", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["ok"] is True
+    assert calls[-1][0] == "dev_setup"
+    assert calls[-1][1][0] == "metal"
+
     # dev device deploy (USB LLDB interactive vs --json, RSD, tailnet)
     assert main(["dev", "device", "deploy", str(proj), "--lldb", "--sudo"]) == 0
     capsys.readouterr()

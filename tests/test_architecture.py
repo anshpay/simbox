@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import functools
 import shutil
 import subprocess
 import tomllib
@@ -13,6 +14,19 @@ SRC_ROOT = REPO_ROOT / "src" / "simbox"
 
 # Documented shared internal modules (ARCHITECTURE.md Layer 0) whose public APIs may be imported.
 _ALLOWED_INTERNAL_MODULES: frozenset[str] = frozenset({"simbox._png"})
+
+
+@functools.lru_cache(maxsize=1)
+def _load_src_asts() -> tuple[tuple[Path, str, bool, ast.AST], ...]:
+    """Parse every source module under ``src/simbox`` once per test worker."""
+    parsed: list[tuple[Path, str, bool, ast.AST]] = []
+    for py_file in sorted(SRC_ROOT.rglob("*.py")):
+        src = py_file.read_text(encoding="utf-8")
+        mod = _module_name_for_path(py_file)
+        is_pkg_init = py_file.name == "__init__.py"
+        tree = ast.parse(src, filename=str(py_file))
+        parsed.append((py_file, mod, is_pkg_init, tree))
+    return tuple(parsed)
 
 
 def _module_name_for_path(path: Path) -> str:
@@ -191,8 +205,7 @@ def _find_cycles(graph: dict[str, set[str]]) -> list[list[str]]:
 class TestArchitectureGuardrails:
     def test_no_shell_true_anywhere_in_src(self) -> None:
         violations: list[str] = []
-        for py_file in sorted(SRC_ROOT.rglob("*.py")):
-            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for py_file, _mod, _is_pkg_init, tree in _load_src_asts():
             for node in ast.walk(tree):
                 if isinstance(node, ast.Call):
                     for kw in node.keywords:
@@ -206,10 +219,7 @@ class TestArchitectureGuardrails:
 
     def test_no_cross_module_private_imports_in_src(self) -> None:
         violations: list[str] = []
-        for py_file in sorted(SRC_ROOT.rglob("*.py")):
-            mod = _module_name_for_path(py_file)
-            is_pkg_init = py_file.name == "__init__.py"
-            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        for py_file, mod, is_pkg_init, tree in _load_src_asts():
             violations.extend(
                 _find_private_imports_in_tree(
                     tree,
@@ -221,13 +231,7 @@ class TestArchitectureGuardrails:
         assert violations == [], f"Cross-module private imports found: {violations}"
 
     def test_no_circular_package_or_module_imports(self) -> None:
-        entries: list[tuple[str, bool, ast.AST]] = []
-        for py_file in sorted(SRC_ROOT.rglob("*.py")):
-            mod = _module_name_for_path(py_file)
-            is_pkg_init = py_file.name == "__init__.py"
-            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-            entries.append((mod, is_pkg_init, tree))
-
+        entries = [(mod, is_pkg_init, tree) for _, mod, is_pkg_init, tree in _load_src_asts()]
         mod_graph, pkg_graph = _build_import_graphs(entries)
         assert _find_cycles(mod_graph) == [], f"Module import cycles: {_find_cycles(mod_graph)}"
         assert _find_cycles(pkg_graph) == [], f"Package DAG cycles: {_find_cycles(pkg_graph)}"

@@ -16,7 +16,7 @@ repos:
     rev: v0.10.0
     hooks:
       - id: shellcheck
-        files: ^src/simbox/guest/.*\.sh$
+        files: ^(scripts/check-local|src/simbox/guest/.*)\.sh$
 
   - repo: local
     hooks:

@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from simbox.cli import main
 from simbox.deploy.probe import probe_host_capabilities
-from simbox.native import NativeSimulatorClient
+from simbox.native import NativeBootResult, NativeSimulatorClient
 from simbox.paths import SimboxPaths
 
 home = Path(sys.argv[1])
@@ -36,10 +36,17 @@ def log(event: str) -> None:
         stream.write(event + "\n")
 
 
-def boot(name: str, *, gpu: str) -> SimpleNamespace:
-    running.add(name)
-    log("boot " + name)
-    return SimpleNamespace(to_dict=lambda: {"name": name})
+class FixtureBootResult(NativeBootResult):
+    """Expose the device to the browser only after the worker checks readiness."""
+
+    def require_ready(self) -> None:
+        super().require_ready()
+        running.add(self.device)
+        log("boot " + self.device)
+
+
+def boot(name: str, *, gpu: str) -> NativeBootResult:
+    return FixtureBootResult(device=name, elapsed_seconds=0.1, reached_home=True, state="Running")
 
 
 def frame(name: str, path: Path, *, timeout: float) -> Path:

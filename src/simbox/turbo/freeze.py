@@ -2,24 +2,31 @@
 
 from __future__ import annotations
 
+import atexit
 import contextlib
 import errno
 import fcntl
+import hashlib
 import ipaddress
 import json
 import logging
 import os
+import platform
 import re
 import shlex
+import signal
 import stat
+import sys
+import threading
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from simbox.core.validate import has_control_chars, strict_json_loads
-from simbox.errors import HostCheckError, IphoneBridgeError
+from simbox.errors import HostCheckError, IphoneBridgeError, SimboxError
 from simbox.native import validate_non_neg_int, validate_path
 
 logger = logging.getLogger("simbox.turbo")
@@ -32,6 +39,13 @@ _validate_path = validate_path
 _PROC_ROOT = Path("/proc")
 _SYS_CGROUP_ROOT = Path("/sys/fs/cgroup")
 _MAX_FREEZE_STATE_BYTES = 128 * 1024
+_MAX_FREEZE_JSON_DEPTH = 32
+_THAW_INTENT_SUFFIX = ".thawing"
+_THAW_REPAIR_SUFFIX = ".thawed"
+_THAW_INTENT_FALLBACK_DIRNAME = ".thaw-intents"
+_MAX_RETAINED_INTENT_GUARDS = 32
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}\Z")
+_ADVISORY_LOCK_STATE = threading.local()
 
 
 # Strict single-token validators (no overlapping quantifiers; O(N) guaranteed).
@@ -86,6 +100,7 @@ _VALID_DEV_SETUP_STEPS: frozenset[str] = frozenset(
         "lldb",
         "cocoapods",
         "swiftbuild",
+        "metal",
         "carthage",
         "xcodegen",
         "tuist",
@@ -114,6 +129,9 @@ _VALID_DEV_NOSDK_COMMANDS: frozenset[str] = frozenset(
     }
 )
 _UDID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{3,63}\Z")
+_CANONICAL_UUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z"
+)
 _HOSTNAME_RE = re.compile(
     r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
     r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\.?\Z"
@@ -383,7 +401,13 @@ def _validate_limit_kv(key: str, value: str) -> tuple[str, str]:
     return key, value
 
 
-def _read_bounded_sysfs_text(path: Path, *, max_bytes: int = 16384) -> str | None:
+def _read_bounded_sysfs_text(
+    path: Path,
+    *,
+    max_bytes: int = 16384,
+    raise_on_io_error: bool = False,
+    raise_on_enoent: bool = False,
+) -> str | None:
     open_flags = (
         os.O_RDONLY
         | getattr(os, "O_NOFOLLOW", 0)
@@ -402,7 +426,11 @@ def _read_bounded_sysfs_text(path: Path, *, max_bytes: int = 16384) -> str | Non
             chunks.append(chunk)
             total += len(chunk)
         return b"".join(chunks).decode("utf-8", errors="replace").strip()
-    except OSError:
+    except OSError as exc:
+        if raise_on_enoent and exc.errno in {errno.ENOENT, errno.ESRCH}:
+            raise
+        if raise_on_io_error and exc.errno not in {errno.ENOENT, errno.ESRCH}:
+            raise
         return None
     finally:
         if fd >= 0:
@@ -410,7 +438,123 @@ def _read_bounded_sysfs_text(path: Path, *, max_bytes: int = 16384) -> str | Non
                 os.close(fd)
 
 
-def _read_bounded_json_file(path: Path, *, max_bytes: int) -> dict[str, Any]:
+def _check_json_nesting_depth(raw_text: str, *, max_depth: int = _MAX_FREEZE_JSON_DEPTH) -> None:
+    """Reject excessively nested JSON before parsing, deterministically across Python versions."""
+    depth = 0
+    in_string = False
+    escape = False
+    for ch in raw_text:
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                raise ValueError(f"JSON nesting depth exceeds maximum of {max_depth}")
+        elif ch in "}]" and depth > 0:
+            depth -= 1
+
+
+def _is_thawed_tombstone(
+    doc: Mapping[str, Any],
+    *,
+    expected_filename: str | None = None,
+) -> bool:
+    """Return True iff ``doc`` is a well-formed completed-thaw tombstone marker."""
+    if not isinstance(doc, Mapping):
+        return False
+    if set(doc.keys()) != {"device", "thawed", "thawed_at"}:
+        return False
+    if doc.get("thawed") is not True:
+        return False
+    device = doc.get("device")
+    if not isinstance(device, str) or not _SAFE_NAME_RE.match(device):
+        return False
+    if expected_filename is not None and f"{device}.json" != expected_filename:
+        return False
+    thawed_at = doc.get("thawed_at")
+    if not isinstance(thawed_at, str) or not thawed_at.strip() or _has_control_chars(thawed_at):
+        return False
+    try:
+        datetime.fromisoformat(thawed_at)
+    except ValueError:
+        return False
+    return True
+
+
+def _thaw_intent_filename(device: str) -> str:
+    return f".{device}{_THAW_INTENT_SUFFIX}"
+
+
+def _thaw_intent_paths(freeze_dir: Path, device: str) -> tuple[Path, Path]:
+    fname = _thaw_intent_filename(device)
+    return (
+        freeze_dir / fname,
+        freeze_dir.parent / _THAW_INTENT_FALLBACK_DIRNAME / fname,
+    )
+
+
+def _intent_basename_from_filename(name: str) -> str | None:
+    """Map a thaw-intent filename (``.<device>.thawing``) to its freeze basename."""
+    if not (name.startswith(".") and name.endswith(_THAW_INTENT_SUFFIX)):
+        return None
+    stem = name[1 : -len(_THAW_INTENT_SUFFIX)]
+    if not stem or not _SAFE_NAME_RE.match(stem):
+        return None
+    return f"{stem}.json"
+
+
+def _thaw_repair_marker_filename(device: str) -> str:
+    return f".{device}{_THAW_REPAIR_SUFFIX}"
+
+
+def _thaw_repair_marker_paths(freeze_dir: Path, device: str) -> tuple[Path, Path]:
+    fname = _thaw_repair_marker_filename(device)
+    return (
+        freeze_dir / fname,
+        freeze_dir.parent / _THAW_INTENT_FALLBACK_DIRNAME / fname,
+    )
+
+
+def _hash_freeze_record_bytes(raw_bytes: bytes) -> str:
+    return hashlib.sha256(raw_bytes).hexdigest()
+
+
+def _freeze_record_fingerprint(record: FrozenDeviceRecord) -> str:
+    """Compute a canonical semantic fingerprint over a freeze record's persisted identity."""
+    canonical: dict[str, Any] = {
+        "device": record.device,
+        "method": record.method,
+        "frozen_at": record.frozen_at,
+        "cgroup_freeze_file": record.cgroup_freeze_file,
+        "pids": [[p, st] for p, st in record.pids],
+        "cgroup_dev": record.cgroup_dev,
+        "cgroup_ino": record.cgroup_ino,
+        "device_uuid": (
+            record.device_uuid.strip().lower()
+            if isinstance(record.device_uuid, str) and record.device_uuid.strip()
+            else None
+        ),
+    }
+    encoded = json.dumps(canonical, sort_keys=True, separators=(",", ":"), allow_nan=False).encode(
+        "utf-8"
+    )
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _read_regular_file_bytes_bounded(
+    path: Path,
+    *,
+    max_bytes: int = _MAX_FREEZE_STATE_BYTES,
+) -> bytes | None:
+    """Read bounded raw bytes from a regular non-symlink file; return None on ENOENT/ENOTDIR."""
     open_flags = (
         os.O_RDONLY
         | getattr(os, "O_NOFOLLOW", 0)
@@ -421,8 +565,12 @@ def _read_bounded_json_file(path: Path, *, max_bytes: int) -> dict[str, Any]:
     try:
         fd = os.open(path, open_flags)
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
-            return {}
+        if not stat.S_ISREG(st.st_mode):
+            raise IphoneBridgeError(f"Freeze record {path.name!r} is not a regular file")
+        if st.st_size > max_bytes:
+            raise IphoneBridgeError(
+                f"Freeze record {path.name!r} exceeds maximum size of {max_bytes} bytes"
+            )
         chunks: list[bytes] = []
         total = 0
         while total <= max_bytes:
@@ -431,20 +579,380 @@ def _read_bounded_json_file(path: Path, *, max_bytes: int) -> dict[str, Any]:
                 break
             total += len(chunk)
             if total > max_bytes:
-                return {}
+                raise IphoneBridgeError(
+                    f"Freeze record {path.name!r} exceeds maximum size of {max_bytes} bytes"
+                )
             chunks.append(chunk)
-        parsed = _strict_json_loads(b"".join(chunks).decode("utf-8"))
-        return parsed if isinstance(parsed, dict) else {}
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
-        return {}
+        return b"".join(chunks)
+    except OSError as exc:
+        if exc.errno in {errno.ENOENT, errno.ENOTDIR}:
+            return None
+        raise
     finally:
         if fd >= 0:
             with contextlib.suppress(OSError):
                 os.close(fd)
 
 
+def _parse_retained_intent_records(raw_retained: Any) -> tuple[dict[str, Any], ...] | None:
+    """Validate optional ``retained_records`` entries carried across thaw generations."""
+    if raw_retained is None:
+        return ()
+    if not isinstance(raw_retained, list) or len(raw_retained) > _MAX_RETAINED_INTENT_GUARDS:
+        return None
+    normalized: list[dict[str, Any]] = []
+    for item in raw_retained:
+        if not isinstance(item, Mapping):
+            return None
+        item_keys = set(item.keys())
+        if not item_keys or not item_keys.issubset(
+            {"device_uuid", "record_fingerprint", "record_sha256"}
+        ):
+            return None
+        sha_val = item.get("record_sha256")
+        fp_val = item.get("record_fingerprint")
+        uuid_val = item.get("device_uuid")
+        clean_sha: str | None = None
+        clean_fp: str | None = None
+        clean_uuid: str | None = None
+        if sha_val is not None:
+            if not isinstance(sha_val, str) or not _SHA256_HEX_RE.match(sha_val):
+                return None
+            clean_sha = sha_val
+        if fp_val is not None:
+            if not isinstance(fp_val, str) or not _SHA256_HEX_RE.match(fp_val):
+                return None
+            clean_fp = fp_val
+        if clean_sha is None and clean_fp is None:
+            return None
+        if uuid_val is not None:
+            if not isinstance(uuid_val, str) or not _CANONICAL_UUID_RE.match(uuid_val):
+                return None
+            clean_uuid = uuid_val.lower()
+        normalized.append(
+            {
+                "device_uuid": clean_uuid,
+                "record_fingerprint": clean_fp,
+                "record_sha256": clean_sha,
+            }
+        )
+    return tuple(normalized)
+
+
+def _thaw_intent_guarded_entries(
+    parsed: Mapping[str, Any],
+) -> tuple[tuple[str | None, str | None, str | None], ...]:
+    """Return ``(record_fingerprint, record_sha256, device_uuid)`` for primary + retained guards."""
+    entries: list[tuple[str | None, str | None, str | None]] = [
+        (
+            parsed.get("record_fingerprint"),
+            parsed.get("record_sha256"),
+            parsed.get("device_uuid"),
+        )
+    ]
+    for item in parsed.get("retained_records") or ():
+        if isinstance(item, Mapping):
+            entries.append(
+                (
+                    item.get("record_fingerprint"),
+                    item.get("record_sha256"),
+                    item.get("device_uuid"),
+                )
+            )
+    return tuple(entries)
+
+
+def _has_unreadable_thaw_intent_dir(freeze_dir: Path) -> bool:
+    """Return True iff the fallback ``.thaw-intents`` directory cannot be safely inspected."""
+    fallback_dir = freeze_dir.parent / _THAW_INTENT_FALLBACK_DIRNAME
+    try:
+        fb_st = os.lstat(fallback_dir)
+    except OSError as exc:
+        return exc.errno not in {errno.ENOENT, errno.ENOTDIR}
+    if not stat.S_ISDIR(fb_st.st_mode):
+        return True
+    try:
+        with os.scandir(fallback_dir) as entries:
+            for _ in entries:
+                pass
+    except OSError as exc:
+        return exc.errno not in {errno.ENOENT, errno.ENOTDIR}
+    return False
+
+
+def _parse_thaw_intent(doc: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Validate a persisted thaw-intent journal payload; return normalized dict or None."""
+    if not isinstance(doc, Mapping):
+        return None
+    required_keys = {
+        "device",
+        "device_uuid",
+        "record_sha256",
+        "started_at",
+        "state_filename",
+    }
+    keys = set(doc.keys())
+    if not required_keys.issubset(keys) or not keys.issubset(
+        required_keys | {"record_fingerprint", "retained_records"}
+    ):
+        return None
+    device = doc.get("device")
+    state_filename = doc.get("state_filename")
+    record_sha256 = doc.get("record_sha256")
+    started_at = doc.get("started_at")
+    raw_uuid = doc.get("device_uuid")
+    raw_fp = doc.get("record_fingerprint")
+    retained_records = _parse_retained_intent_records(doc.get("retained_records"))
+    if retained_records is None:
+        return None
+    if (
+        not isinstance(device, str)
+        or not _SAFE_NAME_RE.match(device)
+        or not isinstance(state_filename, str)
+        or state_filename != f"{device}.json"
+        or not isinstance(record_sha256, str)
+        or not _SHA256_HEX_RE.match(record_sha256)
+        or not isinstance(started_at, str)
+        or not started_at.strip()
+        or _has_control_chars(started_at)
+    ):
+        return None
+    record_fingerprint: str | None = None
+    if raw_fp is not None:
+        if not isinstance(raw_fp, str) or not _SHA256_HEX_RE.match(raw_fp):
+            return None
+        record_fingerprint = raw_fp
+    try:
+        datetime.fromisoformat(started_at)
+    except ValueError:
+        return None
+    device_uuid: str | None = None
+    if raw_uuid is not None:
+        if not isinstance(raw_uuid, str) or not _CANONICAL_UUID_RE.match(raw_uuid):
+            return None
+        device_uuid = raw_uuid.lower()
+    return {
+        "device": device,
+        "device_uuid": device_uuid,
+        "state_filename": state_filename,
+        "record_sha256": record_sha256,
+        "record_fingerprint": record_fingerprint,
+        "retained_records": retained_records,
+        "started_at": started_at,
+    }
+
+
+def _parse_thaw_repair_marker(doc: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Validate a durable empty-truncation repair completion marker."""
+    if not isinstance(doc, Mapping):
+        return None
+    if set(doc.keys()) != {
+        "device",
+        "repaired_empty",
+        "state_dev",
+        "state_filename",
+        "state_ino",
+        "thawed_at",
+    }:
+        return None
+    if doc.get("repaired_empty") is not True:
+        return None
+    device = doc.get("device")
+    state_filename = doc.get("state_filename")
+    state_dev = doc.get("state_dev")
+    state_ino = doc.get("state_ino")
+    thawed_at = doc.get("thawed_at")
+    if (
+        not isinstance(device, str)
+        or not _SAFE_NAME_RE.match(device)
+        or not isinstance(state_filename, str)
+        or state_filename != f"{device}.json"
+        or isinstance(state_dev, bool)
+        or not isinstance(state_dev, int)
+        or state_dev < 0
+        or isinstance(state_ino, bool)
+        or not isinstance(state_ino, int)
+        or state_ino < 0
+        or not isinstance(thawed_at, str)
+        or not thawed_at.strip()
+        or _has_control_chars(thawed_at)
+    ):
+        return None
+    try:
+        datetime.fromisoformat(thawed_at)
+    except ValueError:
+        return None
+    return {
+        "device": device,
+        "repaired_empty": True,
+        "state_filename": state_filename,
+        "state_dev": state_dev,
+        "state_ino": state_ino,
+        "thawed_at": thawed_at,
+    }
+
+
+def _is_trusted_repaired_empty_record(freeze_dir: Path, state_file: Path) -> bool:
+    """Return True iff ``state_file`` is an empty regular file matching a trusted repair marker."""
+    name = state_file.name
+    if not name.endswith(".json"):
+        return False
+    stem = name[:-5]
+    if not _SAFE_NAME_RE.match(stem):
+        return False
+    try:
+        st = os.lstat(state_file)
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode) or st.st_size != 0:
+        return False
+    for marker_path in _thaw_repair_marker_paths(freeze_dir, stem):
+        doc = _read_bounded_json_file(marker_path, max_bytes=4096)
+        parsed = _parse_thaw_repair_marker(doc)
+        if (
+            parsed is not None
+            and parsed["state_filename"] == name
+            and parsed["state_dev"] == st.st_dev
+            and parsed["state_ino"] == st.st_ino
+        ):
+            return True
+    return False
+
+
+def _read_bounded_json_with_bytes(
+    path: Path, *, max_bytes: int, raise_on_io_error: bool = False
+) -> tuple[dict[str, Any], bytes | None]:
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = -1
+    try:
+        fd = os.open(path, open_flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            if raise_on_io_error:
+                raise IphoneBridgeError(f"Freeze record {path.name!r} is not a regular file")
+            return {}, None
+        if st.st_size > max_bytes:
+            return {}, None
+        chunks: list[bytes] = []
+        total = 0
+        while total <= max_bytes:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                return {}, None
+            chunks.append(chunk)
+        raw_bytes = b"".join(chunks)
+        raw_text = raw_bytes.decode("utf-8")
+        _check_json_nesting_depth(raw_text)
+        parsed = _strict_json_loads(raw_text)
+        return (parsed, raw_bytes) if isinstance(parsed, dict) else ({}, None)
+    except OSError as exc:
+        if raise_on_io_error and exc.errno not in {errno.ENOENT, errno.ENOTDIR}:
+            raise
+        return {}, None
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
+        return {}, None
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+def _read_bounded_json_file(
+    path: Path, *, max_bytes: int, raise_on_io_error: bool = False
+) -> dict[str, Any]:
+    doc, _raw = _read_bounded_json_with_bytes(
+        path, max_bytes=max_bytes, raise_on_io_error=raise_on_io_error
+    )
+    return doc
+
+
+def _read_strict_freeze_json_with_bytes(
+    path: Path, *, max_bytes: int
+) -> tuple[dict[str, Any], bytes] | None:
+    """Strictly read a freeze JSON file and its raw bytes in a single bounded open/read.
+
+    Returns ``None`` only when the file disappeared (``ENOENT``/``ENOTDIR``) before open.
+    Raises :class:`IphoneBridgeError` naming ``path.name`` for any I/O error, non-regular file,
+    oversized payload, excessive JSON nesting depth, invalid UTF-8/JSON, or non-object JSON
+    document.
+    """
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = -1
+    try:
+        fd = os.open(path, open_flags)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise IphoneBridgeError(f"Freeze record {path.name!r} is not a regular file")
+        if st.st_size > max_bytes:
+            raise IphoneBridgeError(
+                f"Freeze record {path.name!r} exceeds maximum size of {max_bytes} bytes"
+            )
+        chunks: list[bytes] = []
+        total = 0
+        while total <= max_bytes:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise IphoneBridgeError(
+                    f"Freeze record {path.name!r} exceeds maximum size of {max_bytes} bytes"
+                )
+            chunks.append(chunk)
+        raw_bytes = b"".join(chunks)
+        raw_text = raw_bytes.decode("utf-8")
+        _check_json_nesting_depth(raw_text)
+        parsed = _strict_json_loads(raw_text)
+        if not isinstance(parsed, dict):
+            raise IphoneBridgeError(f"Invalid freeze record {path.name!r}: expected JSON object")
+        return parsed, raw_bytes
+    except OSError as exc:
+        if exc.errno in {errno.ENOENT, errno.ENOTDIR}:
+            return None
+        raise IphoneBridgeError(f"Cannot read freeze record {path.name!r}: {exc}") from exc
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
+        raise IphoneBridgeError(f"Invalid freeze record {path.name!r}: {exc}") from exc
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+def _read_strict_freeze_json_file(path: Path, *, max_bytes: int) -> dict[str, Any] | None:
+    """Strictly read a freeze JSON file, distinguishing vanished from invalid/unreadable files."""
+    res = _read_strict_freeze_json_with_bytes(path, max_bytes=max_bytes)
+    return res[0] if res is not None else None
+
+
 @contextlib.contextmanager
 def _dir_advisory_lock(directory: Path, lock_name: str) -> Iterator[None]:
+    depths: dict[tuple[str, str], int] | None = getattr(_ADVISORY_LOCK_STATE, "depths", None)
+    if depths is None:
+        depths = {}
+        _ADVISORY_LOCK_STATE.depths = depths
+    lock_key = (os.path.realpath(str(directory)), lock_name)
+    if depths.get(lock_key, 0) > 0:
+        depths[lock_key] += 1
+        try:
+            yield
+        finally:
+            depths[lock_key] -= 1
+            if depths[lock_key] <= 0:
+                depths.pop(lock_key, None)
+        return
     lock_path = directory / lock_name
     open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     fd = -1
@@ -458,12 +966,15 @@ def _dir_advisory_lock(directory: Path, lock_name: str) -> Iterator[None]:
                 raise HostCheckError(f"Lock path is not a regular file: {lock_path}")
             fcntl.flock(fd, fcntl.LOCK_EX)
             locked = True
+            depths[lock_key] = 1
         except HostCheckError:
             raise
         except OSError as exc:
             raise HostCheckError(f"Failed to acquire lock {lock_path}: {exc}") from exc
         yield
     finally:
+        if locked:
+            depths.pop(lock_key, None)
         if fd >= 0:
             try:
                 if locked:
@@ -490,6 +1001,8 @@ class FrozenDeviceRecord:
     pids: tuple[tuple[int, int], ...] = ()  # (pid, starttime_ticks)
     cgroup_dev: int | None = None
     cgroup_ino: int | None = None
+    device_uuid: str | None = None
+    thaw_recovery_needed: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -502,6 +1015,10 @@ class FrozenDeviceRecord:
         if self.cgroup_dev is not None and self.cgroup_ino is not None:
             payload["cgroup_dev"] = self.cgroup_dev
             payload["cgroup_ino"] = self.cgroup_ino
+        if self.device_uuid is not None:
+            payload["device_uuid"] = self.device_uuid
+        if self.thaw_recovery_needed:
+            payload["thaw_recovery_needed"] = True
         return payload
 
     @classmethod
@@ -543,13 +1060,15 @@ class FrozenDeviceRecord:
             cg_ino = raw_ino
         parsed_pids: list[tuple[int, int]] = []
         raw_pids = doc.get("pids")
-        if isinstance(raw_pids, list):
+        if method == "sigstop":
+            if not isinstance(raw_pids, list) or not raw_pids:
+                return None
             for entry in raw_pids:
                 if not isinstance(entry, dict):
-                    continue
+                    return None
                 p = entry.get("pid")
                 st = entry.get("starttime")
-                if (
+                if not (
                     isinstance(p, int)
                     and not isinstance(p, bool)
                     and 1 < p <= _MAX_LINUX_PID
@@ -557,7 +1076,38 @@ class FrozenDeviceRecord:
                     and not isinstance(st, bool)
                     and 0 <= st <= _MAX_STARTTIME_TICKS
                 ):
+                    return None
+                parsed_pids.append((p, st))
+        else:
+            if cg_file is None or cg_dev is None or cg_ino is None:
+                return None
+            if raw_pids is not None:
+                if not isinstance(raw_pids, list):
+                    return None
+                for entry in raw_pids:
+                    if not isinstance(entry, dict):
+                        return None
+                    p = entry.get("pid")
+                    st = entry.get("starttime")
+                    if not (
+                        isinstance(p, int)
+                        and not isinstance(p, bool)
+                        and 1 < p <= _MAX_LINUX_PID
+                        and isinstance(st, int)
+                        and not isinstance(st, bool)
+                        and 0 <= st <= _MAX_STARTTIME_TICKS
+                    ):
+                        return None
                     parsed_pids.append((p, st))
+        raw_uuid = doc.get("device_uuid")
+        device_uuid: str | None = None
+        if raw_uuid is not None:
+            if not isinstance(raw_uuid, str) or not _CANONICAL_UUID_RE.match(raw_uuid):
+                return None
+            device_uuid = raw_uuid.lower()
+        raw_recovery = doc.get("thaw_recovery_needed", False)
+        if not isinstance(raw_recovery, bool):
+            return None
         return cls(
             device=device,
             method=method,
@@ -566,21 +1116,128 @@ class FrozenDeviceRecord:
             pids=tuple(parsed_pids),
             cgroup_dev=cg_dev,
             cgroup_ino=cg_ino,
+            device_uuid=device_uuid,
+            thaw_recovery_needed=raw_recovery,
         )
 
 
-def _read_pidfd_pid(pidfd: int, *, proc_root: Path | None = None) -> int | None:
-    """Read the numeric PID bound to an open pidfd via procfs fdinfo, or None if reaped/absent."""
+def _read_pidfd_pid(
+    pidfd: int,
+    *,
+    proc_root: Path | None = None,
+    raise_on_io_error: bool = False,
+) -> int | None:
+    """Read the numeric PID bound to an open pidfd via procfs fdinfo, or None if reaped.
+
+    When ``raise_on_io_error=True``, disappearing ``fdinfo`` (``ENOENT``), missing ``Pid:``
+    lines, and malformed ``Pid:`` values raise ``OSError`` instead of masquerading as a
+    confirmed reaped process (``Pid: -1``).
+    """
     root = proc_root if proc_root is not None else _PROC_ROOT
     fdinfo_path = root / "self" / "fdinfo" / str(pidfd)
-    text = _read_bounded_sysfs_text(fdinfo_path, max_bytes=4096)
+    text = _read_bounded_sysfs_text(
+        fdinfo_path,
+        max_bytes=4096,
+        raise_on_io_error=raise_on_io_error,
+        raise_on_enoent=raise_on_io_error,
+    )
     if text is None:
         return None
     for line in text.splitlines():
         if line.startswith("Pid:"):
             tok = line.partition(":")[2].strip()
-            return _parse_bounded_ascii_int(tok, min_val=1, max_val=_MAX_LINUX_PID)
+            if tok == "-1":
+                return None
+            parsed = _parse_bounded_ascii_int(tok, min_val=1, max_val=_MAX_LINUX_PID)
+            if parsed is None and raise_on_io_error:
+                raise OSError(errno.EIO, f"Malformed Pid field in {fdinfo_path}: {tok!r}")
+            return parsed
+    if raise_on_io_error:
+        raise OSError(errno.EIO, f"Missing Pid field in {fdinfo_path}")
     return None
+
+
+_SYS_PIDFD_SEND_SIGNAL = 424
+_SYS_PIDFD_OPEN = 434
+_UNIFIED_PIDFD_ARCHES = frozenset({"x86_64", "amd64", "aarch64", "arm64"})
+_PIDFD_LIBC: Any | None = None
+_PIDFD_LIBC_INITIALIZED = False
+_PIDFD_LIBC_LOCK = threading.Lock()
+
+
+def _load_linux_pidfd_libc() -> Any | None:
+    """Lazily load libc for Linux pidfd syscalls when Python lacks os.pidfd_open."""
+    global _PIDFD_LIBC, _PIDFD_LIBC_INITIALIZED
+    if _PIDFD_LIBC_INITIALIZED:
+        return _PIDFD_LIBC
+    with _PIDFD_LIBC_LOCK:
+        if _PIDFD_LIBC_INITIALIZED:
+            return _PIDFD_LIBC
+        if sys.platform == "linux" and platform.machine().lower() in _UNIFIED_PIDFD_ARCHES:
+            try:
+                import ctypes
+
+                libc = ctypes.CDLL(None, use_errno=True)
+                libc.syscall.restype = ctypes.c_long
+                _PIDFD_LIBC = libc
+            except OSError:
+                _PIDFD_LIBC = None
+        _PIDFD_LIBC_INITIALIZED = True
+        return _PIDFD_LIBC
+
+
+def _pidfd_open(pid: int, flags: int = 0) -> int:
+    """Open a Linux pidfd via ``os.pidfd_open`` or direct ``SYS_pidfd_open`` fallback."""
+    native = getattr(os, "pidfd_open", None)
+    if callable(native):
+        return int(native(pid, flags))
+    libc = _load_linux_pidfd_libc()
+    if libc is not None:
+        import ctypes
+
+        ctypes.set_errno(0)
+        fd = int(
+            libc.syscall(
+                ctypes.c_long(_SYS_PIDFD_OPEN),
+                ctypes.c_int(int(pid)),
+                ctypes.c_uint(int(flags)),
+            )
+        )
+        if fd < 0:
+            err = ctypes.get_errno() or errno.ENOSYS
+            raise OSError(err, os.strerror(err))
+        return fd
+    raise OSError(errno.ENOSYS, "pidfd_open is unavailable on this platform")
+
+
+def _pidfd_send_signal(pidfd: int, sig: int, flags: int = 0) -> None:
+    """Signal a Linux pidfd via ``signal.pidfd_send_signal`` or ``SYS_pidfd_send_signal``."""
+    native = getattr(signal, "pidfd_send_signal", None)
+    if callable(native):
+        if flags:
+            native(pidfd, sig, None, flags)
+        else:
+            native(pidfd, sig)
+        return
+    libc = _load_linux_pidfd_libc()
+    if libc is not None:
+        import ctypes
+
+        ctypes.set_errno(0)
+        rc = int(
+            libc.syscall(
+                ctypes.c_long(_SYS_PIDFD_SEND_SIGNAL),
+                ctypes.c_int(int(pidfd)),
+                ctypes.c_int(int(sig)),
+                ctypes.c_void_p(0),
+                ctypes.c_uint(int(flags)),
+            )
+        )
+        if rc < 0:
+            err = ctypes.get_errno() or errno.ENOSYS
+            raise OSError(err, os.strerror(err))
+        return
+    raise OSError(errno.ENOSYS, "pidfd_send_signal is unavailable on this platform")
 
 
 def _open_verified_pidfd(
@@ -590,23 +1247,54 @@ def _open_verified_pidfd(
     *,
     proc_root: Path | None = None,
 ) -> int | None:
-    """Open a pidfd and verify UID + start-time against that handle (PID-reuse safe)."""
+    """Open a pidfd and verify UID + start-time against that handle (PID-reuse safe).
+
+    Returns ``None`` only when the PID is confirmed gone or no longer matches the
+    recorded identity. Propagates ``OSError`` on indeterminate ``/proc`` or ``fdinfo``
+    read failures (e.g., ``EMFILE``, ``EIO``, ``EACCES``) so callers fail closed and
+    preserve freeze recovery records.
+    """
     if isinstance(pid, bool) or not isinstance(pid, int) or not (1 < pid <= _MAX_LINUX_PID):
         return None
     pidfd = -1
     try:
         try:
-            pidfd = os.pidfd_open(pid, 0)
+            pidfd = _pidfd_open(pid, 0)
         except ProcessLookupError:
             return None
-        cur = _read_proc_uid_and_starttime(pid, proc_root=proc_root)
-        if cur is None or cur[0] != expected_uid or cur[1] != expected_starttime:
-            return None
+        cur = _read_proc_uid_and_starttime(pid, proc_root=proc_root, raise_on_io_error=True)
         # Verify the open pidfd is still attached to the same live PID (not reaped/reused).
         # On real Linux (proc_root is None), require a matching /proc/self/fdinfo/<pidfd>.
         # In synthetic proc_root unit tests, enforce it whenever self/fdinfo/<pidfd> exists.
-        if proc_root is None or (proc_root / "self" / "fdinfo" / str(pidfd)).exists():
-            bound_pid = _read_pidfd_pid(pidfd, proc_root=proc_root)
+        check_fdinfo = proc_root is None
+        if not check_fdinfo and proc_root is not None:
+            try:
+                os.lstat(proc_root / "self" / "fdinfo" / str(pidfd))
+                check_fdinfo = True
+            except FileNotFoundError:
+                check_fdinfo = False
+        if cur is None:
+            # ENOENT on /proc/<pid>/status or stat after pidfd_open succeeded can occur under
+            # hidepid while the process is still alive. Confirm exit via pidfd fdinfo before
+            # treating the PID as gone; fail closed if live or uncheckable.
+            if not check_fdinfo:
+                raise OSError(
+                    errno.EIO,
+                    f"Cannot confirm exit of PID {pid}: /proc/{pid}/status or stat missing and "
+                    "pidfd fdinfo unavailable",
+                )
+            bound_pid = _read_pidfd_pid(pidfd, proc_root=proc_root, raise_on_io_error=True)
+            if bound_pid is None:
+                return None
+            raise OSError(
+                errno.EIO,
+                f"PID {pid} is still live via pidfd (Pid={bound_pid}) while "
+                f"/proc/{pid}/status or stat is inaccessible",
+            )
+        if cur[0] != expected_uid or cur[1] != expected_starttime:
+            return None
+        if check_fdinfo:
+            bound_pid = _read_pidfd_pid(pidfd, proc_root=proc_root, raise_on_io_error=True)
             if bound_pid != pid:
                 return None
         out_fd, pidfd = pidfd, -1
@@ -617,16 +1305,31 @@ def _open_verified_pidfd(
                 os.close(pidfd)
 
 
-def _read_proc_uid_and_starttime(
-    pid: int, *, proc_root: Path | None = None
-) -> tuple[int, int] | None:
-    """Return (real_uid, starttime_ticks) for a live Linux PID, or None if unavailable."""
+def _read_proc_uid_state_and_starttime(
+    pid: int,
+    *,
+    proc_root: Path | None = None,
+    raise_on_io_error: bool = False,
+) -> tuple[int, str, int] | None:
+    """Return (real_uid, proc_state, starttime_ticks) for a live Linux PID, or None."""
     if isinstance(pid, bool) or not isinstance(pid, int) or not (1 < pid <= _MAX_LINUX_PID):
         return None
     root = proc_root if proc_root is not None else _PROC_ROOT
-    status_txt = _read_bounded_sysfs_text(root / str(pid) / "status", max_bytes=8192)
-    stat_txt = _read_bounded_sysfs_text(root / str(pid) / "stat", max_bytes=4096)
+    status_txt = _read_bounded_sysfs_text(
+        root / str(pid) / "status",
+        max_bytes=8192,
+        raise_on_io_error=raise_on_io_error,
+    )
+    stat_txt = _read_bounded_sysfs_text(
+        root / str(pid) / "stat",
+        max_bytes=4096,
+        raise_on_io_error=raise_on_io_error,
+    )
+    if status_txt is None or stat_txt is None:
+        return None
     if not status_txt or not stat_txt:
+        if raise_on_io_error:
+            raise OSError(errno.EIO, f"Empty procfs status or stat for PID {pid}")
         return None
     uid_val: int | None = None
     for line in status_txt.splitlines():
@@ -636,22 +1339,81 @@ def _read_proc_uid_and_starttime(
                 uid_val = _parse_bounded_ascii_int(parts[1], min_val=0, max_val=(1 << 32) - 1)
             break
     if uid_val is None:
+        if raise_on_io_error:
+            raise OSError(errno.EIO, f"Missing or malformed Uid field in /proc/{pid}/status")
         return None
     # /proc/<pid>/stat format: "<pid> (<comm>) <state> <field4> ... <field22=starttime>"
     rparen = stat_txt.rfind(")")
     if rparen < 0:
+        if raise_on_io_error:
+            raise OSError(errno.EIO, f"Malformed /proc/{pid}/stat (missing closing parenthesis)")
         return None
     after = stat_txt[rparen + 1 :].split()
     # Field 3 is after[0] (state), so field 22 (starttime) is after[19].
     if len(after) < 20:
+        if raise_on_io_error:
+            raise OSError(errno.EIO, f"Truncated /proc/{pid}/stat for PID {pid}")
+        return None
+    state_char = after[0]
+    if len(state_char) != 1 or not state_char.isascii() or not state_char.isalpha():
+        if raise_on_io_error:
+            raise OSError(errno.EIO, f"Malformed state field in /proc/{pid}/stat")
         return None
     start_ticks = _parse_bounded_ascii_int(after[19], min_val=0, max_val=_MAX_STARTTIME_TICKS)
     if start_ticks is None:
+        if raise_on_io_error:
+            raise OSError(errno.EIO, f"Malformed starttime field in /proc/{pid}/stat")
         return None
-    return uid_val, start_ticks
+    return uid_val, state_char, start_ticks
 
 
-def _read_proc_cmdline_args(pid: int, *, proc_root: Path | None = None) -> list[str]:
+def _read_proc_uid_and_starttime(
+    pid: int,
+    *,
+    proc_root: Path | None = None,
+    raise_on_io_error: bool = False,
+) -> tuple[int, int] | None:
+    """Return (real_uid, starttime_ticks) for a live Linux PID, or None if unavailable."""
+    info = _read_proc_uid_state_and_starttime(
+        pid, proc_root=proc_root, raise_on_io_error=raise_on_io_error
+    )
+    if info is None:
+        return None
+    return info[0], info[2]
+
+
+def _is_verified_foreign_uid(pid: int, my_uid: int, *, proc_root: Path | None = None) -> bool:
+    """Return True iff ``/proc/<pid>/status`` is readable and proves foreign UID ownership."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or not (1 < pid <= _MAX_LINUX_PID):
+        return False
+    root = proc_root if proc_root is not None else _PROC_ROOT
+    try:
+        status_txt = _read_bounded_sysfs_text(root / str(pid) / "status", max_bytes=8192)
+    except OSError:
+        return False
+    if not status_txt:
+        return False
+    for line in status_txt.splitlines():
+        if line.startswith("Uid:"):
+            parts = line.split()[1:5]
+            if not parts:
+                return False
+            parsed = [
+                _parse_bounded_ascii_int(tok, min_val=0, max_val=(1 << 32) - 1) for tok in parts
+            ]
+            if any(val is None for val in parsed):
+                return False
+            return all(val != my_uid for val in parsed)
+    return False
+
+
+def _read_proc_cmdline_args(
+    pid: int,
+    *,
+    proc_root: Path | None = None,
+    raise_on_io_error: bool = False,
+    raise_on_enoent: bool = False,
+) -> list[str]:
     if isinstance(pid, bool) or not isinstance(pid, int) or not (1 < pid <= _MAX_LINUX_PID):
         return []
     root = proc_root if proc_root is not None else _PROC_ROOT
@@ -668,7 +1430,11 @@ def _read_proc_cmdline_args(pid: int, *, proc_root: Path | None = None) -> list[
         if not raw:
             return []
         return [part.decode("utf-8", errors="replace") for part in raw.split(b"\x00") if part]
-    except OSError:
+    except OSError as exc:
+        if raise_on_enoent and exc.errno in {errno.ENOENT, errno.ESRCH}:
+            raise
+        if raise_on_io_error and exc.errno not in {errno.ENOENT, errno.ESRCH}:
+            raise
         return []
     finally:
         if fd >= 0:
@@ -676,11 +1442,46 @@ def _read_proc_cmdline_args(pid: int, *, proc_root: Path | None = None) -> list[
                 os.close(fd)
 
 
-def _read_proc_cgroup_v2_relpath(pid: int, *, proc_root: Path | None = None) -> str | None:
+def _probe_pid_liveness_independent(
+    pid: int,
+) -> Literal["exited", "live", "permission_denied", "unknown"]:
+    """Classify a PID via ``os.kill(pid, 0)`` independently of procfs visibility.
+
+    Only ``ESRCH`` confirms exit. ``PermissionError`` (``EPERM``/``EACCES``) can be raised
+    by LSM policies (e.g., AppArmor/SELinux) for same-UID processes and is therefore treated
+    as indeterminate rather than proof of foreign UID ownership.
+    """
+    if isinstance(pid, bool) or not isinstance(pid, int) or not (1 < pid <= _MAX_LINUX_PID):
+        return "unknown"
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return "exited"
+    except PermissionError:
+        return "permission_denied"
+    except OSError as exc:
+        if exc.errno == errno.ESRCH:
+            return "exited"
+        if exc.errno in {errno.EPERM, errno.EACCES}:
+            return "permission_denied"
+        return "unknown"
+    return "live"
+
+
+def _read_proc_cgroup_v2_relpath(
+    pid: int,
+    *,
+    proc_root: Path | None = None,
+    raise_on_io_error: bool = False,
+) -> str | None:
     if isinstance(pid, bool) or not isinstance(pid, int) or not (1 < pid <= _MAX_LINUX_PID):
         return None
     root = proc_root if proc_root is not None else _PROC_ROOT
-    txt = _read_bounded_sysfs_text(root / str(pid) / "cgroup", max_bytes=4096)
+    txt = _read_bounded_sysfs_text(
+        root / str(pid) / "cgroup",
+        max_bytes=4096,
+        raise_on_io_error=raise_on_io_error,
+    )
     if not txt:
         return None
     for line in txt.splitlines():
@@ -698,14 +1499,32 @@ def _build_device_marker_re(device_name: str) -> re.Pattern[str]:
     )
 
 
+def _is_appimage_executable(argv0: str, exe_target: str = "") -> bool:
+    """Return True for AppImage squashfuse mount servers (*.appimage).
+
+    On Linux, AppImage runtimes fork a squashfuse daemon that stays in the caller's
+    cgroup serving /tmp/.mount_x86sim*; stopping a FUSE server risks D-state hangs.
+    Also strips the kernel's ``" (deleted)"`` suffix on unlinked ``/proc/<pid>/exe`` targets.
+    """
+    for candidate in (exe_target, argv0):
+        if not candidate:
+            continue
+        cleaned = candidate.removesuffix(" (deleted)")
+        if Path(cleaned.lower()).name.endswith(".appimage"):
+            return True
+    return False
+
+
 def _is_x86sim_runtime_executable(argv0: str, exe_target: str = "") -> bool:
+    if _is_appimage_executable(argv0, exe_target):
+        return False
     for candidate in (exe_target, argv0):
         if not candidate:
             continue
         low = candidate.lower()
         base = Path(low).name
         if (
-            base in {"x86sim", "x86sim.appimage", "mtlvk", "darling", "simhost", "launchd_sim"}
+            base in {"x86sim", "mtlvk", "darling", "simhost", "launchd_sim"}
             or base.startswith("x86sim-")
             or "/x86sim/" in low
             or "/runtimeroot/" in low
@@ -722,7 +1541,7 @@ def _pid_belongs_to_x86sim_device(
     exe_target: str = "",
     from_device_ps: bool = False,
 ) -> bool:
-    if not args:
+    if not args or _is_appimage_executable(args[0], exe_target):
         return False
     marker_re = _build_device_marker_re(device_name)
     cmdline = " ".join(args)
@@ -736,11 +1555,306 @@ def _pid_belongs_to_x86sim_device(
     return False
 
 
+_EMBEDDED_UUID_RE = re.compile(
+    r"(?<![0-9a-fA-F])[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?![0-9a-fA-F])"
+)
+_PROC_UUID_ENV_KEYS = frozenset(
+    {
+        "SIMULATOR_UDID",
+        "SIMULATOR_DEVICE_UDID",
+        "X86SIM_DEVICE_UDID",
+        "XPC_SIMULATOR_LAUNCHD_NAME",
+        "UDID",
+    }
+)
+_X86SIM_INSTANCE_SCOPE_RE = re.compile(r"^x86sim-[0-9]+\.scope$", re.IGNORECASE)
+
+
+def _read_proc_environ(
+    pid: int,
+    *,
+    proc_root: Path | None = None,
+    raise_on_io_error: bool = False,
+) -> dict[str, str]:
+    """Read bounded ``/proc/<pid>/environ`` KEY=VALUE pairs, returning {} if unavailable."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or not (1 < pid <= _MAX_LINUX_PID):
+        return {}
+    root = proc_root if proc_root is not None else _PROC_ROOT
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    fd = -1
+    try:
+        fd = os.open(root / str(pid) / "environ", open_flags)
+        raw = os.read(fd, 65536)
+        if not raw:
+            return {}
+        out: dict[str, str] = {}
+        for item in raw.split(b"\x00"):
+            if b"=" not in item:
+                continue
+            k_bytes, v_bytes = item.split(b"=", 1)
+            key = k_bytes.decode("utf-8", errors="replace").strip()
+            if key in _PROC_UUID_ENV_KEYS:
+                out[key] = v_bytes.decode("utf-8", errors="replace").strip()
+        return out
+    except OSError:
+        if raise_on_io_error:
+            raise
+        return {}
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
+def _snapshot_proc_starttimes(
+    *, proc_root: Path | None = None, uid: int | None = None
+) -> dict[int, int]:
+    """Capture a point-in-time ``{pid: starttime}`` map for processes owned by ``uid``."""
+    root = proc_root if proc_root is not None else _PROC_ROOT
+    my_uid = os.geteuid() if uid is None else uid
+    excluded = {1, os.getpid(), os.getppid()}
+    out: dict[int, int] = {}
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return out
+    for entry in entries:
+        pid = _parse_bounded_ascii_int(entry.name, min_val=2, max_val=_MAX_LINUX_PID)
+        if pid is None or pid in excluded:
+            continue
+        info = _read_proc_uid_and_starttime(pid, proc_root=root)
+        if info is not None and info[0] == my_uid:
+            out[pid] = info[1]
+    return out
+
+
+def _pid_uuid_binding(
+    pid: int,
+    args: Sequence[str],
+    *,
+    expected_uuid: str,
+    starttime: int | None = None,
+    ps_uuid_bound_pids: Mapping[int, int] | None = None,
+    proc_root: Path | None = None,
+    env_map: Mapping[str, str] | None = None,
+) -> Literal["match", "mismatch", "unknown"]:
+    """Verify whether ``pid`` carries positive UUID-bound evidence tying it to ``expected_uuid``."""
+    target = expected_uuid.strip().lower()
+    resolved_env = env_map if env_map is not None else _read_proc_environ(pid, proc_root=proc_root)
+    observed_uuids: set[str] = set()
+    for val in resolved_env.values():
+        if _CANONICAL_UUID_RE.match(val):
+            observed_uuids.add(val.lower())
+        else:
+            for match in _EMBEDDED_UUID_RE.findall(val):
+                observed_uuids.add(match.lower())
+    for arg in args:
+        for match in _EMBEDDED_UUID_RE.findall(arg):
+            observed_uuids.add(match.lower())
+    if observed_uuids:
+        if any(u != target for u in observed_uuids):
+            return "mismatch"
+        return "match"
+
+    if ps_uuid_bound_pids and starttime is not None and ps_uuid_bound_pids.get(pid) == starttime:
+        return "match"
+    return "unknown"
+
+
+def _is_x86sim_instance_cgroup_relpath(relpath: str | None, device_name: str) -> bool:
+    """Return True only for a dedicated per-instance x86sim cgroup v2 path."""
+    if not relpath or not relpath.startswith("/"):
+        return False
+    parts = [part for part in relpath.split("/") if part]
+    if not parts:
+        return False
+    leaf = parts[-1]
+    if _cgroup_leaf_matches_device(leaf, device_name):
+        return True
+    return (
+        len(parts) >= 2
+        and parts[-2].lower() == "x86sim.slice"
+        and bool(_X86SIM_INSTANCE_SCOPE_RE.match(leaf))
+    )
+
+
+def _verify_pids_uuid_binding(
+    pids: Sequence[tuple[int, int]],
+    *,
+    device_name: str,
+    expected_uuid: str,
+    ps_uuid_bound_pids: Mapping[int, int] | None = None,
+    proc_root: Path | None = None,
+    cmdline_by_pid: Mapping[int, Sequence[str]] | None = None,
+    pid_uuid_binding_fn: Callable[..., Literal["match", "mismatch", "unknown"]] | None = None,
+    resolve_scopes: bool = False,
+) -> frozenset[str]:
+    """Verify every PID in ``pids`` is bound to ``expected_uuid`` directly or via a dedicated scope.
+
+    Each PID is checked directly first; any ``mismatch`` fails immediately. Helper PIDs inside the
+    same dedicated per-boot ``x86sim.slice/x86sim-<pid>.scope`` (or device-dedicated) cgroup v2
+    as at least one directly UUID-matched process are accepted ONLY when no live process has an
+    unreadable cgroup and no member of that scope carries a conflicting UUID, foreign UID, or
+    unreadable procfs identity/environ. Returns the set of verified dedicated scopes when resolved.
+    """
+    if not pids:
+        return frozenset()
+    root = proc_root if proc_root is not None else _PROC_ROOT
+    bind_fn = pid_uuid_binding_fn if pid_uuid_binding_fn is not None else _pid_uuid_binding
+    direct_status: dict[int, Literal["match", "unknown"]] = {}
+    unknown_pids: list[int] = []
+    for pid, starttime in pids:
+        cmd_args = (
+            cmdline_by_pid[pid]
+            if cmdline_by_pid is not None and pid in cmdline_by_pid
+            else _read_proc_cmdline_args(pid, proc_root=root)
+        )
+        status = bind_fn(
+            pid,
+            cmd_args,
+            expected_uuid=expected_uuid,
+            starttime=starttime,
+            ps_uuid_bound_pids=ps_uuid_bound_pids,
+            proc_root=root,
+        )
+        if status == "mismatch":
+            raise _FreezeIdentityMismatchError(
+                f"Refusing UUID-bound freeze for {device_name!r}: PID {pid} "
+                f"cannot be verified for UUID {expected_uuid!r} (status={status})."
+            )
+        direct_status[pid] = status
+        if status == "unknown":
+            unknown_pids.append(pid)
+
+    if not unknown_pids and not resolve_scopes:
+        return frozenset()
+
+    candidate_scopes: set[str] = set()
+    for pid, status in direct_status.items():
+        if status != "match":
+            continue
+        cg_rel = _read_proc_cgroup_v2_relpath(pid, proc_root=root)
+        if _is_x86sim_instance_cgroup_relpath(cg_rel, device_name) and cg_rel is not None:
+            candidate_scopes.add(cg_rel)
+
+    verified_scopes: set[str] = set()
+    scopes_with_live_match: set[str] = set()
+    if candidate_scopes:
+        verified_scopes = set(candidate_scopes)
+        my_uid = os.geteuid()
+        try:
+            entries = list(root.iterdir())
+        except OSError:
+            verified_scopes.clear()
+            entries = []
+        for entry in entries:
+            if not verified_scopes:
+                break
+            spid = _parse_bounded_ascii_int(entry.name, min_val=2, max_val=_MAX_LINUX_PID)
+            if spid is None:
+                continue
+            try:
+                spid_cg = _read_proc_cgroup_v2_relpath(spid, proc_root=root, raise_on_io_error=True)
+            except OSError:
+                if _probe_pid_liveness_independent(spid) != "exited":
+                    verified_scopes.clear()
+                    break
+                continue
+            if spid_cg is None:
+                if _probe_pid_liveness_independent(spid) != "exited":
+                    verified_scopes.clear()
+                    break
+                continue
+            if spid_cg not in verified_scopes:
+                continue
+            try:
+                sinfo = _read_proc_uid_and_starttime(spid, proc_root=root, raise_on_io_error=True)
+            except OSError:
+                if _probe_pid_liveness_independent(spid) != "exited":
+                    verified_scopes.discard(spid_cg)
+                continue
+            if sinfo is None:
+                if _probe_pid_liveness_independent(spid) != "exited":
+                    verified_scopes.discard(spid_cg)
+                continue
+            if sinfo[0] != my_uid:
+                verified_scopes.discard(spid_cg)
+                continue
+            try:
+                sargs = _read_proc_cmdline_args(
+                    spid, proc_root=root, raise_on_io_error=True, raise_on_enoent=True
+                )
+            except OSError:
+                if _probe_pid_liveness_independent(spid) != "exited":
+                    verified_scopes.discard(spid_cg)
+                continue
+            try:
+                senv = _read_proc_environ(spid, proc_root=root, raise_on_io_error=True)
+            except OSError:
+                if _probe_pid_liveness_independent(spid) != "exited":
+                    verified_scopes.discard(spid_cg)
+                continue
+            sstatus: Literal["match", "mismatch", "unknown"]
+            if bind_fn is _pid_uuid_binding:
+                sstatus = _pid_uuid_binding(
+                    spid,
+                    sargs,
+                    expected_uuid=expected_uuid,
+                    starttime=sinfo[1],
+                    ps_uuid_bound_pids=ps_uuid_bound_pids,
+                    proc_root=root,
+                    env_map=senv,
+                )
+            else:
+                checked_status = _pid_uuid_binding(
+                    spid,
+                    sargs,
+                    expected_uuid=expected_uuid,
+                    starttime=sinfo[1],
+                    ps_uuid_bound_pids=ps_uuid_bound_pids,
+                    proc_root=root,
+                    env_map=senv,
+                )
+                if checked_status == "mismatch":
+                    sstatus = "mismatch"
+                else:
+                    sstatus = bind_fn(
+                        spid,
+                        sargs,
+                        expected_uuid=expected_uuid,
+                        starttime=sinfo[1],
+                        ps_uuid_bound_pids=ps_uuid_bound_pids,
+                        proc_root=root,
+                    )
+            if sstatus == "mismatch":
+                verified_scopes.discard(spid_cg)
+            elif sstatus == "match":
+                scopes_with_live_match.add(spid_cg)
+        verified_scopes &= scopes_with_live_match
+
+    for pid in unknown_pids:
+        cg_rel = _read_proc_cgroup_v2_relpath(pid, proc_root=root)
+        if cg_rel is None or cg_rel not in verified_scopes:
+            raise _FreezeIdentityMismatchError(
+                f"Refusing UUID-bound freeze for {device_name!r}: PID {pid} "
+                f"cannot be verified for UUID {expected_uuid!r} (status=unknown)."
+            )
+    return frozenset(verified_scopes)
+
+
 def _discover_device_pids(
     device_name: str,
     *,
     ps_pids: Sequence[int] = (),
     proc_root: Path | None = None,
+    expected_uuid: str | None = None,
+    ps_uuid_bound_pids: Mapping[int, int] | None = None,
 ) -> list[tuple[int, int]]:
     """Return validated (pid, starttime) tuples owned by the current UID for device_name."""
     root = proc_root if proc_root is not None else _PROC_ROOT
@@ -749,12 +1863,37 @@ def _discover_device_pids(
     parent_pid = os.getppid()
     excluded = {1, self_pid, parent_pid}
     found: dict[int, int] = {}
+    cmdline_by_pid: dict[int, list[str]] = {}
+    deferred_scope_helpers: dict[int, tuple[int, list[str]]] = {}
 
     def _read_exe(p: int) -> str:
         try:
             return os.readlink(root / str(p) / "exe")
         except OSError:
             return ""
+
+    def _record_uuid_candidate(p: int, cmd_args: list[str], starttime: int) -> None:
+        if expected_uuid is not None:
+            status = _pid_uuid_binding(
+                p,
+                cmd_args,
+                expected_uuid=expected_uuid,
+                starttime=starttime,
+                ps_uuid_bound_pids=ps_uuid_bound_pids,
+                proc_root=root,
+            )
+            if status == "mismatch":
+                raise _FreezeIdentityMismatchError(
+                    f"Refusing UUID-bound freeze for {device_name!r}: PID {p} "
+                    f"cannot be verified for UUID {expected_uuid!r} (status={status})."
+                )
+        found[p] = starttime
+        cmdline_by_pid[p] = cmd_args
+
+    def _can_skip_uninspectable_pinned_pid(p: int) -> bool:
+        return _probe_pid_liveness_independent(p) == "exited" or _is_verified_foreign_uid(
+            p, my_uid, proc_root=root
+        )
 
     # 1. Validate explicit PIDs reported by `x86sim --phone <name> ps --json`
     for pid in ps_pids:
@@ -765,34 +1904,159 @@ def _discover_device_pids(
             or pid in excluded
         ):
             continue
-        info = _read_proc_uid_and_starttime(pid, proc_root=root)
-        if info is None or info[0] != my_uid:
+        try:
+            info = _read_proc_uid_and_starttime(
+                pid,
+                proc_root=root,
+                raise_on_io_error=expected_uuid is not None,
+            )
+        except OSError as exc:
+            if _can_skip_uninspectable_pinned_pid(pid):
+                continue
+            raise _FreezeIdentityMismatchError(
+                f"Refusing UUID-bound freeze for {device_name!r}: PID {pid} "
+                f"status/stat could not be inspected ({exc})."
+            ) from exc
+        if info is None:
+            if expected_uuid is not None and not _can_skip_uninspectable_pinned_pid(pid):
+                raise _FreezeIdentityMismatchError(
+                    f"Refusing UUID-bound freeze for {device_name!r}: PID {pid} "
+                    "status/stat unavailable in procfs without confirmed exit or foreign UID."
+                )
             continue
-        args = _read_proc_cmdline_args(pid, proc_root=root)
-        if _pid_belongs_to_x86sim_device(
-            args, device_name, exe_target=_read_exe(pid), from_device_ps=True
+        if info[0] != my_uid:
+            continue
+        try:
+            args = _read_proc_cmdline_args(
+                pid,
+                proc_root=root,
+                raise_on_io_error=expected_uuid is not None,
+                raise_on_enoent=expected_uuid is not None,
+            )
+        except OSError as exc:
+            if _can_skip_uninspectable_pinned_pid(pid):
+                continue
+            raise _FreezeIdentityMismatchError(
+                f"Refusing UUID-bound freeze for {device_name!r}: PID {pid} "
+                f"cmdline could not be inspected ({exc})."
+            ) from exc
+        exe_target = _read_exe(pid)
+        if _is_appimage_executable(args[0] if args else "", exe_target):
+            continue
+        if expected_uuid is not None:
+            _record_uuid_candidate(pid, args, info[1])
+        elif _pid_belongs_to_x86sim_device(
+            args, device_name, exe_target=exe_target, from_device_ps=True
         ):
             found[pid] = info[1]
 
     # 2. Scan proc_root for x86sim/darling/simhost executables strictly matching device-a64-<name>.
     try:
         entries = list(root.iterdir())
-    except OSError:
+    except OSError as exc:
+        if expected_uuid is not None:
+            raise _FreezeIdentityMismatchError(
+                f"Refusing UUID-bound freeze for {device_name!r}: procfs directory "
+                f"{root} could not be scanned ({exc})."
+            ) from exc
         entries = []
     for entry in entries:
         scanned_pid = _parse_bounded_ascii_int(entry.name, min_val=2, max_val=_MAX_LINUX_PID)
         if scanned_pid is None or scanned_pid in excluded or scanned_pid in found:
             continue
-        args = _read_proc_cmdline_args(scanned_pid, proc_root=root)
-        if not _pid_belongs_to_x86sim_device(
-            args, device_name, exe_target=_read_exe(scanned_pid), from_device_ps=False
+        try:
+            args = _read_proc_cmdline_args(
+                scanned_pid,
+                proc_root=root,
+                raise_on_io_error=expected_uuid is not None,
+                raise_on_enoent=expected_uuid is not None,
+            )
+        except OSError as exc:
+            # Skip only when /proc/<pid>/status verifies a foreign UID or kill(pid, 0)
+            # confirms exit (ESRCH). PermissionError from kill(0) is indeterminate.
+            if _can_skip_uninspectable_pinned_pid(scanned_pid):
+                continue
+            raise _FreezeIdentityMismatchError(
+                f"Refusing UUID-bound freeze for {device_name!r}: PID {scanned_pid} "
+                f"cmdline could not be inspected ({exc})."
+            ) from exc
+        exe_target = _read_exe(scanned_pid)
+        if _is_appimage_executable(args[0] if args else "", exe_target):
+            continue
+        matches_device_name = _pid_belongs_to_x86sim_device(
+            args, device_name, exe_target=exe_target, from_device_ps=False
+        )
+        is_runtime_helper = _is_x86sim_runtime_executable(args[0] if args else "", exe_target)
+        in_ps_bound = bool(ps_uuid_bound_pids and scanned_pid in ps_uuid_bound_pids)
+        if not matches_device_name and (
+            expected_uuid is None or not (is_runtime_helper or in_ps_bound)
         ):
             continue
-        info = _read_proc_uid_and_starttime(scanned_pid, proc_root=root)
-        if info is not None and info[0] == my_uid:
+        try:
+            info = _read_proc_uid_and_starttime(
+                scanned_pid,
+                proc_root=root,
+                raise_on_io_error=expected_uuid is not None,
+            )
+        except OSError as exc:
+            if _can_skip_uninspectable_pinned_pid(scanned_pid):
+                continue
+            raise _FreezeIdentityMismatchError(
+                f"Refusing UUID-bound freeze for {device_name!r}: PID {scanned_pid} "
+                f"status/stat could not be inspected ({exc})."
+            ) from exc
+        if info is None:
+            if expected_uuid is not None and not _can_skip_uninspectable_pinned_pid(scanned_pid):
+                raise _FreezeIdentityMismatchError(
+                    f"Refusing UUID-bound freeze for {device_name!r}: PID {scanned_pid} "
+                    "status/stat unavailable in procfs without confirmed exit or foreign UID."
+                )
+            continue
+        if info[0] != my_uid:
+            continue
+        if not matches_device_name and expected_uuid is not None:
+            helper_status = _pid_uuid_binding(
+                scanned_pid,
+                args,
+                expected_uuid=expected_uuid,
+                starttime=info[1],
+                ps_uuid_bound_pids=ps_uuid_bound_pids,
+                proc_root=root,
+            )
+            if helper_status != "match":
+                if in_ps_bound:
+                    raise _FreezeIdentityMismatchError(
+                        f"Refusing UUID-bound freeze for {device_name!r}: PID {scanned_pid} "
+                        f"cannot be verified for UUID {expected_uuid!r} (status={helper_status})."
+                    )
+                if helper_status == "unknown" and is_runtime_helper:
+                    deferred_scope_helpers[scanned_pid] = (info[1], args)
+                continue
             found[scanned_pid] = info[1]
+            cmdline_by_pid[scanned_pid] = args
+            continue
+        _record_uuid_candidate(scanned_pid, args, info[1])
 
-    return sorted(found.items())
+    result = sorted(found.items())
+    if expected_uuid is not None and result:
+        verified_scopes = _verify_pids_uuid_binding(
+            result,
+            device_name=device_name,
+            expected_uuid=expected_uuid,
+            ps_uuid_bound_pids=ps_uuid_bound_pids,
+            proc_root=root,
+            cmdline_by_pid=cmdline_by_pid,
+            resolve_scopes=bool(deferred_scope_helpers),
+        )
+        if verified_scopes and deferred_scope_helpers:
+            for helper_pid, (helper_st, _helper_args) in deferred_scope_helpers.items():
+                if helper_pid in found:
+                    continue
+                helper_cg = _read_proc_cgroup_v2_relpath(helper_pid, proc_root=root)
+                if helper_cg is not None and helper_cg in verified_scopes:
+                    found[helper_pid] = helper_st
+            result = sorted(found.items())
+    return result
 
 
 def _cgroup_leaf_matches_device(leaf_name: str, device_name: str) -> bool:
@@ -802,6 +2066,10 @@ def _cgroup_leaf_matches_device(leaf_name: str, device_name: str) -> bool:
         if leaf in {tok, f"{tok}.scope", f"{tok}.service"}:
             return True
     return False
+
+
+class _FreezeIdentityMismatchError(IphoneBridgeError):
+    """Raised when a UUID-pinned freeze rejects a missing, mismatched, or unbound target."""
 
 
 class _CgroupGoneError(IphoneBridgeError):
@@ -1094,6 +2362,413 @@ def _find_dedicated_cgroup_freeze_file(
                 os.close(fd)
 
 
+def _verify_cgroup_frozen_membership(
+    freeze_file: Path,
+    device_name: str,
+    *,
+    allowed_pids: frozenset[int],
+    post_pids: Sequence[tuple[int, int]],
+    expected_identity: tuple[int, int] | None = None,
+    proc_root: Path | None = None,
+    cgroup_root: Path | None = None,
+) -> None:
+    """Confirm ``freeze_file`` is still frozen=1 and contains every process in ``post_pids``."""
+    cg_root = cgroup_root if cgroup_root is not None else _SYS_CGROUP_ROOT
+    try:
+        resolved_cg_root = cg_root.resolve(strict=True)
+        rel = freeze_file.parent.relative_to(resolved_cg_root)
+        expected_cg_relpath = "/" + "/".join(rel.parts)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise _FreezeIdentityMismatchError(
+            f"Refusing pinned freeze for native device {device_name!r}: "
+            f"could not resolve frozen cgroup path ({exc})."
+        ) from exc
+    try:
+        cg_fd, cg_dir_fd, _dev, _ino = _open_dedicated_cgroup_handles(
+            freeze_file,
+            device_name,
+            cgroup_root=cg_root,
+            open_mode=os.O_RDONLY,
+            allowed_pids=allowed_pids,
+            expected_identity=expected_identity,
+        )
+    except SimboxError as exc:
+        raise _FreezeIdentityMismatchError(
+            f"Refusing pinned freeze for native device {device_name!r}: "
+            f"post-freeze cgroup verification failed ({exc})."
+        ) from exc
+    try:
+        if _read_cgroup_events_frozen(cg_dir_fd) is not True:
+            raise _FreezeIdentityMismatchError(
+                f"Refusing pinned freeze for native device {device_name!r}: "
+                f"cgroup {freeze_file.parent} is no longer in frozen=1 state."
+            )
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(cg_fd)
+        with contextlib.suppress(OSError):
+            os.close(cg_dir_fd)
+    for cand_pid, _cand_st in post_pids:
+        cand_rel = _read_proc_cgroup_v2_relpath(cand_pid, proc_root=proc_root)
+        if cand_rel != expected_cg_relpath:
+            raise _FreezeIdentityMismatchError(
+                f"Refusing pinned freeze for native device {device_name!r}: "
+                f"post-freeze PID {cand_pid} moved out of frozen cgroup "
+                f"{expected_cg_relpath!r} (observed={cand_rel!r})."
+            )
+
+
+_SIGINT_DEFER_DEPTH = 0
+_SIGINT_DEFER_PENDING = False
+_SIGINT_DEFER_PREV_HANDLER: Any = None
+_SIGINT_DEFER_SHOULD_UNBLOCK = False
+
+
+def _record_deferred_sigint(_signum: int, _frame: Any) -> None:
+    global _SIGINT_DEFER_PENDING
+    _SIGINT_DEFER_PENDING = True
+
+
+@contextlib.contextmanager
+def _defer_sigint_core() -> Iterator[None]:
+    """Defer ``SIGINT`` across a short descriptor-open/close and ownership-update section.
+
+    On the main thread, installs a deferring Python ``SIGINT`` handler alongside thread-level
+    ``SIG_BLOCK`` so a ``SIGINT`` delivered to any thread (including an unmasked sibling thread)
+    cannot raise ``KeyboardInterrupt`` between ``os.close(fd)`` and clearing ownership. On
+    non-main threads, blocks ``SIGINT`` on the calling thread (Python only runs signal handlers
+    on the main thread).
+    """
+    global _SIGINT_DEFER_DEPTH, _SIGINT_DEFER_PENDING
+    global _SIGINT_DEFER_PREV_HANDLER, _SIGINT_DEFER_SHOULD_UNBLOCK
+
+    if threading.current_thread() is threading.main_thread():
+        if _SIGINT_DEFER_DEPTH == 0:
+            prev_handler: Any = None
+            installed_handler = False
+            should_unblock = False
+            try:
+                _SIGINT_DEFER_PENDING = False
+                cur = signal.getsignal(signal.SIGINT)
+                if callable(cur):
+                    prev_handler = signal.signal(signal.SIGINT, _record_deferred_sigint)
+                    installed_handler = True
+                if hasattr(signal, "pthread_sigmask"):
+                    try:
+                        prev_mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+                        should_unblock = signal.SIGINT not in prev_mask
+                    except (OSError, ValueError):
+                        should_unblock = False
+            except BaseException:
+                pending_on_err = False
+                try:
+                    if should_unblock and hasattr(signal, "pthread_sigmask"):
+                        with contextlib.suppress(OSError, ValueError):
+                            signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT})
+                    pending_on_err = _SIGINT_DEFER_PENDING
+                    _SIGINT_DEFER_PENDING = False
+                finally:
+                    if installed_handler:
+                        with contextlib.suppress(OSError, ValueError):
+                            signal.signal(signal.SIGINT, prev_handler)
+                if _SIGINT_DEFER_PENDING:
+                    pending_on_err = True
+                    _SIGINT_DEFER_PENDING = False
+                if pending_on_err:
+                    if should_unblock or not callable(prev_handler):
+                        with contextlib.suppress(OSError, ValueError):
+                            signal.raise_signal(signal.SIGINT)
+                    else:
+                        prev_handler(signal.SIGINT, None)
+                raise
+            _SIGINT_DEFER_PREV_HANDLER = prev_handler
+            _SIGINT_DEFER_SHOULD_UNBLOCK = should_unblock
+        _SIGINT_DEFER_DEPTH += 1
+        try:
+            yield
+        finally:
+            _SIGINT_DEFER_DEPTH -= 1
+            if _SIGINT_DEFER_DEPTH == 0:
+                prev = _SIGINT_DEFER_PREV_HANDLER
+                unblock = _SIGINT_DEFER_SHOULD_UNBLOCK
+                _SIGINT_DEFER_PREV_HANDLER = None
+                _SIGINT_DEFER_SHOULD_UNBLOCK = False
+                pending = False
+                try:
+                    if unblock and hasattr(signal, "pthread_sigmask"):
+                        with contextlib.suppress(OSError, ValueError):
+                            signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT})
+                    pending = _SIGINT_DEFER_PENDING
+                    _SIGINT_DEFER_PENDING = False
+                finally:
+                    if prev is not None:
+                        with contextlib.suppress(OSError, ValueError):
+                            signal.signal(signal.SIGINT, prev)
+                if _SIGINT_DEFER_PENDING:
+                    pending = True
+                    _SIGINT_DEFER_PENDING = False
+                if pending:
+                    if unblock or not callable(prev):
+                        signal.raise_signal(signal.SIGINT)
+                    else:
+                        prev(signal.SIGINT, None)
+        return
+
+    if not hasattr(signal, "pthread_sigmask"):
+        yield
+        return
+    try:
+        prev = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+    except (OSError, ValueError):
+        yield
+        return
+    should_unblock = signal.SIGINT not in prev
+    try:
+        yield
+    finally:
+        if should_unblock:
+            with contextlib.suppress(OSError, ValueError):
+                signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGINT})
+
+
+@contextlib.contextmanager
+def _defer_sigint() -> Iterator[None]:
+    """Defer ``SIGINT`` across a short descriptor-open/close and ownership-update section."""
+    with _defer_sigint_core():
+        yield
+
+
+_RETAINED_FD_OWNERS_LOCK = threading.Lock()
+_RETAINED_FD_CLAIM_LOCK = threading.Lock()
+_RETAINED_FD_OWNERS: list[tuple[Any, Callable[[], bool], Callable[[], None]]] = []
+_RETAINED_FD_ATEXIT_REGISTERED = False
+
+
+def _retain_unclosed_owner(
+    owner_key: Any,
+    has_remaining: Callable[[], bool],
+    drain_fn: Callable[[], None],
+) -> None:
+    """Keep an untouched descriptor owner alive across unwinding until protected cleanup runs."""
+    global _RETAINED_FD_ATEXIT_REGISTERED
+    if not has_remaining():
+        return
+    with _RETAINED_FD_OWNERS_LOCK:
+        if any(existing_key == owner_key for existing_key, _, _ in _RETAINED_FD_OWNERS):
+            return
+        _RETAINED_FD_OWNERS.append((owner_key, has_remaining, drain_fn))
+        if not _RETAINED_FD_ATEXIT_REGISTERED:
+            atexit.register(_drain_retained_unclosed_fds)
+            _RETAINED_FD_ATEXIT_REGISTERED = True
+
+
+def _drain_retained_owners_protected() -> None:
+    """Drain retained descriptor owners while caller is already inside ``_defer_sigint_core``."""
+    with _RETAINED_FD_OWNERS_LOCK:
+        if not _RETAINED_FD_OWNERS:
+            return
+        pending = list(_RETAINED_FD_OWNERS)
+        _RETAINED_FD_OWNERS.clear()
+    still_pending: list[tuple[Any, Callable[[], bool], Callable[[], None]]] = []
+    for owner_key, has_remaining, drain_fn in pending:
+        if not has_remaining():
+            continue
+        with contextlib.suppress(BaseException):
+            drain_fn()
+        if has_remaining():
+            still_pending.append((owner_key, has_remaining, drain_fn))
+    if still_pending:
+        with _RETAINED_FD_OWNERS_LOCK:
+            existing_keys = {k for k, _, _ in _RETAINED_FD_OWNERS}
+            for item in still_pending:
+                if item[0] not in existing_keys and item[1]():
+                    _RETAINED_FD_OWNERS.append(item)
+
+
+def _drain_retained_unclosed_fds() -> int:
+    """Attempt protected cleanup for any descriptors retained after entry-deferral failure.
+
+    Returns the number of retained owners still remaining (0 when all drained cleanly).
+    """
+    with _RETAINED_FD_OWNERS_LOCK:
+        if not _RETAINED_FD_OWNERS:
+            return 0
+    for _ in range(4):
+        with _RETAINED_FD_OWNERS_LOCK:
+            if not _RETAINED_FD_OWNERS:
+                return 0
+        with contextlib.suppress(BaseException), _defer_sigint_core():
+            _drain_retained_owners_protected()
+    with _RETAINED_FD_OWNERS_LOCK:
+        return len(_RETAINED_FD_OWNERS)
+
+
+def _run_deferred_drain(
+    owner_key: Any,
+    has_remaining: Callable[[], bool],
+    drain_fn: Callable[[], None],
+    exc_box: list[BaseException],
+) -> BaseException | None:
+    """Run ``drain_fn`` only while SIGINT is deferred; retain untouched owners if entry fails.
+
+    Untouched descriptors remain owned whenever deferral entry is interrupted before
+    ``drain_fn`` starts, and retries always run under ``_defer_sigint()`` or the protected
+    ``_defer_sigint_core()`` fallback so an interrupt cannot clear ownership before ``close``.
+    If all protected entry attempts fail, the untouched owner is registered in
+    ``_RETAINED_FD_OWNERS`` so it survives stack unwinding and is drained on the next protected
+    cleanup or at process exit without ever retrying a close that already ran.
+    """
+    for _ in range(2):
+        if not has_remaining():
+            return exc_box[0] if exc_box else None
+        try:
+            with _defer_sigint():
+                drain_fn()
+                if _RETAINED_FD_OWNERS:
+                    _drain_retained_owners_protected()
+        except BaseException as exc:
+            if not exc_box:
+                exc_box.append(exc)
+    for _ in range(8):
+        if not has_remaining():
+            break
+        try:
+            with _defer_sigint_core():
+                drain_fn()
+                if _RETAINED_FD_OWNERS:
+                    _drain_retained_owners_protected()
+        except BaseException as exc:
+            if not exc_box:
+                exc_box.append(exc)
+    if has_remaining():
+        _retain_unclosed_owner(owner_key, has_remaining, drain_fn)
+    return exc_box[0] if exc_box else None
+
+
+def _close_fd_slots(
+    fds: list[int],
+    *,
+    closer: Callable[[int], None] | None = None,
+) -> BaseException | None:
+    """Close every open descriptor in ``fds`` once with SIGINT deferred across close and clear.
+
+    Each slot remains owned until it is exclusively claimed under ``_RETAINED_FD_CLAIM_LOCK``
+    inside the SIGINT-deferred section immediately before ``close(fd)``. Concurrent drains
+    (e.g., a retained-owner drain racing with caller cleanup) can therefore never close the
+    same descriptor twice or touch a reused descriptor number. If entry into ``_defer_sigint()``
+    is interrupted before closing starts, untouched slots remain owned (and are retained across
+    unwinding if all entry attempts fail) before returning the first captured interruption.
+    """
+    with _RETAINED_FD_CLAIM_LOCK:
+        if all(fd < 0 for fd in fds):
+            return None
+    exc_box: list[BaseException] = []
+
+    def _has_remaining() -> bool:
+        with _RETAINED_FD_CLAIM_LOCK:
+            return any(fd >= 0 for fd in fds)
+
+    def _drain() -> None:
+        close_fn = os.close if closer is None else closer
+        for idx in range(len(fds)):
+            with _RETAINED_FD_CLAIM_LOCK:
+                fd = fds[idx]
+                if fd < 0:
+                    continue
+                fds[idx] = -1
+            try:
+                close_fn(fd)
+            except OSError:
+                pass
+            except BaseException as exc:
+                if not exc_box:
+                    exc_box.append(exc)
+
+    return _run_deferred_drain(("slots", id(fds)), _has_remaining, _drain, exc_box)
+
+
+def _close_tracked_handles(
+    handles: list[tuple[int, int, int]],
+    *,
+    closer: Callable[[int], None] | None = None,
+) -> None:
+    """Close every pidfd in ``handles`` once with SIGINT deferred and exclusive handle claims."""
+    with _RETAINED_FD_CLAIM_LOCK:
+        if not handles:
+            return
+    exc_box: list[BaseException] = []
+
+    def _has_remaining() -> bool:
+        with _RETAINED_FD_CLAIM_LOCK:
+            return bool(handles)
+
+    def _drain() -> None:
+        close_fn = os.close if closer is None else closer
+        while True:
+            with _RETAINED_FD_CLAIM_LOCK:
+                if not handles:
+                    break
+                _pid, _st, fd = handles.pop()
+            try:
+                close_fn(fd)
+            except OSError:
+                pass
+            except BaseException as exc:
+                if not exc_box:
+                    exc_box.append(exc)
+
+    first_exc = _run_deferred_drain(("handles", id(handles)), _has_remaining, _drain, exc_box)
+    if first_exc is not None:
+        raise first_exc
+
+
+def _pop_and_close_last_handle(
+    handles: list[tuple[int, int, int]],
+    *,
+    closer: Callable[[int], None] | None = None,
+) -> None:
+    """Close and remove the latest pidfd in ``handles`` under an exclusive claim."""
+    with _RETAINED_FD_CLAIM_LOCK:
+        if not handles:
+            return
+        target_handle = handles[-1]
+    exc_box: list[BaseException] = []
+    closed_one = False
+
+    def _has_remaining() -> bool:
+        with _RETAINED_FD_CLAIM_LOCK:
+            return not closed_one and target_handle in handles
+
+    def _close_last() -> None:
+        nonlocal closed_one
+        with _RETAINED_FD_CLAIM_LOCK:
+            if closed_one:
+                return
+            if handles and handles[-1] == target_handle:
+                handles.pop()
+            elif target_handle in handles:
+                handles.remove(target_handle)
+            else:
+                closed_one = True
+                return
+            closed_one = True
+        close_fn = os.close if closer is None else closer
+        _pid, _st, fd = target_handle
+        try:
+            close_fn(fd)
+        except OSError:
+            pass
+        except BaseException as exc:
+            if not exc_box:
+                exc_box.append(exc)
+
+    first_exc = _run_deferred_drain(
+        ("pop_last", id(handles), target_handle), _has_remaining, _close_last, exc_box
+    )
+    if first_exc is not None:
+        raise first_exc
+
+
 def _write_cgroup_freeze_value(
     freeze_file: Path,
     value: str,
@@ -1103,54 +2778,85 @@ def _write_cgroup_freeze_value(
     allowed_pids: frozenset[int] | None = None,
     wait_frozen_timeout: float | None = None,
     expected_identity: tuple[int, int] | None = None,
+    out_identity: list[tuple[int, int]] | None = None,
 ) -> tuple[int, int]:
     if value not in {"0", "1"}:
         raise HostCheckError(f"Invalid cgroup.freeze value: {value!r}")
-    fd, cg_dir_fd, cg_dev, cg_ino = _open_dedicated_cgroup_handles(
-        freeze_file,
-        device_name,
-        cgroup_root=cgroup_root,
-        open_mode=os.O_WRONLY,
-        allowed_pids=allowed_pids,
-        expected_identity=expected_identity,
-    )
-    try:
-        try:
-            os.write(fd, f"{value}\n".encode("ascii"))
-        except OSError as exc:
-            raise IphoneBridgeError(f"Failed to write {value!r} to {freeze_file}: {exc}") from exc
+    fd_slots = [-1, -1]  # slot 0 = cg_dir_fd, slot 1 = freeze fd
+    cleanup_handed_off = False
+    write_attempted = False
+    cg_dev = -1
+    cg_ino = -1
 
-        if value == "1" and wait_frozen_timeout is not None:
-
-            def _try_revert_freeze() -> bool:
+    def _try_revert_freeze() -> bool:
+        if not cleanup_handed_off:
+            freeze_fd = fd_slots[1]
+            if freeze_fd >= 0:
                 with contextlib.suppress(OSError):
-                    os.lseek(fd, 0, os.SEEK_SET)
+                    os.lseek(freeze_fd, 0, os.SEEK_SET)
                 try:
-                    os.write(fd, b"0\n")
+                    os.write(freeze_fd, b"0\n")
                     return True
                 except OSError:
                     return False
+        reopen_slots = [-1, -1]
+        try:
+            with _defer_sigint():
+                re_fd, re_dir_fd, _re_dev, _re_ino = _open_dedicated_cgroup_handles(
+                    freeze_file,
+                    device_name,
+                    cgroup_root=cgroup_root,
+                    open_mode=os.O_WRONLY,
+                    expected_identity=(cg_dev, cg_ino),
+                )
+                reopen_slots[0] = re_dir_fd
+                reopen_slots[1] = re_fd
+            os.write(reopen_slots[1], b"0\n")
+            return True
+        except _CgroupGoneError:
+            return True
+        except (SimboxError, OSError):
+            return False
+        finally:
+            _close_fd_slots(reopen_slots)
 
-            try:
-                reached = _wait_cgroup_frozen(cg_dir_fd, timeout=wait_frozen_timeout)
-            except BaseException as wait_exc:
-                if _try_revert_freeze():
-                    raise
-                raise _CgroupFreezeUncertainError(
-                    f"Interrupted while waiting for cgroup {freeze_file.parent} to reach frozen=1 "
-                    "and failed to revert cgroup.freeze to 0; freeze state was recorded so "
-                    f"you can recover with 'simbox turbo thaw {device_name}'",
-                    cgroup_dev=cg_dev,
-                    cgroup_ino=cg_ino,
-                    cause=wait_exc,
-                ) from wait_exc
+    try:
+        with _defer_sigint():
+            fd, cg_dir_fd, cg_dev, cg_ino = _open_dedicated_cgroup_handles(
+                freeze_file,
+                device_name,
+                cgroup_root=cgroup_root,
+                open_mode=os.O_WRONLY,
+                allowed_pids=allowed_pids,
+                expected_identity=expected_identity,
+            )
+            fd_slots[0] = cg_dir_fd
+            fd_slots[1] = fd
+        payload = f"{value}\n".encode("ascii")
+        if value == "1" and out_identity is not None:
+            out_identity.clear()
+            out_identity.append((cg_dev, cg_ino))
+        write_attempted = True
+        try:
+            os.write(fd_slots[1], payload)
+        except OSError as exc:
+            write_attempted = False
+            if out_identity is not None:
+                out_identity.clear()
+            raise IphoneBridgeError(f"Failed to write {value!r} to {freeze_file}: {exc}") from exc
 
+        if value == "1" and wait_frozen_timeout is not None:
+            reached = _wait_cgroup_frozen(fd_slots[0], timeout=wait_frozen_timeout)
             if not reached:
                 if _try_revert_freeze():
+                    write_attempted = False
+                    if out_identity is not None:
+                        out_identity.clear()
                     raise IphoneBridgeError(
                         f"Timed out waiting for cgroup {freeze_file.parent} to reach frozen=1 "
                         f"within {wait_frozen_timeout:.1f}s; freeze request was reverted"
                     )
+                write_attempted = False
                 raise _CgroupFreezeUncertainError(
                     f"Timed out waiting for cgroup {freeze_file.parent} to reach frozen=1 "
                     "and failed to revert cgroup.freeze to 0; freeze state was recorded so "
@@ -1158,16 +2864,39 @@ def _write_cgroup_freeze_value(
                     cgroup_dev=cg_dev,
                     cgroup_ino=cg_ino,
                 )
+
+        cleanup_handed_off = True
+        close_exc = _close_fd_slots(fd_slots)
+        if close_exc is not None:
+            raise close_exc
         return cg_dev, cg_ino
+    except IphoneBridgeError:
+        raise
+    except BaseException as exc:
+        if value == "1" and write_attempted:
+            if _try_revert_freeze():
+                if out_identity is not None:
+                    out_identity.clear()
+                raise
+            raise _CgroupFreezeUncertainError(
+                f"Interrupted during cgroup freeze for {freeze_file.parent} "
+                "and failed to revert cgroup.freeze to 0; freeze state was recorded so "
+                f"you can recover with 'simbox turbo thaw {device_name}'",
+                cgroup_dev=cg_dev,
+                cgroup_ino=cg_ino,
+                cause=exc,
+            ) from exc
+        raise
     finally:
-        with contextlib.suppress(OSError):
-            os.close(fd)
-        with contextlib.suppress(OSError):
-            os.close(cg_dir_fd)
+        _close_fd_slots(fd_slots)
 
 
 # Public aliases for clean sibling imports
 MAX_FREEZE_STATE_BYTES = _MAX_FREEZE_STATE_BYTES
+MAX_FREEZE_JSON_DEPTH = _MAX_FREEZE_JSON_DEPTH
+THAW_INTENT_SUFFIX = _THAW_INTENT_SUFFIX
+THAW_REPAIR_SUFFIX = _THAW_REPAIR_SUFFIX
+THAW_INTENT_FALLBACK_DIRNAME = _THAW_INTENT_FALLBACK_DIRNAME
 MAX_LINUX_PID = _MAX_LINUX_PID
 MAX_STARTTIME_TICKS = _MAX_STARTTIME_TICKS
 MAX_PASSTHROUGH_ARGS = _MAX_PASSTHROUGH_ARGS
@@ -1197,6 +2926,7 @@ THRESHOLD_RE = _THRESHOLD_RE
 FEATURE_LINE_RE = _FEATURE_LINE_RE
 CgroupGoneError = _CgroupGoneError
 CgroupFreezeUncertainError = _CgroupFreezeUncertainError
+FreezeIdentityMismatchError = _FreezeIdentityMismatchError
 validate_safe_name = _validate_safe_name
 validate_filter_text = _validate_filter_text
 validate_value_text = _validate_value_text
@@ -1215,16 +2945,48 @@ validate_translator_kv = _validate_translator_kv
 validate_limit_kv = _validate_limit_kv
 read_bounded_sysfs_text = _read_bounded_sysfs_text
 read_bounded_json_file = _read_bounded_json_file
+read_bounded_json_with_bytes = _read_bounded_json_with_bytes
+read_strict_freeze_json_file = _read_strict_freeze_json_file
+read_strict_freeze_json_with_bytes = _read_strict_freeze_json_with_bytes
+check_json_nesting_depth = _check_json_nesting_depth
+is_thawed_tombstone = _is_thawed_tombstone
+thaw_intent_filename = _thaw_intent_filename
+thaw_intent_paths = _thaw_intent_paths
+intent_basename_from_filename = _intent_basename_from_filename
+thaw_repair_marker_filename = _thaw_repair_marker_filename
+thaw_repair_marker_paths = _thaw_repair_marker_paths
+hash_freeze_record_bytes = _hash_freeze_record_bytes
+freeze_record_fingerprint = _freeze_record_fingerprint
+read_regular_file_bytes_bounded = _read_regular_file_bytes_bounded
+parse_thaw_intent = _parse_thaw_intent
+thaw_intent_guarded_entries = _thaw_intent_guarded_entries
+has_unreadable_thaw_intent_dir = _has_unreadable_thaw_intent_dir
+MAX_RETAINED_INTENT_GUARDS = _MAX_RETAINED_INTENT_GUARDS
+parse_thaw_repair_marker = _parse_thaw_repair_marker
+is_trusted_repaired_empty_record = _is_trusted_repaired_empty_record
 dir_advisory_lock = _dir_advisory_lock
 read_pidfd_pid = _read_pidfd_pid
+pidfd_open = _pidfd_open
+pidfd_send_signal = _pidfd_send_signal
 open_verified_pidfd = _open_verified_pidfd
 read_proc_uid_and_starttime = _read_proc_uid_and_starttime
+read_proc_uid_state_and_starttime = _read_proc_uid_state_and_starttime
+probe_pid_liveness_independent = _probe_pid_liveness_independent
 read_proc_cmdline_args = _read_proc_cmdline_args
 read_proc_cgroup_v2_relpath = _read_proc_cgroup_v2_relpath
+pid_uuid_binding = _pid_uuid_binding
+verify_pids_uuid_binding = _verify_pids_uuid_binding
+snapshot_proc_starttimes = _snapshot_proc_starttimes
 discover_device_pids = _discover_device_pids
 open_dedicated_cgroup_handles = _open_dedicated_cgroup_handles
 open_dedicated_cgroup_freeze_fd = _open_dedicated_cgroup_freeze_fd
 read_cgroup_events_frozen = _read_cgroup_events_frozen
 wait_cgroup_frozen = _wait_cgroup_frozen
 find_dedicated_cgroup_freeze_file = _find_dedicated_cgroup_freeze_file
+defer_sigint = _defer_sigint
+drain_retained_unclosed_fds = _drain_retained_unclosed_fds
+close_fd_slots = _close_fd_slots
+close_tracked_handles = _close_tracked_handles
+pop_and_close_last_handle = _pop_and_close_last_handle
+verify_cgroup_frozen_membership = _verify_cgroup_frozen_membership
 write_cgroup_freeze_value = _write_cgroup_freeze_value

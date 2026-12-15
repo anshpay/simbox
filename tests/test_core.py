@@ -6,10 +6,12 @@ import hashlib
 import http.client
 import io
 import os
+import socket
 import stat
 import subprocess
 import sys
 import tarfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -744,6 +746,103 @@ class TestCoreNetAndArchive:
                 )
             assert not dest_conflict.exists()
 
+    @pytest.mark.parametrize(
+        ("socket_timeout", "budget"), [(2.0, 0.2), (0.1, 2.0)], ids=["deadline", "shorter-socket"]
+    )
+    def test_deadline_bounds_blocking_socket_read(
+        self, socket_timeout: float, budget: float
+    ) -> None:
+        server, client = socket.socketpair()
+        with server, client, http.client.HTTPResponse(client) as resp:
+            client.settimeout(socket_timeout)
+            # Leave the peer open without sending the promised body.
+            server.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n")
+            resp.begin()
+            started = time.monotonic()
+            with pytest.raises(EngineInstallError, match="deadline"):
+                read_bounded_stream(resp, max_bytes=1024, deadline=started + budget, url="console")
+            assert time.monotonic() - started < 0.8
+            assert client.gettimeout() == socket_timeout
+
+    @pytest.mark.parametrize("original", [12.0, None, 0.0])
+    def test_reused_connection_preserves_timeout(self, original: float | None) -> None:
+        server, client = socket.socketpair()
+        with server, client:
+            client.settimeout(original)
+            for body in (b"{}", b"[]"):
+                server.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n" + body)
+                with http.client.HTTPResponse(client) as resp:
+                    resp.begin()
+                    result = read_bounded_stream(
+                        resp, max_bytes=2, deadline=time.monotonic() + 0.2, url="console"
+                    )
+                    assert result == body
+                    assert client.gettimeout() == original
+
+    def test_size_limit_restores_explicit_socket_timeout(self) -> None:
+        server, client = socket.socketpair()
+        with server, client, client.makefile("rb") as stream:
+            client.settimeout(12.0)
+            server.sendall(b"abc")
+            with pytest.raises(EngineInstallError, match="size limit"):
+                read_bounded_stream(
+                    stream, max_bytes=2, deadline=time.monotonic() + 0.2, url="console", sock=client
+                )
+            assert client.gettimeout() == 12.0
+
+    def test_nonblocking_socket_waits_for_delayed_undeclared_length_body(self) -> None:
+        server, client = socket.socketpair()
+        headers_sent = threading.Event()
+
+        def peer() -> None:
+            server.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+            headers_sent.set()
+            time.sleep(0.05)
+            server.sendall(b"delayed-body")
+            server.shutdown(socket.SHUT_WR)
+
+        writer = threading.Thread(target=peer, daemon=True)
+        writer.start()
+        try:
+            with server, client, http.client.HTTPResponse(client) as resp:
+                assert headers_sent.wait(timeout=1.0)
+                client.settimeout(2.0)
+                resp.begin()
+                client.settimeout(0.0)
+                body = read_bounded_stream(
+                    resp, max_bytes=1024, deadline=time.monotonic() + 1.0, url="console"
+                )
+                assert body == b"delayed-body"
+                assert client.gettimeout() == 0.0
+        finally:
+            writer.join(timeout=2.0)
+
+    def test_nonblocking_socket_stalled_undeclared_length_body_times_out(self) -> None:
+        server, client = socket.socketpair()
+        with server, client, http.client.HTTPResponse(client) as resp:
+            server.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+            client.settimeout(2.0)
+            resp.begin()
+            client.settimeout(0.0)
+            with pytest.raises(EngineInstallError, match="deadline"):
+                read_bounded_stream(
+                    resp, max_bytes=1024, deadline=time.monotonic() + 0.15, url="console"
+                )
+            assert client.gettimeout() == 0.0
+
+    def test_nonblocking_stream_returning_none_raises_instead_of_truncating(self) -> None:
+        class _NoneStream:
+            def __init__(self) -> None:
+                self.headers: dict[str, str] = {}
+
+            def read1(self, _n: int) -> bytes | None:
+                return None
+
+        with pytest.raises(EngineInstallError, match="nonblocking stream"):
+            read_bounded_stream(
+                _NoneStream(), max_bytes=1024, deadline=time.monotonic() + 1.0, url="console"
+            )
+
 
 class TestCoreSubprocAndHost:
     def test_bounded_capture_drains_both_pipes_and_keeps_exit_status(self) -> None:
@@ -775,6 +874,101 @@ class TestCoreSubprocAndHost:
                 timeout=0.1,
                 max_bytes=64,
             )
+
+    def test_run_bounded_stage_out_distinguishes_pre_launch_from_post_launch(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import errno
+        import selectors
+
+        from simbox.core import subproc as core_subproc
+
+        # Invalid max_bytes fails before entering Popen ("pre_launch").
+        stage_bad_bytes: list[str] = []
+        with pytest.raises(ValueError, match="max_bytes must be positive"):
+            run_bounded(
+                [sys.executable, "-c", "pass"],
+                env={},
+                cwd=None,
+                timeout=5.0,
+                max_bytes=0,
+                stage_out=stage_bad_bytes,
+            )
+        assert stage_bad_bytes == ["pre_launch"]
+
+        # Selector creation failure happens before entering Popen ("pre_launch").
+        stage_selector: list[str] = []
+        real_selector = core_subproc.selectors.DefaultSelector
+        monkeypatch.setattr(
+            core_subproc.selectors,
+            "DefaultSelector",
+            lambda *_a, **_kw: (_ for _ in ()).throw(OSError(errno.EMFILE, "selector EMFILE")),
+        )
+        with pytest.raises(OSError, match="selector EMFILE"):
+            run_bounded(
+                [sys.executable, "-c", "pass"],
+                env={},
+                cwd=None,
+                timeout=5.0,
+                max_bytes=64,
+                stage_out=stage_selector,
+            )
+        assert stage_selector == ["pre_launch"]
+        monkeypatch.setattr(core_subproc.selectors, "DefaultSelector", real_selector)
+
+        # Popen raising EMFILE or EIO reports "spawning" so callers can distinguish confirmed
+        # pre-exec/pipe-setup errors from ambiguous post-fork errpipe errors.
+        real_popen = core_subproc.subprocess.Popen
+        for err_no, msg in ((errno.EMFILE, "Too many open files"), (errno.EIO, "errpipe EIO")):
+            stage_spawn: list[str] = []
+            monkeypatch.setattr(
+                core_subproc.subprocess,
+                "Popen",
+                lambda *_a, _e=err_no, _m=msg, **_kw: (_ for _ in ()).throw(OSError(_e, _m)),
+            )
+            with pytest.raises(OSError, match=msg):
+                run_bounded(
+                    [sys.executable, "-c", "pass"],
+                    env={},
+                    cwd=None,
+                    timeout=5.0,
+                    max_bytes=64,
+                    stage_out=stage_spawn,
+                )
+            assert stage_spawn == ["spawning"]
+        monkeypatch.setattr(core_subproc.subprocess, "Popen", real_popen)
+
+        # Post-launch selector.register raising ValueError reports "launched".
+        stage_post_val: list[str] = []
+        monkeypatch.setattr(
+            selectors.DefaultSelector,
+            "register",
+            lambda *_a, **_kw: (_ for _ in ()).throw(ValueError("bad fd")),
+        )
+        with pytest.raises(ValueError, match="bad fd"):
+            run_bounded(
+                [sys.executable, "-c", "pass"],
+                env={},
+                cwd=None,
+                timeout=5.0,
+                max_bytes=64,
+                stage_out=stage_post_val,
+            )
+        assert stage_post_val == ["launched"]
+
+        # Normal run reports "launched".
+        monkeypatch.undo()
+        stage_ok: list[str] = []
+        res = run_bounded(
+            [sys.executable, "-c", "print('ok')"],
+            env={},
+            cwd=None,
+            timeout=5.0,
+            max_bytes=64,
+            stage_out=stage_ok,
+        )
+        assert res.returncode == 0
+        assert stage_ok == ["launched"]
 
     def test_c_locale_env_and_run_argv(self) -> None:
         env = c_locale_env()

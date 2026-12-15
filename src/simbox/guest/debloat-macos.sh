@@ -29,6 +29,8 @@ SSHD_TARGET_CONF=""
 SSHD_LOCK_DIR=""
 UI_STATE_LOCK_DIR=""
 UI_STATE_TMP=""
+TIMEOUT_WORK_DIR=""
+TIMEOUT_SEQ=0
 TIMEOUT_FLAG_TMP=""
 TIMEOUT_OUT_FILE=""
 TIMEOUT_CAPTURED_OUT=""
@@ -235,7 +237,7 @@ _sbx_kill_tree() {
 
 cleanup_timeout_temps() {
   if [[ -n "${TIMEOUT_WD_PID:-}" ]]; then
-    _sbx_kill_tree "$TIMEOUT_WD_PID" TERM
+    kill -TERM "$TIMEOUT_WD_PID" 2>/dev/null || true
     wait "$TIMEOUT_WD_PID" 2>/dev/null || true
     TIMEOUT_WD_PID=""
   fi
@@ -262,13 +264,53 @@ cleanup_timeout_temps() {
     TIMEOUT_CMD_PID=""
   fi
   if [[ -n "${TIMEOUT_FLAG_TMP:-}" ]]; then
-    rm -f -- "$TIMEOUT_FLAG_TMP" </dev/null >/dev/null 2>&1 || true
+    if [[ -e "$TIMEOUT_FLAG_TMP" ]]; then
+      rm -f -- "$TIMEOUT_FLAG_TMP" </dev/null >/dev/null 2>&1 || true
+    fi
     TIMEOUT_FLAG_TMP=""
   fi
   if [[ -n "${TIMEOUT_OUT_FILE:-}" ]]; then
-    rm -f -- "$TIMEOUT_OUT_FILE" </dev/null >/dev/null 2>&1 || true
+    if [[ -e "$TIMEOUT_OUT_FILE" ]]; then
+      rm -f -- "$TIMEOUT_OUT_FILE" </dev/null >/dev/null 2>&1 || true
+    fi
     TIMEOUT_OUT_FILE=""
   fi
+  if [[ -n "${TIMEOUT_WORK_DIR:-}" ]]; then
+    rm -rf -- "$TIMEOUT_WORK_DIR" </dev/null >/dev/null 2>&1 || true
+    TIMEOUT_WORK_DIR=""
+  fi
+}
+
+_ensure_timeout_work_dir() {
+  if [[ -n "${TIMEOUT_WORK_DIR:-}" && -d "$TIMEOUT_WORK_DIR" ]]; then
+    return 0
+  fi
+  TIMEOUT_WORK_DIR=""
+  local work_dir=""
+
+  PENDING_SIGNAL=0
+  trap 'PENDING_SIGNAL=129' HUP
+  trap 'PENDING_SIGNAL=130' INT
+  trap 'PENDING_SIGNAL=143' TERM
+
+  work_dir="$(mktemp -d "${TMPDIR:-/tmp}/.simbox-to.XXXXXX" </dev/null 2>/dev/null || mktemp -d "/tmp/.simbox-to.XXXXXX" </dev/null 2>/dev/null || true)"
+  if [[ -n "$work_dir" && -d "$work_dir" ]]; then
+    TIMEOUT_WORK_DIR="$work_dir"
+  fi
+
+  install_signal_traps
+
+  if [[ "$PENDING_SIGNAL" -ne 0 ]]; then
+    local sig_exit="$PENDING_SIGNAL"
+    PENDING_SIGNAL=0
+    cleanup_temps
+    exit "$sig_exit"
+  fi
+
+  if [[ -z "${TIMEOUT_WORK_DIR:-}" ]]; then
+    return 1
+  fi
+  return 0
 }
 
 cleanup_temps() {
@@ -295,8 +337,12 @@ run_with_timeout() {
       ;;
   esac
 
-  local flag_file=""
-  flag_file="$(mktemp "${TMPDIR:-/tmp}/.simbox-to.XXXXXX" </dev/null 2>/dev/null || mktemp "/tmp/.simbox-to.XXXXXX" </dev/null 2>/dev/null || true)"
+  if ! _ensure_timeout_work_dir; then
+    echo "simbox: failed to create guest watchdog workspace" >&2
+    return 125
+  fi
+  TIMEOUT_SEQ=$((TIMEOUT_SEQ + 1))
+  local flag_file="${TIMEOUT_WORK_DIR}/flag.${TIMEOUT_SEQ}"
   TIMEOUT_FLAG_TMP="$flag_file"
 
   "$@" &
@@ -305,38 +351,70 @@ run_with_timeout() {
 
   (
     _sbx_slp=""
-    trap 'if [[ -n "${_sbx_slp:-}" ]]; then kill "$_sbx_slp" 2>/dev/null || true; fi; exit 0' TERM INT HUP
+    _sbx_cancel=0
+    trap '_sbx_cancel=1; if [[ -n "${_sbx_slp:-}" ]]; then kill -KILL "$_sbx_slp" 2>/dev/null || true; fi' TERM INT HUP
     elapsed=0
     while [[ "$elapsed" -lt "$secs" ]]; do
-      kill -0 "$cmd_pid" 2>/dev/null || exit 0
+      if [[ "$_sbx_cancel" -ne 0 ]] || ! kill -0 "$cmd_pid" 2>/dev/null; then
+        exit 0
+      fi
       sleep 1 </dev/null >/dev/null 2>&1 &
       _sbx_slp=$!
+      if [[ "$_sbx_cancel" -ne 0 ]]; then
+        kill -KILL "$_sbx_slp" 2>/dev/null || true
+        wait "$_sbx_slp" 2>/dev/null || true
+        exit 0
+      fi
       wait "$_sbx_slp" 2>/dev/null || true
+      if [[ "$_sbx_cancel" -ne 0 ]]; then
+        kill -KILL "$_sbx_slp" 2>/dev/null || true
+        wait "$_sbx_slp" 2>/dev/null || true
+        exit 0
+      fi
       _sbx_slp=""
       elapsed=$((elapsed + 1))
     done
-    if kill -0 "$cmd_pid" 2>/dev/null; then
-      if [[ -n "$flag_file" ]]; then
-        printf '1\n' > "$flag_file" 2>/dev/null || true
-      fi
+    if [[ "$_sbx_cancel" -eq 0 ]] && kill -0 "$cmd_pid" 2>/dev/null; then
+      printf '1\n' > "$flag_file" 2>/dev/null || true
       _SBX_TREE=""
       _sbx_collect_tree "$cmd_pid"
       _wd_tree="$_SBX_TREE"
       _sbx_kill_tree "$cmd_pid" TERM
       # shellcheck disable=SC2086 # Intentional word-splitting of numeric PID list (Bash 3.2).
-      if kill -0 "$cmd_pid" 2>/dev/null || _sbx_any_alive $_wd_tree; then
+      if [[ "$_sbx_cancel" -eq 0 ]] && { kill -0 "$cmd_pid" 2>/dev/null || _sbx_any_alive $_wd_tree; }; then
         sleep 1 </dev/null >/dev/null 2>&1 &
         _sbx_slp=$!
-        wait "$_sbx_slp" 2>/dev/null || true
+        if [[ "$_sbx_cancel" -ne 0 ]]; then
+          kill -KILL "$_sbx_slp" 2>/dev/null || true
+          wait "$_sbx_slp" 2>/dev/null || true
+        else
+          wait "$_sbx_slp" 2>/dev/null || true
+          if [[ "$_sbx_cancel" -ne 0 ]]; then
+            kill -KILL "$_sbx_slp" 2>/dev/null || true
+            wait "$_sbx_slp" 2>/dev/null || true
+          fi
+        fi
         _sbx_slp=""
       fi
       # shellcheck disable=SC2086 # Intentional word-splitting of numeric PID list (Bash 3.2).
-      if kill -0 "$cmd_pid" 2>/dev/null || _sbx_any_alive $_wd_tree; then
+      if [[ "$_sbx_cancel" -eq 0 ]] && { kill -0 "$cmd_pid" 2>/dev/null || _sbx_any_alive $_wd_tree; }; then
         sleep 1 </dev/null >/dev/null 2>&1 &
         _sbx_slp=$!
-        wait "$_sbx_slp" 2>/dev/null || true
+        if [[ "$_sbx_cancel" -ne 0 ]]; then
+          kill -KILL "$_sbx_slp" 2>/dev/null || true
+          wait "$_sbx_slp" 2>/dev/null || true
+        else
+          wait "$_sbx_slp" 2>/dev/null || true
+          if [[ "$_sbx_cancel" -ne 0 ]]; then
+            kill -KILL "$_sbx_slp" 2>/dev/null || true
+            wait "$_sbx_slp" 2>/dev/null || true
+          fi
+        fi
         _sbx_slp=""
       fi
+      # Always enforce SIGKILL on surviving descendants captured in $_wd_tree, even
+      # if the already-expired watchdog is canceled mid-grace after $cmd_pid exited
+      # and reparented a TERM-ignoring grandchild.
       # shellcheck disable=SC2086 # Intentional word-splitting of numeric PID list (Bash 3.2).
       if kill -0 "$cmd_pid" 2>/dev/null || _sbx_any_alive $_wd_tree; then
         _sbx_kill_tree "$cmd_pid" KILL
@@ -353,19 +431,17 @@ run_with_timeout() {
   wait "$cmd_pid" || cmd_rc=$?
   TIMEOUT_CMD_PID=""
 
-  if [[ -n "$flag_file" && -s "$flag_file" ]]; then
+  if [[ -s "$flag_file" ]]; then
     wait "$wd_pid" 2>/dev/null || true
   else
-    _sbx_kill_tree "$wd_pid" TERM
+    kill -TERM "$wd_pid" 2>/dev/null || true
     wait "$wd_pid" 2>/dev/null || true
   fi
   TIMEOUT_WD_PID=""
 
   local timed_out=0
-  if [[ -n "$flag_file" && -s "$flag_file" ]]; then
+  if [[ -s "$flag_file" ]]; then
     timed_out=1
-  fi
-  if [[ -n "$flag_file" ]]; then
     rm -f -- "$flag_file" </dev/null >/dev/null 2>&1 || true
   fi
   TIMEOUT_FLAG_TMP=""
@@ -380,11 +456,12 @@ run_with_timeout_capture() {
   local raw_secs="$1"
   shift
   TIMEOUT_CAPTURED_OUT=""
-  local out_file=""
-  out_file="$(mktemp "${TMPDIR:-/tmp}/.simbox-to.XXXXXX" </dev/null 2>/dev/null || mktemp "/tmp/.simbox-to.XXXXXX" </dev/null 2>/dev/null || true)"
-  if [[ -z "$out_file" ]]; then
-    return 1
+  if ! _ensure_timeout_work_dir; then
+    echo "simbox: failed to create guest watchdog workspace" >&2
+    return 125
   fi
+  TIMEOUT_SEQ=$((TIMEOUT_SEQ + 1))
+  local out_file="${TIMEOUT_WORK_DIR}/out.${TIMEOUT_SEQ}"
   TIMEOUT_OUT_FILE="$out_file"
 
   local rc=0

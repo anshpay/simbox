@@ -14,13 +14,19 @@ from typing import Any, TypeGuard
 
 from simbox._png import parse_and_validate_png_bytes
 from simbox.core.fs import atomic_write_bytes, fsync_dir, read_bounded_regular_bytes
-from simbox.deploy.models import validate_preset_slug
+from simbox.deploy.models import (
+    validate_preset_slug,
+    validate_worker_offline_seconds,
+)
 from simbox.errors import HostCheckError
 from simbox.native import validate_device_name
 
 MAX_FRAME = 6 * 1024 * 1024
 POLL_SECONDS = 4
 OFFLINE_SECONDS = 15
+SHORT_POLL_SECONDS = 0.5
+SHORT_POLL_WINDOW_SECONDS = 8.0
+_JOB_OPS: frozenset[str] = frozenset({"boot", "freeze", "thaw"})
 
 
 def targetable(name: object) -> TypeGuard[str]:
@@ -105,7 +111,12 @@ def worker_result(op: str, data: dict[str, Any]) -> dict[str, Any]:
 
 
 class Relay:
-    def __init__(self, home: Path) -> None:
+    def __init__(self, home: Path, *, offline_seconds: float | None = None) -> None:
+        self._offline_seconds: float | None = (
+            validate_worker_offline_seconds(offline_seconds, label="offline_seconds")
+            if offline_seconds is not None
+            else None
+        )
         self.path = home / "worker.sha256"
         self.lock = threading.Condition()
         self.code = ""
@@ -113,6 +124,7 @@ class Relay:
         self.seen = float("-inf")
         self.pending: dict[str, Pending] = {}
         self.report: dict[str, Any] = {}
+        self._short_poll_until: float = 0.0
         self.closed = False
         try:
             self.digest = read_bounded_regular_bytes(self.path, 64)
@@ -121,9 +133,19 @@ class Relay:
         except OSError as exc:
             raise HostCheckError("Cannot read worker registration") from exc
 
+    def _effective_offline_seconds(self) -> float:
+        return (
+            self._offline_seconds if self._offline_seconds is not None else float(OFFLINE_SECONDS)
+        )
+
     def status(self) -> dict[str, Any]:
         with self.lock:
-            online = time.monotonic() - self.seen < OFFLINE_SECONDS
+            now = time.monotonic()
+            in_flight = bool(self.digest) and any(
+                item.sent and item.result is None and now < item.deadline
+                for item in self.pending.values()
+            )
+            online = (now - self.seen < self._effective_offline_seconds()) or in_flight
             return {
                 "paired": bool(self.digest),
                 "online": online,
@@ -168,6 +190,7 @@ class Relay:
             self.code = ""
             self.seen = float("-inf")
             self.report = {}
+            self._short_poll_until = 0.0
             self.pending.clear()
             self.lock.notify_all()
 
@@ -215,18 +238,30 @@ class Relay:
             if item and item.sent and isinstance(result, dict):
                 item.result = worker_result(item.request["op"], result)
                 self.lock.notify_all()
+            offline_s = self._effective_offline_seconds()
+            poll_timeout = min(float(POLL_SECONDS), max(0.5, offline_s / 3.0))
+            if (
+                not self.report.get("simulator")
+                or self.report.get("job") == "running"
+                or self.seen < self._short_poll_until
+            ):
+                poll_timeout = min(poll_timeout, SHORT_POLL_SECONDS)
             self.lock.wait_for(
                 lambda: (
                     self.closed
                     or not self.authorized(key)
                     or any(not p.sent for p in self.pending.values())
                 ),
-                timeout=POLL_SECONDS,
+                timeout=poll_timeout,
             )
             if self.closed or not self.authorized(key):
                 return None
+            now = time.monotonic()
+            self.seen = now
             for ident, item in self.pending.items():
-                if not item.sent and time.monotonic() < item.deadline:
+                if not item.sent and now < item.deadline:
                     item.sent = True
+                    if item.request.get("op") in _JOB_OPS:
+                        self._short_poll_until = now + SHORT_POLL_WINDOW_SECONDS
                     return {"id": ident, "command": item.request}
             return {}

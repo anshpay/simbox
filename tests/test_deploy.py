@@ -236,6 +236,80 @@ class TestHostCapabilityProbes:
         assert ok is False
         assert "unprivileged_userns_clone=0" in detail
 
+    @pytest.mark.parametrize(
+        ("machine", "kvm", "namespaces"),
+        [("aarch64", False, False), ("arm64", True, True), ("aarch64", True, False)],
+    )
+    def test_arm64_console_and_mesh_without_local_x86sim(
+        self, tmp_path: Path, machine: str, kvm: bool, namespaces: bool
+    ) -> None:
+        paths = SimboxPaths(home=tmp_path / "console")
+        config = DeployConfig(host="127.0.0.1", port=0, auto_token=True)
+        with (
+            patch("simbox.deploy.probe.platform.system", return_value="Linux"),
+            patch("simbox.deploy.probe.platform.machine", return_value=machine),
+            patch("simbox.deploy.probe._has_usable_kvm", return_value=kvm),
+            patch(
+                "simbox.deploy.probe.probe_darling_namespaces",
+                return_value=(namespaces, "available" if namespaces else "blocked"),
+            ),
+            patch("simbox.deploy.probe.has_usable_fuse", return_value=False),
+            patch("simbox.deploy.probe.has_usable_udmabuf", return_value=False),
+            patch("simbox.deploy.probe._probe_disk_free_gb", return_value=32.0),
+        ):
+            server, token, generated = create_deploy_server(paths, config)
+        with server:
+            assert generated and token
+            assert server.mesh is not None and server.mesh.list_nodes() == []
+            manager = server.manager
+            assert manager.start_auto_bootstrap() is None
+            with patch("simbox.deploy.onboarding.get_x86sim_status") as status:
+                status.return_value.installed = False
+                state = manager.snapshot_state()
+            assert state["ok"] is True and state["simulator"] == "unavailable"
+            assert state["onboarding"]["xcode_parts_ready"] is False
+            assert state["onboarding"]["runtimes_ready"] is False
+            caps = state["capabilities"]
+            assert caps["arch"] == "aarch64" and caps["mode"] == "dev-only"
+            assert caps["gpu_vendor"] == "cpu" and not caps["fuse_available"]
+            assert caps["userns_available"] is namespaces
+            assert caps["kvm_available"] is kvm
+            assert "x86sim requires Linux x86_64" in caps["mode_reason"]
+            assert ("native ARM64 macOS VMs" in caps["mode_reason"]) is kvm
+            assert any("/dev/kvm unavailable" in w for w in caps["warnings"]) is not kvm
+            with pytest.raises(HostCheckError, match="dev-only"):
+                manager.trigger_boot_device()
+
+    def test_amd64_with_kvm_namespaces_and_render_node(self, tmp_path: Path) -> None:
+        dri = tmp_path / "dri"
+        dri.mkdir()
+        (dri / "renderD128").touch()
+        with (
+            patch("simbox.deploy.probe.platform.system", return_value="Linux"),
+            patch("simbox.deploy.probe.platform.machine", return_value="AMD64"),
+            patch("simbox.deploy.probe._has_usable_kvm", return_value=True),
+            patch("simbox.deploy.probe.probe_darling_namespaces", return_value=(True, "ok")),
+            patch("simbox.deploy.probe.has_usable_fuse", return_value=True),
+            patch("simbox.deploy.probe.has_usable_udmabuf", return_value=True),
+            patch("simbox.deploy.probe._DEV_DRI", dri),
+            patch("simbox.deploy.probe._probe_disk_free_gb", return_value=32.0),
+        ):
+            report = probe_host_capabilities(SimboxPaths(home=tmp_path), env={})
+        assert report.arch == "x86_64"
+        assert report.mode == "full"
+        assert report.gpu_vendor == "drm"
+        assert report.warnings == ()
+
+    def test_kvm_requires_access_to_the_kvm_api(self) -> None:
+        from simbox.deploy import probe
+
+        with (
+            patch.object(probe, "_DEV_KVM", Path(os.devnull)),
+            patch("simbox.deploy.probe.fcntl.ioctl", side_effect=[PermissionError(), 12]),
+        ):
+            assert not probe._has_usable_kvm()
+            assert probe._has_usable_kvm()
+
     def test_probe_classifies_full_native_and_dev_only(self, tmp_path: Path) -> None:
         paths = SimboxPaths(home=tmp_path / "data")
         paths.home.mkdir(parents=True)
@@ -521,7 +595,9 @@ class TestDeployHttpServer:
         ):
             server, _tok, _gen = create_deploy_server(paths, cfg)
         bound_port = int(server.server_address[1])
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
         thread.start()
         return server, bound_port, thread
 
@@ -567,7 +643,9 @@ class TestDeployHttpServer:
 
         upstream = http.server.HTTPServer(("127.0.0.1", 0), _FakeUpstream)
         upstream_port = int(upstream.server_address[1])
-        upstream_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+        upstream_thread = threading.Thread(
+            target=upstream.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
         upstream_thread.start()
 
         token = "test-deploy-secret-token-12345"
@@ -856,7 +934,9 @@ class TestDeployHttpServer:
 
         upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _LiveUpstream)
         upstream_port = int(upstream.server_address[1])
-        upstream_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+        upstream_thread = threading.Thread(
+            target=upstream.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
         upstream_thread.start()
 
         tok = "live-stream-secret-token-12345"
@@ -971,7 +1051,9 @@ class TestDeployHttpServer:
 
         upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _WsAndApiUpstream)
         upstream_port = int(upstream.server_address[1])
-        upstream_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+        upstream_thread = threading.Thread(
+            target=upstream.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
         upstream_thread.start()
 
         tok = "ws-csp-proxy-secret-token-1234"
@@ -1192,7 +1274,9 @@ class TestDeployHttpServer:
 
         upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _WsEdgeUpstream)
         upstream_port = int(upstream.server_address[1])
-        upstream_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+        upstream_thread = threading.Thread(
+            target=upstream.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
         upstream_thread.start()
 
         tok = "ws-edge-security-token-123456"
@@ -1514,7 +1598,9 @@ class TestDeployHttpServer:
 
         upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _HeaderInspectUpstream)
         upstream_port = int(upstream.server_address[1])
-        upstream_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+        upstream_thread = threading.Thread(
+            target=upstream.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
         upstream_thread.start()
 
         tok = "proxy-hardening-token-123456"
@@ -1625,7 +1711,9 @@ class TestDeployHttpServer:
         ):
             server, _t, _g = create_deploy_server(paths, cfg)
         port = int(server.server_address[1])
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
         thread.start()
         sock = socket.create_connection(("127.0.0.1", port), timeout=5.0)
         try:
@@ -1759,7 +1847,9 @@ class TestDeployHttpServer:
         ):
             server, _t, _g = create_deploy_server(paths, cfg)
         port = int(server.server_address[1])
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
         thread.start()
         try:
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
@@ -1862,6 +1952,38 @@ class TestDeployHttpServer:
             server.server_close()
             thread.join(timeout=5.0)
 
+    @pytest.mark.parametrize("ready", [True, False])
+    def test_boot_job_checks_readiness_before_starting_proxy(
+        self, tmp_path: Path, ready: bool
+    ) -> None:
+        from simbox.native import NativeBootResult
+
+        mgr = OnboardingManager(
+            SimboxPaths(home=tmp_path / "simbox"),
+            DeployConfig(host="127.0.0.1", port=8080),
+            capabilities=_make_fake_caps(),
+        )
+        with (
+            patch("simbox.deploy.onboarding.NativeSimulatorClient") as client,
+            patch.object(mgr, "_ensure_upstream_serve", return_value=True) as proxy,
+            patch.object(mgr, "_probe_native_state", return_value={"engine_installed": False}),
+        ):
+            client.return_value.list_devices.return_value = []
+            client.return_value.start_device.return_value = NativeBootResult(
+                "iphone18", 2.0, ready, "running"
+            )
+            mgr.trigger_boot_device(name="iphone18", preset="iphone-18-pro")
+            mgr.wait_for_shutdown()
+            job = mgr.snapshot_state()["last_job"]
+        if ready:
+            assert job["status"] == "succeeded"
+            proxy.assert_called_once_with()
+        else:
+            assert job["status"] == "failed"
+            assert "iphone18" in job["error"]
+            assert "simbox native devices" in job["hint"]
+            proxy.assert_not_called()
+
     def test_dev_only_mode_blocks_local_boot_cleanly(self, tmp_path: Path) -> None:
         paths = SimboxPaths(home=tmp_path / "simbox")
         cfg = DeployConfig(host="127.0.0.1", port=8080)
@@ -1925,6 +2047,17 @@ class TestServeCliAndUiConsistency:
 
 
 class TestDeployTemplatesCleanRoomAndSyntax:
+    def test_docker_targets_use_native_packages_and_opt_in_bootstrap(self) -> None:
+        instructions = "\n".join(
+            line
+            for line in (REPO_ROOT / "Dockerfile").read_text().splitlines()
+            if not line.lstrip().startswith("#")
+        )
+        assert not re.search(r"amd64|x86[_-]64|x64", instructions, re.IGNORECASE)
+        assert "mesa-vulkan-drivers" in instructions
+        assert "FROM cpu AS runtime" in instructions and "FROM cpu AS gpu" in instructions
+        assert "SIMBOX_AUTO_BOOTSTRAP=0" in instructions
+
     def test_all_deploy_templates_parse_and_contain_zero_apple_assets(self) -> None:
         assert (REPO_ROOT / "Dockerfile").is_file()
         assert (REPO_ROOT / ".dockerignore").is_file()

@@ -81,6 +81,37 @@ def _missing_uid(_uid: int) -> pwd.struct_passwd:
     raise KeyError("no such uid")
 
 
+def test_cocoapods_locale_is_scoped_to_dev_builds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LC_ALL", "C")
+    exe = _make_fake_exe(tmp_path)
+    exe.write_text('#!/bin/sh\nprintf \'%s\\n\' "$LC_ALL" "$@"\n', encoding="utf-8")
+    project = tmp_path / "Café app"
+    project.mkdir()
+    client = NativeTurboClient(binary_path=exe)
+
+    assert client.dev_flutter_build(project, simulator=True).splitlines() == [
+        "C.UTF-8",
+        "dev",
+        "flutter",
+        "build",
+        "--simulator",
+        "--",
+        str(project),
+    ]
+    assert client.dev_pod(["install"], project_dir=project).splitlines()[0] == "C.UTF-8"
+    assert client.dev_build(project).splitlines()[0] == "C.UTF-8"
+    assert client.dev_run(project).splitlines()[0] == "C.UTF-8"
+    assert client.dev_test(project)[1].splitlines()[0] == "C.UTF-8"
+    assert client.dev_ship(project).splitlines()[0] == "C.UTF-8"
+    assert run_x86sim(exe, ["dev", "status", "--json"]).stdout.splitlines()[0] == "C"
+    assert os.environ["LC_ALL"] == "C"
+
+    custom = NativeTurboClient(binary_path=exe, env_overrides={"LC_ALL": "C"})
+    assert custom.dev_flutter_build(project).splitlines()[0] == "C"
+
+
 class TestManagedSwiftToolchainPath:
     @pytest.mark.parametrize("suffix", ["", " "], ids=["plain", "trailing-space"])
     def test_build_env_prepends_xdg_managed_swift_for_all_x86sim_commands(
