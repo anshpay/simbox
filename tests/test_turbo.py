@@ -6,7 +6,6 @@ import os
 import signal
 import struct
 import subprocess
-import sys
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
@@ -10445,7 +10444,8 @@ def test_x86sim_appimage_fuse_excluded_and_launchd_name_uuid_matched(
         if cgroup is not None:
             (pdir / "cgroup").write_text(f"0::{cgroup}\n", encoding="utf-8")
 
-    # AppImage squashfuse server sits in caller's cgroup with no UUID — must be excluded.
+    # AppImage squashfuse server sits in caller's cgroup with no UUID — must be excluded,
+    # including when explicitly passed in ps_pids even if placed in the dedicated scope.
     _mk_proc(
         70001,
         start=100,
@@ -10454,7 +10454,7 @@ def test_x86sim_appimage_fuse_excluded_and_launchd_name_uuid_matched(
             b"x86sim\x00start\x00/home/u/.local/share/x86sim/var/device-a64-iphone18\x00"
         ),
         env=f"T3CODE_THREAD_ID={unrelated_uuid}\x00".encode(),
-        cgroup="/user.slice/user-1000.slice/app.slice/t3code.scope",
+        cgroup="/user.slice/user-1000.slice/user@1000.service/x86sim.slice/x86sim-70000.scope",
     )
     # Real iOS daemon carrying XPC_SIMULATOR_LAUNCHD_NAME + unrelated LaunchInstanceID.
     _mk_proc(
@@ -10489,7 +10489,7 @@ def test_x86sim_appimage_fuse_excluded_and_launchd_name_uuid_matched(
     )
     assert _discover_device_pids(
         "iphone18",
-        ps_pids=[70002],
+        ps_pids=[70001, 70002],
         proc_root=fake_proc,
         expected_uuid=udid_a,
     ) == [(70002, 200)]
@@ -10506,16 +10506,29 @@ def test_x86sim_appimage_fuse_excluded_and_launchd_name_uuid_matched(
 
 @pytest.mark.parametrize(
     "case",
-    ["same_scope", "shared_cgroup", "slice_only", "other_scope", "poisoned_uuid", "poisoned_uid"],
+    [
+        "same_scope",
+        "unnamed_helper_in_scope",
+        "shared_cgroup",
+        "slice_only",
+        "other_scope",
+        "poisoned_uuid",
+        "poisoned_uid",
+        "unreadable_cgroup_live",
+        "unreadable_environ_live",
+    ],
 )
 def test_x86sim_dedicated_instance_scope_uuid_binding(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
 ) -> None:
-    """UUID-pinned freeze accepts helper daemons (mtlvk/simaudio/mdnsresponder) in the same
-    dedicated x86sim.slice/x86sim-<pid>.scope as UUID-verified simulator processes, while
-    failing closed on shared cgroups, other scopes, conflicting UUIDs, or foreign UIDs."""
+    """UUID-pinned freeze accepts helper daemons (device-path and unnamed runtime helpers) in the
+    same dedicated x86sim.slice/x86sim-<pid>.scope as UUID-verified simulator processes, while
+    failing closed on shared cgroups, other scopes, conflicting UUIDs, foreign UIDs, or live
+    processes with unreadable cgroup/environ files."""
+    import errno as errno_mod
     import signal as signal_mod
 
+    from simbox.turbo import freeze as turbo_freeze
     from simbox.turbo import pool as turbo_pool
     from simbox.turbo.freeze import FreezeIdentityMismatchError
 
@@ -10530,6 +10543,7 @@ def test_x86sim_dedicated_instance_scope_uuid_binding(
     scope_a = "/user.slice/user-1000.slice/user@1000.service/x86sim.slice/x86sim-80000.scope"
     helper_cg = {
         "same_scope": scope_a,
+        "unnamed_helper_in_scope": scope_a,
         "shared_cgroup": "/user.slice/user-1000.slice/app.slice/t3code.scope",
         "slice_only": "/user.slice/user-1000.slice/user@1000.service/x86sim.slice",
         "other_scope": (
@@ -10537,6 +10551,8 @@ def test_x86sim_dedicated_instance_scope_uuid_binding(
         ),
         "poisoned_uuid": scope_a,
         "poisoned_uid": scope_a,
+        "unreadable_cgroup_live": scope_a,
+        "unreadable_environ_live": scope_a,
     }[case]
 
     def _mk_proc(
@@ -10580,7 +10596,23 @@ def test_x86sim_dedicated_instance_scope_uuid_binding(
         env=b"PATH=/usr/bin\x00",
         cgroup=helper_cg,
     )
-    if case == "poisoned_uuid":
+    if case == "unnamed_helper_in_scope":
+        # Unnamed x86sim runtime helper in scope_a (included) vs another in an unrelated scope.
+        _mk_proc(
+            80025,
+            start=250,
+            cmdline=b"/opt/x86sim/linux/simaudio\x00--daemon\x00",
+            env=b"PATH=/usr/bin\x00",
+            cgroup=scope_a,
+        )
+        _mk_proc(
+            80026,
+            start=260,
+            cmdline=b"/opt/x86sim/linux/simaudio\x00--other\x00",
+            env=b"PATH=/usr/bin\x00",
+            cgroup="/user.slice/user-1000.slice/user@1000.service/x86sim.slice/x86sim-99999.scope",
+        )
+    elif case == "poisoned_uuid":
         _mk_proc(
             80030,
             start=303,
@@ -10595,6 +10627,39 @@ def test_x86sim_dedicated_instance_scope_uuid_binding(
             start=303,
             cmdline=b"/usr/bin/helper\x00",
             cgroup=scope_a,
+        )
+    elif case == "unreadable_cgroup_live":
+        _mk_proc(
+            80030,
+            uid=my_uid + 1,
+            start=303,
+            cmdline=b"/usr/bin/helper\x00",
+            cgroup=None,
+        )
+        monkeypatch.setattr(
+            turbo_freeze,
+            "_probe_pid_liveness_independent",
+            lambda p: "permission_denied" if p == 80030 else "live",
+        )
+    elif case == "unreadable_environ_live":
+        _mk_proc(
+            80030,
+            start=303,
+            cmdline=b"/usr/bin/helper\x00",
+            cgroup=scope_a,
+        )
+        real_read_env = turbo_freeze._read_proc_environ
+
+        def _env_fault(pid: int, **kw: Any) -> dict[str, str]:
+            if pid == 80030 and kw.get("raise_on_io_error"):
+                raise PermissionError(errno_mod.EACCES, "environ unreadable")
+            return real_read_env(pid, **kw)
+
+        monkeypatch.setattr(turbo_freeze, "_read_proc_environ", _env_fault)
+        monkeypatch.setattr(
+            turbo_freeze,
+            "_probe_pid_liveness_independent",
+            lambda _p: "live",
         )
 
     fd_to_pid_st: dict[int, tuple[int, int]] = {}
@@ -10634,6 +10699,17 @@ def test_x86sim_dedicated_instance_scope_uuid_binding(
         assert rec.device_uuid == udid_a
         assert rec.pids == ((80010, 101), (80020, 202))
         assert signals == [(80010, int(signal_mod.SIGSTOP)), (80020, int(signal_mod.SIGSTOP))]
+    elif case == "unnamed_helper_in_scope":
+        rec = client.freeze_device(
+            "iphone18", proc_root=fake_proc, expected_uuid=udid_a, exclusive_cgroup=False
+        )
+        assert rec.device_uuid == udid_a
+        assert rec.pids == ((80010, 101), (80020, 202), (80025, 250))
+        assert signals == [
+            (80010, int(signal_mod.SIGSTOP)),
+            (80020, int(signal_mod.SIGSTOP)),
+            (80025, int(signal_mod.SIGSTOP)),
+        ]
     else:
         with pytest.raises(FreezeIdentityMismatchError):
             client.freeze_device(
@@ -10643,25 +10719,68 @@ def test_x86sim_dedicated_instance_scope_uuid_binding(
         assert not (paths.native_freeze_dir / "iphone18.json").exists()
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="Linux pidfd syscalls only")
 def test_linux_pidfd_syscall_fallback_when_stdlib_attrs_absent(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """When standalone Linux Python builds omit os.pidfd_open / signal.pidfd_send_signal,
-    direct SYS_pidfd_open / SYS_pidfd_send_signal syscalls work and surface ESRCH properly."""
+    direct SYS_pidfd_open / SYS_pidfd_send_signal fallbacks dispatch syscalls and map errno."""
+    import ctypes
+    import errno as errno_mod
     import signal as signal_mod
 
-    from simbox.turbo.freeze import _pidfd_open, _pidfd_send_signal
+    from simbox.turbo import freeze as turbo_freeze
+    from simbox.turbo.freeze import (
+        _SYS_PIDFD_OPEN,
+        _SYS_PIDFD_SEND_SIGNAL,
+        _pidfd_open,
+        _pidfd_send_signal,
+    )
 
     monkeypatch.delattr(os, "pidfd_open", raising=False)
     monkeypatch.delattr(signal_mod, "pidfd_send_signal", raising=False)
 
-    fd = _pidfd_open(os.getpid(), 0)
-    try:
-        assert fd >= 0
-        _pidfd_send_signal(fd, 0)
-    finally:
-        os.close(fd)
+    calls: list[tuple[int, tuple[int | None, ...]]] = []
+
+    class _FakeLibc:
+        def syscall(self, nr: Any, *args: Any) -> int:
+            raw_nr = int(nr.value)
+            raw_args = tuple(a.value for a in args)
+            calls.append((raw_nr, raw_args))
+            if raw_nr == _SYS_PIDFD_OPEN:
+                pid_val = raw_args[0]
+                if pid_val == 4242:
+                    return 17
+                if pid_val == 9999:
+                    ctypes.set_errno(errno_mod.ESRCH)
+                    return -1
+            if raw_nr == _SYS_PIDFD_SEND_SIGNAL:
+                fd_val, sig_val = raw_args[0], raw_args[1]
+                if fd_val == 17 and sig_val == int(signal_mod.SIGSTOP):
+                    return 0
+                ctypes.set_errno(errno_mod.EPERM)
+                return -1
+            ctypes.set_errno(errno_mod.ENOSYS)
+            return -1
+
+    monkeypatch.setattr(turbo_freeze, "_load_linux_pidfd_libc", lambda: _FakeLibc())
+
+    assert _pidfd_open(4242, 0) == 17
+    _pidfd_send_signal(17, int(signal_mod.SIGSTOP))
+    assert calls == [
+        (_SYS_PIDFD_OPEN, (4242, 0)),
+        (_SYS_PIDFD_SEND_SIGNAL, (17, int(signal_mod.SIGSTOP), None, 0)),
+    ]
 
     with pytest.raises(ProcessLookupError):
-        _pidfd_open(4_194_300, 0)
+        _pidfd_open(9999, 0)
+
+    with pytest.raises(PermissionError):
+        _pidfd_send_signal(18, int(signal_mod.SIGCONT))
+
+    monkeypatch.setattr(turbo_freeze, "_load_linux_pidfd_libc", lambda: None)
+    with pytest.raises(OSError, match="pidfd_open is unavailable") as exc_open:
+        _pidfd_open(4242, 0)
+    assert exc_open.value.errno == errno_mod.ENOSYS
+    with pytest.raises(OSError, match="pidfd_send_signal is unavailable") as exc_send:
+        _pidfd_send_signal(17, int(signal_mod.SIGSTOP))
+    assert exc_send.value.errno == errno_mod.ENOSYS
