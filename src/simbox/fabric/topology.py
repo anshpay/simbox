@@ -1877,12 +1877,14 @@ def _extract_scoped_boot_udid(
     top_id_preextracted: bool = False,
 ) -> str | None:
     """Extract physical device ID from ``res`` and its scoped ``transition_rec``, failing closed."""
-    if isinstance(transition_rec, Mapping) and transition_rec.get("_op_id_conflict") is True:
+    data = res.data if (res is not None and isinstance(res.data, Mapping)) else {}
+    if (
+        isinstance(transition_rec, Mapping) and transition_rec.get("_op_id_conflict") is True
+    ) or data.get("boot_op_id_conflict") is True:
         raise FabricError(
             f"Driver boot transition operation ID mismatch in {res.action if res else 'boot'} "
             f"for {res.device if res else '<unknown>'!r}"
         )
-    data = res.data if (res is not None and isinstance(res.data, Mapping)) else {}
     raw_op_id = data.get("boot_op_id")
     clean_op_id = raw_op_id if isinstance(raw_op_id, str) and raw_op_id else None
     embedded_rec = data.get("boot_transition")
@@ -1897,6 +1899,14 @@ def _extract_scoped_boot_udid(
     if isinstance(effective_rec, Mapping) and effective_rec is not embedded_rec:
         records_to_check.append(("transition", effective_rec))
     if clean_op_id is not None:
+        nested_boot = data.get("boot")
+        if isinstance(nested_boot, Mapping):
+            boot_op = nested_boot.get("op_id")
+            if boot_op is not None and (not isinstance(boot_op, str) or boot_op != clean_op_id):
+                raise FabricError(
+                    f"Driver boot transition op_id {boot_op!r} disagrees with "
+                    f"boot_op_id {clean_op_id!r}"
+                )
         for _label, rec in records_to_check:
             rec_op = rec.get("op_id")
             if rec_op is not None and (not isinstance(rec_op, str) or rec_op != clean_op_id):

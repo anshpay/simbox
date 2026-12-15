@@ -2097,3 +2097,124 @@ def test_round90_remote_mesh_boot_distinguishes_job_op_id_from_worker_inline_op_
         assert (owned, uncertain, uid) == (False, True, None)
     else:
         assert (owned, uncertain, uid) == (True, False, udid_a)
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["repeat", "restart", "late", "nested_only", "conflict_job_eq_boot", "nested_conflict"],
+)
+@pytest.mark.parametrize("valid", [False, True])
+def test_round90_remote_mesh_boot_scope_survives_repeat_restart_eviction_and_all_consumers(
+    case: str, valid: bool
+) -> None:
+    """Mesh-scope88 stateless binding: Worker boot op_id conflicts and valid transport job IDs
+    are bound directly to the response data before overwriting public data['op_id'], surviving
+    repeated job IDs, serialization round-trips with a fresh driver, >1024 subsequent jobs,
+    and working consistently across protocol, topology, and warm_pool."""
+    from unittest.mock import Mock
+
+    from simbox.fabric.drivers.remote_mesh import RemoteMeshClient, RemoteMeshDriver
+    from simbox.fabric.mesh_protocol import MeshJobResult
+    from simbox.fabric.protocol import reconcile_boot_cleanup, resolve_boot_transition_record
+    from simbox.fabric.topology import _extract_scoped_boot_udid, _should_rollback_boot_result
+    from simbox.fabric.warm_pool import _inspect_action_data_identity
+
+    udid_a = "11111111-aaaa-4bbb-8ccc-111111111111"
+    client = Mock(spec=RemoteMeshClient)
+
+    def _make_driver() -> RemoteMeshDriver:
+        return RemoteMeshDriver(
+            client,
+            node_id="worker",
+            backend=BackendKind.LINUX_X86SIM,
+            provenance=HardwareProvenance.LINUX_EMULATED,
+        )
+
+    driver = _make_driver()
+    job = "transport-job"
+    boot = job if case == "conflict_job_eq_boot" else "worker-boot"
+
+    def _submit(ok_scope: bool, job_op: str) -> DriverActionResult:
+        data: dict[str, Any] = {
+            "udid": udid_a,
+            "boot_op_id": boot,
+            "did_transition": True,
+            "op_id": boot if ok_scope else "wrong-boot",
+            "boot_transition": {"op_id": boot, "udid": udid_a, "did_transition": True},
+        }
+        if case == "nested_only":
+            del data["did_transition"]
+            data["boot_transition"]["op_id"] = data.pop("op_id")
+        elif case == "nested_conflict":
+            data["boot"] = {"op_id": data.pop("op_id")}
+        client.submit_job.return_value = MeshJobResult.from_dict(
+            "boot_device",
+            MeshJobResult(
+                ok=True, op="boot_device", data=data, outcome="completed", op_id=job_op
+            ).to_dict(),
+        )
+        return driver.boot_device("phone", op_id=job_op)
+
+    first = _submit(valid, job)
+
+    def _assert_all_consumers(drv: RemoteMeshDriver, res: DriverActionResult) -> None:
+        assert res.data["op_id"] == job
+        owned, _, uncertain, _, uid = reconcile_boot_cleanup(
+            drv, boot_res=res, boot_exc=None, created_by_ensure=False
+        )
+        assert (owned, uncertain, uid) == ((True, False, udid_a) if valid else (False, True, None))
+        trans = resolve_boot_transition_record(drv, boot_res=res, boot_exc=None)
+        if valid:
+            assert _extract_scoped_boot_udid(res, trans) == udid_a
+            assert _should_rollback_boot_result(res, transition_rec=trans) is True
+            aliases, conflict = _inspect_action_data_identity(
+                res.data, backend=BackendKind.LINUX_X86SIM, driver=drv
+            )
+            assert conflict is False
+            assert udid_a in aliases
+        else:
+            with pytest.raises(FabricError):
+                _extract_scoped_boot_udid(res, trans)
+            assert _should_rollback_boot_result(res, transition_rec=trans) is False
+            aliases, conflict = _inspect_action_data_identity(
+                res.data, backend=BackendKind.LINUX_X86SIM, driver=drv
+            )
+            assert conflict is True
+            assert aliases == ()
+
+    _assert_all_consumers(driver, first)
+
+    if case == "repeat":
+        _submit(not valid, job)
+    elif case == "late":
+        for idx in range(1025):
+            _submit(True, f"transport-{idx}")
+    else:
+        driver = _make_driver()
+        first = DriverActionResult.from_dict(first.to_dict())
+
+    _assert_all_consumers(driver, first)
+
+    # A direct (non-remote) driver cannot bypass inline op_id validation by setting mesh_op_id.
+    if case == "repeat" and not valid:
+        spoofed = DriverActionResult(
+            ok=True,
+            backend=BackendKind.LINUX_X86SIM,
+            action="boot-device",
+            node_id="worker",
+            data={
+                "udid": udid_a,
+                "boot_op_id": "worker-boot",
+                "did_transition": True,
+                "op_id": "wrong-boot",
+                "mesh_op_id": "wrong-boot",
+                "outcome": "completed",
+            },
+        )
+        direct_drv = Mock(spec=[])
+        assert reconcile_boot_cleanup(
+            direct_drv, boot_res=spoofed, boot_exc=None, created_by_ensure=False
+        ) == (False, False, True, False, None)
+        assert _inspect_action_data_identity(
+            spoofed.data, backend=BackendKind.LINUX_X86SIM, driver=direct_drv
+        ) == ((), True)

@@ -1495,24 +1495,20 @@ def resolve_boot_transition_record(
 
     if boot_res is not None:
         res_data = boot_res.data
+        if res_data.get("boot_op_id_conflict") is True:
+            return {"did_transition": None, "_op_id_conflict": True}
         raw_res_op_id = res_data.get("boot_op_id")
         res_op_id = raw_res_op_id if isinstance(raw_res_op_id, str) and raw_res_op_id else None
-        resolve_inline_fn = getattr(driver, "resolve_boot_inline_op_id", None)
-        remote_inline = resolve_inline_fn(res_data) if callable(resolve_inline_fn) else None
-        if (
-            isinstance(remote_inline, tuple)
-            and len(remote_inline) == 3
-            and isinstance(remote_inline[0], bool)
-            and isinstance(remote_inline[2], bool)
-        ):
-            worker_op_present, worker_op_id, pre_overwrite_conflict = remote_inline
-            if pre_overwrite_conflict:
-                return {"did_transition": None, "_op_id_conflict": True}
+        raw_mesh_op_id = res_data.get("mesh_op_id")
+        is_remote_transport_op = (
+            getattr(driver, "is_remote_mesh_driver", False) is True
+            and isinstance(raw_mesh_op_id, str)
+            and bool(raw_mesh_op_id)
+            and res_data.get("op_id") == raw_mesh_op_id
+        )
+        if is_remote_transport_op:
             inline_copy: dict[str, Any] = dict(res_data)
-            if worker_op_present:
-                inline_copy["op_id"] = worker_op_id
-            else:
-                inline_copy.pop("op_id", None)
+            inline_copy.pop("op_id", None)
             inline_data: Mapping[str, Any] = inline_copy
         else:
             inline_data = res_data
@@ -1520,6 +1516,13 @@ def resolve_boot_transition_record(
             res_op_id is not None
             and "did_transition" in inline_data
             and _op_id_conflicts(inline_data, res_op_id)
+        ):
+            return {"did_transition": None, "_op_id_conflict": True}
+        nested_boot = res_data.get("boot")
+        if (
+            res_op_id is not None
+            and isinstance(nested_boot, Mapping)
+            and _op_id_conflicts(nested_boot, res_op_id)
         ):
             return {"did_transition": None, "_op_id_conflict": True}
         res_rec = res_data.get("boot_transition")

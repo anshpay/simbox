@@ -3168,23 +3168,16 @@ def _extract_entry_identity(
 
 def _collect_inline_boot_op_id(driver: Any, data: Mapping[str, Any], op_ids: set[str]) -> bool:
     """Record inline boot ``op_id`` (distinguishing mesh job IDs); return True on conflict."""
-    resolve_inline_fn = (
-        getattr(driver, "resolve_boot_inline_op_id", None) if driver is not None else None
+    if data.get("boot_op_id_conflict") is True:
+        return True
+    raw_mesh_op = data.get("mesh_op_id")
+    is_remote_transport_op = (
+        getattr(driver, "is_remote_mesh_driver", False) is True
+        and isinstance(raw_mesh_op, str)
+        and bool(raw_mesh_op)
+        and data.get("op_id") == raw_mesh_op
     )
-    remote_inline = resolve_inline_fn(data) if callable(resolve_inline_fn) else None
-    if (
-        isinstance(remote_inline, tuple)
-        and len(remote_inline) == 3
-        and isinstance(remote_inline[0], bool)
-        and isinstance(remote_inline[2], bool)
-    ):
-        worker_op_present, worker_op_id, pre_overwrite_conflict = remote_inline
-        if pre_overwrite_conflict:
-            return True
-        if "did_transition" in data and worker_op_present and isinstance(worker_op_id, str):
-            cleaned = worker_op_id.strip()
-            if cleaned:
-                op_ids.add(cleaned)
+    if is_remote_transport_op:
         return False
     if "did_transition" in data:
         raw_op = data.get("op_id")
