@@ -218,6 +218,16 @@ def is_loopback_host(host: str) -> bool:
     return addr.is_loopback
 
 
+def is_loopback_authority(value: str) -> bool:
+    """Accept a literal local HTTP Host with an optional valid decimal port."""
+    match = re.fullmatch(
+        r"(?:localhost|127\.0\.0\.1|\[::1\])(?::([0-9]{1,5}))?",
+        value.strip(" \t"),
+        re.ASCII | re.IGNORECASE,
+    )
+    return match is not None and (match[1] is None or 1 <= int(match[1]) <= 65535)
+
+
 def validate_auth_token(token: str) -> str:
     """Validate an operator-supplied gateway authentication token (printable ASCII only)."""
     if not isinstance(token, str):
@@ -292,7 +302,7 @@ def validate_xcode_url_syntax(url: str) -> tuple[urllib.parse.SplitResult, str, 
     if not hostname:
         raise HostCheckError("URL is missing a hostname")
     try:
-        port = parsed.port or 443
+        port = parsed.port if parsed.port is not None else 443
     except ValueError as exc:
         raise HostCheckError(f"Invalid URL port: {exc}") from exc
     if not (1 <= port <= 65535):

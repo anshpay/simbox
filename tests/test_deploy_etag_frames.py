@@ -20,6 +20,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+from simbox.deploy import relay
 from simbox.deploy.models import DeployConfig
 from simbox.deploy.server import SimboxDeployServer, if_none_match_matches
 from simbox.deploy.ui import CONSOLE_HTML
@@ -522,6 +523,10 @@ def test_conditional_frames_cross_paired_worker_http_queue(tmp_path: Path) -> No
             assert exchange("poll", key, data) == {}
 
         with (
+            patch.object(base64, "b64decode", wraps=base64.b64decode) as decode,
+            patch.object(
+                relay, "parse_and_validate_png_bytes", wraps=relay.parse_and_validate_png_bytes
+            ) as validate,
             ThreadPoolExecutor(max_workers=1) as pool,
             contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=8)) as conn,
         ):
@@ -539,3 +544,4 @@ def test_conditional_frames_cross_paired_worker_http_queue(tmp_path: Path) -> No
                 seen = f'"{hashlib.sha256(frames[index]).hexdigest()}"'
                 assert response.getheader("ETag") == seen
             task.result(timeout=10)
+            assert decode.call_count == validate.call_count == len(cases)

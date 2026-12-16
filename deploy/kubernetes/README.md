@@ -21,6 +21,11 @@ Keep one replica and the Recreate strategy. MeshBroker locks its state under
 /data/simbox exclusively. Stop the pod and snapshot the 5Gi claim before
 upgrades. Deleting the namespace can destroy the data.
 
+XDG and x86sim data use the same claim. If you add an HTTPS proxy, set
+`SIMBOX_TRUSTED_PROXIES` in the Deployment to its IPs or CIDRs, separated by
+commas. Only trust proxies that sanitize forwarded headers. Leave it empty
+for direct connections.
+
 These examples match the [Helm chart](../helm/simbox/README.md) with workers
 and ingress disabled. To regenerate the three namespaced resources, run
 

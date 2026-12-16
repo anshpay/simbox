@@ -293,7 +293,6 @@ CONSOLE_HTML = """<!DOCTYPE html>
         <input
           id="dev-name"
           type="text"
-          value="iphone18"
           placeholder="Device slug (e.g. iphone18)"
         />
         <select id="dev-preset" aria-label="Device preset">
@@ -631,7 +630,18 @@ CONSOLE_HTML = """<!DOCTYPE html>
     }
   }
 
+  let deviceDefaultsApplied = false;
   function renderStatus(data) {
+    if (!deviceDefaultsApplied && data.config) {
+      const preset = $("dev-preset");
+      const configured = data.config.default_preset;
+      if (configured && !Array.from(preset.options).some(o => o.value === configured)) {
+        preset.add(new Option(configured, configured));
+      }
+      if (configured) preset.value = configured;
+      $("dev-name").value = data.config.default_device || "";
+      deviceDefaultsApplied = true;
+    }
     $("auth-card").classList.add("hidden");
     $("dashboard").classList.remove("hidden");
     if (data.config && data.config.auth_enabled) {

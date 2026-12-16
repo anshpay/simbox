@@ -101,6 +101,8 @@ def test_publish_only_consumes_tested_artifacts_on_push() -> None:
     assert steps.index(next(s for s in steps if s.get("run") == verify)) < steps.index(
         next(s for s in steps if s.get("uses", "").startswith("docker/login-action@"))
     )
+    stage = "tested-${{ matrix.target }}-$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$arch"
+    assert stage in verify and stage in publish
     assert "docker push" not in verify
     assert "for arch in amd64 arm64" in publish
     assert "docker build " not in publish
@@ -153,15 +155,21 @@ def test_verify_before_login(tmp_path: Path, arch: str, fault: str) -> None:
     result = subprocess.run(
         ["bash", "-c", stub + verify.replace("${{ matrix.target }}", "runtime")],
         cwd=tmp_path,
-        env={"REGISTRY": "ghcr.io", "IMAGE_NAME": "Owner/Simbox", "GITHUB_SHA": "123"},
+        env={
+            "REGISTRY": "ghcr.io",
+            "IMAGE_NAME": "Owner/Simbox",
+            "GITHUB_SHA": "123",
+            "GITHUB_RUN_ID": "87",
+            "GITHUB_RUN_ATTEMPT": "2",
+        },
         timeout=5,
         check=False,
     )
     assert (result.returncode == 0) == (fault == "none")
     if fault == "none":
         assert (tmp_path / "staged").read_text().splitlines() == [
-            "ghcr.io/owner/simbox:tested-runtime-123-amd64",
-            "ghcr.io/owner/simbox:tested-runtime-123-arm64",
+            "ghcr.io/owner/simbox:tested-runtime-123-87-2-amd64",
+            "ghcr.io/owner/simbox:tested-runtime-123-87-2-arm64",
         ]
 
 

@@ -10,7 +10,7 @@ import struct
 import threading
 import zlib
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -1596,3 +1596,133 @@ class TestPairingResumeAndServeLoop:
         )
         assert res_probed.ok is False
         assert "does not support step 'build'" in (res_probed.error or res_probed.detail)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ("xcrun", "sh", "-c", "true"),
+        ("xcrun", "--run", "sh"),
+        ("xcrun", "swift", "-e", "print(1)"),
+        ("swift", "-e", "print(1)"),
+        ("swift", "test.swift"),
+        ("swift", "run", "script"),
+        ("swift", "--version", "-e", "1"),
+    ],
+)
+def test_step_dispatchers_reject_unrestricted_commands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, argv: tuple[str, ...]
+) -> None:
+    monkeypatch.setattr(mesh_worker.shutil, "which", lambda tool: "/bin/" + tool)
+    with pytest.raises(FabricError, match="Disallowed remote"):
+        mesh_worker._resolve_allowlisted_tool(argv, exec_root=tmp_path)
+
+
+def test_step_dispatchers_preserve_build_commands_and_scrub_worker_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(mesh_worker.shutil, "which", lambda tool: "/bin/" + tool)
+    for argv in (
+        ("swift", "test"),
+        ("swift", "build"),
+        ("xcrun", "swift", "test"),
+        ("xcrun", "codesign"),
+        ("xcrun", "xcodebuild"),
+    ):
+        assert mesh_worker._resolve_allowlisted_tool(argv, exec_root=tmp_path) == [
+            "/bin/" + argv[0],
+            *argv[1:],
+        ]
+    for name in (
+        "SIMBOX_HOME",
+        "_JAVA_OPTIONS",
+        "JAVA_OPTS",
+        "JVM_OPTS",
+        "JVM_OPTIONS",
+        "JAVA_TOOL_OPTIONS",
+        "JDK_JAVA_OPTIONS",
+        "GRADLE_OPTS",
+        "GRADLE_USER_HOME",
+        "GRADLE_HOME",
+    ):
+        monkeypatch.setenv(name, "/tmp/worker-only")
+        assert name not in mesh_worker._build_scrubbed_step_env({})
+        with pytest.raises(FabricError, match="disallowed"):
+            mesh_worker._build_scrubbed_step_env({name: "override"})
+
+
+def test_resume_flushes_completed_inventory_with_offline_backend(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = _make_paths(tmp_path)
+    origin = "https://console.example.org"
+    driver = _FakeDriver(BackendKind.MAC_NATIVE, HardwareProvenance.APPLE_HARDWARE)
+    registry = DriverRegistry()
+    registry.register(driver)
+    calls: list[dict[str, Any]] = []
+
+    def exchange(
+        origin: str, route: str, key: str, payload: dict[str, Any], **kwargs: Any
+    ) -> dict[str, Any]:
+        if route == "pair":
+            return {
+                "key": _VALID_WORKER_KEY,
+                "labels": ["gpu", "remote", "lab"],
+                "forced_labels": ["lab"],
+            }
+        calls.append(payload)
+        return {
+            "ok": True,
+            "ack": {"accepted": True, "op_id": payload["op_id"], "job_id": payload["job_id"]},
+        }
+
+    monkeypatch.setattr(mesh_worker, "mesh_exchange", exchange)
+    pair_mesh_worker(
+        paths,
+        origin=origin,
+        driver=driver,
+        code=_VALID_JOIN_CODE,
+        manifest=driver.probe_capabilities(labels=("gpu",)),
+        labels=("custom",),
+    )
+    node = driver.node_id
+    devices = [
+        {"name": f"phone-{n}", "state": "offline", "model": "simulator"} for n in range(5500)
+    ]
+    with closing(mesh_worker.WorkerOpJournal(paths, origin=origin, node_id=node)) as journal:
+        op_id = "op-recovered-inventory"
+        journal.record_running(
+            op_id=op_id,
+            job_id=_VALID_JOB_ID,
+            op="list_devices",
+            request_digest="a" * 64,
+            session_id="previous",
+            lease_generation=3,
+        )
+        journal.record_finished(
+            op_id,
+            result=MeshJobResult(
+                ok=True,
+                op="list_devices",
+                outcome="completed",
+                detail="inventory",
+                data={"devices": devices},
+            ),
+            exec_ms=0.1,
+        )
+        assert journal.journal_path.stat().st_size < mesh_worker.MAX_OPS_JOURNAL_BYTES
+        assert (
+            len(json.dumps(json.loads(journal.journal_path.read_text()), indent=2))
+            > mesh_worker.MAX_OPS_JOURNAL_BYTES
+        )
+    driver.status = NodeStatus.OFFLINE
+    with pytest.raises(FabricError, match="offline"):
+        run_mesh_worker(paths, MeshWorkerConfig(resume=True, once=True), registry=registry)
+    assert set(driver.calls[-1][1]["labels"]) == {"lab", "custom"}
+    assert [p["action"] for p in calls] == ["complete"]
+    assert calls[0]["session_id"] == "previous" and calls[0]["lease_generation"] == 3
+    assert calls[0]["result"]["data"]["devices"] == devices
+    with closing(mesh_worker.WorkerOpJournal(paths, origin=origin, node_id=node)) as journal:
+        assert not journal.unacked_entries()

@@ -6,6 +6,7 @@ import base64
 import contextlib
 import fcntl
 import hashlib
+import heapq
 import json
 import math
 import os
@@ -14,7 +15,7 @@ import secrets
 import stat
 import threading
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -128,6 +129,7 @@ class _EnrolledNode:
     retired_sessions: list[str] = field(default_factory=list)
     last_seen: float = float("-inf")
     manifest: NodeCapabilityManifest | None = None
+    active_poll: object | None = None
 
 
 @dataclass
@@ -309,7 +311,7 @@ def _persist_json_strict(
 ) -> None:
     """Atomically write and fsync a bounded ``0o600`` JSON state file."""
     try:
-        encoded = json.dumps(dict(payload), indent=2, sort_keys=True, allow_nan=False).encode(
+        encoded = json.dumps(dict(payload), indent=None, sort_keys=True, allow_nan=False).encode(
             "utf-8"
         )
     except (TypeError, ValueError) as exc:
@@ -332,7 +334,7 @@ def _persist_json_strict(
                 code="journal_unavailable",
                 http_status=507,
             )
-        atomic_write_json(path, dict(payload), mode=0o600)
+        atomic_write_json(path, dict(payload), indent=None, mode=0o600)
     except MeshOperationError:
         raise
     except OSError as exc:
@@ -412,7 +414,13 @@ def _parse_persisted_node(
         session_id=session_id,
         backend=backend,
         provenance=provenance,
-        forced_labels=non_local,
+        # Legacy registries persisted the merged manifest as the only label list.
+        forced_labels=_strip_local_labels(
+            raw_entry.get(
+                "forced_labels",
+                [label for label in non_local if label.lower() not in {"gpu", "cpu-only"}],
+            )
+        ),
         labels=merged,
         enrolled_at=enrolled_at,
         mesh_features=mesh_features,
@@ -659,6 +667,8 @@ class MeshBroker:
         self._in_flight_artifact_uploads: set[str] = set()
         self._nodes_dir_fsync_needed = False
         self._ops_dir_fsync_needed = False
+        self._pending_frame_cleanup: set[str] = set()
+        self._reconcile_needed = False
         self._ops: dict[str, _OpRecord] = {}
         self._tombstones: dict[str, _OpTombstone] = {}
         self._session_receipts: dict[str, _SessionReceipt] = {}
@@ -681,9 +691,10 @@ class MeshBroker:
             ) = self._load_ops()
             # A previous process may have exited after rename but before the
             # directory sync. Re-establish durability before replaying receipts.
-            if self._ops or self._tombstones or self._session_receipts:
+            if os.path.lexists(self.ops_path):
                 self._sync_ops_dir_unlocked()
             self._reconcile_ops_against_nodes_unlocked(startup=True)
+            self._reclaim_orphan_frames_unlocked()
         except BaseException:
             self._release_broker_lock()
             raise
@@ -904,6 +915,7 @@ class MeshBroker:
                     "backend": node.backend.value,
                     "provenance": node.provenance.value,
                     "labels": list(node.labels),
+                    "forced_labels": list(node.forced_labels),
                     "mesh_features": list(node.mesh_features),
                     "enrolled_at": node.enrolled_at,
                     "retired_sessions": list(
@@ -1016,6 +1028,26 @@ class MeshBroker:
     def _frame_path(self, op_id: str) -> Path:
         return self.frames_dir / f"{validate_op_id(op_id)}.png"
 
+    def _reclaim_orphan_frames_unlocked(self) -> None:
+        """Recover interrupted cleanup only after the journal directory is durable."""
+        if self.frames_dir.is_symlink():
+            return
+        with contextlib.suppress(OSError):
+            for path in self.frames_dir.glob("*.png"):
+                with contextlib.suppress(FabricError):
+                    self._pending_frame_cleanup.add(validate_op_id(path.stem))
+        self._cleanup_frames_unlocked()
+
+    def _cleanup_frames_unlocked(self) -> None:
+        if not self._pending_frame_cleanup or self.frames_dir.is_symlink():
+            return
+        for op_id in tuple(self._pending_frame_cleanup):
+            rec = self._ops.get(op_id)
+            with contextlib.suppress(OSError):
+                if rec is None or not rec.frame_stored:
+                    self._frame_path(op_id).unlink(missing_ok=True)
+                self._pending_frame_cleanup.discard(op_id)
+
     def _store_frame_unlocked(self, op_id: str, png_bytes: bytes) -> None:
         self._verify_mesh_dir(create=True)
         if self.frames_dir.is_symlink():
@@ -1043,18 +1075,8 @@ class MeshBroker:
             (rec for rec in self._ops.values() if rec.frame_stored),
             key=lambda r: (r.frame_seq, r.created_seq),
         )
-        victims: list[_OpRecord] = []
-        while len(stored) > MAX_RETAINED_FRAMES:
-            victim_idx = next(
-                (idx for idx, rec in enumerate(stored) if rec.op_id != protect_op_id),
-                None,
-            )
-            if victim_idx is None:
-                break
-            victim = stored.pop(victim_idx)
-            victim.frame_stored = False
-            victims.append(victim)
-        return victims
+        excess = max(0, len(stored) - MAX_RETAINED_FRAMES)
+        return [rec for rec in stored if rec.op_id != protect_op_id][:excess]
 
     def _save_ops_unlocked(self, *, protect_op_id: str | None = None) -> None:
         """Evict oldest terminal records/tombstones to stay within caps, then persist strictly."""
@@ -1064,65 +1086,61 @@ class MeshBroker:
         ops_copy = dict(self._ops)
         tombs_copy = dict(self._tombstones)
         receipts_copy = dict(self._session_receipts)
-        evicted_frames: list[str] = []
-
-        def _evict_one_tombstone() -> bool:
-            if not tombs_copy:
-                return False
-            oldest_tomb = min(tombs_copy.values(), key=lambda t: t.created_seq)
-            del tombs_copy[oldest_tomb.op_id]
-            return True
-
-        def _evict_one_terminal(*, allow_protected: bool = False) -> bool:
-            terminal = [
-                rec
-                for rec in ops_copy.values()
-                if rec.is_terminal and (allow_protected or rec.op_id != protect_op_id)
-            ]
-            if not terminal:
-                return False
-            oldest = min(terminal, key=lambda r: r.created_seq)
-            del ops_copy[oldest.op_id]
-            tombs_copy[oldest.op_id] = self._to_tombstone(oldest)
-            if oldest.frame_stored:
-                evicted_frames.append(oldest.op_id)
-            while len(tombs_copy) > MAX_OP_TOMBSTONES:
-                _evict_one_tombstone()
-            return True
-
-        while len(ops_copy) > MAX_BROKER_OPS:
-            if not _evict_one_terminal(allow_protected=False) and not _evict_one_terminal(
-                allow_protected=True
-            ):
-                raise MeshOperationError(
-                    f"Mesh broker active operation journal is full ({MAX_BROKER_OPS} active ops)",
-                    code="journal_unavailable",
-                    http_status=507,
-                    hint="Wait for in-flight operations to finish before submitting new work.",
-                )
-
-        while True:
-            payload = self._build_ops_payload(ops_copy, tombs_copy, receipts_copy)
-            encoded_len = (
-                len(json.dumps(payload, indent=2, sort_keys=True, allow_nan=False).encode("utf-8"))
-                + 1
+        evicted_frames: set[str] = set()
+        payload = self._build_ops_payload(ops_copy, tombs_copy, receipts_copy)
+        # JSON with indent=None uses ", " between entries. Count each changed
+        # entry once instead of rebuilding the entire journal for every eviction.
+        size = len(json.dumps(payload, allow_nan=False)) + 1
+        terminal = iter(
+            sorted(
+                (r for r in ops_copy.values() if r.is_terminal and r.op_id != protect_op_id),
+                key=lambda r: r.created_seq,
             )
-            if encoded_len <= MAX_OPS_JOURNAL_BYTES:
-                break
-            # Protect the currently completing record: first demote other older terminal ops,
-            # then evict oldest tombstones, and only touch protect_op_id as a last resort.
-            if (
-                not _evict_one_terminal(allow_protected=False)
-                and not _evict_one_tombstone()
-                and not _evict_one_terminal(allow_protected=True)
-            ):
-                raise MeshOperationError(
-                    f"Mesh broker op journal exceeds {MAX_OPS_JOURNAL_BYTES} byte cap "
-                    "with active ops",
-                    code="journal_unavailable",
-                    http_status=507,
-                    hint="Wait for in-flight operations to finish before submitting new work.",
-                )
+        )
+        tomb_order = [(t.created_seq, t.op_id) for t in tombs_copy.values()]
+        heapq.heapify(tomb_order)
+
+        def remove_entry(section: str, key: str) -> None:
+            nonlocal size
+            items = payload[section]
+            size -= len(json.dumps({key: items.pop(key)}, allow_nan=False))
+            if not items:
+                size += 2  # Empty object still includes both braces.
+
+        def evict_tombstone() -> None:
+            _, op_id = heapq.heappop(tomb_order)
+            del tombs_copy[op_id]
+            remove_entry("tombstones", op_id)
+
+        while len(ops_copy) > MAX_BROKER_OPS or size > MAX_OPS_JOURNAL_BYTES:
+            victim = next(terminal, None)
+            if victim is None:
+                if tomb_order and len(ops_copy) <= MAX_BROKER_OPS:
+                    evict_tombstone()
+                    continue
+                victim = ops_copy.get(protect_op_id) if protect_op_id else None
+                if victim is None or not victim.is_terminal:
+                    raise MeshOperationError(
+                        "Mesh broker active operation journal is full",
+                        code="journal_unavailable",
+                        http_status=507,
+                        hint="Wait for in-flight operations to finish before submitting new work.",
+                    )
+            key = victim.op_id
+            del ops_copy[key]
+            remove_entry("ops", key)
+            tomb = self._to_tombstone(victim)
+            tombs_copy[key] = tomb
+            heapq.heappush(tomb_order, (tomb.created_seq, key))
+            item = tomb.to_persisted_dict()
+            payload["tombstones"][key] = item
+            size += len(json.dumps({key: item}, allow_nan=False))
+            if len(tombs_copy) == 1:
+                size -= 2
+            if victim.frame_stored:
+                evicted_frames.add(key)
+            while len(tombs_copy) > MAX_OP_TOMBSTONES:
+                evict_tombstone()
 
         try:
             _persist_json_strict(
@@ -1135,6 +1153,7 @@ class MeshBroker:
             # ops.json was already replaced on disk; keep in-memory state synchronized
             # with the committed file while still surfacing 507 to the caller.
             self._ops_dir_fsync_needed = True
+            self._pending_frame_cleanup.update(evicted_frames)
             self._ops = ops_copy
             self._tombstones = tombs_copy
             self._session_receipts = receipts_copy
@@ -1143,9 +1162,8 @@ class MeshBroker:
         self._ops = ops_copy
         self._tombstones = tombs_copy
         self._session_receipts = receipts_copy
-        for op_id in evicted_frames:
-            with contextlib.suppress(OSError):
-                self._frame_path(op_id).unlink(missing_ok=True)
+        self._pending_frame_cleanup.update(evicted_frames)
+        self._cleanup_frames_unlocked()
 
     def _sync_ops_dir_unlocked(self) -> None:
         """Retry directory fsync after an earlier post-replace ops.json fsync failure."""
@@ -1160,61 +1178,95 @@ class MeshBroker:
                 hint="Check disk space and filesystem health for SIMBOX_HOME/mesh.",
             ) from exc
         self._ops_dir_fsync_needed = False
+        self._cleanup_frames_unlocked()
+
+    @contextlib.contextmanager
+    def _edit_ops_unlocked(
+        self, *, protect_op_id: str | None = None
+    ) -> Iterator[Callable[[_OpRecord], None]]:
+        """Commit an in-place batch, preserving references held by attached waiters.
+
+        Edits replace fields (including maps) wholesale. Snapshot only touched
+        records. Receipts are immutable and can share their original values.
+        """
+        before: list[tuple[_OpRecord, dict[str, Any]]] = []
+        receipts = self._session_receipts.copy()
+        frame_seq = self._frame_seq
+
+        def track(rec: _OpRecord) -> None:
+            before.append((rec, vars(rec).copy()))
+
+        try:
+            yield track
+            if before or receipts != self._session_receipts:
+                self._save_ops_unlocked(protect_op_id=protect_op_id)
+        except _PostReplaceFsyncError:
+            # The replacement is visible. All replay paths must retry the sync.
+            self._cond.notify_all()
+            raise
+        except BaseException:
+            for rec, fields in reversed(before):
+                vars(rec).update(fields)
+            self._session_receipts = receipts
+            self._frame_seq = frame_seq
+            raise
+        if any(rec.is_terminal for rec, _ in before):
+            self._cond.notify_all()
 
     def _reconcile_ops_against_nodes_unlocked(self, *, startup: bool = False) -> bool:
         """Reconcile non-terminal op records against authoritative ``nodes.json``."""
+        self._reconcile_needed = True
         changed = False
-        for rec in self._ops.values():
-            if rec.is_terminal:
-                continue
-            if startup and rec.state == "queued":
-                rec.state = "failed"
-                rec.outcome = "failed"
-                rec.result_ok = False
-                rec.detail = "Broker restarted before dispatching operation to worker"
-                rec.error = rec.detail
-                rec.error_type = "FabricError"
-                changed = True
-                continue
-            node = self._nodes.get(rec.node_id)
-            if rec.state == "dispatched":
-                stale = (
+        with self._edit_ops_unlocked() as track:
+            for rec in self._ops.values():
+                if rec.is_terminal:
+                    continue
+                node = self._nodes.get(rec.node_id)
+                revoked = node is None or node.enrollment_id != rec.enrollment_id
+                if rec.state == "queued" and (startup or revoked):
+                    track(rec)
+                    rec.state = rec.outcome = "failed"
+                    rec.result_ok = False
+                    rec.detail = rec.error = (
+                        f"Mesh node {rec.node_id!r} was revoked before dispatch"
+                        if revoked
+                        else "Broker restarted before dispatching operation to worker"
+                    )
+                    rec.error_type = "FabricError"
+                    changed = True
+                elif rec.state == "dispatched" and (
                     node is None
-                    or node.enrollment_id != rec.enrollment_id
+                    or revoked
                     or node.lease_generation != rec.lease_generation
                     or node.session_id != rec.session_id
-                )
-                if stale:
-                    rec.state = "uncertain"
-                    rec.outcome = "uncertain"
+                ):
+                    track(rec)
+                    rec.state = rec.outcome = "uncertain"
                     rec.result_ok = False
-                    rec.detail = (
-                        "Operation outcome is uncertain after node revocation or worker lease "
-                        "generation change; inspect device state before retrying."
+                    rec.detail = rec.error = (
+                        "Operation outcome is uncertain after the node was revoked or the lease "
+                        "generation changed. Inspect device state before retrying."
                     )
-                    rec.error = rec.detail
                     rec.error_type = "MeshOperationError"
                     changed = True
-                elif startup:
-                    # Preserve dispatched record for surviving same-session recovery, but
-                    # clear monotonic timestamps since clock continuity broke across restart.
-                    rec.accepted_mono = None
-                    rec.dispatched_mono = None
-                    rec.queue_deadline_mono = None
-        stale_receipts = [
-            nid
-            for nid, receipt in self._session_receipts.items()
-            if (node := self._nodes.get(nid)) is None
-            or node.enrollment_id != receipt.enrollment_id
-            or node.lease_generation != receipt.lease_generation
-            or node.session_id != receipt.session_id
-        ]
-        for nid in stale_receipts:
-            del self._session_receipts[nid]
-            changed = True
-        if changed:
-            self._save_ops_unlocked()
+            for nid, receipt in list(self._session_receipts.items()):
+                node = self._nodes.get(nid)
+                if (
+                    node is None
+                    or node.enrollment_id != receipt.enrollment_id
+                    or node.lease_generation != receipt.lease_generation
+                    or node.session_id != receipt.session_id
+                ):
+                    del self._session_receipts[nid]
+                    changed = True
+        self._reconcile_needed = False
         return changed
+
+    def _recover_ops_unlocked(self) -> None:
+        if self._ops_dir_fsync_needed:
+            self._sync_ops_dir_unlocked()
+        if self._reconcile_needed:
+            self._reconcile_ops_against_nodes_unlocked()
 
     def _prune_expired_codes_unlocked(self, now: float) -> None:
         for code in [c for c, entry in self._codes.items() if entry.expires_at <= now]:
@@ -1224,35 +1276,36 @@ class MeshBroker:
 
     def _expire_queued_ops_unlocked(self, node_id: str | None, now: float) -> bool:
         changed = False
-        for rec in self._ops.values():
-            if rec.state != "queued":
-                continue
-            if node_id is not None and rec.node_id != node_id:
-                continue
-            if rec.queue_deadline_mono is not None and now >= rec.queue_deadline_mono:
-                rec.state = "failed"
-                rec.outcome = "failed"
-                rec.result_ok = False
-                rec.detail = (
-                    f"Timed out in queue before worker leased {rec.op!r} on {rec.node_id!r}"
-                )
-                rec.error = rec.detail
-                rec.error_type = "MeshOperationError"
-                if rec.accepted_mono is not None:
-                    raw_elapsed = round(max(0.0, (now - rec.accepted_mono) * 1000.0), 3)
-                    elapsed: float | None = raw_elapsed if raw_elapsed <= MAX_TIMING_MS else None
-                    rec.timings_ms = validate_mesh_timings(
-                        {
-                            "queue_ms": elapsed,
-                            "exec_ms": None,
-                            "ack_ms": None,
-                            "total_ms": elapsed,
-                        }
+        with self._edit_ops_unlocked() as track:
+            for rec in self._ops.values():
+                if rec.state != "queued":
+                    continue
+                if node_id is not None and rec.node_id != node_id:
+                    continue
+                if rec.queue_deadline_mono is not None and now >= rec.queue_deadline_mono:
+                    track(rec)
+                    rec.state = "failed"
+                    rec.outcome = "failed"
+                    rec.result_ok = False
+                    rec.detail = (
+                        f"Timed out in queue before worker leased {rec.op!r} on {rec.node_id!r}"
                     )
-                changed = True
-        if changed:
-            self._save_ops_unlocked()
-            self._cond.notify_all()
+                    rec.error = rec.detail
+                    rec.error_type = "MeshOperationError"
+                    if rec.accepted_mono is not None:
+                        raw_elapsed = round(max(0.0, (now - rec.accepted_mono) * 1000.0), 3)
+                        elapsed: float | None = (
+                            raw_elapsed if raw_elapsed <= MAX_TIMING_MS else None
+                        )
+                        rec.timings_ms = validate_mesh_timings(
+                            {
+                                "queue_ms": elapsed,
+                                "exec_ms": None,
+                                "ack_ms": None,
+                                "total_ms": elapsed,
+                            }
+                        )
+                    changed = True
         return changed
 
     def _authenticate_unlocked(self, token: object) -> str | None:
@@ -1294,7 +1347,7 @@ class MeshBroker:
                     outcome="failed",
                     detail=(
                         f"Retained screenshot frame for op_id {rec.op_id!r} expired from broker "
-                        "cache; submit a fresh operation to capture a new frame."
+                        "cache; submit a fresh operation."
                     ),
                     data=rec.data,
                     error=(
@@ -1322,16 +1375,16 @@ class MeshBroker:
         ).to_dict()
 
     def _build_tombstone_result_dict(self, tomb: _OpTombstone) -> dict[str, Any]:
-        if tomb.op == "screenshot" and tomb.result_ok:
+        if tomb.op in {"screenshot", "probe", "list_devices"} and tomb.result_ok:
             return MeshJobResult(
                 ok=False,
                 op=tomb.op,
                 outcome="failed",
                 detail=(
-                    f"Retained screenshot payload for op_id {tomb.op_id!r} was evicted from "
-                    "broker history; submit a fresh operation to capture a new frame."
+                    f"Retained {tomb.op} payload for op_id {tomb.op_id!r} was evicted from "
+                    "broker history; submit a fresh operation."
                 ),
-                error="Retained screenshot payload expired from broker history.",
+                error=f"Retained {tomb.op} payload expired from broker history.",
                 error_type="FabricError",
                 op_id=tomb.op_id,
                 lease_generation=tomb.lease_generation,
@@ -1553,6 +1606,7 @@ class MeshBroker:
                 "enrollment_id": enrollment_id,
                 "lease_generation": assigned_gen,
                 "labels": list(normalized.labels),
+                "forced_labels": list(matched.labels),
                 "backend": normalized.backend.value,
                 "provenance": normalized.provenance.value,
             }
@@ -1595,6 +1649,7 @@ class MeshBroker:
                     code="broker_restarting",
                     http_status=503,
                 )
+            self._recover_ops_unlocked()
             if clean_id not in self._nodes:
                 if clean_id in self._pending_revocations:
                     self._sync_nodes_dir_unlocked()
@@ -1613,36 +1668,11 @@ class MeshBroker:
             del self._nodes[clean_id]
             self._pending_pair_recoveries.pop(clean_id, None)
 
-            changed_ops = False
-            if self._session_receipts.pop(clean_id, None) is not None:
-                changed_ops = True
-            for rec in self._ops.values():
-                if rec.node_id != clean_id or rec.is_terminal:
-                    continue
-                if rec.state == "queued":
-                    rec.state = "failed"
-                    rec.outcome = "failed"
-                    rec.result_ok = False
-                    rec.detail = f"Mesh node {clean_id!r} was revoked before dispatch"
-                    rec.error = rec.detail
-                    rec.error_type = "FabricError"
-                else:
-                    rec.state = "uncertain"
-                    rec.outcome = "uncertain"
-                    rec.result_ok = False
-                    rec.detail = (
-                        f"Mesh node {clean_id!r} was revoked while operation was in flight; "
-                        "outcome is uncertain."
-                    )
-                    rec.error = rec.detail
-                    rec.error_type = "MeshOperationError"
-                changed_ops = True
-            if changed_ops:
-                if post_replace_err is not None:
-                    with contextlib.suppress(MeshOperationError):
-                        self._save_ops_unlocked()
-                else:
-                    self._save_ops_unlocked()
+            if post_replace_err is not None:
+                with contextlib.suppress(MeshOperationError):
+                    self._reconcile_ops_against_nodes_unlocked()
+            else:
+                self._reconcile_ops_against_nodes_unlocked()
             self._cond.notify_all()
             if post_replace_err is not None:
                 raise post_replace_err
@@ -1694,13 +1724,9 @@ class MeshBroker:
                     http_status=503,
                     op_id=op_id,
                 )
+            self._recover_ops_unlocked()
             now = time.monotonic()
             self._expire_queued_ops_unlocked(None, now)
-
-            # Terminal records, tombstones and session receipts all come from
-            # ops.json. A visible rename alone cannot acknowledge any of them.
-            if self._ops_dir_fsync_needed:
-                self._sync_ops_dir_unlocked()
 
             # Step 1: Identity lookup FIRST (before online/enrolled/capacity checks).
             existing = self._ops.get(op_id)
@@ -1750,16 +1776,19 @@ class MeshBroker:
                             "Do not reuse an op_id with changed parameters; generate a fresh op_id."
                         ),
                     )
-                if matching_receipt.op == "screenshot" and matching_receipt.outcome == "completed":
+                if (
+                    matching_receipt.op in {"screenshot", "probe", "list_devices"}
+                    and matching_receipt.outcome == "completed"
+                ):
                     return MeshJobResult(
                         ok=False,
                         op=matching_receipt.op,
                         outcome="failed",
                         detail=(
-                            f"Retained screenshot payload for op_id {op_id!r} was evicted from "
-                            "broker history; submit a fresh operation to capture a new frame."
+                            f"Retained {matching_receipt.op} payload for op_id {op_id!r} "
+                            "was evicted from broker history. Submit a fresh operation."
                         ),
-                        error="Retained screenshot payload expired from broker history.",
+                        error=f"Retained {matching_receipt.op} payload expired.",
                         error_type="FabricError",
                         op_id=op_id,
                         lease_generation=matching_receipt.lease_generation,
@@ -1921,6 +1950,7 @@ class MeshBroker:
                     raise
                 except BaseException:
                     self._ops.pop(op_id, None)
+                    self._op_seq -= 1
                     raise
                 self._cond.notify_all()
 
@@ -2411,100 +2441,64 @@ class MeshBroker:
             }
         )
 
-        frame_stored = False
-        assigned_frame_seq = rec.frame_seq
-        if comp.result.png_b64 is not None:
-            png_bytes = decode_and_validate_mesh_png(comp.result.png_b64)
-            self._store_frame_unlocked(rec.op_id, png_bytes)
-            frame_stored = True
-            self._frame_seq += 1
-            assigned_frame_seq = self._frame_seq
-
-        # Snapshot prior mutable fields so a disk failure leaves dispatch untouched.
-        prev_receipt = self._session_receipts.get(node_id)
-        prev_snapshot = (
-            rec.state,
-            rec.outcome,
-            rec.result_ok,
-            rec.detail,
-            dict(rec.data),
-            rec.error,
-            rec.error_type,
-            rec.frame_stored,
-            rec.frame_seq,
-            dict(rec.timings_ms),
+        png_bytes = (
+            decode_and_validate_mesh_png(comp.result.png_b64)
+            if comp.result.png_b64 is not None
+            else None
         )
-        rec.state = comp.result.outcome
-        rec.outcome = comp.result.outcome
-        rec.result_ok = comp.result.ok
-        rec.detail = sanitize_detail(comp.result.detail)
-        rec.data = sanitize_json_data(dict(comp.result.data))
-        rec.error = comp.result.error
-        rec.error_type = comp.result.error_type
-        rec.frame_stored = frame_stored
-        rec.frame_seq = assigned_frame_seq
-        rec.timings_ms = validated_timings
-        receipt_aid, receipt_kind, receipt_exit, receipt_rev, receipt_step = (
-            self._extract_receipt_fields(rec.data)
-        )
-        self._session_receipts[node_id] = _SessionReceipt(
-            node_id=node_id,
-            op_id=rec.op_id,
-            job_id=comp.job_id,
-            op=rec.op,
-            request_digest=rec.request_digest,
-            enrollment_id=rec.enrollment_id,
-            session_id=session_id,
-            lease_generation=lease_gen,
-            outcome=comp.result.outcome,
-            artifact_id=receipt_aid,
-            artifact_kind=receipt_kind,
-            exit_code=receipt_exit,
-            source_rev=receipt_rev,
-            step_kind=receipt_step,
-        )
-        pruned_frame_victims: list[_OpRecord] = []
+        pruned: list[_OpRecord] = []
         try:
-            if frame_stored:
-                pruned_frame_victims = self._plan_frame_pruning_unlocked(protect_op_id=rec.op_id)
-            self._save_ops_unlocked(protect_op_id=rec.op_id)
+            with self._edit_ops_unlocked(protect_op_id=rec.op_id) as track:
+                track(rec)
+                if png_bytes is not None:
+                    self._store_frame_unlocked(rec.op_id, png_bytes)
+                    self._frame_seq += 1
+                    rec.frame_seq = self._frame_seq
+                    rec.frame_stored = True
+                    pruned = self._plan_frame_pruning_unlocked(protect_op_id=rec.op_id)
+                    for victim in pruned:
+                        track(victim)
+                        victim.frame_stored = False
+                rec.state = comp.result.outcome
+                rec.outcome = comp.result.outcome
+                rec.result_ok = comp.result.ok
+                rec.detail = sanitize_detail(comp.result.detail)
+                rec.data = sanitize_json_data(dict(comp.result.data))
+                rec.error = comp.result.error
+                rec.error_type = comp.result.error_type
+                rec.timings_ms = validated_timings
+                receipt_aid, receipt_kind, receipt_exit, receipt_rev, receipt_step = (
+                    self._extract_receipt_fields(rec.data)
+                )
+                self._session_receipts[node_id] = _SessionReceipt(
+                    node_id=node_id,
+                    op_id=rec.op_id,
+                    job_id=comp.job_id,
+                    op=rec.op,
+                    request_digest=rec.request_digest,
+                    enrollment_id=rec.enrollment_id,
+                    session_id=session_id,
+                    lease_generation=lease_gen,
+                    outcome=comp.result.outcome,
+                    artifact_id=receipt_aid,
+                    artifact_kind=receipt_kind,
+                    exit_code=receipt_exit,
+                    source_rev=receipt_rev,
+                    step_kind=receipt_step,
+                )
         except _PostReplaceFsyncError:
-            # ops.json was already replaced on disk with rec's new frame & pruned victims:
-            # preserve rec's frame and keep in-memory state consistent with disk while
-            # surfacing 507 so the worker retries completion idempotently.
-            self._cond.notify_all()
+            # The replaced journal might survive a crash. Keep both generations
+            # of frames until a subsequent directory sync confirms the new one.
+            self._pending_frame_cleanup.update(v.op_id for v in pruned)
             raise
         except BaseException:
-            for victim in pruned_frame_victims:
-                victim.frame_stored = True
-            if prev_receipt is None:
-                self._session_receipts.pop(node_id, None)
-            else:
-                self._session_receipts[node_id] = prev_receipt
-            (
-                rec.state,
-                rec.outcome,
-                rec.result_ok,
-                rec.detail,
-                rec.data,
-                rec.error,
-                rec.error_type,
-                rec.frame_stored,
-                rec.frame_seq,
-                rec.timings_ms,
-            ) = prev_snapshot
-            if frame_stored:
+            if png_bytes is not None and not self.frames_dir.is_symlink():
                 with contextlib.suppress(OSError):
                     self._frame_path(rec.op_id).unlink(missing_ok=True)
             raise
 
-        for victim in pruned_frame_victims:
-            with contextlib.suppress(OSError):
-                self._frame_path(victim.op_id).unlink(missing_ok=True)
-
-        self._cond.notify_all()
-        if self._ops_dir_fsync_needed:
-            self._sync_ops_dir_unlocked()
+        self._pending_frame_cleanup.update(v.op_id for v in pruned)
+        self._cleanup_frames_unlocked()
         return {
             "ok": True,
             "action": "complete",
@@ -2537,6 +2531,7 @@ class MeshBroker:
                     http_status=400,
                 )
 
+            self._recover_ops_unlocked()
             entry = self._nodes[node_id]
             enrolled_digest = entry.digest
             enrolled_id = entry.enrollment_id
@@ -2568,51 +2563,37 @@ class MeshBroker:
             now = time.monotonic()
             entry.last_seen = now
 
-            # Worker has advanced to requesting its next lease, proving any prior completion
-            # acknowledgement was received; clear its durable per-session receipt.
-            cleared_receipt = self._session_receipts.pop(node_id, None)
-
-            # An idle synchronous worker requesting a new lease without reporting completion
-            # for a prior dispatched op on this exact session means the lease response was lost
-            # (or worker lost state). Never re-dispatch mutations: mark uncertain immediately.
-            lost_dispatches = [
-                rec
-                for rec in self._ops.values()
-                if rec.state == "dispatched"
-                and rec.node_id == node_id
-                and rec.enrollment_id == enrolled_id
-                and rec.session_id == session_id
-                and rec.lease_generation == lease_gen
-            ]
-            if lost_dispatches:
-                for rec in lost_dispatches:
-                    rec.state = "uncertain"
-                    rec.outcome = "uncertain"
+            # A synchronous worker can retry after a transport timeout while the
+            # previous request is still waiting. Only the newest poll may dispatch.
+            poll_id = object()
+            if entry.active_poll is not None:
+                self._cond.notify_all()
+            entry.active_poll = poll_id
+            with self._edit_ops_unlocked() as track:
+                self._session_receipts.pop(node_id, None)
+                for rec in self._ops.values():
+                    if (
+                        rec.state != "dispatched"
+                        or rec.node_id != node_id
+                        or rec.enrollment_id != enrolled_id
+                        or rec.session_id != session_id
+                        or rec.lease_generation != lease_gen
+                    ):
+                        continue
+                    # A subsequent idle poll after dispatch means the lease was lost.
+                    track(rec)
+                    rec.state = rec.outcome = "uncertain"
                     rec.result_ok = False
-                    rec.detail = (
+                    rec.detail = rec.error = (
                         "Worker polled idle for a new lease without acknowledging previously "
                         "dispatched operation; outcome is uncertain."
                     )
-                    rec.error = rec.detail
                     rec.error_type = "MeshOperationError"
-                try:
-                    self._save_ops_unlocked()
-                except BaseException:
-                    if cleared_receipt is not None:
-                        self._session_receipts[node_id] = cleared_receipt
-                    raise
-                self._cond.notify_all()
-            elif cleared_receipt is not None:
-                try:
-                    self._save_ops_unlocked()
-                except BaseException:
-                    self._session_receipts[node_id] = cleared_receipt
-                    raise
 
             self._expire_queued_ops_unlocked(node_id, now)
 
             def _should_wake() -> bool:
-                if self._closed:
+                if self._closed or entry.active_poll is not poll_id:
                     return True
                 cur = self._nodes.get(node_id)
                 if (
@@ -2648,6 +2629,10 @@ class MeshBroker:
                     http_status=409,
                 )
 
+            if current.active_poll is not poll_id:
+                return {"ok": True, "action": "lease"}
+            current.active_poll = None
+            self._recover_ops_unlocked()
             now_after = time.monotonic()
             current.last_seen = now_after
             self._expire_queued_ops_unlocked(node_id, now_after)
@@ -2666,56 +2651,53 @@ class MeshBroker:
                 return {"ok": True, "action": "lease"}
 
             chosen: _OpRecord | None = None
-            failed_incompatible = False
-            for cand in queued_candidates:
-                incompat_reason: str | None = None
-                if cand.op == "install_app" and "cas-install" not in current.mesh_features:
-                    incompat_reason = (
-                        f"Mesh node {node_id!r} session no longer advertises 'cas-install'"
-                    )
-                elif cand.op == "run_step":
-                    if "run-step" not in current.mesh_features:
+            with self._edit_ops_unlocked() as track:
+                for cand in queued_candidates:
+                    incompat_reason: str | None = None
+                    if cand.op == "install_app" and "cas-install" not in current.mesh_features:
                         incompat_reason = (
-                            f"Mesh node {node_id!r} session no longer advertises 'run-step'"
+                            f"Mesh node {node_id!r} session no longer advertises 'cas-install'"
                         )
-                    else:
-                        raw_step_kind = cand.request_dict.get("params", {}).get("step_kind", "")
-                        try:
-                            check_mandatory_step_provenance(
-                                raw_step_kind,
-                                current.provenance,
+                    elif cand.op == "run_step":
+                        if "run-step" not in current.mesh_features:
+                            incompat_reason = (
+                                f"Mesh node {node_id!r} session no longer advertises 'run-step'"
                             )
-                            requested_step = StepKind(raw_step_kind)
-                        except (MeshOperationError, ValueError) as exc:
-                            incompat_reason = str(exc)
                         else:
-                            supported_steps = (
-                                current.manifest.supported_steps
-                                if current.manifest is not None
-                                else ()
-                            )
-                            if requested_step not in supported_steps:
-                                supported = ", ".join(s.value for s in supported_steps)
-                                incompat_reason = (
-                                    f"Mesh node {node_id!r} session does not advertise support "
-                                    f"for step {requested_step.value!r} "
-                                    f"(supported steps: {supported or 'none'})"
+                            raw_step_kind = cand.request_dict.get("params", {}).get("step_kind", "")
+                            try:
+                                check_mandatory_step_provenance(
+                                    raw_step_kind,
+                                    current.provenance,
                                 )
-                if incompat_reason is not None:
-                    cand.state = "failed"
-                    cand.outcome = "failed"
-                    cand.result_ok = False
-                    cand.detail = incompat_reason
-                    cand.error = incompat_reason
-                    cand.error_type = "MeshOperationError"
-                    failed_incompatible = True
-                    continue
-                chosen = cand
-                break
+                                requested_step = StepKind(raw_step_kind)
+                            except (MeshOperationError, ValueError) as exc:
+                                incompat_reason = str(exc)
+                            else:
+                                supported_steps = (
+                                    current.manifest.supported_steps
+                                    if current.manifest is not None
+                                    else ()
+                                )
+                                if requested_step not in supported_steps:
+                                    supported = ", ".join(s.value for s in supported_steps)
+                                    incompat_reason = (
+                                        f"Mesh node {node_id!r} session does not advertise support "
+                                        f"for step {requested_step.value!r} "
+                                        f"(supported steps: {supported or 'none'})"
+                                    )
+                    if incompat_reason is not None:
+                        track(cand)
+                        cand.state = "failed"
+                        cand.outcome = "failed"
+                        cand.result_ok = False
+                        cand.detail = incompat_reason
+                        cand.error = incompat_reason
+                        cand.error_type = "MeshOperationError"
+                        continue
+                    chosen = cand
+                    break
 
-            if failed_incompatible:
-                self._save_ops_unlocked()
-                self._cond.notify_all()
             if chosen is None:
                 return {"ok": True, "action": "lease"}
             job_id = secrets.token_hex(16)
@@ -2727,32 +2709,21 @@ class MeshBroker:
             queue_ms = (
                 raw_queue_ms if raw_queue_ms is not None and raw_queue_ms <= MAX_TIMING_MS else None
             )
-            chosen.state = "dispatched"
-            chosen.job_id = job_id
-            chosen.session_id = session_id
-            chosen.lease_generation = lease_gen
-            chosen.dispatched_mono = now_after
-            chosen.timings_ms = validate_mesh_timings(
-                {
-                    "queue_ms": queue_ms,
-                    "exec_ms": None,
-                    "ack_ms": None,
-                    "total_ms": None,
-                }
-            )
-            try:
-                self._save_ops_unlocked()
-            except _PostReplaceFsyncError:
-                raise
-            except BaseException:
-                chosen.state = "queued"
-                chosen.job_id = None
-                chosen.session_id = None
-                chosen.lease_generation = None
-                chosen.dispatched_mono = None
-                chosen.timings_ms = {}
-                raise
-
+            with self._edit_ops_unlocked() as track:
+                track(chosen)
+                chosen.state = "dispatched"
+                chosen.job_id = job_id
+                chosen.session_id = session_id
+                chosen.lease_generation = lease_gen
+                chosen.dispatched_mono = now_after
+                chosen.timings_ms = validate_mesh_timings(
+                    {
+                        "queue_ms": queue_ms,
+                        "exec_ms": None,
+                        "ack_ms": None,
+                        "total_ms": None,
+                    }
+                )
             return {
                 "ok": True,
                 "action": "lease",
@@ -3004,15 +2975,9 @@ class MeshBroker:
                     op_id=clean_op_id,
                 )
             if rec.uploaded_artifact_id != clean_aid:
-                prev_aid = rec.uploaded_artifact_id
-                rec.uploaded_artifact_id = clean_aid
-                try:
-                    self._save_ops_unlocked()
-                except _PostReplaceFsyncError:
-                    raise
-                except BaseException:
-                    rec.uploaded_artifact_id = prev_aid
-                    raise
+                with self._edit_ops_unlocked() as track:
+                    track(rec)
+                    rec.uploaded_artifact_id = clean_aid
             elif self._ops_dir_fsync_needed:
                 self._sync_ops_dir_unlocked()
             entry.last_seen = time.monotonic()

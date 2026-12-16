@@ -89,6 +89,18 @@ def worker_report(data: dict[str, Any]) -> dict[str, Any]:
     return report
 
 
+class ValidatedFrame(dict[str, Any]):
+    """JSON-compatible relay result that also retains the checked PNG for GET/HEAD."""
+
+    def __init__(self, png: object) -> None:
+        if not isinstance(png, str) or len(png) > MAX_FRAME * 4 // 3:
+            raise ValueError("Invalid worker frame")
+        self.raw = base64.b64decode(png, validate=True)
+        if parse_and_validate_png_bytes(self.raw)[0] is None:
+            raise ValueError("Invalid worker frame")
+        super().__init__(ok=True, png=png)
+
+
 def worker_result(op: str, data: dict[str, Any]) -> dict[str, Any]:
     if data.get("ok") is not True:
         error = data.get("error")
@@ -97,16 +109,10 @@ def worker_result(op: str, data: dict[str, Any]) -> dict[str, Any]:
             "error": error[:256] if isinstance(error, str) else "Worker operation failed",
         }
     if op == "frame":
-        png = data.get("png")
         try:
-            if not isinstance(png, str) or len(png) > MAX_FRAME * 4 // 3:
-                raise ValueError
-            raw = base64.b64decode(png, validate=True)
-            if parse_and_validate_png_bytes(raw)[0] is None:
-                raise ValueError
+            return ValidatedFrame(data.get("png"))
         except ValueError:
             return {"ok": False, "error": "Invalid worker frame"}
-        return {"ok": True, "png": png}
     return {"ok": True}
 
 

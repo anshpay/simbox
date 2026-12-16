@@ -266,7 +266,7 @@ jobs:
               fi
             done
             # The next load replaces the canonical tags. Keep each tested ID reachable.
-            docker tag "$expected_id" "$repo:tested-${{ matrix.target }}-$GITHUB_SHA-$arch"
+            docker tag "$expected_id" "$repo:tested-${{ matrix.target }}-$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$arch"
           done
 
       - name: Log in to GitHub Container Registry
@@ -284,7 +284,7 @@ jobs:
           repo="${REGISTRY,,}/${IMAGE_NAME,,}"
           declare -A digest
           for arch in amd64 arm64; do
-            staging="$repo:tested-${{ matrix.target }}-$GITHUB_SHA-$arch"
+            staging="$repo:tested-${{ matrix.target }}-$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$arch"
             docker push "$staging"
             ref="$(docker image inspect --format '{{index .RepoDigests 0}}' "$staging")"
             [[ "$ref" == "$repo@"* && "${ref#*@}" =~ ^sha256:[0-9a-f]{64}$ ]]

@@ -143,7 +143,7 @@ def atomic_write_json(
     path: Path,
     payload: Any,
     *,
-    indent: int = 2,
+    indent: int | None = 2,
     mode: int | None = None,
 ) -> None:
     """Atomically serialize payload as strict formatted JSON (allow_nan=False)."""

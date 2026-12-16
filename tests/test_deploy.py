@@ -31,6 +31,7 @@ from simbox.deploy.models import (
     validate_listen_host,
     validate_preset_slug,
     validate_xcode_upload_filename,
+    validate_xcode_url_syntax,
 )
 from simbox.deploy.onboarding import (
     OnboardingManager,
@@ -347,6 +348,11 @@ class TestHostCapabilityProbes:
 
 
 class TestSsrfAndDownloadGuards:
+    def test_xcode_url_distinguishes_zero_port_from_default(self) -> None:
+        with pytest.raises(HostCheckError, match="Invalid URL port"):
+            validate_xcode_url_syntax("https://example.org:0/Xcode.xip")
+        assert validate_xcode_url_syntax("https://example.org/Xcode.xip")[2] == 443
+
     @pytest.mark.parametrize(
         "bad_url",
         [
@@ -1924,6 +1930,58 @@ class TestDeployHttpServer:
             server.server_close()
             thread.join(timeout=5.0)
 
+    def test_unauthenticated_loopback_requires_one_literal_local_host(self, tmp_path: Path) -> None:
+        server, port, thread = self._start_test_server(tmp_path, token=None)
+        try:
+            assert not server.auth.enabled
+            for method, path in (
+                ("GET", "/api/status"),
+                ("HEAD", "/healthz"),
+                ("POST", "/api/actions/install-engine"),
+                ("PUT", "/sim/a"),
+                ("DELETE", "/sim/a"),
+                ("GET", "/sim/socket"),
+            ):
+                with contextlib.closing(
+                    http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                ) as conn:
+                    headers = {
+                        "Host": "attacker.example",
+                        "Origin": "http://attacker.example",
+                        "X-Simbox-Request": "1",
+                    }
+                    if path.endswith("socket"):
+                        headers.update({"Connection": "Upgrade", "Upgrade": "websocket"})
+                    conn.request(method, path, headers=headers)
+                    response = conn.getresponse()
+                    assert response.status == 403
+                    response.read()
+            for hosts, status in (
+                ([], 403),
+                (["localhost", "example.org"], 403),
+                (["localhost:0"], 403),
+                (["localhost@evil.test"], 403),
+                (["localhost.evil.test"], 403),
+                (["localhost:65536"], 403),
+                (["[::1]"], 200),
+                ([f"127.0.0.1:{port}"], 200),
+                (["LOCALHOST"], 200),
+            ):
+                with contextlib.closing(
+                    http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                ) as conn:
+                    conn.putrequest("GET", "/healthz", skip_host=True)
+                    for host in hosts:
+                        conn.putheader("Host", host)
+                    conn.endheaders()
+                    response = conn.getresponse()
+                    assert response.status == status
+                    response.read()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+
     def test_ipv6_loopback_bind(self, tmp_path: Path) -> None:
         if not socket.has_ipv6:
             pytest.skip("IPv6 not enabled")
@@ -2339,3 +2397,111 @@ def test_native_probe_stops_after_two_invalidations(tmp_path: Path) -> None:
         assert not manager.snapshot_state()["onboarding"]["can_boot_now"]
         assert probe.call_count == 2
         assert manager._native_cache is None
+
+
+def test_upload_deadline_bounds_each_recv_and_rejects_late_final_byte(tmp_path: Path) -> None:
+    from simbox.deploy.server import _DeployRequestHandler
+
+    handler = object.__new__(_DeployRequestHandler)
+    handler.headers = {"X-Simbox-Filename": "Xcode.xip"}
+    handler.server = MagicMock(
+        config=DeployConfig(), paths=SimboxPaths(home=tmp_path), _shutdown_signaled=False
+    )
+    manager = handler.server.manager
+    manager.stop_event = threading.Event()
+    handler.connection = MagicMock()
+    handler.connection.gettimeout.return_value = 30.0
+    handler._declared_body_len = 2
+    handler.rfile = MagicMock()
+    handler.rfile.read1.side_effect = [b"a", b"b"]
+    with (
+        patch("simbox.deploy.server.time") as clock,
+        patch("simbox.deploy.server.shutil.disk_usage", return_value=MagicMock(free=10**10)),
+    ):
+        clock.monotonic.side_effect = [0.0, 1.0, 1799.5, 1799.75, 1800.0]
+        with pytest.raises(HostCheckError, match="wall-clock deadline"):
+            handler._handle_upload_xcode()
+    assert [call.args[0] for call in handler.connection.settimeout.call_args_list] == [
+        30.0,
+        0.25,
+        30.0,
+    ]
+    assert handler.rfile.read1.call_count == 2
+    handler.rfile.read.assert_not_called()
+    manager.trigger_setup_xcode_staged_file.assert_not_called()
+    manager.release_upload_slot.assert_called_once()
+    assert not list((tmp_path / "tmp").glob("xcode-upload-*"))
+
+
+def test_snapshot_rechecks_when_setup_finishes_after_probe(tmp_path: Path) -> None:
+    manager = OnboardingManager(
+        SimboxPaths(home=tmp_path), DeployConfig(), capabilities=_make_fake_caps()
+    )
+    finish = threading.Event()
+
+    def work() -> dict[str, Any]:
+        assert finish.wait(5)
+        return {}
+
+    manager.start_job("install-engine", "installing", work)
+
+    def probe() -> dict[str, Any]:
+        installed = finish.is_set()
+        finish.set()
+        for thread in manager._worker_threads:
+            thread.join(timeout=2)
+            assert not thread.is_alive()
+        return {"engine_installed": installed, "can_boot_now": False, "native_ready": False}
+
+    with patch.object(manager, "_probe_native_state", side_effect=probe):
+        state = manager.snapshot_state()
+    assert state["last_job"]["status"] == "succeeded"
+    assert state["onboarding"]["engine_installed"] is True
+    assert state["simulator"] == "setup-required"
+
+
+def test_status_resamples_memory_disk_and_warnings_without_full_probe(tmp_path: Path) -> None:
+    manager = OnboardingManager(
+        SimboxPaths(home=tmp_path), DeployConfig(), capabilities=_make_fake_caps()
+    )
+    with (
+        patch("simbox.deploy.onboarding.probe_host_capabilities") as full,
+        patch.object(manager, "_probe_native_state", return_value={"engine_installed": False}),
+        patch("simbox.deploy.probe._read_proc_meminfo_mb", side_effect=[(512, 300), (16384, 9000)]),
+        patch("simbox.deploy.probe._probe_disk_free_gb", side_effect=[1.0, 100.0]),
+    ):
+        low = manager.snapshot_state()["capabilities"]
+        normal = manager.snapshot_state()["capabilities"]
+    full.assert_not_called()
+    assert (low["mem_available_mb"], low["disk_free_gb"]) == (300, 1.0)
+    assert (normal["mem_available_mb"], normal["disk_free_gb"]) == (9000, 100.0)
+    assert low["warnings"] and not normal["warnings"]
+
+
+def test_nonroot_auto_bootstrap_and_setup_start_checked_proxy(tmp_path: Path) -> None:
+    manager = OnboardingManager(
+        SimboxPaths(home=tmp_path),
+        DeployConfig(auto_bootstrap=True, auto_fetch_runtime="24B8117"),
+        capabilities=_make_fake_caps("dev-only"),
+    )
+    state = {"engine_installed": True, "namespace_free_darling": True, "host_capable": True}
+    with (
+        patch("simbox.deploy.probe.platform.system", return_value="Linux"),
+        patch("simbox.deploy.probe.os.geteuid", return_value=1000),
+        patch.object(manager, "_probe_native_state", return_value=state),
+        patch("simbox.deploy.onboarding.NativeSimulatorClient") as client,
+        patch("simbox.deploy.onboarding.check_tcp_loopback_open", return_value=False),
+        patch("simbox.deploy.onboarding.get_x86sim_status") as installed,
+        patch("simbox.deploy.onboarding.NativeTurboClient") as turbo,
+    ):
+        installed.return_value.installed = True
+        manager.start_auto_bootstrap()
+        for thread in manager._worker_threads:
+            thread.join(timeout=3)
+            assert not thread.is_alive()
+        client.return_value.fetch_runtime.assert_called_once_with("24B8117")
+        turbo.return_value.serve_start.assert_called_once()
+        assert manager._ensure_upstream_serve()
+        assert turbo.return_value.serve_start.call_count == 2
+        state["namespace_free_darling"] = False
+        assert not manager._ensure_upstream_serve()

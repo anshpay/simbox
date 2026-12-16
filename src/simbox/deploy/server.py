@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import binascii
 import contextlib
 import errno
 import hashlib
@@ -29,13 +28,14 @@ from pathlib import Path
 from typing import Any
 
 from simbox import get_version
-from simbox._png import parse_and_validate_png_bytes
 from simbox.core.fs import fsync_dir
 from simbox.core.validate import has_control_chars, strict_json_loads
 from simbox.deploy.mesh import MeshBroker
 from simbox.deploy.models import (
     DeployConfig,
     is_ipv6_host,
+    is_loopback_authority,
+    is_loopback_host,
     normalize_trusted_proxy_network,
     validate_auth_token,
     validate_xcode_upload_filename,
@@ -47,12 +47,13 @@ from simbox.deploy.onboarding import (
     ensure_runtime_dirs,
     release_stage_lock,
 )
-from simbox.deploy.relay import MAX_FRAME, Relay, targetable
+from simbox.deploy.relay import MAX_FRAME, Relay, ValidatedFrame, targetable
 from simbox.deploy.ui import CONSOLE_HTML
 from simbox.errors import DiskSpaceError, FabricError, HostCheckError, SimboxError
 from simbox.fabric.artifacts import ArtifactStore
 from simbox.fabric.cas_transfer import (
     MAX_CAS_WIRE_BYTES,
+    ArtifactUnavailable,
     pack_artifact_archive,
     unpack_and_import_artifact_archive,
     validate_cas_artifact_id,
@@ -810,6 +811,13 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(505, {"ok": False, "error": "HTTP/0.9 is not supported"})
             return False
 
+        if not self.server.auth.enabled and is_loopback_host(str(self.server.server_address[0])):
+            hosts = _get_all_headers(self.headers, "Host")
+            if len(hosts) != 1 or not is_loopback_authority(hosts[0]):
+                self._body_consumed = False
+                self._send_json(403, {"ok": False, "error": "Loopback Host header required"})
+                return False
+
         if _get_all_headers(self.headers, "Transfer-Encoding"):
             self._body_consumed = False
             self._send_json(400, {"ok": False, "error": "Transfer-Encoding is not supported"})
@@ -1513,19 +1521,14 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(502, {"ok": False, "error": err_msg})
             return
 
-        raw_png_b64 = result.get("png")
-        max_b64_len = MAX_FRAME * 4 // 3 + 4
-        if not isinstance(raw_png_b64, str) or not raw_png_b64 or len(raw_png_b64) > max_b64_len:
-            self._send_json(502, {"ok": False, "error": "Worker returned invalid PNG frame"})
-            return
         try:
-            png_bytes = base64.b64decode(raw_png_b64, validate=True)
-        except (ValueError, binascii.Error):
-            self._send_json(502, {"ok": False, "error": "Worker returned malformed base64 frame"})
-            return
-        if len(png_bytes) > MAX_FRAME or parse_and_validate_png_bytes(png_bytes)[0] is None:
+            frame = (
+                result if isinstance(result, ValidatedFrame) else ValidatedFrame(result.get("png"))
+            )
+        except ValueError:
             self._send_json(502, {"ok": False, "error": "Worker returned invalid PNG frame"})
             return
+        png_bytes = frame.raw
 
         etag = f'"{hashlib.sha256(png_bytes).hexdigest()}"'
         inm_headers = _get_all_headers(self.headers, "If-None-Match")
@@ -1766,20 +1769,21 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
 
     def _stream_cas_download(self, artifact_id: str) -> None:
         store = ArtifactStore(self.server.paths)
-        if not store.verify(artifact_id):
-            self._send_json(
-                404,
-                {
-                    "ok": False,
-                    "code": "artifact_not_found",
-                    "error": f"CAS artifact {artifact_id!r} not found",
-                },
-            )
-            return
         store.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         tmp_path = store.root / f".cas-dl-{secrets.token_hex(8)}.tar.gz"
         try:
-            pack_artifact_archive(store, artifact_id, tmp_path)
+            try:
+                pack_artifact_archive(store, artifact_id, tmp_path)
+            except ArtifactUnavailable:
+                self._send_json(
+                    404,
+                    {
+                        "ok": False,
+                        "code": "artifact_not_found",
+                        "error": f"CAS artifact {artifact_id!r} not found",
+                    },
+                )
+                return
             size = tmp_path.stat().st_size
             must_close = self._must_close_connection()
             if must_close:
@@ -2151,6 +2155,8 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
                 hint="Increase SIMBOX_MAX_UPLOAD_MB if uploading a full Xcode.xip.",
             )
 
+        deadline = time.monotonic() + _UPLOAD_DEADLINE_SECONDS
+        previous_timeout = self.connection.gettimeout()
         # Acquire single-flight upload reservation BEFORE touching disk or reading bytes.
         self.server.manager.reserve_upload_slot()
         slot_owned = True
@@ -2182,7 +2188,6 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
             staged_file = stage_dir / f"upload{suffix}"
             fd = os.open(staged_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
             received = 0
-            deadline = time.monotonic() + _UPLOAD_DEADLINE_SECONDS
             try:
                 with os.fdopen(fd, "wb") as sink:
                     fd = -1
@@ -2192,12 +2197,22 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
                             or self.server.manager.stop_event.is_set()
                         ):
                             raise HostCheckError("Upload cancelled during server shutdown")
-                        if time.monotonic() > deadline:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
                             raise HostCheckError(
                                 "Xcode archive upload exceeded wall-clock deadline"
                             )
                         to_read = min(_UPLOAD_CHUNK_BYTES, declared_len - received)
-                        chunk = self.rfile.read(to_read)
+                        self.connection.settimeout(min(_HANDLER_SOCKET_TIMEOUT, remaining))
+                        try:
+                            # BufferedReader.read() can loop across many socket timeouts.
+                            chunk = self.rfile.read1(to_read)
+                        except TimeoutError as exc:
+                            raise HostCheckError("Xcode archive upload timed out") from exc
+                        if time.monotonic() >= deadline:
+                            raise HostCheckError(
+                                "Xcode archive upload exceeded wall-clock deadline"
+                            )
                         if not chunk:
                             raise HostCheckError(
                                 f"Upload truncated after {received} of {declared_len} bytes"
@@ -2211,6 +2226,8 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
                     with contextlib.suppress(OSError):
                         os.close(fd)
 
+            if time.monotonic() >= deadline:
+                raise HostCheckError("Xcode archive upload exceeded wall-clock deadline")
             self._body_consumed = True
             if self.server._shutdown_signaled or self.server.manager.stop_event.is_set():
                 raise HostCheckError("Upload cancelled during server shutdown")
@@ -2240,6 +2257,8 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
                 elif stage_lock_fd is not None:
                     release_stage_lock(stage_lock_fd)
             finally:
+                with contextlib.suppress(OSError):
+                    self.connection.settimeout(previous_timeout)
                 if upload_registered:
                     self.server.unregister_active_upload()
 

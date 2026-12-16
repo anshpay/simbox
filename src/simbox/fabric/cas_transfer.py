@@ -37,6 +37,14 @@ _MAX_ARTIFACT_NAME_LEN = 255
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}\Z", re.ASCII)
 
 
+class ArtifactTransferLimit(FabricError):
+    """This artifact cannot fit in the mesh archive format."""
+
+
+class ArtifactUnavailable(FabricError):
+    """The local CAS entry is missing or failed verification."""
+
+
 class _BoundedWriteStream(io.RawIOBase):
     """Fail-closed write wrapper aborting as soon as compressed bytes exceed ``max_bytes``."""
 
@@ -51,7 +59,7 @@ class _BoundedWriteStream(io.RawIOBase):
     def write(self, b: Any) -> int:
         view = memoryview(b)
         if self.written + len(view) > self._max_bytes:
-            raise FabricError(
+            raise ArtifactTransferLimit(
                 f"Packed CAS archive exceeds {self._max_bytes} byte wire limit",
                 hint="Reduce artifact bundle size before remote mesh transfer.",
             )
@@ -284,14 +292,17 @@ def pack_artifact_archive(
     unpacking reproduces the exact ``artifact_id``.
     """
     aid = validate_cas_artifact_id(artifact_id)
-    manifest = store.verified_manifest(aid)
+    try:
+        manifest = store.verified_manifest(aid)
+    except FabricError as exc:
+        raise ArtifactUnavailable(exc.message, hint=exc.hint) from exc
     if manifest.total_bytes > MAX_CAS_UNCOMPRESSED_BYTES:
-        raise FabricError(
+        raise ArtifactTransferLimit(
             f"Artifact {aid} expanded size ({manifest.total_bytes} bytes) exceeds "
             f"{MAX_CAS_UNCOMPRESSED_BYTES} byte transfer limit"
         )
     if len(manifest.entries) + 2 > MAX_CAS_MEMBERS:
-        raise FabricError(
+        raise ArtifactTransferLimit(
             f"Artifact {aid} member count ({len(manifest.entries)}) exceeds "
             f"{MAX_CAS_MEMBERS} transfer limit"
         )
@@ -306,7 +317,9 @@ def pack_artifact_archive(
         json.dumps(manifest.to_dict(), indent=2, sort_keys=True, allow_nan=False) + "\n"
     ).encode("utf-8")
     if len(manifest_bytes) > MAX_CAS_MANIFEST_BYTES:
-        raise FabricError(f"Artifact manifest exceeds {MAX_CAS_MANIFEST_BYTES} byte transfer cap")
+        raise ArtifactTransferLimit(
+            f"Artifact manifest exceeds {MAX_CAS_MANIFEST_BYTES} byte transfer cap"
+        )
 
     try:
         with tmp_path.open("wb") as raw_fh:
@@ -383,7 +396,7 @@ def pack_artifact_archive(
 
         wire_size = tmp_path.stat().st_size
         if wire_size > max_wire_bytes:
-            raise FabricError(
+            raise ArtifactTransferLimit(
                 f"Packed CAS archive ({wire_size} bytes) exceeds {max_wire_bytes} byte limit",
                 hint="Reduce artifact bundle size before remote mesh transfer.",
             )
@@ -879,6 +892,8 @@ __all__ = [
     "MAX_CAS_MEMBERS",
     "MAX_CAS_UNCOMPRESSED_BYTES",
     "MAX_CAS_WIRE_BYTES",
+    "ArtifactTransferLimit",
+    "ArtifactUnavailable",
     "materialize_artifact_for_install",
     "pack_artifact_archive",
     "resolve_app_artifact",

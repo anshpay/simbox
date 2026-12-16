@@ -207,6 +207,42 @@ def can_check_nonroot_darling(caps: HostCapabilityReport) -> bool:
     )
 
 
+def _resource_warnings(
+    paths: SimboxPaths,
+    mem_total_mb: int | None,
+    disk_free_gb: float | None,
+) -> list[str]:
+    warnings: list[str] = []
+    if mem_total_mb is not None and mem_total_mb < _MIN_NATIVE_MEM_MB:
+        warnings.append(
+            f"Host reports {mem_total_mb} MiB RAM (< {_MIN_NATIVE_MEM_MB} MiB recommended "
+            "for booting iOS 27.2 simulators)."
+        )
+    if disk_free_gb is not None and disk_free_gb < _MIN_NATIVE_DISK_GB:
+        warnings.append(
+            f"Only {disk_free_gb:.1f} GiB free at {paths.home} "
+            f"(>= {_MIN_NATIVE_DISK_GB:.0f} GiB recommended for initial iOS setup)."
+        )
+    return warnings
+
+
+def refresh_host_resources(
+    paths: SimboxPaths, report: HostCapabilityReport
+) -> HostCapabilityReport:
+    """Resample volatile limits without repeating namespace and device probes."""
+    mem_total_mb, mem_avail_mb = _read_proc_meminfo_mb()
+    disk_free_gb = _probe_disk_free_gb(paths.home)
+    previous = _resource_warnings(paths, report.mem_total_mb, report.disk_free_gb)
+    warnings = _resource_warnings(paths, mem_total_mb, disk_free_gb)
+    return replace(
+        report,
+        mem_total_mb=mem_total_mb,
+        mem_available_mb=mem_avail_mb,
+        disk_free_gb=disk_free_gb,
+        warnings=(*warnings, *(w for w in report.warnings if w not in previous)),
+    )
+
+
 def probe_host_capabilities(
     paths: SimboxPaths,
     *,
@@ -224,20 +260,7 @@ def probe_host_capabilities(
     fuse_ok = has_usable_fuse()
     udmabuf_ok = has_usable_udmabuf()
     gpu_vendor, gpu_summary = _probe_gpu_hint(udmabuf_available=udmabuf_ok)
-    mem_total_mb, mem_avail_mb = _read_proc_meminfo_mb()
-    disk_free_gb = _probe_disk_free_gb(paths.home)
-
     warnings: list[str] = []
-    if mem_total_mb is not None and mem_total_mb < _MIN_NATIVE_MEM_MB:
-        warnings.append(
-            f"Host reports {mem_total_mb} MiB RAM (< {_MIN_NATIVE_MEM_MB} MiB recommended "
-            "for booting iOS 27.2 simulators)."
-        )
-    if disk_free_gb is not None and disk_free_gb < _MIN_NATIVE_DISK_GB:
-        warnings.append(
-            f"Only {disk_free_gb:.1f} GiB free at {paths.home} "
-            f"(>= {_MIN_NATIVE_DISK_GB:.0f} GiB recommended for initial iOS setup)."
-        )
     if not kvm_ok:
         warnings.append("/dev/kvm unavailable. Local KVM acceleration is disabled.")
     if not fuse_ok and supports_x86sim:
@@ -279,14 +302,15 @@ def probe_host_capabilities(
         udmabuf_available=udmabuf_ok,
         gpu_vendor=gpu_vendor,
         gpu_summary=gpu_summary,
-        mem_total_mb=mem_total_mb,
-        mem_available_mb=mem_avail_mb,
-        disk_free_gb=disk_free_gb,
+        mem_total_mb=None,
+        mem_available_mb=None,
+        disk_free_gb=None,
         data_dir=str(paths.home),
         mode=mode,
         mode_reason=mode_reason,
         warnings=tuple(warnings),
     )
+    report = refresh_host_resources(paths, report)
     if can_check_nonroot_darling(report):
         return replace(
             report,

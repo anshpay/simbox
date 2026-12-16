@@ -160,6 +160,16 @@ def main() -> None:
         expect(page.locator("#btn-fetch-runtime")).to_be_disabled()
         expect(page.locator("#btn-boot")).to_be_disabled()
         expect(page.locator("#cap-grid")).to_contain_text("512 MiB")
+        name = page.locator("#dev-name")
+        preset = page.locator("#dev-preset")
+        expect(name).to_have_value("iphone18max")
+        expect(preset).to_have_value("iphone-18-pro-max")
+        name.fill("edited")
+        preset.select_option("iphone-duo")
+        with page.expect_response("**/api/status"):
+            page.locator("#btn-refresh").click()
+        expect(name).to_have_value("edited")
+        expect(preset).to_have_value("iphone-duo")
         with tempfile.TemporaryDirectory() as tmp:
             remote(page, Path(tmp), token)
         page.reload()

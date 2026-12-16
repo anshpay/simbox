@@ -27,6 +27,7 @@ wait_for_healthz() {
 
 for port in 8081 9897; do
   container=$("$engine" run -d --cap-drop ALL --memory 512m \
+    -e SIMBOX_DEFAULT_DEVICE=iphone18max -e SIMBOX_DEFAULT_PRESET=iphone-18-pro-max \
     -e "PORT=$port" -e SIMBOX_AUTO_TOKEN=1 -e SIMBOX_WORKER_OFFLINE_SECONDS=3 \
     -p "127.0.0.1::$port" -v "$volume:/data" "$image")
   url="http://$("$engine" port "$container" "$port/tcp")"

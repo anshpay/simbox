@@ -30,6 +30,15 @@ def test_coolify_restricted_console() -> None:
     assert env["SIMBOX_GPU"] == "cpu"
     assert env["SIMBOX_AUTO_BOOTSTRAP"] == "0"
     assert env["SIMBOX_HOME"] == "/data/simbox"
+    assert env["SIMBOX_TRUSTED_PROXIES"] == "${SIMBOX_TRUSTED_PROXIES:-}"
+    for name in (
+        "XDG_DATA_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "X86SIM_DATA",
+        "X86SIM_DEVICEMODELS",
+    ):
+        assert Path(env[name]).is_relative_to(env["SIMBOX_HOME"])
     assert compose["volumes"] == {"simbox_data": {}}
     assert service["volumes"] == [f"simbox_data:{env['SIMBOX_HOME']}"]
     assert service["expose"] == [env["PORT"]] == ["8080"]
@@ -61,6 +70,7 @@ def test_coolify_compose_config(generated: str, supplied: str) -> None:
         "LC_ALL": "C",
         "SERVICE_PASSWORD_64": generated,
         "SIMBOX_AUTH_TOKEN": supplied,
+        "SIMBOX_TRUSTED_PROXIES": "10.0.1.0/24",
     }
     cmd = [DOCKER, "compose", "-f", str(TEMPLATE), "config"]
     result = subprocess.run([*cmd, "-q"], env=env, capture_output=True, text=True, timeout=30)
@@ -74,3 +84,4 @@ def test_coolify_compose_config(generated: str, supplied: str) -> None:
     )
     service = json.loads(rendered.stdout)["services"]["simbox"]
     assert service["environment"]["SIMBOX_AUTH_TOKEN"] == (generated or supplied)
+    assert service["environment"]["SIMBOX_TRUSTED_PROXIES"] == "10.0.1.0/24"

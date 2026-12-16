@@ -48,6 +48,18 @@ spec:
               value: /data/simbox
             - name: SIMBOX_HOME
               value: /data/simbox
+            - name: XDG_DATA_HOME
+              value: /data/simbox/xdg
+            - name: XDG_CONFIG_HOME
+              value: /data/simbox/config
+            - name: XDG_CACHE_HOME
+              value: /data/simbox/cache
+            - name: X86SIM_DATA
+              value: /data/simbox/x86sim
+            - name: X86SIM_DEVICEMODELS
+              value: /data/simbox/x86sim/devicemodels
+            - name: SIMBOX_TRUSTED_PROXIES
+              value: ""
             - name: SIMBOX_AUTO_TOKEN
               value: "0"
             - name: SIMBOX_AUTH_TOKEN

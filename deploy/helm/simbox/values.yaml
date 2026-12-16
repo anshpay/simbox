@@ -5,6 +5,9 @@ image:
   tag: latest
   pullPolicy: Always
 
+# Comma-separated IPs or CIDRs of reverse proxies that sanitize forwarded headers.
+trustedProxies: ""
+
 auth:
   # Required in production. The Secret must be in the release namespace.
   existingSecret: ""
@@ -52,17 +55,23 @@ service:
   port: 8080
 ingress:
   enabled: false
+  annotations: {}
   className: ""
   host: ""
   tlsSecretName: ""
 
 worker:
   enabled: false
+  # Override independently for a custom image with backend tools preinstalled.
+  image:
+    repository: ghcr.io/anshpay/simbox
+    tag: latest
+    pullPolicy: Always
   consoleUrl: "" # Reachable HTTPS origin, without a path.
   backend: linux-x86sim
   existingJoinCodeSecret: ""
   joinCodeKey: SIMBOX_JOIN_CODE
-  # Append a distinct Secret name per extra worker. Keep the order stable.
+  # Each Secret name identifies one node and its persistent volume.
   additionalJoinCodeSecrets: []
   nodeSelector: {}
   tolerations: []

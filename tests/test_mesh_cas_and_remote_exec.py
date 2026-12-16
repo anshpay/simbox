@@ -2856,3 +2856,97 @@ class TestFeatureGatingAndRemoteExec:
                 premature_200_done.set()
         finally:
             th.join(timeout=5.0)
+
+
+def test_oversized_local_build_is_reported_once_without_upload_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import simbox.deploy.mesh_worker as worker
+    import simbox.fabric.cas_transfer as transfer
+
+    paths = SimboxPaths(home=tmp_path / "worker")
+    origin = "https://console.example.org"
+    store = ArtifactStore(paths)
+    artifact = store.put(_make_demo_app(tmp_path))
+    monkeypatch.setattr(transfer, "MAX_CAS_UNCOMPRESSED_BYTES", artifact.total_bytes - 1)
+    verified: list[str] = []
+    original_verify = ArtifactStore.verified_manifest
+
+    def verify(self: ArtifactStore, aid: str) -> Any:
+        verified.append(aid)
+        return original_verify(self, aid)
+
+    monkeypatch.setattr(ArtifactStore, "verified_manifest", verify)
+    completions: list[dict[str, Any]] = []
+
+    def exchange(origin: str, route: str, key: str, payload: dict[str, Any]) -> dict[str, Any]:
+        assert payload["action"] == "complete"
+        completions.append(payload)
+        return {
+            "ok": True,
+            "ack": {"accepted": True, "op_id": payload["op_id"], "job_id": payload["job_id"]},
+        }
+
+    monkeypatch.setattr(worker, "mesh_exchange", exchange)
+    with contextlib.closing(WorkerOpJournal(paths, origin=origin, node_id="builder")) as journal:
+        op_id = generate_op_id()
+        journal.record_running(
+            op_id=op_id,
+            job_id="1" * 32,
+            op="run_step",
+            request_digest="2" * 64,
+            session_id="build-session",
+            lease_generation=1,
+        )
+        entry = journal.record_finished(
+            op_id,
+            result=MeshJobResult(
+                ok=True,
+                op="run_step",
+                outcome="completed",
+                detail="compiled",
+                data={"artifact_id": artifact.artifact_id, "exit_code": 0},
+            ),
+            artifact_upload_pending=True,
+            exec_ms=1.0,
+        )
+        assert _deliver_completion(
+            journal, entry, origin=origin, key="k" * 43, stop_event=threading.Event(), once=True
+        )
+        assert entry.acked
+    assert verified == [artifact.artifact_id]
+    (completion,) = completions
+    result = completion["result"]
+    assert result["ok"] is False and result["outcome"] == "failed"
+    assert result["data"]["error_domain"] == "artifact_transfer"
+    assert result["data"]["artifact_id"] == artifact.artifact_id
+    assert "transfer limit" in result["error"]
+
+
+def test_console_download_verifies_exactly_once_and_missing_returns_404(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with _live_console(tmp_path) as (_, origin, paths):
+        artifact = ArtifactStore(paths).put(_make_demo_app(tmp_path))
+        verified: list[str] = []
+        real = ArtifactStore.verified_manifest
+
+        def verify(self: ArtifactStore, aid: str) -> Any:
+            verified.append(aid)
+            return real(self, aid)
+
+        monkeypatch.setattr(ArtifactStore, "verified_manifest", verify)
+        port = int(origin.rsplit(":", 1)[1])
+        with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as conn:
+            for aid, status in ((artifact.artifact_id, 200), ("0" * 64, 404)):
+                conn.request(
+                    "GET",
+                    f"/api/mesh/artifacts/{aid}",
+                    headers={"Authorization": "Bearer mesh-cas-secret-token"},
+                )
+                response = conn.getresponse()
+                assert response.status == status
+                assert response.read()
+        assert verified == [artifact.artifact_id, "0" * 64]

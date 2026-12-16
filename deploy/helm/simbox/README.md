@@ -32,7 +32,11 @@ For production, pin `image.tag` to a published immutable version and keep your
 nonsecret settings in a values file. The Service defaults to ClusterIP. For
 HTTPS, set `ingress.enabled=true`, `ingress.host`, `ingress.tlsSecretName`
 and, if needed, `ingress.className`. Provide the TLS Secret and configure your
-controller to redirect or reject plaintext requests.
+controller to redirect or reject plaintext requests. Use `ingress.annotations`
+for controller-specific settings such as body limits and long poll timeouts.
+Set `trustedProxies` to a comma-separated string of proxy IP addresses or CIDRs
+only if those proxies sanitize forwarded headers. The default trusts no proxy.
+The console keeps XDG and x86sim state under its existing /data/simbox claim.
 
 ## Pair outbound workers
 
@@ -44,9 +48,9 @@ restart invalidates outstanding codes. This example uses Bash and jq.
 ```bash
 export SIMBOX_CONSOLE_URL=https://console.example.org
 set -o pipefail
-simbox mesh code --token-env - --node-id simbox-worker-0 --json |
+simbox mesh code --token-env - --node-id simbox-worker-join-a --json |
   jq -ej '.code' |
-  kubectl -n simbox create secret generic simbox-join-0 \
+  kubectl -n simbox create secret generic join-a \
     --from-file=SIMBOX_JOIN_CODE=/dev/stdin
 ```
 
@@ -57,7 +61,7 @@ and adjust the selector for your nodes.
 worker:
   enabled: true
   consoleUrl: https://console.example.org
-  existingJoinCodeSecret: simbox-join-0
+  existingJoinCodeSecret: join-a
   backend: linux-x86sim
   nodeSelector:
     simbox.io/pool: hardware
@@ -73,10 +77,25 @@ Each worker connects outbound with `simbox join`. It saves credentials and its
 operation journal on a dedicated claim mounted at /data. Keep the Secret
 present for pod startup. The worker uses `--resume` when credentials exist.
 If a code expires before enrollment, replace it and restart that worker.
-Append Secret names to `worker.additionalJoinCodeSecrets` for more workers,
-issuing a separate code for each node ID (`<release>-worker-1`, then
-`<release>-worker-2`, etc.). Keep the order stable. Revoke retired identities
-and back up claims before shrinking the pool.
+Add a distinct Secret per node to `worker.additionalJoinCodeSecrets`.
+The node ID, Deployment and claim use `<release>-worker-<secret>`. For
+example, Secret `join-b` in release `simbox` needs a code pinned to
+`simbox-worker-join-b`. Reordering Secrets preserves identity. Dotted or
+long names use a hash suffix. Check the rendered `NODE_ID` with
+`helm template` before issuing codes for those names.
+
+**Upgrading from indexed workers** changes node and claim names. Stop workers,
+back up their claims and reconcile any pending operations before upgrading.
+Revoke the old identities and issue fresh codes for the new IDs. Renaming
+or removing a Secret entry can remove its old claim.
+
+The default `linux-x86sim` worker runs on amd64. Its native engine init
+container runs `simbox engine install --backend x86sim` on a fresh claim.
+This needs outbound GitHub access and uses the CLI's SHA-256 verification.
+It receives no join code. Subsequent starts reuse the installed engine.
+To supply a prebuilt image with `x86sim` on PATH, set `worker.image.repository`
+and `worker.image.tag` independently of the console. Pin both images for
+production. Other backends skip the engine installation.
 
 Provision backend tools, runtimes, device permissions and enough storage on
 each worker before scheduling jobs. Adjust `worker.storageSize` at install.

@@ -36,6 +36,8 @@ from simbox.errors import FabricError, SimboxError, SubprocessError
 from simbox.fabric.artifacts import ArtifactStore
 from simbox.fabric.cas_transfer import (
     MAX_CAS_WIRE_BYTES,
+    ArtifactTransferLimit,
+    ArtifactUnavailable,
     materialize_artifact_for_install,
     pack_artifact_archive,
     unpack_and_import_artifact_archive,
@@ -144,7 +146,6 @@ _SAFE_PASSTHROUGH_ENV_EXACT: frozenset[str] = frozenset(
         "TMP",
         "TERM",
         "DEVELOPER_DIR",
-        "SIMBOX_HOME",
         "ANDROID_HOME",
         "ANDROID_SDK_ROOT",
         "JAVA_HOME",
@@ -607,8 +608,7 @@ class WorkerOpJournal:
                 },
             }
             encoded_len = (
-                len(json.dumps(payload, indent=2, sort_keys=True, allow_nan=False).encode("utf-8"))
-                + 1
+                len(json.dumps(payload, sort_keys=True, allow_nan=False).encode("utf-8")) + 1
             )
             if encoded_len <= MAX_OPS_JOURNAL_BYTES:
                 break
@@ -628,7 +628,7 @@ class WorkerOpJournal:
                     code="journal_unavailable",
                     http_status=507,
                 )
-            atomic_write_json(self.journal_path, payload, mode=0o600)
+            atomic_write_json(self.journal_path, payload, indent=None, mode=0o600)
         except MeshOperationError:
             raise
         except OSError as exc:
@@ -1114,6 +1114,17 @@ def _resolve_allowlisted_tool(command: Sequence[str], *, exec_root: Path) -> lis
                 "(swift, xcodebuild, xcrun, xtool, simbox, gradle, ./gradlew)."
             ),
         )
+    # xcrun can launch arbitrary executables and Swift accepts inline programs,
+    # scripts and plugins. Restrict both dispatchers before resolving the binary.
+    inner = clean_cmd
+    if tool == "xcrun":
+        inner = clean_cmd[1:]
+        if not inner or inner[0] not in {"codesign", "xcodebuild", "swift"}:
+            raise FabricError("Disallowed remote xcrun tool")
+    if inner[0] == "swift" and not (
+        inner[1:] == ("--version",) or (len(inner) > 1 and inner[1] in {"build", "test"})
+    ):
+        raise FabricError("Disallowed remote Swift command. Use swift build or swift test.")
     located = shutil.which(tool)
     if not located:
         raise FabricError(
@@ -2022,12 +2033,15 @@ def _validate_credential_record(raw: object) -> dict[str, Any]:
     raw_labels = raw.get("labels", [])
     if not isinstance(raw_labels, list):
         raise FabricError("Saved mesh worker 'labels' must be a JSON list")
+    labels = _sanitize_worker_labels(raw_labels)
+    legacy_forced = [label for label in labels if label.lower() not in {"gpu", "cpu-only"}]
     record: dict[str, Any] = {
         "origin": normalize_console_origin(raw.get("origin")),
         "node_id": validate_fabric_slug(raw.get("node_id"), "node_id"),
         "key": validate_worker_token(raw.get("key")),
         "backend": backend.value,
-        "labels": list(_sanitize_worker_labels(raw_labels)),
+        "labels": list(labels),
+        "forced_labels": list(_sanitize_worker_labels(raw.get("forced_labels", legacy_forced))),
     }
     raw_enrollment = raw.get("enrollment_id")
     if raw_enrollment is not None:
@@ -2246,16 +2260,18 @@ def pair_mesh_worker(
     if resp is None:
         raise FabricError("Mesh pairing failed without a response")
     assigned_id = validate_fabric_slug(resp.get("node_id", req_id), "node_id")
-    raw_labels = resp.get("labels")
-    stored_labels = (
-        _sanitize_worker_labels(raw_labels) if isinstance(raw_labels, list) else clean_labels
+    # The public labels include transient driver capabilities. Only explicit
+    # worker and join-code labels should constrain probes in future sessions.
+    stored_labels = _sanitize_worker_labels(
+        (*clean_labels, *validate_mesh_labels(resp.get("forced_labels", ())))
     )
     record: dict[str, Any] = {
         "origin": canonical,
         "node_id": assigned_id,
         "key": validate_worker_token(resp.get("key")),
         "backend": driver.backend.value,
-        "labels": list(stored_labels),
+        "labels": list(_sanitize_worker_labels(resp.get("labels", clean_labels))),
+        "forced_labels": list(stored_labels),
     }
     raw_enrollment = resp.get("enrollment_id")
     if raw_enrollment is not None:
@@ -2462,17 +2478,6 @@ def _deliver_completion(
                 and isinstance(raw_aid, str)
             ):
                 store = ArtifactStore(journal.paths)
-                if not store.verify(raw_aid):
-                    msg = f"Cached build output artifact {raw_aid!r} is missing from worker CAS"
-                    if once:
-                        raise FabricError(msg)
-                    logger.error(
-                        "Cannot deliver %s: %s; marking delivery abandoned in local journal.",
-                        entry.op_id,
-                        msg,
-                    )
-                    journal.mark_delivery_abandoned(entry.op_id)
-                    return False
                 try:
                     upload_worker_artifact(
                         origin,
@@ -2490,6 +2495,18 @@ def _deliver_completion(
                     if raise_on_superseded:
                         raise
                     return True
+                except ArtifactUnavailable:
+                    if once:
+                        raise
+                    logger.exception("Cached artifact for %s is unavailable", entry.op_id)
+                    journal.mark_delivery_abandoned(entry.op_id)
+                    return False
+                except ArtifactTransferLimit as exc:
+                    # A local format limit cannot be repaired
+                    # by retrying the same upload. Deliver a terminal receipt instead.
+                    transfer_failure_result = _build_artifact_transfer_failed_result(
+                        entry, message=exc.message, error_type=type(exc).__name__
+                    )
                 except MeshUploadRejected as exc:
                     logger.error(
                         "CAS artifact upload for %s rejected with HTTP 413; keeping completed "
@@ -2920,6 +2937,31 @@ def _read_saved_credential_generation(
     return gen if isinstance(gen, int) and not isinstance(gen, bool) else None
 
 
+def _recover_completions(
+    journal: WorkerOpJournal,
+    *,
+    origin: str,
+    key: str,
+    stop_event: threading.Event,
+    once: bool,
+    heartbeat_interval: float = _DEFAULT_HEARTBEAT_INTERVAL,
+) -> None:
+    """Flush the recorded lease before a new session, independent of backend health."""
+    for entry in journal.reconcile_startup():
+        if stop_event.is_set():
+            return
+        _deliver_completion(
+            journal,
+            entry,
+            origin=origin,
+            key=key,
+            stop_event=stop_event,
+            once=once,
+            heartbeat_interval=heartbeat_interval,
+            raise_on_superseded=False,
+        )
+
+
 def serve_mesh_worker(
     paths: SimboxPaths,
     *,
@@ -2989,20 +3031,14 @@ def serve_mesh_worker(
     try:
         # Step 1: Startup recovery — mark interrupted running ops uncertain, flush unacked
         # completions under their recorded previous session/generation BEFORE taking over!
-        pending_recovery = journal.reconcile_startup()
-        for prev_entry in pending_recovery:
-            if active_stop.is_set():
-                return
-            _deliver_completion(
-                journal,
-                prev_entry,
-                origin=canonical,
-                key=clean_key,
-                stop_event=active_stop,
-                once=once,
-                heartbeat_interval=exec_hb_interval,
-                raise_on_superseded=False,
-            )
+        _recover_completions(
+            journal,
+            origin=canonical,
+            key=clean_key,
+            stop_event=active_stop,
+            once=once,
+            heartbeat_interval=exec_hb_interval,
+        )
 
         # Step 2: Explicitly establish this worker session and fetch lease_generation.
         # Persist session intent BEFORE sending establish so if this worker crashes after the
@@ -3193,14 +3229,34 @@ def run_mesh_worker(
         record = load_mesh_worker_credentials(
             paths, node_id=config.node_id, origin=config.origin, backend=config.backend
         )
-        effective_labels = _sanitize_worker_labels((*record["labels"], *config.labels))
-        driver, manifest = select_local_worker_driver(
-            paths,
-            backend=BackendKind(record["backend"]),
-            registry=registry,
-            node_id=record["node_id"],
-            labels=effective_labels,
-        )
+        effective_labels = _sanitize_worker_labels((*record["forced_labels"], *config.labels))
+        try:
+            driver, manifest = select_local_worker_driver(
+                paths,
+                backend=BackendKind(record["backend"]),
+                registry=registry,
+                node_id=record["node_id"],
+                labels=effective_labels,
+            )
+        except FabricError:
+            # A local outage must not strand previously completed mutations.
+            # Never establish a replacement session with an unavailable backend.
+            with contextlib.closing(
+                WorkerOpJournal(
+                    paths,
+                    origin=record["origin"],
+                    node_id=record["node_id"],
+                    enrollment_id=record.get("enrollment_id"),
+                )
+            ) as journal:
+                _recover_completions(
+                    journal,
+                    origin=record["origin"],
+                    key=record["key"],
+                    stop_event=stop_event or threading.Event(),
+                    once=config.once,
+                )
+            raise
     else:
         if config.origin is None or join_code is None:
             raise FabricError(
@@ -3229,7 +3285,7 @@ def run_mesh_worker(
             labels=config.labels,
             mesh_features=advertised_features,
         )
-        effective_labels = _sanitize_worker_labels(record["labels"])
+        effective_labels = _sanitize_worker_labels(record["forced_labels"])
 
     node_id = record["node_id"]
     normalized = normalize_remote_manifest(

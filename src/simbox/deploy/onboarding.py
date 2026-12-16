@@ -32,7 +32,11 @@ from simbox.deploy.models import (
     validate_xcode_upload_filename,
     validate_xcode_url_syntax,
 )
-from simbox.deploy.probe import can_check_nonroot_darling, probe_host_capabilities
+from simbox.deploy.probe import (
+    can_check_nonroot_darling,
+    probe_host_capabilities,
+    refresh_host_resources,
+)
 from simbox.errors import DiskSpaceError, EngineInstallError, HostCheckError, SimboxError
 from simbox.native import (
     NativeSimulatorClient,
@@ -236,6 +240,7 @@ def ensure_runtime_dirs(paths: SimboxPaths) -> None:
     ]
     for env_key in (
         "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
         "XDG_CONFIG_HOME",
         "X86SIM_DATA",
         "X86SIM_DEVICEMODELS",
@@ -918,12 +923,20 @@ class OnboardingManager:
 
     def snapshot_state(self) -> dict[str, Any]:
         """Return a JSON-serializable snapshot of capabilities, onboarding, and job state."""
-        native_state = self._probe_native_state()
-        caps = self._effective_capabilities(native_state)
-        with self._lock:
-            active = self._active_job.to_dict() if self._active_job is not None else None
-            last = self._last_job.to_dict() if self._last_job is not None else None
-            upload_in_progress = self._upload_reserved
+        # Capture jobs first so completion can never be paired with readiness
+        # measured before that job finished. Retry once across a transition.
+        for _ in range(2):
+            with self._lock:
+                generation = self._native_cache_gen
+                active = self._active_job.to_dict() if self._active_job is not None else None
+                last = self._last_job.to_dict() if self._last_job is not None else None
+                upload_in_progress = self._upload_reserved
+            native_state = self._probe_native_state()
+            caps = self._effective_capabilities(native_state)
+            with self._lock:
+                if generation == self._native_cache_gen or native_state.get("readiness_error"):
+                    break
+        caps = refresh_host_resources(self.paths, caps)
         if caps.mode == "dev-only":
             simulator = "unavailable"
         elif active or upload_in_progress:
@@ -1038,9 +1051,15 @@ class OnboardingManager:
             self._worker_threads.append(thread)
             return job.to_dict()
 
+    def _startup_capabilities(self) -> HostCapabilityReport:
+        caps = self.capabilities
+        if can_check_nonroot_darling(caps):
+            return self._effective_capabilities(self._probe_native_state())
+        return caps
+
     def _ensure_upstream_serve(self, caps: HostCapabilityReport | None = None) -> bool:
         """Start ``x86sim serve`` bound strictly to loopback if not already listening."""
-        if (caps or self.capabilities).mode not in {"full", "native"}:
+        if (caps or self._startup_capabilities()).mode not in {"full", "native"}:
             return False
         if check_tcp_loopback_open(self.config.upstream_port):
             return True
@@ -1260,12 +1279,11 @@ class OnboardingManager:
             steps: list[str] = []
             if self.config.auto_install_engine and not get_x86sim_status(self.paths).installed:
                 install_x86sim(paths=self.paths)
+                self.invalidate_state_cache()
                 steps.append("installed x86sim")
 
-            if (
-                self.capabilities.mode in {"full", "native"}
-                and get_x86sim_status(self.paths).installed
-            ):
+            caps = self._startup_capabilities()
+            if caps.mode in {"full", "native"} and get_x86sim_status(self.paths).installed:
                 client = NativeSimulatorClient(paths=self.paths, env_overrides=self._native_env())
                 if self.config.auto_fetch_runtime:
                     downloaded_builds = {
@@ -1318,7 +1336,7 @@ class OnboardingManager:
                                 f"extracted BYO Xcode parts from imports/{local_imports[0]}"
                             )
 
-                if self._ensure_upstream_serve():
+                if self._ensure_upstream_serve(caps):
                     steps.append("started loopback x86sim serve")
 
             if self.config.auto_dev_mode == "no-xcode":

@@ -88,6 +88,15 @@ def test_standalone_console() -> None:
         "key": "SIMBOX_AUTH_TOKEN",
     }
     assert env["SIMBOX_HOME"]["value"] == "/data/simbox"
+    assert env["SIMBOX_TRUSTED_PROXIES"]["value"] == ""
+    for name in (
+        "XDG_DATA_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "X86SIM_DATA",
+        "X86SIM_DEVICEMODELS",
+    ):
+        assert Path(env[name]["value"]).is_relative_to(env["SIMBOX_HOME"]["value"])
     (volume,) = pod["volumes"]
     assert "hostPath" not in volume
     assert volume["persistentVolumeClaim"]["claimName"] == claim["metadata"]["name"]
@@ -153,8 +162,8 @@ def test_helm_worker_pool() -> None:
     claims = {d["metadata"]["name"] for d in docs if d["kind"] == "PersistentVolumeClaim"}
     workers = {d["metadata"]["name"]: d["spec"] for d in docs if d["kind"] == "Deployment"}
     assert len(workers) == 3
-    for index, secret in enumerate(("join-a", "join-b")):
-        name = f"simbox-worker-{index}"
+    for secret in ("join-a", "join-b"):
+        name = f"simbox-worker-{secret}"
         assert name in claims
         pod = workers[name]["template"]["spec"]
         assert pod["nodeSelector"] == {"pool": "hardware"}
@@ -167,6 +176,8 @@ def test_helm_worker_pool() -> None:
         env = {item["name"]: item for item in container["env"]}
         assert "SIMBOX_AUTH_TOKEN" not in env
         assert env["BACKEND"]["value"] == "linux-kvm-vm"
+        assert env["NODE_ID"]["value"] == name
+        assert "initContainers" not in pod
         assert env["SIMBOX_JOIN_CODE"]["valueFrom"]["secretKeyRef"]["name"] == secret
 
 
@@ -175,18 +186,86 @@ def test_helm_optional_ingress_and_token() -> None:
         f"auth.token={secrets.token_hex(16)}",
         "auth.secretKey=token",
         "ingress.enabled=true",
+        "trustedProxies=10.0.4.0/24",
+        r"ingress.annotations.nginx\.ingress\.kubernetes\.io/proxy-body-size=9m",
         "ingress.host=console.example.org",
         "ingress.tlsSecretName=console-tls",
     )
     resources = {doc["kind"]: doc for doc in docs}
+    assert resources["Ingress"]["metadata"]["annotations"] == {
+        "nginx.ingress.kubernetes.io/proxy-body-size": "9m"
+    }
     ingress = resources["Ingress"]["spec"]
     assert ingress["tls"][0]["secretName"] == "console-tls"
     backend = ingress["rules"][0]["http"]["paths"][0]["backend"]
     assert backend["service"]["name"] == resources["Service"]["metadata"]["name"]
     assert set(resources["Secret"]["data"]) == {"token"}
     pod = resources["Deployment"]["spec"]["template"]["spec"]
+    proxies = next(
+        item for item in pod["containers"][0]["env"] if item["name"] == "SIMBOX_TRUSTED_PROXIES"
+    )
+    assert proxies["value"] == "10.0.4.0/24"
     auth = next(item for item in pod["containers"][0]["env"] if item["name"] == "SIMBOX_AUTH_TOKEN")
     assert auth["valueFrom"]["secretKeyRef"] == {
         "name": resources["Secret"]["metadata"]["name"],
         "key": "token",
     }
+
+
+def test_helm_native_workers_keep_identity_across_reordering() -> None:
+    def workers(first: str, second: str) -> dict[str, Any]:
+        docs = _render(
+            AUTH,
+            "worker.enabled=true",
+            "worker.consoleUrl=https://example.org",
+            f"worker.existingJoinCodeSecret={first}",
+            f"worker.additionalJoinCodeSecrets[0]={second}",
+            "image.tag=console-only",
+        )
+        return {
+            doc["metadata"]["name"]: doc["spec"]["template"]["spec"]
+            for doc in docs
+            if doc["kind"] == "Deployment" and doc["metadata"]["name"] != "simbox"
+        }
+
+    pods = workers("join-a", "join-b")
+    assert pods == workers("join-b", "join-a")
+    assert set(pods) == {"simbox-worker-join-a", "simbox-worker-join-b"}
+    for name, pod in pods.items():
+        assert pod["nodeSelector"]["kubernetes.io/arch"] == "amd64"
+        (init,) = pod["initContainers"]
+        (worker,) = pod["containers"]
+        _check_security(pod, init)
+        assert init["image"] == worker["image"] == "ghcr.io/anshpay/simbox:latest"
+        assert "simbox engine install --backend x86sim" in init["args"][-1]
+        assert init["volumeMounts"] == worker["volumeMounts"]
+        assert "SIMBOX_JOIN_CODE" not in {item["name"] for item in init["env"]}
+        assert pod["volumes"][0]["persistentVolumeClaim"]["claimName"] == name
+        assert next(e["value"] for e in worker["env"] if e["name"] == "NODE_ID") == name
+
+
+def test_native_init_installs_once_without_join_secret(tmp_path: Path) -> None:
+    docs = _render(
+        AUTH,
+        "worker.enabled=true",
+        "worker.consoleUrl=https://example.org",
+        "worker.existingJoinCodeSecret=join-a",
+        "worker.image.tag=custom",
+    )
+    pod = next(
+        doc["spec"]["template"]["spec"]
+        for doc in docs
+        if doc["kind"] == "Deployment" and doc["metadata"]["name"] != "simbox"
+    )
+    (init,) = pod["initContainers"]
+    assert init["image"] == pod["containers"][0]["image"] == "ghcr.io/anshpay/simbox:custom"
+    cli = tmp_path / "simbox"
+    cli.write_text('#!/bin/sh\nset -eu\necho "$*" >> "$SIMBOX_HOME/commands"\n')
+    cli.chmod(0o700)
+    env = {"SIMBOX_HOME": str(tmp_path), "PATH": str(tmp_path), "LC_ALL": "C"}
+    subprocess.run(init["args"], env=env, timeout=5, check=True)
+    engine = tmp_path / "engine/x86sim/current/x86sim.AppImage"
+    engine.parent.mkdir(parents=True)
+    engine.touch(mode=0o700)
+    subprocess.run(init["args"], env=env, timeout=5, check=True)
+    assert (tmp_path / "commands").read_text().splitlines() == ["engine install --backend x86sim"]

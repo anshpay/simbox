@@ -15,6 +15,9 @@ before using Apple software.
    encoded as hex. Compose refuses to start without either value. Keep the
    chosen secret in your password manager and out of source control and logs.
 3. Confirm that `simbox_data` mounts at `/data/simbox` (`SIMBOX_HOME`).
+   XDG and x86sim data also live on that volume. Set `SIMBOX_TRUSTED_PROXIES`
+   only to the IPs or CIDRs of trusted proxies that sanitize forwarded headers.
+   Separate multiple entries with commas. The default trusts no proxy.
    Deploy one replica, check `/healthz` on the HTTPS domain, then sign in with
    the chosen secret. Check **Host Capabilities** separately. A healthy console
    can run in `dev-only` mode without local simulator support.

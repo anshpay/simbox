@@ -7,6 +7,12 @@ services:
     environment:
       PORT: "8080"
       SIMBOX_HOME: /data/simbox
+      XDG_DATA_HOME: /data/simbox/xdg
+      XDG_CONFIG_HOME: /data/simbox/config
+      XDG_CACHE_HOME: /data/simbox/cache
+      X86SIM_DATA: /data/simbox/x86sim
+      X86SIM_DEVICEMODELS: /data/simbox/x86sim/devicemodels
+      SIMBOX_TRUSTED_PROXIES: "${SIMBOX_TRUSTED_PROXIES:-}"
       SIMBOX_GPU: cpu
       SIMBOX_AUTO_BOOTSTRAP: "0"
       SIMBOX_AUTH_TOKEN: "${SERVICE_PASSWORD_64:-${SIMBOX_AUTH_TOKEN:?Set SIMBOX_AUTH_TOKEN}}"

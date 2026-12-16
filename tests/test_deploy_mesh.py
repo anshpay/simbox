@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import json
 import stat
@@ -10,8 +11,10 @@ import struct
 import threading
 import time
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -916,3 +919,243 @@ class TestRogueWorkerDefenses:
 
         with pytest.raises(FabricError, match="offline"):
             broker.submit_job({"node_id": "mac-mini-1", "op": "probe"})
+
+
+def _queue_record(
+    broker: MeshBroker, node: dict[str, Any], op: str = "probe"
+) -> mesh_mod._OpRecord:
+    """Stage a real request under the broker lock without a blocking HTTP waiter."""
+    broker._op_seq += 1
+    params: dict[str, Any] = {}
+    if op == "screenshot":
+        params["device_name"] = "phone"
+    if op == "run_step":
+        params = {"step_kind": "test", "command": ["swift", "test"]}
+    job = MeshJobRequest(
+        node_id=node["node_id"],
+        op=op,
+        params=params,
+        op_id=f"op-queue-{broker._op_seq:08d}",
+    )
+    assert job.op_id is not None
+    rec = mesh_mod._OpRecord(
+        op_id=job.op_id,
+        node_id=node["node_id"],
+        enrollment_id=node["enrollment_id"],
+        op=op,
+        request_digest=job.request_digest,
+        request_dict=job.to_dict(),
+        state="queued",
+        created_seq=broker._op_seq,
+    )
+    broker._ops[rec.op_id] = rec
+    return rec
+
+
+@pytest.mark.parametrize("transition", ["lost", "expired", "incompatible", "revoke", "takeover"])
+def test_failed_batch_does_not_publish_or_acknowledge(
+    tmp_path: Path,
+    transition: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(mesh_mod, "MESH_POLL_SECONDS", 0)
+    with contextlib.closing(MeshBroker(tmp_path)) as broker:
+        node = _pair_node(broker, "worker")
+        with broker._cond:
+            rec = _queue_record(
+                broker, node, "run_step" if transition == "incompatible" else "probe"
+            )
+            broker._save_ops_unlocked()
+        lease = _lease_payload(node)
+        dispatched = transition in {"lost", "revoke", "takeover"}
+        if dispatched:
+            job = broker.poll(node["key"], lease)
+            assert job is not None
+            completion = _complete_payload(node, job, {"ok": True, "data": {"manifest": {}}})
+        if transition == "expired":
+            rec.queue_deadline_mono = 0.0
+        if transition == "takeover":
+            broker._nodes["worker"].last_seen = float("-inf")
+
+        def apply_transition() -> None:
+            if transition == "revoke":
+                broker.revoke_node("worker")
+            elif transition == "takeover":
+                broker.poll(
+                    node["key"],
+                    {
+                        "protocol_version": MESH_PROTOCOL_VERSION,
+                        "action": "establish",
+                        "session_id": "replacement",
+                        "expected_generation": node["lease_generation"],
+                    },
+                )
+            else:
+                broker.poll(node["key"], lease)
+
+        before = broker.ops_path.read_bytes()
+        with (
+            patch.object(
+                broker,
+                "_save_ops_unlocked",
+                side_effect=MeshOperationError(
+                    "disk full", code="journal_unavailable", http_status=507
+                ),
+            ),
+            pytest.raises(MeshOperationError, match="disk full"),
+        ):
+            apply_transition()
+        assert broker.ops_path.read_bytes() == before
+        assert broker._ops[rec.op_id] is rec
+        assert rec.state == ("dispatched" if dispatched else "queued")
+        assert rec.outcome is None and rec.result_ok is None
+        if transition == "lost":
+            ack = broker.poll(node["key"], completion)
+            assert ack and not ack["ack"]["duplicate"]
+            assert broker.submit_job(rec.request_dict)["ok"] is True
+        elif transition in {"revoke", "takeover"}:
+            assert broker.submit_job(rec.request_dict)["outcome"] == "uncertain"
+        else:
+            broker.poll(node["key"], lease)
+            assert broker.submit_job(rec.request_dict)["outcome"] == "failed"
+
+
+def test_overlapping_polls_dispatch_only_one_job(tmp_path: Path) -> None:
+    with contextlib.closing(MeshBroker(tmp_path)) as broker, ThreadPoolExecutor(2) as pool:
+        node = _pair_node(broker, "worker")
+
+        def poll() -> dict[str, Any] | None:
+            return broker.poll(node["key"], _lease_payload(node))
+
+        # Park both HTTP requests at the same wait boundary, then add two jobs atomically.
+        waiting = threading.Event()
+        real_wait = broker._cond.wait_for
+
+        def parked(predicate: Any, timeout: float) -> bool:
+            waiting.set()
+            return real_wait(lambda: len(broker._ops) == 2 and predicate(), timeout=timeout)
+
+        with patch.object(broker._cond, "wait_for", side_effect=parked):
+            first = pool.submit(poll)
+            assert waiting.wait(2)
+            waiting.clear()
+            second = pool.submit(poll)
+            assert waiting.wait(2)
+            with broker._cond:
+                a = _queue_record(broker, node)
+                b = _queue_record(broker, node)
+                broker._cond.notify_all()
+            results = [first.result(timeout=2), second.result(timeout=2)]
+        assert [r["op_id"] for r in results if r and "job_id" in r] == [a.op_id]
+        assert a.state == "dispatched" and b.state == "queued"
+
+
+@pytest.mark.parametrize("op", ["list_devices", "probe"])
+@pytest.mark.parametrize("receipt_only", [True, False])
+def test_evicted_reads_require_a_fresh_operation(
+    tmp_path: Path,
+    op: str,
+    receipt_only: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with contextlib.closing(MeshBroker(tmp_path)) as broker:
+        node = _pair_node(broker, "worker")
+        with broker._cond:
+            rec = _queue_record(broker, node, op)
+        job = broker.poll(node["key"], _lease_payload(node))
+        assert job
+        data = {"devices": []} if op == "list_devices" else {"manifest": _make_manifest("worker")}
+        completion = _complete_payload(node, job, {"ok": True, "data": data})
+        assert broker.poll(node["key"], completion)
+        monkeypatch.setattr(mesh_mod, "MAX_BROKER_OPS", 0)
+        if receipt_only:
+            monkeypatch.setattr(mesh_mod, "MAX_OP_TOMBSTONES", 0)
+        with broker._cond:
+            broker._save_ops_unlocked()
+        assert rec.op_id not in broker._ops
+        assert (rec.op_id not in broker._tombstones) is receipt_only
+        result = broker.submit_job(rec.request_dict)
+        assert result["ok"] is False and result["outcome"] == "failed"
+        assert "evicted" in result["detail"]
+        assert broker.poll(node["key"], completion)["ack"]["duplicate"]
+
+
+def test_eviction_uses_one_payload_pass(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    with contextlib.closing(MeshBroker(tmp_path)) as broker, broker._cond:
+        node = _pair_node(broker, "worker")
+        for _ in range(64):
+            rec = _queue_record(broker, node)
+            rec.state = rec.outcome = "completed"
+            rec.result_ok = True
+            rec.data = {"manifest": _make_manifest("worker")}
+        active = _queue_record(broker, node)
+        monkeypatch.setattr(mesh_mod, "MAX_OPS_JOURNAL_BYTES", 4096)
+        with patch.object(broker, "_build_ops_payload", wraps=broker._build_ops_payload) as build:
+            broker._save_ops_unlocked()
+        assert build.call_count == 1
+        assert broker.ops_path.stat().st_size <= 4096
+        assert list(broker._ops) == [active.op_id]
+        assert 0 < len(broker._tombstones) < 64
+
+
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("evict", [False, True])
+def test_pruned_frames_reclaimed_after_durable_recovery(
+    tmp_path: Path, restart: bool, evict: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(mesh_mod, "MAX_RETAINED_FRAMES", 2 if evict else 1)
+    broker = MeshBroker(tmp_path)
+    try:
+        node = _pair_node(broker, "worker")
+        frames = []
+        real_sync = mesh_mod._fsync_dir_strict
+        for index in range(2):
+            with broker._cond:
+                rec = _queue_record(broker, node, "screenshot")
+                frames.append(broker._frame_path(rec.op_id))
+            job = broker.poll(node["key"], _lease_payload(node))
+            assert job
+            completion = _complete_payload(
+                node, job, {"ok": True, "png_b64": _make_valid_png_b64()}
+            )
+            if index == 0:
+                assert broker.poll(node["key"], completion)
+                continue
+            if evict:
+                monkeypatch.setattr(mesh_mod, "MAX_BROKER_OPS", 1)
+
+            def fail_ops(path: Path) -> None:
+                if path == broker.mesh_dir:
+                    raise OSError("lost dir sync")
+                real_sync(path)
+
+            with (
+                patch.object(mesh_mod, "_fsync_dir_strict", side_effect=fail_ops),
+                pytest.raises(MeshOperationError, match="lost dir sync"),
+            ):
+                broker.poll(node["key"], completion)
+        assert all(path.is_file() for path in frames)
+        if restart:
+            broker.close()
+            broker = MeshBroker(tmp_path)
+        assert broker.poll(node["key"], completion)["ack"]["duplicate"]
+        assert not frames[0].exists()
+        assert frames[1].is_file()
+    finally:
+        broker.close()
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_gpu_labels_follow_worker_after_restart(tmp_path: Path, legacy: bool) -> None:
+    with contextlib.closing(MeshBroker(tmp_path)) as broker:
+        node = _pair_node(broker, "worker", code_labels=["team"], manifest_labels=["gpu"])
+        if legacy:
+            saved = json.loads(broker.registry_path.read_text())
+            saved["nodes"]["worker"].pop("forced_labels")
+            broker.registry_path.write_text(json.dumps(saved))
+    with contextlib.closing(MeshBroker(tmp_path)) as broker:
+        payload = _lease_payload(node, manifest=_make_manifest("worker", labels=["cpu-only"]))
+        payload["action"] = "heartbeat"
+        broker.poll(node["key"], payload)
+        labels = broker.list_nodes()[0]["labels"]
+        assert "team" in labels and "cpu-only" in labels and "gpu" not in labels

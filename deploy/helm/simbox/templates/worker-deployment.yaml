@@ -7,8 +7,19 @@
 {{- if ne (len $secrets) (len (uniq $secrets)) }}
 {{- fail "Each worker needs a different one-time join code Secret" }}
 {{- end }}
-{{- range $index, $secret := $secrets }}
-{{- $name := printf "%s-worker-%d" $.Release.Name $index }}
+{{- $selector := deepCopy $worker.nodeSelector }}
+{{- if eq $worker.backend "linux-x86sim" }}
+{{- if ne (get $selector "kubernetes.io/arch" | default "amd64") "amd64" }}
+{{- fail "linux-x86sim workers require kubernetes.io/arch=amd64" }}
+{{- end }}
+{{- $_ := set $selector "kubernetes.io/arch" "amd64" }}
+{{- end }}
+{{- $container := dict "Values" (dict "image" $worker.image "securityContext" $.Values.securityContext) }}
+{{- range $secret := $secrets }}
+{{- $name := printf "%s-worker-%s" $.Release.Name $secret }}
+{{- if or (gt (len $name) 63) (contains "." $name) }}
+{{- $name = printf "%s-worker-%s" ($.Release.Name | trunc 42) ($name | sha256sum | trunc 12) }}
+{{- end }}
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim
@@ -37,20 +48,42 @@ spec:
     matchLabels:
       app.kubernetes.io/instance: {{ $.Release.Name | quote }}
       app.kubernetes.io/component: worker
-      simbox.io/worker: {{ $index | quote }}
+      simbox.io/worker: {{ $name | quote }}
   template:
     metadata:
       labels:
         app.kubernetes.io/instance: {{ $.Release.Name | quote }}
         app.kubernetes.io/component: worker
-        simbox.io/worker: {{ $index | quote }}
+        simbox.io/worker: {{ $name | quote }}
     spec:
       {{- include "simbox.podSecurity" $ | nindent 6 }}
-      nodeSelector: {{ $worker.nodeSelector | toJson }}
+      nodeSelector: {{ $selector | toJson }}
       tolerations: {{ $worker.tolerations | toJson }}
+      {{- if eq $worker.backend "linux-x86sim" }}
+      initContainers:
+        - name: native-engine
+          {{- include "simbox.container" $container | nindent 10 }}
+          args:
+            - /bin/sh
+            - -ec
+            - |
+              if ! command -v x86sim >/dev/null && \
+                 [ ! -x "$SIMBOX_HOME/engine/x86sim/current/x86sim.AppImage" ] && \
+                 [ ! -x "$SIMBOX_HOME/engine/x86sim/current/x86sim" ]; then
+                exec simbox engine install --backend x86sim
+              fi
+          env:
+            - name: HOME
+              value: /data/simbox
+            - name: SIMBOX_HOME
+              value: /data/simbox
+          volumeMounts:
+            - name: worker-data
+              mountPath: /data
+      {{- end }}
       containers:
         - name: worker
-          {{- include "simbox.container" $ | nindent 10 }}
+          {{- include "simbox.container" $container | nindent 10 }}
           args:
             - /bin/sh
             - -ec
