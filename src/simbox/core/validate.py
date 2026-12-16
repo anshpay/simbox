@@ -68,7 +68,7 @@ def _reject_json_constant(token: str) -> Any:
 def _parse_finite_json_float(token: str) -> float:
     value = float(token)
     if not math.isfinite(value):
-        raise ValueError(f"Non-finite JSON float not allowed: {token!r}")
+        raise ValueError(f"non-finite float not allowed: {token!r}")
     return value
 
 

@@ -355,7 +355,7 @@ class TestCliErrorsPassthroughAndJson:
         self, capsys: pytest.CaptureFixture[str]
     ) -> None:
         for raw in ('{"v": 1e999}', '{"v": -1e999}'):
-            with pytest.raises(ValueError, match="Non-finite JSON float"):
+            with pytest.raises(ValueError, match="non-finite float"):
                 strict_json_loads(raw)
         assert strict_json_loads('{"v": 1.5}') == {"v": 1.5}
 
