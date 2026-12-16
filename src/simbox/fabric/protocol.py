@@ -49,6 +49,7 @@ from simbox.fabric.models import (
     validate_fabric_slug,
     validate_tart_oci_ref,
 )
+from simbox.fabric.redaction import redact_sensitive_text
 
 _PROC_MEMINFO = Path("/proc/meminfo")
 _MAX_MEMINFO_BYTES = 256 * 1024  # 256 KiB cap for /proc/meminfo
@@ -253,7 +254,7 @@ def sanitize_single_line(text: str, *, max_len: int = 1024) -> str:
 
 def sanitize_warning(text: str, *, max_len: int = 1024) -> str:
     """Sanitize a warning string so it always satisfies ``NodeCapabilityManifest.warnings``."""
-    cleaned = sanitize_single_line(text, max_len=max_len)
+    cleaned = sanitize_single_line(sanitize_detail(text, max_len=max_len), max_len=max_len)
     return cleaned or "Unknown driver warning"
 
 
@@ -270,7 +271,7 @@ def sanitize_detail(text: str, *, max_len: int = MAX_DETAIL_LENGTH) -> str:
         if code < 0x20 or code == 0x7F:
             continue
         chars.append(ch)
-    cleaned = "".join(chars)
+    cleaned = redact_sensitive_text("".join(chars))
     if len(cleaned) > max_len:
         return cleaned[: max_len - 3].rstrip() + "..."
     return cleaned
@@ -581,10 +582,14 @@ def capture_app_preferences_defaults(
 def is_keychain_artifact(name: str) -> bool:
     """Exclude Keychain directories, databases, journals and standalone stores at capture."""
     folded = name.casefold()
+    for suffix in ("-shm", "-wal", "-journal"):
+        if folded.endswith(suffix):
+            folded = folded.removesuffix(suffix)
+            break
     return (
         folded in {"keychains", "keychain"}
         or folded.endswith((".keychain", ".keychain-db"))
-        or (folded.startswith("keychain") and ".db" in folded)
+        or (folded.startswith("keychain") and folded.endswith(".db"))
     )
 
 

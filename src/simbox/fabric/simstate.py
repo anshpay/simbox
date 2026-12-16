@@ -38,6 +38,7 @@ from simbox.core.validate import (
     validate_int_range,
 )
 from simbox.errors import FabricError, SimboxError
+from simbox.fabric.archive_publish import publish_with_backup, rename_exclusive
 from simbox.fabric.drivers.remote_mesh import RemoteMeshClient
 from simbox.fabric.mesh_protocol import validate_mesh_timeout
 from simbox.fabric.models import (
@@ -426,7 +427,8 @@ class SyntheticKeychainItem:
 
 def _validated_items(items: Sequence[SyntheticKeychainItem]) -> tuple[SyntheticKeychainItem, ...]:
     if (
-        not isinstance(items, (tuple, list))
+        not isinstance(items, Sequence)
+        or isinstance(items, (str, bytes, bytearray))
         or len(items) > 64
         or not all(isinstance(item, SyntheticKeychainItem) for item in items)
     ):
@@ -486,9 +488,16 @@ class SimstateEnvironment:
                 "HOME",
             ):
                 raise FabricError("Unsafe launch environment key")
-            _fixture_text(value, 4096)
+            if value != "":
+                _fixture_text(value, 4096)
             env[key] = "[REDACTED]" if _CREDENTIAL.search(value) else value
-        object.__setattr__(self, "launch_env", MappingProxyType(redact_sensitive_data(env)))
+        clean_env = redact_sensitive_data(env)
+        for key, value in clean_env.items():
+            # Redaction can expand a short value many times. Keep the archive
+            # loadable without truncating a partially redacted credential.
+            if len(value.encode()) > 4096:
+                clean_env[key] = "[REDACTED]"
+        object.__setattr__(self, "launch_env", MappingProxyType(clean_env))
         object.__setattr__(self, "feature_flags", MappingProxyType(dict(self.feature_flags)))
 
     def to_dict(self) -> dict[str, Any]:
@@ -1030,6 +1039,8 @@ def create_simstate(
             clean_member = _validate_files_relpath(
                 member_path, "files_map key", allow_state_json=False
             )
+            if any(is_keychain_artifact(part) for part in clean_member.split("/")):
+                continue
             embedded[clean_member] = raw_bytes
 
     _validate_no_path_tree_conflicts(embedded.keys(), label="Simstate files")
@@ -1517,6 +1528,15 @@ def extract_simstate(
     if not isinstance(overwrite, bool):
         raise FabricError("overwrite must be a bool")
 
+    try:
+        resolved_dest = dest.resolve()
+        if src.resolve().is_relative_to(resolved_dest) or src.absolute().is_relative_to(
+            dest.absolute()
+        ):
+            raise FabricError(f"Refusing to replace directory containing source archive: {dest}")
+    except (OSError, RuntimeError) as exc:
+        raise FabricError(f"Failed to resolve simstate extraction paths: {exc}") from exc
+
     if os.path.lexists(dest):
         if dest.is_symlink():
             raise FabricError(f"Refusing to extract simstate into symlink: {dest}")
@@ -1530,8 +1550,6 @@ def extract_simstate(
 
     dest.parent.mkdir(parents=True, exist_ok=True)
     stage_dir = Path(tempfile.mkdtemp(prefix=".simstate-extract-", dir=dest.parent))
-    backup_dir: Path | None = None
-    dest_moved_to_backup = False
     published = False
     try:
         fixture = _stream_verify_simstate(src, stage_dir=stage_dir)
@@ -1567,38 +1585,18 @@ def extract_simstate(
                 remove_path_force(stage_dir)
                 fsync_dir(dest.parent)
                 return fixture
-            backup_dir = dest.parent / f".simstate-backup-{secrets.token_hex(6)}"
-            os.replace(dest, backup_dir)
-            dest_moved_to_backup = True
-            os.replace(stage_dir, dest)
-            published = True
-            remove_path_force(backup_dir)
-            backup_dir = None
-            dest_moved_to_backup = False
+            publish_with_backup(stage_dir, dest, kind="simstate", prefix=".simstate-backup-")
         else:
-            os.replace(stage_dir, dest)
-            published = True
+            rename_exclusive(stage_dir, dest)
+        published = True
         fsync_dir(dest.parent)
         return fixture
-    except BaseException as exc:
+    except OSError as exc:
+        raise FabricError(f"Failed to extract simstate into {dest}: {exc}") from exc
+    finally:
         if not published:
             with contextlib.suppress(OSError):
                 remove_path_force(stage_dir)
-        if dest_moved_to_backup and backup_dir is not None and not published:
-            try:
-                if os.path.lexists(dest):
-                    with contextlib.suppress(OSError):
-                        remove_path_force(dest)
-                os.replace(backup_dir, dest)
-                fsync_dir(dest.parent)
-            except OSError as restore_exc:
-                if isinstance(exc, Exception):
-                    raise FabricError(
-                        f"Simstate extraction failed ({exc}) and rollback failed ({restore_exc}); "
-                        f"previous destination preserved at: {backup_dir}"
-                    ) from exc
-                raise
-        raise
 
 
 def _strict_value_equal(left: Any, right: Any) -> bool:
@@ -1666,6 +1664,10 @@ def diff_simstates(left_path: Path | str, right_path: Path | str) -> SimstateDif
     left_env = (left.environment or SimstateEnvironment()).to_dict()
     right_env = (right.environment or SimstateEnvironment()).to_dict()
     env_changed = tuple(sorted(k for k in left_env if left_env[k] != right_env[k]))
+
+    if not env_changed and (left.environment is None) != (right.environment is None):
+        # An explicit empty section still invokes the environment restore hook.
+        env_changed = ("environment_overrides",)
 
     bundle_changed = left.bundle_id != right.bundle_id
     platform_changed = left.platform != right.platform

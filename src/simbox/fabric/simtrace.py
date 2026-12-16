@@ -41,12 +41,14 @@ from simbox.core.validate import (
     validate_int_range,
 )
 from simbox.errors import FabricError
+from simbox.fabric.archive_publish import publish_with_backup, rename_exclusive
 from simbox.fabric.models import (
     BackendKind,
     DivergenceKind,
     HardwareProvenance,
     validate_fabric_slug,
 )
+from simbox.fabric.redaction import REDACTED_PLACEHOLDER, is_sensitive_key, redact_sensitive_text
 from simbox.fabric.visual_diff import DEFAULT_MAX_DIFF_RATIO
 
 SIMTRACE_SCHEMA_VERSION = 1
@@ -59,8 +61,6 @@ MAX_SIMTRACE_NETWORK_ENTRIES = 256
 _NETWORK_MEMBER = "network/summary.json"
 _DIAGNOSTIC_MANIFEST = "manifest.json"
 MAX_SIMTRACE_JSON_BYTES = 4 * 1024 * 1024  # 4 MiB
-
-REDACTED_PLACEHOLDER = "[REDACTED]"
 
 _MAX_JSON_DEPTH = 32
 _MAX_REDACT_DEPTH = 64
@@ -77,92 +77,8 @@ _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}\Z")
 _BUNDLE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,254}\Z")
 _SAFE_TOKEN_FORBIDDEN = frozenset({";", "|", "&", "$", "`", "<", ">"})
 
-_SENSITIVE_WORD_PARTS: frozenset[str] = frozenset(
-    {
-        "token",
-        "tokens",
-        "secret",
-        "secrets",
-        "password",
-        "passwords",
-        "passwd",
-        "apikey",
-        "authorization",
-        "cookie",
-        "cookies",
-    }
-)
-_SENSITIVE_COMPOUND_PARTS: tuple[str, ...] = (
-    "api_key",
-    "api_keys",
-    "auth_token",
-    "auth_tokens",
-    "private_key",
-    "private_keys",
-)
-
-_URL_USERINFO_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]{0,15}://)([^/\s@\"'<>]+)@")
-_URL_QUERY_PARAM_RE = re.compile(r"([?&])([A-Za-z0-9_.-]{1,64})=([^&#\s\"'<>]*)")
-_AUTH_SCHEME_RE = re.compile(
-    r"\b(Bearer|Mesh|Worker|Basic)([ \t]+)(?:\[REDACTED\]|[^\s\"'`,;})\]]+)",
-    re.IGNORECASE,
-)
-_QUOTED_HEADER_RE = re.compile(
-    r'"(?P<dh>Authorization|Cookie|Set-Cookie)(?P<ds>[ \t]*:)(?P<dv>(?:\\.|[^"\\\r\n])+)"'
-    r"|'(?P<sh>Authorization|Cookie|Set-Cookie)(?P<ss>[ \t]*:)(?P<sv>[^'\r\n]+)'",
-    re.IGNORECASE,
-)
 _CLI_FLAG_ONLY_RE = re.compile(r"^--[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
-_CLI_QUOTED_EQ_FLAG_RE = re.compile(
-    r'"(?P<df>--[A-Za-z0-9][A-Za-z0-9_-]{0,63}=)(?P<dv>(?:\\.|[^"\\\r\n])*)"'
-    r"|'(?P<sf>--[A-Za-z0-9][A-Za-z0-9_-]{0,63}=)(?P<sv>[^'\r\n]*)'"
-)
-_CLI_QUOTED_PAIR_RE = re.compile(
-    r"""(?P<fq>["'])(?P<flag>--[A-Za-z0-9][A-Za-z0-9_-]{0,63})(?P=fq)"""
-    r"""(?P<sep>(?:[ \t\r\n]|#[^\r\n]*)*,(?:[ \t\r\n]|#[^\r\n]*)*)"""
-    r"""(?P<val>\"\"\"(?:[^\"]|\"(?!\"\"))*\"\"\"|'''(?:[^']|'(?!''))*'''|"""
-    r"""\"(?:\\.|[^\"\\\r\n])*\"|'[^'\r\n]*')"""
-)
-_CLI_SPACE_FLAG_RE = re.compile(
-    r"(?<![A-Za-z0-9_-])(--[A-Za-z0-9][A-Za-z0-9_-]{0,63})([ \t]+)"
-    r"(?:\"((?:\\.|[^\"\\\r\n])*)\"|'([^'\r\n]*)'|(\[REDACTED\]|[^\s\"'`,;})\]]+))"
-)
-_TOML_WS = r"(?:[ \t\r\n]|#[^\r\n]*)*"
-_TOML_STR_PAT = (
-    r'(?:"""(?:\\.|[^"\\]|"(?!""))*"""|'
-    r"'''(?:[^']|'(?!''))*'''|"
-    r'"(?:\\.|[^"\\\r\n])*"|'
-    r"'[^'\r\n]*')"
-)
-_STRING_ARRAY_VAL_PAT = (
-    rf"\[{_TOML_WS}{_TOML_STR_PAT}"
-    rf"(?:{_TOML_WS},{_TOML_WS}{_TOML_STR_PAT})*"
-    rf"{_TOML_WS}(?:,{_TOML_WS})?\]"
-)
 _TOML_BARE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+\Z")
-_ASSIGN_KV_RE = re.compile(
-    r"(?P<prefix>(?<![A-Za-z0-9_.-])(?:--)?(?:\"|')?)"
-    r"(?P<key>[A-Za-z_][A-Za-z0-9_.-]{0,63})"
-    r"(?P<kquote>\"|')?"
-    r"(?P<sep>[ \t]*=[ \t]*)"
-    rf"(?P<val>\[REDACTED\]|{_STRING_ARRAY_VAL_PAT}|"
-    r"\"\"\"(?:[^\"]|\"(?!\"\"))*\"\"\"|'''(?:[^']|'(?!''))*'''|"
-    r"\"(?:\\.|[^\"\\\r\n])*\"|'[^'\r\n]*'|[^\s\"'&#,;})\]]+)"
-)
-_HEADER_LINE_RE = re.compile(
-    r"(?m)^([ \t]*)(Authorization|Cookie|Set-Cookie)([ \t]*:[ \t]*)([^\r\n]+)$",
-    re.IGNORECASE,
-)
-_COLON_KV_RE = re.compile(
-    r"(?P<prefix>(?<![A-Za-z0-9_.-])(?:\"|')?)"
-    r"(?P<key>[A-Za-z_][A-Za-z0-9_.-]{0,63})"
-    r"(?P<kquote>\"|')?"
-    r"(?P<sep>[ \t]*:[ \t]*)"
-    rf"(?P<val>\[REDACTED\]|{_STRING_ARRAY_VAL_PAT}|"
-    r"\"(?:\\.|[^\"\\\r\n])*\"|'[^'\r\n]*'|[^\s\"'&#,;})\]]+)"
-)
-_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
-
 _RUN_ALLOWED_KEYS: frozenset[str] = frozenset(
     {
         "run_id",
@@ -246,265 +162,11 @@ def _utc_now_iso() -> str:
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
 
-def _is_sensitive_key(key: str) -> bool:
-    normalized = _NON_ALNUM_RE.sub("_", key.strip().lower()).strip("_")
-    if not normalized:
-        return False
-    parts = normalized.split("_")
-    if any(part in _SENSITIVE_WORD_PARTS for part in parts):
-        return True
-    wrapped = f"_{normalized}_"
-    return any(f"_{compound}_" in wrapped for compound in _SENSITIVE_COMPOUND_PARTS)
-
-
-def _redact_pem_blocks(text: str) -> str:
-    if "PRIVATE KEY-----" not in text:
-        return text
-    out: list[str] = []
-    pos = 0
-    marker_begin = "-----BEGIN "
-    marker_priv = "PRIVATE KEY-----"
-    marker_end_prefix = "-----END "
-    while True:
-        start = text.find(marker_begin, pos)
-        if start < 0:
-            out.append(text[pos:])
-            break
-        priv_idx = text.find(marker_priv, start + len(marker_begin), start + 80)
-        if priv_idx < 0:
-            out.append(text[pos : start + len(marker_begin)])
-            pos = start + len(marker_begin)
-            continue
-        out.append(text[pos:start])
-        out.append(REDACTED_PLACEHOLDER)
-        after_header = priv_idx + len(marker_priv)
-        end_start = text.find(marker_end_prefix, after_header)
-        if end_start < 0:
-            # Unclosed private key block: redact through end of text to fail closed.
-            pos = len(text)
-            break
-        end_priv = text.find(marker_priv, end_start + len(marker_end_prefix), end_start + 80)
-        if end_priv < 0:
-            pos = len(text)
-            break
-        pos = end_priv + len(marker_priv)
-    return "".join(out)
-
-
-def _redact_quoted_value(val: str) -> str:
-    if val == REDACTED_PLACEHOLDER:
-        return REDACTED_PLACEHOLDER
-    if val.startswith("[") and val.endswith("]"):
-        return f'["{REDACTED_PLACEHOLDER}"]'
-    if val.startswith('"""') and val.endswith('"""') and len(val) >= 6:
-        return f'"""{REDACTED_PLACEHOLDER}"""'
-    if val.startswith("'''") and val.endswith("'''") and len(val) >= 6:
-        return f"'''{REDACTED_PLACEHOLDER}'''"
-    if val.startswith('"') and val.endswith('"') and len(val) >= 2:
-        return f'"{REDACTED_PLACEHOLDER}"'
-    if val.startswith("'") and val.endswith("'") and len(val) >= 2:
-        return f"'{REDACTED_PLACEHOLDER}'"
-    return REDACTED_PLACEHOLDER
-
-
-def _redact_quoted_headers(text: str) -> str:
-    def _replace(match: re.Match[str]) -> str:
-        if match.group("dh") is not None:
-            quote = '"'
-            header = match.group("dh")
-            sep = match.group("ds")
-            val = match.group("dv")
-        else:
-            quote = "'"
-            header = match.group("sh")
-            sep = match.group("ss")
-            val = match.group("sv")
-        stripped = val.lstrip(" \t")
-        leading_ws = val[: len(val) - len(stripped)]
-        scheme_match = _AUTH_SCHEME_RE.match(stripped)
-        if header.lower() == "authorization" and scheme_match is not None:
-            return (
-                f"{quote}{header}{sep}{leading_ws}"
-                f"{scheme_match.group(1)} {REDACTED_PLACEHOLDER}{quote}"
-            )
-        return f"{quote}{header}{sep}{leading_ws}{REDACTED_PLACEHOLDER}{quote}"
-
-    return _QUOTED_HEADER_RE.sub(_replace, text)
-
-
-def _redact_cli_quoted_eq_flags(text: str) -> str:
-    def _replace(match: re.Match[str]) -> str:
-        if match.group("df") is not None:
-            quote, flag_eq = '"', match.group("df")
-        else:
-            quote, flag_eq = "'", match.group("sf")
-        if not _is_sensitive_key(flag_eq[:-1]):
-            return match.group(0)
-        return f"{quote}{flag_eq}{REDACTED_PLACEHOLDER}{quote}"
-
-    return _CLI_QUOTED_EQ_FLAG_RE.sub(_replace, text)
-
-
-def _redact_cli_quoted_pairs(text: str) -> str:
-    out: list[str] = []
-    pos = 0
-    while True:
-        match = _CLI_QUOTED_PAIR_RE.search(text, pos)
-        if match is None:
-            out.append(text[pos:])
-            break
-        flag = match.group("flag")
-        if not _is_sensitive_key(flag):
-            next_pos = match.end("flag") + 1
-            out.append(text[pos:next_pos])
-            pos = next_pos
-            continue
-        out.append(text[pos : match.start("val")])
-        out.append(_redact_quoted_value(match.group("val")))
-        pos = match.end()
-    return "".join(out)
-
-
-def _redact_cli_space_flags(text: str) -> str:
-    out: list[str] = []
-    pos = 0
-    while True:
-        match = _CLI_SPACE_FLAG_RE.search(text, pos)
-        if match is None:
-            out.append(text[pos:])
-            break
-        flag, ws = match.group(1), match.group(2)
-        if not _is_sensitive_key(flag):
-            next_pos = match.end(1)
-            out.append(text[pos:next_pos])
-            pos = next_pos
-            continue
-        out.append(text[pos : match.start()])
-        if match.group(3) is not None:
-            out.append(f'{flag}{ws}"{REDACTED_PLACEHOLDER}"')
-        elif match.group(4) is not None:
-            out.append(f"{flag}{ws}'{REDACTED_PLACEHOLDER}'")
-        else:
-            out.append(f"{flag}{ws}{REDACTED_PLACEHOLDER}")
-        pos = match.end()
-    return "".join(out)
-
-
 def _redact_bounded_text(text: str, *, max_len: int) -> str:
     redacted = redact_sensitive_text(text)
     if len(redacted) > max_len:
         return redacted[:max_len]
     return redacted
-
-
-def redact_sensitive_text(text: str) -> str:
-    """Redact credentials, tokens, URL userinfo, and private keys from free-form text."""
-    if not isinstance(text, str):
-        raise FabricError(f"Expected string for redaction, got {type(text).__name__}")
-    if not text:
-        return text
-
-    result = _redact_pem_blocks(text)
-    if "://" in result and "@" in result:
-        result = _URL_USERINFO_RE.sub(rf"\1{REDACTED_PLACEHOLDER}@", result)
-
-    if "=" in result and ("?" in result or "&" in result):
-
-        def _replace_query(match: re.Match[str]) -> str:
-            prefix, key = match.group(1), match.group(2)
-            if _is_sensitive_key(key):
-                return f"{prefix}{key}={REDACTED_PLACEHOLDER}"
-            return match.group(0)
-
-        result = _URL_QUERY_PARAM_RE.sub(_replace_query, result)
-
-    lowered = result.lower()
-    if "bearer" in lowered or "mesh" in lowered or "worker" in lowered or "basic" in lowered:
-        result = _AUTH_SCHEME_RE.sub(rf"\1\2{REDACTED_PLACEHOLDER}", result)
-
-    if ":" in result and ('"' in result or "'" in result):
-        result = _redact_quoted_headers(result)
-
-    if "--" in result:
-        has_quote = '"' in result or "'" in result
-        if has_quote and "=" in result:
-            result = _redact_cli_quoted_eq_flags(result)
-        if has_quote and "," in result:
-            result = _redact_cli_quoted_pairs(result)
-        result = _redact_cli_space_flags(result)
-
-    if "=" in result:
-        out_assign: list[str] = []
-        pos_a = 0
-        while True:
-            match = _ASSIGN_KV_RE.search(result, pos_a)
-            if match is None:
-                out_assign.append(result[pos_a:])
-                break
-            key = match.group("key")
-            if not _is_sensitive_key(key):
-                # Advance only past the '=' separator so nested sensitive assignments like
-                # 'detail=token=secret' are still discovered and redacted!
-                next_pos = match.end("sep")
-                out_assign.append(result[pos_a:next_pos])
-                pos_a = next_pos
-                continue
-            prefix = match.group("prefix") or ""
-            kquote = match.group("kquote") or ""
-            sep = match.group("sep")
-            val = match.group("val")
-            out_assign.append(result[pos_a : match.start()])
-            out_assign.append(f"{prefix}{key}{kquote}{sep}{_redact_quoted_value(val)}")
-            pos_a = match.end()
-        result = "".join(out_assign)
-
-    if ":" in result:
-
-        def _replace_header_line(match: re.Match[str]) -> str:
-            indent, header, sep, val = (
-                match.group(1),
-                match.group(2),
-                match.group(3),
-                match.group(4),
-            )
-            scheme_match = _AUTH_SCHEME_RE.match(val)
-            if header.lower() == "authorization" and scheme_match is not None:
-                return f"{indent}{header}{sep}{scheme_match.group(1)} {REDACTED_PLACEHOLDER}"
-            return f"{indent}{header}{sep}{REDACTED_PLACEHOLDER}"
-
-        result = _HEADER_LINE_RE.sub(_replace_header_line, result)
-
-        out_colon: list[str] = []
-        pos_c = 0
-        while True:
-            match = _COLON_KV_RE.search(result, pos_c)
-            if match is None:
-                out_colon.append(result[pos_c:])
-                break
-            key = match.group("key")
-            if not _is_sensitive_key(key):
-                next_pos = match.end("sep")
-                out_colon.append(result[pos_c:next_pos])
-                pos_c = next_pos
-                continue
-            prefix = match.group("prefix") or ""
-            kquote = match.group("kquote") or ""
-            sep = match.group("sep")
-            val = match.group("val")
-            out_colon.append(result[pos_c : match.start()])
-            if key.lower() == "authorization" and val.lower() in {
-                "bearer",
-                "mesh",
-                "worker",
-                "basic",
-            }:
-                out_colon.append(match.group(0))
-            else:
-                out_colon.append(f"{prefix}{key}{kquote}{sep}{_redact_quoted_value(val)}")
-            pos_c = match.end()
-        result = "".join(out_colon)
-
-    return result
 
 
 def redact_sensitive_data(value: Any, *, _depth: int = 0) -> Any:
@@ -514,7 +176,7 @@ def redact_sensitive_data(value: Any, *, _depth: int = 0) -> Any:
     if isinstance(value, Mapping):
         redacted_map: dict[Any, Any] = {}
         for k, v in value.items():
-            if isinstance(k, str) and _is_sensitive_key(k):
+            if isinstance(k, str) and is_sensitive_key(k):
                 redacted_map[k] = None if v is None else REDACTED_PLACEHOLDER
             else:
                 redacted_map[k] = redact_sensitive_data(v, _depth=_depth + 1)
@@ -533,7 +195,7 @@ def redact_sensitive_data(value: Any, *, _depth: int = 0) -> Any:
             if (
                 isinstance(item, str)
                 and _CLI_FLAG_ONLY_RE.match(item) is not None
-                and _is_sensitive_key(item)
+                and is_sensitive_key(item)
             ):
                 redact_next_arg = True
         return redacted_items if isinstance(value, list) else tuple(redacted_items)
@@ -2720,8 +2382,6 @@ def extract_simtrace(
         raise FabricError(f"Failed to create parent directory {abs_dest.parent}: {exc}") from exc
 
     stage_dir: Path | None = None
-    backup_dir: Path | None = None
-    preserve_backup = False
     try:
         stage_dir = Path(tempfile.mkdtemp(prefix=".simbox-trace-stage-", dir=abs_dest.parent))
         bundle = _stream_verify_simtrace(clean_bundle, stage_dir=stage_dir)
@@ -2730,91 +2390,24 @@ def extract_simtrace(
         # Re-verify no symlink was swapped onto dest_dir before publication.
         _reject_symlinks_along_path(abs_dest)
 
-        if not os.path.lexists(abs_dest):
+        if not dest_existed or not os.path.lexists(abs_dest):
+            rename_exclusive(stage_dir, abs_dest)
+        elif not abs_dest.is_dir():
+            raise FabricError(f"Extraction destination is no longer a directory: {abs_dest}")
+        elif not force:
+            # POSIX replace succeeds only if the pre-existing directory is still empty.
             try:
-                os.rename(stage_dir, abs_dest)
-                stage_dir = None
+                os.replace(stage_dir, abs_dest)
             except OSError as exc:
-                if not force and exc.errno in (errno.ENOTEMPTY, errno.EEXIST):
+                if exc.errno in (errno.ENOTEMPTY, errno.EEXIST):
                     raise FabricError(
                         f"Extraction destination directory became non-empty: {abs_dest}",
                         hint="Choose an empty/new directory or pass force=True to replace it.",
                     ) from exc
                 raise
-            fsync_dir(abs_dest.parent)
-        else:
-            if not abs_dest.is_dir():
-                raise FabricError(f"Extraction destination is no longer a directory: {abs_dest}")
-            if not force:
-                if any(abs_dest.iterdir()):
-                    raise FabricError(
-                        f"Extraction destination directory became non-empty: {abs_dest}",
-                        hint="Choose an empty/new directory or pass force=True to replace it.",
-                    )
-                try:
-                    os.replace(stage_dir, abs_dest)
-                    stage_dir = None
-                except OSError as exc:
-                    if exc.errno in (errno.ENOTEMPTY, errno.EEXIST):
-                        raise FabricError(
-                            f"Extraction destination directory became non-empty: {abs_dest}",
-                            hint="Choose an empty/new directory or pass force=True to replace it.",
-                        ) from exc
-                    raise
-                fsync_dir(abs_dest.parent)
-            else:
-                if try_atomic_dir_exchange(stage_dir, abs_dest):
-                    fsync_dir(abs_dest.parent)
-                    remove_path_force(stage_dir)
-                    stage_dir = None
-                elif not any(abs_dest.iterdir()):
-                    try:
-                        os.replace(stage_dir, abs_dest)
-                        stage_dir = None
-                    except OSError as exc:
-                        if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
-                            raise
-                    else:
-                        fsync_dir(abs_dest.parent)
-                if stage_dir is not None:
-                    backup_dir = abs_dest.parent / f".simbox-trace-bak-{secrets.token_hex(6)}"
-                    preserve_backup = True
-                    try:
-                        os.rename(abs_dest, backup_dir)
-                        os.rename(stage_dir, abs_dest)
-                        stage_dir = None
-                    except BaseException as commit_exc:
-                        if os.path.lexists(backup_dir):
-                            try:
-                                if os.path.lexists(abs_dest):
-                                    with contextlib.suppress(OSError):
-                                        remove_path_force(abs_dest)
-                                os.rename(backup_dir, abs_dest)
-                                backup_dir = None
-                                preserve_backup = False
-                            except OSError as restore_exc:
-                                preserve_backup = True
-                                if isinstance(commit_exc, OSError):
-                                    raise FabricError(
-                                        f"Failed to publish extracted simtrace into {abs_dest}: "
-                                        f"{commit_exc}; rollback failed ({restore_exc}); "
-                                        f"previous directory preserved at {backup_dir}"
-                                    ) from commit_exc
-                                raise commit_exc from restore_exc
-                            except BaseException:
-                                preserve_backup = True
-                                raise
-                        if isinstance(commit_exc, OSError):
-                            raise FabricError(
-                                f"Failed to publish extracted simtrace into {abs_dest}: "
-                                f"{commit_exc}"
-                            ) from commit_exc
-                        raise
-                    fsync_dir(abs_dest.parent)
-                    preserve_backup = False
-                    remove_path_force(backup_dir)
-                    backup_dir = None
-
+        elif not try_atomic_dir_exchange(stage_dir, abs_dest):
+            publish_with_backup(stage_dir, abs_dest, kind="simtrace", prefix=".simbox-trace-bak-")
+        fsync_dir(abs_dest.parent)
         created_parents.clear()
         return bundle, abs_dest
     except FabricError:
@@ -2824,8 +2417,6 @@ def extract_simtrace(
     finally:
         if stage_dir is not None:
             remove_path_force(stage_dir)
-        if backup_dir is not None and not preserve_backup:
-            remove_path_force(backup_dir)
         for ancestor in reversed(created_parents):
             with contextlib.suppress(OSError):
                 os.rmdir(ancestor)

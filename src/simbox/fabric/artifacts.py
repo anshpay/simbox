@@ -851,7 +851,12 @@ def verify_artifact_path(source: Path | str, expected_manifest: ArtifactManifest
         and actual.artifact_id == expected_manifest.artifact_id
         and actual.kind == expected_manifest.kind
         and actual.root_type == expected_manifest.root_type
-        and actual.bundle_id == expected_manifest.bundle_id
+        # Older APK manifests bound the bytes but had no package metadata.
+        # Still parse and validate the APK. Installation requires an explicit ID.
+        and (
+            actual.bundle_id == expected_manifest.bundle_id
+            or (actual.kind == "apk" and expected_manifest.bundle_id is None)
+        )
         and actual.arch == expected_manifest.arch
         and actual.total_bytes == expected_manifest.total_bytes
         and actual.file_count == expected_manifest.file_count
@@ -988,6 +993,8 @@ def _stage_artifact_payload(
         return
 
     try:
+        if staged_payload.resolve().is_relative_to(resolved_source):
+            raise FabricError("Artifact staging cannot be inside the source directory")
         staged_payload.mkdir(mode=0o755)
     except OSError as exc:
         raise FabricError(f"Failed to create staging payload directory: {exc}") from exc
@@ -1545,6 +1552,8 @@ class ArtifactStore:
         try:
             resolved_source = expanded.resolve(strict=True)
             src_st = os.lstat(resolved_source)
+            if stat.S_ISDIR(src_st.st_mode) and self.root.resolve().is_relative_to(resolved_source):
+                raise FabricError("Artifact cache cannot be inside the source directory")
         except (OSError, RuntimeError) as exc:
             raise FabricError(f"Failed to resolve artifact source {source}: {exc}") from exc
         is_dir = stat.S_ISDIR(src_st.st_mode)

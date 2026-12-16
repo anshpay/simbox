@@ -192,6 +192,12 @@ def validate_sweep_html_path(
             target = path.resolve()
             if plan.trace_out is not None and target == plan.trace_out.resolve():
                 raise FabricError("--html-report and --trace-out must use different paths")
+            if plan.app_path is not None:
+                app_resolved = plan.app_path.resolve()
+                if target == app_resolved or target.is_relative_to(app_resolved):
+                    raise FabricError(
+                        f"--html-report must not overwrite or write inside --app: {path}"
+                    )
             for directory, suffix in (
                 (plan.baselines_dir, ".png"),
                 (plan.diff_out_dir, ".diff.png"),

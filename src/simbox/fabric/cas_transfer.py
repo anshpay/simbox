@@ -109,14 +109,20 @@ class _BoundedDecompressedStream(io.RawIOBase):
         return n
 
 
-def _restore_writable_tree_for_cleanup(root: Path) -> None:
+def _raise_walk_error(exc: OSError) -> None:
+    raise FabricError(f"Failed to traverse CAS payload: {exc}") from exc
+
+
+def restore_writable_tree_for_cleanup(root: Path) -> None:
     """Restore owner rwx top-down on non-symlink dirs so read-only staging trees delete cleanly."""
     if not os.path.lexists(root) or root.is_symlink():
         return
     if os.path.isdir(root):
         with contextlib.suppress(OSError):
             os.chmod(root, 0o700)
-    for dirpath, dirnames, _filenames in os.walk(root, topdown=True, followlinks=False):
+    for dirpath, dirnames, _filenames in os.walk(
+        root, topdown=True, followlinks=False, onerror=_raise_walk_error
+    ):
         cur = Path(dirpath)
         for dname in dirnames:
             dpath = cur / dname
@@ -225,7 +231,9 @@ def _resolve_symlink_components_contained(
 def _verify_symlink_tree_contained(root_dir: Path) -> None:
     """Walk ``root_dir`` without following symlinks and verify every symlink resolves inside."""
     resolved_root = root_dir.resolve(strict=True)
-    for dirpath, dirnames, filenames in os.walk(root_dir, topdown=True, followlinks=False):
+    for dirpath, dirnames, filenames in os.walk(
+        root_dir, topdown=True, followlinks=False, onerror=_raise_walk_error
+    ):
         dirnames.sort()
         filenames.sort()
         cur_dir = Path(dirpath)
@@ -342,7 +350,7 @@ def pack_artifact_archive(
                     tar.addfile(root_dir_info)
 
                     for dirpath, dirnames, filenames in os.walk(
-                        payload_path, topdown=True, followlinks=False
+                        payload_path, topdown=True, followlinks=False, onerror=_raise_walk_error
                     ):
                         dirnames.sort()
                         filenames.sort()
@@ -750,7 +758,7 @@ def unpack_and_import_artifact_archive(
             with contextlib.suppress(OSError):
                 os.close(archive_fd)
         if stage_dir is not None:
-            _restore_writable_tree_for_cleanup(stage_dir)
+            restore_writable_tree_for_cleanup(stage_dir)
             with contextlib.suppress(OSError):
                 remove_path_force(stage_dir)
 
@@ -762,7 +770,7 @@ def validate_app_platform(manifest: ArtifactManifest, platform: str) -> None:
             raise FabricError(
                 f"Android requires an Android APK with a package ID, got kind={manifest.kind!r}"
             )
-    elif platform not in {"ios", "ipados", "watchos", "tvos", "visionos"}:
+    elif platform not in {"ios", "ipados", "watchos", "tvos", "visionos", "macos"}:
         raise FabricError(f"Unsupported app artifact platform {platform!r}")
     elif manifest.kind == "apk":
         raise FabricError(f"Cannot install an Android APK on {platform!r}")
@@ -845,7 +853,9 @@ def materialize_artifact_for_install(
     dir_modes: list[tuple[Path, int]] = []
     target.mkdir(mode=0o700)
     dir_modes.append((target, stat.S_IMODE(os.lstat(src).st_mode) & 0o777))
-    for dirpath, dirnames, filenames in os.walk(src, topdown=True, followlinks=False):
+    for dirpath, dirnames, filenames in os.walk(
+        src, topdown=True, followlinks=False, onerror=_raise_walk_error
+    ):
         dirnames.sort()
         filenames.sort()
         cur = Path(dirpath)
@@ -882,6 +892,7 @@ __all__ = [
     "materialize_artifact_for_install",
     "pack_artifact_archive",
     "resolve_app_artifact",
+    "restore_writable_tree_for_cleanup",
     "unpack_and_import_artifact_archive",
     "validate_app_platform",
     "validate_cas_artifact_id",

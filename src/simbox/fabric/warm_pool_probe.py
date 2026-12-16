@@ -620,6 +620,42 @@ def check_x86sim_cached_grant_freeze(
     )
 
 
+type ParsedEntry = tuple[Mapping[str, Any], str | None, str | None, tuple[str, ...]]
+
+
+class InventoryIndex:
+    """One inventory observation, indexed by durable aliases in source order."""
+
+    def __init__(self, entries: Sequence[InventoryEntry], backend: BackendKind) -> None:
+        self.rows: list[ParsedEntry] = []
+        self.by_alias: dict[str, list[int]] = {}
+        conflicts: set[str] = set()
+        names_to_ids: dict[str, set[str]] = {}
+        for entry in entries:
+            if isinstance(entry, InventoryConflict):
+                conflicts.update(entry.aliases)
+                continue
+            raw, uid, names = extract_entry_identity(entry, backend=backend)
+            index = len(self.rows)
+            self.rows.append((entry, raw, uid, names))
+            if uid is not None:
+                self.by_alias.setdefault(uid, []).append(index)
+            for name in names:
+                key = normalize_alias_key(name, backend=backend)
+                self.by_alias.setdefault(key, []).append(index)
+                names_to_ids.setdefault(key, set()).add(uid or f"__entry_{index}")
+        self.conflicts = frozenset(conflicts)
+        self.ambiguous_names = frozenset(k for k, ids in names_to_ids.items() if len(ids) > 1)
+
+    def candidates(self, keys: set[str]) -> list[ParsedEntry]:
+        indices = {i for key in keys for i in self.by_alias.get(key, ())}
+        # Include duplicate UUID claims even if only one row matched by name.
+        for uid in {self.rows[i][2] for i in indices}:
+            if uid is not None:
+                indices.update(self.by_alias[uid])
+        return [self.rows[i] for i in sorted(indices)]
+
+
 def match_parsed_inventory_entries(
     parsed_entries: Sequence[tuple[Mapping[str, Any], str | None, str | None, tuple[str, ...]]],
     *,
@@ -655,7 +691,7 @@ def probe_live_device(
     device_name: str,
     driver: Any,
     *,
-    entries: Sequence[InventoryEntry] | None = None,
+    entries: Sequence[InventoryEntry] | InventoryIndex | None = None,
     match_aliases: Iterable[str] = (),
     evaluate_all_stored_uuids: bool = False,
     freeze_index: X86SimFreezeIndex | None = None,
@@ -672,6 +708,7 @@ def probe_live_device(
         (device_name,),
         match_aliases,
         backend=backend,
+        preserve_primary=device_name,
         max_items=None,
     )
     raw_search_uuids = (
@@ -822,32 +859,25 @@ def probe_live_device(
             probe_error="inventory unavailable (driver does not expose a usable list_devices())",
         )
 
-    parsed_entries: list[tuple[Mapping[str, Any], str | None, str | None, tuple[str, ...]]] = []
-    name_to_ids: dict[str, set[str]] = {}
+    inventory = (
+        raw_entries
+        if isinstance(raw_entries, InventoryIndex)
+        else InventoryIndex(raw_entries, backend)
+    )
     search_keys = {normalize_alias_key(t, backend=backend) for t in search_terms}
-    for idx, entry in enumerate(raw_entries):
-        if isinstance(entry, InventoryConflict):
-            if entry.aliases.isdisjoint(search_keys):
-                continue
-            return LiveDeviceProbe(
-                live_state="unknown",
-                entry=None,
-                persistent_aliases=error_guard,
-                guard_aliases=search_terms,
-                canonical_uuid=None,
-                ambiguous_display_name=True,
-                identity_conflict=True,
-                probe_error="conflicting or unverified x86sim inventory identity",
-            )
-        raw_uuid, norm_uuid, names = extract_entry_identity(entry, backend=backend)
-        parsed_entries.append((entry, raw_uuid, norm_uuid, names))
-        distinct_id = norm_uuid or f"__entry_{idx}"
-        for name in names:
-            name_to_ids.setdefault(normalize_alias_key(name, backend=backend), set()).add(
-                distinct_id
-            )
-
-    ambiguous_names = frozenset(k for k, ids in name_to_ids.items() if len(ids) > 1)
+    if not inventory.conflicts.isdisjoint(search_keys):
+        return LiveDeviceProbe(
+            live_state="unknown",
+            entry=None,
+            persistent_aliases=error_guard,
+            guard_aliases=search_terms,
+            canonical_uuid=None,
+            ambiguous_display_name=True,
+            identity_conflict=True,
+            probe_error="conflicting or unverified x86sim inventory identity",
+        )
+    parsed_entries = inventory.candidates(search_keys)
+    ambiguous_names = inventory.ambiguous_names
 
     # CodeRabbit R3 #1, R10 #1, R23 #3 & R24 #2:
     # - When the caller explicitly requests a UUID (direct_uuid is not None, non-Android), ALWAYS

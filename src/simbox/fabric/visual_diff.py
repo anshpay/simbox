@@ -543,6 +543,22 @@ def decode_png_rgba16(
     return _decode_parsed_png_rgba16(parsed, max_pixels=pixels_cap)
 
 
+def decode_parsed_png_rgba16(
+    parsed: ParsedPng,
+    *,
+    max_pixels: int = MAX_DIFF_PIXELS,
+) -> DecodedRgbaImage:
+    """Decode an already-parsed PNG without re-parsing headers or chunks."""
+    pixels_cap = validate_int_range(
+        max_pixels,
+        label="max_pixels",
+        minimum=1,
+        maximum=MAX_DIFF_PIXELS,
+        error_cls=FabricError,
+    )
+    return _decode_parsed_png_rgba16(parsed, max_pixels=pixels_cap)
+
+
 def _png_chunk(chunk_type: bytes, payload: bytes) -> bytes:
     crc = zlib.crc32(chunk_type)
     crc = zlib.crc32(payload, crc) & 0xFFFFFFFF
@@ -795,6 +811,31 @@ def compare_png_bytes(
     )
     baseline = decode_png_rgba16(baseline_png, max_pixels=pixels_cap)
     candidate = decode_png_rgba16(candidate_png, max_pixels=pixels_cap)
+    return _compare_decoded_images(
+        baseline,
+        candidate,
+        channel_tolerance=tol,
+        max_diff_ratio=ratio,
+        include_diff_png=want_diff,
+    )
+
+
+def compare_decoded_rgba_images(
+    baseline: DecodedRgbaImage,
+    candidate: DecodedRgbaImage,
+    *,
+    channel_tolerance: int = DEFAULT_CHANNEL_TOLERANCE,
+    max_diff_ratio: float = DEFAULT_MAX_DIFF_RATIO,
+    include_diff_png: bool = False,
+    max_pixels: int = MAX_DIFF_PIXELS,
+) -> VisualDiffReport:
+    """Compare two already-decoded 16-bit RGBA images without re-inflating PNGs."""
+    tol, ratio, want_diff, _pixels_cap = _validate_compare_params(
+        channel_tolerance=channel_tolerance,
+        max_diff_ratio=max_diff_ratio,
+        include_diff_png=include_diff_png,
+        max_pixels=max_pixels,
+    )
     return _compare_decoded_images(
         baseline,
         candidate,

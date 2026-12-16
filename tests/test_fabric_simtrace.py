@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 
 from simbox.errors import FabricError
-from simbox.fabric import simtrace
+from simbox.fabric import archive_publish, simtrace
 from simbox.fabric.models import BackendKind, DivergenceKind, HardwareProvenance
 from simbox.fabric.simtrace import (
     REDACTED_PLACEHOLDER,
@@ -876,7 +876,7 @@ class TestSafeExtraction:
         rollback_dir.mkdir()
         (rollback_dir / "keep.txt").write_text("original", encoding="utf-8")
 
-        real_rename = simtrace.os.rename
+        real_rename = archive_publish.rename_exclusive
         calls = 0
 
         def _fail_second_rename(src: object, dst: object) -> None:
@@ -886,7 +886,7 @@ class TestSafeExtraction:
                 raise OSError("simulated rename failure")
             real_rename(src, dst)  # type: ignore[arg-type]
 
-        monkeypatch.setattr(simtrace.os, "rename", _fail_second_rename)
+        monkeypatch.setattr(archive_publish, "rename_exclusive", _fail_second_rename)
         with pytest.raises(FabricError, match="Failed to publish extracted simtrace"):
             extract_simtrace(bundle_path, rollback_dir, force=True)
         assert (rollback_dir / "keep.txt").read_text(encoding="utf-8") == "original"
@@ -935,7 +935,7 @@ class TestSafeExtraction:
         target_restore.mkdir()
         (target_restore / "keep.txt").write_text("original-1", encoding="utf-8")
 
-        real_rename = simtrace.os.rename
+        real_rename = archive_publish.rename_exclusive
         calls = 0
 
         def _ki_on_second_rename(src: object, dst: object) -> None:
@@ -945,7 +945,7 @@ class TestSafeExtraction:
                 raise KeyboardInterrupt("simulated interrupt during publish")
             real_rename(src, dst)  # type: ignore[arg-type]
 
-        monkeypatch.setattr(simtrace.os, "rename", _ki_on_second_rename)
+        monkeypatch.setattr(archive_publish, "rename_exclusive", _ki_on_second_rename)
         with pytest.raises(KeyboardInterrupt):
             extract_simtrace(bundle_path, target_restore, force=True)
         assert (target_restore / "keep.txt").read_text(encoding="utf-8") == "original-1"
@@ -968,7 +968,7 @@ class TestSafeExtraction:
                 raise OSError("simulated restore failure")
             real_rename(src, dst)  # type: ignore[arg-type]
 
-        monkeypatch.setattr(simtrace.os, "rename", _ki_then_restore_fail)
+        monkeypatch.setattr(archive_publish, "rename_exclusive", _ki_then_restore_fail)
         with pytest.raises(KeyboardInterrupt):
             extract_simtrace(bundle_path, target_preserve, force=True)
         preserved = list(tmp_path.glob(".simbox-trace-bak-*"))
@@ -993,7 +993,7 @@ class TestSafeExtraction:
                 raise KeyboardInterrupt("simulated double interrupt")
             real_rename(src, dst)  # type: ignore[arg-type]
 
-        monkeypatch.setattr(simtrace.os, "rename", _double_ki)
+        monkeypatch.setattr(archive_publish, "rename_exclusive", _double_ki)
         with pytest.raises(KeyboardInterrupt):
             extract_simtrace(bundle_path, target_double_ki, force=True)
         preserved3 = list(sub_dir.glob(".simbox-trace-bak-*"))
@@ -1002,7 +1002,7 @@ class TestSafeExtraction:
         assert not list(sub_dir.glob(".simbox-trace-stage-*"))
 
         # Case 4: fsync_dir fails after second rename -> backup preserved until fsync succeeds.
-        monkeypatch.setattr(simtrace.os, "rename", real_rename)
+        monkeypatch.setattr(archive_publish, "rename_exclusive", real_rename)
         sub_dir4 = tmp_path / "case4"
         sub_dir4.mkdir()
         target_fsync = sub_dir4 / "fsync_fail"
@@ -1019,7 +1019,7 @@ class TestSafeExtraction:
                 raise KeyboardInterrupt("simulated interrupt during parent fsync")
             real_fsync_dir(directory)
 
-        monkeypatch.setattr(simtrace, "fsync_dir", _ki_on_parent_fsync)
+        monkeypatch.setattr(archive_publish, "fsync_dir", _ki_on_parent_fsync)
         with pytest.raises(KeyboardInterrupt):
             extract_simtrace(bundle_path, target_fsync, force=True)
         assert (target_fsync / "trace.json").is_file()

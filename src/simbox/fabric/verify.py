@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import inspect
 import secrets
 import tempfile
 import time
@@ -13,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from simbox._png import parse_and_validate_png_bytes
-from simbox.core.fs import MAX_PNG_FILE_BYTES, read_bounded_regular_bytes
+from simbox.core.fs import MAX_PNG_FILE_BYTES, read_bounded_regular_bytes, remove_path_force
 from simbox.core.validate import validate_finite_float, validate_int_range
 from simbox.errors import FabricError, PolicyViolationError, SimboxError
 from simbox.fabric.artifacts import ArtifactStore
@@ -76,8 +77,11 @@ from simbox.fabric.visual_diff import (
     DEFAULT_CHANNEL_TOLERANCE,
     DEFAULT_MAX_DIFF_RATIO,
     MAX_DIFF_PIXELS,
+    DecodedRgbaImage,
     VisualDiffReport,
+    compare_decoded_rgba_images,
     compare_png_bytes,
+    decode_parsed_png_rgba16,
     decode_png_rgba16,
 )
 from simbox.paths import SimboxPaths
@@ -462,6 +466,51 @@ def _classify_stage_failure(
     return "infra_error"
 
 
+def _extract_android_boot_serial(
+    boot_res: DriverActionResult | None,
+    boot_exc: BaseException | None = None,
+) -> str | None:
+    candidates: list[Mapping[str, Any]] = []
+    if boot_res is not None:
+        candidates.append(boot_res.data)
+        nested = boot_res.data.get("boot_transition")
+        if isinstance(nested, Mapping):
+            candidates.append(nested)
+    if boot_exc is not None:
+        exc_trans = getattr(boot_exc, "boot_transition", None)
+        if isinstance(exc_trans, Mapping):
+            candidates.append(exc_trans)
+    for rec in candidates:
+        raw = rec.get("serial")
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    return None
+
+
+def _stop_device_with_android_pin(
+    driver: SimboxDriver,
+    stop_target: str,
+    *,
+    by_uuid: bool,
+    android_serial: str | None,
+) -> DriverActionResult:
+    if getattr(driver, "backend", None) is BackendKind.ANDROID:
+        params: Mapping[str, Any]
+        try:
+            params = inspect.signature(driver.stop_device).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if "expected_serials" in params:
+            expected = (android_serial,) if android_serial is not None else ()
+            return driver.stop_device(stop_target, expected_serials=expected)  # type: ignore[call-arg]
+    return call_driver_stop_device(
+        driver,
+        stop_target,
+        by_uuid=by_uuid,
+        allow_ambiguous_cli=False,
+    )
+
+
 def _run_verify_on_node(
     driver: SimboxDriver,
     manifest: NodeCapabilityManifest,
@@ -510,6 +559,7 @@ def _run_verify_on_node(
 
     outcome_run: NodeVerifyRun | None = None
     verified_boot_uuid: str | None = None
+    booted_android_serial: str | None = None
     try:
         # 1. Ensure device
         spec = DeviceSpec(
@@ -562,6 +612,7 @@ def _run_verify_on_node(
                 boot_exc=boot_exc,
                 created_by_ensure=created_by_ensure,
             )
+            booted_android_serial = _extract_android_boot_serial(None, boot_exc)
             if isinstance(boot_exc, MeshOperationError):
                 outcome_run = _finish_fail(
                     "uncertain" if boot_uncertain else "infra_error",
@@ -585,6 +636,7 @@ def _run_verify_on_node(
         )
         started_by_us, already_booted, boot_uncertain, ownership_unknown = evidence.ownership
         verified_boot_uuid = evidence.verified_uuid
+        booted_android_serial = _extract_android_boot_serial(boot_res)
         if evidence.unready:
             outcome_run = _finish_fail(
                 "infra_error", "The simulator did not reach home.", data=boot_res.data
@@ -663,9 +715,13 @@ def _run_verify_on_node(
                             },
                         )
                         return outcome_run
-                    inst_res = driver.install_app(
-                        workload_target, materialized, timeout=plan.timeout_seconds
-                    )
+                    try:
+                        inst_res = driver.install_app(
+                            workload_target, materialized, timeout=plan.timeout_seconds
+                        )
+                    finally:
+                        with contextlib.suppress(OSError):
+                            remove_path_force(materialized)
             if not inst_res.ok:
                 uncertain = inst_res.data.get("outcome") == "uncertain"
                 outcome_run = _finish_fail(
@@ -722,7 +778,7 @@ def _run_verify_on_node(
                 )
                 return outcome_run
             try:
-                decode_png_rgba16(png_bytes, max_pixels=MAX_DIFF_PIXELS)
+                decode_parsed_png_rgba16(parsed_png, max_pixels=MAX_DIFF_PIXELS)
             except FabricError as dec_exc:
                 outcome_run = _finish_fail(
                     "infra_error",
@@ -798,11 +854,11 @@ def _run_verify_on_node(
             else:
                 try:
                     stop_target = verified_boot_uuid or plan.device_name
-                    stop_res = call_driver_stop_device(
+                    stop_res = _stop_device_with_android_pin(
                         driver,
                         stop_target,
                         by_uuid=(verified_boot_uuid is not None),
-                        allow_ambiguous_cli=False,
+                        android_serial=booted_android_serial,
                     )
                     if stop_res.ok:
                         cleanup_action = "stopped"
@@ -1093,7 +1149,7 @@ def run_differential_verify(
             selected_manifests.sort(
                 key=lambda m: (0 if m.node_id == baseline_id else 1, _baseline_sort_key(m))
             )
-        else:
+        elif not any(r.node_id == plan.baseline_node_id for r in preflight_runs):
             preflight_runs.append(
                 NodeVerifyRun(
                     run_id=_bounded_slug(f"run-base-{plan.baseline_node_id}"),
@@ -1158,17 +1214,32 @@ def run_differential_verify(
     diffs: list[VerifyDiffEntry] = []
     baseline_run = next((r for r in executed_runs if r.node_id == baseline_id and r.ok), None)
     if baseline_run is not None and baseline_run.screenshot_bytes is not None:
+        decoded_baseline: DecodedRgbaImage | None = None
+        try:
+            decoded_baseline = decode_png_rgba16(baseline_run.screenshot_bytes)
+        except FabricError:
+            decoded_baseline = None
         for idx, cand in enumerate(list(executed_runs)):
             if cand.run_id == baseline_run.run_id or not cand.ok or cand.screenshot_bytes is None:
                 continue
             try:
-                report = compare_png_bytes(
-                    baseline_run.screenshot_bytes,
-                    cand.screenshot_bytes,
-                    channel_tolerance=plan.channel_tolerance,
-                    max_diff_ratio=plan.max_diff_ratio,
-                    include_diff_png=plan.include_diff_png,
-                )
+                if decoded_baseline is not None:
+                    decoded_cand = decode_png_rgba16(cand.screenshot_bytes)
+                    report = compare_decoded_rgba_images(
+                        decoded_baseline,
+                        decoded_cand,
+                        channel_tolerance=plan.channel_tolerance,
+                        max_diff_ratio=plan.max_diff_ratio,
+                        include_diff_png=plan.include_diff_png,
+                    )
+                else:
+                    report = compare_png_bytes(
+                        baseline_run.screenshot_bytes,
+                        cand.screenshot_bytes,
+                        channel_tolerance=plan.channel_tolerance,
+                        max_diff_ratio=plan.max_diff_ratio,
+                        include_diff_png=plan.include_diff_png,
+                    )
             except FabricError as cmp_exc:
                 executed_runs[idx] = NodeVerifyRun(
                     run_id=cand.run_id,
@@ -1218,78 +1289,81 @@ def run_differential_verify(
             if plan.trace_out is not None
             else (paths.home / "traces" / f"{candidate_trace_id}.simtrace")
         )
-        simtrace_runs: list[SimtraceRun] = []
-        run_logs: dict[str, str] = {}
-        run_shots: dict[str, bytes] = {}
-        for r in executed_runs:
-            simtrace_runs.append(
-                SimtraceRun(
-                    run_id=r.run_id,
-                    node_id=r.node_id,
-                    backend=r.backend,
-                    provenance=r.provenance,
-                    ok=r.ok,
-                    status=r.status,
-                    duration_ms=r.duration_ms,
-                    device_name=r.device_name,
-                    platform=r.platform,
-                    preset=r.preset,
-                    runtime=r.runtime,
-                    warnings=r.warnings,
-                    data={
-                        **r.data,
-                        "stage": r.stage,
-                        "cleanup_action": r.cleanup_action,
-                    },
-                )
-            )
-            log_lines = [
-                f"node_id={r.node_id} backend={r.backend.value} provenance={r.provenance.value}",
-                f"status={r.status} stage={r.stage} cleanup={r.cleanup_action}",
-                f"detail={redact_sensitive_text(r.detail)}",
-                *[f"warning={redact_sensitive_text(w)}" for w in r.warnings],
-            ]
-            run_logs[r.run_id] = "\n".join(log_lines) + "\n"
-            if r.screenshot_bytes is not None:
-                run_shots[r.run_id] = r.screenshot_bytes
-
-        simtrace_diffs: list[SimtraceDiff] = []
-        diff_pngs: dict[str, bytes] = {}
-        for d in diffs:
-            simtrace_diffs.append(
-                SimtraceDiff(
-                    pair_id=d.pair_id,
-                    baseline_run_id=d.baseline_run_id,
-                    candidate_run_id=d.candidate_run_id,
-                    comparable=d.report.comparable,
-                    diff_ratio=d.report.diff_ratio,
-                    max_channel_delta_8bit=d.report.max_channel_delta_8bit,
-                    mean_abs_error_8bit=d.report.mean_abs_error_8bit,
-                    passed=d.report.passed,
-                    reason=d.report.reason,
-                )
-            )
-            if d.report.diff_png is not None:
-                diff_pngs[d.pair_id] = d.report.diff_png
-
-        has_explicit_targets = bool(plan.target_node_ids or plan.target_backends)
-        replay_meta = SimtraceReplayMetadata(
-            device_name=plan.device_name,
-            platform=plan.platform,
-            preset=plan.preset,
-            runtime=plan.runtime,
-            bundle_id=plan.bundle_id,
-            artifact_id=resolved_artifact_id,
-            max_diff_ratio=plan.max_diff_ratio,
-            target_backends=plan.target_backends,
-            target_nodes=plan.target_node_ids,
-            baseline_node_id=plan.baseline_node_id,
-            channel_tolerance=plan.channel_tolerance,
-            settle_seconds=plan.settle_seconds,
-            launch_args_omitted=bool(plan.launch_args),
-            target_scope="explicit" if has_explicit_targets else "auto",
-        )
         try:
+            simtrace_runs: list[SimtraceRun] = []
+            run_logs: dict[str, str] = {}
+            run_shots: dict[str, bytes] = {}
+            for r in executed_runs:
+                simtrace_runs.append(
+                    SimtraceRun(
+                        run_id=r.run_id,
+                        node_id=r.node_id,
+                        backend=r.backend,
+                        provenance=r.provenance,
+                        ok=r.ok,
+                        status=r.status,
+                        duration_ms=r.duration_ms,
+                        device_name=r.device_name,
+                        platform=r.platform,
+                        preset=r.preset,
+                        runtime=r.runtime,
+                        warnings=r.warnings,
+                        data={
+                            **r.data,
+                            "stage": r.stage,
+                            "cleanup_action": r.cleanup_action,
+                        },
+                    )
+                )
+                log_lines = [
+                    (
+                        f"node_id={r.node_id} backend={r.backend.value} "
+                        f"provenance={r.provenance.value}"
+                    ),
+                    f"status={r.status} stage={r.stage} cleanup={r.cleanup_action}",
+                    f"detail={redact_sensitive_text(r.detail)}",
+                    *[f"warning={redact_sensitive_text(w)}" for w in r.warnings],
+                ]
+                run_logs[r.run_id] = "\n".join(log_lines) + "\n"
+                if r.screenshot_bytes is not None:
+                    run_shots[r.run_id] = r.screenshot_bytes
+
+            simtrace_diffs: list[SimtraceDiff] = []
+            diff_pngs: dict[str, bytes] = {}
+            for d in diffs:
+                simtrace_diffs.append(
+                    SimtraceDiff(
+                        pair_id=d.pair_id,
+                        baseline_run_id=d.baseline_run_id,
+                        candidate_run_id=d.candidate_run_id,
+                        comparable=d.report.comparable,
+                        diff_ratio=d.report.diff_ratio,
+                        max_channel_delta_8bit=d.report.max_channel_delta_8bit,
+                        mean_abs_error_8bit=d.report.mean_abs_error_8bit,
+                        passed=d.report.passed,
+                        reason=d.report.reason,
+                    )
+                )
+                if d.report.diff_png is not None:
+                    diff_pngs[d.pair_id] = d.report.diff_png
+
+            has_explicit_targets = bool(plan.target_node_ids or plan.target_backends)
+            replay_meta = SimtraceReplayMetadata(
+                device_name=plan.device_name,
+                platform=plan.platform,
+                preset=plan.preset,
+                runtime=plan.runtime,
+                bundle_id=plan.bundle_id,
+                artifact_id=resolved_artifact_id,
+                max_diff_ratio=plan.max_diff_ratio,
+                target_backends=plan.target_backends,
+                target_nodes=plan.target_node_ids,
+                baseline_node_id=plan.baseline_node_id,
+                channel_tolerance=plan.channel_tolerance,
+                settle_seconds=plan.settle_seconds,
+                launch_args_omitted=bool(plan.launch_args),
+                target_scope="explicit" if has_explicit_targets else "auto",
+            )
             bundle = create_simtrace(
                 target_trace_path,
                 classification=classification,

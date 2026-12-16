@@ -61,6 +61,14 @@ from simbox.turbo.freeze import FrozenDeviceRecord
 from simbox.vm import VmWakeResult
 
 
+def _running_pixel() -> _FakeDriver:
+    return _FakeDriver(
+        BackendKind.ANDROID,
+        provenance=HardwareProvenance.ANDROID_HOST,
+        devices={"pixel9": {"name": "pixel9", "state": "running", "serial": "emulator-5554"}},
+    )
+
+
 class _FakeDriver:
     """In-memory configurable driver fake for warm pool backend tests."""
 
@@ -1183,8 +1191,8 @@ class TestWarmPoolCrashReconciliation:
         crashed_status = get_warm_pool_status(paths)
         slot_crashed = crashed_status.get_slot(BackendKind.LINUX_X86SIM, "iphone18")
         assert slot_crashed is not None
-        assert slot_crashed.pending_op == "warming"
-        assert slot_crashed.state == "warming"
+        assert slot_crashed.pending_op is None
+        assert slot_crashed.state == "cold"
 
         # Reconcile against live driver reporting Running -> transitions to warm, pending_op=None.
         reconciled = reconcile_warm_pool(
@@ -6906,7 +6914,7 @@ class TestWarmPoolRound9Regressions:
         assert slot_unchanged.state == "warm"
         assert slot_unchanged.lease_owner is None
 
-        # 2. Control: once no foreign serial simlock exists, cached grant succeeds without driver!
+        # 2. Control: Removing the simlock cannot substitute for a live inventory check.
         release_simlock_lease(paths, "emulator-5554", force=True, prefer_builtin=True)
         res_cached = acquire_warm_slot(
             paths,
@@ -6915,9 +6923,14 @@ class TestWarmPoolRound9Regressions:
             owner="owner-a",
             registry=empty_reg,
         )
-        assert res_cached.ok is True
-        assert res_cached.transition == "acquired"
-        assert res_cached.state == "leased"
+        assert not res_cached.ok and res_cached.transition == "unsupported"
+        assert acquire_warm_slot(
+            paths,
+            device_name="pixel9",
+            backend=BackendKind.ANDROID,
+            owner="owner-a",
+            driver=_running_pixel(),
+        ).ok
 
     def test_failed_probe_requested_uuid_cannot_clear_unresolved_identity_on_cached_grant(
         self, tmp_path: Path
@@ -8214,8 +8227,10 @@ class TestWarmPoolRound12Regressions:
             auto_warm=False,
             driver=drv_healthy,
         )
-        assert acq_restored.ok is True
-        assert acq_restored.state == "leased"
+        if admission_serial is None:
+            assert not acq_restored.ok and acq_restored.transition == "not_warm"
+        else:
+            assert acq_restored.ok and acq_restored.state == "leased"
 
     def test_cool_reservation_marks_multi_uuid_row_unresolved_even_when_flag_started_false(
         self, tmp_path: Path
@@ -9143,7 +9158,7 @@ class TestWarmPoolRound14Regressions:
             backend=BackendKind.ANDROID,
             owner="caller-a",
             auto_warm=False,
-            registry=DriverRegistry(),
+            driver=_running_pixel(),
         )
         assert acq_ok.ok is True
         assert acq_ok.state == "leased"
@@ -11317,7 +11332,7 @@ class TestWarmPoolRound18Regressions:
             backend=BackendKind.ANDROID,
             owner="next-caller",
             auto_warm=False,
-            registry=DriverRegistry(),
+            driver=_running_pixel(),
         )
         assert acq_ok.ok is True
         assert acq_ok.state == "leased"
@@ -11735,7 +11750,7 @@ class TestWarmPoolRound19Regressions:
             backend=BackendKind.ANDROID,
             owner="other-caller",
             auto_warm=False,
-            registry=DriverRegistry(),
+            driver=_running_pixel(),
         )
         assert acq_ok.ok is True
         assert acq_ok.state == "leased"
@@ -12107,7 +12122,7 @@ class TestWarmPoolRound20Regressions:
             backend=BackendKind.ANDROID,
             owner="next-caller",
             auto_warm=False,
-            registry=DriverRegistry(),
+            driver=_running_pixel(),
         )
         assert acq_ok.ok is True
         assert acq_ok.state == "leased"
@@ -12376,7 +12391,7 @@ class TestWarmPoolRound20Regressions:
             backend=BackendKind.ANDROID,
             owner="next-caller",
             auto_warm=False,
-            registry=DriverRegistry(),
+            driver=_running_pixel(),
         )
         assert acq_ok.ok is True
         assert acq_ok.state == "leased"
@@ -12565,7 +12580,7 @@ class TestWarmPoolRound21Regressions:
             backend=BackendKind.ANDROID,
             owner="next-caller",
             auto_warm=False,
-            registry=DriverRegistry(),
+            driver=_running_pixel(),
         )
         assert acq_ok.ok is True
         assert acq_ok.state == "leased"
@@ -13266,7 +13281,7 @@ class TestWarmPoolRound22Regressions:
             backend=BackendKind.ANDROID,
             owner="caller-a",
             auto_warm=False,
-            registry=DriverRegistry(),
+            driver=_running_pixel(),
         )
         assert acq.ok is True
         assert acq.state == "leased"
@@ -14747,7 +14762,7 @@ class TestWarmPoolRound25Regressions:
                         backend=BackendKind.ANDROID,
                         owner="ci-winner",
                         auto_warm=False,
-                        registry=DriverRegistry(),
+                        driver=_running_pixel(),
                     )
                     assert granted.ok is True
                     assert granted.slot is not None

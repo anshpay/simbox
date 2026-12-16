@@ -91,7 +91,7 @@ def test_dispatch_observes_registered_reservation_and_cleanup(
         with pytest.raises(KeyboardInterrupt):
             acquire()
         pending = pool.get_warm_pool_status(paths).get_slot(_BACKEND, "studio")
-        assert pending is not None and pending.pending_op_id == operations[0]
+        assert pending is not None and pending.pending_op_id is None
         assert pending.lease_id is None
     else:
         result = acquire()

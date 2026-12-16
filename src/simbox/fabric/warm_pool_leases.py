@@ -78,8 +78,14 @@ def find_matching_slots(
     aliases: Iterable[str],
     *,
     target_uuid: str | None = None,
+    device_name: str | None = None,
 ) -> list[WarmPoolSlot]:
     """Find slots for ``backend`` matching ``aliases`` while never merging distinct UUIDs."""
+    # Only the explicit AVD selector may match a serial-shaped storage key.
+    # Transient ADB serials in the alias set are for simlock guards alone.
+    if backend is BackendKind.ANDROID and device_name and is_android_transient_serial(device_name):
+        exact = snapshot.get_slot(backend, device_name)
+        return [exact] if exact is not None else []
     target_keys: set[str] = set()
     for alias in aliases:
         if not isinstance(alias, str) or not alias:
@@ -283,7 +289,9 @@ def resolve_storage_slot_key(
         return existing_slot.device_name, existing_slot.slot_id, False, None
 
     colliding = snapshot.get_slot(backend, clean_name)
-    if colliding is None or backend is BackendKind.ANDROID:
+    if colliding is not None and backend is BackendKind.ANDROID:
+        return clean_name, colliding.slot_id, False, f"Unmatched AVD storage key {clean_name!r}"
+    if colliding is None:
         return clean_name, canonical_slot_id(backend, clean_name), False, None
 
     colliding_uuid = colliding.canonical_uuid()

@@ -197,7 +197,11 @@ def extract_entry_identity(
         cleaned = val.strip()
         if not cleaned:
             continue
-        if backend is BackendKind.ANDROID and is_android_transient_serial(cleaned):
+        if (
+            backend is BackendKind.ANDROID
+            and key == "device_id"
+            and is_android_transient_serial(cleaned)
+        ):
             continue
         if backend is not BackendKind.ANDROID and is_uuid_identifier(cleaned):
             if raw_uuid is None and backend is not BackendKind.LINUX_X86SIM:
@@ -206,7 +210,14 @@ def extract_entry_identity(
             continue
         names.append(cleaned)
 
-    return raw_uuid, norm_uuid, merge_aliases(names, backend=backend, max_items=None)
+    # A serial-shaped name in an AVD name field is still a durable name.
+    return (
+        raw_uuid,
+        norm_uuid,
+        merge_aliases(
+            names, backend=backend, max_items=None, preserve_primary=names[0] if names else None
+        ),
+    )
 
 
 def extract_live_android_serials(mapping: Mapping[str, Any]) -> tuple[str, ...]:
@@ -226,7 +237,8 @@ def extract_live_android_serials(mapping: Mapping[str, Any]) -> tuple[str, ...]:
             serials.append(cleaned)
 
     for key in ("serial", "id", "device_id", "adb_serial"):
-        _add(mapping.get(key))
+        if key not in ("device_id", "id") or mapping.get(key) != mapping.get("name"):
+            _add(mapping.get(key))
     raw_serials = mapping.get("serials")
     if isinstance(raw_serials, Sequence) and not isinstance(raw_serials, (str, bytes)):
         for item in raw_serials:
@@ -235,7 +247,8 @@ def extract_live_android_serials(mapping: Mapping[str, Any]) -> tuple[str, ...]:
         nested = mapping.get(nested_key)
         if isinstance(nested, Mapping):
             for key in ("serial", "id", "device_id", "adb_serial"):
-                _add(nested.get(key))
+                if key not in ("device_id", "id") or nested.get(key) != nested.get("name"):
+                    _add(nested.get(key))
             nested_serials = nested.get("serials")
             if isinstance(nested_serials, Sequence) and not isinstance(
                 nested_serials, (str, bytes)

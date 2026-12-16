@@ -51,6 +51,7 @@ from simbox.fabric.models import (
     SimboxProjectSpec,
     StepKind,
     canonical_simlock_resource_key,
+    is_android_transient_serial,
     is_case_insensitive_simlock_key,
     is_uuid_identifier,
     validate_fabric_slug,
@@ -182,7 +183,9 @@ _XTOOL_SUBCOMMAND_STEPS: dict[str, StepKind] = {
     "deploy": StepKind.RELEASE,
 }
 
-_SEMVER_RE = re.compile(r"\b(?:v)?(\d+)\.(\d+)(?:\.(\d+))?\b")
+_SEMVER_RE = re.compile(
+    r"(?<![\w.])v?([0-9]{1,9})\.([0-9]{1,9})(?:\.([0-9]{1,9}))?(?![\w.]|\.[0-9])"
+)
 _YAML_KEY_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_.-]*)\s*:\s*(.*)$")
 _SWIFT_PKG_NAME_STRICT_RE = re.compile(r'name\s*:\s*"([^"\r\n]{1,128})"')
 _LEASE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{3,63}\Z", re.ASCII)
@@ -227,13 +230,17 @@ def _probe_tool_version(binary_path: str, *, args: Sequence[str] = ("--version",
 def _parse_semver(text: str | None) -> tuple[int, int, int] | None:
     if not text:
         return None
-    match = _SEMVER_RE.search(text)
-    if match is None:
-        return None
-    major = int(match.group(1))
-    minor = int(match.group(2))
-    patch = int(match.group(3) or "0")
-    return (major, minor, patch)
+    first_bare = None
+    for match in _SEMVER_RE.finditer(text):
+        version = int(match[1]), int(match[2]), int(match[3] or "0")
+        if match[0].startswith("v"):
+            return version
+        major, minor, patch = version
+        if 1900 <= major <= 2999 and 1 <= minor <= 12 and 1 <= patch <= 31:
+            continue
+        if first_bare is None:
+            first_bare = version
+    return first_bare
 
 
 def _validate_safe_arg(value: object, label: str, *, max_len: int = 512) -> str:
@@ -460,10 +467,21 @@ def _simlock_leases_dir(paths: SimboxPaths) -> Path:
 def _simlock_dir_lock(leases_dir: Path, *, timeout_seconds: float = 10.0) -> Iterator[None]:
     lock_path = leases_dir / ".simlock.lock"
     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
-    fd = os.open(lock_path, flags, 0o600)
-    deadline = time.monotonic() + max(0.1, timeout_seconds)
+    try:
+        fd = os.open(lock_path, flags | os.O_NONBLOCK, 0o600)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise FabricError(f"Refusing symlink simlock registry lock: {lock_path}") from exc
+        raise FabricError(f"Cannot open simlock registry lock: {exc}") from exc
     locked = False
     try:
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise FabricError(f"Simlock registry lock is not a regular file: {lock_path}")
+            os.fchmod(fd, 0o600)
+        except OSError as exc:
+            raise FabricError(f"Cannot secure simlock registry lock: {exc}") from exc
+        deadline = time.monotonic() + max(0.1, timeout_seconds)
         while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -480,7 +498,8 @@ def _simlock_dir_lock(leases_dir: Path, *, timeout_seconds: float = 10.0) -> Ite
         if locked:
             with contextlib.suppress(OSError):
                 fcntl.flock(fd, fcntl.LOCK_UN)
-        os.close(fd)
+        with contextlib.suppress(OSError):
+            os.close(fd)
 
 
 def _is_local_pid_dead(pid: int | None, hostname: str | None) -> bool:
@@ -2580,8 +2599,7 @@ def _extract_lease_metadata_from_mapping(
         for ms_key in ("ttlMs", "ttl_ms", "durationMs", "duration_ms"):
             if ms_key in src:
                 parsed_ttl = _parse_simlock_duration_value(src[ms_key], default_unit="ms")
-                if parsed_ttl is not None:
-                    return None, parsed_ttl, False
+                return None, parsed_ttl, parsed_ttl is None and src[ms_key] is not None
         for sec_key in (
             "ttlSeconds",
             "ttl_seconds",
@@ -2592,8 +2610,7 @@ def _extract_lease_metadata_from_mapping(
         ):
             if sec_key in src:
                 parsed_ttl = _parse_simlock_duration_value(src[sec_key], default_unit="s")
-                if parsed_ttl is not None:
-                    return None, parsed_ttl, False
+                return None, parsed_ttl, parsed_ttl is None and src[sec_key] is not None
     return None, None, False
 
 
@@ -2677,10 +2694,12 @@ def _parse_external_simlock_lease_output(stdout: str) -> _ExternalSimlockLeaseIn
         ttl_ms_match = _SIMLOCK_TEXT_TTL_MS_RE.search(text)
         if ttl_ms_match is not None:
             ttl_seconds = _parse_simlock_duration_value(ttl_ms_match.group(1), default_unit="ms")
+            invalid_deadline = ttl_seconds is None
         else:
             ttl_match = _SIMLOCK_TEXT_TTL_RE.search(text)
             if ttl_match is not None:
                 ttl_seconds = _parse_simlock_duration_value(ttl_match.group(1), default_unit="s")
+                invalid_deadline = ttl_seconds is None
     return _ExternalSimlockLeaseInfo(
         lease_id=lease_id,
         expires_at=expires_at,
@@ -2882,12 +2901,15 @@ def acquire_simlock_lease(
                 expires_iso = expires_dt.isoformat().replace("+00:00", "Z")
                 effective_ttl = max(1, round((expires_dt - now).total_seconds()))
             elif lease_info.ttl_seconds is not None:
-                effective_ttl = max(1, round(lease_info.ttl_seconds))
-                expires_iso = (
-                    (now + timedelta(seconds=lease_info.ttl_seconds))
-                    .isoformat()
-                    .replace("+00:00", "Z")
-                )
+                try:
+                    expires_dt = now + timedelta(seconds=lease_info.ttl_seconds)
+                    effective_ttl = max(1, round(lease_info.ttl_seconds))
+                except (ValueError, OverflowError) as exc:
+                    _release_rejected_external_lease(lease_info.lease_id)
+                    raise FabricError(
+                        "External simlock returned an invalid or unrepresentable lease deadline"
+                    ) from exc
+                expires_iso = expires_dt.isoformat().replace("+00:00", "Z")
             else:
                 effective_ttl = clean_ttl
                 expires_iso = (
@@ -4065,6 +4087,31 @@ def build_agent_device_command(
     return tuple(argv)
 
 
+def _live_android_serial(driver: SimboxDriver, selector: str) -> str:
+    """Resolve an AVD name or explicit serial only against a unique running emulator."""
+    try:
+        rows = [
+            row
+            for row in driver.list_devices()
+            if isinstance(row, Mapping)
+            and selector in (row.get("name"), row.get("device_id"), row.get("serial"))
+        ]
+    except (SimboxError, OSError, ValueError) as exc:
+        raise FabricError(f"Failed to resolve live Android serial for {selector!r}: {exc}") from exc
+    if len(rows) == 1:
+        row = rows[0]
+        serial = row.get("serial")
+        if (
+            isinstance(serial, str)
+            and is_android_transient_serial(serial)
+            and row.get("state") == "running"
+            and not row.get("ambiguous")
+            and not row.get("serials")
+        ):
+            return serial
+    raise FabricError(f"Expected one running Android emulator with a live serial for {selector!r}")
+
+
 def bind_agent_device_session(
     paths: SimboxPaths,
     *,
@@ -4120,7 +4167,9 @@ def bind_agent_device_session(
 
     driver = validate_executor_binding(selected, executor_map.get(selected.node_id))
     resolved_udid = clean_udid
-    if resolved_udid is None:
+    if selected.backend is BackendKind.ANDROID:
+        resolved_udid = _live_android_serial(driver, clean_udid or clean_dev)
+    elif resolved_udid is None:
         with contextlib.suppress(SimboxError, OSError, ValueError):
             for dev in driver.list_devices():
                 if not isinstance(dev, Mapping):
@@ -4328,10 +4377,13 @@ def _unquote_yaml_scalar(raw: str) -> Any:
     text = raw.strip()
     if not text:
         return ""
-    if (text.startswith('"') and text.endswith('"') and len(text) >= 2) or (
-        text.startswith("'") and text.endswith("'") and len(text) >= 2
-    ):
-        return text[1:-1]
+    if text.startswith('"') and text.endswith('"') and len(text) >= 2:
+        try:
+            return json.loads(text)
+        except ValueError as exc:
+            raise FabricError("Invalid escape in double-quoted Maestro YAML string") from exc
+    if text.startswith("'") and text.endswith("'") and len(text) >= 2:
+        return text[1:-1].replace("''", "'")
     lower = text.lower()
     if lower == "true":
         return True
@@ -4349,7 +4401,14 @@ def _unquote_yaml_scalar(raw: str) -> Any:
 def _strip_yaml_comment(line: str) -> str:
     in_single = False
     in_double = False
+    escaped = False
     for idx, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if in_double and ch == "\\":
+            escaped = True
+            continue
         if ch == "'" and not in_double:
             in_single = not in_single
         elif ch == '"' and not in_single:
@@ -4368,7 +4427,16 @@ def _split_top_level_yaml_csv(inner: str) -> list[str]:
     in_double = False
     depth_brace = 0
     depth_bracket = 0
+    escaped = False
     for ch in inner:
+        if escaped:
+            escaped = False
+            buf.append(ch)
+            continue
+        if in_double and ch == "\\":
+            escaped = True
+            buf.append(ch)
+            continue
         if ch == "'" and not in_double:
             in_single = not in_single
             buf.append(ch)
@@ -4820,7 +4888,7 @@ def _parse_maestro_flow_raw(
                 section = "env"
             elif key == "tags":
                 if val.startswith("[") and val.endswith("]"):
-                    inner = [t.strip() for t in val[1:-1].split(",") if t.strip()]
+                    inner = _split_top_level_yaml_csv(val[1:-1])
                     tags.extend(str(_unquote_yaml_scalar(t)) for t in inner)
                 else:
                     section = "tags"
@@ -5267,6 +5335,8 @@ def _resolve_external_maestro_device_id(
     device_name: str,
 ) -> str:
     """Resolve a Maestro-visible simulator/device UDID from the selected local driver."""
+    if selected.backend is BackendKind.ANDROID:
+        return _live_android_serial(driver, device_name)
     hint = "Use --native to run on Linux x86sim or ensure the simulator exists on mac-native."
     if selected.backend in _EXTERNAL_MAESTRO_UNSUPPORTED_BACKENDS:
         raise FabricError(
@@ -5657,6 +5727,21 @@ def run_maestro_flow(
             "`--bundle-id` override is not supported when delegating to external `maestro`",
             hint="Pass --native or update appId in the flow YAML.",
         )
+
+    if maestro_bin is None:
+        # The portable launch API cannot reset app state or implement Maestro's
+        # typed key/value arguments. Refuse before executing any preceding step.
+        for step in flow.steps:
+            if step.command != "launchApp" or step.args is None:
+                continue
+            if not isinstance(step.args, Mapping) or any(
+                key != "appId" and not (key == "clearState" and value is False)
+                for key, value in step.args.items()
+            ):
+                raise FabricError(
+                    "Native Maestro launchApp does not support clearState, arguments or "
+                    "other launch options. Use external Maestro for these options."
+                )
 
     if dry_run:
         return MaestroRunResult(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -21,6 +22,7 @@ from simbox.core.fs import (
     MAX_PNG_FILE_BYTES,
     atomic_write_bytes,
     read_bounded_regular_bytes,
+    remove_path_force,
 )
 from simbox.core.validate import (
     has_control_chars,
@@ -1407,7 +1409,7 @@ def audit_accessibility_tree(
                     )
 
     for (role_key, label_key), ids in sorted(seen_interactive_labels.items()):
-        if len(ids) > 1 and any(item is None for item in ids):
+        if len(ids) > 1 and (any(item is None for item in ids) or len(set(ids)) < len(ids)):
             violations.append(
                 A11yViolation(
                     kind="duplicate_label",
@@ -1644,6 +1646,27 @@ def _elapsed_ms(start_monotonic: float) -> float:
     return max(0.0, (time.monotonic() - start_monotonic) * 1000.0)
 
 
+def _extract_android_boot_serial(
+    boot_res: DriverActionResult | None,
+    boot_exc: BaseException | None = None,
+) -> str | None:
+    candidates: list[Mapping[str, Any]] = []
+    if boot_res is not None:
+        candidates.append(boot_res.data)
+        nested = boot_res.data.get("boot_transition")
+        if isinstance(nested, Mapping):
+            candidates.append(nested)
+    if boot_exc is not None:
+        exc_trans = getattr(boot_exc, "boot_transition", None)
+        if isinstance(exc_trans, Mapping):
+            candidates.append(exc_trans)
+    for rec in candidates:
+        raw = rec.get("serial")
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    return None
+
+
 def _setup_device_group(
     *,
     plan: SweepPlan,
@@ -1653,7 +1676,7 @@ def _setup_device_group(
     resolved_artifact_id: str | None,
     store: ArtifactStore,
     tmp_root: Path,
-    booted_by_sweep: dict[tuple[str, str], tuple[SimboxDriver, str, bool]],
+    booted_by_sweep: dict[tuple[str, str], tuple[SimboxDriver, str, bool, str | None]],
     workload_targets: dict[tuple[str, str], str] | None = None,
 ) -> str | None:
     """Ensure, boot, and optionally install the app once for a ``(node_id, device)`` group."""
@@ -1705,7 +1728,13 @@ def _setup_device_group(
         )
         if started:
             stop_target = verified_uuid or dev_name
-            booted_by_sweep[(node_id, dev_name)] = (driver, stop_target, verified_uuid is not None)
+            boot_serial = _extract_android_boot_serial(None, boot_exc)
+            booted_by_sweep[(node_id, dev_name)] = (
+                driver,
+                stop_target,
+                verified_uuid is not None,
+                boot_serial,
+            )
         if isinstance(boot_exc, (SimboxError, OSError, ValueError)):
             return _err_text(boot_exc)
         raise
@@ -1727,7 +1756,13 @@ def _setup_device_group(
         )
     if started:
         stop_target = verified_uuid or dev_name
-        booted_by_sweep[(node_id, dev_name)] = (driver, stop_target, verified_uuid is not None)
+        boot_serial = _extract_android_boot_serial(boot_res)
+        booted_by_sweep[(node_id, dev_name)] = (
+            driver,
+            stop_target,
+            verified_uuid is not None,
+            boot_serial,
+        )
     if evidence.unready:
         return "The simulator did not reach home."
     if not boot_res.ok:
@@ -1758,9 +1793,13 @@ def _setup_device_group(
             inst_dir = tmp_root / slug
             inst_dir.mkdir(parents=True, exist_ok=True)
             materialized = materialize_artifact_for_install(store, resolved_artifact_id, inst_dir)
-            inst_res = driver.install_app(
-                workload_target, materialized, timeout=plan.timeout_seconds
-            )
+            try:
+                inst_res = driver.install_app(
+                    workload_target, materialized, timeout=plan.timeout_seconds
+                )
+            finally:
+                with contextlib.suppress(OSError):
+                    remove_path_force(materialized)
         if not inst_res.ok:
             return inst_res.detail or f"install_app failed for {dev_name!r} on {node_id}"
     except (SimboxError, OSError, ValueError) as exc:
@@ -2179,7 +2218,9 @@ def _execute_sweep_cell(
         )
 
     shot_sha = hashlib.sha256(png_bytes).hexdigest()
-    screenshots_by_cell_id[cell.cell_id] = png_bytes
+    retain_images = plan.trace_out is not None or plan.include_report_images
+    if retain_images:
+        screenshots_by_cell_id[cell.cell_id] = png_bytes
 
     # 4. Compare against visual baseline or stage candidate PNG (publish deferred until step 7)
     cell_ok = True
@@ -2223,9 +2264,11 @@ def _execute_sweep_cell(
                 cell_status = "failed"
                 reasons.append(_err_text(exc))
             else:
-                baseline_shots_by_cell_id[cell.cell_id] = base_bytes
+                if retain_images:
+                    baseline_shots_by_cell_id[cell.cell_id] = base_bytes
                 if visual_diff.diff_png is not None:
-                    diff_pngs_by_cell_id[cell.cell_id] = visual_diff.diff_png
+                    if retain_images:
+                        diff_pngs_by_cell_id[cell.cell_id] = visual_diff.diff_png
                     if plan.diff_out_dir is not None and not visual_diff.passed:
                         plan.diff_out_dir.mkdir(parents=True, exist_ok=True)
                         diff_file = plan.diff_out_dir / f"{cell.cell_id}.diff.png"
@@ -2358,12 +2401,18 @@ def _execute_sweep_cell(
 
 def _cleanup_booted_devices(
     booted_by_sweep: Mapping[
-        tuple[str, str], tuple[SimboxDriver, str, bool] | tuple[SimboxDriver, str]
+        tuple[str, str],
+        tuple[SimboxDriver, str, bool, str | None]
+        | tuple[SimboxDriver, str, bool]
+        | tuple[SimboxDriver, str],
     ],
 ) -> tuple[str, ...]:
     warnings: list[str] = []
     for (node_id, dev_name), entry in booted_by_sweep.items():
-        if len(entry) == 3:
+        android_serial: str | None = None
+        if len(entry) == 4:
+            driver, target_name, stop_by_uuid, android_serial = entry
+        elif len(entry) == 3:
             driver, target_name, stop_by_uuid = entry
         else:
             driver, target_name = entry
@@ -2378,9 +2427,23 @@ def _cleanup_booted_devices(
             )
             continue
         try:
-            stop_res = call_driver_stop_device(
-                driver, target_name, by_uuid=stop_by_uuid, allow_ambiguous_cli=False
-            )
+            if driver_backend is BackendKind.ANDROID:
+                stop_params: Mapping[str, Any]
+                try:
+                    stop_params = inspect.signature(driver.stop_device).parameters
+                except (TypeError, ValueError):
+                    stop_params = {}
+                if "expected_serials" in stop_params:
+                    expected = (android_serial,) if android_serial is not None else ()
+                    stop_res = driver.stop_device(target_name, expected_serials=expected)  # type: ignore[call-arg]
+                else:
+                    stop_res = call_driver_stop_device(
+                        driver, target_name, by_uuid=stop_by_uuid, allow_ambiguous_cli=False
+                    )
+            else:
+                stop_res = call_driver_stop_device(
+                    driver, target_name, by_uuid=stop_by_uuid, allow_ambiguous_cli=False
+                )
             if not stop_res.ok:
                 warnings.append(
                     sanitize_warning(f"Failed to stop {dev_name!r} on {node_id}: {stop_res.detail}")
@@ -2757,7 +2820,7 @@ def run_visual_sweep(
     baseline_shots_by_cell_id: dict[str, bytes] = {}
     diff_pngs_by_cell_id: dict[str, bytes] = {}
     logs_by_cell_id: dict[str, str] = {}
-    booted_by_sweep: dict[tuple[str, str], tuple[SimboxDriver, str, bool]] = {}
+    booted_by_sweep: dict[tuple[str, str], tuple[SimboxDriver, str, bool, str | None]] = {}
     workload_targets: dict[tuple[str, str], str] = {}
     cleanup_warnings: tuple[str, ...] = ()
 
