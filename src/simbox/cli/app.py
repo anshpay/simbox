@@ -6,7 +6,8 @@ import argparse
 import os
 import sys
 from collections.abc import Iterable, Sequence
-from typing import Any, TypeVar, overload
+from contextvars import ContextVar
+from typing import Any, NoReturn, TypeVar, overload
 
 from simbox import get_version
 from simbox.cli.common import add_verbosity_flags, make_json_parent, print_json
@@ -99,12 +100,26 @@ class _LazyVersionAction(argparse.Action):
 
 
 _N = TypeVar("_N")
+_JSON_USAGE_ERRORS: ContextVar[bool] = ContextVar("_JSON_USAGE_ERRORS", default=False)
+
+
+class _CliUsageError(Exception):
+    """Internal signal translating argparse usage errors to structured JSON."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.message = message
 
 
 class _SimboxArgumentParser(argparse.ArgumentParser):
     """ArgumentParser preserving ``--`` forwarded tails consistently across CPython 3.12.0+."""
 
     double_dash_tail_dest: str | None = None
+
+    def error(self, message: str) -> NoReturn:
+        if _JSON_USAGE_ERRORS.get():
+            raise _CliUsageError(message)
+        super().error(message)
 
     @overload
     def parse_known_args(
@@ -161,7 +176,7 @@ def build_parser() -> argparse.ArgumentParser:
         description=_CLI_DESCRIPTION,
         epilog=_CLI_EPILOG,
     )
-    parser.add_argument("--version", action=_LazyVersionAction)
+    parser.add_argument("-V", "--version", action=_LazyVersionAction)
     add_verbosity_flags(parser)
 
     json_parent = make_json_parent()
@@ -197,6 +212,15 @@ def _use_structured_exit_codes() -> bool:
         "true",
         "yes",
     }
+
+
+def _argv_requests_json(argv: Sequence[str]) -> bool:
+    for tok in argv:
+        if tok == "--":
+            break
+        if tok == "--json":
+            return True
+    return False
 
 
 def _handle_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
@@ -293,18 +317,46 @@ def _silence_broken_stdout() -> None:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
-    want_json = bool(getattr(args, "json", False))
-    structured_rc = _use_structured_exit_codes()
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv in (["--version"], ["-V"]):
+        try:
+            sys.stdout.write(f"simbox {get_version()}\n")
+            sys.stdout.flush()
+        except BrokenPipeError:
+            _silence_broken_stdout()
+            return int(ExitCode.BROKEN_PIPE)
+        raise SystemExit(0)
+    if raw_argv == ["version"]:
+        try:
+            sys.stdout.write(f"simbox {get_version()}\n")
+            sys.stdout.flush()
+            return int(ExitCode.OK)
+        except BrokenPipeError:
+            _silence_broken_stdout()
+            return int(ExitCode.BROKEN_PIPE)
 
-    configure_logging(
-        verbose=int(getattr(args, "verbose", 0)),
-        debug=bool(getattr(args, "debug", False)),
-        quiet=bool(getattr(args, "quiet", False)),
-    )
-
+    pre_json = _argv_requests_json(raw_argv)
     try:
+        parser = build_parser()
+        token = _JSON_USAGE_ERRORS.set(pre_json)
+        try:
+            args = parser.parse_args(raw_argv)
+        except _CliUsageError as exc:
+            print_json({"ok": False, "error": exc.message, "type": "UsageError"})
+            sys.stdout.flush()
+            return int(ExitCode.USAGE_ERROR)
+        finally:
+            _JSON_USAGE_ERRORS.reset(token)
+
+        want_json = bool(getattr(args, "json", False))
+        structured_rc = _use_structured_exit_codes()
+
+        configure_logging(
+            verbose=int(getattr(args, "verbose", 0)),
+            debug=bool(getattr(args, "debug", False)),
+            quiet=bool(getattr(args, "quiet", False)),
+        )
+
         try:
             if (
                 getattr(args, "apple_notice", False)

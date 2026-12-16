@@ -3,34 +3,34 @@
 from __future__ import annotations
 
 import argparse
-import os
-import re
 import shlex
-import sys
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, cast
 
 from simbox.cli.common import (
     optional_cli_path,
     parse_kv_pairs,
-    print_json,
     print_output,
     require_cli_path,
     resolve_attr,
     strip_leading_double_dash,
+)
+from simbox.cli.fabric_common import (
+    AUTH_ENV_VAR,
+    CONSOLE_ENV_VAR,
+    build_optional_remote_client,
+    emit_fabric_json,
+    load_optional_spec,
+    make_child_json_parent,
 )
 from simbox.errors import FabricError, SimboxError
 from simbox.paths import SimboxPaths
 
 if TYPE_CHECKING:
     from simbox.config import SimboxConfig
-    from simbox.fabric.drivers.remote_mesh import RemoteMeshClient
     from simbox.fabric.models import SimboxProjectSpec
     from simbox.fabric.runner import FabricStepRequest
 
-_AUTH_ENV_VAR = "SIMBOX_AUTH_TOKEN"
-_CONSOLE_ENV_VAR = "SIMBOX_CONSOLE_URL"
-_ENV_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}\Z", re.ASCII)
 _BUILD_BACKENDS = ("linux-x86sim", "mac-native")
 _TEST_BACKENDS = ("linux-x86sim", "mac-native")
 _VERIFY_BACKENDS = ("linux-x86sim", "mac-native", "android")
@@ -47,73 +47,7 @@ _TEST_STEP_CHOICES: tuple[str, ...] = ("test", "xctest")
 
 
 def _emit_json(payload: Any) -> None:
-    try:
-        print_json(payload)
-    except (ValueError, TypeError) as exc:
-        raise FabricError(f"Failed to serialize workflow output as JSON: {exc}") from exc
-
-
-def _validate_env_name(raw: str | None, flag: str, *, allow_dash: bool = False) -> str:
-    if raw is None or not raw.strip():
-        raise FabricError(f"Invalid {flag}: cannot be empty")
-    value = raw.strip()
-    if allow_dash and value == "-":
-        return value
-    if not _ENV_VAR_RE.match(value):
-        raise FabricError(
-            f"Invalid {flag} environment variable name",
-            hint=f"Pass a valid POSIX env var name to {flag} (e.g. SIMBOX_AUTH_TOKEN).",
-        )
-    return value
-
-
-def _build_optional_remote_client(args: argparse.Namespace) -> RemoteMeshClient | None:
-    raw_console = getattr(args, "console", None)
-    console_url = (
-        raw_console.strip()
-        if isinstance(raw_console, str) and raw_console.strip()
-        else os.environ.get(_CONSOLE_ENV_VAR, "").strip()
-    )
-    if not console_url:
-        return None
-    env_name = _validate_env_name(
-        getattr(args, "token_env", _AUTH_ENV_VAR), "--token-env", allow_dash=True
-    )
-    if env_name == "-":
-        if sys.stdin is None:
-            raise FabricError("Cannot read bearer token from stdin: stdin is unavailable")
-        token = sys.stdin.readline(512).strip()
-        if not token:
-            raise FabricError("Console bearer token from stdin cannot be empty")
-    else:
-        token = os.environ.get(env_name, "").strip()
-        if not token:
-            raise FabricError(
-                f"Console bearer token is not set in environment variable {env_name!r}",
-                hint=f"Export {env_name}=<token> or pass --token-env - to read from stdin.",
-            )
-    client: RemoteMeshClient = resolve_attr("RemoteMeshClient")(console_url, token)
-    return client
-
-
-def _load_optional_spec(raw_spec: str | None) -> tuple[SimboxProjectSpec | None, str | None]:
-    if raw_spec is not None:
-        spec_path = require_cli_path(raw_spec, "--spec", err_cls=FabricError)
-        spec = resolve_attr("load_project_spec")(spec_path)
-        try:
-            spec_text = spec_path.read_text(encoding="utf-8")
-        except OSError:
-            spec_text = None
-        return spec, spec_text
-    discovered = resolve_attr("discover_project_spec")()
-    if discovered is None:
-        return None, None
-    spec = resolve_attr("load_project_spec")(discovered)
-    try:
-        spec_text = discovered.read_text(encoding="utf-8")
-    except OSError:
-        spec_text = None
-    return spec, spec_text
+    emit_fabric_json(payload, domain="workflow")
 
 
 def _add_remote_mesh_flags(parser: argparse.ArgumentParser) -> None:
@@ -122,13 +56,13 @@ def _add_remote_mesh_flags(parser: argparse.ArgumentParser) -> None:
         "--console-url",
         default=None,
         metavar="URL",
-        help=f"Optional remote mesh console URL (or set ${_CONSOLE_ENV_VAR}).",
+        help=f"Optional remote mesh console URL (or set ${CONSOLE_ENV_VAR}).",
     )
     parser.add_argument(
         "--token-env",
-        default=_AUTH_ENV_VAR,
+        default=AUTH_ENV_VAR,
         metavar="VAR",
-        help=f"Env var holding console bearer token (default: {_AUTH_ENV_VAR}; '-' for stdin).",
+        help=f"Env var holding console bearer token (default: {AUTH_ENV_VAR}; '-' for stdin).",
     )
 
 
@@ -270,6 +204,7 @@ def register_workflow_parsers(
     json_parent: argparse.ArgumentParser,
 ) -> None:
     """Register named workflows and direct step commands."""
+    child_json = make_child_json_parent()
     workflow = subparsers.add_parser(
         "workflow",
         parents=[json_parent],
@@ -279,14 +214,14 @@ def register_workflow_parsers(
     actions = workflow.add_subparsers(dest="workflow_action", required=True)
     listing = actions.add_parser(
         "list",
-        parents=[json_parent],
+        parents=[child_json],
         allow_abbrev=False,
         help="Show declared workflows and effective commands.",
     )
     listing.add_argument("--spec", metavar="FILE", help="Path to simbox.toml spec.")
     run = actions.add_parser(
         "run",
-        parents=[json_parent],
+        parents=[child_json],
         allow_abbrev=False,
         help="Run a named workflow, optionally overriding argv after '--'.",
     )
@@ -327,7 +262,7 @@ def register_workflow_parsers(
     test_p.add_argument(
         "--max-concurrency",
         type=int,
-        default=4,
+        default=None,
         metavar="N",
         help="Maximum concurrent shards (1..64, default 4).",
     )
@@ -550,7 +485,7 @@ def _require_project_spec(spec: SimboxProjectSpec | None) -> SimboxProjectSpec:
 def _handle_workflow_list(args: argparse.Namespace) -> int:
     from simbox.fabric.workflows import list_workflows
 
-    spec, _ = _load_optional_spec(args.spec)
+    spec, _ = load_optional_spec(args.spec)
     steps = list_workflows(_require_project_spec(spec))
     if args.json:
         rows = [
@@ -578,6 +513,11 @@ def _validate_sharding(args: argparse.Namespace) -> None:
     if args.shards is None:
         if args.shard_target:
             raise FabricError("--shard-target requires --shards", hint="Pass --shards N (1..64).")
+        if args.max_concurrency is not None:
+            raise FabricError(
+                "--max-concurrency requires --shards",
+                hint="Pass --shards N (1..64) alongside --max-concurrency.",
+            )
         return
     if not args.shard_target:
         raise FabricError(
@@ -597,7 +537,8 @@ def _validate_sharding(args: argparse.Namespace) -> None:
 
     from simbox.fabric.mesh_protocol import MAX_TEST_SHARDS
 
-    for flag, count in (("--shards", args.shards), ("--max-concurrency", args.max_concurrency)):
+    effective_concurrency = 4 if args.max_concurrency is None else args.max_concurrency
+    for flag, count in (("--shards", args.shards), ("--max-concurrency", effective_concurrency)):
         if not 1 <= count <= MAX_TEST_SHARDS:
             raise FabricError(f"{flag} must be between 1 and {MAX_TEST_SHARDS}")
 
@@ -613,7 +554,7 @@ def _handle_sharded_test(
     from simbox.fabric.runner import discover_fabric_executors
     from simbox.fabric.sharding import run_sharded_test_step
 
-    client = _build_optional_remote_client(args)
+    client = build_optional_remote_client(args)
     executors = nodes = None
     if request.dry_run:
         # The planner requires a snapshot and applies the spec to it itself.
@@ -623,7 +564,7 @@ def _handle_sharded_test(
         request,
         targets=args.shard_target,
         shard_count=args.shards,
-        max_concurrency=args.max_concurrency,
+        max_concurrency=4 if args.max_concurrency is None else args.max_concurrency,
         dry_run=request.dry_run,
         spec=spec,
         remote_client=client,
@@ -677,7 +618,7 @@ def _handle_build_or_test(paths: SimboxPaths, args: argparse.Namespace) -> int:
             hint="Pass an allowlisted build/test command after '--'.",
         )
     env_map = parse_kv_pairs(list(args.env or ()))
-    spec, _ = _load_optional_spec(args.spec)
+    spec, _ = load_optional_spec(args.spec)
     backend_enum = resolve_attr("BackendKind")
     preferred_backends = tuple(backend_enum(b) for b in (args.backend or ()))
     ws_root = optional_cli_path(args.workspace, "--workspace", err_cls=FabricError)
@@ -713,7 +654,7 @@ def _handle_build_or_test(paths: SimboxPaths, args: argparse.Namespace) -> int:
             timeout_override=args.exec_timeout,
             extra_env=env_map,
             mesh_timeout=args.timeout,
-            remote_client=_build_optional_remote_client(args),
+            remote_client=build_optional_remote_client(args),
             **options,
         )
     else:
@@ -733,7 +674,7 @@ def _handle_build_or_test(paths: SimboxPaths, args: argparse.Namespace) -> int:
             paths,
             req,
             spec=spec,
-            remote_client=_build_optional_remote_client(args),
+            remote_client=build_optional_remote_client(args),
         )
     payload = receipt.to_dict()
     if args.json:
@@ -744,8 +685,8 @@ def _handle_build_or_test(paths: SimboxPaths, args: argparse.Namespace) -> int:
 
 
 def _handle_verify(paths: SimboxPaths, args: argparse.Namespace) -> int:
-    spec, spec_text = _load_optional_spec(args.spec)
-    remote_client = _build_optional_remote_client(args)
+    spec, spec_text = load_optional_spec(args.spec, include_text=True)
+    remote_client = build_optional_remote_client(args)
     backend_enum = resolve_attr("BackendKind")
     target_backends = tuple(backend_enum(b) for b in (args.backend or ()))
 
@@ -788,8 +729,8 @@ def _handle_replay(paths: SimboxPaths, args: argparse.Namespace) -> int:
     bundle_path = require_cli_path(args.bundle, "bundle", err_cls=FabricError)
     extract_dir = optional_cli_path(args.extract, "--extract", err_cls=FabricError)
     trace_out = optional_cli_path(args.trace_out, "--trace-out", err_cls=FabricError)
-    remote_client = _build_optional_remote_client(args) if args.re_run else None
-    spec, _ = _load_optional_spec(args.spec) if args.re_run else (None, None)
+    remote_client = build_optional_remote_client(args) if args.re_run else None
+    spec, _ = load_optional_spec(args.spec) if args.re_run else (None, None)
     result = resolve_attr("replay_simtrace")(
         paths,
         bundle_path,
@@ -818,16 +759,11 @@ def _check_platform(args: argparse.Namespace) -> None:
             if set(args.backend) != {"android"}:
                 raise FabricError("Cannot combine Android and Apple backends for verification")
             platforms = ("android",)
-    if args.command != "verify" and ("mac-native" in args.backend or getattr(args, "node", None)):
+    if args.command != "verify":
         platforms += ("macos",)
     if args.platform not in platforms:
         backends = ", ".join(args.backend or _VERIFY_BACKENDS)
         hint = f"Choose a supported --platform from {', '.join(platforms)}."
-        if args.command != "verify" and args.platform == "macos":
-            hint = (
-                "Use --backend mac-native, pin a Mac with --node, "
-                "or omit --backend to allow automatic routing."
-            )
         raise FabricError(
             f"Cannot {args.command} with --platform {args.platform!r} on {backends}",
             hint=hint,

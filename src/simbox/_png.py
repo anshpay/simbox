@@ -8,8 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from simbox.core.fs import MAX_PNG_FILE_BYTES
-
+MAX_PNG_FILE_BYTES = 100 * 1024 * 1024  # 100 MiB
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 MIN_PNG_BYTES = 67
 MAX_PNG_PIXELS = 64_000_000  # 64 MP cap

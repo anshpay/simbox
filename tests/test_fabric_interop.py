@@ -575,6 +575,11 @@ def test_cli_interop_commands_and_pep562_lazy_import(
     assert rel_out["released"] is True
 
     # Verify PEP 562 lazy CLI loading: importing simbox.cli does NOT import heavy Slice 3 modules
+    sub_env = dict(os.environ)
+    src_dir = str(Path(__file__).resolve().parents[1] / "src")
+    sub_env["PYTHONPATH"] = (
+        f"{src_dir}{os.pathsep}{sub_env['PYTHONPATH']}" if sub_env.get("PYTHONPATH") else src_dir
+    )
     proc = subprocess.run(
         [
             sys.executable,
@@ -589,6 +594,7 @@ def test_cli_interop_commands_and_pep562_lazy_import(
         ],
         capture_output=True,
         text=True,
+        env=sub_env,
         check=False,
     )
     assert proc.returncode == 0, proc.stderr

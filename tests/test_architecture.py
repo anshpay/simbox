@@ -15,6 +15,38 @@ SRC_ROOT = REPO_ROOT / "src" / "simbox"
 # Documented shared internal modules (ARCHITECTURE.md Layer 0) whose public APIs may be imported.
 _ALLOWED_INTERNAL_MODULES: frozenset[str] = frozenset({"simbox._png"})
 
+# Layer order matching ARCHITECTURE.md: imports must never flow upward (target_layer > src_layer).
+_PACKAGE_LAYERS: dict[str, int] = {
+    "simbox": 0,
+    "simbox.errors": 0,
+    "simbox.compat": 0,
+    "simbox.logging_setup": 0,
+    "simbox._png": 0,
+    "simbox.guest": 0,
+    "simbox.core": 1,
+    "simbox.paths": 2,
+    "simbox.config": 2,
+    "simbox.profiles": 2,
+    "simbox.qmp": 3,
+    "simbox.ssh": 3,
+    "simbox.drivers": 3,
+    "simbox.engine": 3,
+    "simbox.native": 4,
+    "simbox.x86sim": 4,
+    "simbox.iphone": 4,
+    "simbox.optimize": 4,
+    "simbox.vm": 4,
+    "simbox.turbo": 4,
+    "simbox.fabric": 5,
+    "simbox.doctor": 6,
+    "simbox.deploy": 6,
+    "simbox.smoke": 6,
+    "simbox.benchmark": 6,
+    "simbox.macos27": 6,
+    "simbox.cli": 7,
+    "simbox.__main__": 8,
+}
+
 
 @functools.lru_cache(maxsize=1)
 def _load_src_asts() -> tuple[tuple[Path, str, bool, ast.AST], ...]:
@@ -235,6 +267,20 @@ class TestArchitectureGuardrails:
         mod_graph, pkg_graph = _build_import_graphs(entries)
         assert _find_cycles(mod_graph) == [], f"Module import cycles: {_find_cycles(mod_graph)}"
         assert _find_cycles(pkg_graph) == [], f"Package DAG cycles: {_find_cycles(pkg_graph)}"
+
+    def test_layered_dag_has_no_upward_imports(self) -> None:
+        entries = [(mod, is_pkg_init, tree) for _, mod, is_pkg_init, tree in _load_src_asts()]
+        _, pkg_graph = _build_import_graphs(entries)
+        unmapped = sorted(set(pkg_graph) - set(_PACKAGE_LAYERS))
+        assert unmapped == [], f"Unmapped packages missing from _PACKAGE_LAYERS: {unmapped}"
+        upward: list[str] = []
+        for src_pkg, targets in sorted(pkg_graph.items()):
+            src_layer = _PACKAGE_LAYERS[src_pkg]
+            for target_pkg in sorted(targets):
+                target_layer = _PACKAGE_LAYERS[target_pkg]
+                if target_layer > src_layer:
+                    upward.append(f"{src_pkg} (L{src_layer}) -> {target_pkg} (L{target_layer})")
+        assert upward == [], f"Upward layer imports violate ARCHITECTURE.md DAG: {upward}"
 
     def test_resolve_import_from_handles_relative_and_package_init(self) -> None:
         def _parse_from(src: str) -> ast.ImportFrom:

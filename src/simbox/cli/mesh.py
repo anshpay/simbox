@@ -41,7 +41,9 @@ _ENV_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}\Z", re.ASCII)
 def _emit_json(payload: Any) -> None:
     try:
         print_json(payload)
-    except (ValueError, TypeError) as exc:
+    except FabricError:
+        raise
+    except (SimboxError, ValueError, TypeError) as exc:
         raise FabricError(f"Failed to serialize mesh command output as JSON: {exc}") from exc
 
 

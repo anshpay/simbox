@@ -204,7 +204,11 @@ def add_verbosity_flags(parser: argparse.ArgumentParser) -> None:
 
 
 def print_json(payload: Any) -> None:
-    print(json.dumps(payload, indent=2, sort_keys=True, allow_nan=False))
+    try:
+        rendered = json.dumps(payload, indent=2, sort_keys=True, allow_nan=False)
+    except (ValueError, TypeError) as exc:
+        raise SimboxError(f"Failed to serialize output as JSON: {exc}") from exc
+    print(rendered)
 
 
 def print_output(text: str) -> None:
@@ -263,7 +267,10 @@ def parse_kv_pairs(pairs: list[str]) -> dict[str, str]:
         if "=" not in item:
             raise SimboxError(f"Expected KEY=VALUE, got {item!r}")
         k, v = item.split("=", 1)
-        out[k.strip()] = v.strip()
+        key = k.strip()
+        if not key:
+            raise SimboxError(f"Expected non-empty KEY in KEY=VALUE, got {item!r}")
+        out[key] = v.strip()
     return out
 
 

@@ -36,7 +36,9 @@ def _emit_json(payload: Any) -> None:
     """Emit JSON output, translating ValueError/TypeError into structured FabricError."""
     try:
         print_json(payload)
-    except (ValueError, TypeError) as exc:
+    except FabricError:
+        raise
+    except (SimboxError, ValueError, TypeError) as exc:
         raise FabricError(
             f"Failed to serialize fabric command output as JSON: {exc}",
             hint=(

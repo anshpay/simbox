@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import os
 import re
 import sys
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from simbox.cli.common import print_json, require_cli_path, resolve_attr
-from simbox.errors import FabricError
+from simbox.errors import FabricError, SimboxError
 
 if TYPE_CHECKING:
     from simbox.fabric.drivers.remote_mesh import RemoteMeshClient
@@ -54,11 +56,15 @@ def validate_env_name(raw: str | None, flag: str, *, allow_dash: bool = False) -
 def build_optional_remote_client(args: argparse.Namespace) -> RemoteMeshClient | None:
     """Lazily construct a ``RemoteMeshClient`` when ``--console`` or env var is set."""
     raw_console = getattr(args, "console", None)
-    console_url = (
-        raw_console.strip()
-        if isinstance(raw_console, str) and raw_console.strip()
-        else os.environ.get(CONSOLE_ENV_VAR, "").strip()
-    )
+    if raw_console is not None:
+        if not isinstance(raw_console, str) or not raw_console.strip():
+            raise FabricError(
+                "Invalid --console value: cannot be empty",
+                hint="Pass a valid console URL or omit --console.",
+            )
+        console_url = raw_console.strip()
+    else:
+        console_url = os.environ.get(CONSOLE_ENV_VAR, "").strip()
     if not console_url:
         return None
     env_name = validate_env_name(
@@ -67,7 +73,10 @@ def build_optional_remote_client(args: argparse.Namespace) -> RemoteMeshClient |
     if env_name == "-":
         if sys.stdin is None:
             raise FabricError("Cannot read bearer token from stdin: stdin is unavailable")
-        token = sys.stdin.readline(512).strip()
+        try:
+            token = sys.stdin.readline(512).strip()
+        except (OSError, ValueError) as exc:
+            raise FabricError(f"Failed to read bearer token from stdin: {exc}") from exc
         if not token:
             raise FabricError("Console bearer token from stdin cannot be empty")
     else:
@@ -79,6 +88,69 @@ def build_optional_remote_client(args: argparse.Namespace) -> RemoteMeshClient |
             )
     client: RemoteMeshClient = resolve_attr("RemoteMeshClient")(console_url, token)
     return client
+
+
+def _read_bounded_spec_text(spec_path: Path) -> tuple[Path, str]:
+    from simbox.core.fs import read_bounded_regular_bytes
+    from simbox.core.validate import has_control_chars, has_surrogates
+    from simbox.fabric.spec import DEFAULT_SPEC_FILENAME, MAX_SPEC_BYTES
+
+    raw = str(spec_path)
+    if not raw or not raw.strip() or has_control_chars(raw) or has_surrogates(raw):
+        raise FabricError(f"Invalid --spec path: {raw!r}")
+    try:
+        resolved = spec_path.expanduser().resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise FabricError(
+            f"Failed to resolve spec path {spec_path}: {exc}",
+            hint=f"Check that {spec_path} is a valid accessible path.",
+        ) from exc
+
+    try:
+        raw_bytes = read_bounded_regular_bytes(
+            resolved,
+            MAX_SPEC_BYTES,
+            follow_symlinks=True,
+        )
+        text = raw_bytes.decode("utf-8")
+    except FileNotFoundError as exc:
+        raise FabricError(
+            f"Spec file not found: {resolved}",
+            hint=(
+                f"Create {DEFAULT_SPEC_FILENAME} with 'simbox fabric init' or verify the file path."
+            ),
+        ) from exc
+    except IsADirectoryError as exc:
+        raise FabricError(
+            f"Spec path is a directory, not a regular file: {resolved}",
+            hint=f"Pass a path to a {DEFAULT_SPEC_FILENAME} file.",
+        ) from exc
+    except UnicodeDecodeError as exc:
+        raise FabricError(
+            f"Spec file {resolved} is not valid UTF-8: {exc}",
+            hint=f"Re-save {DEFAULT_SPEC_FILENAME} using UTF-8 encoding.",
+        ) from exc
+    except OSError as exc:
+        if exc.errno == errno.EFBIG:
+            raise FabricError(
+                f"Spec file {resolved} exceeds maximum allowed size of {MAX_SPEC_BYTES} bytes",
+                hint=f"Keep {DEFAULT_SPEC_FILENAME} under 1 MiB.",
+            ) from exc
+        if exc.errno == errno.EINVAL:
+            raise FabricError(
+                f"Spec path is not a regular file: {resolved}",
+                hint=f"Point to a regular {DEFAULT_SPEC_FILENAME} file (not a FIFO or device).",
+            ) from exc
+        raise FabricError(
+            f"Failed to read spec file {resolved}: {exc}",
+            hint=f"Check file permissions and readability for {resolved}.",
+        ) from exc
+    except ValueError as exc:
+        raise FabricError(
+            f"Invalid spec file {resolved}: {exc}",
+            hint=f"Verify {DEFAULT_SPEC_FILENAME} path and contents.",
+        ) from exc
+    return resolved, text
 
 
 def load_optional_spec(
@@ -94,13 +166,25 @@ def load_optional_spec(
     )
     if spec_path is None:
         return None, None
-    spec: SimboxProjectSpec = resolve_attr("load_project_spec")(spec_path)
+    if not include_text:
+        spec: SimboxProjectSpec = resolve_attr("load_project_spec")(spec_path)
+        return spec, None
+
+    cli_pkg = sys.modules.get("simbox.cli")
+    if cli_pkg is None or "load_project_spec" not in cli_pkg.__dict__:
+        from simbox.fabric.spec import parse_project_spec_toml
+
+        resolved, text = _read_bounded_spec_text(spec_path)
+        spec = parse_project_spec_toml(text, source_path=str(resolved))
+        return spec, text
+
+    spec = resolve_attr("load_project_spec")(spec_path)
     spec_text: str | None = None
-    if include_text:
-        try:
-            spec_text = spec_path.read_text(encoding="utf-8")
-        except OSError:
-            spec_text = None
+    source_candidate = Path(spec.source_path) if spec.source_path else spec_path
+    try:
+        _, spec_text = _read_bounded_spec_text(source_candidate)
+    except FabricError:
+        spec_text = None
     return spec, spec_text
 
 
@@ -108,7 +192,9 @@ def emit_fabric_json(payload: Any, *, domain: str = "fabric") -> None:
     """Emit strict JSON output, translating serialization errors into ``FabricError``."""
     try:
         print_json(payload)
-    except (ValueError, TypeError) as exc:
+    except FabricError:
+        raise
+    except (SimboxError, ValueError, TypeError) as exc:
         raise FabricError(f"Failed to serialize {domain} output as JSON: {exc}") from exc
 
 

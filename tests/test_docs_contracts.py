@@ -19,6 +19,7 @@ from simbox.fabric.spec import parse_project_spec_toml, validate_project_spec
 from simbox.fabric.sweep import sweep_plan_from_spec
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+ARCHITECTURE_PATH = REPO_ROOT / "ARCHITECTURE.md"
 README_PATH = REPO_ROOT / "README.md"
 ROADMAP_PATH = REPO_ROOT / "ROADMAP.md"
 PARITY_PATH = REPO_ROOT / "docs" / "PARITY.md"
@@ -268,9 +269,13 @@ class TestDocsContracts:
                     )
 
     def test_parity_doc_enums_match_fabric_models(self) -> None:
+        arch_text = ARCHITECTURE_PATH.read_text(encoding="utf-8")
         parity_text = PARITY_PATH.read_text(encoding="utf-8")
         roadmap_text = ROADMAP_PATH.read_text(encoding="utf-8")
 
+        assert "non-apple-linux" not in arch_text, (
+            "Stale provenance label 'non-apple-linux' must not appear in ARCHITECTURE.md"
+        )
         assert "non-apple-linux" not in parity_text, (
             "Stale provenance label 'non-apple-linux' must not appear in docs/PARITY.md"
         )
@@ -303,6 +308,7 @@ class TestDocsContracts:
             assert f"`{backend.value}`" in parity_text
             assert f"`{backend.value}`" in roadmap_text
         for provenance in HardwareProvenance:
+            assert f"`{provenance.value}`" in arch_text
             assert f"`{provenance.value}`" in parity_text
             assert f"`{provenance.value}`" in roadmap_text
         for step in DEFAULT_APPLE_HARDWARE_STEPS:

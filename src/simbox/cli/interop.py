@@ -10,7 +10,6 @@ from simbox.cli.common import (
     print_output,
     require_cli_path,
     resolve_attr,
-    strip_leading_double_dash,
 )
 from simbox.cli.fabric_common import (
     add_remote_mesh_flags,
@@ -332,7 +331,7 @@ def _handle_agent_device(paths: SimboxPaths, args: argparse.Namespace) -> int:
             print_output(binding.detail)
         return 0
     if sub == "run":
-        extra = tuple(strip_leading_double_dash(args.extra_args))
+        extra = tuple(args.extra_args or ())
         res = resolve_attr("run_agent_device_command")(
             binding,
             args.action,
@@ -417,7 +416,7 @@ def _handle_xtool(paths: SimboxPaths, args: argparse.Namespace) -> int:
     if sub == "run":
         spec, _ = load_optional_spec(getattr(args, "spec", None))
         remote_client = build_optional_remote_client(args)
-        extra = tuple(strip_leading_double_dash(args.extra_args))
+        extra = tuple(args.extra_args or ())
         res = resolve_attr("run_xtool_command")(
             paths,
             args.subcommand,

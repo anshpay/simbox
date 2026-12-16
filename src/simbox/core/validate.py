@@ -65,9 +65,20 @@ def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"Non-standard JSON constant not allowed: {token!r}")
 
 
+def _parse_finite_json_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"Non-finite JSON float not allowed: {token!r}")
+    return value
+
+
 def strict_json_loads(raw_json: str) -> Any:
-    """Parse JSON while rejecting NaN, Infinity, and -Infinity constants."""
-    return json.loads(raw_json, parse_constant=_reject_json_constant)
+    """Parse JSON while rejecting NaN, Infinity, -Infinity, and overflowing non-finite floats."""
+    return json.loads(
+        raw_json,
+        parse_constant=_reject_json_constant,
+        parse_float=_parse_finite_json_float,
+    )
 
 
 def validate_safe_segment(

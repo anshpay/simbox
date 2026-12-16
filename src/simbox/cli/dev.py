@@ -714,7 +714,7 @@ def handle_dev_command(
         return 0
 
     if cmd == "nosdk":
-        nosdk_args = _strip_leading_double_dash(args.nosdk_args)
+        nosdk_args = list(args.nosdk_args or ())
         eff_timeout = resolve_timeout_arg(args.timeout, config=config, default=600.0)
         msg = client.dev_nosdk(args.nosdk_cmd, nosdk_args, timeout=eff_timeout)
         if args.json:

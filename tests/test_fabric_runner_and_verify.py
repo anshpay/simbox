@@ -653,7 +653,14 @@ class TestWorkflowCliAndLazyImports:
             "cmds = sorted(k for k in ('build', 'test', 'verify', 'replay') if k in sub.choices)\n"
             "print(json.dumps({'loaded': loaded, 'cmds': cmds}))\n"
         )
-        out = subprocess.check_output([sys.executable, "-c", code], text=True)
+        sub_env = dict(os.environ)
+        src_dir = str(Path(__file__).resolve().parents[1] / "src")
+        sub_env["PYTHONPATH"] = (
+            f"{src_dir}{os.pathsep}{sub_env['PYTHONPATH']}"
+            if sub_env.get("PYTHONPATH")
+            else src_dir
+        )
+        out = subprocess.check_output([sys.executable, "-c", code], text=True, env=sub_env)
         parsed = json.loads(out)
         assert parsed["loaded"] == []
         assert parsed["cmds"] == ["build", "replay", "test", "verify"]

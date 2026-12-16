@@ -19,6 +19,7 @@ from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any
 
+from simbox._png import MAX_PNG_FILE_BYTES
 from simbox.errors import (
     DiskSpaceError,
     EngineInstallError,
@@ -29,7 +30,6 @@ from simbox.errors import (
 
 logger = logging.getLogger(__name__)
 
-MAX_PNG_FILE_BYTES = 100 * 1024 * 1024  # 100 MiB (shared with simbox._png without eager import)
 MAX_TOML_BYTES = 2 * 1024 * 1024  # 2 MiB cap for reading vm.toml / vms.toml
 VM_LIFECYCLE_LOCK_NAME = ".simbox-vm.lock"
 

@@ -1082,8 +1082,15 @@ def test_workflow_backend_choices(argv: list[str], capsys: pytest.CaptureFixture
             parser.parse_args([*argv, "--backend", "android"])
 
 
-@pytest.mark.parametrize("command", ["build", "test", "verify"])
-@pytest.mark.parametrize("platform", ["macos", "android"])
+@pytest.mark.parametrize(
+    ("command", "platform"),
+    [
+        ("build", "android"),
+        ("test", "android"),
+        ("verify", "macos"),
+        ("verify", "android"),
+    ],
+)
 def test_incompatible_platform_fails_before_dispatch(
     command: str, platform: str, capsys: pytest.CaptureFixture[str]
 ) -> None:

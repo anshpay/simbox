@@ -104,7 +104,7 @@ flowchart TD
 - `simbox/turbo/` — Zero-CPU freeze/thaw (`freeze.py`), Mach-O AOT fingerprinting (`macho.py`), host hardware tuning (`host_tune.py`), and modular `NativeTurboClient` (`pool.py`, `dev.py`, `automation.py`, `runtime.py`, `client.py`).
 
 ### Layer 4.5 — Execution Fabric (`simbox/fabric/`)
-- `models.py` — Typed capability descriptors, provenance classes (`apple-hardware` vs. `non-apple-linux`), declarative target specs, routing plans, and execution receipts.
+- `models.py` — Typed capability descriptors, provenance classes (`apple-hardware`, `linux-emulated`, `linux-kvm`, `physical-device`, `android-host`, `external-provider`), declarative target specs, routing plans, and execution receipts.
 - `spec.py` — Declarative `simbox.toml` parser and schema validator using stdlib `tomllib` with strict type validation and zero silent coercion.
 - `artifacts.py` — SHA-256 content-addressed artifact graph and atomic local store anchored under `SIMBOX_HOME`.
 - `cas_transfer.py` — Streaming tar.gz CAS archive packaging, bounded `tar.next()` verification, symlink/mode-preserving import, and `.app` install materialization.

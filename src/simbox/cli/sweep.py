@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import replace
-from typing import TYPE_CHECKING
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, cast
 
 from simbox.cli.common import (
     optional_cli_path,
     print_output,
     resolve_attr,
-    strip_leading_double_dash,
 )
 from simbox.cli.fabric_common import (
     add_remote_mesh_flags,
@@ -23,6 +23,7 @@ from simbox.paths import SimboxPaths
 
 if TYPE_CHECKING:
     from simbox.config import SimboxConfig
+    from simbox.fabric.models import SimboxProjectSpec
 
 _BACKEND_CHOICES: tuple[str, ...] = ("mac-native", "linux-x86sim", "android")
 
@@ -242,6 +243,43 @@ def register_sweep_parsers(
         nargs="*",
         help="Optional app launch arguments (pass after '--').",
     )
+    cast(Any, p).double_dash_tail_dest = "launch_args"
+
+
+def _validate_html_report_not_input(
+    html_out: Path,
+    *,
+    app_path: Path | None,
+    spec: SimboxProjectSpec | None,
+    raw_spec: str | None,
+) -> None:
+    try:
+        target = html_out.expanduser().resolve()
+    except (OSError, RuntimeError) as exc:
+        raise FabricError(f"Cannot access --html-report {html_out}: {exc}") from exc
+
+    if app_path is not None:
+        try:
+            resolved_app = app_path.expanduser().resolve()
+        except (OSError, RuntimeError) as exc:
+            raise FabricError(f"Cannot resolve --app path {app_path}: {exc}") from exc
+        if target == resolved_app or target.is_relative_to(resolved_app):
+            raise FabricError(
+                f"--html-report cannot target or write inside --app input: {html_out}"
+            )
+
+    spec_candidates: list[Path] = []
+    if spec is not None and spec.source_path:
+        spec_candidates.append(Path(spec.source_path))
+    if raw_spec is not None and raw_spec.strip():
+        spec_candidates.append(Path(raw_spec))
+    for candidate in spec_candidates:
+        try:
+            resolved_spec = candidate.expanduser().resolve()
+        except (OSError, RuntimeError):
+            continue
+        if target == resolved_spec:
+            raise FabricError(f"--html-report cannot overwrite --spec input: {html_out}")
 
 
 def handle_sweep_command(
@@ -256,7 +294,7 @@ def handle_sweep_command(
     remote_client = build_optional_remote_client(args)
     backend_enum = resolve_attr("BackendKind")
     preferred_backends = tuple(backend_enum(b) for b in (args.backend or []))
-    launch_args = tuple(strip_leading_double_dash(args.launch_args))
+    launch_args = tuple(args.launch_args or ())
     app_path = optional_cli_path(args.app, "--app", err_cls=FabricError)
     baselines_dir = optional_cli_path(args.baselines_dir, "--baselines-dir", err_cls=FabricError)
     diff_out_dir = optional_cli_path(args.diff_out, "--diff-out", err_cls=FabricError)
@@ -332,14 +370,20 @@ def handle_sweep_command(
             timeout_seconds=float(args.timeout),
         )
     else:
+        default_platform = "ios" if args.platform is None else args.platform
+        default_preset = (
+            ("default" if default_platform == "android" else "iphone-18-pro")
+            if args.preset is None
+            else args.preset
+        )
         plan = resolve_attr("SweepPlan")(
             name="default" if args.name is None else args.name,
             bundle_id=args.bundle_id,
             app_path=app_path,
             artifact_id=args.artifact_id,
             devices=() if cli_devices is None else cli_devices,
-            platform="ios" if args.platform is None else args.platform,
-            preset=args.preset,
+            platform=default_platform,
+            preset=default_preset,
             runtime=args.runtime,
             runtime_override=args.runtime,
             postures=("default",) if cli_postures is None else cli_postures,
@@ -395,6 +439,12 @@ def handle_sweep_command(
         from simbox.fabric.sweep_report import validate_sweep_html_path
 
         html_out = validate_sweep_html_path(html_out, plan=plan, spec=spec)
+        _validate_html_report_not_input(
+            html_out,
+            app_path=app_path,
+            spec=spec,
+            raw_spec=getattr(args, "spec", None),
+        )
         plan = replace(plan, include_report_images=True)
 
     report = resolve_attr("run_visual_sweep")(
