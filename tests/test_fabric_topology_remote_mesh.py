@@ -676,3 +676,73 @@ def test_topology_forwards_stop_identity_through_mesh(
             )
             assert down.ok, down.errors
     assert observed == [["emulator-5554"] if android else "a" * 64]
+
+
+def test_topology_operations_reattach_op_not_found_clears_stale_journal_without_redispatch(
+    tmp_path: Path,
+) -> None:
+    from simbox.fabric.mesh_protocol import MeshOperationError
+    from simbox.fabric.topology_operations import TopologyOperations
+
+    ops_dir = tmp_path / "fabric"
+    ops_dir.mkdir(parents=True)
+    ops = TopologyOperations(ops_dir, "proj", "phone", "https://mesh.example:8443")
+    req = MeshJobRequest(
+        node_id="studio",
+        op="boot_device",
+        params={"device_name": "phone"},
+        op_id="op_boot_12345678",
+    )
+
+    # Attempt 1: pre-admission transport failure leaves journal on disk.
+    with pytest.raises(MeshOperationError) as first_exc:
+        ops.submit(req, lambda _r: (_ for _ in ()).throw(OSError("connection refused")))
+    assert first_exc.value.code == "transport_error"
+    assert first_exc.value.outcome == "uncertain"
+    assert len(list(ops_dir.glob("topology-op-*.json"))) == 1
+
+    # Attempt 2: reattach_only=True returns op_not_found -> clears stale journal,
+    # fails with outcome="uncertain", and does not auto-dispatch.
+    seen: list[MeshJobRequest] = []
+
+    def _not_found(r: MeshJobRequest) -> MeshJobResult:
+        seen.append(r)
+        raise MeshOperationError("not found", code="op_not_found", http_status=404)
+
+    with pytest.raises(MeshOperationError) as second_exc:
+        ops.submit(req, _not_found)
+    assert len(seen) == 1
+    assert seen[0].reattach_only is True
+    assert seen[0].op_id == req.op_id
+    assert second_exc.value.code == "op_not_found"
+    assert second_exc.value.outcome == "uncertain"
+    assert list(ops_dir.glob("topology-op-*.json")) == []
+
+
+def test_topology_operations_cleanup_oserror_does_not_become_uncertain_transport_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from simbox.fabric.mesh_protocol import MeshOperationError
+    from simbox.fabric.topology_operations import TopologyOperations
+
+    ops_dir = tmp_path / "fabric"
+    ops_dir.mkdir(parents=True)
+    ops = TopologyOperations(ops_dir, "proj", "phone", "https://mesh.example:8443")
+    req = MeshJobRequest(
+        node_id="studio",
+        op="boot_device",
+        params={"device_name": "phone"},
+        op_id="op_boot_12345678",
+    )
+    monkeypatch.setattr(
+        Path, "unlink", lambda _self, missing_ok=False: (_ for _ in ()).throw(OSError("rofs"))
+    )
+
+    with pytest.raises(FabricError, match="failed to clear pending topology") as exc_info:
+        ops.submit(
+            req,
+            lambda r: MeshJobResult(
+                ok=True, op=r.op, outcome="completed", op_id=r.op_id, detail="booted"
+            ),
+        )
+    assert not isinstance(exc_info.value, MeshOperationError)

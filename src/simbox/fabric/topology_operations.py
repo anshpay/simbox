@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 from collections.abc import Callable
@@ -61,16 +62,13 @@ class TopologyOperations:
             raise FabricError(f"Cannot bind pending topology operation at {path}: {exc}") from exc
 
         def forget() -> None:
-            path.unlink()
+            path.unlink(missing_ok=True)
             fsync_dir(path.parent)
 
         try:
             result = send(request)
             if result.op_id is not None and result.op_id != request.op_id:
                 raise MeshOperationError("Unexpected remote operation ID", code="invalid_response")
-            if result.outcome != "uncertain":
-                forget()
-            return replace(result, op_id=request.op_id)
         except MeshOperationError as exc:
             # Only definite pre-admission refusals permit a new operation.
             if not request.reattach_only and exc.code in {
@@ -80,7 +78,16 @@ class TopologyOperations:
                 "enrollment_mismatch",
                 "unsupported_operation",
             }:
-                forget()
+                with contextlib.suppress(OSError):
+                    forget()
+            elif request.reattach_only and exc.code == "op_not_found":
+                # Broker has no receipt (never arrived or receipt lost): clear the stale
+                # journal so recovery is not permanently wedged, while still failing with
+                # outcome="uncertain" and never auto-dispatching a duplicate operation.
+                with contextlib.suppress(OSError):
+                    forget()
+                if exc.outcome is None:
+                    exc.outcome = "uncertain"
             exc.op_id = request.op_id
             raise
         except (FabricError, OSError) as exc:
@@ -90,3 +97,13 @@ class TopologyOperations:
                 outcome="uncertain",
                 op_id=request.op_id,
             ) from exc
+
+        if result.outcome != "uncertain":
+            try:
+                forget()
+            except OSError as exc:
+                raise FabricError(
+                    f"Remote {request.op} completed, but failed to clear pending topology "
+                    f"operation at {path}: {exc}"
+                ) from exc
+        return replace(result, op_id=request.op_id)
