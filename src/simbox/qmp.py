@@ -728,16 +728,21 @@ class QmpClient:
         deadline = time.monotonic() + prior_timeout
         directory = -1
         try:
-            target = raw_path.expanduser().absolute()
-            directory = open_dir_anchored(target.parent, resolve=False)
+            expanded = raw_path.expanduser()
+            target_name = expanded.name
+            if not target_name or target_name in {".", ".."}:
+                raise QmpError(f"Invalid screendump output path: {raw_path}")
+            resolved_parent = expanded.parent.resolve()
+            target = resolved_parent / target_name
+            directory = open_dir_anchored(resolved_parent, resolve=False)
             try:
-                existing = os.stat(target.name, dir_fd=directory, follow_symlinks=False)
+                existing = os.stat(target_name, dir_fd=directory, follow_symlinks=False)
             except FileNotFoundError:
                 pass
             else:
                 if not stat.S_ISREG(existing.st_mode):
                     raise QmpError(f"Unsafe screendump target: {target}")
-            with private_staging_dir(directory, target.parent) as (stage, stage_fd, temps):
+            with private_staging_dir(directory, resolved_parent) as (stage, stage_fd, temps):
                 filename = f"frame.{fmt}"
                 temps.append(filename)
                 args: dict[str, Any] = {"filename": str(stage / filename), "format": fmt}
@@ -751,7 +756,7 @@ class QmpClient:
                 if not stat.S_ISREG(result.st_mode) or not result.st_size:
                     raise QmpError("QMP did not produce a regular nonempty screendump")
                 self._remaining_timeout(deadline, "screendump")
-                os.replace(filename, target.name, src_dir_fd=stage_fd, dst_dir_fd=directory)
+                os.replace(filename, target_name, src_dir_fd=stage_fd, dst_dir_fd=directory)
             return target
         except (OSError, RuntimeError, ValueError, IphoneBridgeError) as exc:
             raise QmpError(f"Failed to save screendump {raw_path}: {exc}") from exc
