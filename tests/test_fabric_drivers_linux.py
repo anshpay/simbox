@@ -4106,6 +4106,10 @@ class TestLinuxX86SimDriver:
         state_file = paths.home / "fabric" / topology.TOPOLOGY_STATE_FILENAME
         data = json.loads(state_file.read_text(encoding="utf-8"))
         saved = data["projects"]["example"]["devices"][0]
+        # This test exercises stop selectors on an already owned row. A first
+        # observation of a live device now correctly lacks teardown authority.
+        assert saved.pop("ownership_unconfirmed") is True
+        saved["state"] = "running"
         if mode == "legacy":
             saved.pop("device_id", None)
             saved.pop("device_id_kind", None)
@@ -4512,8 +4516,9 @@ class TestLinuxX86SimDriver:
                 replace(dev_a, id=udid_b),
             ]
             down = topology.teardown_topology(spec, paths=paths, registry=reg, dry_run=False)
-            assert down.ok, down.errors
-            client.stop_device_by_uuid.assert_called_once_with(udid_a)
+            assert not down.ok and down.results[0].data["ownership_unconfirmed"]
+            assert down.results[0].data["device_id"] == udid_a
+            client.stop_device_by_uuid.assert_not_called()
             client.stop_device.assert_not_called()
 
     @pytest.mark.parametrize("outcome", ["steady", "swap", "lost_name", "sim_env_replaced"])
@@ -10488,3 +10493,17 @@ def test_matching_generation_cannot_weaken_thaw_guard(tmp_path: Path, change: st
             publish()
         assert driver._inspect_fallback_refusal_guard("phone")[-1] == token
     assert driver._inspect_fallback_refusal_guard("phone")[:4] == (True, False, uid, False)
+
+
+def test_kvm_exception_finalizes_attempt_and_cannot_read_later_wake(tmp_path: Path) -> None:
+    manager = MagicMock()
+    manager.list_vms.side_effect = KeyboardInterrupt
+    driver = LinuxKvmVmDriver(paths=_make_paths(tmp_path), vm_manager=manager)
+    with pytest.raises(KeyboardInterrupt):
+        driver.boot_device("ci")
+    assert driver._active_boot_ctx is None
+    manager.last_wake_started = True
+    assert driver.last_boot_transition and not driver.last_boot_transition["did_transition"]
+    with pytest.raises(FabricError):
+        driver.boot_device("-unsafe")
+    assert driver._active_boot_ctx is None

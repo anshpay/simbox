@@ -651,7 +651,11 @@ def _handle_sharded_test(
         return 0
 
     if args.json:
-        _emit_json({"dry_run": False, **asdict(result)})
+        payload = asdict(result)
+        # Keep caller environment and command arguments private to the Python API.
+        for row in payload["shards"]:
+            row.pop("request", None)
+        _emit_json({"dry_run": False, **payload})
     else:
         print_output(f"{result.passed_shards}/{result.total_shards} shards passed")
         for shard in result.shards:

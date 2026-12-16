@@ -18260,3 +18260,66 @@ class TestGuestOpsFailClosed:
             driver.launch_app("mac-26", "-bad-bundle")
         with pytest.raises(FabricError):
             driver.screenshot("mac-26", tmp_path / "out.png", timeout=True)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        None,
+        {},
+        {"Name": "", "Running": True},
+        {"Name": "live", "Running": True},
+        {"Name": "other"},
+        {"Name": "other", "State": "busy"},
+        {"Name": "other", "Running": "false"},
+        {"Name": "other", "State": "running", "Running": False},
+        {"Name": "other", "State": "stopped", "Running": True},
+    ],
+)
+def test_uncertain_inventory_rejects_admission(
+    bad: object, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    driver = MacTartVmDriver(paths=SimboxPaths(home=tmp_path))
+    monkeypatch.setattr(driver, "_require_binary", lambda *_a, **_kw: "/bin/tart")
+    inventory = [{"Name": "live", "Running": True}, {"Name": "target", "Running": False}, bad]
+    monkeypatch.setattr(
+        driver, "_run_tool", lambda argv, **_kw: _completed(argv, stdout=json.dumps(inventory))
+    )
+    monkeypatch.setattr(
+        driver, "_spawn_tart_run", lambda **_kw: pytest.fail("unsafe SLA admission")
+    )
+    with pytest.raises(FabricError, match="inventory"):
+        driver.boot_device("target")
+
+
+def test_tart_stop_rechecks_boot_store_and_instance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first, second = tmp_path / "store-a", tmp_path / "store-b"
+    _write_fake_tart_vm_config(first, "ci", ecid="one")
+    _write_fake_tart_vm_config(second, "ci", ecid="two")
+    monkeypatch.setenv("TART_HOME", str(first))
+    driver = MacTartVmDriver(paths=SimboxPaths(home=tmp_path / "home"))
+    monkeypatch.setattr(driver, "_require_binary", lambda *_a, **_kw: "/bin/tart")
+    calls: list[str] = []
+
+    def run(argv: list[str], **kw: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(argv[1])
+        assert kw["tart_home"] == first
+        running = "stop" not in calls
+        return _completed(argv, stdout=json.dumps([{"Name": "ci", "Running": running}]))
+
+    monkeypatch.setattr(driver, "_run_tool", run)
+    boot = driver.boot_device("ci")
+    pin = boot.data["boot_transition"]["tart_identity"]
+    monkeypatch.setenv("TART_HOME", str(second))
+    with pytest.raises(FabricError, match="TART_HOME"):
+        driver.stop_device("ci", expected_tart_identity=pin)
+    monkeypatch.setenv("TART_HOME", str(first))
+    _write_fake_tart_vm_config(first, "ci", ecid="changed")
+    with pytest.raises(FabricError, match="VM identity"):
+        driver.stop_device("ci", expected_tart_identity=pin)
+    assert "stop" not in calls
+    _write_fake_tart_vm_config(first, "ci", ecid="one")
+    assert driver.stop_device("ci", expected_tart_identity=pin).ok
+    assert calls.count("stop") == 1

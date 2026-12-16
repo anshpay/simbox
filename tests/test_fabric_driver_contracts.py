@@ -843,11 +843,19 @@ preset = "macos-26-base"
                     "did_transition": True,
                     "attempted": True,
                     "cleanup_succeeded": False,
+                    "tart_identity": "a" * 64,
                 },
             )
             raise exc
 
-        def stop_device(self, device_name: str, *, dry_run: bool = False) -> DriverActionResult:
+        def stop_device(
+            self,
+            device_name: str,
+            *,
+            dry_run: bool = False,
+            expected_tart_identity: str | None = None,
+        ) -> DriverActionResult:
+            assert expected_tart_identity == "a" * 64
             stopped.append(device_name)
             return DriverActionResult(
                 ok=True,
@@ -962,6 +970,7 @@ preset = "macos-26-base"
                 "lifecycle_transition": "partial_boot",
                 "partial_boot": True,
                 "cleanup_attempted": True,
+                "tart_identity": "a" * 64,
             }
             if nested_only:
                 data["boot_transition"] = {
@@ -987,7 +996,14 @@ preset = "macos-26-base"
             returned_boot_results.append(res)
             return res
 
-        def stop_device(self, device_name: str, *, dry_run: bool = False) -> DriverActionResult:
+        def stop_device(
+            self,
+            device_name: str,
+            *,
+            dry_run: bool = False,
+            expected_tart_identity: str | None = None,
+        ) -> DriverActionResult:
+            assert expected_tart_identity == "a" * 64
             stopped.append(device_name)
             return DriverActionResult(
                 ok=True,

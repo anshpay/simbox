@@ -177,7 +177,7 @@ class TestProtocolAndInit:
         assert isinstance(driver, SimboxDriver)
         assert driver.node_id == "local-physical-ios"
         assert driver.backend is BackendKind.PHYSICAL_IOS
-        assert driver.provenance is HardwareProvenance.PHYSICAL_DEVICE
+        assert driver.provenance is HardwareProvenance.EXTERNAL_PROVIDER
         assert driver.last_boot_transition is None
 
         registry = DriverRegistry()
@@ -582,9 +582,11 @@ class TestProbeCapabilities:
 
         monkeypatch.setattr(physical_ios, "run_bounded", _fake_run)
 
-        manifest = PhysicalIosDriver().probe_capabilities()
+        driver = PhysicalIosDriver()
+        manifest = driver.probe_capabilities()
         assert manifest.status is NodeStatus.READY
         assert manifest.provenance is HardwareProvenance.PHYSICAL_DEVICE
+        assert driver.provenance is HardwareProvenance.PHYSICAL_DEVICE
         assert manifest.memory_gb == 24.0
         assert "apple-hardware" in manifest.labels
 

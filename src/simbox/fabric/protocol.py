@@ -20,7 +20,7 @@ import tempfile
 import threading
 import time
 import xml.parsers.expat
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -2204,7 +2204,7 @@ _CONSERVATIVE_BACKEND_PROVENANCE: dict[BackendKind, HardwareProvenance] = {
     BackendKind.LINUX_X86SIM: HardwareProvenance.LINUX_EMULATED,
     BackendKind.LINUX_KVM_VM: HardwareProvenance.LINUX_KVM,
     BackendKind.ANDROID: HardwareProvenance.ANDROID_HOST,
-    BackendKind.PHYSICAL_IOS: HardwareProvenance.PHYSICAL_DEVICE,
+    BackendKind.PHYSICAL_IOS: HardwareProvenance.EXTERNAL_PROVIDER,
     BackendKind.MAC_NATIVE: HardwareProvenance.EXTERNAL_PROVIDER,
     BackendKind.MAC_TART_VM: HardwareProvenance.EXTERNAL_PROVIDER,
     BackendKind.EXTERNAL_INTEROP: HardwareProvenance.EXTERNAL_PROVIDER,
@@ -2346,7 +2346,12 @@ class DriverRegistry:
         backend = driver.backend
         if not isinstance(backend, BackendKind):
             raise FabricError(f"Driver.backend must be a BackendKind, got {type(backend).__name__}")
-        provenance = driver.provenance
+        # Darwin verification belongs to the parallel probe, never registration.
+        provenance = (
+            _capture_driver_fallback_provenance(driver, backend)
+            if backend is BackendKind.MAC_NATIVE
+            else driver.provenance
+        )
         if not isinstance(provenance, HardwareProvenance):
             raise FabricError(
                 f"Driver.provenance must be a HardwareProvenance, got {type(provenance).__name__}"
@@ -2939,7 +2944,9 @@ def stop_selector_keywords(stop_fn: Any, *, x86sim: bool) -> frozenset[str]:
         params = inspect.signature(stop_fn).parameters
     except (TypeError, ValueError):
         return frozenset()
-    keys = frozenset({"by_uuid", "allow_ambiguous_cli"})
+    keys = frozenset(
+        {"by_uuid", "allow_ambiguous_cli", "expected_serials", "expected_tart_identity"}
+    )
     if x86sim and any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()):
         return keys
     return frozenset(
@@ -2958,8 +2965,10 @@ def call_driver_stop_device(
     dry_run: bool | None = None,
     by_uuid: bool | None = None,
     allow_ambiguous_cli: bool | None = None,
+    expected_serials: Collection[str] | None = None,
+    expected_tart_identity: str | None = None,
 ) -> DriverActionResult:
-    """Preserve x86sim selector and cleanup restrictions through forwarding drivers."""
+    """Refuse to drop a required identity selector through a forwarding driver."""
     stop_fn = driver.stop_device
     kwargs: dict[str, Any] = {}
     if dry_run is not None:
@@ -2967,6 +2976,14 @@ def call_driver_stop_device(
     backend = getattr(driver, "backend", None)
     x86sim = backend is BackendKind.LINUX_X86SIM
     supported = stop_selector_keywords(stop_fn, x86sim=x86sim)
+    for key, expected, required_backend in (
+        ("expected_serials", expected_serials, BackendKind.ANDROID),
+        ("expected_tart_identity", expected_tart_identity, BackendKind.MAC_TART_VM),
+    ):
+        if expected is not None:
+            if backend is not required_backend or key not in supported:
+                raise FabricError(f"Refusing to stop {target_id!r}: driver cannot enforce {key}")
+            kwargs[key] = expected
     for key, value in (("by_uuid", by_uuid), ("allow_ambiguous_cli", allow_ambiguous_cli)):
         if value is not None and key in supported:
             kwargs[key] = value

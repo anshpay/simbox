@@ -784,15 +784,22 @@ def parse_tart_list_json(raw: str) -> list[dict[str, Any]]:
         )
 
     devices: list[dict[str, Any]] = []
+    seen_names: set[str] = set()
     for item in payload:
         if not isinstance(item, Mapping):
-            continue
+            raise FabricError("Invalid Tart inventory row: expected an object")
         raw_name = _pick_json_field(item, "Name", "name")
-        if not isinstance(raw_name, str):
-            continue
-        name = raw_name.strip()
-        if not name or has_control_chars(name) or has_surrogates(name):
-            continue
+        if (
+            not isinstance(raw_name, str)
+            or not raw_name
+            or raw_name != raw_name.strip()
+            or has_control_chars(raw_name)
+            or has_surrogates(raw_name)
+            or raw_name in seen_names
+        ):
+            raise FabricError("Invalid or duplicate Tart inventory VM name")
+        name = raw_name
+        seen_names.add(name)
 
         raw_source = _pick_json_field(item, "Source", "source")
         if (
@@ -822,6 +829,19 @@ def parse_tart_list_json(raw: str) -> list[dict[str, Any]]:
                 parsed_state = "stopped"
 
         raw_running = _pick_json_field(item, "Running", "running")
+        # Admission counts the rows across every coordinated store. Never
+        # invent a stopped VM from missing or contradictory liveness fields.
+        if (
+            (("State" in item or "state" in item) and parsed_state is None)
+            or (("Running" in item or "running" in item) and not isinstance(raw_running, bool))
+            or (parsed_state is None and raw_running is None)
+            or (
+                parsed_state is not None
+                and isinstance(raw_running, bool)
+                and raw_running != (parsed_state == "running")
+            )
+        ):
+            raise FabricError(f"Invalid or contradictory Tart inventory state for {name!r}")
         if isinstance(raw_running, bool):
             running = raw_running
             if running:
@@ -3432,6 +3452,18 @@ class MacTartVmDriver:
         """Read a stable Tart VM instance fingerprint from an explicit VM directory path."""
         status, identity, _detail = self._inspect_vm_instance_identity_at_dir(vm_dir)
         return identity if status == "ok" else None
+
+    def _topology_identity(
+        self, home: Path, store_id: tuple[int, int] | None, name: str
+    ) -> str | None:
+        """Bind automated stop to the admitted store and immutable VM fingerprint."""
+        if store_id is None:
+            return None
+        instance = self._read_vm_instance_identity_at_dir(home / "vms" / name)
+        if instance is None:
+            return None
+        payload = json.dumps([str(home), store_id, name, instance], sort_keys=True)
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
     def _read_tart_vm_instance_identity(self, vm_name: str) -> dict[str, Any] | None:
         """Read a stable Tart VM instance fingerprint from ``$TART_HOME/vms/<vm_name>``.
@@ -8863,6 +8895,12 @@ class MacTartVmDriver:
                     preserve_saved_state=prior_state == "suspended",
                 )
 
+                identity = self._topology_identity(
+                    admitted_tart_home, admitted_store_fs_id, clean_name
+                )
+                if identity is not None:
+                    self._update_boot_transition(boot_op_id, tart_identity=identity)
+
                 # Check non-expiring kernel rollback fence BEFORE checking `dup_res_key` or
                 # `existing["running"]` so an arbitrarily long stall / host sleep during another
                 # boot's rollback can NEVER allow concurrent adoption or duplicate boot.
@@ -10516,7 +10554,9 @@ class MacTartVmDriver:
                 )
         return (None, queried_inv, fresh_vm)
 
-    def stop_device(self, device_name: str, *, dry_run: bool = False) -> DriverActionResult:
+    def stop_device(
+        self, device_name: str, *, dry_run: bool = False, expected_tart_identity: str | None = None
+    ) -> DriverActionResult:
         """Stop a Tart VM via ``tart stop`` (also clearing suspended state); never deletes VMs."""
         clean_name = validate_driver_device_name(device_name)
         if not isinstance(dry_run, bool):
@@ -10550,6 +10590,18 @@ class MacTartVmDriver:
         )
         pinned_tart_home = self._resolved_tart_home()
         pinned_fs_id = self._inspect_admitted_store_fs_identity(pinned_tart_home)
+
+        def check_identity() -> None:
+            if (
+                expected_tart_identity is not None
+                and expected_tart_identity
+                != self._topology_identity(pinned_tart_home, pinned_fs_id, clean_name)
+            ):
+                raise FabricError(
+                    f"Refusing to stop {clean_name!r}: TART_HOME or VM identity changed"
+                )
+
+        check_identity()
         vms = self._list_local_vms(
             tart_bin,
             timeout=self._tart_timeout,
@@ -10708,6 +10760,7 @@ class MacTartVmDriver:
                 lifecycle_transition="noop",
             )
 
+        check_identity()
         # `tart stop` stops running VMs AND clears suspended state; never invokes `tart delete`.
         stop_proc = self._run_tool(
             [tart_bin, "stop", clean_name],

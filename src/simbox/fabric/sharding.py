@@ -7,11 +7,21 @@ import time
 import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, replace
+from contextlib import nullcontext
+from dataclasses import dataclass, field, replace
+from threading import BoundedSemaphore
 
 from simbox.errors import FabricError, SimboxError
 from simbox.fabric.drivers.remote_mesh import RemoteMeshClient, RemoteMeshDriver
-from simbox.fabric.mesh_protocol import MAX_TEST_SHARDS, validate_step_command, validate_step_env
+from simbox.fabric.mesh_protocol import (
+    MAX_CONCURRENT_MESH_WAITERS,
+    MAX_PENDING_JOBS_PER_NODE,
+    MAX_STEP_COMMAND_ARGS,
+    MAX_TEST_SHARDS,
+    MeshOperationError,
+    validate_step_command,
+    validate_step_env,
+)
 from simbox.fabric.models import (
     BackendKind,
     NodeCapabilityManifest,
@@ -21,12 +31,13 @@ from simbox.fabric.models import (
     enforce_mandatory_policy,
 )
 from simbox.fabric.protocol import DriverRegistry, SimboxDriver
+from simbox.fabric.router import PolicyRouter
 from simbox.fabric.runner import (
     FabricStepRequest,
     apply_spec_policies_to_manifests,
     discover_fabric_executors,
-    plan_fabric_step,
     run_fabric_step,
+    step_requirements,
     validate_executor_binding,
 )
 from simbox.paths import SimboxPaths
@@ -89,6 +100,17 @@ class ShardExecutionResult:
     stdout_tail: str
     stderr_tail: str
     error: str | None = None
+    outcome: str | None = None
+    op_id: str | None = None
+    lease_generation: int | None = None
+    request: FabricStepRequest | None = field(default=None, repr=False)
+
+    @property
+    def reattach_request(self) -> FabricStepRequest | None:
+        """Replay the exact pinned argv and environment with lookup-only semantics."""
+        if self.request is None or self.op_id is None:
+            return None
+        return replace(self.request, op_id=self.op_id)
 
 
 @dataclass(frozen=True)
@@ -113,6 +135,7 @@ def partition_test_targets(
     shard_count: int,
     *,
     weights: Mapping[str, float] | None = None,
+    max_targets_per_shard: int | None = None,
 ) -> tuple[TestShardPlan, ...]:
     """Return only nonempty shards (none for empty input), numbered from zero.
 
@@ -132,10 +155,16 @@ def partition_test_targets(
             target = ShardTarget(name, weights[name])
         unique[name] = target
     count = min(shard_count, len(unique))
+    capacity = len(unique) if max_targets_per_shard is None else max_targets_per_shard
+    if type(capacity) is not int or capacity < 0 or len(unique) > count * capacity:
+        raise FabricError("Test targets exceed command argument capacity. Increase shard_count.")
     bins: list[list[str]] = [[] for _ in range(count)]
     loads = [0.0] * count
     for target in sorted(unique.values(), key=lambda t: (-t.weight, t.identifier)):
-        index = min(range(count), key=lambda i: (loads[i], len(bins[i]), i))
+        index = min(
+            (i for i in range(count) if len(bins[i]) < capacity),
+            key=lambda i: (loads[i], len(bins[i]), i),
+        )
         bins[index].append(target.identifier)
         loads[index] += target.weight
         if not math.isfinite(loads[index]):
@@ -193,30 +222,18 @@ def _place(
     nodes: Sequence[NodeCapabilityManifest],
     executors: Mapping[str, SimboxDriver],
 ) -> tuple[TestShardPlan, ...]:
-    remaining = list(nodes)
-    if len({n.node_id for n in remaining}) != len(remaining):
+    if len({n.node_id for n in nodes}) != len(nodes):
         raise FabricError("Duplicate node_id in fabric snapshot")
     remote = {k: v for k, v in executors.items() if isinstance(v, RemoteMeshDriver)}
-    candidates: list[NodeCapabilityManifest] = []
-    while len(candidates) < len(plans):
-        try:
-            node = plan_fabric_step(
-                request, remaining, policy=policy, remote_executors=remote
-            ).selected_node
-        except FabricError:
-            if not candidates:
-                raise
-            break  # All remaining nodes are ineligible.
+    requirements = step_requirements(request, nodes, remote_executors=remote)
+    candidates = PolicyRouter(policy).rank_nodes(nodes, requirements)[: len(plans)]
+    for node in candidates:
         validate_executor_binding(
             node,
             executors.get(node.node_id),
             step=request.step,
             expected_enrollment_id=request.expected_enrollment_id,
         )
-        candidates.append(node)
-        remaining.remove(node)
-        if request.target_node_id or not remaining:
-            break
     assigned = []
     for plan in plans:
         node = candidates[plan.shard_index % len(candidates)]
@@ -255,7 +272,14 @@ def run_sharded_test_step(
     if request.op_id is not None or request.output_artifact is not None:
         raise FabricError("Shards cannot share a reattachment op_id or output_artifact")
     dry_run = dry_run or request.dry_run
-    plans = partition_test_targets(targets, shard_count, weights=weights)
+    plans = partition_test_targets(
+        targets,
+        shard_count,
+        weights=weights,
+        max_targets_per_shard=MAX_STEP_COMMAND_ARGS
+        - len(request.command)
+        + int("{targets}" in request.command),
+    )
     if not plans:
         return () if dry_run else ShardedTestSummary(True, 0, 0, 0, 0, 0.0, ())
     effective = enforce_mandatory_policy(
@@ -271,8 +295,17 @@ def run_sharded_test_step(
             paths, registry=registry, remote_client=remote_client, spec=spec
         )
     plans = _place(plans, request, effective, manifests, drivers)
-    requests = []
+    requests: list[FabricStepRequest] = []
+    limits: dict[str, BoundedSemaphore] = {}
     for plan in plans:
+        enrollment_id = request.expected_enrollment_id
+        assigned = plan.assigned_node_id
+        if assigned is not None:
+            driver = drivers[assigned]
+            if isinstance(driver, RemoteMeshDriver):
+                enrollment_id = driver.enrollment_id
+                if assigned not in limits:
+                    limits[assigned] = BoundedSemaphore(MAX_PENDING_JOBS_PER_NODE)
         command, env = build_shard_command(
             request.command,
             plan.targets,
@@ -283,6 +316,7 @@ def run_sharded_test_step(
             replace(
                 request,
                 target_node_id=plan.assigned_node_id,
+                expected_enrollment_id=enrollment_id,
                 command=command,
                 env={**request.env, **env},
             )
@@ -292,14 +326,17 @@ def run_sharded_test_step(
 
     def execute(plan: TestShardPlan) -> tuple[ShardExecutionResult, str | None]:
         start = time.monotonic()
+        submitted = requests[plan.shard_index]
+        node_id = plan.assigned_node_id or ""
         try:
-            receipt = run_fabric_step(
-                paths,
-                requests[plan.shard_index],
-                policy=effective,
-                executors=drivers,
-                nodes=manifests,
-            )
+            with limits[node_id] if node_id in limits else nullcontext():
+                receipt = run_fabric_step(
+                    paths,
+                    submitted,
+                    policy=effective,
+                    executors={node_id: drivers[node_id]},
+                    nodes=(by_id[node_id],),
+                )
         except Exception as exc:
             # Isolate driver failures and preserve mesh reattachment instructions.
             error = str(exc) or type(exc).__name__
@@ -317,10 +354,15 @@ def run_sharded_test_step(
                 "",
                 "",
                 error,
+                outcome=exc.outcome if isinstance(exc, MeshOperationError) else None,
+                op_id=exc.op_id if isinstance(exc, MeshOperationError) else None,
+                request=submitted,
             )
             return failed, None
         code = receipt.exit_code if receipt.exit_code is not None else -1
-        ok = receipt.ok and code == 0
+        outcome = receipt.data.get("outcome")
+        generation = receipt.data.get("lease_generation")
+        ok = receipt.ok and code == 0 and outcome != "uncertain"
         result = ShardExecutionResult(
             plan.shard_index,
             plan.shard_count,
@@ -333,6 +375,10 @@ def run_sharded_test_step(
             receipt.stdout[-4096:],
             receipt.stderr[-4096:],
             None if ok else receipt.detail,
+            outcome=outcome if isinstance(outcome, str) else None,
+            op_id=receipt.op_id if isinstance(receipt.op_id, str) else None,
+            lease_generation=generation if type(generation) is int else None,
+            request=submitted,
         )
 
         warning = None
@@ -341,7 +387,11 @@ def run_sharded_test_step(
         return result, warning
 
     started = time.monotonic()
-    with ThreadPoolExecutor(max_workers=min(max_concurrency, len(plans))) as pool:
+    by_id = {node.node_id: node for node in manifests}
+    workers = min(max_concurrency, len(plans))
+    if limits:
+        workers = min(workers, MAX_CONCURRENT_MESH_WAITERS)
+    with ThreadPoolExecutor(max_workers=workers) as pool:
         outcomes = tuple(pool.map(execute, plans))
     results = tuple(result for result, _ in outcomes)
     passed = sum(r.ok for r in results)

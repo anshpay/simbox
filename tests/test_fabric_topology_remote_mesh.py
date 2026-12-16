@@ -440,3 +440,239 @@ def test_stale_manifest_cannot_supply_live_capabilities(tmp_path: Path) -> None:
             nodes=(supplied,),
         )
     assert not client.jobs
+
+
+def test_discovery_shares_one_inventory_and_ignores_unrelated_offline_node(
+    tmp_path: Path,
+) -> None:
+    client = Console()
+    offline = replace(client.record, node_id="absent", online=False, manifest=None)
+    drivers = {
+        row.node_id: RemoteMeshDriver(
+            client, node_id=row.node_id, backend=MAC, provenance=APPLE, enrollment_id=ENROLLMENT
+        )
+        for row in (client.record, offline)
+    }
+    with patch.object(client, "list_nodes", return_value=[client.record, offline]) as inventory:
+        result = apply_topology(
+            replace(SPEC, devices=(WATCH,)),
+            paths=SimboxPaths(home=tmp_path),
+            registry=DriverRegistry(),
+            remote_executors=drivers,
+        )
+    assert result.ok and client.operations == ["ensure_device", "boot_device"]
+    inventory.assert_called_once()
+
+
+@pytest.mark.parametrize("field", ["backend", "provenance"])
+def test_unenrolled_probe_still_checks_pinned_identity(field: str) -> None:
+    client = Console()
+    driver = RemoteMeshDriver(client, node_id="studio", backend=MAC, provenance=APPLE)
+    assert driver.probe_capabilities().status is NodeStatus.READY
+    client.record = replace(
+        client.record,
+        manifest=None,
+        **{field: LINUX if field == "backend" else HardwareProvenance.EXTERNAL_PROVIDER},
+    )
+    assert driver.probe_capabilities().status is NodeStatus.OFFLINE
+    assert not client.jobs
+
+
+@pytest.mark.parametrize("bad_op", ["", "different"])
+def test_remote_boot_rejects_ambiguous_inline_ids(bad_op: str) -> None:
+    client = Console()
+    driver = RemoteMeshDriver(client, node_id="studio", backend=MAC, provenance=APPLE)
+    data = {"boot_op_id": bad_op, "op_id": "worker-id", "boot_transition": {"op_id": "worker-id"}}
+    with patch.object(
+        client, "submit_job", return_value=MeshJobResult(True, "boot_device", data=data)
+    ):
+        result = driver.boot_device("watch", op_id="transport-id")
+    assert result.data["boot_op_id_conflict"] is True
+    assert result.data["op_id"] == result.data["mesh_op_id"] == "transport-id"
+
+
+@pytest.mark.parametrize("lost", ["ensure_device", "boot_device", "stop_device", "rollback"])
+def test_topology_reattaches_lost_acknowledgement(
+    tmp_path: Path, lost: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    spec = replace(SPEC, devices=(WATCH,))
+    client = Console()
+    paths = SimboxPaths(home=tmp_path)
+    target_op = "stop_device" if lost == "rollback" else lost
+    calls: list[MeshJobRequest] = []
+    submitted = client.submit_job
+
+    def submit(request: MeshJobRequest) -> MeshJobResult:
+        if request.op == target_op:
+            calls.append(request)
+            if len(calls) == 1:
+                raise OSError("lost acknowledgement")
+        return submitted(request)
+
+    monkeypatch.setattr(client, "submit_job", submit)
+
+    def up() -> object:
+        return apply_topology(spec, paths=paths, registry=DriverRegistry(), remote_client=client)
+
+    def down() -> object:
+        return teardown_topology(spec, paths=paths, registry=DriverRegistry(), remote_client=client)
+
+    if lost == "rollback":
+        with patch(
+            "simbox.fabric.topology.append_provenance_audit", side_effect=FabricError("full")
+        ):
+            failed = up()
+    elif lost == "stop_device":
+        assert up().ok
+        failed = down()
+    else:
+        failed = up()
+    assert not failed.ok and len(calls) == 1
+    failed_job = next(r for r in failed.results if r.data.get("op_id") == calls[0].op_id)
+    assert failed_job.data["outcome"] == "uncertain"
+    retry = down() if target_op == "stop_device" else up()
+    assert retry.ok and len(calls) == 2
+    assert calls[1].reattach_only and not calls[0].reattach_only
+    assert calls[0].op_id == calls[1].op_id
+    assert calls[0].request_digest == calls[1].request_digest
+    assert not list((tmp_path / "fabric").glob("topology-op-*.json"))
+
+
+@pytest.mark.parametrize("physical", [True, False])
+def test_non_destructive_teardown_needs_no_live_console(tmp_path: Path, *, physical: bool) -> None:
+    client = Console()
+    paths = SimboxPaths(home=tmp_path)
+    spec = replace(SPEC, devices=(WATCH,))
+    if physical:
+        kind = BackendKind.PHYSICAL_IOS
+        provenance = HardwareProvenance.PHYSICAL_DEVICE
+        spec = replace(
+            SPEC, devices=(replace(PHONE, backend=kind),), nodes=(NodeSpec("studio", kind),)
+        )
+        client.record = replace(
+            client.record,
+            backend=kind,
+            provenance=provenance,
+            manifest=_make_manifest(
+                "studio", kind, provenance, host_os="darwin", host_arch="arm64"
+            ),
+        )
+    else:
+        client.fail.add("boot_device")
+    up = apply_topology(spec, paths=paths, registry=DriverRegistry(), remote_client=client)
+    assert up.ok is physical
+    with patch.object(client, "list_nodes", side_effect=AssertionError("offline")):
+        result = teardown_topology(
+            spec, paths=paths, registry=DriverRegistry(), remote_client=client
+        )
+    assert result.ok is physical and result.plan.actions[0].action == "noop"
+    assert ("mixed" not in load_topology_state(paths)["projects"]) is physical
+    assert "stop_device" not in client.operations
+
+
+def test_interrupt_after_uncertain_reply_retains_quarantine(tmp_path: Path) -> None:
+    from simbox.fabric import topology
+
+    paths = SimboxPaths(home=tmp_path)
+    spec = replace(SPEC, devices=(WATCH,))
+    client = Console()
+    client.fail.add("boot_device")
+    original = topology._node_id_mismatch_error
+    interrupted = False
+
+    def interrupt(result: DriverActionResult, **kwargs: str) -> str | None:
+        nonlocal interrupted
+        if result.action == "boot-device" and not interrupted:
+            interrupted = True
+            raise KeyboardInterrupt
+        return original(result, **kwargs)
+
+    with (
+        patch.object(topology, "_node_id_mismatch_error", interrupt),
+        pytest.raises(KeyboardInterrupt),
+    ):
+        apply_topology(spec, paths=paths, registry=DriverRegistry(), remote_client=client)
+    assert load_topology_state(paths)["projects"]["mixed"]["devices"][0]["ownership_unconfirmed"]
+    assert "stop_device" not in client.operations
+
+
+def test_failed_reapply_persists_ownership_downgrade(tmp_path: Path) -> None:
+    paths = SimboxPaths(home=tmp_path)
+    registry, driver = local_registry()
+    spec = replace(SPEC, devices=(PHONE,))
+    driver._boot_data_by_device["phone"] = {"lifecycle_transition": "started"}
+    assert apply_topology(spec, paths=paths, registry=registry).ok
+    driver._ensure_data_by_device["phone"] = {"state": "shutdown"}
+    driver._boot_data_by_device["phone"] = {"lifecycle_transition": "already_running"}
+    driver._fail_ensure.add("other")
+    failed = apply_topology(
+        replace(spec, devices=(PHONE, replace(PHONE, name="other"))), paths=paths, registry=registry
+    )
+    assert not failed.ok
+    assert load_topology_state(paths)["projects"]["mixed"]["devices"][0]["ownership_unconfirmed"]
+    assert not teardown_topology(spec, paths=paths, registry=registry).ok
+    assert not driver.stop_calls
+
+
+@pytest.mark.parametrize("backend", [BackendKind.ANDROID, BackendKind.MAC_TART_VM])
+@pytest.mark.parametrize("rollback", [True, False])
+def test_topology_forwards_stop_identity_through_mesh(
+    tmp_path: Path, backend: BackendKind, *, rollback: bool
+) -> None:
+    from simbox.deploy.mesh_worker import execute_mesh_job
+
+    android = backend is BackendKind.ANDROID
+    platform = "android" if android else "macos"
+    provenance = HardwareProvenance.ANDROID_HOST if android else APPLE
+    device = DeviceSpec("ci", platform, "pixel" if android else "macos-26", backend=backend)
+    client = Console()
+    client.record = replace(
+        client.record,
+        backend=backend,
+        provenance=provenance,
+        manifest=_make_manifest("studio", backend, provenance, platforms=(platform,)),
+    )
+    spec = SimboxProjectSpec(project_name="test", devices=(device,))
+    paths = SimboxPaths(home=tmp_path)
+    observed: list[object] = []
+
+    class Driver(_FakeDriver):
+        def stop_device(
+            self,
+            device_name: str,
+            *,
+            dry_run: bool = False,
+            expected_serials: list[str] | None = None,
+            expected_tart_identity: str | None = None,
+        ) -> DriverActionResult:
+            observed.append(expected_serials if android else expected_tart_identity)
+            return super().stop_device(device_name, dry_run=dry_run)
+
+    identity = (
+        {"serial": "emulator-5554"}
+        if android
+        else {"boot_transition": {"tart_identity": "a" * 64, "did_transition": True}}
+    )
+    worker = Driver(
+        backend,
+        provenance,
+        node_id="studio",
+        boot_data_by_device={"ci": {"lifecycle_transition": "started", **identity}},
+    )
+
+    def submit(job: MeshJobRequest) -> MeshJobResult:
+        return execute_mesh_job(worker, job, node_id="studio", work_dir=tmp_path)
+
+    with patch.object(client, "submit_job", submit):
+        with patch(
+            "simbox.fabric.topology.append_provenance_audit",
+            side_effect=FabricError("audit failed") if rollback else None,
+        ):
+            up = apply_topology(spec, paths=paths, registry=DriverRegistry(), remote_client=client)
+        assert up.ok is not rollback, up.errors
+        if not rollback:
+            down = teardown_topology(
+                spec, paths=paths, registry=DriverRegistry(), remote_client=client
+            )
+            assert down.ok, down.errors
+    assert observed == [["emulator-5554"] if android else "a" * 64]

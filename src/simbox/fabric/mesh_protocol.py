@@ -34,7 +34,9 @@ from simbox.fabric.models import (
     NodeCapabilityManifest,
     StepKind,
     is_apple_hardware_provenance,
+    validate_android_serials,
     validate_fabric_slug,
+    validate_tart_identity,
 )
 from simbox.fabric.protocol import (
     is_uuid_identifier,
@@ -565,8 +567,9 @@ def validate_step_env(raw_env: object) -> dict[str, str]:
     """Validate bounded, injection-safe build environment overrides for ``run_step``."""
     if not isinstance(raw_env, Mapping):
         raise FabricError("env must be a JSON object mapping env variable names to strings")
-    if len(raw_env) > MAX_STEP_ENV_VARS:
-        raise FabricError(f"Too many env overrides ({len(raw_env)} > {MAX_STEP_ENV_VARS})")
+    caller_count = len(raw_env) - sum(key in raw_env for key in _SHARD_ENV)
+    if caller_count > MAX_STEP_ENV_VARS:
+        raise FabricError(f"Too many env overrides ({caller_count} > {MAX_STEP_ENV_VARS})")
     out: dict[str, str] = {}
     for k, v in sorted(raw_env.items()):
         if not isinstance(k, str) or not _ENV_NAME_RE.match(k):
@@ -893,7 +896,14 @@ def _validate_mesh_op_params(op: str, raw_params: object) -> dict[str, Any]:
         return out_boot
 
     if op == "stop_device":
-        allowed = {"device_name", "dry_run", "by_uuid", "allow_ambiguous_cli"}
+        allowed = {
+            "device_name",
+            "dry_run",
+            "by_uuid",
+            "allow_ambiguous_cli",
+            "expected_serials",
+            "expected_tart_identity",
+        }
         extra = keys - allowed
         if extra or "device_name" not in raw_params:
             raise FabricError(f"Invalid params for 'stop_device': {sorted(keys)}")
@@ -905,6 +915,15 @@ def _validate_mesh_op_params(op: str, raw_params: object) -> dict[str, Any]:
         if raw_params.get("allow_ambiguous_cli") is not None:
             out_stop["allow_ambiguous_cli"] = _validate_bool_param(
                 raw_params["allow_ambiguous_cli"], "allow_ambiguous_cli"
+            )
+        if "expected_serials" in raw_params:
+            serials = validate_android_serials(raw_params["expected_serials"])
+            if serials is None or len(serials) > 64:
+                raise FabricError("expected_serials must contain at most 64 ADB serials")
+            out_stop["expected_serials"] = sorted(serials)
+        if "expected_tart_identity" in raw_params:
+            out_stop["expected_tart_identity"] = validate_tart_identity(
+                raw_params["expected_tart_identity"]
             )
         return out_stop
 

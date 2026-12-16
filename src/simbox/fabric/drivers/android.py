@@ -45,6 +45,7 @@ from simbox.core.validate import (
 )
 from simbox.errors import FabricError, SimboxError
 from simbox.fabric.models import (
+    ADB_SERIAL_RE,
     BackendKind,
     DeviceSpec,
     DriverActionResult,
@@ -52,6 +53,7 @@ from simbox.fabric.models import (
     NodeCapabilityManifest,
     NodeStatus,
     StepKind,
+    validate_android_serials,
     validate_fabric_slug,
 )
 from simbox.fabric.protocol import (
@@ -118,7 +120,6 @@ _ANDROID_API_VERSION_RE = re.compile(
     r"^android-([0-9]{1,4})(?:\.([0-9]{1,2}))?(?:$|[-_])",
     re.ASCII | re.IGNORECASE,
 )
-_ADB_SERIAL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}\Z", re.ASCII)
 _SAFE_SDK_SEG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z", re.ASCII)
 _SYSTEM_IMAGE_PKG_RE = re.compile(
     r"^system-images;android-[A-Za-z0-9][A-Za-z0-9._-]{0,63};"
@@ -292,31 +293,6 @@ def _remaining_timeout(default_timeout: float, deadline: float | None) -> float:
 def _check_deadline(deadline: float | None) -> None:
     if deadline is not None and time.monotonic() >= deadline:
         raise _DeadlineExpired("Android operation timed out before completing.")
-
-
-def _validate_expected_serials(expected_serials: object) -> frozenset[str] | None:
-    """Validate optional ``expected_serials`` collection for bound Android stop operations."""
-    if expected_serials is None:
-        return None
-    if isinstance(expected_serials, (str, bytes, bytearray, Mapping)) or not isinstance(
-        expected_serials, Collection
-    ):
-        raise FabricError(
-            "expected_serials must be a collection of non-empty ADB serial strings or None, "
-            f"got {type(expected_serials).__name__}"
-        )
-    normalized: set[str] = set()
-    for item in expected_serials:
-        if not isinstance(item, str):
-            raise FabricError(f"expected_serials items must be strings, got {type(item).__name__}")
-        clean = item.strip()
-        if not clean or not _ADB_SERIAL_RE.match(clean):
-            raise FabricError(
-                f"Invalid ADB serial {item!r} in expected_serials",
-                hint="Provide valid ADB serial tokens such as 'emulator-5554'.",
-            )
-        normalized.add(clean.lower())
-    return frozenset(normalized)
 
 
 def _validate_android_gpu_mode(gpu_mode: object) -> str:
@@ -694,7 +670,7 @@ def _parse_adb_devices_output(stdout: str) -> list[_AdbDevice]:
         if len(parts) < 2:
             continue
         serial = parts[0]
-        if not _ADB_SERIAL_RE.match(serial) or serial in seen_serials:
+        if not ADB_SERIAL_RE.match(serial) or serial in seen_serials:
             continue
         adb_state = parts[1].strip().lower()
         if not adb_state:
@@ -5362,7 +5338,7 @@ class AndroidDriver:
         clean_name = validate_driver_device_name(device_name)
         if not isinstance(dry_run, bool):
             raise FabricError(f"dry_run must be a bool, got {type(dry_run).__name__}")
-        allowed_serials = _validate_expected_serials(expected_serials)
+        allowed_serials = validate_android_serials(expected_serials)
 
         started = time.monotonic()
         if dry_run:

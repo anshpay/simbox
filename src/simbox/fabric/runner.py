@@ -251,8 +251,23 @@ def apply_spec_policies_to_manifests(
         if cfg is None:
             out.append(manifest)
             continue
+        if cfg.backend is not manifest.backend:
+            out.append(
+                replace(
+                    manifest,
+                    status=NodeStatus.OFFLINE,
+                    warnings=(
+                        *manifest.warnings,
+                        sanitize_warning(
+                            f"Node '{manifest.node_id}' backend mismatch with simbox.toml"
+                        ),
+                    ),
+                )
+            )
+            continue
         is_remote = bool(
-            cfg.ssh_host
+            any(lbl.strip().lower() == "remote" for lbl in manifest.labels)
+            or cfg.ssh_host
             or cfg.endpoint
             or any(lbl.strip().lower() == "remote" for lbl in cfg.labels)
         )
@@ -302,9 +317,12 @@ def discover_fabric_executors(
     executors: dict[str, SimboxDriver] = {}
     manifests: list[NodeCapabilityManifest] = []
 
-    for backend in active_registry.backends():
+    for backend, manifest in zip(
+        active_registry.backends(), active_registry.probe_all(), strict=True
+    ):
         driver = active_registry.get(backend)
-        manifest = active_registry.probe_driver(driver, backend=backend)
+        if manifest.node_id in executors or manifest.backend is not backend:
+            raise FabricError(f"Invalid local driver binding for {manifest.node_id!r}")
         executors[manifest.node_id] = driver
         manifests.append(manifest)
 
@@ -333,7 +351,17 @@ def plan_fabric_step(
     """Route ``request`` across ``nodes`` enforcing unbypassable Apple-hardware provenance."""
     if not isinstance(request, FabricStepRequest):
         raise FabricError(f"request must be a FabricStepRequest, got {type(request).__name__}")
-    router = PolicyRouter(policy)
+    requirements = step_requirements(request, nodes, remote_executors=remote_executors)
+    return PolicyRouter(policy).select_node(nodes, requirements)
+
+
+def step_requirements(
+    request: FabricStepRequest,
+    nodes: Sequence[NodeCapabilityManifest],
+    *,
+    remote_executors: Mapping[str, RemoteMeshDriver] | None = None,
+) -> RouteRequirements:
+    """Apply node, worker enrollment and opt-in constraints before scoring."""
     node_list = list(nodes)
     known_ids = {n.node_id for n in node_list}
 
@@ -347,7 +375,16 @@ def plan_fabric_step(
             )
         exclude.update(nid for nid in known_ids if nid != request.target_node_id)
 
-    missing_exec_opt_in: list[str] = []
+    if request.expected_enrollment_id is not None:
+        matches = {
+            nid
+            for nid, driver in (remote_executors or {}).items()
+            if driver.enrollment_id == request.expected_enrollment_id
+        }
+        if not matches.intersection(known_ids - exclude):
+            raise FabricError("Remote enrollment_id mismatch for requested fabric nodes")
+        exclude.update(known_ids - matches)
+
     if remote_executors:
         for nid, rdrv in remote_executors.items():
             if "run-step" not in rdrv.mesh_features:
@@ -360,9 +397,8 @@ def plan_fabric_step(
                         ),
                     )
                 exclude.add(nid)
-                missing_exec_opt_in.append(nid)
 
-    reqs = RouteRequirements(
+    return RouteRequirements(
         step=request.step,
         platform=request.platform,
         runtime=request.runtime,
@@ -372,21 +408,29 @@ def plan_fabric_step(
         required_labels=request.required_labels,
         exclude_nodes=tuple(sorted(exclude)),
     )
-    return router.select_node(node_list, reqs)
 
 
 def _resolve_contained_local(root: Path, rel_posix: str, *, must_exist: bool) -> Path:
-    resolved_root = root.resolve(strict=True)
-    candidate = resolved_root if rel_posix == "." else (resolved_root / rel_posix)
-    if must_exist:
-        if not os.path.lexists(candidate):
-            raise FabricError(f"Path {rel_posix!r} does not exist under workspace {resolved_root}")
-        resolved = candidate.resolve(strict=True)
-    else:
-        resolved = candidate.resolve(strict=False)
+    try:
+        resolved_root = root.resolve(strict=True)
+        resolved = (resolved_root / rel_posix).resolve(strict=must_exist)
+    except FileNotFoundError as exc:
+        raise FabricError(f"Path {rel_posix!r} does not exist under workspace {root}") from exc
+    except (OSError, RuntimeError) as exc:
+        raise FabricError(f"Cannot resolve {rel_posix!r} under workspace {root}: {exc}") from exc
     if not resolved.is_relative_to(resolved_root):
         raise FabricError(f"Path {rel_posix!r} escapes workspace root {resolved_root}")
     return resolved
+
+
+def validate_workflow_command(command: Sequence[str]) -> tuple[str, ...]:
+    """Validate executable policy before planning or dispatching a workflow."""
+    argv = validate_step_command(command)
+    if not argv[0].strip():
+        raise FabricError("Workflow command executable cannot be blank")
+    if argv[0] != "./gradlew" and argv[0] not in _ALLOWED_STEP_TOOLS:
+        raise FabricError(f"Disallowed build/test tool {argv[0]!r}")
+    return argv
 
 
 def _resolve_local_step_tool(command: Sequence[str], *, workspace_root: Path) -> list[str]:
@@ -548,6 +592,8 @@ def _plan_remote_reattach_decision(
     and requires ``reattach_only=True`` so unknown ``op_id`` values never dispatch
     fresh operations to offline or disabled nodes.
     """
+    if any("backend mismatch with simbox.toml" in w for w in pinned_manifest.warnings):
+        raise FabricError(f"Configured backend mismatch for {pinned_manifest.node_id!r}")
     if spec is not None and any(
         n.name == pinned_manifest.node_id and not n.enabled for n in spec.nodes
     ):
@@ -654,7 +700,7 @@ def run_fabric_step(
     }
 
     decision: RouteDecision
-    reattach_only = False
+    reattach_only = request.op_id is not None
     if request.op_id is not None:
         # Explicit op_id reattachment is strictly a remote mesh recovery flow and must NEVER
         # fall through to local execution; offline reattachment passes reattach_only=True so
@@ -695,7 +741,6 @@ def run_fabric_step(
                 effective_policy=effective_policy,
                 spec=spec,
             )
-            reattach_only = True
     else:
         decision = plan_fabric_step(
             request, active_nodes, policy=effective_policy, remote_executors=remote_map
@@ -800,9 +845,7 @@ def run_fabric_step(
             artifact_id=clean_aid,
             recorded_at=utc_now_iso(),
         )
-        if effective_policy.require_provenance_audit:
-            append_provenance_audit(paths.home / "fabric" / "provenance.jsonl", prov_rec)
-        return ExecutionReceipt(
+        receipt = ExecutionReceipt(
             ok=res.ok,
             step=request.step,
             node_id=selected.node_id,
@@ -839,8 +882,31 @@ def run_fabric_step(
             data=dict(res.data),
         )
 
+        if effective_policy.require_provenance_audit:
+            try:
+                append_provenance_audit(paths.home / "fabric" / "provenance.jsonl", prov_rec)
+            except (SimboxError, OSError) as exc:
+                # The worker has already executed. Preserve its receipt even when
+                # local audit publication fails, so recovery never needs a rerun.
+                error = sanitize_detail(f"Provenance audit failed: {exc}")
+                return replace(
+                    receipt,
+                    ok=False,
+                    detail=error,
+                    data={
+                        **receipt.data,
+                        "audit_error": error,
+                        "operation_ok": receipt.ok,
+                        "operation_detail": receipt.detail,
+                    },
+                )
+        return receipt
+
     # Local node execution
-    ws_root = (request.workspace_root or Path.cwd()).resolve(strict=True)
+    try:
+        ws_root = (request.workspace_root or Path.cwd()).resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise FabricError(f"Cannot resolve workspace_root: {exc}") from exc
     if not ws_root.is_dir():
         raise FabricError(f"workspace_root is not a directory: {ws_root}")
     resolved_cwd = _resolve_contained_local(ws_root, request.cwd, must_exist=True)
@@ -929,5 +995,7 @@ __all__ = [
     "enforce_mandatory_policy",
     "plan_fabric_step",
     "run_fabric_step",
+    "step_requirements",
     "validate_executor_binding",
+    "validate_workflow_command",
 ]

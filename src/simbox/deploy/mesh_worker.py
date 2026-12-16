@@ -1598,6 +1598,8 @@ def execute_mesh_job(
                     dry_run=params["dry_run"],
                     by_uuid=params.get("by_uuid"),
                     allow_ambiguous_cli=params.get("allow_ambiguous_cli"),
+                    expected_serials=params.get("expected_serials"),
+                    expected_tart_identity=params.get("expected_tart_identity"),
                 ),
             )
         if op == "launch_app":

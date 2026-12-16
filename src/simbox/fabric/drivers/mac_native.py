@@ -1147,7 +1147,9 @@ class MacNativeDriver:
         return str(entry["identifier"])
 
     def ensure_device(self, spec: DeviceSpec, *, dry_run: bool = False) -> DriverActionResult:
-        """Ensure the declared macOS simulator device exists, creating it if absent."""
+        """Ensure the declared CoreSimulator device exists, creating it if absent."""
+        if isinstance(spec, DeviceSpec) and spec.platform.lower() == "macos":
+            raise FabricError("mac-native cannot create macOS VMs with simctl")
         if not isinstance(spec, DeviceSpec):
             raise FabricError(f"spec must be a DeviceSpec, got {type(spec).__name__}")
         if not isinstance(dry_run, bool):

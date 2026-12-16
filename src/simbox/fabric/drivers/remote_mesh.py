@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import json
 import os
 import secrets
 import tempfile
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -81,6 +82,7 @@ from simbox.fabric.protocol import (
     validate_driver_path,
     validate_driver_preset,
 )
+from simbox.fabric.topology_operations import TopologyOperations
 from simbox.paths import SimboxPaths
 
 if TYPE_CHECKING:
@@ -832,6 +834,20 @@ class RemoteMeshDriver:
         )
         self._paths = paths
         self._mesh_features = validate_mesh_features(mesh_features)
+        self._operations: TopologyOperations | None = None
+
+    def for_topology(self, paths: SimboxPaths, project: str, device: str) -> RemoteMeshDriver:
+        """Scope recovery to one logical device without mutating the shared executor."""
+        driver = copy.copy(self)
+        driver._operations = TopologyOperations(
+            paths.home / "fabric", project, device, self._client.origin
+        )
+        return driver
+
+    def _submit_lifecycle(self, request: MeshJobRequest) -> MeshJobResult:
+        if self._operations is None:
+            return self._client.submit_job(request)
+        return self._operations.submit(request, self._client.submit_job)
 
     @property
     def node_id(self) -> str:
@@ -892,18 +908,13 @@ class RemoteMeshDriver:
                     return
                 observed_ops.add(raw_val)
 
-            if isinstance(raw_boot_op, str):
-                if raw_boot_op:
-                    observed_ops.add(raw_boot_op)
-            elif raw_boot_op is not None:
-                has_conflict = True
-            if "did_transition" in merged_data:
-                _check_op(worker_op_id)
+            _check_op(raw_boot_op)
+            _check_op(worker_op_id)
             for nested_key in ("boot_transition", "boot"):
                 nested_val = merged_data.get(nested_key)
                 if isinstance(nested_val, Mapping):
                     _check_op(nested_val.get("op_id"))
-            if len(observed_ops) > 1 or (has_empty_op and bool(observed_ops)):
+            if len(observed_ops) > 1 or has_empty_op:
                 has_conflict = True
             if has_conflict:
                 merged_data["boot_op_id_conflict"] = True
@@ -935,8 +946,39 @@ class RemoteMeshDriver:
             data=sanitize_json_data(merged_data),
         )
 
+    @staticmethod
+    def probe_snapshot(drivers: Sequence[RemoteMeshDriver]) -> list[NodeCapabilityManifest]:
+        """Share one live inventory per console client across explicit bindings."""
+        inventories: dict[RemoteMeshClient, dict[str, MeshNodeRecord]] = {}
+        manifests = []
+        for driver in drivers:
+            client = driver._client
+            if client not in inventories:
+                try:
+                    records = client.list_nodes()
+                except (SimboxError, OSError, ValueError, RuntimeError):
+                    records = []
+                inventory = {record.node_id: record for record in records}
+                if len(inventory) != len(records):
+                    raise FabricError("Duplicate remote node_id in console inventory")
+                inventories[client] = inventory
+            record = inventories[client].get(driver.node_id)
+            if record is not None and record.enrollment_id != driver.enrollment_id:
+                raise FabricError(f"Remote enrollment_id mismatch for {driver.node_id!r}")
+            manifests.append(driver._probe_capabilities(snapshot=inventories[client]))
+        return manifests
+
     def probe_capabilities(
         self, *, node_id: str | None = None, labels: tuple[str, ...] = ()
+    ) -> NodeCapabilityManifest:
+        return self._probe_capabilities(node_id=node_id, labels=labels)
+
+    def _probe_capabilities(
+        self,
+        *,
+        node_id: str | None = None,
+        labels: tuple[str, ...] = (),
+        snapshot: Mapping[str, MeshNodeRecord] | None = None,
     ) -> NodeCapabilityManifest:
         if node_id is not None:
             validate_fabric_slug(node_id, "node_id")
@@ -944,9 +986,13 @@ class RemoteMeshDriver:
             raise FabricError(f"labels must be a tuple of strings, got {type(labels).__name__}")
         forced = merge_labels(self._labels, _strip_local_labels(labels))
         try:
-            record = next(
-                (item for item in self._client.list_nodes() if item.node_id == self._node_id),
-                None,
+            record = (
+                snapshot.get(self._node_id)
+                if snapshot is not None
+                else next(
+                    (item for item in self._client.list_nodes() if item.node_id == self._node_id),
+                    None,
+                )
             )
             if record is None:
                 return _offline_remote_manifest(
@@ -959,8 +1005,8 @@ class RemoteMeshDriver:
                         f"{self._client.origin}"
                     ),
                 )
-            if self._enrollment_id is not None and (
-                record.enrollment_id != self._enrollment_id
+            if (
+                (self._enrollment_id is not None and record.enrollment_id != self._enrollment_id)
                 or record.backend is not self._backend
                 or record.provenance is not self._provenance
             ):
@@ -988,10 +1034,20 @@ class RemoteMeshDriver:
                     labels=combined,
                     warning=f"Remote mesh node {self._node_id!r} is offline{age}",
                 )
-            if record.manifest is not None:
-                return normalize_remote_manifest(
-                    record.manifest.to_dict(), node_id=self._node_id, forced_labels=combined
+
+            def pinned_manifest(raw: Mapping[str, Any]) -> NodeCapabilityManifest:
+                manifest = normalize_remote_manifest(
+                    raw, node_id=self._node_id, forced_labels=combined
                 )
+                if (
+                    manifest.backend is not self._backend
+                    or manifest.provenance is not self._provenance
+                ):
+                    raise FabricError("Manifest does not match pinned backend or provenance")
+                return manifest
+
+            if record.manifest is not None:
+                return pinned_manifest(record.manifest.to_dict())
             probe_res = self._client.submit_job(
                 MeshJobRequest(
                     node_id=self._node_id,
@@ -1012,9 +1068,7 @@ class RemoteMeshDriver:
                     and "status" in raw_manifest
                     and "host_os" in raw_manifest
                 ):
-                    return normalize_remote_manifest(
-                        raw_manifest, node_id=self._node_id, forced_labels=combined
-                    )
+                    return pinned_manifest(raw_manifest)
             return _offline_remote_manifest(
                 node_id=self._node_id,
                 backend=self._backend,
@@ -1069,7 +1123,7 @@ class RemoteMeshDriver:
             raise FabricError(f"dry_run must be a bool, got {type(dry_run).__name__}")
         effective_op_id = self._resolve_op_id(op_id)
         started = time.monotonic()
-        res = self._client.submit_job(
+        res = self._submit_lifecycle(
             MeshJobRequest(
                 node_id=self._node_id,
                 enrollment_id=self._enrollment_id,
@@ -1126,7 +1180,7 @@ class RemoteMeshDriver:
             )
         effective_op_id = self._resolve_op_id(op_id)
         started = time.monotonic()
-        res = self._client.submit_job(
+        res = self._submit_lifecycle(
             MeshJobRequest(
                 node_id=self._node_id,
                 enrollment_id=self._enrollment_id,
@@ -1151,6 +1205,8 @@ class RemoteMeshDriver:
         dry_run: bool = False,
         by_uuid: bool | None = None,
         allow_ambiguous_cli: bool | None = None,
+        expected_serials: Collection[str] | None = None,
+        expected_tart_identity: str | None = None,
         op_id: str | None = None,
     ) -> DriverActionResult:
         clean_name = validate_driver_device_name(device_name)
@@ -1164,13 +1220,17 @@ class RemoteMeshDriver:
                 f"got {type(allow_ambiguous_cli).__name__}"
             )
         params: dict[str, Any] = {"device_name": clean_name, "dry_run": dry_run}
+        if expected_serials is not None:
+            params["expected_serials"] = expected_serials
+        if expected_tart_identity is not None:
+            params["expected_tart_identity"] = expected_tart_identity
         if by_uuid is not None:
             params["by_uuid"] = by_uuid
         if allow_ambiguous_cli is not None:
             params["allow_ambiguous_cli"] = allow_ambiguous_cli
         effective_op_id = self._resolve_op_id(op_id)
         started = time.monotonic()
-        res = self._client.submit_job(
+        res = self._submit_lifecycle(
             MeshJobRequest(
                 node_id=self._node_id,
                 enrollment_id=self._enrollment_id,

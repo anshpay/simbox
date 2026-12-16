@@ -26,7 +26,7 @@ from simbox.fabric.drivers.remote_mesh import (
     RemoteMeshDriver,
     build_remote_mesh_executors,
 )
-from simbox.fabric.mesh_protocol import validate_enrollment_id
+from simbox.fabric.mesh_protocol import MeshOperationError, validate_enrollment_id
 from simbox.fabric.models import (
     MAX_JSON_DEPTH,
     MAX_SLUG_LENGTH,
@@ -45,7 +45,9 @@ from simbox.fabric.models import (
     TopologyApplyResult,
     TopologyPlan,
     is_uuid_identifier,
+    validate_android_serials,
     validate_fabric_slug,
+    validate_tart_identity,
 )
 from simbox.fabric.protocol import (
     DriverRegistry,
@@ -578,11 +580,13 @@ def _apply_spec_node_policies(
             enforced.append(manifest)
             continue
 
-        is_remote = _is_configured_remote_node(node_spec)
-        is_disabled = not node_spec.enabled
+        is_remote = _is_configured_remote_node(node_spec) or any(
+            label.strip().lower() == "remote" for label in manifest.labels
+        )
+        is_disabled = not node_spec.enabled or manifest.backend is not node_spec.backend
 
         base_labels = manifest.labels
-        spec_labels = node_spec.labels
+        spec_labels = node_spec.labels if manifest.backend is node_spec.backend else ()
         if is_remote:
             base_labels = tuple(lbl for lbl in base_labels if lbl.strip().lower() != "local")
             spec_labels = tuple(lbl for lbl in spec_labels if lbl.strip().lower() != "local")
@@ -668,15 +672,7 @@ def _discover_mesh(
                 raise FabricError(f"Invalid RemoteMeshDriver binding for node {key!r}")
             if driver.enrollment_id is None:
                 raise FabricError(f"Missing remote enrollment_id for node {key!r}")
-            observed = driver.probe_capabilities()
-            if observed.node_id != key:
-                raise FabricError(f"Remote executor node_id mismatch for {key!r}")
-            if observed.status not in _OPERATIONAL_NODE_STATUSES:
-                raise FabricError(
-                    f"Cannot verify remote executor {key!r} and its enrollment_id",
-                    hint=" ".join(observed.warnings),
-                )
-            manifests.append(observed)
+        manifests = RemoteMeshDriver.probe_snapshot(tuple(drivers.values()))
 
     local_ids = {node.node_id for node in local}
     configured = {node.name: node.backend for node in spec.nodes}
@@ -1518,6 +1514,15 @@ def _validate_device_state_entry(
         )
     elif "enrollment_id" in raw_entry or "provenance" in raw_entry:
         raise FabricError(f"Missing remote marker for {field_prefix}")
+    if "expected_serials" in raw_entry:
+        serials = raw_entry["expected_serials"]
+        if backend is not BackendKind.ANDROID or not isinstance(serials, list) or len(serials) > 1:
+            raise FabricError(f"Invalid {field_prefix}.expected_serials")
+        entry["expected_serials"] = sorted(validate_android_serials(serials) or ())
+    if "tart_identity" in raw_entry:
+        if backend is not BackendKind.MAC_TART_VM:
+            raise FabricError(f"Invalid {field_prefix}.tart_identity")
+        entry["tart_identity"] = validate_tart_identity(raw_entry["tart_identity"])
     if raw_unconfirmed:
         entry["ownership_unconfirmed"] = True
     return entry
@@ -1885,6 +1890,11 @@ def _check_recovery_capacity(
     ]
     if not planned:
         return
+    for row in planned:
+        if row["backend"] == BackendKind.ANDROID.value:
+            row["expected_serials"] = ["x" * 128]
+        if row["backend"] == BackendKind.MAC_TART_VM.value:
+            row["tart_identity"] = "a" * 64
     projected = dict(projects)
     projected[spec.project_name] = {
         "project_name": spec.project_name,
@@ -1901,6 +1911,47 @@ def _check_recovery_capacity(
             "projects": projected,
         },
     )
+
+
+def _boot_stop_pins(
+    backend: BackendKind,
+    transition: Mapping[str, Any] | None,
+    result: DriverActionResult | None = None,
+) -> dict[str, Any]:
+    """Only a single consistent, scoped boot identity may authorize a later stop."""
+    records = [transition or {}]
+    if result is not None:
+        records.append(result.data)
+        embedded = result.data.get("boot_transition")
+        if isinstance(embedded, Mapping):
+            records.append(embedded)
+    if backend is BackendKind.ANDROID:
+        serials = validate_android_serials(
+            [rec["serial"] for rec in records if rec.get("serial") is not None]
+        )
+        return {"expected_serials": sorted(serials) if serials and len(serials) == 1 else []}
+    if backend is BackendKind.MAC_TART_VM:
+        pins = {
+            validate_tart_identity(rec["tart_identity"])
+            for rec in records
+            if rec.get("tart_identity") is not None
+        }
+        if len(pins) == 1:
+            return {"tart_identity": next(iter(pins))}
+    return {}
+
+
+def _stop_options(backend: BackendKind, rec: Mapping[str, Any] | None) -> dict[str, Any]:
+    if backend is BackendKind.ANDROID:
+        # An empty allowlist permits confirming absence, never killing a replacement.
+        return {"expected_serials": tuple((rec or {}).get("expected_serials", ()))}
+    if backend is BackendKind.MAC_TART_VM:
+        if not rec or "tart_identity" not in rec:
+            raise FabricError(
+                "Cannot safely stop Tart VM without a saved TART_HOME and VM identity"
+            )
+        return {"expected_tart_identity": rec["tart_identity"]}
+    return {}
 
 
 def _normalize_physical_id(raw: str) -> str:
@@ -2261,6 +2312,13 @@ def _should_rollback_boot_result(
     return bool(result.ok)
 
 
+def _failure_data(exc: BaseException) -> dict[str, Any]:
+    data: dict[str, Any] = {"error_type": type(exc).__name__}
+    if isinstance(exc, MeshOperationError):
+        data.update(op_id=exc.op_id, outcome=exc.outcome, code=exc.code)
+    return data
+
+
 def _node_id_mismatch_error(
     result: DriverActionResult,
     *,
@@ -2573,6 +2631,10 @@ def _rollback_and_persist_apply_state(
                     continue
                 try:
                     rb_driver, _ = bound_local_drivers[(node_id, backend)]
+                    if isinstance(rb_driver, RemoteMeshDriver):
+                        rb_driver = rb_driver.for_topology(
+                            clean_paths, clean_spec.project_name, dev_name
+                        )
                     active_rb_rec = active_devices_state.get(target_key) or prior_owned_devices.get(
                         target_key
                     )
@@ -2621,6 +2683,7 @@ def _rollback_and_persist_apply_state(
                         dry_run=False,
                         by_uuid=rb_by_uuid,
                         allow_ambiguous_cli=False,
+                        **_stop_options(backend, active_rb_rec),
                     )
                 except (SimboxError, OSError) as exc:
                     if record_errors:
@@ -2635,7 +2698,7 @@ def _rollback_and_persist_apply_state(
                                 action="rollback-stop",
                                 device=dev_name,
                                 detail=rb_err,
-                                data={"rollback": True, "error_type": type(exc).__name__},
+                                data={"rollback": True, **_failure_data(exc)},
                             )
                         )
                         errors.append(rb_err)
@@ -2687,6 +2750,13 @@ def _rollback_and_persist_apply_state(
             remaining_from_this_run = dict(active_devices_state)
         else:
             unconfirmed_keys = rollback.failed | (rollback_keys - rollback.stopped)
+            # A later failure may roll back new starts. It cannot restore stale
+            # teardown rights after ensure observed the previous run had ended.
+            unconfirmed_keys.update(
+                key
+                for key, entry in active_devices_state.items()
+                if entry.get("ownership_unconfirmed") and key in prior_owned_devices
+            )
             for key in unconfirmed_keys:
                 if key in active_devices_state:
                     remaining_from_this_run[key] = active_devices_state[key]
@@ -2715,7 +2785,10 @@ def _rollback_and_persist_apply_state(
             raise
         finally:
             persist_record_errors = effective_record_errors and not provenance_interrupted
-            prior_changed = set(prior_owned_devices.keys()) != prior_owned_initial_keys
+            previous = existing_projects.get(clean_spec.project_name, {}).get("devices", ())
+            prior_changed = set(prior_owned_devices.keys()) != prior_owned_initial_keys or any(
+                prior_owned_devices.get(_device_record_key(rec)) != rec for rec in previous
+            )
             if state_loaded and (
                 remaining_from_this_run or prior_changed or state_publication_attempted
             ):
@@ -2795,6 +2868,7 @@ class _BootProvisionalTracker:
         self._executed_routes_by_device = executed_routes_by_device
         self._unconfirmed_rollback_keys = unconfirmed_rollback_keys
         self._had_prior_route = dev.name in executed_routes_by_device
+        self.stop_pins: dict[str, Any] = {}
         self._rollback_key: _DeviceRecordKey | None = None
         self._active_key: _DeviceRecordKey | None = None
 
@@ -2873,6 +2947,7 @@ class _BootProvisionalTracker:
             state=state,
             ownership_unconfirmed=ownership_unconfirmed,
         )
+        entry.update(self.stop_pins)
         self._active_key = key
         self._active_devices_state[key] = entry
         if self._route is not None:
@@ -3012,6 +3087,7 @@ class _BootProvisionalTracker:
                     active_devices_state=self._active_devices_state,
                 )
                 if trans_other_owner is None and trans_alias is None:
+                    self.stop_pins = _boot_stop_pins(self._act.backend, transition)
                     self.set_rollback(trans_id)
                     self.set_active(trans_id, state="degraded", verified_uuid=trans_verified)
                 else:
@@ -3034,6 +3110,7 @@ class _BootProvisionalTracker:
         driver: SimboxDriver | None = None,
         transition_rec: Mapping[str, Any] | None = None,
         transition_resolved: bool = False,
+        ensure_already_running: bool = False,
     ) -> None:
         """Reconcile rollback and active ownership from ``boot_res`` on post-boot interrupt."""
         boot_mismatch = _node_id_mismatch_error(
@@ -3079,10 +3156,15 @@ class _BootProvisionalTracker:
         prior_is_unconfirmed = (
             isinstance(prior_entry, Mapping) and prior_entry.get("ownership_unconfirmed") is True
         )
+        self.stop_pins = _boot_stop_pins(self._act.backend, effective_transition, boot_res)
+        if boot_res.data.get("outcome") == "uncertain":
+            self.set_rollback(target_id, confirmed=False)
+            self.set_active(target_id, verified_uuid=target_verified, ownership_unconfirmed=True)
+            return
         if not _should_rollback_boot_result(
             boot_res,
             transition_rec=effective_transition,
-            require_affirmative=prior_is_unconfirmed,
+            require_affirmative=prior_is_unconfirmed or ensure_already_running,
         ):
             self.remove_rollback()
             self.remove_active()
@@ -3152,7 +3234,7 @@ def _execute_apply_boot_step(
                 action="ensure-device",
                 device=dev.name,
                 detail=err_msg,
-                data={"error_type": type(exc).__name__},
+                data=_failure_data(exc),
             )
         )
         errors.append(err_msg)
@@ -3211,6 +3293,15 @@ def _execute_apply_boot_step(
         else None
     )
     ensure_observed_not_running = _is_ensure_observed_not_running(ensure_res)
+    if (
+        prior_same_record is not None
+        and ensure_observed_not_running
+        and act.backend is not BackendKind.PHYSICAL_IOS
+    ):
+        prior_key = _device_record_key(prior_same_record)
+        prior_owned_devices[prior_key] = dict(
+            prior_same_record, ownership_unconfirmed=True, state="degraded"
+        )
     can_write_provisional_active = not prior_recs or (
         prior_same_record is not None
         and (prior_same_record.get("ownership_unconfirmed") is True or ensure_observed_not_running)
@@ -3304,7 +3395,7 @@ def _execute_apply_boot_step(
                     action="boot-device",
                     device=dev.name,
                     detail=err_msg,
-                    data={"error_type": type(exc).__name__},
+                    data=_failure_data(exc),
                 )
             )
             errors.append(err_msg)
@@ -3337,6 +3428,7 @@ def _execute_apply_boot_step(
             driver, boot_res=boot_res, boot_exc=None
         )
         boot_transition_resolved = True
+        provisional.stop_pins = _boot_stop_pins(act.backend, boot_transition_rec, boot_res)
         try:
             top_boot_udid = _extract_result_udid(boot_res)
             boot_udid = _extract_scoped_boot_udid(
@@ -3524,7 +3616,11 @@ def _execute_apply_boot_step(
             return False
 
         if isinstance(driver, RemoteMeshDriver) and boot_res.data.get("outcome") == "uncertain":
-            # Keep the provisional ownership quarantine. A lost reply cannot authorize stop.
+            # A lost reply cannot authorize stop, even if ensure observed a running device.
+            provisional.set_rollback(device_id, confirmed=False)
+            provisional.set_active(
+                device_id, verified_uuid=device_id_is_verified_uuid, ownership_unconfirmed=True
+            )
             errors.append(
                 _sanitize_error_message(
                     f"Uncertain remote boot for {dev.name!r} on {act.node_id}: {boot_res.detail}"
@@ -3541,7 +3637,7 @@ def _execute_apply_boot_step(
         did_confirm_transition = _should_rollback_boot_result(
             boot_res,
             transition_rec=boot_transition_rec,
-            require_affirmative=prior_is_unconfirmed,
+            require_affirmative=prior_is_unconfirmed or _is_ensure_already_running(ensure_res),
         )
         if did_confirm_transition:
             provisional.set_rollback(device_id)
@@ -3577,8 +3673,15 @@ def _execute_apply_boot_step(
                 return False
 
         provisional.remove_active()
-        preserve_unconfirmed = not did_confirm_transition and (
-            prior_is_unconfirmed or ensure_observed_not_running
+        preserve_unconfirmed = (
+            act.backend is not BackendKind.PHYSICAL_IOS
+            and not did_confirm_transition
+            and (
+                prior_entry is None
+                or prior_is_unconfirmed
+                or ensure_observed_not_running
+                or any(prior_entry.get(k) != v for k, v in provisional.stop_pins.items())
+            )
         )
         active_devices_state[final_key] = _build_device_state_entry(
             dev,
@@ -3591,6 +3694,7 @@ def _execute_apply_boot_step(
             state="degraded" if preserve_unconfirmed else "running",
             ownership_unconfirmed=preserve_unconfirmed,
         )
+        active_devices_state[final_key].update(provisional.stop_pins)
         resolved_device_ids[dev.name] = device_id
         if route is not None:
             executed_routes_by_device[dev.name] = route
@@ -3608,6 +3712,7 @@ def _execute_apply_boot_step(
                 driver=driver,
                 transition_rec=boot_transition_rec,
                 transition_resolved=boot_transition_resolved,
+                ensure_already_running=_is_ensure_already_running(ensure_res),
             )
         raise
 
@@ -3653,7 +3758,7 @@ def _execute_apply_pair_step(
                 action="pair",
                 device=watch_dev.name,
                 detail=err_msg,
-                data={"error_type": type(exc).__name__},
+                data=_failure_data(exc),
             )
         )
         errors.append(err_msg)
@@ -3913,6 +4018,8 @@ def apply_topology(
 
             driver, _ = bindings[(act.node_id, act.backend)]
             if act.action == "boot":
+                if isinstance(driver, RemoteMeshDriver):
+                    driver = driver.for_topology(clean_paths, clean_spec.project_name, dev.name)
                 ok_step = _execute_apply_boot_step(
                     clean_spec=clean_spec,
                     dev=dev,
@@ -4107,9 +4214,6 @@ def _plan_teardown_from_state(
             )
 
         selected_supplied = supplied_by_key.get((node_id, backend))
-        _check_saved_binding(rec, bindings)
-        if rec.get("is_remote") and node_id in _configured_disabled_node_ids(spec):
-            raise FabricError(f"Remote node {node_id!r} is disabled (enabled=false) in spec")
         if rec.get("ownership_unconfirmed") is True:
             if node_id in _configured_disabled_node_ids(spec):
                 raise FabricError(
@@ -4184,6 +4288,9 @@ def _plan_teardown_from_state(
             )
             continue
 
+        _check_saved_binding(rec, bindings)
+        if rec.get("is_remote") and node_id in _configured_disabled_node_ids(spec):
+            raise FabricError(f"Remote node {node_id!r} is disabled (enabled=false) in spec")
         if not rec.get("is_remote"):
             _validate_local_driver_binding(
                 bindings,
@@ -4248,19 +4355,25 @@ def teardown_topology(
     local_manifests = _probe_registry_parallel(active_registry)
     bindings = _build_bound_local_drivers(active_registry, local_manifests)
 
-    bindings.update(
-        _discover_mesh(
-            clean_spec,
-            remote_client,
-            remote_executors,
-            local=local_manifests,
-            supplied=validated_nodes or (),
-            paths=clean_paths,
-        )
-    )
-
     def _run_teardown() -> TopologyApplyResult:
         existing_state = load_topology_state(clean_paths)
+        project = existing_state.get("projects", {}).get(clean_spec.project_name, {})
+        if any(
+            rec.get("is_remote")
+            and not rec.get("ownership_unconfirmed")
+            and rec["backend"] != BackendKind.PHYSICAL_IOS.value
+            for rec in project.get("devices", ())
+        ):
+            bindings.update(
+                _discover_mesh(
+                    clean_spec,
+                    remote_client,
+                    remote_executors,
+                    local=local_manifests,
+                    supplied=validated_nodes or (),
+                    paths=clean_paths,
+                )
+            )
         plan, ordered_targets = _plan_teardown_from_state(
             clean_spec,
             existing_state,
@@ -4386,6 +4499,8 @@ def teardown_topology(
                     continue
 
                 driver, _ = bindings[(node_id, backend)]
+                if isinstance(driver, RemoteMeshDriver):
+                    driver = driver.for_topology(clean_paths, clean_spec.project_name, dev_name)
 
                 try:
                     stop_by_uuid = rec.get("device_id_kind") == "uuid" and is_uuid_identifier(
@@ -4397,6 +4512,7 @@ def teardown_topology(
                         dry_run=dry_run,
                         by_uuid=stop_by_uuid,
                         allow_ambiguous_cli=False,
+                        **_stop_options(backend, rec),
                     )
                 except (SimboxError, OSError) as exc:
                     err_msg = _sanitize_error_message(
@@ -4410,7 +4526,7 @@ def teardown_topology(
                             action="stop-device",
                             device=dev_name,
                             detail=err_msg,
-                            data={"error_type": type(exc).__name__},
+                            data=_failure_data(exc),
                         )
                     )
                     errors.append(err_msg)

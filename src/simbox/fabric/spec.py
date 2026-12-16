@@ -21,10 +21,10 @@ from simbox.core.validate import (
     validate_finite_float,
     validate_int_range,
     validate_port,
-    validate_positive_timeout,
     validate_ssh_user,
 )
 from simbox.errors import FabricError
+from simbox.fabric.mesh_protocol import validate_exec_timeout
 from simbox.fabric.models import (
     DEFAULT_APPLE_HARDWARE_STEPS,
     BackendKind,
@@ -740,15 +740,14 @@ def _parse_workflows_section(doc: Mapping[str, Any]) -> tuple[WorkflowStepSpec, 
         timeout_seconds = 300.0
         if "timeout_seconds" in entry:
             try:
-                timeout_seconds = validate_positive_timeout(
+                timeout_seconds = validate_exec_timeout(
                     entry["timeout_seconds"],
-                    f"{section}.timeout_seconds",
-                    error_cls=FabricError,
+                    field_name=f"{section}.timeout_seconds",
                 )
             except FabricError as exc:
                 raise _with_hint(
                     exc,
-                    f"Set {section}.timeout_seconds to a finite number > 0.",
+                    f"Set {section}.timeout_seconds to a finite number between 1 and 1800.",
                 ) from exc
 
         try:

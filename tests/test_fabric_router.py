@@ -1867,3 +1867,44 @@ class TestSlice4ARoutingInvariants:
         assert any("mem=unknown" in r for r in decision.reasons)
         decision_one = router.select_node([one_gib_mem], RouteRequirements(step=StepKind.BUILD))
         assert any("mem=1.0GB" in r for r in decision_one.reasons)
+
+
+def test_audit_appends_avoid_rescans_and_notice_rewrites(tmp_path: Path) -> None:
+    log = tmp_path / "audit.jsonl"
+    records = [TestAppendProvenanceAudit()._sample_record(f"node-{i}") for i in range(40)]
+    with patch.object(router_module.os, "read", wraps=os.read) as read:
+        for record in records:
+            append_provenance_audit(log, record)
+        assert all(call.args[1] == 1 for call in read.call_args_list)
+    lines = log.read_bytes().splitlines(keepends=True)
+    log.write_bytes(lines[0])
+    append_provenance_audit(log, records[-1])
+    append_provenance_audit(log, records[0])
+    assert log.read_bytes() == lines[0] + lines[-1]
+
+
+def test_runtime_reconciliation_uses_linear_alias_lookups(monkeypatch: pytest.MonkeyPatch) -> None:
+    comparisons = 0
+
+    class Counted(str):
+        __hash__ = str.__hash__
+
+        def __eq__(self, other: object) -> bool:
+            nonlocal comparisons
+            comparisons += 1
+            return super().__eq__(other)
+
+        def __ne__(self, other: object) -> bool:
+            return not self == other
+
+    aliases = {}
+    for i in range(200):
+        for platform in ("ios", None):
+            token = f"{platform}-{i}"
+            aliases[token] = router_module.ParsedRuntime(
+                token, platform, Counted(str(i)), Counted(f"B{i}")
+            )
+    monkeypatch.setattr(router_module, "parse_runtime_token", aliases.get)
+    records = router_module._reconcile_advertised_runtimes(tuple(aliases))
+    assert len(records) == 200 and all(rec.platform == "ios" for rec in records)
+    assert comparisons < 20 * len(aliases)

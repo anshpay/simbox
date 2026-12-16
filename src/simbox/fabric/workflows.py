@@ -11,7 +11,6 @@ from simbox.fabric.drivers.remote_mesh import RemoteMeshClient
 from simbox.fabric.mesh_protocol import (
     DEFAULT_MESH_JOB_TIMEOUT_SECONDS,
     validate_exec_timeout,
-    validate_step_command,
     validate_step_env,
 )
 from simbox.fabric.models import (
@@ -26,7 +25,12 @@ from simbox.fabric.models import (
     validate_fabric_slug,
 )
 from simbox.fabric.protocol import SimboxDriver
-from simbox.fabric.runner import ExecutionReceipt, FabricStepRequest, run_fabric_step
+from simbox.fabric.runner import (
+    ExecutionReceipt,
+    FabricStepRequest,
+    run_fabric_step,
+    validate_workflow_command,
+)
 from simbox.paths import SimboxPaths
 
 _SPECIALIZED = {"verify": "verify", "sweep": "sweep", "snapshot": "state", "boot": "up"}
@@ -123,15 +127,13 @@ def resolve_workflow_step(
         workflow, {d.name: d for d in spec.devices}, enforce_mandatory_policy(spec.policy)
     )
     command = base.command if command_override is None else command_override
-    if workflow.kind.value not in _SPECIALIZED:
-        if not command:
-            raise FabricError(
-                f"Workflow {workflow_name!r} requires a command",
-                hint=f"Set command in [workflows.{workflow_name}] or pass argv after '--'.",
-            )
-        command = validate_step_command(command)
-        if not command[0].strip():
-            raise FabricError("Workflow command executable cannot be blank")
+    if workflow.kind.value not in _SPECIALIZED and not command:
+        raise FabricError(
+            f"Workflow {workflow_name!r} requires a command",
+            hint=f"Set command in [workflows.{workflow_name}] or pass argv after '--'.",
+        )
+    if command or command_override is not None:
+        command = validate_workflow_command(command)
     preferences = base.preferred_backends
     if backend_override is not None:
         preferences = (
@@ -202,6 +204,12 @@ def execute_named_workflow(
             f"Workflow {workflow_name!r} requires 'simbox {specialized}'",
             hint=f"Run 'simbox {specialized} --help' for the required options.",
         )
+    if (
+        isinstance(required_labels, (str, bytes))
+        or not isinstance(required_labels, Sequence)
+        or not all(isinstance(label, str) for label in required_labels)
+    ):
+        raise FabricError("required_labels must be a sequence of label strings")
     request = FabricStepRequest(
         step=resolved.kind,
         command=resolved.command,

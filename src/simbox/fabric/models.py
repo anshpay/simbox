@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import Any
@@ -40,6 +40,7 @@ _UUID_RE = re.compile(
     r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\Z",
     re.ASCII,
 )
+ADB_SERIAL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}\Z", re.ASCII)
 _ANDROID_TRANSIENT_SERIAL_RE = re.compile(r"^emulator-[0-9]+\Z", re.ASCII | re.IGNORECASE)
 
 VALID_ARTIFACT_KINDS: frozenset[str] = frozenset(
@@ -184,6 +185,31 @@ def validate_fabric_slug(value: object, field_name: str) -> str:
 def is_uuid_identifier(value: str) -> bool:
     """Return True if ``value`` is a canonical 36-character ASCII UUID string."""
     return isinstance(value, str) and _UUID_RE.match(value) is not None
+
+
+def validate_android_serials(expected_serials: object) -> frozenset[str] | None:
+    """Validate optional ``expected_serials`` collection for bound Android stop operations."""
+    if expected_serials is None:
+        return None
+    if isinstance(expected_serials, (str, bytes, bytearray, Mapping)) or not isinstance(
+        expected_serials, Collection
+    ):
+        raise FabricError(
+            "expected_serials must be a collection of non-empty ADB serial strings or None, "
+            f"got {type(expected_serials).__name__}"
+        )
+    normalized: set[str] = set()
+    for item in expected_serials:
+        if not isinstance(item, str):
+            raise FabricError(f"expected_serials items must be strings, got {type(item).__name__}")
+        clean = item.strip()
+        if not clean or not ADB_SERIAL_RE.match(clean):
+            raise FabricError(
+                f"Invalid ADB serial {item!r} in expected_serials",
+                hint="Provide valid ADB serial tokens such as 'emulator-5554'.",
+            )
+        normalized.add(clean.lower())
+    return frozenset(normalized)
 
 
 def is_android_transient_serial(value: str) -> bool:
@@ -331,6 +357,11 @@ def _validate_sha256(value: object, field_name: str) -> str:
     if not _SHA256_HEX_RE.match(value):
         raise FabricError(f"{field_name} must be a 64-character lowercase hex SHA-256 digest")
     return value
+
+
+def validate_tart_identity(value: object) -> str:
+    """Validate an opaque binding to a Tart store and VM instance."""
+    return _validate_sha256(value, "tart_identity")
 
 
 def _validate_rel_path(value: object, field_name: str) -> str:
@@ -2265,6 +2296,7 @@ class TopologyApplyResult:
 
 
 __all__ = [
+    "ADB_SERIAL_RE",
     "DEFAULT_APPLE_HARDWARE_STEPS",
     "EMPTY_SHA256",
     "VALID_ARTIFACT_KINDS",
@@ -2298,7 +2330,9 @@ __all__ = [
     "is_apple_hardware_provenance",
     "is_case_insensitive_simlock_key",
     "is_uuid_identifier",
+    "validate_android_serials",
     "validate_bundle_identifier",
     "validate_fabric_slug",
+    "validate_tart_identity",
     "validate_tart_oci_ref",
 ]

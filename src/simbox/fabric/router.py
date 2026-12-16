@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -12,6 +13,7 @@ import stat
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -310,21 +312,12 @@ def parse_runtime_token(raw: str) -> ParsedRuntime | None:
     return ParsedRuntime(normalized=lower)
 
 
-def _runtime_specificity(rec: ParsedRuntime) -> int:
-    return int(rec.platform is not None) + int(rec.version is not None) + int(rec.build is not None)
-
-
-def _runtime_subsumes(richer: ParsedRuntime, weaker: ParsedRuntime) -> bool:
-    """Return True when ``richer`` strictly refines ``weaker`` across all set fields."""
-    if weaker.version is None and weaker.build is None:
-        return False
-    if _runtime_specificity(richer) <= _runtime_specificity(weaker):
-        return False
-    if weaker.platform is not None and richer.platform != weaker.platform:
-        return False
-    if weaker.version is not None and richer.version != weaker.version:
-        return False
-    return not (weaker.build is not None and richer.build != weaker.build)
+def _unique_alias(*groups: set[str]) -> str | None:
+    """Return a single unambiguous alias without copying large groups."""
+    if any(len(group) > 1 for group in groups):
+        return None
+    values = set().union(*groups)
+    return next(iter(values)) if len(values) == 1 else None
 
 
 def _reconcile_advertised_runtimes(advertised: Sequence[str]) -> tuple[ParsedRuntime, ...]:
@@ -346,12 +339,17 @@ def _reconcile_advertised_runtimes(advertised: Sequence[str]) -> tuple[ParsedRun
         return tuple(parsed)
 
     platforms_by_build: dict[str, set[str]] = {}
+    platforms_by_build_version: dict[tuple[str, str | None], set[str]] = {}
+    versions_by_build_platform: dict[tuple[str, str | None], set[str]] = {}
     platforms_by_version: dict[str, set[str]] = {}
     builds_by_plat_ver: dict[tuple[str, str], set[str]] = {}
 
     for rec in parsed:
         if rec.build is not None and rec.platform is not None:
             platforms_by_build.setdefault(rec.build, set()).add(rec.platform)
+            platforms_by_build_version.setdefault((rec.build, rec.version), set()).add(rec.platform)
+        if rec.build is not None and rec.version is not None:
+            versions_by_build_platform.setdefault((rec.build, rec.platform), set()).add(rec.version)
         if rec.version is not None and rec.platform is not None:
             platforms_by_version.setdefault(rec.version, set()).add(rec.platform)
             if rec.build is not None:
@@ -365,42 +363,23 @@ def _reconcile_advertised_runtimes(advertised: Sequence[str]) -> tuple[ParsedRun
 
         if bld is not None:
             if plat is None:
-                candidate_plats = {
-                    other.platform
-                    for other in parsed
-                    if other.build == bld
-                    and other.platform is not None
-                    and (ver is None or other.version is None or other.version == ver)
-                }
-                if len(candidate_plats) == 1:
-                    plat = next(iter(candidate_plats))
-                elif bld in platforms_by_build:
-                    # An ambiguous or inconsistent alias must not widen a
-                    # platform-qualified build into a wildcard.
-                    continue
-            if ver is None:
-                all_build_plats = platforms_by_build.get(bld, set())
-                if plat is not None:
-                    allow_unqualified = all_build_plats <= {plat}
-                    candidate_vers = {
-                        other.version
-                        for other in parsed
-                        if other.build == bld
-                        and other.version is not None
-                        and (
-                            other.platform == plat or (allow_unqualified and other.platform is None)
-                        )
-                    }
-                elif not all_build_plats:
-                    candidate_vers = {
-                        other.version
-                        for other in parsed
-                        if other.build == bld and other.version is not None
-                    }
+                if ver is None:
+                    plat = _unique_alias(platforms_by_build.get(bld, set()))
                 else:
-                    candidate_vers = set()
-                if len(candidate_vers) == 1:
-                    ver = next(iter(candidate_vers))
+                    plat = _unique_alias(
+                        platforms_by_build_version.get((bld, ver), set()),
+                        platforms_by_build_version.get((bld, None), set()),
+                    )
+                if plat is None and bld in platforms_by_build:
+                    continue  # An ambiguous build must not become a wildcard.
+            if ver is None:
+                versions = versions_by_build_platform.get((bld, plat), set())
+                if plat is not None and platforms_by_build.get(bld, set()) <= {plat}:
+                    ver = _unique_alias(
+                        versions, versions_by_build_platform.get((bld, None), set())
+                    )
+                else:
+                    ver = _unique_alias(versions)
         elif ver is not None:
             if plat is None:
                 known_plats = platforms_by_version.get(ver)
@@ -438,13 +417,15 @@ def _reconcile_advertised_runtimes(advertised: Sequence[str]) -> tuple[ParsedRun
             seen_structured.add(key)
         deduped.append(rec)
 
-    structured = [rec for rec in deduped if rec.version is not None or rec.build is not None]
-    return tuple(
-        rec
-        for rec in deduped
-        if (rec.version is None and rec.build is None)
-        or not any(_runtime_subsumes(other, rec) for other in structured)
-    )
+    # With three fields each record has at most five weaker structured
+    # projections. Index them once instead of comparing every pair of aliases.
+    weaker: set[tuple[str | None, str | None, str | None]] = set()
+    for p, v, b in seen_structured:
+        if p is not None:
+            weaker.add((None, v, b))
+        if v is not None and b is not None:
+            weaker.update(((p, v, None), (p, None, b), (None, v, None), (None, None, b)))
+    return tuple(rec for rec in deduped if (rec.platform, rec.version, rec.build) not in weaker)
 
 
 def _single_runtime_matches(
@@ -965,6 +946,12 @@ class PolicyRouter:
 
         if requirements.platform is not None and (
             requirements.platform not in node.supported_platforms
+            # macOS is a native Xcode build target, never a simulator runtime.
+            or (
+                node.backend is BackendKind.MAC_NATIVE
+                and requirements.platform == "macos"
+                and requirements.step is StepKind.BOOT
+            )
         ):
             return _NodeEvaluation(
                 eligible=False,
@@ -1127,6 +1114,13 @@ class PolicyRouter:
         evaluation = self._evaluate_node_detailed(node, requirements)
         return evaluation.eligible, evaluation.score, evaluation.reasons
 
+    def rank_nodes(
+        self, nodes: Sequence[NodeCapabilityManifest], requirements: RouteRequirements
+    ) -> tuple[NodeCapabilityManifest, ...]:
+        """Score a snapshot once for multi-worker placement."""
+        eligible, _ = self._rank(nodes, requirements)
+        return tuple(node for node, _evaluation in eligible)
+
     def select_node(
         self,
         nodes: Sequence[NodeCapabilityManifest],
@@ -1141,6 +1135,40 @@ class PolicyRouter:
         policy/provenance violation. Raises :class:`FabricError` when no candidate
         node is available or satisfies capability requirements.
         """
+        eligible, rejected_nodes = self._rank(nodes, requirements)
+        policy_rule = self.effective_policy_rule(requirements.step)
+        winner_node, winner_eval = eligible[0]
+
+        recorded_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+        provenance = ProvenanceRecord(
+            step=requirements.step,
+            node_id=winner_node.node_id,
+            backend=winner_node.backend,
+            provenance=winner_node.provenance,
+            policy_rule_applied=policy_rule,
+            compliant=True,
+            artifact_id=artifact_id,
+            recorded_at=recorded_at,
+            host_os=winner_node.host_os,
+            host_arch=winner_node.host_arch,
+            engine_version=winner_node.engine_version,
+            xcode_version=winner_node.xcode_version,
+        )
+
+        return RouteDecision(
+            selected_node=winner_node,
+            policy_rule=policy_rule,
+            score=winner_eval.score,
+            reasons=winner_eval.reasons,
+            rejected_nodes=tuple(rejected_nodes),
+            provenance=provenance,
+        )
+
+    def _rank(
+        self,
+        nodes: Sequence[NodeCapabilityManifest],
+        requirements: RouteRequirements,
+    ) -> tuple[list[tuple[NodeCapabilityManifest, _NodeEvaluation]], list[tuple[str, str]]]:
         if not isinstance(requirements, RouteRequirements):
             raise FabricError(
                 f"requirements must be a RouteRequirements, got {type(requirements).__name__}"
@@ -1186,32 +1214,7 @@ class PolicyRouter:
             )
 
         eligible.sort(key=lambda item: (-item[1].score, item[0].node_id))
-        winner_node, winner_eval = eligible[0]
-
-        recorded_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
-        provenance = ProvenanceRecord(
-            step=requirements.step,
-            node_id=winner_node.node_id,
-            backend=winner_node.backend,
-            provenance=winner_node.provenance,
-            policy_rule_applied=policy_rule,
-            compliant=True,
-            artifact_id=artifact_id,
-            recorded_at=recorded_at,
-            host_os=winner_node.host_os,
-            host_arch=winner_node.host_arch,
-            engine_version=winner_node.engine_version,
-            xcode_version=winner_node.xcode_version,
-        )
-
-        return RouteDecision(
-            selected_node=winner_node,
-            policy_rule=policy_rule,
-            score=winner_eval.score,
-            reasons=winner_eval.reasons,
-            rejected_nodes=tuple(rejected_nodes),
-            provenance=provenance,
-        )
+        return eligible, rejected_nodes
 
     def explain_route(
         self,
@@ -1334,6 +1337,56 @@ def _truncate_incomplete_trailing_line(fd: int) -> None:
             last_newline_end = offset + nl + 1
         offset += len(chunk)
     os.ftruncate(fd, last_newline_end)
+
+
+@dataclass
+class _AuditIndex:
+    # A bounded negative cache. A possible hit still needs an exact JSONL
+    # comparison. No hash or cached state can suppress an actual receipt.
+    bits: bytearray
+    stamp: tuple[int, int, int] | None = None
+
+    def contains_or_add(self, digest: bytes) -> bool:
+        present = True
+        for pos in (0, 4, 8, 12):
+            bit = int.from_bytes(digest[pos : pos + 4]) % (8 * len(self.bits))
+            byte, shift = divmod(bit, 8)
+            mask = 1 << shift
+            present &= bool(self.bits[byte] & mask)
+            self.bits[byte] |= mask
+        return present
+
+    def refresh(self, fd: int) -> None:
+        stat_result = os.fstat(fd)
+        stamp = (stat_result.st_size, stat_result.st_mtime_ns, stat_result.st_ctime_ns)
+        if stamp == self.stamp:
+            return
+        self.stamp = None
+        self.bits = bytearray(len(self.bits))
+        if not stat_result.st_size:
+            self.stamp = stamp
+            return
+        os.lseek(fd, 0, os.SEEK_SET)
+        current = hashlib.sha256()
+        while chunk := os.read(fd, _AUDIT_READ_CHUNK_BYTES):
+            start = 0
+            while (end := chunk.find(b"\n", start)) != -1:
+                current.update(chunk[start:end])
+                self.contains_or_add(current.digest())
+                current = hashlib.sha256()
+                start = end + 1
+            current.update(chunk[start:])
+        self.stamp = stamp
+
+    def appended(self, fd: int) -> None:
+        st = os.fstat(fd)
+        self.stamp = st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+@lru_cache(maxsize=4)
+def _audit_index(device: int, inode: int) -> _AuditIndex:
+    """Access only under the exclusive lock on this log inode."""
+    return _AuditIndex(bytearray(1024 * 1024))
 
 
 def _audit_log_contains_line(fd: int, target_line: bytes) -> bool:
@@ -1461,11 +1514,16 @@ def append_provenance_audit(log_path: Path, record: ProvenanceRecord) -> None:
         fcntl.flock(fd, fcntl.LOCK_EX)
         try:
             _truncate_incomplete_trailing_line(fd)
-            already_present = _audit_log_contains_line(fd, target_line)
+            index = _audit_index(st.st_dev, st.st_ino)
+            index.refresh(fd)
+            already_present = index.contains_or_add(
+                hashlib.sha256(target_line).digest()
+            ) and _audit_log_contains_line(fd, target_line)
             if not already_present:
                 end_offset = os.lseek(fd, 0, os.SEEK_END)
                 try:
                     _write_all(fd, payload_bytes)
+                    index.appended(fd)
                 except BaseException:
                     with contextlib.suppress(OSError):
                         os.ftruncate(fd, end_offset)

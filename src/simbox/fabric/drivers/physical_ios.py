@@ -631,7 +631,10 @@ class PhysicalIosDriver:
 
     @property
     def provenance(self) -> HardwareProvenance:
-        return HardwareProvenance.PHYSICAL_DEVICE
+        with self._host_check_lock:
+            if sys.platform == "darwin" and self._verified_apple_hardware:
+                return HardwareProvenance.PHYSICAL_DEVICE
+            return HardwareProvenance.EXTERNAL_PROVIDER
 
     @property
     def last_boot_transition(self) -> dict[str, Any] | None:

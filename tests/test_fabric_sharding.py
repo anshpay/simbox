@@ -407,3 +407,165 @@ def test_cli_sharding_summary(
         assert "Shard 0  local [linux-x86sim]  targets=1  PASS  exit=0" in output
         assert "Shard 1  remote [linux-x86sim]  targets=1  FAIL  exit=7" in output
         assert "suite failed" in output and "Warning: Shard 1" in output
+
+
+@pytest.mark.parametrize("exception", [False, True])
+def test_reattach_expanded_shard_preserves_worker_digest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, exception: bool
+) -> None:
+    from simbox.fabric.mesh_protocol import MeshOperationError
+    from simbox.fabric.runner import run_fabric_step
+
+    nodes, drivers = _inventory()
+    client = RemoteMeshClient("http://127.0.0.1:8080", "test-token")
+    enrollment = "a" * 32
+    drivers["remote"] = RemoteMeshDriver(
+        client,
+        node_id="remote",
+        backend=nodes[0].backend,
+        provenance=nodes[0].provenance,
+        enrollment_id=enrollment,
+        mesh_features=("run-step",),
+    )
+    jobs: list[MeshJobRequest] = []
+
+    def submit(job: MeshJobRequest) -> MeshJobResult:
+        jobs.append(job)
+        if job.reattach_only:
+            return MeshJobResult(True, job.op, op_id=job.op_id, data={"exit_code": 0})
+        if exception:
+            raise MeshOperationError("lost reply", outcome="uncertain", op_id=job.op_id)
+        return MeshJobResult(
+            False, job.op, outcome="uncertain", op_id=job.op_id, lease_generation=7
+        )
+
+    monkeypatch.setattr(client, "submit_job", submit)
+    base = replace(
+        _request(tmp_path),
+        env={f"KEY_{i}": str(i) for i in range(32)},
+        expected_enrollment_id=enrollment,
+    )
+    paths = SimboxPaths(home=tmp_path)
+    summary = run_sharded_test_step(paths, base, ["one", "two"], 2, nodes=nodes, executors=drivers)
+    assert isinstance(summary, ShardedTestSummary)
+    assert not summary.ok and len(jobs) == 2
+    for shard in summary.shards:
+        assert shard.node_id == "remote" and shard.outcome == "uncertain"
+        assert shard.lease_generation == (None if exception else 7)
+        assert shard.op_id and shard.reattach_request is not None
+        original = next(job for job in jobs if job.op_id == shard.op_id)
+        assert not original.reattach_only and len(original.params["env"]) == 35
+        assert run_fabric_step(paths, shard.reattach_request, nodes=nodes, executors=drivers).ok
+        assert jobs[-1].reattach_only and jobs[-1].request_digest == original.request_digest
+    with pytest.raises(FabricError, match="Too many env"):
+        replace(base, env={**base.env, "EXTRA": "too many"})
+
+
+def test_weighted_sharding_respects_argv_capacity(tmp_path: Path) -> None:
+    nodes, drivers = _inventory()
+    base = replace(_request(tmp_path), command=("swift", *("arg",) * 61, "{targets}"))
+    paths = SimboxPaths(home=tmp_path)
+    plans = run_sharded_test_step(
+        paths,
+        base,
+        list("abcd"),
+        2,
+        weights={"a": 100},
+        dry_run=True,
+        nodes=nodes,
+        executors=drivers,
+    )
+    assert isinstance(plans, tuple)
+    assert [len(p.targets) for p in plans] == [2, 2]
+    with pytest.raises(FabricError, match="capacity"):
+        run_sharded_test_step(paths, base, list("abcde"), 2, nodes=nodes, executors=drivers)
+
+
+def test_remote_shards_respect_broker_limits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from threading import Lock
+
+    from simbox.fabric import sharding
+
+    nodes, drivers = _inventory()
+    monkeypatch.setattr(sharding, "MAX_PENDING_JOBS_PER_NODE", 2)
+    monkeypatch.setattr(sharding, "MAX_CONCURRENT_MESH_WAITERS", 3)
+    original_pool = sharding.ThreadPoolExecutor
+    pool = Mock(side_effect=original_pool)
+    monkeypatch.setattr(sharding, "ThreadPoolExecutor", pool)
+    gate = Barrier(2, timeout=5)
+    lock = Lock()
+    active = 0
+    peak = 0
+
+    def submit(client: RemoteMeshClient, job: MeshJobRequest) -> MeshJobResult:
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(active, peak)
+        gate.wait()
+        with lock:
+            active -= 1
+        return MeshJobResult(True, job.op, data={"exit_code": 0})
+
+    monkeypatch.setattr(RemoteMeshClient, "submit_job", submit)
+    result = run_sharded_test_step(
+        SimboxPaths(home=tmp_path),
+        replace(_request(tmp_path), target_node_id="remote"),
+        list("abcdef"),
+        6,
+        max_concurrency=6,
+        nodes=nodes,
+        executors=drivers,
+    )
+    assert isinstance(result, ShardedTestSummary) and result.ok
+    assert peak == 2
+    pool.assert_called_once_with(max_workers=3)
+
+
+def test_remote_audit_failure_keeps_receipt_and_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from simbox.fabric.runner import run_fabric_step
+
+    nodes, drivers = _inventory()
+    jobs: list[MeshJobRequest] = []
+
+    def submit(client: RemoteMeshClient, job: MeshJobRequest) -> MeshJobResult:
+        jobs.append(job)
+        return MeshJobResult(
+            True,
+            job.op,
+            op_id=job.op_id,
+            lease_generation=4,
+            data={"exit_code": 0, "stdout": "done"},
+        )
+
+    monkeypatch.setattr(RemoteMeshClient, "submit_job", submit)
+    monkeypatch.setattr(
+        "simbox.fabric.runner.append_provenance_audit", Mock(side_effect=FabricError("disk full"))
+    )
+    receipt = run_fabric_step(
+        SimboxPaths(home=tmp_path),
+        replace(_request(tmp_path), target_node_id="remote"),
+        nodes=nodes,
+        executors=drivers,
+    )
+    assert not receipt.ok and "disk full" in receipt.detail
+    assert receipt.op_id and receipt.op_id == jobs[0].op_id
+    assert receipt.stdout == "done" and receipt.exit_code == 0 and receipt.data["operation_ok"]
+    assert receipt.data["lease_generation"] == 4 and receipt.data["outcome"] == "completed"
+
+
+def test_missing_workspace_is_structured(tmp_path: Path) -> None:
+    from simbox.fabric.runner import run_fabric_step
+
+    nodes, drivers = _inventory()
+    with pytest.raises(FabricError, match="workspace_root"):
+        run_fabric_step(
+            SimboxPaths(home=tmp_path),
+            _request(tmp_path / "missing"),
+            nodes=nodes,
+            executors=drivers,
+        )

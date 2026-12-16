@@ -845,7 +845,7 @@ class LinuxKvmVmDriver:
             "finalized": False,
         }
         self._last_boot_transition = boot_transition
-        self._active_boot_ctx = boot_ctx
+        self._active_boot_ctx = None
         clean_name = validate_driver_device_name(device_name)
         boot_transition["device"] = clean_name
         clean_preset = (
@@ -882,6 +882,7 @@ class LinuxKvmVmDriver:
         wake_attempted = False
         mgr: VmManager | None = None
         try:
+            self._active_boot_ctx = boot_ctx
             mgr = self._get_vm_manager()
             boot_ctx["mgr"] = mgr
             existing: Mapping[str, Any] | None = None
@@ -1275,6 +1276,15 @@ class LinuxKvmVmDriver:
             boot_transition["prior_state"] = existing_prior_state
             boot_transition["did_transition"] = did_transition
             raise
+        finally:
+            # An interrupt inside an exception handler can bypass its ledger
+            # update. Snapshot wake evidence before the manager is reused.
+            if self._active_boot_ctx is boot_ctx:
+                try:
+                    _ = self.last_boot_transition
+                finally:
+                    boot_ctx["finalized"] = True
+                    self._active_boot_ctx = None
 
     def stop_device(
         self,

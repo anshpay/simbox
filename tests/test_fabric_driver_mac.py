@@ -375,7 +375,20 @@ class TestProbeCapabilities:
         monkeypatch.setattr(mac_native, "run_bounded", _fake_run)
 
         driver = MacNativeDriver()
-        manifest = driver.probe_capabilities(labels=("team-mac",))
+        registry = DriverRegistry()
+        registry.register(driver)
+        assert not seen_cmds
+        manifest = registry.probe_all(labels=("team-mac",))[0]
+        assert sum(cmd[-1] == "hw.model" for cmd, _, _ in seen_cmds) == 1
+        router = PolicyRouter()
+        assert router.evaluate_node(manifest, RouteRequirements(StepKind.BUILD, platform="macos"))[
+            0
+        ]
+        assert not router.evaluate_node(
+            manifest, RouteRequirements(StepKind.BOOT, platform="macos")
+        )[0]
+        with pytest.raises(FabricError, match="macOS VMs"):
+            driver.ensure_device(DeviceSpec("ci", "macos", "macos26-x64"))
 
         assert manifest.status is NodeStatus.READY
         assert manifest.provenance is HardwareProvenance.APPLE_HARDWARE

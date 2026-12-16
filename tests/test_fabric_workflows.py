@@ -314,3 +314,46 @@ def test_cli_errors(
         run.assert_not_called()
     data = json.loads(capsys.readouterr().out)
     assert not data["ok"] and error in data["error"]
+
+
+@pytest.mark.parametrize("timeout", [0.5, 1800.1])
+def test_workflow_spec_timeout_matches_runner(timeout: float) -> None:
+    with pytest.raises(FabricError, match="timeout_seconds"):
+        parse_project_spec_toml(PROJECT.replace("= 45", f"= {timeout}"))
+    for boundary in (1, 1800):
+        spec = parse_project_spec_toml(PROJECT.replace("= 45", f"= {boundary}"))
+        assert resolve_workflow_step(spec, "unit").timeout_seconds == boundary
+
+
+def test_workflow_validates_commands_and_label_collections(tmp_path: Path) -> None:
+    spec = parse_project_spec_toml(PROJECT + '[workflows.special]\nkind="boot"\n')
+    for name in ("unit", "special"):
+        for command in ("swift test", ["sh", "-c", "echo hi"], ["swift", "bad\nargv"]):
+            with pytest.raises(FabricError):
+                resolve_workflow_step(spec, name, command_override=command)
+    with pytest.raises(FabricError, match="required_labels"):
+        execute_named_workflow(SimboxPaths(home=tmp_path), spec, "unit", required_labels="ci")
+
+
+def test_workflow_labels_are_bound_to_backend_and_locality(tmp_path: Path) -> None:
+    from simbox.fabric.runner import apply_spec_policies_to_manifests
+
+    spec = parse_project_spec_toml(PROJECT + '[nodes.linux]\nbackend="mac-native"\nlabels=["ci"]\n')
+    from dataclasses import replace
+
+    node = replace(_linux("local"), labels=("local",))
+    assert "ci" not in apply_spec_policies_to_manifests(spec, [node])[0].labels
+    with pytest.raises(FabricError, match=r"eligible|offline"):
+        execute_named_workflow(
+            SimboxPaths(home=tmp_path),
+            spec,
+            "unit",
+            nodes=[node],
+            executors={"linux": Mock()},
+            dry_run=True,
+        )
+    local = parse_project_spec_toml(
+        PROJECT + '[nodes.linux]\nbackend="linux-x86sim"\nlabels=["local","ci"]\n'
+    )
+    merged = apply_spec_policies_to_manifests(local, [_linux("remote")])[0]
+    assert "ci" in merged.labels and "remote" in merged.labels and "local" not in merged.labels
