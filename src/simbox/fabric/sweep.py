@@ -13,7 +13,7 @@ import tempfile
 import time
 import tomllib
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -2275,6 +2275,8 @@ def _execute_sweep_cell(
                         _validate_target_file_not_symlink(diff_file, "diff PNG")
                         atomic_write_bytes(diff_file, visual_diff.diff_png)
                         diff_png_path_str = str(diff_file)
+                    if not retain_images:
+                        visual_diff = replace(visual_diff, diff_png=None)
                 if not visual_diff.passed:
                     cell_ok = False
                     cell_status = "visual_regression"

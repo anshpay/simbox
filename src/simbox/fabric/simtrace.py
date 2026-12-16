@@ -41,7 +41,11 @@ from simbox.core.validate import (
     validate_int_range,
 )
 from simbox.errors import FabricError
-from simbox.fabric.archive_publish import publish_with_backup, rename_exclusive
+from simbox.fabric.archive_publish import (
+    path_contains_source,
+    publish_with_backup,
+    rename_exclusive,
+)
 from simbox.fabric.models import (
     BackendKind,
     DivergenceKind,
@@ -2355,13 +2359,12 @@ def extract_simtrace(
             )
 
     try:
-        resolved_bundle = clean_bundle.resolve(strict=False)
-        if resolved_bundle.is_relative_to(abs_dest):
+        if path_contains_source(abs_dest, clean_bundle):
             raise FabricError(
                 f"Refusing to extract simtrace into directory containing source bundle: {abs_dest}",
                 hint="Choose a destination directory outside the source .simtrace file.",
             )
-    except OSError:
+    except (OSError, RuntimeError):
         pass
 
     # Record missing ancestor directories so we can clean them up on verification failure.

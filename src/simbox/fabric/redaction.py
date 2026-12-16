@@ -45,11 +45,11 @@ _AUTH_SCHEME_RE = re.compile(
 )
 _FREEFORM_AUTH_SCHEME_RE = re.compile(
     r"\b(?:"
-    r"(Bearer)([ \t]+)(?:\[REDACTED\]|[^\s\"'`,;})\]]+)"
-    r"|(Mesh|Worker|Basic)([ \t]+)(?:"
+    r"(Bearer)([ \t]+)(?!-)(?:\[REDACTED\]|[^\s\"'`,;})\]]+)"
+    r"|(Mesh|Worker|Basic)([ \t]+)(?!-)(?:"
     r"\[REDACTED\]"
     r"|(?=[^\s\"'`,;})\]]*[0-9_=\-./:+])[^\s\"'`,;})\]]+"
-    r"|(?=[^\s\"'`,;})\]]*[A-Z])(?=[^\s\"'`,;})\]]*[a-z])[^\s\"'`,;})\]]{8,}"
+    r"|(?-i:(?=[^\s\"'`,;})\]]*[A-Z])(?=[^\s\"'`,;})\]]*[a-z]))[^\s\"'`,;})\]]{8,}"
     r"))",
     re.IGNORECASE,
 )
@@ -62,27 +62,16 @@ _CLI_QUOTED_EQ_FLAG_RE = re.compile(
     r'"(?P<df>--[A-Za-z0-9][A-Za-z0-9_-]{0,63}=)(?P<dv>(?:\\.|[^"\\\r\n])*)"'
     r"|'(?P<sf>--[A-Za-z0-9][A-Za-z0-9_-]{0,63}=)(?P<sv>[^'\r\n]*)'"
 )
+_TOML_WS = r"(?>(?:[ \t\r\n]+|#[^\r\n]*)*)"
 _CLI_QUOTED_PAIR_RE = re.compile(
     r"""(?P<fq>["'])(?P<flag>--[A-Za-z0-9][A-Za-z0-9_-]{0,63})(?P=fq)"""
-    r"""(?P<sep>(?:[ \t\r\n]|#[^\r\n]*)*,(?:[ \t\r\n]|#[^\r\n]*)*)"""
+    rf"""(?P<sep>{_TOML_WS},{_TOML_WS})"""
     r"""(?P<val>\"\"\"(?:[^\"]|\"(?!\"\"))*\"\"\"|'''(?:[^']|'(?!''))*'''|"""
     r"""\"(?:\\.|[^\"\\\r\n])*\"|'[^'\r\n]*')"""
 )
 _CLI_SPACE_FLAG_RE = re.compile(
     r"(?<![A-Za-z0-9_-])(--[A-Za-z0-9][A-Za-z0-9_-]{0,63})([ \t]+)"
     r"(?:\"((?:\\.|[^\"\\\r\n])*)\"|'([^'\r\n]*)'|(\[REDACTED\]|[^\s\"'`,;})\]]+))"
-)
-_TOML_WS = r"(?:[ \t\r\n]|#[^\r\n]*)*"
-_TOML_STR_PAT = (
-    r'(?:"""(?:\\.|[^"\\]|"(?!""))*"""|'
-    r"'''(?:[^']|'(?!''))*'''|"
-    r'"(?:\\.|[^"\\\r\n])*"|'
-    r"'[^'\r\n]*')"
-)
-_STRING_ARRAY_VAL_PAT = (
-    rf"\[{_TOML_WS}{_TOML_STR_PAT}"
-    rf"(?:{_TOML_WS},{_TOML_WS}{_TOML_STR_PAT})*"
-    rf"{_TOML_WS}(?:,{_TOML_WS})?\]"
 )
 _KEY_RE = re.compile(
     r"(?P<prefix>(?<![A-Za-z0-9_.-])(?:--)?(?:\"|')?)"
@@ -91,12 +80,12 @@ _KEY_RE = re.compile(
     r"(?P<sep>\s*[:=]\s*)"
 )
 _VALUE_RE = re.compile(
-    rf"(?P<val>\[REDACTED\]|{_STRING_ARRAY_VAL_PAT}|"
+    r"(?P<val>\[REDACTED\]|"
     r"\"\"\"(?:[^\"]|\"(?!\"\"))*\"\"\"|'''(?:[^']|'(?!''))*'''|"
     r"\"(?:\\.|[^\"\\])*\"|'[^']*'|[^\s\"'&#,;})\]]+)"
 )
 _HEADER_LINE_RE = re.compile(
-    r"(?m)^([ \t]*)(Authorization|Cookie|Set-Cookie)([ \t]*:[ \t]*)([^\r\n]+)$",
+    r"(?m)^([ \t]*)(Authorization|Cookie|Set-Cookie)([ \t]*:[ \t]*)([^\r\n]+)(\r?)$",
     re.IGNORECASE,
 )
 _TOKEN_RE = re.compile(r"\b(?:(?:sk-|ghp_|AKIA)[A-Za-z0-9_-]+|eyJ[\w-]+(?:\.[\w-]+){0,2})")
@@ -148,6 +137,65 @@ def _redact_pem_blocks(text: str) -> str:
             break
         pos = end_priv + len(marker_priv)
     return "".join(out)
+
+
+def _scan_bracketed_array_end(text: str, start: int) -> int | None:
+    """Return index just past the matching ']' for a JSON/TOML array, or None if unclosed."""
+    depth = 0
+    idx = start
+    length = len(text)
+    while idx < length:
+        ch = text[idx]
+        if ch == "#":
+            while idx < length and text[idx] not in "\r\n":
+                idx += 1
+            continue
+        if text.startswith('"""', idx):
+            idx += 3
+            while idx < length:
+                if text[idx] == "\\":
+                    idx += 2
+                    continue
+                if text.startswith('"""', idx):
+                    idx += 3
+                    break
+                idx += 1
+            else:
+                return None
+            continue
+        if text.startswith("'''", idx):
+            end_idx = text.find("'''", idx + 3)
+            if end_idx < 0:
+                return None
+            idx = end_idx + 3
+            continue
+        if ch == '"':
+            idx += 1
+            while idx < length:
+                if text[idx] == "\\":
+                    idx += 2
+                    continue
+                if text[idx] == '"':
+                    idx += 1
+                    break
+                idx += 1
+            else:
+                return None
+            continue
+        if ch == "'":
+            end_idx = text.find("'", idx + 1)
+            if end_idx < 0:
+                return None
+            idx = end_idx + 1
+            continue
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+            if depth == 0:
+                return idx + 1
+        idx += 1
+    return None
 
 
 def _redact_quoted_value(val: str) -> str:
@@ -270,13 +318,6 @@ def redact_sensitive_text(text: str) -> str:
 
         result = _URL_QUERY_PARAM_RE.sub(_replace_query, result)
 
-    lowered = result.lower()
-    if "bearer" in lowered or "mesh" in lowered or "worker" in lowered or "basic" in lowered:
-        result = _FREEFORM_AUTH_SCHEME_RE.sub(
-            lambda m: f"{m.group(1) or m.group(3)}{m.group(2) or m.group(4)}{REDACTED_PLACEHOLDER}",
-            result,
-        )
-
     if ":" in result and ('"' in result or "'" in result):
         result = _redact_quoted_headers(result)
 
@@ -288,19 +329,27 @@ def redact_sensitive_text(text: str) -> str:
             result = _redact_cli_quoted_pairs(result)
         result = _redact_cli_space_flags(result)
 
+    lowered = result.lower()
+    if "bearer" in lowered or "mesh" in lowered or "worker" in lowered or "basic" in lowered:
+        result = _FREEFORM_AUTH_SCHEME_RE.sub(
+            lambda m: f"{m.group(1) or m.group(3)}{m.group(2) or m.group(4)}{REDACTED_PLACEHOLDER}",
+            result,
+        )
+
     if ":" in result:
 
         def _replace_header_line(match: re.Match[str]) -> str:
-            indent, header, sep, val = (
+            indent, header, sep, val, eol = (
                 match.group(1),
                 match.group(2),
                 match.group(3),
                 match.group(4),
+                match.group(5),
             )
             scheme_match = _AUTH_SCHEME_RE.match(val)
             if header.lower() == "authorization" and scheme_match is not None:
-                return f"{indent}{header}{sep}{scheme_match.group(1)} {REDACTED_PLACEHOLDER}"
-            return f"{indent}{header}{sep}{REDACTED_PLACEHOLDER}"
+                return f"{indent}{header}{sep}{scheme_match.group(1)} {REDACTED_PLACEHOLDER}{eol}"
+            return f"{indent}{header}{sep}{REDACTED_PLACEHOLDER}{eol}"
 
         result = _HEADER_LINE_RE.sub(_replace_header_line, result)
 
@@ -316,6 +365,13 @@ def redact_sensitive_text(text: str) -> str:
         pos = match.end("sep")
         key = match.group("key")
         if not is_sensitive_key(key):
+            continue
+        if result.startswith("[", pos) and not result.startswith(REDACTED_PLACEHOLDER, pos):
+            arr_end = _scan_bracketed_array_end(result, pos)
+            if arr_end is None:
+                return "".join(out) + result[copied:pos] + REDACTED_PLACEHOLDER
+            out.extend((result[copied:pos], f'["{REDACTED_PLACEHOLDER}"]'))
+            copied = pos = arr_end
             continue
         value = _VALUE_RE.match(result, pos)
         if value is None:

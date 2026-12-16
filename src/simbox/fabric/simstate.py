@@ -38,7 +38,11 @@ from simbox.core.validate import (
     validate_int_range,
 )
 from simbox.errors import FabricError, SimboxError
-from simbox.fabric.archive_publish import publish_with_backup, rename_exclusive
+from simbox.fabric.archive_publish import (
+    path_contains_source,
+    publish_with_backup,
+    rename_exclusive,
+)
 from simbox.fabric.drivers.remote_mesh import RemoteMeshClient
 from simbox.fabric.mesh_protocol import validate_mesh_timeout
 from simbox.fabric.models import (
@@ -1529,10 +1533,7 @@ def extract_simstate(
         raise FabricError("overwrite must be a bool")
 
     try:
-        resolved_dest = dest.resolve()
-        if src.resolve().is_relative_to(resolved_dest) or src.absolute().is_relative_to(
-            dest.absolute()
-        ):
+        if path_contains_source(dest, src):
             raise FabricError(f"Refusing to replace directory containing source archive: {dest}")
     except (OSError, RuntimeError) as exc:
         raise FabricError(f"Failed to resolve simstate extraction paths: {exc}") from exc

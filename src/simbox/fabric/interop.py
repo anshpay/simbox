@@ -4373,15 +4373,83 @@ class MaestroRunResult:
         }
 
 
+_YAML_DOUBLE_QUOTED_ESCAPES: dict[str, str] = {
+    "0": "\x00",
+    "a": "\x07",
+    "b": "\x08",
+    "t": "\t",
+    "\t": "\t",
+    "n": "\n",
+    "v": "\x0b",
+    "f": "\x0c",
+    "r": "\r",
+    "e": "\x1b",
+    " ": " ",
+    '"': '"',
+    "/": "/",
+    "\\": "\\",
+    "N": "\u0085",
+    "_": "\u00a0",
+    "L": "\u2028",
+    "P": "\u2029",
+}
+
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+
+
+def _decode_yaml_double_quoted(inner: str) -> str:
+    out: list[str] = []
+    idx = 0
+    length = len(inner)
+    while idx < length:
+        ch = inner[idx]
+        if ch == '"':
+            raise FabricError("Invalid escape in double-quoted Maestro YAML string")
+        if ch != "\\":
+            out.append(ch)
+            idx += 1
+            continue
+        idx += 1
+        if idx >= length:
+            raise FabricError("Invalid escape in double-quoted Maestro YAML string")
+        esc = inner[idx]
+        if esc in _YAML_DOUBLE_QUOTED_ESCAPES:
+            out.append(_YAML_DOUBLE_QUOTED_ESCAPES[esc])
+            idx += 1
+            continue
+        if esc in ("x", "u", "U"):
+            width = 2 if esc == "x" else (4 if esc == "u" else 8)
+            hex_part = inner[idx + 1 : idx + 1 + width]
+            if len(hex_part) != width or any(digit not in _HEX_DIGITS for digit in hex_part):
+                raise FabricError("Invalid escape in double-quoted Maestro YAML string")
+            codepoint = int(hex_part, 16)
+            idx += 1 + width
+            if (
+                esc == "u"
+                and 0xD800 <= codepoint <= 0xDBFF
+                and idx + 6 <= length
+                and inner[idx : idx + 2] == "\\u"
+            ):
+                low_hex = inner[idx + 2 : idx + 6]
+                if all(digit in _HEX_DIGITS for digit in low_hex):
+                    low = int(low_hex, 16)
+                    if 0xDC00 <= low <= 0xDFFF:
+                        codepoint = 0x10000 + ((codepoint - 0xD800) << 10) + (low - 0xDC00)
+                        idx += 6
+            if 0xD800 <= codepoint <= 0xDFFF or codepoint > 0x10FFFF:
+                raise FabricError("Invalid escape in double-quoted Maestro YAML string")
+            out.append(chr(codepoint))
+            continue
+        raise FabricError("Invalid escape in double-quoted Maestro YAML string")
+    return "".join(out)
+
+
 def _unquote_yaml_scalar(raw: str) -> Any:
     text = raw.strip()
     if not text:
         return ""
     if text.startswith('"') and text.endswith('"') and len(text) >= 2:
-        try:
-            return json.loads(text)
-        except ValueError as exc:
-            raise FabricError("Invalid escape in double-quoted Maestro YAML string") from exc
+        return _decode_yaml_double_quoted(text[1:-1])
     if text.startswith("'") and text.endswith("'") and len(text) >= 2:
         return text[1:-1].replace("''", "'")
     lower = text.lower()
@@ -4888,7 +4956,13 @@ def _parse_maestro_flow_raw(
                 section = "env"
             elif key == "tags":
                 if val.startswith("[") and val.endswith("]"):
-                    inner = _split_top_level_yaml_csv(val[1:-1])
+                    try:
+                        inner = _split_top_level_yaml_csv(val[1:-1])
+                    except ValueError as exc:
+                        raise FabricError(
+                            f"Invalid Maestro frontmatter tags {val!r}: {exc}",
+                            hint="Use valid YAML list syntax for Maestro frontmatter tags.",
+                        ) from exc
                     tags.extend(str(_unquote_yaml_scalar(t)) for t in inner)
                 else:
                     section = "tags"

@@ -830,12 +830,22 @@ def compare_decoded_rgba_images(
     max_pixels: int = MAX_DIFF_PIXELS,
 ) -> VisualDiffReport:
     """Compare two already-decoded 16-bit RGBA images without re-inflating PNGs."""
-    tol, ratio, want_diff, _pixels_cap = _validate_compare_params(
+    tol, ratio, want_diff, pixels_cap = _validate_compare_params(
         channel_tolerance=channel_tolerance,
         max_diff_ratio=max_diff_ratio,
         include_diff_png=include_diff_png,
         max_pixels=max_pixels,
     )
+    if baseline.width * baseline.height > pixels_cap:
+        raise FabricError(
+            f"Baseline image exceeds maximum pixel budget "
+            f"({baseline.width}x{baseline.height} > {pixels_cap})"
+        )
+    if candidate.width * candidate.height > pixels_cap:
+        raise FabricError(
+            f"Candidate image exceeds maximum pixel budget "
+            f"({candidate.width}x{candidate.height} > {pixels_cap})"
+        )
     return _compare_decoded_images(
         baseline,
         candidate,

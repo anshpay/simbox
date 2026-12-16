@@ -20,6 +20,28 @@ def rename_exclusive(source: Path, target: Path) -> None:
         raise OSError(errno.ENOTSUP, "Atomic no-replace rename is unsupported", str(target))
 
 
+def path_contains_source(dest: Path, source: Path) -> bool:
+    """Return True if ``dest`` is ``source`` or any ancestor directory of ``source``."""
+    resolved_src = source.resolve(strict=False)
+    resolved_dest = dest.resolve(strict=False)
+    if resolved_src.is_relative_to(resolved_dest) or source.absolute().is_relative_to(
+        dest.absolute()
+    ):
+        return True
+    try:
+        dest_stat = os.stat(dest)
+    except OSError:
+        return False
+    for candidate in (resolved_src, *resolved_src.parents):
+        try:
+            cand_stat = os.stat(candidate)
+        except OSError:
+            continue
+        if os.path.samestat(dest_stat, cand_stat):
+            return True
+    return False
+
+
 def publish_with_backup(stage: Path, dest: Path, *, kind: str, prefix: str) -> None:
     """Fallback when atomic exchange is unavailable. Never remove a newly arrived tree."""
     backup = dest.parent / f"{prefix}{secrets.token_hex(12)}"
@@ -43,4 +65,15 @@ def publish_with_backup(stage: Path, dest: Path, *, kind: str, prefix: str) -> N
             raise FabricError(f"Failed to publish extracted {kind} into {dest}: {exc}") from exc
         raise
     fsync_dir(dest.parent)
-    remove_path_force(backup)
+    if os.path.lexists(backup):
+        try:
+            backup_stat = backup.lstat()
+        except FileNotFoundError:
+            return
+        if os.path.samestat(backup_stat, original):
+            remove_path_force(backup)
+        else:
+            raise FabricError(
+                f"Published extracted {kind} into {dest}, but destination changed concurrently "
+                f"before backup; displaced directory preserved at {backup}"
+            )

@@ -549,21 +549,35 @@ def _find_active_simlock_leases(
     now: datetime,
     active_leases: Sequence[SimlockLease] | None = None,
     extra_live_aliases: Iterable[str] = (),
+    durable_selector: str | None = None,
 ) -> tuple[SimlockLease, ...]:
     """Return ALL active non-expired ``simlock`` leases matching any alias or ``backend:alias``.
 
     Persisted/stale Android transient serials in ``aliases`` are skipped, whereas live
-    current-operation serials supplied via ``extra_live_aliases`` ARE checked.
+    current-operation serials supplied via ``extra_live_aliases`` and an explicit
+    ``durable_selector`` (e.g. a serial-shaped AVD name) ARE checked.
     """
     candidate_keys: set[str] = set()
+    durable_key = (
+        _normalize_alias_key(durable_selector, backend=backend)
+        if isinstance(durable_selector, str) and durable_selector
+        else None
+    )
     for alias in aliases:
         if not isinstance(alias, str) or not alias:
             continue
-        if backend is BackendKind.ANDROID and is_android_transient_serial(alias):
-            continue
         norm_alias = _normalize_alias_key(alias, backend=backend)
+        if (
+            backend is BackendKind.ANDROID
+            and is_android_transient_serial(alias)
+            and norm_alias != durable_key
+        ):
+            continue
         candidate_keys.add(canonical_simlock_resource_key(alias))
         candidate_keys.add(f"{backend.value}:{norm_alias}")
+    if isinstance(durable_selector, str) and durable_selector:
+        candidate_keys.add(canonical_simlock_resource_key(durable_selector))
+        candidate_keys.add(f"{backend.value}:{durable_key}")
     for live_alias in extra_live_aliases:
         if not isinstance(live_alias, str) or not live_alias:
             continue
@@ -651,6 +665,7 @@ def _cool_guard_slug_resources(
     *,
     backend: BackendKind,
     extra_live_aliases: Iterable[str] = (),
+    durable_selector: str | None = None,
 ) -> tuple[str, ...]:
     """Return sorted deduplicated valid fabric slugs for built-in simlock cool guarding."""
     slugs: list[str] = []
@@ -684,8 +699,21 @@ def _cool_guard_slug_resources(
         else:
             slugs.append(clean)
 
+    durable_key = (
+        _normalize_alias_key(durable_selector, backend=backend)
+        if isinstance(durable_selector, str) and durable_selector
+        else None
+    )
     for alias in aliases:
-        _add_slug(alias, allow_android_serial=False)
+        allow_serial = (
+            durable_key is not None
+            and isinstance(alias, str)
+            and bool(alias)
+            and _normalize_alias_key(alias, backend=backend) == durable_key
+        )
+        _add_slug(alias, allow_android_serial=allow_serial)
+    if isinstance(durable_selector, str) and durable_selector:
+        _add_slug(durable_selector, allow_android_serial=True)
     for live_alias in extra_live_aliases:
         _add_slug(live_alias, allow_android_serial=True)
     return tuple(sorted(slugs))
@@ -751,6 +779,7 @@ def _check_cooling_barrier_conflict(
         aliases,
         backend=backend,
         extra_live_aliases=extra_live_aliases,
+        durable_selector=device_name,
     )
     if not barrier_candidates:
         return False, None
@@ -1701,6 +1730,7 @@ def _check_simlock_for_owner(
             now=now,
             active_leases=active_leases,
             extra_live_aliases=extra_live_aliases,
+            durable_selector=device_name,
         )
     except (SimboxError, OSError) as exc:
         warn = sanitize_warning(f"Failed to verify simlock leases for {device_name!r}: {exc}")
@@ -5897,6 +5927,7 @@ def _evaluate_cool_guards_locked(
             backend=clean_backend,
             now=now,
             extra_live_aliases=extra_live_aliases,
+            durable_selector=target_dev,
         )
     except (SimboxError, OSError) as exc:
         warn = sanitize_warning(
@@ -6793,6 +6824,7 @@ def _cool_pool_device_impl(
                     guard_source,
                     backend=clean_backend,
                     extra_live_aliases=probe.live_ephemeral_aliases,
+                    durable_selector=None if exclude_reassigned_name else target_device_name,
                 )
                 acquired_guard_leases = []
                 initial_guard_deadlines = {}
@@ -7092,7 +7124,14 @@ def _cool_pool_device_impl(
                 ),
                 expected_x86sim_uuid=cool_target.expected_x86sim_uuid,
             )
-        except (SimboxError, OSError, subprocess.TimeoutExpired) as exc:
+        except subprocess.TimeoutExpired as exc:
+            ok = False
+            final_state = "cold"
+            transition = "failed"
+            detail = sanitize_detail(str(exc)) or f"Timed out cooling {clean_name!r}"
+            warnings = ()
+            extra_data = {"error_type": type(exc).__name__}
+        except (SimboxError, OSError) as exc:
             ok = False
             final_state = effective_cool_prev
             transition = "failed"
