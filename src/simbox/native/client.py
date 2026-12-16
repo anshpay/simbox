@@ -722,7 +722,11 @@ class NativeSimulatorClient:
                 timeout=min(_MAX_TIMEOUT_SECONDS, clean_home_timeout + 30.0),
             )
         except SubprocessError as exc:
-            if exc.returncode == 1 and (exc.stderr.strip() or exc.stdout.strip()) == "no frame":
+            if exc.returncode == 1 and any(
+                line.strip() == "no frame"
+                for stream in (exc.stderr, exc.stdout)
+                for line in stream.splitlines()
+            ):
                 exc.hint = (
                     "Check 'simbox native devices --json' before retrying. "
                     "If the device is still starting, give it time to finish. "
@@ -1147,20 +1151,10 @@ class NativeSimulatorClient:
             ):
                 raise IphoneBridgeError(f"Invalid dual screenshot filename: {dest_name!r}")
 
-        dir_fd = -1
-        try:
-            base.parent.mkdir(parents=True, exist_ok=True)
-            resolved_parent = base.parent.resolve(strict=True)
-            dir_fd = _open_dir_fd_no_follow(resolved_parent)
-            private_capture_dir = Path(tempfile.mkdtemp(prefix="simbox-dual-cap-"))
-        except OSError as exc:
-            if dir_fd != -1:
-                with contextlib.suppress(OSError):
-                    os.close(dir_fd)
-            raise IphoneBridgeError(f"Failed to prepare screenshot directory: {exc}") from exc
-
         tmp_folded = f".simbox-dual-{secrets.token_hex(6)}.png"
         tmp_unfolded = f".simbox-dual-{secrets.token_hex(6)}.png"
+        dir_fd = -1
+        private_capture_dir: Path | None = None
         staged_names: list[str] = []
         created_backups: list[str] = []
         preserved_backups: set[str] = set()
@@ -1168,7 +1162,7 @@ class NativeSimulatorClient:
         all_published = False
 
         def _capture_stage(
-            posture: str, tmp_name: str, *, wake: bool = False
+            capture_dir: Path, posture: str, tmp_name: str, *, wake: bool = False
         ) -> tuple[int, int, int, int, int]:
             self.fold(clean_name, posture=posture, ms=clean_ms, timeout=clean_timeout)
             if clean_settle > 0.0:
@@ -1178,7 +1172,7 @@ class NativeSimulatorClient:
                     self.button(clean_name, "home", timeout=clean_timeout)
                 if clean_settle > 0.0:
                     time.sleep(min(1.5, clean_settle))
-            capture_path = private_capture_dir / tmp_name
+            capture_path = capture_dir / tmp_name
             args = ["--phone", clean_name, "screenshot", str(capture_path)]
             if clean_scale is not None:
                 args.extend(["--scale", str(clean_scale)])
@@ -1276,6 +1270,13 @@ class NativeSimulatorClient:
                 os.close(src_fd)
 
         try:
+            try:
+                base.parent.mkdir(parents=True, exist_ok=True)
+                resolved_parent = base.parent.resolve(strict=True)
+                dir_fd = _open_dir_fd_no_follow(resolved_parent)
+                private_capture_dir = Path(tempfile.mkdtemp(prefix="simbox-dual-cap-"))
+            except (OSError, RuntimeError) as exc:
+                raise IphoneBridgeError(f"Failed to prepare screenshot directory: {exc}") from exc
             # Upfront check both target slots before mutating device posture.
             for dest_name in (folded_name, unfolded_name):
                 try:
@@ -1294,114 +1295,117 @@ class NativeSimulatorClient:
                             f"{resolved_parent / dest_name}"
                         )
 
-            folded_sig = _capture_stage("folded", tmp_folded, wake=False)
-            unfolded_sig = _capture_stage("unfolded", tmp_unfolded, wake=wake_inner)
+            folded_sig = _capture_stage(private_capture_dir, "folded", tmp_folded, wake=False)
+            unfolded_sig = _capture_stage(
+                private_capture_dir, "unfolded", tmp_unfolded, wake=wake_inner
+            )
 
-            # Back up existing regular targets without moving targets out of place.
-            plan = [
-                (folded_name, tmp_folded, folded_sig),
-                (unfolded_name, tmp_unfolded, unfolded_sig),
-            ]
-            target_backups: list[tuple[str | None, tuple[int, int] | None]] = []
-            for dest_name, _tmp_name, _sig in plan:
-                bak_name, orig_id = _backup_regular_target(dest_name)
-                if bak_name is not None:
-                    created_backups.append(bak_name)
-                target_backups.append((bak_name, orig_id))
-
-            # Commit atomically with pre-rename intent tracking and fail-closed backups.
-            rollback_failures: list[str] = []
-            try:
-                for (dest_name, tmp_name, validated_sig), (bak_name, orig_id) in zip(
-                    plan, target_backups, strict=True
-                ):
-                    st_staged = os.lstat(tmp_name, dir_fd=dir_fd)
-                    staged_sig = (
-                        int(st_staged.st_dev),
-                        int(st_staged.st_ino),
-                        int(st_staged.st_size),
-                        int(st_staged.st_mtime_ns),
-                        int(st_staged.st_ctime_ns),
-                    )
-                    if not stat.S_ISREG(st_staged.st_mode) or staged_sig != validated_sig:
-                        raise IphoneBridgeError(
-                            f"Staged screenshot {tmp_name!r} changed before publication"
-                        )
-                    tmp_id = (int(st_staged.st_dev), int(st_staged.st_ino))
+            with _screenshot_dir_lock(dir_fd):
+                # Back up existing regular targets without moving targets out of place.
+                plan = [
+                    (folded_name, tmp_folded, folded_sig),
+                    (unfolded_name, tmp_unfolded, unfolded_sig),
+                ]
+                target_backups: list[tuple[str | None, tuple[int, int] | None]] = []
+                for dest_name, _tmp_name, _sig in plan:
+                    bak_name, orig_id = _backup_regular_target(dest_name)
                     if bak_name is not None:
-                        preserved_backups.add(bak_name)
-                    commit_log.append((dest_name, bak_name, orig_id, tmp_id))
-                    os.replace(tmp_name, dest_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-                all_published = True
-                preserved_backups.clear()
-            except BaseException as commit_exc:
-                for dest_name, bak_name, orig_id, tmp_id in reversed(commit_log):
-                    try:
-                        cur_st = os.lstat(dest_name, dir_fd=dir_fd)
-                    except FileNotFoundError:
-                        cur_st = None
-                    except OSError as stat_exc:
-                        if bak_name is not None:
-                            rollback_failures.append(
-                                f"could not inspect {resolved_parent / dest_name} ({stat_exc}); "
-                                f"backup preserved at {resolved_parent / bak_name}"
-                            )
-                        else:
-                            rollback_failures.append(
-                                f"could not inspect newly created "
-                                f"{resolved_parent / dest_name} ({stat_exc})"
-                            )
-                        continue
+                        created_backups.append(bak_name)
+                    target_backups.append((bak_name, orig_id))
 
-                    cur_id = (
-                        (int(cur_st.st_dev), int(cur_st.st_ino))
-                        if cur_st is not None and stat.S_ISREG(cur_st.st_mode)
-                        else None
-                    )
-                    if orig_id is not None and cur_id == orig_id:
+                # Commit atomically with pre-rename intent tracking and fail-closed backups.
+                rollback_failures: list[str] = []
+                try:
+                    for (dest_name, tmp_name, validated_sig), (bak_name, orig_id) in zip(
+                        plan, target_backups, strict=True
+                    ):
+                        st_staged = os.lstat(tmp_name, dir_fd=dir_fd)
+                        staged_sig = (
+                            int(st_staged.st_dev),
+                            int(st_staged.st_ino),
+                            int(st_staged.st_size),
+                            int(st_staged.st_mtime_ns),
+                            int(st_staged.st_ctime_ns),
+                        )
+                        if not stat.S_ISREG(st_staged.st_mode) or staged_sig != validated_sig:
+                            raise IphoneBridgeError(
+                                f"Staged screenshot {tmp_name!r} changed before publication"
+                            )
+                        tmp_id = (int(st_staged.st_dev), int(st_staged.st_ino))
                         if bak_name is not None:
-                            preserved_backups.discard(bak_name)
-                        continue
-                    if cur_id == tmp_id:
-                        if bak_name is not None:
-                            try:
-                                os.replace(
-                                    bak_name, dest_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd
-                                )
-                            except OSError as restore_exc:
+                            preserved_backups.add(bak_name)
+                        commit_log.append((dest_name, bak_name, orig_id, tmp_id))
+                        os.replace(tmp_name, dest_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                    all_published = True
+                    preserved_backups.clear()
+                except BaseException as commit_exc:
+                    for dest_name, bak_name, orig_id, tmp_id in reversed(commit_log):
+                        try:
+                            cur_st = os.lstat(dest_name, dir_fd=dir_fd)
+                        except FileNotFoundError:
+                            cur_st = None
+                        except OSError as stat_exc:
+                            if bak_name is not None:
                                 rollback_failures.append(
-                                    f"failed to restore {resolved_parent / dest_name} "
-                                    f"({restore_exc}); backup preserved at "
-                                    f"{resolved_parent / bak_name}"
+                                    f"cannot inspect {resolved_parent / dest_name} ({stat_exc}); "
+                                    f"backup preserved at {resolved_parent / bak_name}"
                                 )
                             else:
-                                preserved_backups.discard(bak_name)
-                        else:
-                            try:
-                                os.unlink(dest_name, dir_fd=dir_fd)
-                            except FileNotFoundError:
-                                pass
-                            except OSError as unlink_exc:
                                 rollback_failures.append(
-                                    f"failed to remove newly created "
-                                    f"{resolved_parent / dest_name} ({unlink_exc})"
+                                    f"could not inspect newly created "
+                                    f"{resolved_parent / dest_name} ({stat_exc})"
                                 )
-                    elif bak_name is not None:
-                        rollback_failures.append(
-                            f"destination {resolved_parent / dest_name} in unexpected state; "
-                            f"backup preserved at {resolved_parent / bak_name}"
-                        )
-                if rollback_failures:
-                    detail = "; ".join(rollback_failures)
-                    logger.error("Dual screenshot rollback incomplete: %s", detail)
-                    if isinstance(commit_exc, Exception):
-                        raise IphoneBridgeError(
-                            f"Failed to save dual screenshots ({commit_exc}); {detail}"
-                        ) from commit_exc
-                raise
+                            continue
 
-            with contextlib.suppress(OSError):
-                os.fsync(dir_fd)
+                        cur_id = (
+                            (int(cur_st.st_dev), int(cur_st.st_ino))
+                            if cur_st is not None and stat.S_ISREG(cur_st.st_mode)
+                            else None
+                        )
+                        if orig_id is not None and cur_id == orig_id:
+                            if bak_name is not None:
+                                preserved_backups.discard(bak_name)
+                            continue
+                        if cur_id == tmp_id:
+                            if bak_name is not None:
+                                try:
+                                    os.replace(
+                                        bak_name, dest_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd
+                                    )
+                                except OSError as restore_exc:
+                                    rollback_failures.append(
+                                        f"failed to restore {resolved_parent / dest_name} "
+                                        f"({restore_exc}); backup preserved at "
+                                        f"{resolved_parent / bak_name}"
+                                    )
+                                else:
+                                    preserved_backups.discard(bak_name)
+                            else:
+                                try:
+                                    os.unlink(dest_name, dir_fd=dir_fd)
+                                except FileNotFoundError:
+                                    pass
+                                except OSError as unlink_exc:
+                                    rollback_failures.append(
+                                        f"failed to remove newly created "
+                                        f"{resolved_parent / dest_name} ({unlink_exc})"
+                                    )
+                        elif bak_name is not None:
+                            rollback_failures.append(
+                                f"destination {resolved_parent / dest_name} in unexpected state; "
+                                f"backup preserved at {resolved_parent / bak_name}"
+                            )
+                    if rollback_failures:
+                        detail = "; ".join(rollback_failures)
+                        logger.error("Dual screenshot rollback incomplete: %s", detail)
+                        if isinstance(commit_exc, Exception):
+                            raise IphoneBridgeError(
+                                f"Failed to save dual screenshots ({commit_exc}); {detail}"
+                            ) from commit_exc
+                    raise
+
+                with contextlib.suppress(OSError):
+                    os.fsync(dir_fd)
 
             return {
                 "device": clean_name,
@@ -1421,7 +1425,7 @@ class NativeSimulatorClient:
         except OSError as exc:
             if exc.errno == errno.EISDIR:
                 raise IphoneBridgeError(
-                    f"Screenshot destination is a directory under {resolved_parent}"
+                    f"Screenshot destination is a directory under {base.parent}"
                 ) from exc
             raise IphoneBridgeError(f"Failed to save dual screenshots: {exc}") from exc
         finally:
@@ -1434,9 +1438,11 @@ class NativeSimulatorClient:
                     continue
                 with contextlib.suppress(OSError):
                     os.unlink(bak_name, dir_fd=dir_fd)
-            with contextlib.suppress(OSError):
-                os.close(dir_fd)
-            shutil.rmtree(private_capture_dir, ignore_errors=True)
+            if dir_fd >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(dir_fd)
+            if private_capture_dir is not None:
+                shutil.rmtree(private_capture_dir, ignore_errors=True)
 
     def pointer(
         self,

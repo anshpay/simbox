@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import inspect
 import json
 import logging
 import os
@@ -13,7 +14,7 @@ import signal
 import stat
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -55,6 +56,7 @@ from simbox.turbo.freeze import (
     defer_sigint,
     dir_advisory_lock,
     discover_device_pids,
+    discover_stopped_parent_children,
     find_dedicated_cgroup_freeze_file,
     freeze_record_fingerprint,
     hash_freeze_record_bytes,
@@ -474,28 +476,41 @@ def _read_thaw_intent_for_listing(path: Path) -> tuple[dict[str, Any] | None, bo
     return parsed, False
 
 
-def _record_has_active_or_unreadable_thaw_intent(
-    freeze_dir: Path,
-    state_file: Path,
-    record: FrozenDeviceRecord,
-    raw_bytes: bytes | None,
-) -> bool:
-    """Return True if an active or unreadable thaw-intent marker taints ``record``."""
-    raw_sha256 = hash_freeze_record_bytes(raw_bytes) if raw_bytes is not None else None
-    rec_fp = freeze_record_fingerprint(record)
-    state_name = state_file.name
-    rec_origin_name = f"{record.device}.json"
+@dataclass
+class _ThawIntentIndex:
+    names: set[str] = field(default_factory=set)
+    fingerprints: set[str] = field(default_factory=set)
+    digests: set[str] = field(default_factory=set)
+    uncertain: bool = False
+
+    def guards(self, path: Path, record: FrozenDeviceRecord, raw: bytes | None) -> bool:
+        return (
+            self.uncertain
+            or path.name in self.names
+            or f"{record.device}.json" in self.names
+            or (bool(self.fingerprints) and freeze_record_fingerprint(record) in self.fingerprints)
+            or (
+                raw is not None
+                and bool(self.digests)
+                and hash_freeze_record_bytes(raw) in self.digests
+            )
+        )
+
+
+def _index_thaw_intents(freeze_dir: Path) -> _ThawIntentIndex:
+    """Read primary and fallback guards once per locked snapshot."""
+    index = _ThawIntentIndex()
     scan_dirs: list[Path] = [freeze_dir]
     fallback_dir = freeze_dir.parent / THAW_INTENT_FALLBACK_DIRNAME
     try:
         fb_st = os.lstat(fallback_dir)
     except OSError as exc:
         if exc.errno not in {errno.ENOENT, errno.ENOTDIR}:
-            return True
+            return _ThawIntentIndex(uncertain=True)
         fb_st = None
     if fb_st is not None:
         if not stat.S_ISDIR(fb_st.st_mode):
-            return True
+            return _ThawIntentIndex(uncertain=True)
         scan_dirs.append(fallback_dir)
     for scan_dir in scan_dirs:
         try:
@@ -506,28 +521,21 @@ def _record_has_active_or_unreadable_thaw_intent(
                     parsed, had_err = _read_thaw_intent_for_listing(Path(entry.path))
                     if had_err:
                         mapped = intent_basename_from_filename(entry.name)
-                        if (
-                            mapped is None
-                            or mapped in (state_name, rec_origin_name)
-                            or not os.path.lexists(freeze_dir / mapped)
-                        ):
-                            return True
+                        if mapped is None or not os.path.lexists(freeze_dir / mapped):
+                            return _ThawIntentIndex(uncertain=True)
+                        index.names.add(mapped)
                         continue
                     if parsed is None:
                         continue
                     for entry_fp, entry_sha, _entry_uuid in thaw_intent_guarded_entries(parsed):
-                        if entry_fp is not None and entry_fp == rec_fp:
-                            return True
-                        if (
-                            raw_sha256 is not None
-                            and entry_sha is not None
-                            and entry_sha == raw_sha256
-                        ):
-                            return True
+                        if entry_fp is not None:
+                            index.fingerprints.add(entry_fp)
+                        if entry_sha is not None:
+                            index.digests.add(entry_sha)
         except OSError as exc:
             if exc.errno not in {errno.ENOENT, errno.ENOTDIR}:
-                return True
-    return False
+                return _ThawIntentIndex(uncertain=True)
+    return index
 
 
 def _invalidate_freeze_state_file_in_place(
@@ -879,6 +887,66 @@ def _refreeze_resumed_pids_best_effort(
             time.sleep(0.01)
 
 
+def _refreeze_after_thaw(
+    resumed: Sequence[tuple[int, int]],
+    *,
+    record: FrozenDeviceRecord,
+    state_file: Path,
+    proc_root: Path | None,
+    prior_intent_active: bool,
+) -> bool:
+    """Under the thaw lock, cover children forked between SIGCONT and rollback."""
+    pending = resumed
+    known = dict(record.pids)
+    try:
+        for attempt in range(_SIGSTOP_RETRIES + 1):
+            if not _refreeze_resumed_pids_best_effort(
+                pending,
+                clean_dev=record.device,
+                my_uid=os.geteuid(),
+                proc_root=proc_root,
+                freeze_dir=state_file.parent,
+            ):
+                return False
+            discovered = _discover_device_pids(
+                record.device,
+                proc_root=proc_root,
+                expected_uuid=record.device_uuid,
+                ps_uuid_bound_pids=known if record.device_uuid else None,
+            )
+            children = discover_stopped_parent_children(
+                pending, proc_root=proc_root, expected_uuid=record.device_uuid
+            )
+            pending = sorted((set(children) | set(discovered)) - set(known.items()))
+            if not pending:
+                if attempt and not prior_intent_active:
+                    atomic_write_json(state_file, record.to_dict())
+                return True
+            if attempt == _SIGSTOP_RETRIES:
+                return False
+            for pid, ticks in pending:
+                info = read_proc_uid_state_and_starttime(
+                    pid, proc_root=proc_root, raise_on_io_error=True
+                )
+                if (
+                    pid in known
+                    or info is None
+                    or info[0] != os.geteuid()
+                    or info[2] != ticks
+                    or info[1] not in {"R", "S", "D", "I"}
+                ):
+                    return False
+            known.update(pending)
+            record = replace(record, pids=tuple(known.items()))
+            _check_freeze_capacity(record)
+            # The old intent only guards the original fingerprint. Mark the expanded
+            # record explicitly until the next clean membership sweep.
+            atomic_write_json(state_file, replace(record, thaw_recovery_needed=True).to_dict())
+    except (OSError, SimboxError) as exc:
+        logger.warning("Could not verify thaw rollback for %r: %s", record.device, exc)
+    return False
+
+
 def _resume_verified_pid(
     pid: int,
     starttime: int,
@@ -998,6 +1066,13 @@ def _freeze_budget(timeout: float, deadline: float | None) -> float:
     return min(timeout, remaining)
 
 
+def _check_freeze_capacity(record: FrozenDeviceRecord) -> None:
+    """Reserve room for the final UUID and a recovery flag before taking ownership."""
+    largest = replace(record, device_uuid="0" * 36, thaw_recovery_needed=True)
+    if len(json.dumps(largest.to_dict(), indent=2)) + 1 > _MAX_FREEZE_STATE_BYTES:
+        raise IphoneBridgeError(f"Freeze record for {record.device!r} exceeds maximum size.")
+
+
 def _stop_verified_pids(
     pids: Sequence[tuple[int, int]],
     stopped_handles: list[tuple[int, int, int]],
@@ -1019,6 +1094,13 @@ def _stop_verified_pids(
                 if deadline is not None:
                     raise FreezeIdentityMismatchError(f"Lost identity of late PID {pid}.")
                 continue
+            info = read_proc_uid_state_and_starttime(
+                pid, proc_root=proc_root, raise_on_io_error=True
+            )
+            if info is not None and info[1] in {"T", "t"}:
+                raise FreezeIdentityMismatchError(
+                    f"Refusing to take ownership of already stopped PID {pid}."
+                )
             with defer_sigint():
                 _freeze_budget(_SIGSTOP_RETRY_SECONDS, deadline)
                 stopped_handles.append((pid, starttime, pidfd))
@@ -1218,10 +1300,17 @@ class TurboPoolMixin(TurboAutomationMixin):
         """Query live x86sim inventory to resolve the unique canonical UUID for ``device_name``."""
         try:
             list_fn = getattr(self, "list_devices", None)
-            if callable(list_fn):
-                devices = list_fn()
-            elif self._list_devices_fn is not None:
-                devices = self._list_devices_fn()
+            if not callable(list_fn):
+                list_fn = self._list_devices_fn
+            if list_fn is not None:
+                # Preserve legacy zero-argument inventory providers without replaying
+                # a timed provider that raises TypeError inside its implementation.
+                try:
+                    inspect.signature(list_fn).bind(timeout=timeout)
+                except (TypeError, ValueError):
+                    devices = list_fn()
+                else:
+                    devices = list_fn(timeout=timeout)
             else:
                 client = NativeSimulatorClient(
                     binary_path=self._binary_override,
@@ -1273,6 +1362,7 @@ class TurboPoolMixin(TurboAutomationMixin):
         *,
         clean_timeout: float,
         clean_expected_uuid: str | None,
+        retry_deadline: float | None = None,
         proc_root: Path | None,
     ) -> tuple[list[int], frozenset[str], dict[int, int]]:
         """Collect PIDs, claimed UUIDs, and generation-pinned UUID bindings from ``x86sim ps``."""
@@ -1285,7 +1375,7 @@ class TurboPoolMixin(TurboAutomationMixin):
             else {}
         )
         try:
-            ps_doc = self.ps(clean_dev, timeout=clean_timeout)
+            ps_doc = self.ps(clean_dev, timeout=_freeze_budget(clean_timeout, retry_deadline))
             ps_uuids = _extract_canonical_uuids(ps_doc)
             report_matches_expected = clean_expected_uuid is not None and ps_uuids == frozenset(
                 {clean_expected_uuid}
@@ -1412,6 +1502,7 @@ class TurboPoolMixin(TurboAutomationMixin):
         post_ps_pids, _post_ps_uuids, post_ps_uuid_bound_pids = self._collect_ps_discovery_hints(
             clean_dev,
             clean_timeout=_freeze_budget(clean_timeout, retry_deadline),
+            retry_deadline=retry_deadline,
             clean_expected_uuid=clean_expected_uuid,
             proc_root=proc_root,
         )
@@ -1470,6 +1561,7 @@ class TurboPoolMixin(TurboAutomationMixin):
             pid_uuid_binding_fn=pid_uuid_binding,
         )
         if record.method == "sigstop":
+            late_running = []
             for cand_pid, cand_st in post_pids:
                 try:
                     post_info = read_proc_uid_state_and_starttime(
@@ -1480,6 +1572,8 @@ class TurboPoolMixin(TurboAutomationMixin):
                         f"Refusing pinned freeze for native device {clean_dev!r}: "
                         f"could not confirm post-freeze stopped state for PID {cand_pid} ({exc})."
                     ) from exc
+                if post_info is not None and post_info[1] in {"Z", "X"}:
+                    continue
                 # A pre-stopped newcomer is not ours to resume on rollback or thaw.
                 allowed_states = {"T", "t"} if cand_pid in recorded_pids else {"R", "S", "D", "I"}
                 if (
@@ -1493,6 +1587,9 @@ class TurboPoolMixin(TurboAutomationMixin):
                         f"post-freeze PID {cand_pid} has unexpected identity or state "
                         f"(observed={post_info!r})."
                     )
+                if cand_pid not in recorded_pids:
+                    late_running.append((cand_pid, cand_st))
+            return late_running
         return unstopped
 
     @staticmethod
@@ -1543,6 +1640,7 @@ class TurboPoolMixin(TurboAutomationMixin):
         proc_root: Path | None = None,
         cgroup_root: Path | None = None,
         exclusive_cgroup: bool | None = None,
+        pin_inventory_uuid: bool = False,
         expected_uuid: str | None = None,
         timeout: float = 30.0,
     ) -> FrozenDeviceRecord:
@@ -1594,6 +1692,8 @@ class TurboPoolMixin(TurboAutomationMixin):
             # under .freeze.lock so device_uuid is recorded ONLY when the same unique canonical
             # UUID is verified before ps/discovery and immediately after freezing (CR R56 #1).
             pre_freeze_uuid = self._probe_device_uuid(clean_dev, timeout=clean_timeout)
+            if pin_inventory_uuid and clean_expected_uuid is None:
+                clean_expected_uuid = pre_freeze_uuid
             if clean_expected_uuid is not None and pre_freeze_uuid != clean_expected_uuid:
                 raise FreezeIdentityMismatchError(
                     f"Refusing to freeze native device {clean_dev!r}: live inventory resolved "
@@ -1660,6 +1760,17 @@ class TurboPoolMixin(TurboAutomationMixin):
                     )
             now_iso = datetime.now(UTC).isoformat()
             allowed_pid_set = frozenset(p for p, _ in pids)
+            _check_freeze_capacity(
+                FrozenDeviceRecord(
+                    device=clean_dev,
+                    method="cgroup_v2" if cg_file else "sigstop",
+                    frozen_at=now_iso,
+                    pids=tuple(pids),
+                    cgroup_freeze_file=str(cg_file) if cg_file else None,
+                    cgroup_dev=2**64 - 1,
+                    cgroup_ino=2**64 - 1,
+                )
+            )
 
             record: FrozenDeviceRecord | None = None
             saved = False
@@ -1769,9 +1880,9 @@ class TurboPoolMixin(TurboAutomationMixin):
                         cgroup_root=cgroup_root,
                         retry_deadline=retry_deadline,
                     )
-                    _freeze_budget(clean_timeout, retry_deadline)
                     if not late:
                         break
+                    _freeze_budget(clean_timeout, retry_deadline)
                     if attempt == _SIGSTOP_RETRIES:
                         raise FreezeIdentityMismatchError(
                             f"Refusing pinned freeze for {clean_dev!r}: unstopped "
@@ -1781,6 +1892,7 @@ class TurboPoolMixin(TurboAutomationMixin):
                         retry_deadline = time.monotonic() + min(
                             clean_timeout, _SIGSTOP_RETRY_SECONDS
                         )
+                    _check_freeze_capacity(replace(record, pids=record.pids + tuple(late)))
                     _stop_verified_pids(
                         late, stopped_handles, proc_root=proc_root, deadline=retry_deadline
                     )
@@ -1821,6 +1933,13 @@ class TurboPoolMixin(TurboAutomationMixin):
                             tracked = dict(record.pids)
                             tracked.update((pid, st) for pid, st, _ in stopped_handles)
                             record = replace(record, pids=tuple(tracked.items()))
+                            # Rollback may refuse to resume anything if the guard cannot be
+                            # written or read. Make all late stops recoverable before that probe.
+                            try:
+                                atomic_write_json(state_file, record.to_dict())
+                            except OSError as save_exc:
+                                logger.warning("Could not persist late stops: %s", save_exc)
+                                saved = False
                         self._rollback_freeze(
                             record,
                             state_file,
@@ -2568,8 +2687,8 @@ class TurboPoolMixin(TurboAutomationMixin):
                     )
                 record_sha256 = hash_freeze_record_bytes(raw_state_bytes)
                 record_fp = freeze_record_fingerprint(record)
-                prior_intent_active = _record_has_active_or_unreadable_thaw_intent(
-                    freeze_dir, state_file, record, raw_state_bytes
+                prior_intent_active = _index_thaw_intents(freeze_dir).guards(
+                    state_file, record, raw_state_bytes
                 )
                 intent_path = _write_thaw_intent(
                     freeze_dir,
@@ -2658,12 +2777,12 @@ class TurboPoolMixin(TurboAutomationMixin):
                     except BaseException as exc:
                         if maybe_resumed_pids:
                             self.last_thaw_left_running = True
-                            all_refrozen = _refreeze_resumed_pids_best_effort(
+                            all_refrozen = _refreeze_after_thaw(
                                 maybe_resumed_pids,
-                                clean_dev=clean_dev,
-                                my_uid=my_uid,
+                                record=record,
+                                state_file=state_file,
                                 proc_root=proc_root,
-                                freeze_dir=freeze_dir,
+                                prior_intent_active=prior_intent_active,
                             )
                             call_left_running = not all_refrozen
                             self.last_thaw_left_running = call_left_running
@@ -2748,12 +2867,12 @@ class TurboPoolMixin(TurboAutomationMixin):
                                 refreeze_exc,
                             )
                     elif record.method == "sigstop" and resumed_pids:
-                        refrozen = _refreeze_resumed_pids_best_effort(
+                        refrozen = _refreeze_after_thaw(
                             resumed_pids,
-                            clean_dev=clean_dev,
-                            my_uid=my_uid,
+                            record=record,
+                            state_file=state_file,
                             proc_root=proc_root,
-                            freeze_dir=freeze_dir,
+                            prior_intent_active=prior_intent_active,
                         )
                         if refrozen:
                             call_left_running = False
@@ -2900,6 +3019,7 @@ class TurboPoolMixin(TurboAutomationMixin):
                     raise IphoneBridgeError(
                         f"Cannot scan freeze directory {freeze_dir}: {exc}"
                     ) from exc
+                intents = _index_thaw_intents(freeze_dir)
                 for name in json_names:
                     rec_path = freeze_dir / name
                     if is_trusted_repaired_empty_record(freeze_dir, rec_path):
@@ -2922,9 +3042,7 @@ class TurboPoolMixin(TurboAutomationMixin):
                                 "before retrying."
                             ),
                         )
-                    if _record_has_active_or_unreadable_thaw_intent(
-                        freeze_dir, rec_path, rec, rec_raw
-                    ):
+                    if intents.guards(rec_path, rec, rec_raw):
                         rec = replace(rec, thaw_recovery_needed=True)
                     records.append(rec)
             return records
@@ -2937,6 +3055,7 @@ class TurboPoolMixin(TurboAutomationMixin):
                 candidates = sorted(freeze_dir.glob("*.json"))
             except OSError:
                 return []
+            intents = _index_thaw_intents(freeze_dir)
             for path in candidates:
                 if is_trusted_repaired_empty_record(freeze_dir, path):
                     continue
@@ -2945,9 +3064,7 @@ class TurboPoolMixin(TurboAutomationMixin):
                 )
                 rec = FrozenDeviceRecord.from_dict(doc)
                 if rec is not None:
-                    if _record_has_active_or_unreadable_thaw_intent(
-                        freeze_dir, path, rec, rec_raw_opt
-                    ):
+                    if intents.guards(path, rec, rec_raw_opt):
                         rec = replace(rec, thaw_recovery_needed=True)
                     records.append(rec)
         return records

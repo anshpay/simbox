@@ -1262,7 +1262,9 @@ def _open_verified_pidfd(
             pidfd = _pidfd_open(pid, 0)
         except ProcessLookupError:
             return None
-        cur = _read_proc_uid_and_starttime(pid, proc_root=proc_root, raise_on_io_error=True)
+        cur = _read_proc_uid_state_and_starttime(pid, proc_root=proc_root, raise_on_io_error=True)
+        if cur is not None and cur[1] in {"Z", "X"}:
+            return None
         # Verify the open pidfd is still attached to the same live PID (not reaped/reused).
         # On real Linux (proc_root is None), require a matching /proc/self/fdinfo/<pidfd>.
         # In synthetic proc_root unit tests, enforce it whenever self/fdinfo/<pidfd> exists.
@@ -1291,7 +1293,7 @@ def _open_verified_pidfd(
                 f"PID {pid} is still live via pidfd (Pid={bound_pid}) while "
                 f"/proc/{pid}/status or stat is inaccessible",
             )
-        if cur[0] != expected_uid or cur[1] != expected_starttime:
+        if cur[0] != expected_uid or cur[2] != expected_starttime:
             return None
         if check_fdinfo:
             bound_pid = _read_pidfd_pid(pidfd, proc_root=proc_root, raise_on_io_error=True)
@@ -1377,9 +1379,16 @@ def _read_proc_uid_and_starttime(
     info = _read_proc_uid_state_and_starttime(
         pid, proc_root=proc_root, raise_on_io_error=raise_on_io_error
     )
-    if info is None:
+    if info is None or info[1] in {"Z", "X"}:
         return None
     return info[0], info[2]
+
+
+def _is_dead_process(pid: int, root: Path) -> bool:
+    info = _read_proc_uid_state_and_starttime(pid, proc_root=root)
+    return (info is not None and info[1] in {"Z", "X"}) or _probe_pid_liveness_independent(
+        pid
+    ) == "exited"
 
 
 def _is_verified_foreign_uid(pid: int, my_uid: int, *, proc_root: Path | None = None) -> bool:
@@ -1762,12 +1771,12 @@ def _verify_pids_uuid_binding(
             try:
                 spid_cg = _read_proc_cgroup_v2_relpath(spid, proc_root=root, raise_on_io_error=True)
             except OSError:
-                if _probe_pid_liveness_independent(spid) != "exited":
+                if not _is_dead_process(spid, root):
                     verified_scopes.clear()
                     break
                 continue
             if spid_cg is None:
-                if _probe_pid_liveness_independent(spid) != "exited":
+                if not _is_dead_process(spid, root):
                     verified_scopes.clear()
                     break
                 continue
@@ -1776,11 +1785,11 @@ def _verify_pids_uuid_binding(
             try:
                 sinfo = _read_proc_uid_and_starttime(spid, proc_root=root, raise_on_io_error=True)
             except OSError:
-                if _probe_pid_liveness_independent(spid) != "exited":
+                if not _is_dead_process(spid, root):
                     verified_scopes.discard(spid_cg)
                 continue
             if sinfo is None:
-                if _probe_pid_liveness_independent(spid) != "exited":
+                if not _is_dead_process(spid, root):
                     verified_scopes.discard(spid_cg)
                 continue
             if sinfo[0] != my_uid:
@@ -1791,13 +1800,13 @@ def _verify_pids_uuid_binding(
                     spid, proc_root=root, raise_on_io_error=True, raise_on_enoent=True
                 )
             except OSError:
-                if _probe_pid_liveness_independent(spid) != "exited":
+                if not _is_dead_process(spid, root):
                     verified_scopes.discard(spid_cg)
                 continue
             try:
                 senv = _read_proc_environ(spid, proc_root=root, raise_on_io_error=True)
             except OSError:
-                if _probe_pid_liveness_independent(spid) != "exited":
+                if not _is_dead_process(spid, root):
                     verified_scopes.discard(spid_cg)
                 continue
             sstatus: Literal["match", "mismatch", "unknown"]
@@ -1838,6 +1847,11 @@ def _verify_pids_uuid_binding(
                 scopes_with_live_match.add(spid_cg)
         verified_scopes &= scopes_with_live_match
 
+    if resolve_scopes and candidate_scopes - verified_scopes:
+        raise _FreezeIdentityMismatchError(
+            f"Refusing UUID-bound freeze for {device_name!r}: cannot verify dedicated "
+            "scope membership for runtime helpers."
+        )
     for pid in unknown_pids:
         cg_rel = _read_proc_cgroup_v2_relpath(pid, proc_root=root)
         if cg_rel is None or cg_rel not in verified_scopes:
@@ -1846,6 +1860,71 @@ def _verify_pids_uuid_binding(
                 f"cannot be verified for UUID {expected_uuid!r} (status=unknown)."
             )
     return frozenset(verified_scopes)
+
+
+def discover_stopped_parent_children(
+    parents: Sequence[tuple[int, int]], *, proc_root: Path | None, expected_uuid: str | None
+) -> list[tuple[int, int]]:
+    """Include newly forked guest processes with no x86sim marker in their command line.
+
+    Linux exposes per-thread children for stopped parents. Bracket the scan with
+    generation checks, and use ordinary device discovery on kernels lacking this file.
+    """
+    root = proc_root if proc_root is not None else _PROC_ROOT
+    uid = os.geteuid()
+    found: set[tuple[int, int]] = set()
+    for pid, ticks in parents:
+        before = _read_proc_uid_state_and_starttime(pid, proc_root=root, raise_on_io_error=True)
+        if before is None or before[0] != uid or before[2] != ticks or before[1] not in {"T", "t"}:
+            continue
+        try:
+            tasks = list((root / str(pid) / "task").iterdir())
+        except FileNotFoundError:
+            continue
+        candidates: set[tuple[int, int]] = set()
+        for task in tasks:
+            if not task.name.isascii() or not task.name.isdecimal():
+                continue
+            raw = _read_bounded_sysfs_text(
+                task / "children", max_bytes=_MAX_FREEZE_STATE_BYTES + 1, raise_on_io_error=True
+            )
+            if not raw:
+                continue
+            if len(raw) > _MAX_FREEZE_STATE_BYTES:
+                raise _FreezeIdentityMismatchError("Too many child processes during thaw rollback")
+            for token in raw.split():
+                child = _parse_bounded_ascii_int(token, min_val=2, max_val=_MAX_LINUX_PID)
+                if child is None or child in {os.getpid(), os.getppid()}:
+                    raise _FreezeIdentityMismatchError("Invalid child PID during thaw rollback")
+                identity = _read_proc_uid_and_starttime(
+                    child, proc_root=root, raise_on_io_error=True
+                )
+                if identity is None:
+                    if _is_dead_process(child, root):
+                        continue
+                    raise _FreezeIdentityMismatchError("Unverified child during thaw rollback")
+                if identity[0] != uid or identity[1] < ticks:
+                    raise _FreezeIdentityMismatchError(
+                        "Child identity changed during thaw rollback"
+                    )
+                if (
+                    expected_uuid is not None
+                    and _pid_uuid_binding(
+                        child,
+                        _read_proc_cmdline_args(child, proc_root=root),
+                        expected_uuid=expected_uuid,
+                        proc_root=root,
+                    )
+                    == "mismatch"
+                ):
+                    raise _FreezeIdentityMismatchError("Child UUID changed during thaw rollback")
+                candidates.add((child, identity[1]))
+        if candidates:
+            after = _read_proc_uid_state_and_starttime(pid, proc_root=root, raise_on_io_error=True)
+            if before != after:
+                raise _FreezeIdentityMismatchError("Parent identity changed during thaw rollback")
+            found.update(candidates)
+    return sorted(found)
 
 
 def _discover_device_pids(
@@ -1891,9 +1970,7 @@ def _discover_device_pids(
         cmdline_by_pid[p] = cmd_args
 
     def _can_skip_uninspectable_pinned_pid(p: int) -> bool:
-        return _probe_pid_liveness_independent(p) == "exited" or _is_verified_foreign_uid(
-            p, my_uid, proc_root=root
-        )
+        return _is_dead_process(p, root) or _is_verified_foreign_uid(p, my_uid, proc_root=root)
 
     # 1. Validate explicit PIDs reported by `x86sim --phone <name> ps --json`
     for pid in ps_pids:

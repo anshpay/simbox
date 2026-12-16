@@ -36,6 +36,7 @@ from simbox.turbo.freeze import (
     VALID_POOL_PRESETS,
     VALID_PRIVACY_SERVICES,
     VALID_PROFILE_FORMATS,
+    dir_advisory_lock,
     validate_abs_path_arg,
     validate_duration,
     validate_limit_kv,
@@ -49,6 +50,7 @@ from simbox.turbo.macho import (
     AppBundleFingerprint,
     AppCacheDiff,
     BundleScanLimitError,
+    clear_app_bundle_cache,
     diff_app_bundle_cache,
     inspect_app_bundle,
     invalidate_app_bundle_cache_entry,
@@ -210,7 +212,7 @@ class TurboRuntimeBase:
         binary_path: Path | str | None = None,
         paths: SimboxPaths | None = None,
         env_overrides: Mapping[str, str] | None = None,
-        list_devices_fn: Callable[[], Sequence[Any]] | None = None,
+        list_devices_fn: Callable[..., Sequence[Any]] | None = None,
     ) -> None:
         self._paths = paths or SimboxPaths()
         self._binary_override = binary_path
@@ -543,6 +545,13 @@ class TurboRuntimeBase:
         except (OSError, RuntimeError) as exc:
             raise IphoneBridgeError(f"App path does not exist: {local_path}") from exc
 
+        # One lock orders the cache decision, device mutation and fingerprint publication.
+        with dir_advisory_lock(self._paths.app_aot_cache_dir, ".cache.lock"):
+            return self._install_locked(clean_dev, resolved_app, if_changed, timeout)
+
+    def _install_locked(
+        self, clean_dev: str, resolved_app: Path, if_changed: bool, timeout: float
+    ) -> dict[str, Any]:
         fp: AppBundleFingerprint | None = None
         diff: AppCacheDiff | None = None
         cache_skipped_reason: str | None = None
@@ -563,7 +572,7 @@ class TurboRuntimeBase:
                 and diff.identical
                 and self._is_app_installed_on_device(clean_dev, fp.bundle_id, timeout=timeout)
             ):
-                _touch_app_bundle_cache_lru(self._paths, clean_dev, fp.bundle_name)
+                _touch_app_bundle_cache_lru(self._paths, clean_dev, fp.cache_identity)
                 return {
                     "device": clean_dev,
                     "app_path": str(resolved_app),
@@ -576,6 +585,11 @@ class TurboRuntimeBase:
                     "output": "",
                 }
 
+        # An interrupted install may have taken effect. Retire stale evidence first.
+        if fp is None or fp.bundle_id is None:
+            clear_app_bundle_cache(self._paths, device=clean_dev)
+        else:
+            _invalidate_app_bundle_cache_entry(self._paths, clean_dev, fp.cache_identity)
         out = self._run(
             ["--phone", clean_dev, "install", str(resolved_app)],
             timeout=timeout,
@@ -587,11 +601,8 @@ class TurboRuntimeBase:
                 record_app_bundle_cache(self._paths, clean_dev, fp)
                 cache_updated = True
             except (SimboxError, OSError) as exc:
-                _invalidate_app_bundle_cache_entry(self._paths, clean_dev, fp.bundle_name)
+                _invalidate_app_bundle_cache_entry(self._paths, clean_dev, fp.cache_identity)
                 cache_warning = f"App installed, but cache index update failed: {exc}"
-        elif resolved_app.is_dir():
-            # Installing an uncached/oversized bundle invalidates any prior cache record.
-            _invalidate_app_bundle_cache_entry(self._paths, clean_dev, resolved_app.name)
         result: dict[str, Any] = {
             "device": clean_dev,
             "app_path": str(resolved_app),

@@ -107,7 +107,10 @@ class _MockQmpServer:
         if cmd == "cont":
             self.running = True
             return [{"event": "RESUME", "timestamp": {"seconds": 2}}, {"return": {}}]
-        if cmd in ("system_powerdown", "screendump", "send-key", "input-send-event"):
+        if cmd == "screendump":
+            Path(req["arguments"]["filename"]).write_bytes(b"image")
+            return [{"return": {}}]
+        if cmd in ("system_powerdown", "send-key", "input-send-event"):
             return [{"return": {}}]
         return [{"error": {"class": "CommandNotFound", "desc": f"Unknown command {cmd}"}}]
 
@@ -241,8 +244,11 @@ class TestQmpClient:
 
                 dump_calls = [m for m in server.received if m["execute"] == "screendump"]
                 assert len(dump_calls) == 1
+                staged = Path(dump_calls[0]["arguments"].pop("filename"))
+                assert staged.parent.parent == out_png.parent
+                assert not staged.parent.exists()
+                assert saved.read_bytes() == b"image"
                 assert dump_calls[0]["arguments"] == {
-                    "filename": str(out_png.resolve()),
                     "format": "png",
                     "device": "reims-gpu0",
                     "head": 0,

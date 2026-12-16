@@ -622,7 +622,7 @@ def handle_turbo_command(
         return 0
 
     if cmd == "freeze":
-        rec = client.freeze_device(args.device)
+        rec = client.freeze_device(args.device, pin_inventory_uuid=True)
         if args.json:
             _print_json({**rec.to_dict(), "ok": True})
         else:

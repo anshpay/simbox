@@ -11,6 +11,7 @@ import re
 import shutil
 import stat
 import subprocess
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -800,7 +801,7 @@ def describe_gpu_transport(vendor: str, *, udmabuf_shared: bool = False) -> str:
     return "Vulkan GPU"
 
 
-def _has_libfuse2() -> bool:
+def _has_libfuse2(*, timeout: float = 5.0) -> bool:
     """Return True if native 64-bit libfuse.so.2 is available for type-2 AppImage mounts."""
     arch = platform.machine().lower()
     abi_marker = "x86-64" if arch in {"x86_64", "amd64"} else "aarch64"
@@ -821,7 +822,7 @@ def _has_libfuse2() -> bool:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=5.0,
+                timeout=timeout,
                 env=env,
                 check=False,
             )
@@ -841,7 +842,7 @@ def _has_libfuse2() -> bool:
     return False
 
 
-def has_usable_fuse() -> bool:
+def has_usable_fuse(*, timeout: float = 5.0) -> bool:
     """Return True if /dev/fuse is R/W AND native libfuse.so.2 is available for AppImages."""
     try:
         st = os.stat(_DEV_FUSE)
@@ -849,7 +850,7 @@ def has_usable_fuse() -> bool:
         return False
     if not (stat.S_ISCHR(st.st_mode) and os.access(_DEV_FUSE, os.R_OK | os.W_OK)):
         return False
-    return _has_libfuse2()
+    return _has_libfuse2(timeout=timeout)
 
 
 def has_usable_udmabuf() -> bool:
@@ -1201,6 +1202,10 @@ class X86SimDevice:
     gpu_buffers: str | None = None
     hung_reason: str | None = None
     unavailable: str | None = None
+    udid: str | None = None
+    uuid: str | None = None
+    device_uuid: str | None = None
+    device_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1223,6 +1228,11 @@ class X86SimDevice:
             "gpu_name": self.gpu_name,
             "gpu_buffers": self.gpu_buffers,
             "unavailable": self.unavailable,
+            **{
+                field: value
+                for field in ("udid", "uuid", "device_uuid", "device_id")
+                if (value := getattr(self, field)) is not None
+            },
         }
 
 
@@ -1543,6 +1553,8 @@ def _bounded_tail(text: str, max_chars: int) -> str:
 def _build_x86sim_env(
     binary_path: Path,
     env_overrides: Mapping[str, str] | None = None,
+    *,
+    fuse_timeout: float = 5.0,
 ) -> dict[str, str]:
     env = dict(os.environ)
     env["LC_ALL"] = "C"
@@ -1551,7 +1563,7 @@ def _build_x86sim_env(
         env_overrides is not None and "APPIMAGE_EXTRACT_AND_RUN" in env_overrides
     )
     # Auto-enable extract-and-run for AppImages on FUSE-less / fuse3-only Linux hosts.
-    if is_appimage and not explicit_extract_env and not has_usable_fuse():
+    if is_appimage and not explicit_extract_env and not has_usable_fuse(timeout=fuse_timeout):
         env["APPIMAGE_EXTRACT_AND_RUN"] = "1"
     if env_overrides:
         for key, value in env_overrides.items():
@@ -1584,7 +1596,10 @@ def _run_x86sim(
     allowed_returncodes: frozenset[int] = frozenset({0}),
     cwd: Path | str | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    clean_timeout = _validate_timeout(timeout)
+    # The tunnel command adds a minute of setup/teardown to the maximum 24h hold.
+    limit = _MAX_TIMEOUT_SECONDS + (60 if list(args[:3]) == ["dev", "device", "tailnet"] else 0)
+    clean_timeout = _validate_timeout(timeout, max_value=limit)
+    deadline = time.monotonic() + clean_timeout
     clean_cwd: str | None = (
         str(_validate_path(cwd, "working directory").absolute()) if cwd is not None else None
     )
@@ -1601,15 +1616,18 @@ def _run_x86sim(
         and args[1] in {"build", "run", "test", "ship", "flutter", "pod"}
     ):
         env_overrides = {"LC_ALL": "C.UTF-8", **(env_overrides or {})}
-    env = _build_x86sim_env(binary_path, env_overrides)
+    env = _build_x86sim_env(binary_path, env_overrides, fuse_timeout=min(clean_timeout, 5.0))
 
     def _exec_once(run_env: dict[str, str]) -> subprocess.CompletedProcess[str]:
         try:
+            remaining = deadline - time.monotonic() if is_appimage else clean_timeout
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(argv, clean_timeout)
             return run_bounded(
                 argv,
                 env=run_env,
                 cwd=clean_cwd,
-                timeout=clean_timeout,
+                timeout=remaining,
                 max_bytes=_MAX_CAPTURE_BYTES,
             )
         except subprocess.TimeoutExpired as exc:

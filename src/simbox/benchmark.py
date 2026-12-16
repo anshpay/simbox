@@ -69,7 +69,7 @@ _ERROR_CANDIDATE_RE = re.compile(
 _VALID_BENCHMARK_FORMATS = frozenset({"ppm", "png"})
 
 _QEMU_ACCEL_TCG_RE = re.compile(r"(?:-accel(?:=|\s+)['\"]?tcg\b|accel=tcg\b)")
-_QEMU_ACCEL_KVM_RE = re.compile(r"(?:-accel(?:=|\s+)['\"]?kvm\b|accel=kvm\b)")
+_QEMU_ACCEL_KVM_RE = re.compile(r"(?:-accel(?:=|\s+)['\"]?kvm\b|accel=kvm\b|-enable-kvm\b)")
 
 _QEMU_LOG_HEAD_BYTES = 64 * 1024  # 64 KiB startup header cap
 _MAX_QEMU_LOG_BYTES = 8 * 1024 * 1024  # 8 MiB tail read cap
@@ -405,7 +405,7 @@ def classify_smooth_verdict(
         return "degraded", notes
 
     normalized_arch = arch.strip().lower()
-    is_tcg = normalized_arch in ("arm64", "aarch64") or (
+    is_tcg = (accel is None and normalized_arch in ("arm64", "aarch64")) or (
         accel is not None and accel.strip().lower() == "tcg"
     )
     if is_tcg:

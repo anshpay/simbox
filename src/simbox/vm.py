@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any
 from simbox.core.fs import (
     MAX_TOML_BYTES,
     read_bounded_regular_bytes,
+    vm_config_lock,
     vm_lifecycle_lock,
 )
 from simbox.core.validate import (
@@ -1439,6 +1440,11 @@ class VmManager:
         )
         return proc.stdout
 
+    @property
+    def last_start_invoked(self) -> bool:
+        """Whether the most recent start reached the subprocess spawn boundary."""
+        return self._last_start_invoked is True
+
     def set_logs(self, name: str, enabled: bool = True) -> str:
         """Enable or disable VM serial/QEMU logs via `reims-ctl set <name> --logs true|false`."""
         clean_name = validate_vm_name(name)
@@ -1446,11 +1452,18 @@ class VmManager:
             raise VmError(f"enabled must be a boolean, got {enabled!r}")
         reims_ctl = self._require_reims_ctl()
         flag_val = "true" if enabled else "false"
-        proc = self._run_cmd(
-            [str(reims_ctl), "set", clean_name, "--logs", flag_val],
-            timeout=60.0,
-            action=f"reims-ctl set {clean_name} --logs {flag_val}",
+        vm_dir = self.vm_dir(clean_name)
+        lock = (
+            vm_config_lock(vm_dir, action=f"update VM {clean_name!r}")
+            if vm_dir.is_dir()
+            else contextlib.nullcontext()
         )
+        with lock:
+            proc = self._run_cmd(
+                [str(reims_ctl), "set", clean_name, "--logs", flag_val],
+                timeout=60.0,
+                action=f"reims-ctl set {clean_name} --logs {flag_val}",
+            )
         return proc.stdout
 
     def set_vm_options(
@@ -1514,11 +1527,18 @@ class VmManager:
             raise VmError("At least one VM option must be provided to set_vm_options")
 
         reims_ctl = self._require_reims_ctl()
-        proc = self._run_cmd(
-            [str(reims_ctl), "set", clean_name, *opt_args],
-            timeout=60.0,
-            action=f"reims-ctl set {clean_name}",
+        vm_dir = self.vm_dir(clean_name)
+        lock = (
+            vm_config_lock(vm_dir, action=f"update VM {clean_name!r}")
+            if vm_dir.is_dir()
+            else contextlib.nullcontext()
         )
+        with lock:
+            proc = self._run_cmd(
+                [str(reims_ctl), "set", clean_name, *opt_args],
+                timeout=60.0,
+                action=f"reims-ctl set {clean_name}",
+            )
         return proc.stdout
 
     def _wait_and_pin_vm(self, clean_name: str, *, max_wait: float = 10.0) -> PinResult:

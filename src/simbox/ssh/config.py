@@ -101,6 +101,10 @@ def _validate_ssh_host(host: str) -> str:
         or not host
         or host.startswith("-")
         or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in host)
+        or (
+            "%" in host
+            and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,31}", host.partition("%")[2])
+        )
         or "@" in host
         or "/" in host
     ):
@@ -266,7 +270,7 @@ def render_ssh_config_entry(vm_name: str, ssh: SshConfig) -> str:
     lines = [
         f"# simbox managed macOS VM '{clean_name}' (compatible with T3 Code SSH device host)",
         f"Host simbox-{clean_name}",
-        f"    HostName {ssh.host}",
+        f"    HostName {ssh.host.replace('%', '%%')}",
         f"    Port {ssh.port}",
         f"    User {ssh.user}",
         "    StrictHostKeyChecking accept-new",

@@ -395,6 +395,25 @@ def vm_lifecycle_lock(vm_dir: Path, *, action: str) -> Iterator[None]:
             os.close(fd)
 
 
+_CONFIG_LOCK_STATE = threading.local()
+
+
+@contextlib.contextmanager
+def vm_config_lock(vm_dir: Path, *, action: str) -> Iterator[None]:
+    """Nest configuration edits within one offline transaction, never within a start."""
+    key = (os.getpid(), os.path.realpath(vm_dir))
+    held = getattr(_CONFIG_LOCK_STATE, "held", None)
+    if held == key:
+        yield
+        return
+    with vm_lifecycle_lock(vm_dir, action=action):
+        try:
+            _CONFIG_LOCK_STATE.held = key
+            yield
+        finally:
+            _CONFIG_LOCK_STATE.held = held
+
+
 def open_dir_anchored(
     target_dir: Path,
     *,

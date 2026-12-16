@@ -480,7 +480,8 @@ def test_cli_host_turbo_and_dev_full_dispatch(
         def pool_ksm(self, _mode: Any = None) -> dict[str, Any]:
             return {"running": True}
 
-        def freeze_device(self, device: str) -> Any:
+        def freeze_device(self, device: str, *, pin_inventory_uuid: bool) -> Any:
+            assert pin_inventory_uuid
             from simbox.turbo import FrozenDeviceRecord
 
             return FrozenDeviceRecord(
@@ -2442,6 +2443,7 @@ def test_round63_thaw_unlink_failure_invalidates_record_or_refreezes(
     state_file = paths.native_freeze_dir / "phone.json"
     state_file.write_text(json.dumps(rec.to_dict()), encoding="utf-8")
 
+    (tmp_path / "_isolated_proc").mkdir(exist_ok=True)
     effects: list[str] = []
     monkeypatch.setattr(
         turbo_pool,
@@ -4917,6 +4919,7 @@ def test_round74_completion_marker_refreeze_multi_pid_ki_and_scan_cmdline_eio(
         for p_num, p_st in ((32001, 111), (32002, 222)):
             pdir2 = proc2 / str(p_num)
             pdir2.mkdir(parents=True, exist_ok=True)
+            (pdir2 / "cmdline").write_bytes(b"x86sim\x00")
             (pdir2 / "status").write_text(
                 f"Name:\tx86sim\nUid:\t{my_uid2}\t{my_uid2}\t{my_uid2}\t{my_uid2}\n"
             )
@@ -4961,6 +4964,7 @@ def test_round74_completion_marker_refreeze_multi_pid_ki_and_scan_cmdline_eio(
         client2 = NativeTurboClient(paths=paths2, list_devices_fn=lambda: [])
         with monkeypatch.context() as mp:
             mp.setattr(os, "kill", lambda pid, sig: None)
+            mp.setattr(turbo_pool, "_discover_device_pids", _discover_device_pids)
             mp.setattr(turbo_pool, "_open_verified_pidfd", _open_p)
             mp.setattr(turbo_pool.signal, "pidfd_send_signal", _sig_hook, raising=False)
             with pytest.raises(KeyboardInterrupt, match="ctrl-c after pid 2 SIGCONT") as ki_info:
@@ -5811,6 +5815,7 @@ def test_round77_ps_bound_helpers_post_probe_membership_and_continuous_recovery_
         client = NativeTurboClient(paths=paths, list_devices_fn=_list_devs)
         with monkeypatch.context() as mp:
             mp.setattr(os, "kill", lambda pid, sig: None)
+            mp.setattr(turbo_pool, "_discover_device_pids", _discover_device_pids)
             mp.setattr(turbo_pool, "_open_verified_pidfd", _open_p)
             mp.setattr(turbo_pool.signal, "pidfd_send_signal", _send_p, raising=False)
             mp.setattr(client, "ps", _ps_devs)

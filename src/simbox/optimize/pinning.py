@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import os
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -117,7 +118,7 @@ def resolve_live_vm_pid(vm_dir: Path, *, proc_root: Path = Path("/proc")) -> int
     if not raw_pid or not raw_pid.isdigit():
         return None
     pid = int(raw_pid)
-    if pid <= 0:
+    if not 0 < pid <= 2**31 - 1:
         return None
 
     if proc_root == Path("/proc"):
@@ -177,6 +178,14 @@ def pin_vm_threads(
     clean_qmp_timeout = (
         _validate_positive_timeout(qmp_timeout, "qmp_timeout") if qmp_timeout is not None else None
     )
+    deadline = time.monotonic() + clean_qmp_timeout if clean_qmp_timeout is not None else None
+
+    def remaining(end: float) -> float:
+        budget = end - time.monotonic()
+        if budget <= 0:
+            raise VmError(f"QMP pinning timed out for VM {clean_name!r}")
+        return budget
+
     vm_dir = vm_manager.vm_dir(clean_name)
     pid = resolve_live_vm_pid(vm_dir, proc_root=proc_root)
     if pid is None:
@@ -189,11 +198,11 @@ def pin_vm_threads(
         prev_timeout = getattr(qmp, "timeout", None)
         restore_timeout = False
         if (
-            clean_qmp_timeout is not None
+            deadline is not None
             and isinstance(prev_timeout, (int, float))
             and not isinstance(prev_timeout, bool)
         ):
-            qmp.timeout = min(float(prev_timeout), clean_qmp_timeout)
+            qmp.timeout = min(float(prev_timeout), remaining(deadline))
             restore_timeout = True
         try:
             cpus_info = qmp.query_cpus()
@@ -202,9 +211,11 @@ def pin_vm_threads(
                 qmp.timeout = prev_timeout
     else:
         session_kwargs: dict[str, Any] = {}
-        if clean_qmp_timeout is not None:
-            session_kwargs["timeout"] = clean_qmp_timeout
+        if deadline is not None:
+            session_kwargs["timeout"] = remaining(deadline)
         with vm_manager.qmp_session(clean_name, **session_kwargs) as session:
+            if deadline is not None:
+                session.timeout = min(session.timeout, remaining(deadline))
             cpus_info = session.query_cpus()
 
     if not cpus_info:

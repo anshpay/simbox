@@ -17,7 +17,8 @@ from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
 
-from simbox.errors import QmpError
+from simbox.core.fs import open_dir_anchored, private_staging_dir
+from simbox.errors import IphoneBridgeError, QmpError
 from simbox.paths import lookup_reims_vm_dir, reims_runtime_dirs
 
 DEFAULT_QMP_TIMEOUT = 10.0
@@ -418,11 +419,11 @@ class QmpClient:
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self._sock = sock
         try:
+            deadline = time.monotonic() + self.timeout
             sock.settimeout(self.timeout)
             sock.connect(str(self.socket_path))
             self._recv_buf.clear()
 
-            deadline = time.monotonic() + self.timeout
             greeting = self._read_json_line(deadline)
             if "QMP" not in greeting:
                 raise QmpError(
@@ -592,7 +593,7 @@ class QmpClient:
         try:
             decoded = raw_line.decode("utf-8").strip()
             parsed = json.loads(decoded)
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        except (ValueError, RecursionError) as exc:
             self.close()
             raise QmpError(f"Malformed JSON received from QMP socket: {exc}") from exc
 
@@ -631,8 +632,15 @@ class QmpClient:
             payload["arguments"] = arguments
 
         deadline = time.monotonic() + self.timeout
-        self._send_json(payload, deadline)
-        return self._read_response(command, deadline)
+        try:
+            self._send_json(payload, deadline)
+            return self._read_response(command, deadline)
+        except QmpError:
+            raise
+        except BaseException:
+            # There are no request IDs. A delayed reply must never satisfy another RPC.
+            self.close()
+            raise
 
     def query_status(self) -> dict[str, Any]:
         """Query QEMU VM run state (`running`, `status`, `singlestep`)."""
@@ -716,16 +724,41 @@ class QmpClient:
         if head is not None:
             _validate_int(head, "head", minimum=0)
 
-        resolved = raw_path.expanduser().resolve()
-        if not resolved.parent.is_dir():
-            resolved.parent.mkdir(parents=True, exist_ok=True)
-        args: dict[str, Any] = {"filename": str(resolved), "format": fmt}
-        if device is not None:
-            args["device"] = device
-        if head is not None:
-            args["head"] = head
-        self.execute("screendump", args)
-        return resolved
+        prior_timeout = self.timeout
+        deadline = time.monotonic() + prior_timeout
+        directory = -1
+        try:
+            target = raw_path.expanduser().absolute()
+            directory = open_dir_anchored(target.parent, resolve=False)
+            try:
+                existing = os.stat(target.name, dir_fd=directory, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                if not stat.S_ISREG(existing.st_mode):
+                    raise QmpError(f"Unsafe screendump target: {target}")
+            with private_staging_dir(directory, target.parent) as (stage, stage_fd, temps):
+                filename = f"frame.{fmt}"
+                temps.append(filename)
+                args: dict[str, Any] = {"filename": str(stage / filename), "format": fmt}
+                if device is not None:
+                    args["device"] = device
+                if head is not None:
+                    args["head"] = head
+                self.timeout = min(prior_timeout, self._remaining_timeout(deadline, "screendump"))
+                self.execute("screendump", args)
+                result = os.stat(filename, dir_fd=stage_fd, follow_symlinks=False)
+                if not stat.S_ISREG(result.st_mode) or not result.st_size:
+                    raise QmpError("QMP did not produce a regular nonempty screendump")
+                self._remaining_timeout(deadline, "screendump")
+                os.replace(filename, target.name, src_dir_fd=stage_fd, dst_dir_fd=directory)
+            return target
+        except (OSError, RuntimeError, ValueError, IphoneBridgeError) as exc:
+            raise QmpError(f"Failed to save screendump {raw_path}: {exc}") from exc
+        finally:
+            self.timeout = prior_timeout
+            if directory >= 0:
+                os.close(directory)
 
     def send_key(self, keys: Sequence[str], hold_time_ms: int = 50) -> None:
         """Send a simultaneous QKeyCode chord via QMP `send-key`."""
@@ -804,16 +837,27 @@ class QmpClient:
             )
         hold = _validate_int(hold_ms, "hold_ms", minimum=0, maximum=_MAX_INPUT_DELAY_MS)
 
-        self.execute(
-            "input-send-event",
-            {"events": [{"type": "btn", "data": {"down": True, "button": button}}]},
-        )
-        if hold > 0:
-            time.sleep(hold / 1000.0)
-        self.execute(
-            "input-send-event",
-            {"events": [{"type": "btn", "data": {"down": False, "button": button}}]},
-        )
+        def send_button(down: bool) -> None:
+            self.execute(
+                "input-send-event",
+                {"events": [{"type": "btn", "data": {"down": down, "button": button}}]},
+            )
+
+        was_connected = self.connected
+        try:
+            send_button(True)
+            if hold > 0:
+                time.sleep(hold / 1000.0)
+            send_button(False)
+        except BaseException:
+            # A cancelled press may have reached QEMU even if its reply did not.
+            with contextlib.suppress(QmpError, OSError):
+                if was_connected and not self.connected:
+                    with self:
+                        send_button(False)
+                else:
+                    send_button(False)
+            raise
 
     def click_at(
         self,

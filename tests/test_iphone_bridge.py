@@ -4723,3 +4723,43 @@ class TestWave6SixDeviceMatrixOptimizationsAndUnwedge:
         ssh.run.side_effect = [_completed("com.x10x.app: 88\n")]
         bridge.launch_app(SAMPLE_UDID, "com.x10x.app", timeout=60.0)
         assert ssh.run.call_args.kwargs["timeout"] >= 81.0
+
+
+def test_bundle_casefold_collisions_and_chained_escape(tmp_path: Path) -> None:
+    root = tmp_path / "Unsafe.app"
+    sub = root / "Sub"
+    sub.mkdir(parents=True)
+    (sub / "Hop").symlink_to("..")
+    (sub / "link").symlink_to("hop/../outside")
+    with pytest.raises(IphoneBridgeError, match="escapes bundle root"):
+        _validate_app_bundle_tree(root)
+    (sub / "link").unlink()
+    (root / "sub").symlink_to("Sub")
+    with pytest.raises(IphoneBridgeError, match="collision"):
+        _validate_app_bundle_tree(root)
+
+
+@pytest.mark.parametrize("ancestor", [True, False])
+def test_app_upload_refuses_post_validation_link_swap(tmp_path: Path, ancestor: bool) -> None:
+    import io
+
+    from simbox.iphone import _write_app_bundle_tar_stream
+
+    app = tmp_path / "Swap.app"
+    resources = app / "Resources"
+    resources.mkdir(parents=True)
+    (resources / "asset").write_bytes(b"safe")
+    external = tmp_path / "outside"
+    external.mkdir()
+    (external / "asset").write_bytes(b"private-data")
+    snapshot = _validate_app_bundle_tree(app)
+    if ancestor:
+        resources.rename(app / "old")
+        resources.symlink_to(external)
+    else:
+        (resources / "asset").unlink()
+        (resources / "asset").symlink_to(external / "asset")
+    output = io.BytesIO()
+    with pytest.raises(IphoneBridgeError):
+        _write_app_bundle_tar_stream(app, output, snapshot=snapshot)
+    assert b"private-data" not in output.getvalue()

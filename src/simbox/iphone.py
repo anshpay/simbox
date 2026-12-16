@@ -12,6 +12,8 @@ import secrets
 import shlex
 import stat
 import time
+import unicodedata
+from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -739,193 +741,151 @@ def parse_guest_environment_and_devices(
 _MAX_SYMLINK_HOPS = 40
 
 
-def _validate_app_bundle_symlink(entry_path: Path, raw_target: str, resolved_root: Path) -> None:
-    if not raw_target or "\x00" in raw_target:
-        raise IphoneBridgeError(f"Invalid symlink target in app bundle: {entry_path}")
-    if os.path.isabs(raw_target) or Path(raw_target).is_absolute():
-        raise IphoneBridgeError(
-            f"App bundle symlink {entry_path} must not use an absolute target ({raw_target!r})"
-        )
+@dataclass(frozen=True)
+class _BundleEntry:
+    relative: Path
+    metadata: os.stat_result
+    link: str | None = None
 
-    rel_parent = entry_path.parent.relative_to(resolved_root)
-    current_parts: list[str] = list(rel_parent.parts)
-    pending: list[str] = raw_target.split("/")
-    hops = 0
 
-    while pending:
-        part = pending.pop(0)
-        if not part or part == ".":
-            continue
-        if part == "..":
-            if not current_parts:
+def _guest_name(name: str) -> str:
+    return unicodedata.normalize("NFD", name.casefold())
+
+
+def _validate_bundle_links(entries: Sequence[_BundleEntry]) -> None:
+    # Resolve against exactly the names and links that will enter the archive. macOS
+    # volumes can alias case and Unicode normalization even on a case-sensitive host.
+    links: dict[tuple[str, ...], str] = {}
+    seen: set[tuple[str, ...]] = set()
+    for entry in entries:
+        key = tuple(map(_guest_name, entry.relative.parts))
+        if key in seen:
+            raise IphoneBridgeError(f"Case-insensitive app bundle name collision: {entry.relative}")
+        seen.add(key)
+        if entry.link is not None:
+            if not entry.link or entry.link.startswith("/"):
                 raise IphoneBridgeError(
-                    f"App bundle symlink {entry_path} escapes bundle root ({raw_target!r})"
+                    f"App bundle symlink {entry.relative} has an absolute target"
                 )
-            current_parts.pop()
-            continue
-
-        current_parts.append(part)
-        candidate = resolved_root.joinpath(*current_parts)
-        try:
-            st = os.lstat(candidate)
-        except FileNotFoundError:
-            continue
-        except OSError as exc:
-            raise IphoneBridgeError(
-                f"Failed to resolve symlink {entry_path} in app bundle: {exc}"
-            ) from exc
-
-        if stat.S_ISLNK(st.st_mode):
-            hops += 1
-            if hops > _MAX_SYMLINK_HOPS:
-                raise IphoneBridgeError(
-                    f"Symlink loop or excessive symlink depth at {entry_path} ({raw_target!r})"
-                )
-            try:
-                next_target = os.readlink(candidate)
-            except OSError as exc:
-                raise IphoneBridgeError(
-                    f"Failed to read chained symlink {candidate} in app bundle: {exc}"
-                ) from exc
-            if not next_target or "\x00" in next_target:
-                raise IphoneBridgeError(
-                    f"Invalid chained symlink target in app bundle: {candidate}"
-                )
-            if os.path.isabs(next_target) or Path(next_target).is_absolute():
-                raise IphoneBridgeError(
-                    f"Chained symlink {candidate} escapes via absolute target ({next_target!r})"
-                )
-            current_parts.pop()
-            pending = next_target.split("/") + pending
-
-    final_path = resolved_root.joinpath(*current_parts)
-    if not final_path.is_relative_to(resolved_root):
-        raise IphoneBridgeError(
-            f"App bundle symlink {entry_path} resolves outside bundle root ({raw_target!r})"
-        )
-
-
-def _validate_app_bundle_tree(bundle_root: Path) -> None:
-    """Validate that every entry inside a .app bundle is safe and stays within bundle_root."""
-    try:
-        resolved_root = bundle_root.resolve()
-    except OSError as exc:
-        raise IphoneBridgeError(f"Failed to resolve app bundle {bundle_root}: {exc}") from exc
-    if not resolved_root.is_dir():
-        raise IphoneBridgeError(f"App bundle is not a directory: {bundle_root}")
-
-    def _on_walk_error(exc: OSError) -> None:
-        raise IphoneBridgeError(
-            f"Failed to inspect app bundle entry {exc.filename}: {exc}"
-        ) from exc
-
-    for dirpath, dirnames, filenames in os.walk(
-        resolved_root, topdown=True, followlinks=False, onerror=_on_walk_error
-    ):
-        dirnames.sort()
-        filenames.sort()
-        current_dir = Path(dirpath)
-        for name in (*dirnames, *filenames):
-            entry_path = current_dir / name
-            try:
-                st = os.lstat(entry_path)
-            except OSError as exc:
-                raise IphoneBridgeError(
-                    f"Failed to inspect app bundle entry {entry_path}: {exc}"
-                ) from exc
-            mode = st.st_mode
-            if stat.S_ISLNK(mode):
-                try:
-                    raw_target = os.readlink(entry_path)
-                except OSError as exc:
-                    raise IphoneBridgeError(
-                        f"Failed to read symlink {entry_path} in app bundle: {exc}"
-                    ) from exc
-                _validate_app_bundle_symlink(entry_path, raw_target, resolved_root)
-            elif stat.S_ISREG(mode) or stat.S_ISDIR(mode):
+            links[key] = entry.link
+    for key, target in links.items():
+        parent = list(key[:-1])
+        pending = deque(target.split("/"))
+        hops = 0
+        while pending:
+            part = pending.popleft()
+            if part in ("", "."):
                 continue
+            if part == "..":
+                if not parent:
+                    raise IphoneBridgeError(
+                        f"App bundle symlink {'/'.join(key)} escapes bundle root"
+                    )
+                parent.pop()
+                continue
+            parent.append(_guest_name(part))
+            chained = links.get(tuple(parent))
+            if chained is not None:
+                hops += 1
+                if hops > _MAX_SYMLINK_HOPS:
+                    raise IphoneBridgeError(f"Symlink loop or excessive depth at {'/'.join(key)}")
+                parent.pop()
+                pending.extendleft(reversed(chained.split("/")))
+
+
+def _validate_app_bundle_tree(bundle_root: Path) -> list[_BundleEntry]:
+    """Snapshot members without following any directory or file symlinks."""
+    entries: list[_BundleEntry] = []
+
+    def collect(fd: int, rel: Path) -> None:
+        for name in sorted(os.listdir(fd)):
+            child = rel / name
+            st = os.lstat(name, dir_fd=fd)
+            if stat.S_ISLNK(st.st_mode):
+                entries.append(_BundleEntry(child, st, os.readlink(name, dir_fd=fd)))
+            elif stat.S_ISDIR(st.st_mode):
+                sub = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                try:
+                    if not os.path.samestat(st, os.fstat(sub)):
+                        raise IphoneBridgeError(f"App bundle directory changed: {child}")
+                    entries.append(_BundleEntry(child, st))
+                    collect(sub, child)
+                finally:
+                    os.close(sub)
+            elif stat.S_ISREG(st.st_mode):
+                entries.append(_BundleEntry(child, st))
             else:
-                raise IphoneBridgeError(f"Unsupported special file in app bundle: {entry_path}")
+                raise IphoneBridgeError(f"Unsupported special file in app bundle: {child}")
+
+    try:
+        root = open_dir_anchored(bundle_root.absolute(), create=False, resolve=False)
+        try:
+            # open_dir_anchored may return O_PATH, which is unsuitable for listdir.
+            readable = os.open(".", os.O_RDONLY | os.O_DIRECTORY, dir_fd=root)
+            try:
+                entries.append(_BundleEntry(Path(), os.fstat(readable)))
+                collect(readable, Path())
+            finally:
+                os.close(readable)
+        finally:
+            os.close(root)
+    except (OSError, RuntimeError) as exc:
+        raise IphoneBridgeError(f"Failed to inspect app bundle {bundle_root}: {exc}") from exc
+    _validate_bundle_links(entries)
+    return entries
 
 
-def _write_app_bundle_tar_stream(resolved_root: Path, fileobj: IO[bytes]) -> None:
-    """Stream a validated .app directory as a tar archive rooted strictly at 'app.app/'."""
+def _write_app_bundle_tar_stream(
+    resolved_root: Path, fileobj: IO[bytes], *, snapshot: Sequence[_BundleEntry] | None = None
+) -> None:
+    """Write only validated members. Reopen regular files through no-follow ancestors."""
     import tarfile
 
-    def _on_walk_error(exc: OSError) -> None:
-        raise IphoneBridgeError(f"Failed to read app bundle entry {exc.filename}: {exc}") from exc
-
-    try:
-        root_stat = os.lstat(resolved_root)
-    except OSError as exc:
-        raise IphoneBridgeError(
-            f"Failed to inspect app bundle root {resolved_root}: {exc}"
-        ) from exc
-
+    entries = snapshot if snapshot is not None else _validate_app_bundle_tree(resolved_root)
     try:
         with tarfile.open(fileobj=fileobj, mode="w|") as tar:
-            root_info = tarfile.TarInfo("app.app")
-            root_info.type = tarfile.DIRTYPE
-            root_info.mode = (stat.S_IMODE(root_stat.st_mode) & 0o777) | 0o700
-            root_info.mtime = int(root_stat.st_mtime)
-            tar.addfile(root_info)
-
-            for dirpath, dirnames, filenames in os.walk(
-                resolved_root, topdown=True, followlinks=False, onerror=_on_walk_error
-            ):
-                dirnames.sort()
-                filenames.sort()
-                current_dir = Path(dirpath)
-                for name in (*dirnames, *filenames):
-                    entry_path = current_dir / name
-                    rel_posix = entry_path.relative_to(resolved_root).as_posix()
-                    arcname = f"app.app/{rel_posix}"
-                    st = os.lstat(entry_path)
-                    mode = st.st_mode
-                    if stat.S_ISLNK(mode):
-                        raw_target = os.readlink(entry_path)
-                        _validate_app_bundle_symlink(entry_path, raw_target, resolved_root)
-                        info = tarfile.TarInfo(arcname)
-                        info.type = tarfile.SYMTYPE
-                        info.linkname = raw_target
-                        info.mode = 0o777
-                        info.mtime = int(st.st_mtime)
-                        tar.addfile(info)
-                    elif stat.S_ISDIR(mode):
-                        info = tarfile.TarInfo(arcname)
-                        info.type = tarfile.DIRTYPE
-                        info.mode = (stat.S_IMODE(mode) & 0o777) | 0o700
-                        info.mtime = int(st.st_mtime)
-                        tar.addfile(info)
-                    elif stat.S_ISREG(mode):
-                        open_flags = (
-                            os.O_RDONLY
-                            | getattr(os, "O_NOFOLLOW", 0)
-                            | getattr(os, "O_NONBLOCK", 0)
+            for entry in entries:
+                rel, st = entry.relative, entry.metadata
+                info = tarfile.TarInfo((Path("app.app") / rel).as_posix())
+                info.mtime = int(st.st_mtime)
+                if entry.link is not None:
+                    info.type = tarfile.SYMTYPE
+                    info.linkname = entry.link
+                    info.mode = 0o777
+                    tar.addfile(info)
+                elif stat.S_ISDIR(st.st_mode):
+                    info.type = tarfile.DIRTYPE
+                    info.mode = (st.st_mode & 0o777) | 0o700
+                    tar.addfile(info)
+                else:
+                    parent = open_dir_anchored(
+                        (resolved_root / rel.parent).absolute(), create=False, resolve=False
+                    )
+                    try:
+                        fd = os.open(
+                            rel.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent
                         )
-                        fd = os.open(entry_path, open_flags)
                         try:
-                            fstat = os.fstat(fd)
-                            if not stat.S_ISREG(fstat.st_mode):
-                                raise IphoneBridgeError(
-                                    f"Unsupported non-regular file in app bundle: {entry_path}"
-                                )
-                            info = tarfile.TarInfo(arcname)
+                            current = os.fstat(fd)
+                            if (
+                                not stat.S_ISREG(current.st_mode)
+                                or not os.path.samestat(st, current)
+                                or current.st_ctime_ns != st.st_ctime_ns
+                                or current.st_size != st.st_size
+                            ):
+                                raise IphoneBridgeError(f"App bundle member changed: {rel}")
                             info.type = tarfile.REGTYPE
-                            info.size = fstat.st_size
-                            info.mode = (stat.S_IMODE(fstat.st_mode) & 0o777) | 0o600
-                            info.mtime = int(fstat.st_mtime)
+                            info.size = st.st_size
+                            info.mode = (st.st_mode & 0o777) | 0o600
                             with os.fdopen(fd, "rb") as fh:
                                 fd = -1
                                 tar.addfile(info, fh)
                         finally:
                             if fd >= 0:
                                 os.close(fd)
-                    else:
-                        raise IphoneBridgeError(
-                            f"Unsupported special file in app bundle: {entry_path}"
-                        )
-    except (IphoneBridgeError, BrokenPipeError):
+                    finally:
+                        os.close(parent)
+    except (IphoneBridgeError, BrokenPipeError, TimeoutError):
         raise
     except (OSError, tarfile.TarError) as exc:
         raise IphoneBridgeError(f"Failed to package app bundle {resolved_root}: {exc}") from exc
@@ -939,8 +899,6 @@ def _pack_app_bundle_tar(bundle_root: Path, tar_path: Path, *, validated: bool =
         resolved_root = bundle_root.resolve()
     except OSError as exc:
         raise IphoneBridgeError(f"Failed to resolve app bundle {bundle_root}: {exc}") from exc
-    if not validated:
-        _validate_app_bundle_tree(resolved_root)
 
     completed = False
     try:
@@ -1563,13 +1521,11 @@ class IphoneBridge:
         raw_path = _validate_local_path_raw(
             local_app_bundle, "app bundle path", err_cls=IphoneBridgeError
         )
-        input_path = raw_path.expanduser()
         try:
+            input_path = raw_path.expanduser()
             app_path = input_path.resolve()
-        except OSError as exc:
-            raise IphoneBridgeError(
-                f"Failed to resolve app bundle path {input_path}: {exc}"
-            ) from exc
+        except (RuntimeError, OSError) as exc:
+            raise IphoneBridgeError(f"Failed to resolve app bundle path {raw_path}: {exc}") from exc
         if not app_path.exists():
             raise IphoneBridgeError(f"App bundle not found: {app_path}")
         input_suffix = input_path.suffix.lower()
@@ -1589,7 +1545,7 @@ class IphoneBridge:
                 ".app bundle directory"
             )
 
-        _validate_app_bundle_tree(app_path)
+        snapshot = _validate_app_bundle_tree(app_path)
 
         udid = self._resolve_target(target, timeout=max(_SIMCTL_LIST_TIMEOUT, clean_timeout))
         remote_tmp = f"/tmp/simbox-app-{secrets.token_hex(8)}"  # noqa: S108  # remote macOS guest staging dir created with umask 077
@@ -1623,7 +1579,7 @@ class IphoneBridge:
         try:
             proc = self.ssh.run_stream_stdin(
                 cmd,
-                lambda stream: _write_app_bundle_tar_stream(app_path, stream),
+                lambda stream: _write_app_bundle_tar_stream(app_path, stream, snapshot=snapshot),
                 timeout=clean_timeout + _GUEST_TIMEOUT_GRACE_SECONDS,
             )
             return proc.stdout.strip() or f"Installed {input_path.name} on {udid}"

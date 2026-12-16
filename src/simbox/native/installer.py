@@ -493,11 +493,12 @@ def _atomic_swap_symlink(link_path: Path, target: Path) -> None:
         os.replace(tmp_link, link_path)
         _fsync_dir(link_path.parent)
     except OSError as exc:
-        with contextlib.suppress(OSError):
-            tmp_link.unlink(missing_ok=True)
         raise EngineInstallError(
             f"Failed to activate symlink {link_path} -> {target}: {exc}"
         ) from exc
+    finally:
+        with contextlib.suppress(OSError):
+            tmp_link.unlink(missing_ok=True)
 
 
 def get_x86sim_status(paths: SimboxPaths | None = None) -> X86SimInstallStatus:
@@ -787,17 +788,20 @@ def install_x86sim(
 
                 # Publish a link-parent-relative target so relative SIMBOX_HOME paths work.
                 link_target = Path("releases") / release_dir.name
-                _atomic_swap_symlink(paths.x86sim_current_link, link_target)
+                # Rename may have completed when SIGINT reaches Python.
                 link_updated = True
+                _atomic_swap_symlink(paths.x86sim_current_link, link_target)
 
                 try:
-                    atomic_write_json(paths.x86sim_manifest_file, manifest_payload)
                     manifest_updated = True
+                    atomic_write_json(paths.x86sim_manifest_file, manifest_payload)
                 except OSError as exc:
                     raise EngineInstallError(
                         f"Failed to write x86sim manifest {paths.x86sim_manifest_file}: {exc}"
                     ) from exc
             except BaseException as exc:
+                # A second interruption during recovery must not discard the previous release.
+                preserve_backup = True
                 if manifest_updated:
                     if prev_manifest:
                         with contextlib.suppress(OSError):
@@ -888,6 +892,7 @@ def install_x86sim(
                     except OSError:
                         with contextlib.suppress(OSError):
                             _remove_path_force(release_dir)
+                preserve_backup = False
                 if isinstance(exc, OSError):
                     raise EngineInstallError(f"Failed to activate x86sim release: {exc}") from exc
                 raise

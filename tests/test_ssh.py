@@ -567,8 +567,12 @@ class TestControlMasterMultiplexing:
             with patch(
                 "subprocess.run",
                 side_effect=[
-                    _completed(returncode=255, stderr="Control socket connect: refused"),
-                    _completed(returncode=255, stderr="Control socket connect: refused"),
+                    _completed(
+                        returncode=255, stderr="Control socket connect(path): Connection refused"
+                    ),
+                    _completed(
+                        returncode=255, stderr="Control socket connect(path): Connection refused"
+                    ),
                 ],
             ):
                 assert client.close_master() is True
@@ -598,8 +602,12 @@ class TestControlMasterMultiplexing:
             with patch(
                 "subprocess.run",
                 side_effect=[
-                    _completed(returncode=255, stderr="dead"),
-                    _completed(returncode=255, stderr="dead"),
+                    _completed(
+                        returncode=255, stderr="Control socket connect(path): Connection refused"
+                    ),
+                    _completed(
+                        returncode=255, stderr="Control socket connect(path): Connection refused"
+                    ),
                 ],
             ):
                 count = close_ssh_masters_for_port(2244)
@@ -614,8 +622,12 @@ class TestControlMasterMultiplexing:
             with patch(
                 "subprocess.run",
                 side_effect=[
-                    _completed(returncode=255, stderr="dead"),
-                    _completed(returncode=255, stderr="dead"),
+                    _completed(
+                        returncode=255, stderr="Control socket connect(path): Connection refused"
+                    ),
+                    _completed(
+                        returncode=255, stderr="Control socket connect(path): Connection refused"
+                    ),
                 ],
             ):
                 remote_count = close_ssh_masters_for_port(2244, host="10.0.0.5")
@@ -657,7 +669,9 @@ class TestControlMasterMultiplexing:
             def fake_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
                 seen_timeouts.append(float(kwargs["timeout"]))  # type: ignore[arg-type]
                 clock["t"] += 0.6
-                return _completed(returncode=255, stderr="failed")
+                return _completed(
+                    returncode=255, stderr="Control socket connect(path): Connection refused"
+                )
 
             with (
                 patch("simbox.iphone.time.monotonic", side_effect=lambda: clock["t"]),
@@ -685,9 +699,13 @@ class TestControlMasterMultiplexing:
             def spy_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
                 recorded_timeouts.append(float(kwargs["timeout"]))  # type: ignore[arg-type]
                 if "-O" in argv:
-                    return _completed(returncode=255, stderr="dead")
+                    return _completed(
+                        returncode=255, stderr="Control socket connect(path): Connection refused"
+                    )
                 if len(recorded_timeouts) == 1:
-                    return _completed(returncode=255, stderr="Control socket connect: refused")
+                    return _completed(
+                        returncode=255, stderr="Control socket connect(path): Connection refused"
+                    )
                 return _completed(returncode=0, stdout="ok\n")
 
             with patch("subprocess.run", side_effect=spy_run):
@@ -810,7 +828,9 @@ class TestControlMasterMultiplexing:
 
             def spy_probe(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
                 seen_probe_timeouts.append(float(kwargs["timeout"]))  # type: ignore[arg-type]
-                return _completed(returncode=255, stderr="dead")
+                return _completed(
+                    returncode=255, stderr="Control socket connect(path): Connection refused"
+                )
 
             with (
                 patch("simbox.iphone.time.monotonic", side_effect=lambda: clock["t"]),
@@ -895,7 +915,9 @@ class TestControlMasterMultiplexing:
                         returncode=255,
                         stderr=f"Control socket connect({ctrl_path}): Connection refused",
                     ),
-                    _completed(returncode=255, stderr="dead"),  # -O check
+                    _completed(
+                        returncode=255, stderr="Control socket connect(path): Connection refused"
+                    ),  # -O check
                     _completed(returncode=0, stdout="recovered\n"),
                 ],
             ) as mock_run:
@@ -917,7 +939,9 @@ class TestControlMasterMultiplexing:
                         returncode=255,
                         stderr=f"mux_client_hello_exchange({ctrl_path}): broken".encode(),
                     ),
-                    _completed(returncode=255, stderr="dead"),  # -O check
+                    _completed(
+                        returncode=255, stderr="Control socket connect(path): Connection refused"
+                    ),  # -O check
                     _completed_bytes(returncode=0, stdout=b"ok-bytes"),
                 ],
             ) as mock_run_b:
@@ -1079,7 +1103,9 @@ class TestControlMasterMultiplexing:
                 srv_new.bind(str(ctrl_path))
                 srv_new.listen(1)
                 new_ino_holder["ino"] = os.lstat(ctrl_path).st_ino
-                return _completed(returncode=255, stderr="stale")
+                return _completed(
+                    returncode=255, stderr="Control socket connect(path): Connection refused"
+                )
 
             with patch("subprocess.run", side_effect=replace_during_check):
                 assert client._recover_stale_control_socket(timeout=2.0) is False
@@ -1114,7 +1140,9 @@ class TestControlMasterMultiplexing:
                 srv_new2.bind(str(ctrl_path))
                 srv_new2.listen(1)
                 new_ino2_holder["ino"] = os.lstat(ctrl_path).st_ino
-                return _completed(returncode=255, stderr="stale")
+                return _completed(
+                    returncode=255, stderr="Control socket connect(path): Connection refused"
+                )
 
             with patch("subprocess.run", side_effect=replace_during_close_check):
                 assert (
@@ -1242,7 +1270,9 @@ class TestControlMasterMultiplexing:
                         stderr=f"Control socket connect({expected_fallback}): Connection refused",
                     )
                 if "-O" in argv and "check" in argv:
-                    return _completed(returncode=255, stderr="dead")
+                    return _completed(
+                        returncode=255, stderr="Control socket connect(path): Connection refused"
+                    )
                 return _completed(returncode=0, stdout="ok-pinned\n")
 
             with patch("subprocess.run", side_effect=fake_run):
@@ -1865,3 +1895,74 @@ class TestControlMasterMultiplexing:
             pytest.raises(SshError, match="failed while reading process output"),
         ):
             client.run_stream_stdin("ignored", lambda _fh: None, timeout=5.0)
+
+
+@pytest.mark.parametrize("code", [-9, 1, 255])
+def test_inconclusive_control_check_retains_socket(tmp_path: Path, code: int) -> None:
+    client = GuestSshClient(SshConfig(known_hosts_file=tmp_path / "kh"))
+    path = client.control_path
+    assert path is not None
+    _ensure_control_dir(path.parent)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
+        srv.bind(str(path))
+        srv.listen(1)
+        try:
+            with patch(
+                "subprocess.run",
+                return_value=_completed(returncode=code, stderr="permission denied"),
+            ):
+                assert not client._recover_stale_control_socket()
+                assert not _close_or_unlink_control_socket(path, target="user@localhost")
+            assert path.is_socket()
+        finally:
+            path.unlink(missing_ok=True)
+
+
+def test_scp_paths_translate_missing_user(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = GuestSshClient(SshConfig(multiplex=False))
+    path = Path("~missing-user/app")
+    monkeypatch.setattr(Path, "expanduser", MagicMock(side_effect=RuntimeError("missing account")))
+    for operation in (client.build_scp_from_guest_argv, client.copy_from_guest):
+        with pytest.raises(SshError, match="local path"):
+            operation("/tmp/file", path)
+    for upload in (client.build_scp_to_guest_argv, client.copy_to_guest):
+        with pytest.raises(SshError, match="local path"):
+            upload(path, "/tmp/file")
+
+
+@pytest.mark.parametrize("zone", ["eth0#comment", "a%h", "a:1", "a]", "a$HOME", 'a"b', "a\\b"])
+def test_scoped_ipv6_is_literal_in_ssh_config(zone: str) -> None:
+    with pytest.raises(SshError, match="Invalid SSH host"):
+        SshConfig(host=f"fe80::1%{zone}")
+    config = SshConfig(host="fe80::1%eth0")
+    assert "HostName fe80::1%%eth0" in render_ssh_config_entry("vm", config)
+    assert "simbox@fe80::1%eth0" in GuestSshClient(config).build_ssh_argv("true")
+
+
+def test_upload_deadline_when_descendant_retains_stdin(tmp_path: Path) -> None:
+    # Keep an inherited reader open in the test itself, so a blocked upload has
+    # no dependency on process scheduling or a sleeping background process.
+    client = GuestSshClient(SshConfig(multiplex=False, known_hosts_file=tmp_path / "kh"))
+    real_popen = subprocess.Popen
+    retained: list[int] = []
+
+    def spawn(argv: list[str], **kwargs: object) -> subprocess.Popen[bytes]:
+        read_fd, write_fd = os.pipe()
+        retained.append(read_fd)
+        kwargs["stdin"] = read_fd
+        process = real_popen(argv, **kwargs)  # type: ignore[call-overload]
+        process.stdin = os.fdopen(write_fd, "wb")
+        return process
+
+    try:
+        with (
+            patch.object(client, "build_ssh_argv", return_value=[sys.executable, "-c", "pass"]),
+            patch("subprocess.Popen", side_effect=spawn),
+            pytest.raises(SshError, match="timed out"),
+        ):
+            client.run_stream_stdin(
+                "ignored", lambda stream: stream.write(b"x" * 2**21), timeout=0.15
+            )
+    finally:
+        for fd in retained:
+            os.close(fd)

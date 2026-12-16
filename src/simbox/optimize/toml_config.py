@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import json
 import re
 import tomllib
@@ -14,7 +13,7 @@ from simbox.core.fs import (
     MAX_TOML_BYTES,
     atomic_write_text,
     read_bounded_regular_bytes_with_mode,
-    vm_lifecycle_lock,
+    vm_config_lock,
 )
 from simbox.core.validate import has_control_chars, has_surrogates
 from simbox.errors import VmError
@@ -308,12 +307,11 @@ def update_vm_toml_extra_env(
     updates: Mapping[str, str],
     *,
     preserve_existing_keys: Collection[str] = (),
-    _locked: bool = False,
 ) -> dict[str, str]:
     """Atomically upsert string entries in `[extra_env]` of `<vm_dir>/vm.toml`.
 
     Preserves comments, unrelated tables, file mode, and any existing keys listed in
-    ``preserve_existing_keys``. Acquires ``vm_lifecycle_lock(vm_dir)`` unless ``_locked=True``.
+    ``preserve_existing_keys``. Acquires the shared VM configuration lock.
     Returns a dict of keys/values actually written.
     """
     if not isinstance(updates, Mapping):
@@ -337,12 +335,7 @@ def update_vm_toml_extra_env(
             raise VmError(f"Invalid preserve_existing_keys entry: {pkey!r}")
         preserve_set.add(pkey)
 
-    lock_ctx = (
-        contextlib.nullcontext()
-        if _locked
-        else vm_lifecycle_lock(vm_dir, action=f"update [extra_env] in {vm_dir.name!r}")
-    )
-    with lock_ctx:
+    with vm_config_lock(vm_dir, action=f"update [extra_env] in {vm_dir.name!r}"):
         return _update_vm_toml_extra_env_locked(
             vm_dir,
             validated_updates,
@@ -350,11 +343,15 @@ def update_vm_toml_extra_env(
         )
 
 
-def update_vm_toml_cpu_flags(
-    vm_dir: Path,
-    extra_flags: Sequence[str],
+def update_vm_toml_cpu_flags(vm_dir: Path, extra_flags: Sequence[str]) -> tuple[bool, list[str]]:
+    """Append missing QEMU CPUID flags atomically under the VM lifecycle lock."""
+    with vm_config_lock(vm_dir, action=f"update CPU flags in {vm_dir.name!r}"):
+        return _update_vm_toml_cpu_flags_locked(vm_dir, extra_flags)
+
+
+def _update_vm_toml_cpu_flags_locked(
+    vm_dir: Path, extra_flags: Sequence[str]
 ) -> tuple[bool, list[str]]:
-    """Append missing QEMU CPUID flags to [q35].cpu_flags in <vm_dir>/vm.toml atomically."""
     if isinstance(extra_flags, (str, bytes)):
         raise VmError("extra_flags must be a sequence of flag strings, not a bare string or bytes")
 

@@ -296,6 +296,14 @@ def _unlink_if_same_socket(
         return False
 
 
+def check_confirms_dead(proc: subprocess.CompletedProcess[str]) -> bool:
+    """Only a local connection refusal proves that the master is no longer listening."""
+    return proc.returncode == 255 and any(
+        line.startswith("Control socket connect") and line.endswith(": Connection refused")
+        for line in (proc.stderr or "").splitlines()
+    )
+
+
 def _close_or_unlink_control_socket(
     control_path: Path,
     *,
@@ -370,7 +378,7 @@ def _close_or_unlink_control_socket(
             except (subprocess.TimeoutExpired, OSError):
                 return False
 
-            if check_proc.returncode != 0:
+            if check_confirms_dead(check_proc):
                 return _unlink_if_same_socket(
                     dir_fd, socket_name, st_before.st_dev, st_before.st_ino
                 )

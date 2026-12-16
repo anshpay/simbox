@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from simbox.core.fs import read_bounded_regular_bytes
 from simbox.errors import VmError
 from simbox.vm import VmManager, parse_snapshot_list, validate_vm_name
 
@@ -528,8 +529,8 @@ def is_vm_process_running(vm_dir: Path) -> bool:
     """Return True if <vm_dir>/qemu.pid references a live QEMU process belonging to vm_dir."""
     pid_file = vm_dir / "qemu.pid"
     try:
-        raw_pid = pid_file.read_text(encoding="utf-8").strip()
-    except OSError:
+        raw_pid = read_bounded_regular_bytes(pid_file, 64).decode("ascii").strip()
+    except (OSError, UnicodeDecodeError):
         return False
 
     if not raw_pid:
@@ -538,7 +539,7 @@ def is_vm_process_running(vm_dir: Path) -> bool:
         pid = int(raw_pid)
     except ValueError:
         return False
-    if pid <= 0:
+    if not 0 < pid <= 2**31 - 1:
         return False
 
     try:
@@ -743,11 +744,9 @@ def orchestrate_eacs_first_boot(
 
         attempt_state = _AttemptLogState.from_paths(serial_log_path, qemu_log_path)
         was_already_running = is_vm_process_running(vm_dir)
-        start_attempted = False
         vm_started = False
         reset_reason = ""
         try:
-            start_attempted = True
             vm_manager.start_vm(clean_name, headless=True)
             vm_started = True
 
@@ -797,7 +796,7 @@ def orchestrate_eacs_first_boot(
 
                 sleep_fn(min(clean_poll, remaining))
         except BaseException:
-            if vm_started or (start_attempted and not was_already_running):
+            if vm_started or (not was_already_running and vm_manager.last_start_invoked):
                 with contextlib.suppress(VmError):
                     vm_manager.stop_vm(clean_name, force=True)
             raise

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import io
 import ipaddress
 import json
 import logging
@@ -16,9 +17,9 @@ import stat
 import subprocess
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Buffer, Callable, Sequence
 from pathlib import Path
-from typing import IO
+from typing import IO, cast
 
 from simbox.core.fs import open_dir_anchored
 from simbox.core.subproc import drain_stream_bounded, wait_proc_locked
@@ -43,6 +44,7 @@ from simbox.ssh.config import (
     validate_timeout_float,
 )
 from simbox.ssh.mux import (
+    check_confirms_dead,
     close_or_unlink_control_socket,
     control_dir_lock,
     ensure_control_dir,
@@ -270,6 +272,43 @@ def _wrap_guest_timeout(
     return f"bash -c {shlex.quote(script)}"
 
 
+def _scp_local_path(path: Path) -> Path:
+    raw = _validate_local_path_raw(path, "local path", err_cls=SshError)
+    try:
+        resolved = raw.expanduser().resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise SshError(f"Invalid local path {path!r}: {exc}") from exc
+    return _validate_local_path_raw(resolved, "local path", err_cls=SshError)
+
+
+class _UploadPipe(io.RawIOBase):
+    """Write complete chunks without ever blocking in write(2) or flush on close."""
+
+    def __init__(self, fd: int, selector: selectors.BaseSelector, deadline: float) -> None:
+        self._fd = fd
+        self._selector = selector
+        self._deadline = deadline
+        os.set_blocking(fd, False)
+        selector.register(fd, selectors.EVENT_WRITE)
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, data: Buffer, /) -> int:
+        view = memoryview(data).cast("B")
+        size = len(view)
+        while view:
+            remaining = self._deadline - time.monotonic()
+            if remaining <= 0 or not self._selector.select(remaining):
+                raise TimeoutError("SSH upload deadline expired")
+            try:
+                count = os.write(self._fd, view)
+            except BlockingIOError:
+                continue
+            view = view[count:]
+        return size
+
+
 class GuestSshClient:
     """Safe, non-interactive OpenSSH / SCP control plane client for macOS guests."""
 
@@ -396,10 +435,7 @@ class GuestSshClient:
     ) -> list[str]:
         """Build a safe scp upload argv list."""
         clean_remote = _validate_remote_path(remote_path)
-        raw_local = _validate_local_path_raw(local_path, "local path", err_cls=SshError)
-        resolved_local = raw_local.expanduser().resolve()
-        if _has_control_chars(str(resolved_local)):
-            raise SshError(f"Invalid local path {local_path!r}")
+        resolved_local = _scp_local_path(local_path)
         argv = [
             "scp",
             *self._common_options(_control_path=_control_path),
@@ -420,10 +456,7 @@ class GuestSshClient:
     ) -> list[str]:
         """Build a safe scp download argv list."""
         clean_remote = _validate_remote_path(remote_path)
-        raw_local = _validate_local_path_raw(local_path, "local path", err_cls=SshError)
-        resolved_local = raw_local.expanduser().resolve()
-        if _has_control_chars(str(resolved_local)):
-            raise SshError(f"Invalid local path {local_path!r}")
+        resolved_local = _scp_local_path(local_path)
         return [
             "scp",
             *self._common_options(_control_path=_control_path),
@@ -555,7 +588,7 @@ class GuestSshClient:
                     )
                 except (subprocess.TimeoutExpired, OSError):
                     return False
-                if check_proc.returncode == 0:
+                if not check_confirms_dead(check_proc):
                     return False
                 return _unlink_if_same_socket(
                     dir_fd, socket_name, st_before.st_dev, st_before.st_ino
@@ -1045,7 +1078,7 @@ class GuestSshClient:
                     return
                 with contextlib.suppress(OSError):
                     p.terminate()
-            if _wait_proc_locked(p, lock, 2.0, finished_event=done) is None:
+            if _wait_proc_locked(p, lock, 0.5, finished_event=done) is None:
                 with lock:
                     if p.poll() is None:
                         with contextlib.suppress(OSError):
@@ -1116,7 +1149,9 @@ class GuestSshClient:
             t_err.start()
             t_err_started = True
 
-            timer = threading.Timer(max(0.01, clean_timeout), _on_deadline, args=(proc,))
+            timer = threading.Timer(
+                max(0.0, deadline - time.monotonic()), _on_deadline, args=(proc,)
+            )
             timer.daemon = True
             timer.start()
             timer_started = True
@@ -1124,9 +1159,20 @@ class GuestSshClient:
             if proc.stdin is None:
                 raise SshError("SSH subprocess was created without a stdin pipe")
             try:
-                writer(proc.stdin)
+                with (
+                    selectors.DefaultSelector() as selector,
+                    _UploadPipe(proc.stdin.fileno(), selector, deadline) as stream,
+                ):
+                    writer(cast(IO[bytes], stream))
+            except TimeoutError as exc:
+                raise self._format_timeout_error("SSH streaming command", clean_timeout) from exc
             except BrokenPipeError:
                 pass
+            except OSError as exc:
+                raise SshError(
+                    "SSH streaming command failed while reading process output "
+                    f"or writing input: {exc}"
+                ) from exc
             finally:
                 with contextlib.suppress(OSError):
                     proc.stdin.close()
@@ -1216,7 +1262,7 @@ class GuestSshClient:
         """Copy a local file or directory into the macOS guest over SCP."""
         clean_timeout = _validate_timeout_float(timeout, "timeout")
         _validate_remote_path(remote_path)
-        src = _validate_local_path_raw(local_path, "local path", err_cls=SshError).expanduser()
+        src = _scp_local_path(local_path)
         if not src.exists():
             raise SshError(f"Local path does not exist: {src}")
         if src.is_dir() and not recursive:
@@ -1242,7 +1288,7 @@ class GuestSshClient:
         """Copy a remote file from the macOS guest to local_path over SCP."""
         clean_timeout = _validate_timeout_float(timeout, "timeout")
         _validate_remote_path(remote_path)
-        dest = _validate_local_path_raw(local_path, "local path", err_cls=SshError).expanduser()
+        dest = _scp_local_path(local_path)
         try:
             dest.parent.mkdir(parents=True, exist_ok=True)
         except OSError as exc:

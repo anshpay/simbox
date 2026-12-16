@@ -403,7 +403,7 @@ def test_fuseless_appimage_sets_extract_and_run(
     exe.write_text("#!/bin/sh\n", encoding="utf-8")
     exe.chmod(0o755)
     monkeypatch.delenv("APPIMAGE_EXTRACT_AND_RUN", raising=False)
-    monkeypatch.setattr("simbox.native.models.has_usable_fuse", lambda: False)
+    monkeypatch.setattr("simbox.native.models.has_usable_fuse", lambda **_kw: False)
 
     seen_env: dict[str, str] = {}
 
@@ -939,7 +939,7 @@ def test_review_fixes_security_numerics_fuse_and_parsers(
         return subprocess.CompletedProcess(cmd, 0, "ok\n", "")
 
     with monkeypatch.context() as mp:
-        mp.setattr("simbox.native.models.has_usable_fuse", lambda: True)
+        mp.setattr("simbox.native.models.has_usable_fuse", lambda **_kw: True)
         mp.setattr("simbox.native.models.run_bounded", fake_run_fuse)
         retried = _run_x86sim(appimage, ["check"])
     assert retried.returncode == 0
@@ -954,7 +954,7 @@ def test_review_fixes_security_numerics_fuse_and_parsers(
             lambda _p: type("S", (), {"st_mode": stat.S_IFCHR | 0o666})(),
         )
         mp.setattr("os.access", lambda _p, _m: True)
-        mp.setattr("simbox.native.models._has_libfuse2", lambda: False)
+        mp.setattr("simbox.native.models._has_libfuse2", lambda **_kw: False)
         assert has_usable_fuse() is False
 
     # 7. ELF ET_REL and truncated 20-byte ELF rejected by _verify_elf64_x86_64.
@@ -1227,6 +1227,24 @@ def test_install_x86sim_upgrade_rollback_and_backup_preservation(
     real_atomic_write = __import__(
         "simbox.native.installer", fromlist=["atomic_write_json"]
     ).atomic_write_json
+
+    # Interrupt after the kernel has replaced current, before the helper returns.
+    original_replace = os.replace
+    interrupted = False
+
+    def interrupt_activation(src: Path, dst: Path) -> None:
+        nonlocal interrupted
+        original_replace(src, dst)
+        if dst == paths.x86sim_current_link and not interrupted:
+            interrupted = True
+            raise KeyboardInterrupt
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "replace", interrupt_activation)
+        with pytest.raises(KeyboardInterrupt):
+            install_x86sim(paths)
+    assert (paths.x86sim_current_link / "x86sim.AppImage").read_bytes() == payload_v1
+    assert get_x86sim_status(paths).tag == "v0.12.6"
 
     def fail_top_manifest(path: Path, data: object) -> None:
         if path == paths.x86sim_manifest_file:
@@ -3808,3 +3826,81 @@ esac
         f"--phone iphone18max wait home {DEFAULT_X86SIM_BOOT_TIMEOUT:g}",
         "device list --json",
     ]
+
+
+def test_schema1_preserves_conflicting_uuid_claims() -> None:
+    from simbox.native.models import inspect_x86sim_device_identity, x86sim_device_claims_uuid
+    from simbox.native.parsers import parse_x86sim_devices_json
+
+    a, b = "11111111-aaaa-4bbb-8ccc-111111111111", "22222222-aaaa-4bbb-8ccc-222222222222"
+    row = {"name": "phone", "id": a, "udid": b}
+    (device,) = parse_x86sim_devices_json(json.dumps({"schema": 1, "phones": [row]}))
+    assert inspect_x86sim_device_identity(device) == ("invalid", None)
+    for claim in (a, b):
+        assert x86sim_device_claims_uuid(device, claim)
+        assert x86sim_device_claims_uuid(device.to_dict(), claim)
+
+
+def test_dual_screenshot_closes_directory_on_interrupt_and_locks_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import fcntl
+    from unittest.mock import MagicMock
+
+    from simbox.native import client as native
+
+    client = NativeSimulatorClient()
+    observed = []
+    original_open = native._open_dir_fd_no_follow
+
+    def observe(path: Path) -> int:
+        fd = original_open(path)
+        observed.append(fd)
+        return fd
+
+    monkeypatch.setattr(native, "_open_dir_fd_no_follow", observe)
+    with monkeypatch.context() as mp:
+        mp.setattr(native.tempfile, "mkdtemp", MagicMock(side_effect=KeyboardInterrupt))
+        with pytest.raises(KeyboardInterrupt):
+            client.screenshot_dual("duo", tmp_path / "capture.png", settle_seconds=0)
+    with pytest.raises(OSError, match="Bad file descriptor"):
+        os.fstat(observed[0])
+
+    def run(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        if "screenshot" in args:
+            Path(args[-1]).write_bytes(_minimal_valid_png())
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    real_replace = os.replace
+    commits = []
+
+    def replace(source: str, target: str, **kw: int) -> None:
+        other = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            commits.append(target)
+            real_replace(source, target, **kw)
+        finally:
+            os.close(other)
+
+    monkeypatch.setattr(client, "_run", run)
+    monkeypatch.setattr(os, "replace", replace)
+    client.screenshot_dual("duo", tmp_path / "capture.png", settle_seconds=0)
+    assert commits == ["capture-folded.png", "capture-unfolded.png"]
+
+
+def test_no_frame_hint_survives_unrelated_stderr(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = NativeSimulatorClient()
+
+    def run(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        if "wait" in args:
+            raise SubprocessError(
+                "wait failed", returncode=1, stdout="no frame\n", stderr="warning"
+            )
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    monkeypatch.setattr(client, "_run", run)
+    with pytest.raises(SubprocessError) as error:
+        client.start_device("phone", wait_home=True)
+    assert "simbox native devices" in (error.value.hint or "")

@@ -454,6 +454,14 @@ def parse_x86sim_devices_json(raw_json: str) -> list[X86SimDevice]:
         devices.append(
             X86SimDevice(
                 id=dev_id,
+                udid=entry.get("udid") if isinstance(entry.get("udid"), str) else None,
+                uuid=entry.get("uuid") if isinstance(entry.get("uuid"), str) else None,
+                device_uuid=entry.get("device_uuid")
+                if isinstance(entry.get("device_uuid"), str)
+                else None,
+                device_id=entry.get("device_id")
+                if isinstance(entry.get("device_id"), str)
+                else None,
                 name=name,
                 model=str(entry.get("model") or ""),
                 os_version=str(entry.get("os") or ""),

@@ -87,6 +87,11 @@ class AppBundleFingerprint:
     resource_file_count: int = 0
     bundle_id: str | None = None
 
+    @property
+    def cache_identity(self) -> str:
+        # Keep bundle IDs distinct from legacy basename entries, including IDs ending in .app.
+        return f"id:{self.bundle_id}" if self.bundle_id else f"name:{self.bundle_name}"
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "app_path": self.app_path,
@@ -189,12 +194,18 @@ def _parse_single_macho_uuids(buf: bytes, offset: int) -> tuple[bool, list[str]]
     return True, uuids
 
 
-def _parse_macho_uuids_fd(fd: int, file_size: int) -> tuple[bool, tuple[str, ...]]:
+def _parse_macho_uuids_fd(
+    fd: int, file_size: int, *, header: bytes | None = None
+) -> tuple[bool, tuple[str, ...]]:
     """Parse Mach-O / Fat Mach-O LC_UUID commands from an open regular-file fd."""
     if file_size < 28:
         return False, ()
     try:
-        hdr = _pread_exact(fd, min(file_size, _MAX_MACHO_HEADER_BYTES), 0)
+        hdr = (
+            header
+            if header is not None
+            else _pread_exact(fd, min(file_size, _MAX_MACHO_HEADER_BYTES), 0)
+        )
     except OSError:
         return False, ()
     if len(hdr) < 28:
@@ -271,7 +282,9 @@ def parse_macho_uuids(file_path: Path) -> tuple[bool, tuple[str, ...]]:
                 os.close(fd)
 
 
-def _hash_fd_bounded(fd: int, display_name: str, *, max_bytes: int) -> tuple[int, str]:
+def _hash_fd_bounded(
+    fd: int, display_name: str, *, max_bytes: int, prefix: bytes = b""
+) -> tuple[int, str]:
     """Hash an already-opened regular-file fd from offset 0 with a strict byte cap."""
     try:
         st = os.fstat(fd)
@@ -281,9 +294,8 @@ def _hash_fd_bounded(fd: int, display_name: str, *, max_bytes: int) -> tuple[int
             raise _BundleScanLimitError(
                 f"App bundle file {display_name} exceeds scan cap ({max_bytes} bytes)"
             )
-        hasher = hashlib.sha256()
-        total = 0
-        pos = 0
+        hasher = hashlib.sha256(prefix)
+        total = pos = len(prefix)
         while True:
             chunk = os.pread(fd, 256 * 1024, pos)
             if not chunk:
@@ -302,13 +314,9 @@ def _hash_fd_bounded(fd: int, display_name: str, *, max_bytes: int) -> tuple[int
         raise IphoneBridgeError(f"Failed to hash {display_name}: {exc}") from exc
 
 
-def _extract_bundle_id_from_plist_fd(fd: int, file_size: int) -> str | None:
+def _extract_bundle_id_from_plist(raw: bytes) -> str | None:
     """Safely extract CFBundleIdentifier from an open Info.plist fd."""
-    max_plist_bytes = 1024 * 1024
-    if file_size <= 0 or file_size > max_plist_bytes:
-        return None
     try:
-        raw = _pread_exact(fd, file_size, 0)
         doc = plistlib.loads(raw)
     except (
         OSError,
@@ -384,7 +392,7 @@ def inspect_app_bundle(app_path: Path | str) -> AppBundleFingerprint:
         | getattr(os, "O_NOFOLLOW", 0)
         | getattr(os, "O_CLOEXEC", 0)
     )
-    root_dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
+    root_dir_flags = dir_flags
     file_flags = (
         os.O_RDONLY
         | getattr(os, "O_NOFOLLOW", 0)
@@ -423,6 +431,20 @@ def inspect_app_bundle(app_path: Path | str) -> AppBundleFingerprint:
             except OSError as exc:
                 raise IphoneBridgeError(f"Failed to stat {name!r} in app bundle: {exc}") from exc
             if stat.S_ISLNK(st.st_mode):
+                files_seen += 1
+                try:
+                    target = os.fsencode(os.readlink(name, dir_fd=cur_fd))
+                except OSError as exc:
+                    raise IphoneBridgeError(f"Cannot read bundle symlink {name!r}: {exc}") from exc
+                total_scanned_bytes += len(target)
+                if (
+                    files_seen > _MAX_BUNDLE_WALK_FILES
+                    or total_scanned_bytes > _MAX_BUNDLE_HASH_BYTES
+                ):
+                    raise _BundleScanLimitError("App bundle symlinks exceeded scan cap")
+                rel = f"{rel_prefix}/{name}" if rel_prefix else name
+                resource_records.append((rel, "link:" + hashlib.sha256(target).hexdigest()))
+                total_resource_bytes += len(target)
                 continue
             if stat.S_ISDIR(st.st_mode):
                 sub_dirs.append(name)
@@ -454,10 +476,18 @@ def inspect_app_bundle(app_path: Path | str) -> AppBundleFingerprint:
                 fst = os.fstat(ffd)
                 if not stat.S_ISREG(fst.st_mode):
                     continue
-                if rel_path == "Info.plist" and bundle_id is None:
-                    bundle_id = _extract_bundle_id_from_plist_fd(ffd, fst.st_size)
-                is_macho, uuids = _parse_macho_uuids_fd(ffd, fst.st_size)
-                size_bytes, digest = _hash_fd_bounded(ffd, rel_path, max_bytes=remaining)
+                plist = rel_path == "Info.plist" and 0 < fst.st_size <= 1024 * 1024
+                limit = fst.st_size if plist else min(fst.st_size, _MAX_MACHO_HEADER_BYTES)
+                try:
+                    prefix = _pread_exact(ffd, min(limit, remaining), 0)
+                except OSError as exc:
+                    raise IphoneBridgeError(f"Cannot read {rel_path}: {exc}") from exc
+                if plist:
+                    bundle_id = _extract_bundle_id_from_plist(prefix)
+                is_macho, uuids = _parse_macho_uuids_fd(ffd, fst.st_size, header=prefix)
+                size_bytes, digest = _hash_fd_bounded(
+                    ffd, rel_path, max_bytes=remaining, prefix=prefix
+                )
             finally:
                 if ffd >= 0:
                     with contextlib.suppress(OSError):
@@ -541,7 +571,7 @@ def diff_app_bundle_cache(
 ) -> AppCacheDiff:
     """Compare a newly fingerprinted `.app` bundle against the last cached install on `device`."""
     clean_dev = _validate_device_name(device)
-    cache_key = f"{clean_dev}:{fingerprint.bundle_name}"
+    cache_key = f"{clean_dev}:{fingerprint.cache_identity}"
     index_path = paths.app_aot_cache_dir / "index.json"
     if not paths.app_aot_cache_dir.is_dir():
         index: dict[str, Any] = {}
@@ -628,7 +658,7 @@ def record_app_bundle_cache(
 ) -> None:
     """Persist an installed `.app` bundle fingerprint with LRU count & serialized byte-size caps."""
     clean_dev = _validate_device_name(device)
-    cache_key = f"{clean_dev}:{fingerprint.bundle_name}"
+    cache_key = f"{clean_dev}:{fingerprint.cache_identity}"
     index_path = paths.app_aot_cache_dir / "index.json"
     now_iso = datetime.now(UTC).isoformat()
     new_entry: dict[str, Any] = {
