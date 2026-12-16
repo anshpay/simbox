@@ -409,7 +409,7 @@ def _download_x86sim_file(
                 dest.unlink(missing_ok=True)
 
 
-def _read_bounded_manifest_json(path: Path) -> dict[str, Any]:
+def _read_bounded_manifest_json_optional(path: Path) -> dict[str, Any] | None:
     """Read a small regular JSON manifest with O_NOFOLLOW|O_NONBLOCK and a strict size cap."""
     open_flags = (
         os.O_RDONLY
@@ -422,7 +422,7 @@ def _read_bounded_manifest_json(path: Path) -> dict[str, Any]:
         fd = os.open(path, open_flags)
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size > _MAX_MANIFEST_BYTES:
-            return {}
+            return None
         chunks: list[bytes] = []
         total = 0
         while total <= _MAX_MANIFEST_BYTES:
@@ -431,17 +431,23 @@ def _read_bounded_manifest_json(path: Path) -> dict[str, Any]:
                 break
             total += len(chunk)
             if total > _MAX_MANIFEST_BYTES:
-                return {}
+                return None
             chunks.append(chunk)
         raw = b"".join(chunks)
         parsed = _strict_json_loads(raw.decode("utf-8"))
-        return parsed if isinstance(parsed, dict) else {}
+        return parsed if isinstance(parsed, dict) else None
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
-        return {}
+        return None
     finally:
         if fd >= 0:
             with contextlib.suppress(OSError):
                 os.close(fd)
+
+
+def _read_bounded_manifest_json(path: Path) -> dict[str, Any]:
+    """Read a small regular JSON manifest, returning {} when missing or invalid."""
+    parsed = _read_bounded_manifest_json_optional(path)
+    return parsed if parsed is not None else {}
 
 
 @contextlib.contextmanager
@@ -575,6 +581,75 @@ def get_x86sim_status(paths: SimboxPaths | None = None) -> X86SimInstallStatus:
         host_supported=supported,
         host_note=note,
     )
+
+
+def _rollback_x86sim_manifest(
+    manifest_path: Path,
+    prev_manifest_stat: os.stat_result | None,
+    had_prev_manifest: bool,
+    prev_manifest: dict[str, Any] | None,
+) -> None:
+    """Restore or remove install-manifest.json if a failed write actually changed it."""
+    cur_manifest_stat: os.stat_result | None = None
+    try:
+        cur_manifest_stat = os.lstat(manifest_path)
+    except OSError:
+        cur_manifest_stat = None
+    manifest_unchanged = (
+        prev_manifest_stat is not None
+        and cur_manifest_stat is not None
+        and os.path.samestat(prev_manifest_stat, cur_manifest_stat)
+    ) or (prev_manifest_stat is None and cur_manifest_stat is None)
+    if manifest_unchanged:
+        return
+    if had_prev_manifest:
+        if prev_manifest is not None:
+            with contextlib.suppress(OSError):
+                atomic_write_json(manifest_path, prev_manifest)
+    else:
+        with contextlib.suppress(OSError):
+            manifest_path.unlink(missing_ok=True)
+
+
+def _rollback_x86sim_current_link(
+    current_link: Path,
+    prev_link_stat: os.stat_result | None,
+    had_prev_link: bool,
+    prev_link_target: str | None,
+) -> tuple[bool, Exception | None]:
+    """Restore or remove the `current` symlink if a failed swap actually changed it."""
+    cur_link_stat: os.stat_result | None = None
+    link_restore_err: Exception | None = None
+    try:
+        cur_link_stat = os.lstat(current_link)
+    except FileNotFoundError:
+        cur_link_stat = None
+    except OSError as stat_link_exc:
+        cur_link_stat = None
+        link_restore_err = stat_link_exc
+    link_unchanged = link_restore_err is None and (
+        (
+            prev_link_stat is not None
+            and cur_link_stat is not None
+            and os.path.samestat(prev_link_stat, cur_link_stat)
+        )
+        or (prev_link_stat is None and cur_link_stat is None)
+    )
+    if link_unchanged:
+        return True, None
+    if prev_link_target is not None:
+        try:
+            _atomic_swap_symlink(current_link, Path(prev_link_target))
+            return True, None
+        except (EngineInstallError, OSError) as restore_link_exc:
+            return False, restore_link_exc
+    if not had_prev_link:
+        try:
+            current_link.unlink(missing_ok=True)
+            return True, None
+        except OSError as restore_link_exc:
+            return False, restore_link_exc
+    return False, OSError("previous current entry was not a symlink")
 
 
 def install_x86sim(
@@ -757,12 +832,27 @@ def install_x86sim(
                     f"Failed to write staged x86sim release manifest: {exc}"
                 ) from exc
 
+            prev_link_stat: os.stat_result | None = None
             prev_link_target: str | None = None
-            had_prev_link = os.path.lexists(paths.x86sim_current_link)
-            if had_prev_link and paths.x86sim_current_link.is_symlink():
+            try:
+                prev_link_stat = os.lstat(paths.x86sim_current_link)
+            except FileNotFoundError:
+                prev_link_stat = None
+            had_prev_link = prev_link_stat is not None
+            if prev_link_stat is not None and stat.S_ISLNK(prev_link_stat.st_mode):
                 with contextlib.suppress(OSError):
                     prev_link_target = os.readlink(paths.x86sim_current_link)
-            prev_manifest = _read_bounded_manifest_json(paths.x86sim_manifest_file)
+            prev_manifest_stat: os.stat_result | None = None
+            try:
+                prev_manifest_stat = os.lstat(paths.x86sim_manifest_file)
+            except FileNotFoundError:
+                prev_manifest_stat = None
+            had_prev_manifest = prev_manifest_stat is not None
+            prev_manifest = (
+                _read_bounded_manifest_json_optional(paths.x86sim_manifest_file)
+                if had_prev_manifest
+                else None
+            )
 
             had_existing = os.path.lexists(release_dir)
             exchanged = False
@@ -803,31 +893,21 @@ def install_x86sim(
                 # A second interruption during recovery must not discard the previous release.
                 preserve_backup = True
                 if manifest_updated:
-                    if prev_manifest:
-                        with contextlib.suppress(OSError):
-                            atomic_write_json(paths.x86sim_manifest_file, prev_manifest)
-                    else:
-                        with contextlib.suppress(OSError):
-                            paths.x86sim_manifest_file.unlink(missing_ok=True)
+                    _rollback_x86sim_manifest(
+                        paths.x86sim_manifest_file,
+                        prev_manifest_stat,
+                        had_prev_manifest,
+                        prev_manifest,
+                    )
                 link_restored = True
                 link_restore_err: Exception | None = None
                 if link_updated:
-                    link_restored = False
-                    if prev_link_target is not None:
-                        try:
-                            _atomic_swap_symlink(paths.x86sim_current_link, Path(prev_link_target))
-                            link_restored = True
-                        except (EngineInstallError, OSError) as restore_link_exc:
-                            link_restore_err = restore_link_exc
-                    elif not had_prev_link:
-                        try:
-                            paths.x86sim_current_link.unlink(missing_ok=True)
-                            link_restored = True
-                        except OSError as restore_link_exc:
-                            link_restore_err = restore_link_exc
-                    else:
-                        # Previous entry existed as a non-symlink; cannot safely restore it.
-                        link_restore_err = OSError("previous current entry was not a symlink")
+                    link_restored, link_restore_err = _rollback_x86sim_current_link(
+                        paths.x86sim_current_link,
+                        prev_link_stat,
+                        had_prev_link,
+                        prev_link_target,
+                    )
 
                 if not link_restored:
                     # Never remove release_dir while `current` still points to it; retain both.

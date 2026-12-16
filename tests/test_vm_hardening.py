@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -138,20 +139,35 @@ def test_arm64_kvm_does_not_report_emulation(option: str) -> None:
     assert verdict == "degraded" and all("TCG" not in note for note in notes)
 
 
+def test_arm64_enable_kvm_inside_disk_filename_not_detected_as_kvm() -> None:
+    arch, accel = benchmark._detect_arch_and_accel_from_qemu_log(
+        "qemu-system-aarch64 -drive file=/vm/test-enable-kvm.img"
+    )
+    assert (arch, accel) == ("arm64", None)
+    gpu = benchmark.GpuTelemetry(gpu_name="GPU")
+    verdict, notes = benchmark.classify_smooth_verdict("arm64", 350, 620, gpu, accel=accel)
+    assert verdict == "slow_tcg" and any("TCG" in note for note in notes)
+
+
 def test_interrupted_and_oversize_numeric_qmp_replies_close_session(tmp_path: Path) -> None:
     client = qmp.QmpClient(tmp_path / "sock")
-    for response, error in [
-        (KeyboardInterrupt(), KeyboardInterrupt),
-        (b'{"return":' + b"9" * 10000 + b"}\n", QmpError),
-    ]:
-        sock = MagicMock()
-        sock.send.side_effect = len
-        sock.recv.side_effect = [response]
-        client._sock = sock
-        with pytest.raises(error):
-            client.execute("query-status")
-        assert not client.connected
-        sock.close.assert_called_once()
+    prev_limit = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(4300)
+    try:
+        for response, error in [
+            (KeyboardInterrupt(), KeyboardInterrupt),
+            (b'{"return":' + b"9" * 10000 + b"}\n", QmpError),
+        ]:
+            sock = MagicMock()
+            sock.send.side_effect = len
+            sock.recv.side_effect = [response]
+            client._sock = sock
+            with pytest.raises(error):
+                client.execute("query-status")
+            assert not client.connected
+            sock.close.assert_called_once()
+    finally:
+        sys.set_int_max_str_digits(prev_limit)
 
 
 def test_click_interrupt_releases_button(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -288,7 +288,7 @@ def test_appimage_probe_and_retry_share_budget(
     monkeypatch.setattr(models, "has_usable_fuse", fuse)
     monkeypatch.setattr(models, "run_bounded", run)
     models.run_x86sim(exe, ["ps"], timeout=0.5)
-    assert timeouts == pytest.approx([0.5, 0.4, 0.2])
+    assert timeouts == pytest.approx([0.125, 0.4, 0.2])
 
 
 def test_tailnet_maximum_hold_includes_setup_time(

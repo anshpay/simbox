@@ -5,9 +5,12 @@ import json
 import math
 import os
 import re
+import secrets
+import shutil
 import signal
 import socket
 import stat
+import tempfile
 import time
 import tomllib
 from collections import deque
@@ -17,7 +20,7 @@ from pathlib import Path
 from types import TracebackType
 from typing import Any, Self
 
-from simbox.core.fs import open_dir_anchored, private_staging_dir
+from simbox.core.fs import open_dir_anchored
 from simbox.errors import IphoneBridgeError, QmpError
 from simbox.paths import lookup_reims_vm_dir, reims_runtime_dirs
 
@@ -727,6 +730,11 @@ class QmpClient:
         prior_timeout = self.timeout
         deadline = time.monotonic() + prior_timeout
         directory = -1
+        stage_dir: Path | None = None
+        stage_fd = -1
+        src_fd = -1
+        dst_fd = -1
+        tmp_name: str | None = None
         try:
             expanded = raw_path.expanduser()
             target_name = expanded.name
@@ -742,26 +750,76 @@ class QmpClient:
             else:
                 if not stat.S_ISREG(existing.st_mode):
                     raise QmpError(f"Unsafe screendump target: {target}")
-            with private_staging_dir(directory, resolved_parent) as (stage, stage_fd, temps):
-                filename = f"frame.{fmt}"
-                temps.append(filename)
-                args: dict[str, Any] = {"filename": str(stage / filename), "format": fmt}
-                if device is not None:
-                    args["device"] = device
-                if head is not None:
-                    args["head"] = head
-                self.timeout = min(prior_timeout, self._remaining_timeout(deadline, "screendump"))
-                self.execute("screendump", args)
-                result = os.stat(filename, dir_fd=stage_fd, follow_symlinks=False)
-                if not stat.S_ISREG(result.st_mode) or not result.st_size:
-                    raise QmpError("QMP did not produce a regular nonempty screendump")
-                self._remaining_timeout(deadline, "screendump")
-                os.replace(filename, target_name, src_dir_fd=stage_fd, dst_dir_fd=directory)
+            # Stage QEMU output in a private temp directory outside the destination
+            # parent so another user with write access to resolved_parent cannot
+            # substitute a symlink before QEMU writes.
+            stage_dir = Path(tempfile.mkdtemp(prefix="simbox-qmp-stage-"))
+            os.chmod(stage_dir, 0o700)
+            stage_fd = os.open(stage_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            stage_st = os.fstat(stage_fd)
+            if stage_st.st_uid != os.geteuid() or (stat.S_IMODE(stage_st.st_mode) & 0o077) != 0:
+                raise QmpError(f"Unsafe screendump staging directory: {stage_dir}")
+            filename = f"frame.{fmt}"
+            args: dict[str, Any] = {"filename": str(stage_dir / filename), "format": fmt}
+            if device is not None:
+                args["device"] = device
+            if head is not None:
+                args["head"] = head
+            self.timeout = min(prior_timeout, self._remaining_timeout(deadline, "screendump"))
+            self.execute("screendump", args)
+            src_fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=stage_fd)
+            result = os.fstat(src_fd)
+            if not stat.S_ISREG(result.st_mode) or not result.st_size:
+                raise QmpError("QMP did not produce a regular nonempty screendump")
+            self._remaining_timeout(deadline, "screendump")
+            for _ in range(16):
+                candidate = f".simbox-qmp-{secrets.token_hex(8)}.tmp"
+                try:
+                    dst_fd = os.open(
+                        candidate,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                        0o600,
+                        dir_fd=directory,
+                    )
+                    tmp_name = candidate
+                    break
+                except FileExistsError:
+                    continue
+            if dst_fd < 0 or tmp_name is None:
+                raise QmpError("Failed to allocate temporary screendump file")
+            while True:
+                chunk = os.read(src_fd, 65536)
+                if not chunk:
+                    break
+                view = memoryview(chunk)
+                written = 0
+                while written < len(view):
+                    written += os.write(dst_fd, view[written:])
+            os.fsync(dst_fd)
+            os.close(dst_fd)
+            dst_fd = -1
+            self._remaining_timeout(deadline, "screendump")
+            os.replace(tmp_name, target_name, src_dir_fd=directory, dst_dir_fd=directory)
+            tmp_name = None
             return target
         except (OSError, RuntimeError, ValueError, IphoneBridgeError) as exc:
             raise QmpError(f"Failed to save screendump {raw_path}: {exc}") from exc
         finally:
             self.timeout = prior_timeout
+            if dst_fd >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(dst_fd)
+            if tmp_name is not None and directory >= 0:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_name, dir_fd=directory)
+            if src_fd >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(src_fd)
+            if stage_fd >= 0:
+                with contextlib.suppress(OSError):
+                    os.close(stage_fd)
+            if stage_dir is not None:
+                shutil.rmtree(stage_dir, ignore_errors=True)
             if directory >= 0:
                 os.close(directory)
 

@@ -770,7 +770,9 @@ def _refreeze_resumed_pids_best_effort(
                         cur = None
                     if cur is None and probe_pid_liveness_independent(r_pid) == "exited":
                         continue
-                    if cur is not None and (cur[0] != my_uid or cur[2] != r_start):
+                    if cur is not None and (
+                        cur[0] != my_uid or cur[2] != r_start or cur[1] in {"Z", "X"}
+                    ):
                         continue
                     all_refrozen = False
                     logger.warning(
@@ -1845,12 +1847,14 @@ class TurboPoolMixin(TurboAutomationMixin):
                     )
                 retry_deadline: float | None = None
                 observed_uuid: str | None = None
+                persisted_pids: frozenset[tuple[int, int]] = frozenset()
                 for attempt in range(_SIGSTOP_RETRIES + 1):
                     # Each sweep must have a provisional thaw record before releasing pidfds.
                     # Probe inventory before rediscovery so forks during the probe are included.
                     write_started = True
                     atomic_write_json(state_file, record.to_dict())
                     saved = True
+                    persisted_pids = frozenset(record.pids)
                     close_tracked_handles(stopped_handles)
                     if attempt == 0:
                         _clear_thaw_intent_if_unneeded(
@@ -1928,18 +1932,68 @@ class TurboPoolMixin(TurboAutomationMixin):
                             )
                     if record is not None and (saved or write_started or not stopped_handles):
                         if saved and stopped_handles:
-                            # A retry can be interrupted inside SIGSTOP, before record replacement
-                            # or while closing already recorded handles. Include each identity once.
-                            tracked = dict(record.pids)
-                            tracked.update((pid, st) for pid, st, _ in stopped_handles)
-                            record = replace(record, pids=tuple(tracked.items()))
-                            # Rollback may refuse to resume anything if the guard cannot be
-                            # written or read. Make all late stops recoverable before that probe.
-                            try:
-                                atomic_write_json(state_file, record.to_dict())
-                            except OSError as save_exc:
-                                logger.warning("Could not persist late stops: %s", save_exc)
-                                saved = False
+                            unpersisted = [
+                                (pid, st, fd)
+                                for pid, st, fd in stopped_handles
+                                if (pid, st) not in persisted_pids
+                            ]
+                            if unpersisted:
+                                # A retry can be interrupted inside SIGSTOP, before record
+                                # replacement or while closing handles. Include each identity once.
+                                tracked = dict(record.pids)
+                                tracked.update((pid, st) for pid, st, _ in unpersisted)
+                                record = replace(record, pids=tuple(tracked.items()))
+                                # Rollback may refuse to resume anything if the guard cannot be
+                                # written or read. Make all late stops recoverable before that
+                                # probe, or release them before closing their handles.
+                                try:
+                                    atomic_write_json(state_file, record.to_dict())
+                                except OSError as save_exc:
+                                    logger.warning("Could not persist late stops: %s", save_exc)
+                                    released_late: set[tuple[int, int]] = set()
+                                    unresolved_late: list[tuple[int, int]] = []
+                                    for spid, stime, spidfd in unpersisted:
+                                        try:
+                                            pidfd_send_signal(spidfd, signal.SIGCONT)
+                                        except ProcessLookupError:
+                                            released_late.add((spid, stime))
+                                        except OSError as cont_exc:
+                                            logger.warning(
+                                                "Could not resume unpersisted late-stopped PID %d "
+                                                "for %r: %s",
+                                                spid,
+                                                clean_dev,
+                                                cont_exc,
+                                            )
+                                            unresolved_late.append((spid, stime))
+                                        else:
+                                            released_late.add((spid, stime))
+                                    if released_late:
+                                        record = replace(
+                                            record,
+                                            pids=tuple(
+                                                item
+                                                for item in record.pids
+                                                if item not in released_late
+                                            ),
+                                        )
+                                    if unresolved_late:
+                                        recovery_record = replace(record, thaw_recovery_needed=True)
+                                        try:
+                                            atomic_write_json(state_file, recovery_record.to_dict())
+                                        except OSError as rec_exc:
+                                            logger.warning(
+                                                "Could not persist recovery record for late "
+                                                "stops on %r: %s",
+                                                clean_dev,
+                                                rec_exc,
+                                            )
+                                            saved = False
+                                        else:
+                                            record = recovery_record
+                                            persisted_pids = frozenset(record.pids)
+                                else:
+                                    persisted_pids = frozenset(record.pids)
                         self._rollback_freeze(
                             record,
                             state_file,

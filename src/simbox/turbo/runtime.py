@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -587,7 +588,8 @@ class TurboRuntimeBase:
 
         # An interrupted install may have taken effect. Retire stale evidence first.
         if fp is None or fp.bundle_id is None:
-            clear_app_bundle_cache(self._paths, device=clean_dev)
+            with contextlib.suppress(SimboxError, OSError):
+                clear_app_bundle_cache(self._paths, device=clean_dev)
         else:
             _invalidate_app_bundle_cache_entry(self._paths, clean_dev, fp.cache_identity)
         out = self._run(

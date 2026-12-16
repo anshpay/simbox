@@ -1316,6 +1316,7 @@ class NativeSimulatorClient:
                 # Commit atomically with pre-rename intent tracking and fail-closed backups.
                 rollback_failures: list[str] = []
                 try:
+                    published_checks: list[tuple[str, Path, tuple[int, int]]] = []
                     for (dest_name, tmp_name, validated_sig), (bak_name, orig_id) in zip(
                         plan, target_backups, strict=True
                     ):
@@ -1336,6 +1337,8 @@ class NativeSimulatorClient:
                             preserved_backups.add(bak_name)
                         commit_log.append((dest_name, bak_name, orig_id, tmp_id))
                         os.replace(tmp_name, dest_name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                        published_checks.append((dest_name, resolved_parent / dest_name, tmp_id))
+                    _verify_published_paths(dir_fd, resolved_parent, published_checks)
                     all_published = True
                     preserved_backups.clear()
                 except BaseException as commit_exc:

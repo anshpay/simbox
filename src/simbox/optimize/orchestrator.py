@@ -747,21 +747,43 @@ def _apply_reims_ctl_settings(
     shader_cache: bool,
     steps: list[OptimizeStep],
 ) -> None:
+    cur_log_level = ctx.cur_log_level
+    cur_extra_env: dict[str, Any] = ctx.extra_env_tbl
+    cur_shader_cache = ctx.cur_shader_cache
+    try:
+        fresh_toml = read_bounded_regular_bytes(ctx.toml_path, MAX_TOML_BYTES).decode("utf-8")
+        fresh_doc = tomllib.loads(fresh_toml)
+    except (
+        OSError,
+        tomllib.TOMLDecodeError,
+        UnicodeDecodeError,
+        ValueError,
+        RecursionError,
+    ):
+        pass
+    else:
+        raw_logs = fresh_doc.get("logs")
+        logs_tbl: dict[str, Any] = raw_logs if isinstance(raw_logs, dict) else {}
+        cur_log_level = logs_tbl.get("level")
+        raw_extra_env = fresh_doc.get("extra_env")
+        cur_extra_env = raw_extra_env if isinstance(raw_extra_env, dict) else {}
+        cur_shader_cache = cur_extra_env.get("MESA_SHADER_CACHE_MAX_SIZE")
+
     req_log_level = (
         OPTIMAL_REIMS_VGPU_LOG_LEVEL
-        if (tune_log_level and ctx.cur_log_level != OPTIMAL_REIMS_VGPU_LOG_LEVEL)
+        if (tune_log_level and cur_log_level != OPTIMAL_REIMS_VGPU_LOG_LEVEL)
         else None
     )
     req_env: dict[str, str] | None = None
     if shader_cache:
         env_updates: dict[str, str] = {}
-        if ctx.cur_shader_cache != RECOMMENDED_MESA_SHADER_CACHE_MAX_SIZE:
+        if cur_shader_cache != RECOMMENDED_MESA_SHADER_CACHE_MAX_SIZE:
             env_updates["MESA_SHADER_CACHE_MAX_SIZE"] = RECOMMENDED_MESA_SHADER_CACHE_MAX_SIZE
         if "nvidia" in detect_host_gpu_vendors():
-            if ctx.extra_env_tbl.get("__GL_SHADER_DISK_CACHE") != "1":
+            if cur_extra_env.get("__GL_SHADER_DISK_CACHE") != "1":
                 env_updates["__GL_SHADER_DISK_CACHE"] = "1"
             if (
-                ctx.extra_env_tbl.get("__GL_SHADER_DISK_CACHE_SIZE")
+                cur_extra_env.get("__GL_SHADER_DISK_CACHE_SIZE")
                 != RECOMMENDED_NVIDIA_SHADER_CACHE_SIZE
             ):
                 env_updates["__GL_SHADER_DISK_CACHE_SIZE"] = RECOMMENDED_NVIDIA_SHADER_CACHE_SIZE

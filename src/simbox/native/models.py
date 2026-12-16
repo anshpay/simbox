@@ -1550,11 +1550,16 @@ def _bounded_tail(text: str, max_chars: int) -> str:
     return "..." + text[-(max_chars - 3) :]
 
 
+FUSE_PROBE_MAX_TIMEOUT = 5.0
+FUSE_PROBE_BUDGET_FRACTION = 0.25
+FUSE_PROBE_MIN_BUDGET = 0.4
+
+
 def _build_x86sim_env(
     binary_path: Path,
     env_overrides: Mapping[str, str] | None = None,
     *,
-    fuse_timeout: float = 5.0,
+    fuse_timeout: float | None = 5.0,
 ) -> dict[str, str]:
     env = dict(os.environ)
     env["LC_ALL"] = "C"
@@ -1563,7 +1568,11 @@ def _build_x86sim_env(
         env_overrides is not None and "APPIMAGE_EXTRACT_AND_RUN" in env_overrides
     )
     # Auto-enable extract-and-run for AppImages on FUSE-less / fuse3-only Linux hosts.
-    if is_appimage and not explicit_extract_env and not has_usable_fuse(timeout=fuse_timeout):
+    if (
+        is_appimage
+        and not explicit_extract_env
+        and (fuse_timeout is None or fuse_timeout <= 0 or not has_usable_fuse(timeout=fuse_timeout))
+    ):
         env["APPIMAGE_EXTRACT_AND_RUN"] = "1"
     if env_overrides:
         for key, value in env_overrides.items():
@@ -1616,7 +1625,15 @@ def _run_x86sim(
         and args[1] in {"build", "run", "test", "ship", "flutter", "pod"}
     ):
         env_overrides = {"LC_ALL": "C.UTF-8", **(env_overrides or {})}
-    env = _build_x86sim_env(binary_path, env_overrides, fuse_timeout=min(clean_timeout, 5.0))
+    fuse_timeout: float | None = None
+    if is_appimage and not explicit_extract_env:
+        remaining_before_probe = deadline - time.monotonic()
+        if remaining_before_probe >= FUSE_PROBE_MIN_BUDGET:
+            fuse_timeout = min(
+                remaining_before_probe * FUSE_PROBE_BUDGET_FRACTION,
+                FUSE_PROBE_MAX_TIMEOUT,
+            )
+    env = _build_x86sim_env(binary_path, env_overrides, fuse_timeout=fuse_timeout)
 
     def _exec_once(run_env: dict[str, str]) -> subprocess.CompletedProcess[str]:
         try:

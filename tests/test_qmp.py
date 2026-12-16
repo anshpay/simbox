@@ -245,7 +245,8 @@ class TestQmpClient:
                 dump_calls = [m for m in server.received if m["execute"] == "screendump"]
                 assert len(dump_calls) == 1
                 staged = Path(dump_calls[0]["arguments"].pop("filename"))
-                assert staged.parent.parent == out_png.parent
+                assert out_png.parent not in staged.parents
+                assert staged.parent != out_png.parent
                 assert not staged.parent.exists()
                 assert saved.read_bytes() == b"image"
                 assert dump_calls[0]["arguments"] == {

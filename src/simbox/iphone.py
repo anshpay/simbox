@@ -870,6 +870,7 @@ def _write_app_bundle_tar_stream(
                             if (
                                 not stat.S_ISREG(current.st_mode)
                                 or not os.path.samestat(st, current)
+                                or current.st_mtime_ns != st.st_mtime_ns
                                 or current.st_ctime_ns != st.st_ctime_ns
                                 or current.st_size != st.st_size
                             ):
@@ -880,6 +881,15 @@ def _write_app_bundle_tar_stream(
                             with os.fdopen(fd, "rb") as fh:
                                 fd = -1
                                 tar.addfile(info, fh)
+                                after = os.fstat(fh.fileno())
+                                if (
+                                    not stat.S_ISREG(after.st_mode)
+                                    or not os.path.samestat(st, after)
+                                    or after.st_size != st.st_size
+                                    or after.st_mtime_ns != st.st_mtime_ns
+                                    or after.st_ctime_ns != st.st_ctime_ns
+                                ):
+                                    raise IphoneBridgeError(f"App bundle member changed: {rel}")
                         finally:
                             if fd >= 0:
                                 os.close(fd)
