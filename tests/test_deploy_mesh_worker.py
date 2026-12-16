@@ -1726,3 +1726,12 @@ def test_resume_flushes_completed_inventory_with_offline_backend(
     assert calls[0]["result"]["data"]["devices"] == devices
     with closing(mesh_worker.WorkerOpJournal(paths, origin=origin, node_id=node)) as journal:
         assert not journal.unacked_entries()
+
+
+def test_overlapping_worker_and_forced_labels_deduplicated_before_limit(
+    tmp_path: Path,
+) -> None:
+    labels = tuple(f"lbl-{i}" for i in range(9))
+    # Nine overlapping labels from both sources must deduplicate to 9 (not fail >16 cap).
+    merged = mesh_worker._sanitize_worker_labels(tuple(dict.fromkeys((*labels, *labels))))
+    assert len(merged) == 9

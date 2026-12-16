@@ -220,12 +220,54 @@ def is_loopback_host(host: str) -> bool:
 
 def is_loopback_authority(value: str) -> bool:
     """Accept a literal local HTTP Host with an optional valid decimal port."""
-    match = re.fullmatch(
-        r"(?:localhost|127\.0\.0\.1|\[::1\])(?::([0-9]{1,5}))?",
-        value.strip(" \t"),
-        re.ASCII | re.IGNORECASE,
-    )
-    return match is not None and (match[1] is None or 1 <= int(match[1]) <= 65535)
+    raw = value.strip(" \t")
+    if not raw:
+        return False
+    port_str: str | None = None
+    if raw.startswith("["):
+        end = raw.find("]")
+        if end < 0:
+            return False
+        host = raw[1:end]
+        rest = raw[end + 1 :]
+        if rest:
+            if not rest.startswith(":"):
+                return False
+            port_str = rest[1:]
+        if "%" in host:
+            return False
+        try:
+            addr = ipaddress.ip_address(host)
+        except ValueError:
+            return False
+        if not isinstance(addr, ipaddress.IPv6Address):
+            return False
+        is_lb = addr.ipv4_mapped.is_loopback if addr.ipv4_mapped is not None else addr.is_loopback
+    else:
+        if ":" in raw:
+            host, port_str = raw.rsplit(":", 1)
+            if ":" in host:
+                return False
+        else:
+            host = raw
+        if host.lower() == "localhost":
+            is_lb = True
+        else:
+            try:
+                addr = ipaddress.ip_address(host)
+            except ValueError:
+                return False
+            if not isinstance(addr, ipaddress.IPv4Address):
+                return False
+            is_lb = addr.is_loopback
+    if not is_lb:
+        return False
+    if port_str is not None:
+        if not re.fullmatch(r"[0-9]{1,5}", port_str, re.ASCII):
+            return False
+        if not (1 <= int(port_str) <= 65535):
+            return False
+    return True
 
 
 def validate_auth_token(token: str) -> str:

@@ -2505,3 +2505,34 @@ def test_nonroot_auto_bootstrap_and_setup_start_checked_proxy(tmp_path: Path) ->
         assert turbo.return_value.serve_start.call_count == 2
         state["namespace_free_darling"] = False
         assert not manager._ensure_upstream_serve()
+
+
+def test_is_loopback_authority_accepts_full_loopback_range_and_rejects_dns() -> None:
+    from simbox.deploy.models import is_loopback_authority
+
+    for valid in (
+        "localhost",
+        "LOCALHOST:8080",
+        "127.0.0.1",
+        "127.0.0.2:8080",
+        "127.255.255.254:1",
+        "[::1]",
+        "[::1]:65535",
+        "[::ffff:127.0.0.2]:8080",
+    ):
+        assert is_loopback_authority(valid), valid
+
+    for invalid in (
+        "",
+        "evil.com",
+        "localhost.evil.com:8080",
+        "127.0.0.1.nip.io",
+        "192.168.1.1:8080",
+        "::1",
+        "[127.0.0.1]",
+        "[::1%25lo]:8080",
+        "127.0.0.2:0",
+        "127.0.0.2:65536",
+        "127.0.0.2:",
+    ):
+        assert not is_loopback_authority(invalid), invalid

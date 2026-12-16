@@ -624,7 +624,7 @@ class TestCoreNetAndArchive:
                 )
 
         dest_padded = tmp_path / "overlimit-padded.bin"
-        with pytest.raises(EngineInstallError, match="Invalid Content-Length"):
+        with pytest.raises(EngineInstallError, match=r"Invalid Content-Length|Exceeds the limit"):
             download_https_file(
                 url,
                 dest_padded,

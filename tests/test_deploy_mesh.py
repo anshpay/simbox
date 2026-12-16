@@ -1159,3 +1159,22 @@ def test_gpu_labels_follow_worker_after_restart(tmp_path: Path, legacy: bool) ->
         broker.poll(node["key"], payload)
         labels = broker.list_nodes()[0]["labels"]
         assert "team" in labels and "cpu-only" in labels and "gpu" not in labels
+
+
+def test_revoke_node_not_blocked_by_prior_ops_reconciliation_failure(tmp_path: Path) -> None:
+    with contextlib.closing(MeshBroker(tmp_path)) as broker:
+        node_a = _pair_node(broker, "worker-a")
+        node_b = _pair_node(broker, "worker-b")
+        broker._reconcile_needed = True
+        with (
+            patch.object(
+                broker,
+                "_reconcile_ops_against_nodes_unlocked",
+                side_effect=MeshOperationError("ops disk full", code="io_error", http_status=507),
+            ),
+            pytest.raises(MeshOperationError, match="ops disk full"),
+        ):
+            broker.revoke_node("worker-b")
+        # Worker B's credential must already be fenced even though ops reconciliation failed.
+        assert broker.authenticate_worker(node_b["key"]) is None
+        assert broker.authenticate_worker(node_a["key"]) == "worker-a"

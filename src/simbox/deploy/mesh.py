@@ -1649,7 +1649,6 @@ class MeshBroker:
                     code="broker_restarting",
                     http_status=503,
                 )
-            self._recover_ops_unlocked()
             if clean_id not in self._nodes:
                 if clean_id in self._pending_revocations:
                     self._sync_nodes_dir_unlocked()
@@ -1668,12 +1667,18 @@ class MeshBroker:
             del self._nodes[clean_id]
             self._pending_pair_recoveries.pop(clean_id, None)
 
-            if post_replace_err is not None:
-                with contextlib.suppress(MeshOperationError):
+            try:
+                if post_replace_err is not None:
+                    with contextlib.suppress(MeshOperationError):
+                        self._reconcile_ops_against_nodes_unlocked()
+                        if self._ops_dir_fsync_needed:
+                            self._sync_ops_dir_unlocked()
+                else:
                     self._reconcile_ops_against_nodes_unlocked()
-            else:
-                self._reconcile_ops_against_nodes_unlocked()
-            self._cond.notify_all()
+                    if self._ops_dir_fsync_needed:
+                        self._sync_ops_dir_unlocked()
+            finally:
+                self._cond.notify_all()
             if post_replace_err is not None:
                 raise post_replace_err
             return True

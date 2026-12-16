@@ -2263,7 +2263,7 @@ def pair_mesh_worker(
     # The public labels include transient driver capabilities. Only explicit
     # worker and join-code labels should constrain probes in future sessions.
     stored_labels = _sanitize_worker_labels(
-        (*clean_labels, *validate_mesh_labels(resp.get("forced_labels", ())))
+        tuple(dict.fromkeys((*clean_labels, *validate_mesh_labels(resp.get("forced_labels", ())))))
     )
     record: dict[str, Any] = {
         "origin": canonical,
@@ -3229,7 +3229,16 @@ def run_mesh_worker(
         record = load_mesh_worker_credentials(
             paths, node_id=config.node_id, origin=config.origin, backend=config.backend
         )
-        effective_labels = _sanitize_worker_labels((*record["forced_labels"], *config.labels))
+        effective_labels = _sanitize_worker_labels(
+            tuple(
+                dict.fromkeys(
+                    (
+                        *validate_mesh_labels(record["forced_labels"]),
+                        *validate_mesh_labels(config.labels),
+                    )
+                )
+            )
+        )
         try:
             driver, manifest = select_local_worker_driver(
                 paths,
