@@ -20,6 +20,7 @@ from simbox.fabric.models import (
     StepKind,
 )
 from simbox.fabric.protocol import DriverRegistry, sanitize_detail, sanitize_warning
+from simbox.fabric.redaction import redact_sensitive_text
 from simbox.fabric.sweep import (
     SweepPlan,
     _cleanup_booted_devices,
@@ -268,3 +269,12 @@ def test_sweep_skips_in_memory_png_retention_when_trace_and_report_disabled(
         report = run_visual_sweep(paths, plan, registry=registry)
     assert report.ok is True
     assert len(report.cells) == 1
+
+
+def test_redact_sensitive_text_preserves_benign_worker_and_mesh_phrases() -> None:
+    assert redact_sensitive_text("worker busy") == "worker busy"
+    assert redact_sensitive_text("mesh node offline") == "mesh node offline"
+    assert redact_sensitive_text("basic check failed") == "basic check failed"
+    assert redact_sensitive_text("Worker wrk_top_secret_42") == "Worker [REDACTED]"
+    assert redact_sensitive_text("Basic dXNlcjpwYXNz") == "Basic [REDACTED]"
+    assert redact_sensitive_text("Authorization: Worker busy") == "Authorization: Worker [REDACTED]"

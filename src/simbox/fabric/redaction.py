@@ -43,6 +43,16 @@ _AUTH_SCHEME_RE = re.compile(
     r"\b(Bearer|Mesh|Worker|Basic)([ \t]+)(?:\[REDACTED\]|[^\s\"'`,;})\]]+)",
     re.IGNORECASE,
 )
+_FREEFORM_AUTH_SCHEME_RE = re.compile(
+    r"\b(?:"
+    r"(Bearer)([ \t]+)(?:\[REDACTED\]|[^\s\"'`,;})\]]+)"
+    r"|(Mesh|Worker|Basic)([ \t]+)(?:"
+    r"\[REDACTED\]"
+    r"|(?=[^\s\"'`,;})\]]*[0-9_=\-./:+])[^\s\"'`,;})\]]+"
+    r"|(?=[^\s\"'`,;})\]]*[A-Z])(?=[^\s\"'`,;})\]]*[a-z])[^\s\"'`,;})\]]{8,}"
+    r"))",
+    re.IGNORECASE,
+)
 _QUOTED_HEADER_RE = re.compile(
     r'"(?P<dh>Authorization|Cookie|Set-Cookie)(?P<ds>[ \t]*:)(?P<dv>(?:\\.|[^"\\\r\n])+)"'
     r"|'(?P<sh>Authorization|Cookie|Set-Cookie)(?P<ss>[ \t]*:)(?P<sv>[^'\r\n]+)'",
@@ -262,7 +272,10 @@ def redact_sensitive_text(text: str) -> str:
 
     lowered = result.lower()
     if "bearer" in lowered or "mesh" in lowered or "worker" in lowered or "basic" in lowered:
-        result = _AUTH_SCHEME_RE.sub(rf"\1\2{REDACTED_PLACEHOLDER}", result)
+        result = _FREEFORM_AUTH_SCHEME_RE.sub(
+            lambda m: f"{m.group(1) or m.group(3)}{m.group(2) or m.group(4)}{REDACTED_PLACEHOLDER}",
+            result,
+        )
 
     if ":" in result and ('"' in result or "'" in result):
         result = _redact_quoted_headers(result)

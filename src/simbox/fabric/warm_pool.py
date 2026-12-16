@@ -286,6 +286,21 @@ def _abandon_reservation(paths: SimboxPaths, op_id: str) -> None:
             return
 
 
+def _abandon_reservation_safe(
+    paths: SimboxPaths,
+    op_id: str,
+    *,
+    reserved: bool,
+    heartbeat: Any = None,
+) -> None:
+    """Stop any active lease heartbeat and best-effort abandon our pending op."""
+    if heartbeat is not None:
+        heartbeat.stop()
+    if reserved:
+        with contextlib.suppress(SimboxError, OSError):
+            _abandon_reservation(paths, op_id)
+
+
 def _is_pending_op_owner_alive(slot: WarmPoolSlot) -> bool:
     """Return True if ``slot.pending_op`` is owned by a live process/operation."""
     if slot.pending_op is None:
@@ -5646,8 +5661,7 @@ def _warm_or_acquire_slot(
             final_slot = commit.final_slot(decision, freeze)
             commit.persist(decision, final_slot)
     except BaseException:
-        if reserved:
-            _abandon_reservation(request.paths, my_op_id)
+        _abandon_reservation_safe(request.paths, my_op_id, reserved=reserved)
         raise
     finally:
         if reserved:
@@ -7324,8 +7338,8 @@ def _cool_pool_device_impl(
             )
             cooling_barrier = None
     except BaseException:
-        if reserved:
-            _abandon_reservation(clean_paths, my_op_id)
+        _abandon_reservation_safe(clean_paths, my_op_id, reserved=reserved, heartbeat=heartbeat)
+        heartbeat = None
         raise
     finally:
         if heartbeat is not None:
