@@ -48,6 +48,7 @@ The generated `verify-pr` checks project references and expands the sweep into *
 
 | Next step | What you need |
 | --- | --- |
+| [Run iOS regression tests from a Linux controller](https://github.com/anshpay/simbox/blob/main/docs/building-apps.md#run-private-ios-qa-from-a-linux-controller) | A trusted console and a Mac worker with prebuilt XCTest products. |
 | [Build once and replay on Linux and Mac](https://github.com/anshpay/simbox/blob/main/examples/linux-mac/README.md) | A self-hosted console, an opted-in Mac worker and a Linux runtime, or run the fixture test on one machine. |
 | [Run a named test or visual sweep](#declarative-execution-fabric-simboxtoml--simbox-fabric--simbox-up) | A compatible test workspace or simulator app. Android verification and sweeps take APKs. |
 | [Choose a driver](https://github.com/anshpay/simbox/blob/main/docs/PARITY.md) | Check the operations and hardware each driver supports. Signing, archiving, releasing, Kotlin/Native linking and Xcode asset compilation require Apple hardware. |

@@ -96,6 +96,10 @@ class TestShellCompletions:
         assert "esac" in script
         assert "complete -o default -F _simbox_complete simbox" in script
         assert script.count("{") == script.count("}")
+        flutter_build = script.split('"simbox dev flutter build")', 1)[1].split(";;", 1)[0]
+        assert "--simulator" in flutter_build
+        assert "--release" not in flutter_build
+        assert "--profile" not in flutter_build
 
     def test_bash_completion_passes_bash_syntax_check(self) -> None:
         script = generate_completion(build_parser(), "bash")

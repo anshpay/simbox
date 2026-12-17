@@ -68,3 +68,7 @@ uv run simbox replay results/compare.simtrace --re-run --spec examples/linux-mac
 Replay repeats the launch and pixel comparison. It does not restore app data, clocks or network
 responses. Pin those inputs in the app when comparing dynamic screens. The optional light/dark
 sweep in the spec is separate and needs a driver that supports appearance changes.
+
+To keep Apple tooling and test products on the Mac, follow the
+[controller-only setup](../../docs/building-apps.md#run-private-ios-qa-from-a-linux-controller)
+with [mac-only.toml](mac-only.toml). The comparison runner above requires a Linux simulator.

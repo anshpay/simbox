@@ -20,7 +20,10 @@ from simbox.fabric.artifacts import fingerprint_artifact
 from simbox.fabric.drivers.remote_mesh import RemoteMeshClient
 from simbox.fabric.models import BackendKind, DriverActionResult, HardwareProvenance
 from simbox.fabric.protocol import DriverRegistry
+from simbox.fabric.runner import discover_fabric_executors
 from simbox.fabric.simtrace import load_simtrace
+from simbox.fabric.spec import parse_project_spec_toml
+from simbox.fabric.workflows import execute_named_workflow
 from simbox.paths import SimboxPaths
 
 EXAMPLE = Path(__file__).resolve().parents[1] / "examples/linux-mac/run.py"
@@ -61,6 +64,13 @@ def test_linux_mac_workflow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, div
     tool = tmp_path / "xcodebuild"
     tool.write_text(
         "#!/bin/sh\nset -eu\n"
+        'if [ "$1" = test-without-building ]; then\n'
+        '  test "$2" = -xctestrun && test -f "$3" || exit 2\n'
+        '  test "$4" = -destination\n'
+        '  test "$5" = "platform=iOS Simulator,name=iPhone 18 Pro,OS=latest" || exit 2\n'
+        "  echo tested > .simbox/qa\n"
+        "  exit 0\n"
+        "fi\n"
         'test "$1" = -scheme && test "$2" = Demo || exit 2\n'
         'test "$7" = -derivedDataPath\n'
         'app="$8/Build/Products/Debug-iphonesimulator/Demo.app"\n'
@@ -131,6 +141,27 @@ def test_linux_mac_workflow(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, div
         try:
             _wait_online(client, mac.node_id)
             if not diverge:
+                products = repo / ".simbox/Products"
+                products.mkdir(parents=True)
+                (products / "Demo.xctestrun").touch()
+                spec = parse_project_spec_toml(EXAMPLE.with_name("mac-only.toml").read_text())
+                drivers, nodes = discover_fabric_executors(
+                    operator, registry=registry, remote_client=client, spec=spec
+                )
+                receipt = execute_named_workflow(
+                    operator,
+                    spec,
+                    "regression",
+                    node_override="team-mac",
+                    expected_source_rev=revision,
+                    executors=drivers,
+                    nodes=nodes,
+                )
+                assert receipt.ok and receipt.remote, receipt.detail
+                assert receipt.node_id == mac.node_id
+                assert receipt.artifact_id is None
+                assert (repo / ".simbox/qa").read_text() == "tested\n"
+                assert not linux.calls
                 with pytest.raises(FabricError, match="Mac build failed"):
                     example["run"](
                         operator, client, "0" * 40, tmp_path / "wrong-rev", registry=registry

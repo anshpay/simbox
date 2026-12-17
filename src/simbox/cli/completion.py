@@ -33,6 +33,8 @@ def _extract_command_tree(
     subcommands: list[_CommandNode] = []
 
     for action in parser._actions:
+        if action.help == argparse.SUPPRESS:
+            continue
         if isinstance(action, argparse._SubParsersAction):
             help_map: dict[str, str] = {}
             for choice_action in getattr(action, "_choices_actions", ()):

@@ -1830,8 +1830,9 @@ class MacNativeDriver:
             raise FabricError(
                 f"Cannot install raw .ipa archive directly with simctl: {app_path}",
                 hint=(
-                    "xcrun simctl install requires an unpacked .app bundle directory. "
-                    "Unzip the .ipa and pass Payload/<App>.app instead."
+                    "Pass an unpacked .app built for iOS Simulator. Unzipping a device .ipa "
+                    "does not change its target platform. Use physical-ios with a paired "
+                    "device for a properly signed device .ipa."
                 ),
             )
         if suffix != ".app":

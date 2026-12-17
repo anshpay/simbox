@@ -1756,7 +1756,9 @@ class TestAppAndScreenshot:
         with pytest.raises(FabricError, match=r"\.ipa") as exc_info:
             driver.install_app(_SAMPLE_UDID, ipa)
         assert exc_info.value.hint is not None
+        assert "iOS Simulator" in exc_info.value.hint
         assert ".app" in exc_info.value.hint
+        assert "physical-ios" in exc_info.value.hint
 
     def test_install_app_accepts_app_bundle_directory(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

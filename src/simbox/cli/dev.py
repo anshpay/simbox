@@ -34,6 +34,21 @@ _strip_leading_double_dash = strip_leading_double_dash
 _resolve_attr = resolve_attr
 
 
+class _UnsupportedFlutterMode(argparse.Action):
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: object,
+        option_string: str | None = None,
+    ) -> None:
+        parser.error(
+            f"{option_string} is unsupported. Use 'simbox dev flutter build --simulator' "
+            "for a debug (JIT) app on x86Sim. Omit --simulator for a release device IPA. "
+            "Use a physical iPhone for performance profiling."
+        )
+
+
 def register_dev_parsers(
     subparsers: argparse._SubParsersAction[Any],
     json_parent: argparse.ArgumentParser,
@@ -309,7 +324,9 @@ def register_dev_parsers(
     dev_fl_sub = dev_fl.add_subparsers(dest="dev_flutter_cmd", required=True)
 
     dev_fl_bd = dev_fl_sub.add_parser(
-        "build", parents=[json_parent], help="Build Flutter iOS app (.ipa or simulator .app)."
+        "build",
+        parents=[json_parent],
+        help="Build a Flutter release device .ipa or debug simulator .app.",
     )
     dev_fl_bd.add_argument(
         "project_dir", nargs="?", default=None, help="Flutter project directory."
@@ -318,7 +335,12 @@ def register_dev_parsers(
         "--install", action="store_true", help="Install built app on a connected USB iPhone."
     )
     dev_fl_bd.add_argument(
-        "--simulator", action="store_true", help="Build debug Runner.app for iOS Simulator."
+        "--simulator",
+        action="store_true",
+        help="Build Runner.app for iOS Simulator (debug JIT only, no release or profile).",
+    )
+    dev_fl_bd.add_argument(
+        "--release", "--profile", action=_UnsupportedFlutterMode, nargs=0, help=argparse.SUPPRESS
     )
     dev_fl_bd.add_argument(
         "--define",

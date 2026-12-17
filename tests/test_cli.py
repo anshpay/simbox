@@ -2374,6 +2374,28 @@ class TestMultiPlatformNativeAndMacStandbyCli:
                 assert parsed["ok"] is True and parsed["device"] == "ipad13"
 
 
+@pytest.mark.parametrize("mode", ["--release", "--profile"])
+def test_flutter_build_rejects_unsupported_modes(
+    mode: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    args = ["dev", "flutter", "build", ".", "--simulator", mode]
+    with patch("simbox.cli.NativeTurboClient") as client:
+        assert main([*args, "--json"]) == 2
+        captured = capsys.readouterr()
+        assert not captured.err
+        result = json.loads(captured.out)
+        assert result["type"] == "UsageError"
+        assert result["ok"] is False
+        assert mode in result["error"]
+        assert "debug (JIT)" in result["error"]
+        assert "physical iPhone" in result["error"]
+        with pytest.raises(SystemExit) as exc:
+            main(args)
+        assert exc.value.code == 2
+        assert result["error"] in capsys.readouterr().err
+        client.assert_not_called()
+
+
 def test_cli_dev_extended_subcommands(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

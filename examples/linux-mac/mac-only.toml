@@ -1,0 +1,25 @@
+schema_version = 1
+
+[project]
+name = "ios-qa"
+
+[policy]
+default_rule = "apple-hardware-only"
+allow_linux_emulation = false
+allow_linux_kvm = false
+
+[nodes.team-mac]
+backend = "mac-native"
+
+[devices.qa]
+platform = "ios"
+preset = "iPhone 18 Pro"
+backend = "mac-native"
+
+[workflows.regression]
+kind = "test"
+device = "qa"
+command = [
+    "xcodebuild", "test-without-building", "-xctestrun", ".simbox/Products/Demo.xctestrun",
+    "-destination", "platform=iOS Simulator,name=iPhone 18 Pro,OS=latest",
+]

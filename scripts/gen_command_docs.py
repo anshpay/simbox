@@ -97,7 +97,7 @@ def render() -> str:
                 arguments = [
                     _argument_line(action)
                     for action in leaf._actions
-                    if action.dest not in {"help", "json"}
+                    if action.dest not in {"help", "json"} and action.help != argparse.SUPPRESS
                 ]
                 if arguments:
                     lines.append("\n" + "\n".join(arguments))

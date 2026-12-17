@@ -42,6 +42,15 @@ Live results cover the measured host and operation. They do not establish end-to
 
 For an APK, Simbox reads the authoritative package name from the binary AXML in `AndroidManifest.xml` using only the Python standard library. Verification and sweeps reject a conflicting bundle ID before installation. Live emulator sign-off remains pending.
 
+### Flutter and signed iOS artifacts
+
+Flutter uses the debug JIT engine on both Linux and Mac iOS simulators.
+Use a physical iPhone for release or profile builds. For signed device IPAs,
+`physical-ios` passes the archive to the paired Mac's `devicectl` unchanged.
+A Mac simulator needs an unpacked simulator `.app`. x86Sim can modify device
+packages. See [private iOS QA](building-apps.md#run-private-ios-qa-from-a-linux-controller)
+for a workflow that keeps Apple tooling on a Mac.
+
 ---
 
 ## Policy & Provenance Routing
