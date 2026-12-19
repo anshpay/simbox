@@ -24,6 +24,7 @@ preferred_backends = ["mac-native"]
 command = [
     "xcodebuild", "-scheme", "Demo", "-configuration", "Debug",
     "-destination", "generic/platform=iOS Simulator", "-derivedDataPath", ".simbox/DerivedData",
+    "-project", "examples/linux-mac/Demo.xcodeproj",
     "ARCHS=arm64", "ONLY_ACTIVE_ARCH=NO", "build",
 ]
 
