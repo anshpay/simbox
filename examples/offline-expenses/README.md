@@ -11,6 +11,44 @@ for v in old stable broken fixed; do ./build.sh "$v"; done
 
 APKs and the private test keystore are stored below `SIMBOX_HOME/offline-expenses` and are never written to the repository. The keystore is generated once and reused, which makes signatures compatible across variants while keeping credentials out of git.
 
+## Build the test-only Android handoff profile
+
+Use a private build home, JDK 17, Android SDK 35 and Build Tools 35.0.0.
+From this directory, build all four variants together.
+
+```bash
+(
+  set -euo pipefail
+  umask 077
+  unset SIMBOX_EXPENSES_SUFFIX
+  tools="${ANDROID_HOME:?}/build-tools/35.0.0"
+  for v in old stable broken fixed; do
+    apk=$(./build.sh "$v" --handoff-debug)
+    "$tools/aapt2" dump badging "$apk"
+    "$tools/apksigner" verify --print-certs "$apk"
+    sha256sum "$apk"
+  done
+)
+```
+
+The profile uses its own APKs and signing key under
+`$SIMBOX_HOME/offline-expenses-handoff-debug` (default home
+`~/.local/share/simbox`). Keep that directory private. Rebuilding a variant
+replaces its profile APK. Verify one common signer digest, the fixed package
+`org.simbox.offlineexpenses.cw1219`, and exactly INTERNET then CAMERA for
+the `simbox.examples.expenses.handoff` codec. Pin each APK digest separately.
+
+Use only on a separately authorized disposable emulator with synthetic data.
+Debugging enables app-private access via `run-as`. The existing retained
+installer uses `install -r`, so these APKs omit Android’s `testOnly` flag.
+Never distribute them or install over an unrelated app. The fixture never
+requests camera access at runtime. Do not auto-grant permissions. Check the
+installed package and user independently and require an observed CAMERA
+denial before capture and again after restore and launch. Stop on a grant,
+missing declaration or inconclusive observation. The checkpoint records
+that observation and cannot set permissions. Building performs no install,
+state transfer or device verification.
+
 ## Build an isolated upgrade set across workspaces
 
 Each fresh home generates a different signer, even for two builds of `fixed`. On one Linux host, run the following Bash block from the repository root with Android SDK 35, Build Tools 35.0.0 and JDK 17. It copies the fixture into four independent source directories and shares one private build home. You can substitute four trusted checkouts that support the suffix option. Give each run its own home because output filenames depend only on the variant.
