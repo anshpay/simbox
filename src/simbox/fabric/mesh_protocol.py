@@ -100,7 +100,9 @@ VALID_MESH_OPS: frozenset[str] = frozenset(
 )
 VALID_MESH_FEATURES: frozenset[str] = frozenset({"cas-install", "run-step"})
 VALID_MESH_OUTCOMES: frozenset[str] = frozenset({"completed", "failed", "uncertain"})
-VALID_MESH_POLL_ACTIONS: frozenset[str] = frozenset({"establish", "heartbeat", "complete", "lease"})
+VALID_MESH_POLL_ACTIONS: frozenset[str] = frozenset(
+    {"establish", "heartbeat", "complete", "lease", "handoff"}
+)
 VALID_TIMING_KEYS: frozenset[str] = frozenset({"queue_ms", "exec_ms", "ack_ms", "total_ms"})
 
 _JOIN_CODE_RE = re.compile(r"^[A-Za-z0-9_-]{24,64}\Z", re.ASCII)

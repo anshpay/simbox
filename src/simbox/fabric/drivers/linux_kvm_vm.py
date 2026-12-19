@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import os
 import re
 import sys
 import time
@@ -11,7 +10,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from simbox.core.host import probe_host_vulkan_gpu
+from simbox.core.host import has_usable_kvm, probe_host_vulkan_gpu
 from simbox.core.subproc import c_locale_env, run_process_group_bounded
 from simbox.core.validate import validate_positive_timeout
 from simbox.engine import get_engine_status
@@ -47,7 +46,7 @@ from simbox.fabric.protocol import (
     validate_ui_locale,
     validate_ui_posture,
 )
-from simbox.fabric.router import runtime_matches
+from simbox.fabric.router import native_guest_arch, profile_runtime_tokens, runtime_matches
 from simbox.iphone import GuestSshClient, IphoneBridge, SshConfig
 from simbox.paths import SimboxPaths
 from simbox.profiles import VmProfile, get_profile, list_profiles
@@ -153,40 +152,32 @@ def _validate_kvm_profile_preset(preset: str) -> VmProfile:
         ) from exc
 
 
-def _profile_runtime_tokens(profile: VmProfile) -> tuple[str, ...]:
-    """Return canonical runtime tokens satisfied by ``profile``."""
-    tokens: list[str] = [profile.name]
-    version = profile.macos_version.strip()
-    build = profile.macos_build.strip()
-    if version:
-        if build and build.lower() != "latest":
-            tokens.append(f"macOS {version} ({build})")
-        else:
-            tokens.append(f"macOS {version}")
-    return tuple(tokens)
-
-
-def _qemu_loads(binary: Path | None, warnings: list[str]) -> bool:
+def _qemu_accelerators(binary: Path | None, warnings: list[str]) -> set[str]:
+    """Probe the installed target binary without starting a guest."""
     if binary is None:
-        return False
+        return set()
     try:
         rc, out, _, cut, _ = run_process_group_bounded(
-            [str(binary), "--version"],
+            [str(binary), "-accel", "help"],
             cwd=None,
             env=c_locale_env(),
             timeout_seconds=3,
             max_stream_bytes=4096,
         )
-        if rc == 0 and not cut and out.startswith("QEMU emulator version "):
-            return True
+        header, _, body = out.partition("\n")
+        if rc == 0 and not cut and header.strip() == "Accelerators supported in QEMU binary:":
+            supported = {line.strip().removesuffix(" (secure)") for line in body.splitlines()} & {
+                "tcg",
+                "kvm",
+            }
+            if supported:
+                return supported
     except (OSError, SimboxError):
         pass
     warnings.append(
-        sanitize_warning(
-            f"{binary.name} failed its version check. Check engine dependencies with simbox doctor."
-        )
+        sanitize_warning(f"{binary.name} failed its accelerator check. Run simbox doctor.")
     )
-    return False
+    return set()
 
 
 def _supported_kvm_runtimes(
@@ -228,14 +219,14 @@ def _supported_kvm_runtimes(
         if any(profile.name == preferred for profile in ordered_profiles):
             _add(preferred)
     for profile in ordered_profiles:
-        for token in _profile_runtime_tokens(profile):
+        for token in profile_runtime_tokens(profile):
             _add(token)
     return tuple(tokens)
 
 
 def _validate_kvm_runtime_matches_profile(runtime: str, profile: VmProfile) -> None:
     """Validate that an explicit ``DeviceSpec.runtime`` matches the resolved VM profile."""
-    if not runtime_matches(runtime, _profile_runtime_tokens(profile), platform="macos"):
+    if not runtime_matches(runtime, profile_runtime_tokens(profile), platform="macos"):
         raise FabricError(
             f"Requested runtime {runtime!r} conflicts with macOS VM profile preset "
             f"{profile.name!r} (macOS {profile.macos_version}, arch={profile.arch.value})",
@@ -266,35 +257,6 @@ def _validate_guest_simulator_target(guest_simulator: object) -> str:
             hint="Pass an explicit guest simulator name or UDID, or use 'simbox iphone'.",
         )
     return clean_sim
-
-
-def _probe_kvm_available(kvm_device: Path | None = None) -> tuple[bool, str | None]:
-    """Check whether ``/dev/kvm`` exists and is readable/writable by the current user."""
-    target = kvm_device if kvm_device is not None else _DEV_KVM
-    target_str = str(target)
-    try:
-        exists = os.path.exists(target_str)
-    except OSError:
-        return (
-            False,
-            f"Unable to inspect {target_str}; QEMU will fall back to TCG software emulation.",
-        )
-    if not exists:
-        return (
-            False,
-            f"{target_str} is not available; QEMU will fall back to TCG software emulation.",
-        )
-    try:
-        rw_ok = os.access(target_str, os.R_OK | os.W_OK)
-    except OSError:
-        rw_ok = False
-    if not rw_ok:
-        return (
-            False,
-            f"{target_str} exists but lacks read/write access; "
-            "QEMU will fall back to TCG software emulation.",
-        )
-    return True, None
 
 
 class LinuxKvmVmDriver:
@@ -398,7 +360,9 @@ class LinuxKvmVmDriver:
         )
         if not isinstance(labels, tuple):
             raise FabricError(f"labels must be a tuple of strings, got {type(labels).__name__}")
-        caller_labels = merge_labels(labels)
+        caller_labels = tuple(
+            label for label in merge_labels(labels) if label not in {"kvm", "tcg"}
+        )
 
         host_os = normalize_host_os()
         host_arch = normalize_host_arch()
@@ -432,8 +396,11 @@ class LinuxKvmVmDriver:
                 probed_at=probed_at,
             )
 
-        kvm_available, kvm_warning = _probe_kvm_available(self._kvm_device)
-        accel_label = "kvm" if kvm_available else "tcg"
+        kvm_device = self._kvm_device or _DEV_KVM
+        kvm_available = has_usable_kvm(kvm_device)
+        kvm_warning = (
+            None if kvm_available else f"KVM API unavailable at {kvm_device}. Falling back to TCG."
+        )
 
         try:
             engine_status = get_engine_status(self.paths)
@@ -457,7 +424,7 @@ class LinuxKvmVmDriver:
                 supported_platforms=(),
                 supported_runtimes=(),
                 supported_steps=(),
-                labels=merge_labels(("local", "linux", accel_label), caller_labels),
+                labels=merge_labels(("local", "linux"), caller_labels),
                 warnings=tuple(err_warnings),
                 probed_at=probed_at,
             )
@@ -470,11 +437,25 @@ class LinuxKvmVmDriver:
         )
 
         warnings: list[str] = [sanitize_warning(w) for w in engine_status.warnings if w]
+        accelerators: list[str] = []
+        if engine_status.installed:
+            for arch, binary in (
+                ("x86_64", engine_status.qemu_x86_64),
+                ("arm64", engine_status.qemu_aarch64),
+            ):
+                supported = _qemu_accelerators(binary, warnings)
+                if "tcg" in supported:
+                    accelerators.append(f"tcg-{arch}")
+                if "kvm" in supported and kvm_available and native_guest_arch(host_arch) == arch:
+                    accelerators.append(f"kvm-{arch}")
+        accel_labels = tuple(
+            label
+            for label in ("kvm", "tcg")
+            if any(a.startswith(label + "-") for a in accelerators)
+        )
         supported_runtimes = _supported_kvm_runtimes(
-            has_qemu_x86_64=engine_status.installed
-            and _qemu_loads(engine_status.qemu_x86_64, warnings),
-            has_qemu_aarch64=engine_status.installed
-            and _qemu_loads(engine_status.qemu_aarch64, warnings),
+            has_qemu_x86_64=any(a.endswith("-x86_64") for a in accelerators),
+            has_qemu_aarch64=any(a.endswith("-arm64") for a in accelerators),
         )
 
         gpu_available = False
@@ -491,13 +472,15 @@ class LinuxKvmVmDriver:
             status = NodeStatus.OFFLINE
         else:
             degraded = False
-            if not kvm_available:
+            if "kvm" not in accel_labels:
                 degraded = True
                 if kvm_warning:
                     warnings.append(sanitize_warning(kvm_warning))
             if not supported_runtimes:
                 degraded = True
-                warnings.append("No QEMU system binaries available alongside reims-ctl.")
+                warnings.append(
+                    "No QEMU system binaries with usable accelerators alongside reims-ctl."
+                )
 
             try:
                 gpu_probe = probe_host_vulkan_gpu()
@@ -523,9 +506,9 @@ class LinuxKvmVmDriver:
         supported_platforms: tuple[str, ...] = LINUX_KVM_VM_SUPPORTED_PLATFORMS if can_boot else ()
         supported_steps: tuple[StepKind, ...] = LINUX_KVM_VM_SUPPORTED_STEPS if can_boot else ()
         base_labels = (
-            ("local", "linux", accel_label, gpu_label)
+            ("local", "linux", *accel_labels, gpu_label)
             if gpu_label is not None
-            else ("local", "linux", accel_label)
+            else ("local", "linux", *accel_labels)
         )
         return NodeCapabilityManifest(
             node_id=effective_node_id,
@@ -541,6 +524,7 @@ class LinuxKvmVmDriver:
             kvm_available=kvm_available,
             engine_version=engine_version,
             supported_platforms=supported_platforms,
+            qemu_accelerators=tuple(accelerators),
             supported_runtimes=supported_runtimes,
             supported_steps=supported_steps,
             labels=merge_labels(base_labels, caller_labels),

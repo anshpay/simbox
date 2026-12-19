@@ -40,6 +40,22 @@ PROVENANCE = {
 }
 
 
+_DEVICE_STAGES = frozenset({"ensure", "boot", "install", "launch", "screenshot"})
+_FAILURE_STAGES = _DEVICE_STAGES | {
+    "artifact",
+    "revision",
+    "preflight",
+    "verification",
+    "frame",
+    "phone",
+}
+
+
+@dataclass
+class _ProbeProgress:
+    stage: str = "artifact"
+
+
 @dataclass(frozen=True)
 class ProbeTarget:
     backend: BackendKind
@@ -127,7 +143,9 @@ def _guest(paths: SimboxPaths, driver: SimboxDriver, target: ProbeTarget) -> Iph
     )
 
 
-def _simulator(paths: SimboxPaths, target: ProbeTarget, work: Path, revision: str) -> bytes:
+def _simulator(
+    paths: SimboxPaths, target: ProbeTarget, work: Path, revision: str, progress: _ProbeProgress
+) -> bytes:
     if not target.device:
         raise FabricError("Missing device")
     store = ArtifactStore(paths)
@@ -138,11 +156,13 @@ def _simulator(paths: SimboxPaths, target: ProbeTarget, work: Path, revision: st
     if artifact is None or artifact.artifact_id != target.digest:
         raise FabricError("Wrong artifact identity")
     payload = store.payload_path(artifact.artifact_id)
+    progress.stage = "revision"
     if platform == "android":
         with payload.open("rb") as stream:
             inspect_apk_package(stream.fileno(), probe_revision=revision)
     else:
         check_simulator_probe(payload, revision)
+    progress.stage = "preflight"
     driver = build_default_registry(paths).get(target.backend)
     if target.backend in (BackendKind.MAC_TART_VM, BackendKind.LINUX_KVM_VM):
         udid = target.guest_simulator
@@ -155,10 +175,14 @@ def _simulator(paths: SimboxPaths, target: ProbeTarget, work: Path, revision: st
         if len(matches) != 1 or matches[0].state != "Booted" or not matches[0].is_available:
             raise FabricError("The guest simulator must already be booted")
         bridge.wait_booted(udid)
+        progress.stage = "artifact"
         app = materialize_artifact_for_install(store, target.digest, work)
+        progress.stage = "install"
         bridge.install_app(udid, app)
+        progress.stage = "launch"
         bridge.launch_app(udid, target.bundle, auto_unwedge=False)
         time.sleep(2)
+        progress.stage = "screenshot"
         shot = bridge.screenshot(udid, work / "probe.png")
         return read_bounded_regular_bytes(shot, MAX_PNG_FILE_BYTES)
     plan = VerifyPlan(
@@ -171,9 +195,15 @@ def _simulator(paths: SimboxPaths, target: ProbeTarget, work: Path, revision: st
         keep_running=True,
     )
     run = run_local_verification(driver, plan, store, work=work)
+    progress.stage = "verification"
+    if not run.ok:
+        if run.stage == "install" and run.materialization_failed:
+            progress.stage = "artifact"
+        elif run.stage in _DEVICE_STAGES:
+            progress.stage = run.stage
+        raise FabricError("Incomplete verification")
     if (
-        not run.ok
-        or run.backend != target.backend
+        run.backend != target.backend
         or not run.screenshot_bytes
         or run.provenance != PROVENANCE[target.backend]
     ):
@@ -206,8 +236,10 @@ def run_probe(
         "bundle": target.bundle,
         "status": "failed",
     }
+    progress = _ProbeProgress()
     try:
         if phone:
+            progress.stage = "phone"
             receipt = device_action(
                 paths.home,
                 "manual" if target.manual else "run",
@@ -234,11 +266,12 @@ def run_probe(
         else:
             paths.home.mkdir(mode=0o700, parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(dir=paths.home) as work:
-                frame = _simulator(paths, target, Path(work), revision)
+                frame = _simulator(paths, target, Path(work), revision, progress)
+                progress.stage = "frame"
                 result["frame_sha256"] = check_frame(frame, revision)
                 result["evidence"] = "revision-frame"
     except (SimboxError, OSError, ValueError) as exc:
-        return dict(result, failure_class=type(exc).__name__)
+        return dict(result, failure_class=type(exc).__name__, failure_stage=progress.stage)
     return dict(result, status="live", provenance=PROVENANCE[target.backend].value)
 
 
@@ -274,6 +307,11 @@ def acceptance_matrix(revision: str, receipts: list[dict[str, str]]) -> dict[str
         row = rows[backend.value]
         del row["reason"]
         row["status"] = status
+        if "failure_stage" in receipt:
+            stage = receipt["failure_stage"]
+            if status != "failed" or stage not in _FAILURE_STAGES:
+                raise FabricError("Invalid failure stage")
+            row["failure_stage"] = stage
         if status == "live":
             phone = backend is BackendKind.PHYSICAL_IOS
             if (

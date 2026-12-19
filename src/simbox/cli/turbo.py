@@ -161,14 +161,22 @@ def register_turbo_parsers(
     freeze_p = turbo_sub.add_parser(
         "freeze",
         parents=[json_parent],
-        help="Freeze a running native device at 0%% CPU for instant <300ms wake.",
+        help="Pause a native simulator and keep its processes in memory.",
     )
     freeze_p.add_argument("device", help="Running native device name.")
 
     thaw_p = turbo_sub.add_parser(
-        "thaw", parents=[json_parent], help="Wake a frozen native device in <300ms."
+        "thaw",
+        parents=[json_parent],
+        help="Resume frozen processes, optionally waiting for a responsive simulator.",
     )
     thaw_p.add_argument("device", help="Frozen native device name.")
+    thaw_p.add_argument(
+        "--wait-ready",
+        type=float,
+        metavar="SECONDS",
+        help="After resuming, wait up to this many seconds for healthy Home inventory.",
+    )
 
     turbo_sub.add_parser(
         "frozen", parents=[json_parent], help="List currently frozen native devices."
@@ -640,9 +648,18 @@ def handle_turbo_command(
         return 0
 
     if cmd == "thaw":
-        res = client.thaw_device(args.device)
+        res = (
+            client.thaw_device(args.device)
+            if args.wait_ready is None
+            else client.thaw_and_wait(args.device, timeout=args.wait_ready)
+        )
         if args.json:
             _print_json({**res, "ok": True})
+        elif res.get("ready"):
+            print(
+                f"Simulator {res['device']} ready after {res['ready_ms']:.1f} ms "
+                f"(process resume {res['wake_ms']:.1f} ms)"
+            )
         elif res.get("method") == "cgroup_v2":
             if res.get("stale_record_retired"):
                 print(
@@ -656,7 +673,7 @@ def handle_turbo_command(
                 )
         else:
             print(
-                f"Woke native device {res['device']} via {res['method']} in "
+                f"Resumed processes for {res['device']} via {res['method']} in "
                 f"{res['wake_ms']:.1f} ms ({res['resumed_processes']} processes)"
             )
         return 0

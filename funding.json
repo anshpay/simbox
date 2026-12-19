@@ -1,0 +1,100 @@
+{
+  "$schema": "https://fundingjson.org/schema/v1.1.1.json",
+  "version": "v1.1.1",
+  "entity": {
+    "type": "individual",
+    "role": "owner",
+    "name": "Anshul Patyal",
+    "email": "anshpay@icloud.com",
+    "description": "I study Computer Science at BITS Pilani and build open source developer tools from Chandigarh, India. I created and maintain simbox and mend. I also work part time in the founder's office at Vicharak, an Indian hardware company.",
+    "webpageUrl": {
+      "url": "https://github.com/anshpay"
+    }
+  },
+  "projects": [
+    {
+      "guid": "simbox",
+      "name": "simbox",
+      "description": "simbox lets developers build and test apps for Apple devices from Linux. One config file (simbox.toml) and one CLI cover Linux simulators, macOS virtual machines and Macs a team already owns. simbox checks the host setup, sends each step to a machine allowed to run it, and keeps runs repeatable with SHA-256 checked artifacts. Steps that Apple's terms tie to Apple hardware, such as signing and release builds, are routed only to real Macs. It builds on open projects such as x86Sim, reims-vgpu, QEMU and xtool, and credits them. Written in Python with no runtime dependencies.",
+      "webpageUrl": {
+        "url": "https://github.com/anshpay/simbox",
+        "wellKnown": "https://github.com/anshpay/simbox/blob/main/.well-known/funding-manifest-urls"
+      },
+      "repositoryUrl": {
+        "url": "https://github.com/anshpay/simbox",
+        "wellKnown": "https://github.com/anshpay/simbox/blob/main/.well-known/funding-manifest-urls"
+      },
+      "licenses": [
+        "spdx:MIT"
+      ],
+      "tags": [
+        "developer-tools",
+        "ios",
+        "testing",
+        "virtualization",
+        "linux",
+        "ci"
+      ]
+    },
+    {
+      "guid": "mend",
+      "name": "mend",
+      "description": "mend is a patch layer for your whole computer. When an app crashes or annoys you, an AI agent of your choice debugs or tweaks it locally. mend keeps the change as a patch that survives the app's next update. It also records crashes and writes redacted bug reports for upstream projects. Written in Rust.",
+      "webpageUrl": {
+        "url": "https://github.com/anshpay/mend",
+        "wellKnown": "https://github.com/anshpay/mend/blob/main/.well-known/funding-manifest-urls"
+      },
+      "repositoryUrl": {
+        "url": "https://github.com/anshpay/mend",
+        "wellKnown": "https://github.com/anshpay/mend/blob/main/.well-known/funding-manifest-urls"
+      },
+      "licenses": [
+        "spdx:MIT"
+      ],
+      "tags": [
+        "linux",
+        "desktop",
+        "debugging",
+        "rust",
+        "developer-tools"
+      ]
+    }
+  ],
+  "funding": {
+    "channels": [
+      {
+        "guid": "bank-india",
+        "type": "bank",
+        "address": "",
+        "description": "Bank transfer to my account in India. Details shared on request."
+      }
+    ],
+    "plans": [
+      {
+        "guid": "simbox-maintenance",
+        "status": "active",
+        "name": "simbox maintenance and security",
+        "description": "One year of part time maintenance for simbox: signed releases with pinned upstream versions, a written threat model for the job router and worker mesh, a clear line between what runs on Linux and what must run on a Mac, and better docs.",
+        "amount": 10000,
+        "currency": "USD",
+        "frequency": "yearly",
+        "channels": [
+          "bank-india"
+        ]
+      },
+      {
+        "guid": "mend-first-release",
+        "status": "active",
+        "name": "mend first stable release",
+        "description": "Take mend to a first stable release on the major Linux distributions, with tested patch rebase after app updates.",
+        "amount": 10000,
+        "currency": "USD",
+        "frequency": "one-time",
+        "channels": [
+          "bank-india"
+        ]
+      }
+    ],
+    "history": []
+  }
+}

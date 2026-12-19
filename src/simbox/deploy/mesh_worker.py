@@ -44,6 +44,7 @@ from simbox.fabric.cas_transfer import (
     validate_cas_artifact_id,
 )
 from simbox.fabric.drivers import build_default_registry
+from simbox.fabric.handoff import digest, reject, synthetic_seed, validate_request
 from simbox.fabric.mesh_protocol import (
     DEFAULT_EXEC_TIMEOUT_SECONDS,
     DEFAULT_INSTALL_EXEC_TIMEOUT_SECONDS,
@@ -3355,6 +3356,108 @@ def run_mesh_worker(
     }
 
 
+def _execute_handoff(workspace: Path, phase: str, seed: bytes) -> None:
+    """The only supported effects are a private copy and its removal."""
+    target = workspace / "fork.simstate"
+    if phase == "cleanup":
+        target.unlink(missing_ok=True)
+    elif phase == "fork":
+        atomic_write_bytes(target, seed, mode=0o600)
+    else:
+        reject("invalid_phase")
+    _fsync_dir_strict(workspace)
+
+
+def run_handoff_once(
+    home: Path,
+    origin: str,
+    key: str,
+    session: Mapping[str, Any],
+    request: dict[str, Any],
+    credential: str,
+) -> dict[str, Any]:
+    """Poll one explicitly approved run using an established outbound mesh session."""
+    body = validate_request(request)
+    if (
+        session.keys() != {"protocol_version", "session_id", "lease_generation"}
+        or session["lease_generation"] != body["lease_generation"]
+    ):
+        reject("invalid_session")
+    poll = dict(session, action="handoff", request=body, credential=credential)
+    # Authorize the exact scope without dispatching. A retry must not be
+    # able to overtake the first dispatch before its journal exists.
+    check = mesh_exchange(origin, "poll", key, dict(poll, preflight=True))
+    if validate_request(check.get("request")) != body:
+        reject("invalid_dispatch")
+    if check.get("ready") is not True:
+        if "phase" in check and check["phase"] is None:
+            return check
+        reject("invalid_dispatch")
+    workspace = home
+    for part in ("mesh", "handoffs", body["project_id"], body["target_id"], body["op_id"]):
+        workspace = workspace / part
+        workspace.mkdir(mode=0o700, exist_ok=True)
+        if workspace.is_symlink() or not workspace.is_dir():
+            reject("unsafe_workspace")
+        _fsync_dir_strict(workspace.parent)
+    fd = os.open(workspace, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        job = mesh_exchange(origin, "poll", key, poll)
+        if validate_request(job.get("request")) != body or "phase" not in job:
+            reject("invalid_dispatch")
+        phase = job["phase"]
+        if phase is None:
+            return job
+        if phase not in ("fork", "cleanup") or time.time() >= body["expires_at"]:
+            reject("invalid_dispatch")
+        journal = workspace / (phase + ".json")
+        try:
+            saved = json.loads(read_bounded_regular_bytes(journal, 8192))
+        except FileNotFoundError:
+            # After a lost dispatch we cannot prove a missing journal means
+            # no effect. A new host must never repeat the original copy.
+            saved = dict(request=body, phase=phase, result="uncertain")
+            if job.get("retry") is False:
+                seed = b""
+                if phase == "fork":
+                    encoded = job.get("seed")
+                    if not isinstance(encoded, str) or len(encoded) > 22000:
+                        reject("invalid_seed")
+                    try:
+                        seed = base64.b64decode(encoded, validate=True)
+                    except ValueError:
+                        reject("invalid_seed")
+                    if digest(seed) != body["artifact_id"] or seed != synthetic_seed(home):
+                        reject("invalid_seed")
+                atomic_write_json(journal, dict(saved, result="started"), mode=0o600)
+                _fsync_dir_strict(workspace)
+                try:
+                    _execute_handoff(workspace, phase, seed)
+                except OSError:
+                    pass  # The rename or unlink may already have committed.
+                else:
+                    saved["result"] = "completed"
+        if validate_request(saved.get("request")) != body or saved.get("phase") != phase:
+            reject("journal_mismatch")
+        if saved["result"] == "started":
+            saved["result"] = "uncertain"
+        if saved["result"] not in ("uncertain", "completed"):
+            reject("invalid_journal")
+        atomic_write_json(journal, saved, mode=0o600)
+        _fsync_dir_strict(workspace)
+        ack = mesh_exchange(origin, "poll", key, dict(poll, phase=phase, result=saved["result"]))
+        if (
+            validate_request(ack.get("request")) != body
+            or ack.get("phase") != phase
+            or ack.get("result") != saved["result"]
+        ):
+            reject("invalid_ack")
+        return ack
+    finally:
+        os.close(fd)
+
+
 __all__ = [
     "WORKER_JOURNAL_SCHEMA_VERSION",
     "MeshLeaseSuperseded",
@@ -3368,6 +3471,7 @@ __all__ = [
     "load_mesh_worker_credentials",
     "mesh_exchange",
     "pair_mesh_worker",
+    "run_handoff_once",
     "run_mesh_worker",
     "select_local_worker_driver",
     "serve_mesh_worker",

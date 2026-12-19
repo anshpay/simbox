@@ -2856,6 +2856,8 @@ class TestMultiVendorGpuShaderCacheOptimize:
             encoding="utf-8",
         )
         (vm_dir / "disk.qcow2").write_bytes(b"qcow2")
+        mounts = tmp_path / "mounts"
+        mounts.write_text("/dev/sda1 / ext4 rw 0 0\n", encoding="utf-8")
 
         recorded: dict[str, object] = {}
 
@@ -2871,6 +2873,7 @@ class TestMultiVendorGpuShaderCacheOptimize:
             FakeMgr(),  # type: ignore[arg-type]
             "mac26",
             pin=False,
+            mounts_path=mounts,
             cpuid=False,
             enable_jemalloc=False,
             disable_legacy_hda=False,
@@ -2894,6 +2897,7 @@ class TestMultiVendorGpuShaderCacheOptimize:
             FakeMgr(),  # type: ignore[arg-type]
             "mac26",
             pin=False,
+            mounts_path=mounts,
             cpuid=False,
             tune_log_level=False,
             enable_jemalloc=False,

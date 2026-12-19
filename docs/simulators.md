@@ -107,12 +107,21 @@ Add `--json` to almost any command to get output a program can read.
 
 ## Pause a simulator instead of stopping it
 
-A frozen simulator uses no CPU and wakes in under a second. It stays in memory.
+Freezing pauses the simulator processes and keeps them in memory. Before sending input,
+wait for the same simulator to reach Home and report a responsive, healthy state.
 
 ```bash
 simbox turbo freeze iphone
-simbox turbo thaw iphone
+simbox turbo thaw iphone --wait-ready 10
 ```
+
+The timeout covers polling after resume. Simbox checks the recorded UUID against live inventory
+before thawing. If it cannot confirm readiness afterward, it exits with an error. Check
+`simbox status` before continuing. The processes may already be running.
+
+Plain `simbox turbo thaw iphone` only resumes processes. With `--json`, `wake_ms` measures that
+operation. Adding `--wait-ready` also reports `ready_ms` from the initial identity check through
+healthy inventory. Neither timing measures the first successful tap.
 
 ## View a simulator in a browser
 

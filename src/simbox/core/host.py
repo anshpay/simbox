@@ -19,6 +19,8 @@ from typing import Literal
 from simbox.core.fs import read_bounded_proc_bytes
 from simbox.core.validate import has_control_chars
 
+_KVM_GET_API_VERSION = 0xAE00
+_KVM_API_VERSION = 12
 _OCTAL_ESCAPE_RE = re.compile(r"\\([0-7]{3})")
 _GPU_HEADER_RE = re.compile(r"^(GPU\d+)\s*:\s*$")
 _KV_RE = re.compile(r"^\s*([A-Za-z0-9_]+)\s*=\s*(.+?)\s*$")
@@ -259,6 +261,21 @@ class HostVulkanGpuProbe:
     state: Literal["hardware", "software", "unavailable", "unknown"]
     gpus: tuple[dict[str, str], ...] = ()
     warning: str | None = None
+
+
+def has_usable_kvm(device: Path) -> bool:
+    """Check actual access under container device policies without creating a VM."""
+    try:
+        fd = os.open(device, os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            return (
+                stat.S_ISCHR(os.fstat(fd).st_mode)
+                and fcntl.ioctl(fd, _KVM_GET_API_VERSION) == _KVM_API_VERSION
+            )
+        finally:
+            os.close(fd)
+    except OSError:
+        return False
 
 
 def probe_host_vulkan_gpu(*, timeout: float = 5.0) -> HostVulkanGpuProbe:

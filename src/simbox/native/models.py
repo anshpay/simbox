@@ -1667,6 +1667,8 @@ def _run_x86sim(
     if (
         is_appimage
         and proc.returncode not in allowed_returncodes
+        # A FUSE substring cannot prove that Home was never sent.
+        and list(args[2:4]) != ["button", "home"]
         and not explicit_extract_env
         and env.get("APPIMAGE_EXTRACT_AND_RUN") != "1"
         and _is_appimage_fuse_error(proc.stderr, proc.stdout)

@@ -19,7 +19,7 @@ Not every backend has the same technical capabilities—or the same legal and li
 | `mac-native` | macOS with Xcode, simctl and xcodebuild | Implemented and unit-tested with mocks, live Mac sign-off pending | `apple-hardware` |
 | `mac-tart-vm` | Tart on bare-metal Apple Silicon | Implemented and unit-tested with mocks, live Mac sign-off pending | `apple-hardware` |
 | `physical-ios` | Paired iOS device with Mac devicectl or the separate Linux USB controller | Implemented and unit-tested with mocks, live device sign-off pending | `physical-device` |
-| `android` | Android SDK, Emulator and ADB | Implemented and unit-tested with mocks, live emulator sign-off pending | `android-host` |
+| `android` | Android SDK, Emulator and ADB | Unit tests and [Android 15 emulator measurements](benchmarks.md#candidate-verification) | `android-host` |
 | `external-interop` | simlock, agent-device, Maestro and xtool | Adapter tests only. Check the installed peer tool separately. | `external-provider` |
 
 Live results cover the measured host and operation. They do not establish end-to-end mesh or warm-pool latency, or certify every driver operation on the current commit.
@@ -40,7 +40,7 @@ Live results cover the measured host and operation. They do not establish end-to
 | `android` | ADB and the emulator provide Quick Boot, APK installation, activity launch and PNG capture. Gradle can run Android tests independently. | Supports `boot`, `dev-run`, `verify` and `sweep`. Device state capture and restore remain limited to Apple simulators. |
 | `external-interop` | Capabilities depend on the installed tool. | CLI adapters for leases, device binding, flows and xtool. No independent `SimboxDriver` lifecycle. |
 
-For an APK, Simbox reads the authoritative package name from the binary AXML in `AndroidManifest.xml` using only the Python standard library. Verification and sweeps reject a conflicting bundle ID before installation. Live emulator sign-off remains pending.
+For an APK, Simbox reads the authoritative package name from the binary AXML in `AndroidManifest.xml` using only the Python standard library. Verification and sweeps reject a conflicting bundle ID before installation. The live Android 15 sweep used a device adapter for launch and screenshots. Direct driver coverage across multiple emulators remains open.
 
 ### Cross-backend acceptance
 

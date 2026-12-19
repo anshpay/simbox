@@ -62,6 +62,14 @@ jobs:
       - name: Mypy static type check
         run: mypy --show-error-codes src/simbox
 
+      - name: Exercise nightly release filters with jq
+        if: matrix.python-version == '3.12'
+        env:
+          SIMBOX_TEST_REAL_JQ: "1"
+        run: |
+          /usr/bin/jq --version
+          python -m pytest -q tests/test_nightly.py
+
       - name: Pytest (with PEP 669 coverage on Python 3.14)
         env:
           PY_VERSION: ${{ matrix.python-version }}
@@ -113,6 +121,11 @@ jobs:
           uv venv --python "$(command -v python)" /tmp/simbox-wheel-venv
           uv pip install --python /tmp/simbox-wheel-venv/bin/python --no-deps dist/*.whl
           /tmp/simbox-wheel-venv/bin/simbox --version
+          /tmp/simbox-wheel-venv/bin/python -I tests/expense_wheel_smoke.py
+          /tmp/simbox-wheel-venv/bin/python -I -m simbox.examples.handoff_worker --help
+          /tmp/simbox-wheel-venv/bin/python -I -m simbox.examples.handoff_reviewer --help
+          SIMBOX_HOME="$RUNNER_TEMP/cancellation" /tmp/simbox-wheel-venv/bin/python -I -m simbox.examples.cancellation
+          SIMBOX_HOME="$RUNNER_TEMP/cancellation" /tmp/simbox-wheel-venv/bin/python -I -m simbox.examples.cancellation --processes
           /tmp/simbox-wheel-venv/bin/simbox --help >/dev/null
           /tmp/simbox-wheel-venv/bin/simbox acceptance --help >/dev/null
           /tmp/simbox-wheel-venv/bin/simbox completion bash | bash -n

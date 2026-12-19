@@ -29,6 +29,7 @@ from typing import Any
 
 from simbox import get_version
 from simbox.core.fs import fsync_dir
+from simbox.core.handoff import HANDOFF_ROLES
 from simbox.core.validate import has_control_chars, strict_json_loads
 from simbox.deploy.mesh import MeshBroker
 from simbox.deploy.models import (
@@ -47,8 +48,9 @@ from simbox.deploy.onboarding import (
     ensure_runtime_dirs,
     release_stage_lock,
 )
+from simbox.deploy.private_handoff import PrivateHandoff, exchange, failure, serve_private_handoff
 from simbox.deploy.relay import MAX_FRAME, Relay, ValidatedFrame, targetable
-from simbox.deploy.ui import CONSOLE_HTML
+from simbox.deploy.ui import CONSOLE_HTML, HANDOFF_PANEL
 from simbox.errors import DiskSpaceError, FabricError, HostCheckError, SimboxError
 from simbox.fabric.artifacts import ArtifactStore
 from simbox.fabric.cas_transfer import (
@@ -58,6 +60,7 @@ from simbox.fabric.cas_transfer import (
     unpack_and_import_artifact_archive,
     validate_cas_artifact_id,
 )
+from simbox.fabric.handoff import validate_request
 from simbox.fabric.mesh_protocol import (
     DEFAULT_JOIN_CODE_TTL_SECONDS,
     MAX_MESH_BODY_BYTES,
@@ -402,6 +405,7 @@ class SimboxDeployServer(http.server.ThreadingHTTPServer):
             if self.auth.enabled
             else None
         )
+        self.browser_handoff: tuple[PrivateHandoff, str] | None = None
         self.mesh: MeshBroker | None = None
         self.mesh_init_error: str | None = None
         if self.auth.enabled:
@@ -428,6 +432,15 @@ class SimboxDeployServer(http.server.ThreadingHTTPServer):
         except BaseException:
             self._close_shutdown_pipe()
             raise
+
+    def enable_browser_handoff(self, endpoint: Path, request: dict[str, Any]) -> None:
+        """Bind once before serving. The CLI shares this server-owned private socket."""
+        if not self.auth.enabled or self.mesh is None or self.browser_handoff is not None:
+            raise HostCheckError("Browser handoff requires an unbound authenticated broker")
+        approved = validate_request(request)
+        self.mesh.inspect_handoff(approved)
+        private = serve_private_handoff(endpoint, self.mesh, approved)
+        self.browser_handoff = (private, approved["op_id"])
 
     def open_shutdown_watch_fd(self) -> int:
         """Return a private dup'd read FD woken on shutdown, or -1 if shutting down."""
@@ -509,6 +522,8 @@ class SimboxDeployServer(http.server.ThreadingHTTPServer):
             super().server_close()
         finally:
             self._close_shutdown_pipe()
+            if self.browser_handoff is not None:
+                self.browser_handoff[0].close()
 
     def process_request(self, request: Any, client_address: Any) -> None:
         if not self._conn_semaphore.acquire(blocking=False):
@@ -738,6 +753,11 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
     server: SimboxDeployServer
 
     def log_message(self, format: str, *args: Any) -> None:
+        # Match both origin-form and absolute-form targets, including rejected
+        # requests logged before the HTTP parser has populated self.path.
+        if "/api/mesh/handoff" in getattr(self, "requestline", ""):
+            logger.info("%s - handoff request", self.address_string())
+            return
         logger.info("%s - " + format, self.address_string(), *args)
 
     def _is_trusted_proxy_ip(self, raw_ip: str) -> bool:
@@ -1085,7 +1105,8 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if path in {"/", "/index.html"}:
-            self._send_html(200, CONSOLE_HTML)
+            panel = HANDOFF_PANEL if self.server.browser_handoff else ""
+            self._send_html(200, CONSOLE_HTML.replace("<!-- handoff -->", panel))
             return
 
         if path == "/api/worker/status":
@@ -1217,6 +1238,10 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
 
         if path in {"/mesh/pair", "/mesh/poll"}:
             self._mesh_worker_exchange(path)
+            return
+
+        if path == "/api/mesh/handoff":
+            self._browser_handoff()
             return
 
         if path == "/api/auth/login":
@@ -1416,6 +1441,48 @@ class _DeployRequestHandler(http.server.BaseHTTPRequestHandler):
             status = 507 if exc.errno == errno.ENOSPC else 500
             with contextlib.suppress(OSError):
                 self._send_json(status, {"ok": False, "error": f"Filesystem or I/O error: {exc}"})
+
+    def _browser_handoff(self) -> None:
+        binding = self.server.browser_handoff
+        if binding is None or not self.server.auth.enabled or self.path != "/api/mesh/handoff":
+            self._send_json(404, failure("unavailable"))
+            return
+        if not self._check_auth(require_csrf_header=True, require_same_origin=True):
+            return
+        # Bearer auth normally bypasses the console's cookie CSRF checks.
+        if (
+            self.headers.get_all("X-Simbox-Request") != ["1"]
+            or len(self.headers.get_all("Origin", [])) != 1
+            or len(self.headers.get_all("Host", [])) != 1
+            or not self.headers.get("Origin", "").startswith(
+                "https://" if self._is_https_request() else "http://"
+            )
+            or not self._is_same_origin_request()
+            or self.headers.get_content_type() != "application/json"
+        ):
+            self._send_json(403, failure("permission_denied"))
+            return
+        private, op_id = binding
+        try:
+            data = self._read_json_body(limit=1024)
+        except SimboxError:
+            self._send_json(400, failure("invalid_request"))
+            return
+        action = data.get("action")
+        fields = {"action", "op_id", "credential"}
+        if action == "events":
+            fields.add("after")
+        if (
+            data.keys() != fields
+            or not isinstance(action, str)
+            or action not in HANDOFF_ROLES
+            or data["op_id"] != op_id
+            or not isinstance(data["credential"], str)
+        ):
+            self._send_json(400, failure("invalid_request"))
+            return
+        reply = exchange(private.endpoint, action, op_id, data["credential"], data.get("after", 0))
+        self._send_json(200 if reply["ok"] else 403, reply)
 
     def _send_fabric_error_response(self, exc: FabricError) -> None:
         if self.server._shutdown_signaled or self.server.manager.stop_event.is_set():

@@ -255,6 +255,8 @@ class NodeVerifyRun:
     screenshot_sha256: str | None = None
     cleanup_action: str = "none"
     data: dict[str, Any] = field(default_factory=dict)
+    # Local provenance only. Driver error data can also describe an artifact transfer.
+    materialization_failed: bool = field(default=False, repr=False, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -576,7 +578,11 @@ def _run_verify_on_node(
         return round(max(0.0, (time.monotonic() - started) * 1000.0), 2)
 
     def _finish_fail(
-        status: str, detail: str, *, data: Mapping[str, Any] | None = None
+        status: str,
+        detail: str,
+        *,
+        data: Mapping[str, Any] | None = None,
+        materialization_failed: bool = False,
     ) -> NodeVerifyRun:
         return NodeVerifyRun(
             run_id=run_id,
@@ -595,6 +601,7 @@ def _run_verify_on_node(
             warnings=tuple(warnings),
             cleanup_action=cleanup_action,
             data=sanitize_json_data(dict(data or {})),
+            materialization_failed=materialization_failed,
         )
 
     outcome_run: NodeVerifyRun | None = None
@@ -751,6 +758,7 @@ def _run_verify_on_node(
                         outcome_run = _finish_fail(
                             "infra_error",
                             msg,
+                            materialization_failed=True,
                             data={
                                 "error_domain": "artifact_transfer",
                                 "error_type": type(exc).__name__,

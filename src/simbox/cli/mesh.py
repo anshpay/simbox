@@ -10,6 +10,7 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 from simbox.cli.common import print_json, print_output, resolve_attr
+from simbox.core.handoff import HANDOFF_ROLES
 from simbox.errors import FabricError, SimboxError
 from simbox.paths import SimboxPaths
 
@@ -217,6 +218,30 @@ def register_mesh_parsers(
     )
     mesh_sub = mesh_p.add_subparsers(dest="mesh_cmd", required=True)
 
+    handoff = mesh_sub.add_parser(
+        "handoff",
+        allow_abbrev=False,
+        help="Use a local operator-approved handoff. Output is always JSON.",
+    )
+    actions = handoff.add_subparsers(dest="handoff_action", required=True)
+    actions.add_parser(
+        "discover",
+        parents=[json_parent],
+        allow_abbrev=False,
+        help="Show the offline action schema.",
+    )
+    for action, role in HANDOFF_ROLES.items():
+        leaf = actions.add_parser(
+            action.replace("_", "-"),
+            parents=[json_parent],
+            allow_abbrev=False,
+            help=f"Read the {role} credential from noninteractive stdin.",
+        )
+        leaf.add_argument("--socket", required=True, help="Private Unix socket path.")
+        leaf.add_argument("--op-id", required=True, help="Approved operation ID.")
+        if action == "events":
+            leaf.add_argument("--after", default="0", help="Last applied event cursor.")
+
     code_p = mesh_sub.add_parser(
         "code",
         parents=[json_parent],
@@ -363,7 +388,65 @@ def _handle_join(paths: SimboxPaths, args: argparse.Namespace) -> int:
     return 0 if safe.get("ok") is True else 1
 
 
+def _handoff_credential() -> str:
+    import select
+    import time
+
+    deadline = time.monotonic() + 5
+    fd = sys.stdin.fileno()
+    data = bytearray()
+    while len(data) < 66:
+        if not select.select([fd], [], [], max(0, deadline - time.monotonic()))[0]:
+            raise TimeoutError
+        chunk = os.read(fd, 66 - len(data))
+        data.extend(chunk)
+        if not chunk or b"\n" in chunk:
+            break
+    return data.removesuffix(b"\n").decode("ascii")
+
+
 def _handle_mesh_subcommand(args: argparse.Namespace) -> int:
+    if args.mesh_cmd == "handoff":
+        if args.handoff_action == "discover":
+            _emit_json(
+                {
+                    "ok": True,
+                    "version": 1,
+                    "roles": {k.replace("_", "-"): v for k, v in HANDOFF_ROLES.items()},
+                    "required": ["--socket", "--op-id"],
+                    "credential": "stdin",
+                    "transport": "linux-private-unix-socket",
+                    "fixture": "synthetic-counter-v1",
+                    "requires_operator_approval": True,
+                    "device_restore": False,
+                    "optional": {"events": {"--after": 0}},
+                }
+            )
+            return 0
+        from pathlib import Path
+
+        from simbox.deploy.private_handoff import exchange, failure
+
+        cursor = getattr(args, "after", "0")
+        if not re.fullmatch("[0-9]{1,19}", cursor):
+            response = failure("invalid_cursor")
+        elif sys.stdin is None or sys.stdin.isatty():
+            response = failure("permission_denied")
+        else:
+            try:
+                secret = _handoff_credential()
+                response = exchange(
+                    Path(args.socket),
+                    args.handoff_action.replace("-", "_"),
+                    args.op_id,
+                    secret,
+                    int(cursor),
+                )
+            except (OSError, ValueError):
+                response = failure("invalid_request")
+        _emit_json(response)
+        return 0 if response["ok"] else 1
+
     if args.mesh_cmd == "code":
         node_id = _optional_non_empty(args.node_id, "--node-id")
         labels = tuple(_require_non_empty(lbl, "--label") for lbl in (args.label or ()))

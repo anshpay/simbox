@@ -1,5 +1,8 @@
 """Isolated unit tests for SimboxDriver protocol, DriverRegistry, and Linux built-in drivers."""
 
+# Synthetic executable source is intentionally kept readable as a shell-facing fixture.
+# ruff: noqa: E501
+
 from __future__ import annotations
 
 import contextlib
@@ -11,6 +14,7 @@ import signal
 import socket
 import subprocess
 import sys
+import textwrap
 import threading
 from collections.abc import Iterator
 from pathlib import Path
@@ -393,6 +397,80 @@ class TestDriverRegistry:
 
 
 class TestLinuxX86SimDriver:
+    def test_real_subprocess_lifecycle_with_synthetic_x86sim(self, tmp_path: Path) -> None:
+        """Exercise the driver through a disposable executable, without mocking client calls."""
+        state = tmp_path / "fixture-state.json"
+        fixture = tmp_path / "x86sim-fixture"
+        fixture.write_text(
+            textwrap.dedent(
+                f"""\
+                #!/usr/bin/env python3
+                import json, pathlib, sys
+                p = pathlib.Path({str(state)!r})
+                device_path = p.parent / "device"
+                d = json.loads(p.read_text()) if p.exists() else {{"devices": {{}}}}
+                a = sys.argv[1:]
+                name = next((x for x in a if x == "fixture-phone"), "fixture-phone")
+                if a[:3] == ["device", "list", "--json"]:
+                    phones = [{{"id": x["uuid"], "name": n, "uuid": x["uuid"], "model": "iPhone 18 Pro",  # noqa: E501
+                        "os": "iOS 27.2", "state": x["state"], "home": x["state"] == "running",
+                        "path": str(p.parent / "device"), "installed": True}}
+                        for n, x in d["devices"].items()]
+                    print(json.dumps({{"schema": 1, "phones": phones}}))
+                elif a[:2] == ["device", "create"]:
+                    dev = d["devices"].setdefault(name, {{"state": "stopped", "uuid": "11111111-aaaa-4bbb-8ccc-111111111111"}})  # noqa: E501
+                    device_path.mkdir(exist_ok=True); (device_path / "sim.env").write_text("SIMULATOR_UDID=" + dev["uuid"] + "\\n")  # noqa: E501
+                    dev["state"] = "stopped"; p.write_text(json.dumps(d)); print(device_path)
+                elif a and a[0] == "start":
+                    dev = d["devices"][name]
+                    dev["state"] = "running"; p.write_text(json.dumps(d)); print("started")
+                elif len(a) >= 3 and a[:3] == ["--phone", name, "wait"]:
+                    print("home")
+                elif a and a[0] == "stop":
+                    dev = d["devices"][name]
+                    dev["state"] = "stopped"; p.write_text(json.dumps(d)); print("stopped")
+                elif len(a) >= 3 and a[:3] == ["--phone", name, "install"]:
+                    dev = d["devices"][name]
+                    dev["installed_app"] = a[3]; p.write_text(json.dumps(d)); print("installed")
+                elif len(a) >= 3 and a[:3] == ["--phone", name, "launch"]:
+                    dev = d["devices"][name]
+                    dev["launched"] = a[3]; p.write_text(json.dumps(d)); print("launched")
+                else:
+                    print("ok")
+                """,
+            ),
+            encoding="utf-8",
+        )
+        fixture.chmod(0o755)
+        app = tmp_path / "Probe.app"
+        app.mkdir()
+        paths = _make_paths(tmp_path)
+        driver = LinuxX86SimDriver(paths=paths, binary_path=fixture)
+        spec = DeviceSpec(
+            name="fixture-phone",
+            platform="ios",
+            preset="iphone18",
+            backend=BackendKind.LINUX_X86SIM,
+        )
+        ensured = driver.ensure_device(spec)
+        assert ensured.ok and ensured.data["created"] is True
+        booted = driver.boot_device("fixture-phone", preset="iphone18")
+        assert booted.ok and booted.data["lifecycle_transition"] == "started"
+        installed = driver.install_app("fixture-phone", app)
+        launched = driver.launch_app("fixture-phone", "com.example.probe")
+        assert installed.ok and launched.ok
+        recorded = json.loads(state.read_text())["devices"]["fixture-phone"].get("installed_app")
+        assert recorded == str(app)
+        stopped = driver.stop_device("fixture-phone")
+        assert stopped.ok
+        restarted = driver.boot_device("fixture-phone", preset="iphone18")
+        assert restarted.ok and restarted.data["prior_state"] == "stopped"
+        driver.stop_device("fixture-phone")
+        assert (
+            json.loads(state.read_text())["devices"]["fixture-phone"]["launched"]
+            == "com.example.probe"
+        )
+
     def test_probe_unsupported_os_skips_linux_commands(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -4802,9 +4880,81 @@ class TestLinuxX86SimDriver:
 class TestLinuxKvmVmDriver:
     @pytest.fixture(autouse=True)
     def qemu_version(self, monkeypatch: pytest.MonkeyPatch) -> MagicMock:
-        probe = MagicMock(return_value=(0, "QEMU emulator version 11.1.90", "", False, False))
+        probe = MagicMock(
+            return_value=(
+                0,
+                "Accelerators supported in QEMU binary:\ntcg\nkvm (secure)\n",
+                "",
+                False,
+                False,
+            )
+        )
         monkeypatch.setattr("simbox.fabric.drivers.linux_kvm_vm.run_process_group_bounded", probe)
         return probe
+
+    @pytest.mark.parametrize(
+        ("host", "native", "foreign"),
+        [
+            ("x86_64", "macos26-x64", "macos27-arm64"),
+            ("aarch64", "macos27-arm64", "macos26-x64"),
+        ],
+    )
+    def test_guest_accelerator_routing(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        qemu_version: MagicMock,
+        host: str,
+        native: str,
+        foreign: str,
+    ) -> None:
+        monkeypatch.setattr(sys, "platform", "linux")
+        monkeypatch.setattr("platform.machine", lambda: host)
+        monkeypatch.setattr("simbox.fabric.drivers.linux_kvm_vm.has_usable_kvm", lambda _: True)
+        monkeypatch.setattr(
+            "simbox.fabric.drivers.linux_kvm_vm.get_engine_status", lambda _: _make_engine_status()
+        )
+        driver = LinuxKvmVmDriver(paths=_make_paths(tmp_path))
+        manifest = driver.probe_capabilities()
+        router = PolicyRouter()
+
+        def accepts(
+            node: NodeCapabilityManifest, label: str, runtime: str | None, preset: str | None = None
+        ) -> bool:
+            req = RouteRequirements(
+                step=StepKind.BOOT,
+                platform="macos",
+                runtime=runtime,
+                source_preset=preset,
+                required_labels=(label,),
+            )
+            return router.evaluate_node(node, req)[0]
+
+        assert NodeCapabilityManifest.from_dict(manifest.to_dict()) == manifest
+        assert accepts(manifest, "kvm", native)
+        assert not accepts(manifest, "kvm", foreign)
+        assert accepts(manifest, "tcg", foreign)
+        assert not accepts(manifest, "kvm", None)
+        assert not accepts(manifest, "kvm", "26B131")
+        assert accepts(manifest, "kvm", "26B131", "macos27-x64-hybrid") == (host == "x86_64")
+        assert accepts(manifest, "kvm", "26B131", "macos27-arm64") == (host == "aarch64")
+        legacy = manifest.to_dict()
+        del legacy["qemu_accelerators"]
+        assert not accepts(NodeCapabilityManifest.from_dict(legacy), "kvm", native)
+
+        qemu_version.return_value = (
+            0,
+            "Accelerators supported in QEMU binary:\ntcg\n",
+            "",
+            False,
+            False,
+        )
+        tcg = driver.probe_capabilities(labels=("kvm",))
+        assert "kvm" not in tcg.labels
+        assert not accepts(tcg, "kvm", native)
+        assert accepts(tcg, "tcg", native)
+        qemu_version.return_value = (0, "kvm", "", False, False)
+        assert not driver.probe_capabilities().supported_steps
 
     def test_unloadable_qemu_is_not_routable(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qemu_version: MagicMock
@@ -4826,7 +4976,7 @@ class TestLinuxKvmVmDriver:
         assert not blocked.supported_steps and not blocked.supported_runtimes
         assert blocked.status is NodeStatus.DEGRADED
         assert all(
-            call.args[0][-1] == "--version" and call.kwargs["env"]["LC_ALL"] == "C"
+            call.args[0][-2:] == ["-accel", "help"] and call.kwargs["env"]["LC_ALL"] == "C"
             for call in qemu_version.call_args_list
         )
 
@@ -4853,13 +5003,11 @@ class TestLinuxKvmVmDriver:
     def test_probe_kvm_ready(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         fake_meminfo = tmp_path / "meminfo"
         fake_meminfo.write_text("MemTotal:       33554432 kB\n", encoding="utf-8")
-        fake_kvm = tmp_path / "dev-kvm"
-        fake_kvm.write_text("", encoding="utf-8")
 
         monkeypatch.setattr(sys, "platform", "linux")
         monkeypatch.setattr("platform.machine", lambda: "x86_64")
         monkeypatch.setattr("simbox.fabric.protocol._PROC_MEMINFO", fake_meminfo)
-        monkeypatch.setattr("simbox.fabric.drivers.linux_kvm_vm._DEV_KVM", fake_kvm)
+        monkeypatch.setattr("simbox.fabric.drivers.linux_kvm_vm.has_usable_kvm", lambda _: True)
         monkeypatch.setattr(
             "simbox.fabric.drivers.linux_kvm_vm.probe_host_vulkan_gpu",
             lambda: HostVulkanGpuProbe(
@@ -4910,14 +5058,18 @@ class TestLinuxKvmVmDriver:
         assert "datacenter" in manifest.labels
         assert manifest.warnings == ()
 
+    @pytest.mark.parametrize("device", ["missing", "regular", "null"])
     def test_probe_tcg_degraded_without_kvm(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, device: str
     ) -> None:
         monkeypatch.setattr(sys, "platform", "linux")
         monkeypatch.setattr("platform.machine", lambda: "x86_64")
         monkeypatch.setattr("simbox.fabric.protocol._PROC_MEMINFO", tmp_path / "missing")
         monkeypatch.setattr(os, "sysconf", lambda _name: -1)
-        monkeypatch.setattr("simbox.fabric.drivers.linux_kvm_vm._DEV_KVM", tmp_path / "missing-kvm")
+        target = Path(os.devnull) if device == "null" else tmp_path / "kvm"
+        if device == "regular":
+            target.touch()
+        monkeypatch.setattr("simbox.fabric.drivers.linux_kvm_vm._DEV_KVM", target)
         monkeypatch.setattr(
             "simbox.fabric.drivers.linux_kvm_vm.get_engine_status",
             lambda _paths: _make_engine_status(installed=True, with_qemu=True),
@@ -4941,6 +5093,7 @@ class TestLinuxKvmVmDriver:
         assert manifest.kvm_available is False
         assert manifest.gpu_available is False
         assert manifest.gpu_name == "llvmpipe (LLVM 19.1.7, 256 bits)"
+        assert StepKind.BOOT in manifest.supported_steps
         assert "tcg" in manifest.labels
         assert "kvm" not in manifest.labels
         assert "cpu-only" in manifest.labels
@@ -4948,16 +5101,24 @@ class TestLinuxKvmVmDriver:
         assert any("TCG" in w for w in manifest.warnings)
         assert any("software Vulkan" in w for w in manifest.warnings)
 
+        router = PolicyRouter()
+        decision = router.select_node(
+            [manifest], RouteRequirements(step=StepKind.BOOT, runtime="macos26-x64")
+        )
+        assert decision.selected_node == manifest
+        with pytest.raises(FabricError):
+            router.select_node(
+                [manifest], RouteRequirements(step=StepKind.BOOT, required_labels=("kvm",))
+            )
+
     def test_probe_missing_engine_offline(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        fake_kvm = tmp_path / "dev-kvm"
-        fake_kvm.write_text("", encoding="utf-8")
         monkeypatch.setattr(sys, "platform", "linux")
         monkeypatch.setattr("platform.machine", lambda: "x86_64")
         monkeypatch.setattr("simbox.fabric.protocol._PROC_MEMINFO", tmp_path / "missing")
         monkeypatch.setattr(os, "sysconf", lambda _name: -1)
-        monkeypatch.setattr("simbox.fabric.drivers.linux_kvm_vm._DEV_KVM", fake_kvm)
+        monkeypatch.setattr("simbox.fabric.drivers.linux_kvm_vm.has_usable_kvm", lambda _: True)
         monkeypatch.setattr(
             "simbox.fabric.drivers.linux_kvm_vm.get_engine_status",
             lambda _paths: _make_engine_status(installed=False, with_qemu=False),

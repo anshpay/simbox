@@ -70,6 +70,7 @@ where = ["src"]
 [tool.setuptools.package-data]
 "simbox" = ["py.typed"]
 "simbox.guest" = ["*.sh"]
+"simbox.examples.expenses" = ["clients/*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

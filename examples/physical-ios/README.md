@@ -32,12 +32,25 @@ authorized USB probe and pin before considering installation.
 For Android, use Linux, JDK 17, Android SDK platform 35 and build tools 35.0.0.
 Set `ANDROID_HOME` to that SDK and run `bash examples/physical-ios/android/build.sh`.
 It prints the APK path after verifying a disposable debug signature. It requires
-Git, OpenSSL, zip and GNU timeout. **Use a fresh, empty test AVD for each new APK.**
-Each build uses a new disposable key for the same package. Android rejects an
-update signed with another key (`INSTALL_FAILED_UPDATE_INCOMPATIBLE`). If you
-see this error, select a fresh AVD. Simbox never uninstalls the earlier probe
-or deletes its data. The `--fixture` option is only for testing compilation
-without a committed input revision.
+Git, OpenSSL, zip and GNU timeout.
+
+The default package is `org.example.simboxprobe`. Use a fresh test AVD for
+each default build because Android rejects updates signed with a different
+key (`INSTALL_FAILED_UPDATE_INCOMPATIBLE`).
+
+To reuse a dedicated AVD, build a separate package for each run.
+
+```bash
+APP=$(bash examples/physical-ios/android/build.sh --isolated)
+BACKEND=android
+REV=$(git rev-parse HEAD)
+```
+
+Copy the printed `Package:` value into `BUNDLE` for the acceptance command
+below. Use the same APK when computing its digest. Each isolated build adds
+a new installation and leaves previous probes and their data in place.
+The launcher class remains `org.example.simboxprobe.Probe`. Use `--fixture`
+only for compilation tests. It embeds a zero revision even with `--isolated`.
 
 ## Run one authorized target
 
@@ -56,7 +69,7 @@ simbox acceptance --revision "$REV" --backend "$BACKEND" --device "$DEVICE" \
 | --- | --- |
 | linux-x86sim | Dedicated compatible iPhone simulator, simulator app with bundle ID org.example.SimboxProbe |
 | mac-native | Dedicated Mac simulator, same simulator build when compatible |
-| android | Dedicated AVD, APK package org.example.simboxprobe |
+| android | Dedicated AVD, package printed by the APK build |
 | linux-kvm-vm | Running registered VM and `--guest-simulator` with its booted simulator UUID |
 | mac-tart-vm | Running Tart VM on bare-metal Apple Silicon, `--tart-user` and `--guest-simulator` |
 | physical-ios | Omit `--device`. Use a fresh development IPA. Add `--manual` only for the Documents challenge. |
@@ -82,3 +95,19 @@ Omit all receipts to see the empty matrix. The offline command returns nonzero
 until all six have live app evidence. Missing, mocked and failed rows cannot
 pass. The separate signing column records policy limits. Even a complete app
 matrix leaves lifecycle, cloud CI and release approval as separate gates.
+
+Failed probe receipts keep `failure_class` and add `failure_stage`. For example,
+`"failure_stage": "boot"` means boot failed before installation. Use the stage
+to locate the failed operation. It does not identify the underlying cause.
+
+- `artifact` covers staging and digest checks. `revision` checks the packaged probe.
+- `preflight` covers backend eligibility and guest readiness.
+- `ensure`, `boot`, `install`, `launch` and `screenshot` identify device operations
+  when the backend reports them. `verification` covers incomplete simulator
+  evidence without a known failing operation.
+- `frame` checks the captured image against the requested revision.
+- `phone` covers the physical iOS action and its evidence checks.
+
+The matrix accepts older failed receipts without a stage. It rejects unknown
+stages and stages on other statuses. Invalid command options and malformed
+revision arguments still fail before a probe receipt is issued.

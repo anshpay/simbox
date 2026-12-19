@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import plistlib
@@ -16,7 +17,7 @@ from apk_fixtures import apk_bytes
 
 from simbox.cli import main
 from simbox.errors import FabricError
-from simbox.fabric import acceptance
+from simbox.fabric import acceptance, verify
 from simbox.fabric.acceptance import PROVENANCE, ProbeTarget, acceptance_matrix, run_probe
 from simbox.fabric.artifacts import fingerprint_artifact
 from simbox.fabric.models import (
@@ -33,9 +34,9 @@ REV = "0123456789abcdef" * 2 + "87654321"
 UUID = "11111111-aaaa-4bbb-8ccc-111111111111"
 
 
-def frame() -> bytes:
+def frame(revision: str = REV) -> bytes:
     raw = bytearray(160 * 200 * 4)
-    for x, digit in enumerate(REV):
+    for x, digit in enumerate(revision):
         for y, bit in enumerate(f"{int(digit, 16):04b}"):
             pixel = (160 * (85 + 10 * y) + x * 4 + 2) * 4
             raw[pixel : pixel + 4] = bytes((255, 0, 0, 255) if bit == "0" else (0, 0, 255, 255))
@@ -159,13 +160,37 @@ def test_revision_probe(
         driver.screenshot.side_effect = screenshot
     with pytest.raises(FabricError, match="approved"):
         run_probe(paths, REV, target, confirm=False)
-    assert run_probe(paths, "1" + "0" * 39, target, confirm=True)["status"] == "failed"
-    assert (
-        run_probe(paths, REV, replace(target, digest="b" * 64), confirm=True)["status"] == "failed"
-    )
+    wrong_revision = run_probe(paths, "1" + "0" * 39, target, confirm=True)
+    wrong_digest = run_probe(paths, REV, replace(target, digest="b" * 64), confirm=True)
+    assert wrong_revision["failure_stage"] == "revision"
+    assert wrong_digest["failure_stage"] == "artifact"
     registry.get.assert_not_called()
+    install = bridge.install_app if guest else driver.install_app
+    with monkeypatch.context() as staging:
+        staging.setattr(
+            acceptance if guest else verify,
+            "materialize_artifact_for_install",
+            Mock(side_effect=OSError(errno.ENOSPC, "disk full")),
+        )
+        failed = run_probe(paths, REV, target, confirm=True)
+        install.assert_not_called()
+        assert failed["failure_stage"] == "artifact"
+
+    if guest:
+        install.side_effect = FabricError("install failed")
+    else:
+        install.return_value = replace(
+            result, ok=False, data={"error_domain": "artifact_transfer", "error_type": "OSError"}
+        )
+    assert run_probe(paths, REV, target, confirm=True)["failure_stage"] == "install"
+    install.assert_called_once()
+    install.reset_mock(side_effect=True)
+    if not guest:
+        install.return_value = result
+
     receipt = run_probe(paths, REV, target, confirm=True)
     assert receipt["status"] == "live"
+    assert "failure_stage" not in receipt
     assert receipt["frame_sha256"] == hashlib.sha256(png).hexdigest()
     assert receipt["provenance"] == PROVENANCE[backend]
     assert UUID not in str(receipt)
@@ -177,6 +202,45 @@ def test_revision_probe(
     else:
         driver.install_app.assert_called_once()
         driver.stop_device.assert_not_called()
+        if android:
+            manifest = driver.probe_capabilities.return_value
+            driver.probe_capabilities.return_value = replace(manifest, status=NodeStatus.OFFLINE)
+            assert run_probe(paths, REV, target, confirm=True)["failure_stage"] == "preflight"
+            driver.probe_capabilities.return_value = manifest
+            for method, stage in (
+                (driver.ensure_device, "ensure"),
+                (driver.boot_device, "boot"),
+                (driver.install_app, "install"),
+                (driver.launch_app, "launch"),
+            ):
+                original = method.return_value
+                method.return_value = replace(
+                    original, ok=False, detail=f"{tmp_path}/{UUID}/secret"
+                )
+                failed = run_probe(paths, REV, target, confirm=True)
+                assert failed["failure_stage"] == stage
+                assert failed["failure_class"] == "FabricError"
+                assert all(value not in str(failed) for value in (str(tmp_path), UUID, "secret"))
+                method.return_value = original
+            driver.screenshot.side_effect = FabricError("secret")
+            assert run_probe(paths, REV, target, confirm=True)["failure_stage"] == "screenshot"
+            driver.screenshot.side_effect = screenshot
+            png = frame("1" + REV[1:])
+            assert run_probe(paths, REV, target, confirm=True)["failure_stage"] == "frame"
+
+
+def test_failed_matrix_stage() -> None:
+    failed = dict(backend="android", revision=REV, status="failed", failure_class="secret")
+    assert "failure_stage" not in acceptance_matrix(REV, [failed])["android"]
+    row = acceptance_matrix(REV, [dict(failed, failure_stage="boot")])["android"]
+    assert row["failure_stage"] == "boot"
+    assert "secret" not in str(row)
+    for invalid in (
+        dict(failed, failure_stage="/secret"),
+        dict(failed, status="mocked", failure_stage="boot"),
+    ):
+        with pytest.raises(FabricError, match="Invalid failure stage"):
+            acceptance_matrix(REV, [invalid])
 
 
 def test_matrix_and_mismatch(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

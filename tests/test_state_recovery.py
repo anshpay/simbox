@@ -60,7 +60,7 @@ def test_rebuild_from_checkpoint(
             assert any("photos" in warning for warning in result["warnings"])
         return result
 
-    run("capture", "iphone18", bundle, str(parent), "--permission", "photos=grant")
+    run("save", "iphone18", bundle, str(parent), "--permission", "photos=grant")
     digest = hashlib.sha256(parent.read_bytes()).hexdigest()
     for name in ("one", "two"):
         run("fork", str(parent), "--name", name, "--parent-sha256", digest)
@@ -92,4 +92,4 @@ def test_rebuild_from_checkpoint(
 
     copy = tmp_path / "copy.simstate"
     run("capture", "iphone18", bundle, str(copy), "--permission", "photos=grant")
-    run("diff", str(child), str(copy), "--require-identical")
+    run("compare", str(child), str(copy), "--require-identical")

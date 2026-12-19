@@ -1267,6 +1267,7 @@ class NodeCapabilityManifest:
     labels: tuple[str, ...] = ()
     warnings: tuple[str, ...] = ()
     probed_at: str = ""
+    qemu_accelerators: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         validate_fabric_slug(self.node_id, "NodeCapabilityManifest.node_id")
@@ -1292,6 +1293,10 @@ class NodeCapabilityManifest:
             _require_tuple(self.supported_platforms, "NodeCapabilityManifest.supported_platforms")
         ):
             validate_fabric_slug(plat, f"NodeCapabilityManifest.supported_platforms[{idx}]")
+        for accelerator in _require_tuple(
+            self.qemu_accelerators, "NodeCapabilityManifest.qemu_accelerators"
+        ):
+            validate_fabric_slug(accelerator, "NodeCapabilityManifest.qemu_accelerators")
         for idx, rt in enumerate(
             _require_tuple(self.supported_runtimes, "NodeCapabilityManifest.supported_runtimes")
         ):
@@ -1325,6 +1330,11 @@ class NodeCapabilityManifest:
             "gpu_available": self.gpu_available,
             "gpu_name": self.gpu_name,
             "kvm_available": self.kvm_available,
+            **(
+                {"qemu_accelerators": list(self.qemu_accelerators)}
+                if self.qemu_accelerators
+                else {}
+            ),
             "xcode_version": self.xcode_version,
             "engine_version": self.engine_version,
             "supported_platforms": list(self.supported_platforms),
@@ -1383,6 +1393,11 @@ class NodeCapabilityManifest:
             ),
             gpu_name=_validate_optional_str(
                 mapping.get("gpu_name"), "NodeCapabilityManifest.gpu_name", max_len=256
+            ),
+            qemu_accelerators=_parse_validated_tuple(
+                mapping.get("qemu_accelerators", ()),
+                "NodeCapabilityManifest.qemu_accelerators",
+                validate_fabric_slug,
             ),
             kvm_available=_validate_bool(
                 mapping.get("kvm_available", False), "NodeCapabilityManifest.kvm_available"

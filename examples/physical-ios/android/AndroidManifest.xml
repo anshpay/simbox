@@ -3,7 +3,7 @@
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35" />
     <application android:label="Simbox Probe" android:allowBackup="false"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
-        <activity android:name=".Probe" android:exported="true" android:screenOrientation="portrait">
+        <activity android:name="org.example.simboxprobe.Probe" android:exported="true" android:screenOrientation="portrait">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

@@ -21,9 +21,12 @@ from pathlib import Path
 from typing import Any
 
 from simbox.core.fs import atomic_write_bytes, atomic_write_json, read_bounded_regular_bytes
+from simbox.core.handoff import HANDOFF_ROLES
 from simbox.core.validate import has_control_chars, has_surrogates, strict_json_loads
+from simbox.deploy.handoff import TERMINAL, Handoff
 from simbox.errors import FabricError
 from simbox.fabric.cas_transfer import validate_cas_artifact_id
+from simbox.fabric.handoff import HandoffGrant, reject
 from simbox.fabric.mesh_protocol import (
     DEFAULT_JOIN_CODE_TTL_SECONDS,
     MAX_BROKER_OPS,
@@ -1714,6 +1717,93 @@ class MeshBroker:
                 )
             return records
 
+    def approve_handoff(
+        self,
+        node_id: str,
+        project_id: str,
+        target_id: str,
+        source_rev: str,
+        seed: bytes,
+        *,
+        ttl: int,
+    ) -> HandoffGrant:
+        """Local operator only. Never expose approval as a caller-controlled request."""
+        with self._cond:
+            entry = self._nodes.get(node_id)
+            if self._closed or not entry or not entry.session_id:
+                reject("inactive_worker")
+            self._verify_mesh_dir(create=False)
+            return Handoff.approve(
+                self.mesh_dir,
+                node_id,
+                entry.enrollment_id,
+                entry.lease_generation,
+                project_id,
+                target_id,
+                source_rev,
+                seed,
+                ttl,
+            )
+
+    def _load_handoff(
+        self, request: object, *, inspect: bool = False, dry_run: bool = False
+    ) -> Handoff:
+        if self._closed:
+            reject("broker_restarting")
+        self._verify_mesh_dir(create=False)
+        run = Handoff.load(self.mesh_dir, request)
+        body = run.data["request"]
+        node = self._nodes.get(body["node_id"])
+        active = (
+            node is not None
+            and node.enrollment_id == body["enrollment_id"]
+            and node.lease_generation == body["lease_generation"]
+        )
+        if dry_run:
+            if not active or time.time() >= body["expires_at"]:
+                reject("grant_revoked")
+        else:
+            run.fence(active)
+        if run.data["revoked"] and not inspect:
+            reject("grant_revoked")
+        return run
+
+    def inspect_handoff(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Local operator reconciliation, including fenced operations."""
+        with self._cond:
+            return self._load_handoff(request, inspect=True).snapshot(0)
+
+    def handoff(
+        self, request: dict[str, Any], credential: str, action: str, *, after: int = 0
+    ) -> dict[str, Any]:
+        with self._cond:
+            if not isinstance(action, str):
+                reject("invalid_action")
+            run = self._load_handoff(request, dry_run=action == "dry_run")
+            role = "control" if action == "revoke" else HANDOFF_ROLES.get(action)
+            if role is None:
+                reject("invalid_action")
+            run.authorize(role, credential)
+            d = run.data
+            if action != "events" and (type(after) is not int or after != 0):
+                reject("invalid_cursor")
+            if action == "revoke":
+                run.fence(False)
+            elif action == "cancel" and d["state"] in ("approved", "queued"):
+                run.transition("fork", "cancelled")
+            elif action == "cancel" and d["state"] == "dispatched":
+                run.transition("fork", "uncertain")
+            elif action == "cleanup" and d["cleanup"] == "idle":
+                if d["state"] not in TERMINAL:
+                    reject("still_active")
+                run.transition("cleanup", "queued")
+            elif action in ("dry_run", "fork") and d["state"] == "approved":
+                run.check_seed()
+                if action == "dry_run":
+                    return run.snapshot(after)
+                run.transition("fork", "queued")
+            return run.snapshot(after)
+
     def submit_job(self, raw_request: Mapping[str, Any]) -> dict[str, Any]:
         """Submit or recover an idempotent mesh operation by logical ``op_id``."""
         request = validate_mesh_job_request(raw_request)
@@ -2547,6 +2637,14 @@ class MeshBroker:
             session_id, lease_gen = self._require_active_lease_unlocked(entry, node_id, payload)
             # Worker authenticated with its issued key & active lease -> wipe any pair recovery.
             self._pending_pair_recoveries.pop(node_id, None)
+
+            if action == "handoff":
+                run = self._load_handoff(payload.get("request"))
+                if run.data["request"]["node_id"] != node_id:
+                    reject("node_mismatch")
+                run.authorize("worker", payload.get("credential"))
+                entry.last_seen = time.monotonic()
+                return run.exchange(dict(payload))
 
             if action == "heartbeat":
                 self._update_manifest_unlocked(entry, payload.get("manifest"), node_id)

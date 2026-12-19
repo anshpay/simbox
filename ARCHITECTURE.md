@@ -145,6 +145,7 @@ flowchart TD
 - `simbox/macos27.py` — ARM64 macOS 27 `finish-eacs` first-boot monitor and orchestrator.
 
 ### Layer 6 — CLI (`simbox/cli/`)
+- The independent `simbox.examples` commands sit at the same layer as the CLI. They consume public fabric APIs and keep synthetic fixtures out of production modules.
 - `simbox/cli/__init__.py` — PEP 562 lazy exports (`main`, `build_parser`, and lazy domain symbols so `simbox --help` stays fast).
 - `app.py` — Root parser assembly, top-level dispatch, config/logging wiring, and structured error/exit-code handling.
 - `everyday.py` — The short commands most people need: `setup`, `status`, `start`, `stop`, `open`, `screenshot`, `new`, `run`.

@@ -89,6 +89,12 @@ simbox state diff changed.simstate restored.simstate --require-identical
 ```
 
 A match verifies the recorded permission declarations. It cannot confirm
-that the device granted access. Linux x86sim cannot apply TCC permissions.
-Use `--strict-permissions` on restore to reject unsupported permissions before
-writing files. The offline example above checks archive recovery only.
+that the device granted access. The offline example checks archive recovery only.
+
+On `linux-x86sim`, Simbox cannot apply TCC permissions. Use
+`--strict-permissions` to reject a checkpoint that declares them before
+restore changes any app files.
+
+On `mac-native`, restore writes app files before applying permissions. If a
+permission update fails, the restored files remain in place even with
+`--strict-permissions`. Check the restore result before continuing.

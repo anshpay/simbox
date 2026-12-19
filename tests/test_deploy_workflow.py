@@ -178,3 +178,48 @@ def test_actions_are_pinned() -> None:
         for step in [job, *job.get("steps", [])]:
             if "uses" in step:
                 assert re.fullmatch(r"[^@]+@[0-9a-f]{40}", step["uses"])
+
+
+@pytest.mark.parametrize(
+    ("failure", "attempts", "success"),
+    [("transient", 2, True), ("persistent", 3, False), ("denied", 1, False)],
+)
+def test_staging_push_retry(tmp_path: Path, failure: str, attempts: int, success: bool) -> None:
+    """Only a transient unknown blob may recover before digest verification."""
+    publish = PUBLISH["steps"][-1]["run"].replace("${{ matrix.target }}", "runtime")
+    stub = """
+    sleep() { :; }
+    docker() {
+        case "$1" in
+            push)
+                echo "$2" >> attempts
+                if [[ "$FAULT" == denied ]]; then echo 'denied' >&2; return 1; fi
+                if [[ "$FAULT" == transient && $(wc -l < attempts) -eq 2 ]]; then
+                    return 0
+                fi
+                echo 'unknown blob' >&2
+                return 1 ;;
+            image) touch verified; exit 47 ;;
+            *) exit 99 ;;
+        esac
+    }
+    """
+    result = subprocess.run(
+        ["bash", "-c", stub + publish],
+        cwd=tmp_path,
+        env={
+            "REGISTRY": "ghcr.io",
+            "IMAGE_NAME": "Owner/Simbox",
+            "GITHUB_SHA": "123",
+            "GITHUB_RUN_ID": "87",
+            "GITHUB_RUN_ATTEMPT": "2",
+            "FAULT": failure,
+        },
+        timeout=5,
+        check=False,
+    )
+    assert result.returncode == (47 if success else 1)
+    assert (tmp_path / "verified").exists() == success
+    assert (tmp_path / "attempts").read_text().splitlines() == [
+        "ghcr.io/owner/simbox:tested-runtime-123-87-2-amd64"
+    ] * attempts

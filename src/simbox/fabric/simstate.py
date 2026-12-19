@@ -1006,6 +1006,34 @@ def collect_simstate_files(files_dir: Path | str) -> dict[str, bytes]:
     return collected
 
 
+def _archive_destination(dest_path: Path | str) -> Path:
+    dest = validate_driver_path(dest_path, "dest_path")
+    if os.path.lexists(dest):
+        if dest.is_symlink():
+            raise FabricError(f"Refusing to overwrite symlink destination: {dest}")
+        if dest.is_dir():
+            raise FabricError(f"Destination path is a directory: {dest}")
+    return dest
+
+
+def create_handoff_counter_v1(dest_path: Path) -> SimstateFixture:
+    """Reproduce the original v1 wire fixture, including its release metadata."""
+    member = "files/Documents/count.txt"
+    payload = b"7"
+    fixture = SimstateFixture(
+        schema_version=1,
+        state_id="counter-v1",
+        name="Counter",
+        bundle_id="org.simbox.counter",
+        platform="ios",
+        created_at="2026-01-01T00:00:00Z",
+        simbox_version="0.1.5",
+        redacted=True,
+        member_hashes={member: hashlib.sha256(payload).hexdigest()},
+    )
+    return _write_simstate(_archive_destination(dest_path), fixture, {member: payload})
+
+
 def create_simstate(
     dest_path: Path | str,
     *,
@@ -1035,13 +1063,8 @@ def create_simstate(
     cleartext even with redact=True. Sensitive environment entries are always
     redacted. Neither section is part of the app file tree.
     """
-    dest = validate_driver_path(dest_path, "dest_path")
+    dest = _archive_destination(dest_path)
     clean_bundle = validate_driver_bundle_id(bundle_id)
-    if os.path.lexists(dest):
-        if dest.is_symlink():
-            raise FabricError(f"Refusing to overwrite symlink destination: {dest}")
-        if dest.is_dir():
-            raise FabricError(f"Destination path is a directory: {dest}")
     if not isinstance(redact, bool):
         raise FabricError("redact must be a bool")
     if not isinstance(defaults_encoded, bool):
@@ -1169,6 +1192,35 @@ def create_simstate(
         notes=effective_notes,
     )
 
+    if fixture.defaults:
+        _validate_generated_prefs_plist_path(
+            clean_bundle,
+            embedded.keys(),
+            label="Simstate files",
+        )
+        generated_plist_bytes = len(
+            serialize_plist_defaults(fixture.defaults, max_depth=_MAX_JSON_DEPTH)
+        )
+        restore_bytes = (
+            sum(
+                len(payload)
+                for key, payload in embedded.items()
+                if _fold_member_path(key) != prefs_member_cf
+            )
+            + generated_plist_bytes
+        )
+        if restore_bytes > MAX_SIMSTATE_DATA_BYTES:
+            raise FabricError(
+                f"Simstate restored payload ({restore_bytes} bytes including generated preferences "
+                f"plist) exceeds MAX_SIMSTATE_DATA_BYTES ({MAX_SIMSTATE_DATA_BYTES})"
+            )
+
+    return _write_simstate(dest, fixture, embedded)
+
+
+def _write_simstate(
+    dest: Path, fixture: SimstateFixture, embedded: Mapping[str, bytes]
+) -> SimstateFixture:
     overrides = _fixture_members(fixture.synthetic_keychain, fixture.environment)
     manifest = fixture._manifest()
     if overrides:
@@ -1198,29 +1250,6 @@ def create_simstate(
             f"Simstate uncompressed payload ({total_uncompressed} bytes) exceeds "
             f"MAX_SIMSTATE_UNCOMPRESSED_BYTES ({MAX_SIMSTATE_UNCOMPRESSED_BYTES})"
         )
-    if fixture.defaults:
-        _validate_generated_prefs_plist_path(
-            clean_bundle,
-            embedded.keys(),
-            label="Simstate files",
-        )
-        generated_plist_bytes = len(
-            serialize_plist_defaults(fixture.defaults, max_depth=_MAX_JSON_DEPTH)
-        )
-        restore_bytes = (
-            sum(
-                len(payload)
-                for key, payload in embedded.items()
-                if _fold_member_path(key) != prefs_member_cf
-            )
-            + generated_plist_bytes
-        )
-        if restore_bytes > MAX_SIMSTATE_DATA_BYTES:
-            raise FabricError(
-                f"Simstate restored payload ({restore_bytes} bytes including generated preferences "
-                f"plist) exceeds MAX_SIMSTATE_DATA_BYTES ({MAX_SIMSTATE_DATA_BYTES})"
-            )
-
     try:
         dest.parent.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
@@ -2216,6 +2245,7 @@ __all__ = [
     "SyntheticKeychainItem",
     "capture_device_state",
     "collect_simstate_files",
+    "create_handoff_counter_v1",
     "create_simstate",
     "diff_simstates",
     "extract_simstate",

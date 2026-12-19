@@ -5,7 +5,7 @@ from __future__ import annotations
 import struct
 import sys
 import zlib
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -16,19 +16,36 @@ from simbox.native import NativeBootResult, NativeSimulatorClient
 from simbox.paths import SimboxPaths
 
 home = Path(sys.argv[1])
+home.mkdir(parents=True, exist_ok=True)
 caps = replace(probe_host_capabilities(SimboxPaths.resolve(home)), mode="native")
 events = home / "events"
+events.touch()
 running: set[str] = set()
-devices = [
-    SimpleNamespace(
-        name=name,
-        to_dict=lambda name=name: {
-            "name": name,
-            "state": "Running" if name in running else "Stopped",
-        },
+
+
+@dataclass(frozen=True)
+class FixtureDevice:
+    id: str
+    name: str
+    path: str
+
+    @property
+    def state(self) -> str:
+        return "Running" if self.name in running else "Stopped"
+
+    def to_dict(self) -> dict[str, str]:
+        return {"name": self.name, "state": self.state}
+
+
+devices: list[FixtureDevice] = []
+for index, name in enumerate(("first", "second"), start=1):
+    device_id = f"device-fixture-{name}"
+    device_path = home / "devices" / device_id
+    device_path.mkdir(parents=True, exist_ok=True)
+    (device_path / "sim.env").write_text(
+        f"SIMULATOR_UDID=00000000-0000-4000-8000-{index:012d}\n", encoding="utf-8"
     )
-    for name in ("first", "second")
-]
+    devices.append(FixtureDevice(device_id, name, str(device_path)))
 
 
 def log(event: str) -> None:

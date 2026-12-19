@@ -40,6 +40,7 @@ from simbox.deploy.onboarding import (
     ensure_runtime_dirs,
     validate_public_https_url,
 )
+from simbox.deploy.private_handoff import PrivateHandoff, serve_private_handoff
 from simbox.deploy.probe import (
     detect_platform_hint,
     probe_darling_namespaces,
@@ -70,6 +71,7 @@ __all__ = [
     "MeshWorkerRejected",
     "OnboardingJob",
     "OnboardingManager",
+    "PrivateHandoff",
     "SimboxDeployServer",
     "WorkerOpJournal",
     "check_tcp_loopback_open",
@@ -88,6 +90,7 @@ __all__ = [
     "run_mesh_worker",
     "select_local_worker_driver",
     "serve_mesh_worker",
+    "serve_private_handoff",
     "validate_auth_token",
     "validate_listen_host",
     "validate_preset_slug",

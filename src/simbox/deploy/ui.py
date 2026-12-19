@@ -2,6 +2,26 @@
 
 from __future__ import annotations
 
+HANDOFF_PANEL = """
+    <section class="card" id="handoff">
+      <h2>Synthetic counter only</h2>
+      <p>Trusted console operators only. No device restore or control.</p>
+      <label>Approved operation ID <input id="handoff-op" autocomplete="off"></label>
+      <label>Events after cursor <input id="handoff-after" type="number" min="0" value="0"></label>
+      <label>Role credential for one action
+        <input id="handoff-key" type="password" autocomplete="off">
+      </label>
+      <div class="row">
+        <button data-action="events">Resume events · view</button>
+        <button data-action="dry_run">Dry run · fork</button>
+        <button data-action="fork">Queue fork · fork</button>
+        <button data-action="cancel">Cancel fork · control</button>
+        <button data-action="cleanup">Queue cleanup · control</button>
+      </div>
+      <pre id="handoff-result" role="status"></pre>
+    </section>
+"""
+
 CONSOLE_HTML = """<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -171,6 +191,7 @@ CONSOLE_HTML = """<!DOCTYPE html>
   </section>
 
   <div id="dashboard" class="hidden">
+    <!-- handoff -->
     <section class="card" id="worker-card">
       <h2>Remote worker <span id="worker-state" class="badge">Checking</span></h2>
       <p id="worker-help" role="status"></p>
@@ -356,7 +377,7 @@ CONSOLE_HTML = """<!DOCTYPE html>
     container.appendChild(box);
   }
 
-  async function apiFetch(path, opts) {
+  async function apiFetch(path, opts, isCurrent = () => true) {
     const headers = Object.assign(
       { "X-Simbox-Request": "1" },
       (opts && opts.headers) || {}
@@ -370,13 +391,75 @@ CONSOLE_HTML = """<!DOCTYPE html>
       error: "HTTP " + resp.status,
     }));
     if (resp.status === 401) {
-      showAuth();
+      if (isCurrent()) showAuth();
       throw new Error(data.error || "Authentication required");
     }
     if (!resp.ok || data.ok === false) {
-      throw new Error(data.error || ("Request failed (HTTP " + resp.status + ")"));
+      const error = new Error(data.error || ("Request failed (HTTP " + resp.status + ")"));
+      if ((resp.status === 400 || resp.status === 403) &&
+          data.ok === false && data.type === "MeshOperationError") {
+        error.brokerCode = data.code;
+      }
+      throw error;
     }
     return data;
+  }
+
+  const handoff = $("handoff");
+  let handoffId = 0;
+  if (handoff) {
+    const key = $("handoff-key"), output = $("handoff-result"), after = $("handoff-after");
+    // Only definite refusals have a message. Never render raw error details.
+    const refusals = new Map([
+      ["grant_revoked", "Access revoked or expired."],
+      ["permission_denied", "Permission denied. Check the role credential."],
+      ["unknown_run", "Unknown operation."],
+      ["invalid_cursor", "Invalid cursor. Resume events from zero."],
+      ["still_active", "Fork still active. Check events before cleanup."],
+      ["unavailable_seed", "The approved seed is unavailable."],
+      ["broker_restarting", "The broker is restarting."],
+      ["request_mismatch", "The request differs from the approved operation."],
+      ["project_mismatch", "The project differs from the approved operation."],
+      ["target_mismatch", "The target differs from the approved operation."],
+      ["digest_mismatch", "The approved digest does not match."],
+      ["invalid_request", "Invalid request. Check the approved operation ID."]
+    ]);
+    const describe = state => ["queued", "dispatched"].includes(state)
+      ? "pending (" + state + ")"
+      : state === "uncertain" ? "uncertain — inspect before retry" : state;
+    handoff.addEventListener("click", async event => {
+      const action = event.target.dataset.action;
+      if (!action) return;
+      const id = ++handoffId;
+      const payload = {action, op_id: $("handoff-op").value.trim(), credential: key.value.trim()};
+      key.value = "";
+      if (action === "events") payload.after = after.valueAsNumber;
+      const controls = handoff.querySelectorAll("button,input");
+      controls.forEach(el => el.disabled = true);
+      output.textContent = "Waiting for broker…";
+      try {
+        const {result} = await apiFetch("/api/mesh/handoff", {
+          method: "POST", redirect: "error", headers: {"Content-Type": "application/json"},
+          body: JSON.stringify(payload)
+        }, () => id === handoffId);
+        if (id !== handoffId) return;
+        output.textContent = [
+          result.request.op_id + " · " +
+            result.request.project_id + " / " + result.request.target_id,
+          "Fork: " + describe(result.state), "Cleanup: " + describe(result.cleanup),
+          "Cursor: " + result.cursor + (result.gap ? " — history gap, using current snapshot" : ""),
+          ...result.events.map(e => e.cursor + " " + e.phase + " " + e.state)
+        ].join("\\n");
+        after.value = result.cursor;
+      } catch (error) {
+        if (id !== handoffId) return;
+        const reason = refusals.get(error?.brokerCode);
+        output.textContent = reason ? "Refused. " + reason
+          : "Unconfirmed. Check access and resume events.";
+      } finally {
+        if (id === handoffId) controls.forEach(el => el.disabled = false);
+      }
+    });
   }
 
   let workerTimer, expiry, refreshId = 0, generation = 0, viewing = false;
@@ -619,6 +702,14 @@ CONSOLE_HTML = """<!DOCTYPE html>
       simFrame.removeAttribute("src");
     }
     $("auth-card").classList.remove("hidden");
+    if (handoff) {
+      handoffId++;
+      handoff.querySelectorAll("button,input").forEach(el => el.disabled = false);
+      $("handoff-op").value = "";
+      $("handoff-after").value = "0";
+      $("handoff-key").value = "";
+      $("handoff-result").textContent = "";
+    }
     $("dashboard").classList.add("hidden");
     $("btn-logout").classList.add("hidden");
     setBadge($("hdr-mode"), "Locked", "warn");

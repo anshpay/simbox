@@ -2,24 +2,21 @@
 
 from __future__ import annotations
 
-import fcntl
 import os
 import platform
 import shutil
-import stat
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 
 from simbox.core.fs import read_bounded_proc_bytes
+from simbox.core.host import has_usable_kvm
 from simbox.core.subproc import run_argv
 from simbox.deploy.models import HostCapabilityReport
 from simbox.errors import SubprocessError
 from simbox.native import DEFAULT_X86SIM_MIN_RUNTIME_FREE_GB, has_usable_fuse, has_usable_udmabuf
 from simbox.paths import SimboxPaths
 
-_KVM_GET_API_VERSION = 0xAE00
-_KVM_API_VERSION = 12
 _DEV_KVM = Path("/dev/kvm")
 _DEV_DRI = Path("/dev/dri")
 _DEV_NVIDIA0 = Path("/dev/nvidia0")
@@ -104,21 +101,6 @@ def probe_darling_namespaces() -> tuple[bool, str]:
     detail = (proc.stderr or proc.stdout).strip().splitlines()[:1]
     reason = detail[0] if detail else f"exit {proc.returncode}"
     return False, f"unprivileged user+mount namespaces blocked ({reason})"
-
-
-def _has_usable_kvm() -> bool:
-    """Check actual access under container device policies without creating a VM."""
-    try:
-        fd = os.open(_DEV_KVM, os.O_RDWR | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
-        try:
-            return (
-                stat.S_ISCHR(os.fstat(fd).st_mode)
-                and fcntl.ioctl(fd, _KVM_GET_API_VERSION) == _KVM_API_VERSION
-            )
-        finally:
-            os.close(fd)
-    except OSError:
-        return False
 
 
 def _read_proc_meminfo_mb() -> tuple[int | None, int | None]:
@@ -256,7 +238,7 @@ def probe_host_capabilities(
     is_linux = sys_name.lower() == "linux"
     supports_x86sim = is_linux and arch == "x86_64"
     userns_ok, userns_detail = probe_darling_namespaces()
-    kvm_ok = is_linux and _has_usable_kvm()
+    kvm_ok = is_linux and has_usable_kvm(_DEV_KVM)
     fuse_ok = has_usable_fuse()
     udmabuf_ok = has_usable_udmabuf()
     gpu_vendor, gpu_summary = _probe_gpu_hint(udmabuf_available=udmabuf_ok)

@@ -126,7 +126,8 @@ def remote(page: Page, home: Path, token: str) -> None:
             assert "boot second" in log
             assert log.count("frame second") >= 2
             assert "--phone second tap 25 50" in log, log
-            assert "--phone second button home" in log
+            device_path = home / "devices" / "device-fixture-second"
+            assert f"--phone {device_path} button home" in log, log
         finally:
             worker.kill()
             worker.wait(timeout=5)

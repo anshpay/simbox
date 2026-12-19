@@ -171,6 +171,7 @@ def register_state_parsers(
 
     diff_p = state_sub.add_parser(
         "diff",
+        aliases=["compare"],
         parents=[child_json],
         allow_abbrev=False,
         help="Compare two verified .simstate fixtures.",
@@ -186,6 +187,7 @@ def register_state_parsers(
 
     cap_p = state_sub.add_parser(
         "capture",
+        aliases=["save"],
         parents=[child_json],
         allow_abbrev=False,
         help="Capture live app state from a simulator/device into a .simstate fixture.",
@@ -364,7 +366,7 @@ def handle_state_command(
             print_output(f"Checkpointed {args.name} as {fixture.state_id} -> {args.dest}")
         return 0
 
-    if cmd == "diff":
+    if cmd in ("diff", "compare"):
         left = require_cli_path(args.left_state, "left_state", err_cls=FabricError)
         right = require_cli_path(args.right_state, "right_state", err_cls=FabricError)
         diff = resolve_attr("diff_simstates")(left, right)
@@ -394,7 +396,7 @@ def handle_state_command(
             print_output("; ".join(summary_parts) + ".")
         return 1 if mismatch else 0
 
-    if cmd == "capture":
+    if cmd in ("capture", "save"):
         spec, _ = load_optional_spec(getattr(args, "spec", None))
         remote_client = build_optional_remote_client(args)
         backend_enum = resolve_attr("BackendKind")

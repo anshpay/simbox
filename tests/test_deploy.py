@@ -249,7 +249,7 @@ class TestHostCapabilityProbes:
         with (
             patch("simbox.deploy.probe.platform.system", return_value="Linux"),
             patch("simbox.deploy.probe.platform.machine", return_value=machine),
-            patch("simbox.deploy.probe._has_usable_kvm", return_value=kvm),
+            patch("simbox.deploy.probe.has_usable_kvm", return_value=kvm),
             patch(
                 "simbox.deploy.probe.probe_darling_namespaces",
                 return_value=(namespaces, "available" if namespaces else "blocked"),
@@ -288,7 +288,7 @@ class TestHostCapabilityProbes:
         with (
             patch("simbox.deploy.probe.platform.system", return_value="Linux"),
             patch("simbox.deploy.probe.platform.machine", return_value="AMD64"),
-            patch("simbox.deploy.probe._has_usable_kvm", return_value=True),
+            patch("simbox.deploy.probe.has_usable_kvm", return_value=True),
             patch("simbox.deploy.probe.probe_darling_namespaces", return_value=(True, "ok")),
             patch("simbox.deploy.probe.has_usable_fuse", return_value=True),
             patch("simbox.deploy.probe.has_usable_udmabuf", return_value=True),
@@ -302,14 +302,12 @@ class TestHostCapabilityProbes:
         assert report.warnings == ()
 
     def test_kvm_requires_access_to_the_kvm_api(self) -> None:
-        from simbox.deploy import probe
+        from simbox.core.host import has_usable_kvm
 
-        with (
-            patch.object(probe, "_DEV_KVM", Path(os.devnull)),
-            patch("simbox.deploy.probe.fcntl.ioctl", side_effect=[PermissionError(), 12]),
-        ):
-            assert not probe._has_usable_kvm()
-            assert probe._has_usable_kvm()
+        with patch("simbox.core.host.fcntl.ioctl", side_effect=[PermissionError(), 11, 12]):
+            assert not has_usable_kvm(Path(os.devnull))
+            assert not has_usable_kvm(Path(os.devnull))
+            assert has_usable_kvm(Path(os.devnull))
 
     def test_probe_classifies_full_native_and_dev_only(self, tmp_path: Path) -> None:
         paths = SimboxPaths(home=tmp_path / "data")

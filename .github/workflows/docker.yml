@@ -285,7 +285,17 @@ jobs:
           declare -A digest
           for arch in amd64 arm64; do
             staging="$repo:tested-${{ matrix.target }}-$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$arch"
-            docker push "$staging"
+            # GHCR can report an unknown blob immediately after accepting layers.
+            # Retry only this run's staging tag, before reading or promoting a digest.
+            for attempt in 1 2 3; do
+              if docker push "$staging" 2>&1 | tee push.log; then
+                break
+              fi
+              if [[ "$attempt" == 3 ]] || ! grep -Fxq 'unknown blob' push.log; then
+                exit 1
+              fi
+              sleep "$((attempt * 5))"
+            done
             ref="$(docker image inspect --format '{{index .RepoDigests 0}}' "$staging")"
             [[ "$ref" == "$repo@"* && "${ref#*@}" =~ ^sha256:[0-9a-f]{64}$ ]]
             docker buildx imagetools inspect --raw "$ref" |

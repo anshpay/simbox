@@ -51,7 +51,15 @@ def _stub_engine(monkeypatch: pytest.MonkeyPatch, engine: EngineStatus) -> None:
     monkeypatch.setattr(
         kvm,
         "run_process_group_bounded",
-        MagicMock(return_value=(0, "QEMU emulator version 11.1.90", "", False, False)),
+        MagicMock(
+            return_value=(
+                0,
+                "Accelerators supported in QEMU binary:\ntcg\nkvm (secure)\n",
+                "",
+                False,
+                False,
+            )
+        ),
     )
 
 

@@ -1677,6 +1677,59 @@ class NativeSimulatorClient:
             "output": proc.stdout.strip(),
         }
 
+    def _home_target(self, name: str, timeout: float) -> tuple[Path, str, int, int] | None:
+        try:
+            devices = self.list_devices(timeout=timeout)
+        except (HostCheckError, SubprocessError):
+            # Older launchers may lack inventory. Keep one-shot input available.
+            return None
+        matches = [d for d in devices if d.name == name]
+        if len(matches) != 1:
+            return None
+        device = matches[0]
+        path = validate_x86sim_device_path(device.path, expected_id=device.id)
+        uid = resolve_x86sim_device_uuid(device)
+        if path is None or uid is None or device.state.lower() != "running":
+            return None
+        if inspect_x86sim_device_udid_from_path(path) != ("ok", uid):
+            return None
+        if sum(x86sim_device_claims_uuid(d, uid) for d in devices) != 1:
+            return None
+        try:
+            info = path.stat(follow_symlinks=False)
+        except OSError:
+            return None
+        return path, uid, info.st_dev, info.st_ino
+
+    def _press_home(self, name: str, timeout: float) -> subprocess.CompletedProcess[str]:
+        deadline = time.monotonic() + _validate_timeout(timeout)
+        target = self._home_target(name, timeout)
+        selector = str(target[0]) if target else name
+        args = ["--phone", selector, "button", "home"]
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise SubprocessError("Home timed out before dispatch")
+        try:
+            return self._run(args, timeout=remaining)
+        except SubprocessError as exc:
+            # Only this complete connect(2) failure proves no input was sent.
+            if target is None or exc.returncode != 1 or exc.stdout:
+                raise
+            refusal = (
+                f"simtouch: cannot connect to {target[0] / 'data/simhid.sock'} "
+                "(is the device running?): Connection refused (os error 111)"
+            )
+            if exc.stderr not in (refusal, refusal + "\n") or deadline - time.monotonic() <= 0.25:
+                raise
+            time.sleep(0.25)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or self._home_target(name, remaining) != target:
+                raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            return self._run(args, timeout=remaining)
+
     def button(
         self,
         name: str,
@@ -1698,7 +1751,10 @@ class NativeSimulatorClient:
         if ms is not None:
             clean_ms = _validate_int_range(ms, label="ms", minimum=1, maximum=10_000)
             args.append(str(clean_ms))
-        proc = self._run(args, timeout=timeout)
+        if clean_btn == "home" and ms is None:
+            proc = self._press_home(clean_name, timeout)
+        else:
+            proc = self._run(args, timeout=timeout)
         return {
             "device": clean_name,
             "button": clean_btn,

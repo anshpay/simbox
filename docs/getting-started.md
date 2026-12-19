@@ -23,6 +23,77 @@ For a real comparison, follow [Build once on a Mac and compare on Linux](../exam
 You can also run that example with fixture devices on a single development machine. For Android,
 check [driver capabilities](PARITY.md) before selecting APK verification or a visual sweep.
 
+## Fork a local app fixture
+
+Run this in an empty directory. Each fork extracts its own writable files.
+No simulator or VM needs to be running.
+
+```bash
+export SIMBOX_HOME="$PWD/home"
+mkdir -p seed/Documents
+echo original > seed/Documents/value
+simbox state pack parent.simstate --name seed --bundle-id com.example.demo --files-dir seed
+sha256sum parent.simstate > parent.sha256
+digest=$(cut -d' ' -f1 parent.sha256)
+for name in a b; do
+  simbox state fork parent.simstate --name "$name" --parent-sha256 "$digest" --json
+done
+echo changed > "$SIMBOX_HOME/state-forks/a/files/Documents/value"
+cmp seed/Documents/value "$SIMBOX_HOME/state-forks/b/files/Documents/value"
+sha256sum -c parent.sha256
+```
+
+A silent `cmp` and `parent.simstate: OK` confirm that B and the parent
+are unchanged. For an archive from someone else, obtain the expected SHA-256
+from a trusted source. Simbox checks the archive digest and verifies the
+fixture contents before publishing. If two writers choose the same name,
+only one succeeds. Existing workspaces are preserved.
+
+The JSON result and each workspace’s `fork.json` record the parent state ID,
+archive digest, workspace path and restore method. The metadata describes
+the initial extraction. Editing files does not update it or affect a live device.
+
+### Checkpoint a fork
+
+Pause edits while taking a checkpoint. Use the original parent and its trusted
+digest from the fork step. Choose a new path in an existing directory outside
+`state-forks`.
+
+```bash
+simbox state checkpoint a changed.simstate --parent parent.simstate --parent-sha256 "$digest"
+simbox state verify changed.simstate
+simbox state diff parent.simstate changed.simstate
+```
+
+Simbox checks the fork record and manifest against the verified parent. Only
+app files under the usual pack directories come from the workspace. Defaults,
+permissions, synthetic fixtures and the redaction setting come from the parent.
+An unredacted parent produces an unredacted checkpoint. The new archive has
+its own ID and records the immediate parent's ID and SHA-256. It is published
+read-only and never replaces an existing path. Keep the original archive for rollback.
+**Simbox v0.1.5 and v0.1.6 reject child archives** because neither recognizes
+`parent_sha256` and `parent_state_id`. The nightly reader accepts archives from both releases.
+
+Edit only supported app files under `files/`. Checkpoint rejects changes to
+metadata, files the packer would omit, and changes to an app preferences plist
+when restore would regenerate it from parent defaults.
+
+On a ready state-capable node, `state save` is an alias for `state capture`.
+Use a fresh output path for each capture. After rebuilding the target, restore
+the checkpoint and capture again to check the result.
+
+```bash
+simbox state restore changed.simstate "$device"
+simbox state save "$device" com.example.demo restored.simstate
+simbox state compare changed.simstate restored.simstate --require-identical
+```
+
+`compare` is an alias for `diff`. With `--require-identical --json`, a mismatch
+returns exit 1 and `StateMismatch`. Check the error type since invalid archives
+also return exit 1. Linux x86sim cannot observe or apply TCC permissions.
+Use `--strict-permissions` on restore to reject unsupported declarations before
+writing files on Linux. Declaring a permission on capture records intent only.
+
 ## Optional Linux simulator setup
 
 The steps below set up an iPhone on a Linux desktop. Budget time for two large downloads,

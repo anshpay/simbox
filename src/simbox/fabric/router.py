@@ -32,6 +32,7 @@ from simbox.fabric.models import (
     enforce_mandatory_policy,
     is_apple_hardware_provenance,
 )
+from simbox.profiles import VmProfile, list_profiles
 
 _AVAILABLE_NODE_STATUSES: frozenset[NodeStatus] = frozenset(
     {
@@ -658,6 +659,44 @@ def _truncate_reason(text: str) -> str:
     return text[: _MAX_REASON_LENGTH - 3] + "..."
 
 
+def profile_runtime_tokens(profile: VmProfile) -> tuple[str, ...]:
+    """Return canonical runtime tokens satisfied by ``profile``."""
+    tokens: list[str] = [profile.name]
+    version = profile.macos_version.strip()
+    build = profile.macos_build.strip()
+    if version:
+        if build and build.lower() != "latest":
+            tokens.append(f"macOS {version} ({build})")
+        else:
+            tokens.append(f"macOS {version}")
+    return tuple(tokens)
+
+
+def native_guest_arch(host_arch: str) -> str | None:
+    return {"x86_64": "x86_64", "amd64": "x86_64", "arm64": "arm64", "aarch64": "arm64"}.get(
+        host_arch.lower()
+    )
+
+
+def _supports_accelerator(node: NodeCapabilityManifest, req: RouteRequirements, label: str) -> bool:
+    # A version/build may identify both ARM64 and hybrid x64. Without a
+    # preset every possible guest must satisfy the requested accelerator.
+    arches = {
+        profile.arch.value
+        for profile in list_profiles()
+        if (req.source_preset is None or profile.name == req.source_preset)
+        and (
+            req.runtime is None
+            or runtime_matches(req.runtime, profile_runtime_tokens(profile), platform="macos")
+        )
+    }
+    if not arches or (
+        label == "kvm" and (not node.kvm_available or arches != {native_guest_arch(node.host_arch)})
+    ):
+        return False
+    return all(f"{label}-{arch}" in node.qemu_accelerators for arch in arches)
+
+
 def _is_local_node(node: NodeCapabilityManifest) -> bool:
     normalized_labels = {label.strip().lower() for label in node.labels}
     if "remote" in normalized_labels:
@@ -1029,6 +1068,23 @@ class PolicyRouter:
 
         if requirements.required_labels:
             node_labels = set(node.labels)
+            if node.backend is BackendKind.LINUX_KVM_VM:
+                for label in requirements.required_labels:
+                    if (
+                        label in {"kvm", "tcg"}
+                        and label in node_labels
+                        and not _supports_accelerator(node, requirements, label)
+                    ):
+                        return _NodeEvaluation(
+                            eligible=False,
+                            score=0,
+                            reasons=(
+                                _truncate_reason(
+                                    f"node '{node.node_id}' lacks verified {label} support "
+                                    "for the requested guest architecture"
+                                ),
+                            ),
+                        )
             missing_labels = [
                 label for label in requirements.required_labels if label not in node_labels
             ]

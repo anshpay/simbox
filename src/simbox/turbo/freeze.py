@@ -1852,13 +1852,20 @@ def _verify_pids_uuid_binding(
             f"Refusing UUID-bound freeze for {device_name!r}: cannot verify dedicated "
             "scope membership for runtime helpers."
         )
+    unresolved: list[int] = []
     for pid in unknown_pids:
         cg_rel = _read_proc_cgroup_v2_relpath(pid, proc_root=root)
         if cg_rel is None or cg_rel not in verified_scopes:
-            raise _FreezeIdentityMismatchError(
-                f"Refusing UUID-bound freeze for {device_name!r}: PID {pid} "
-                f"cannot be verified for UUID {expected_uuid!r} (status=unknown)."
-            )
+            unresolved.append(pid)
+    if unresolved:
+        error = _FreezeIdentityMismatchError(
+            f"Refusing UUID-bound freeze for {device_name!r}: PID {unresolved[0]} "
+            f"cannot be verified for UUID {expected_uuid!r} (status=unknown)."
+        )
+        if len(unresolved) == 1:
+            error.unverified_pid = unresolved[0]
+            error.candidates = tuple(pids)
+        raise error
     return frozenset(verified_scopes)
 
 
@@ -2147,6 +2154,9 @@ def _cgroup_leaf_matches_device(leaf_name: str, device_name: str) -> bool:
 
 class _FreezeIdentityMismatchError(IphoneBridgeError):
     """Raised when a UUID-pinned freeze rejects a missing, mismatched, or unbound target."""
+
+    unverified_pid: int | None = None
+    candidates: tuple[tuple[int, int], ...] = ()
 
 
 class _CgroupGoneError(IphoneBridgeError):

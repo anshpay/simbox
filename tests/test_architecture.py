@@ -45,6 +45,7 @@ _PACKAGE_LAYERS: dict[str, int] = {
     "simbox.benchmark": 6,
     "simbox.macos27": 6,
     "simbox.cli": 7,
+    "simbox.examples": 7,
     "simbox.__main__": 8,
 }
 

@@ -430,9 +430,36 @@ Compare two verified .simstate fixtures.
 - `right_state`: Candidate .simstate archive.
 - `--require-identical`: Exit 1 if fixture contents differ. Ignore names, state IDs and timestamps.
 
+#### `simbox state compare`
+
+
+
+- `left_state`: Baseline .simstate archive.
+- `right_state`: Candidate .simstate archive.
+- `--require-identical`: Exit 1 if fixture contents differ. Ignore names, state IDs and timestamps.
+
 #### `simbox state capture`
 
 Capture live app state from a simulator/device into a .simstate fixture.
+
+- `device`: Target simulator/device name.
+- `bundle_id`: Target app bundle identifier.
+- `dest`: Output .simstate archive path.
+- `--name` `NAME`: Optional fixture name slug.
+- `--platform` `PLATFORM`: Target platform (default: ios).
+- `--permission` `SERVICE=ACTION`: Additional TCC permission metadata to record (repeatable).
+- `--notes` `NOTES`: Optional fixture notes.
+- `--no-redact`: Disable automatic secret redaction on captured defaults/notes.
+- `--spec` `PATH`: Path to simbox.toml.
+- `--target-node` `TARGET_NODE`: Pin execution to a specific node_id.
+- `--backend`: Prefer a backend with app state capture and restore (repeatable). One of: `linux-x86sim`, `mac-native`.
+- `--timeout` `TIMEOUT`: Operation timeout in seconds (default: 120.0).
+- `--console` `URL`: Optional remote mesh console URL (or set $SIMBOX_CONSOLE_URL).
+- `--token-env` `VAR`: Env var holding console bearer token (default: SIMBOX_AUTH_TOKEN; '-' for stdin).
+
+#### `simbox state save`
+
+
 
 - `device`: Target simulator/device name.
 - `bundle_id`: Target app bundle identifier.
@@ -1144,15 +1171,16 @@ Inspect or configure KSM page sharing.
 
 #### `simbox turbo freeze`
 
-Freeze a running native device at 0% CPU for instant &lt;300ms wake.
+Pause a native simulator and keep its processes in memory.
 
 - `device`: Running native device name.
 
 #### `simbox turbo thaw`
 
-Wake a frozen native device in &lt;300ms.
+Resume frozen processes, optionally waiting for a responsive simulator.
 
 - `device`: Frozen native device name.
+- `--wait-ready` `SECONDS`: After resuming, wait up to this many seconds for healthy Home inventory.
 
 #### `simbox turbo frozen`
 
@@ -2045,6 +2073,46 @@ Enroll or resume this host as an outbound mesh worker for a Simbox console.
 ### simbox mesh
 
 Manage remote outbound mesh worker enrollment and nodes on a Simbox console.
+
+#### `simbox mesh handoff discover`
+
+Show the offline action schema.
+
+#### `simbox mesh handoff dry-run`
+
+Read the fork credential from noninteractive stdin.
+
+- `--socket` `SOCKET` (required): Private Unix socket path.
+- `--op-id` `OP_ID` (required): Approved operation ID.
+
+#### `simbox mesh handoff fork`
+
+Read the fork credential from noninteractive stdin.
+
+- `--socket` `SOCKET` (required): Private Unix socket path.
+- `--op-id` `OP_ID` (required): Approved operation ID.
+
+#### `simbox mesh handoff events`
+
+Read the view credential from noninteractive stdin.
+
+- `--socket` `SOCKET` (required): Private Unix socket path.
+- `--op-id` `OP_ID` (required): Approved operation ID.
+- `--after` `AFTER`: Last applied event cursor.
+
+#### `simbox mesh handoff cancel`
+
+Read the control credential from noninteractive stdin.
+
+- `--socket` `SOCKET` (required): Private Unix socket path.
+- `--op-id` `OP_ID` (required): Approved operation ID.
+
+#### `simbox mesh handoff cleanup`
+
+Read the control credential from noninteractive stdin.
+
+- `--socket` `SOCKET` (required): Private Unix socket path.
+- `--op-id` `OP_ID` (required): Approved operation ID.
 
 #### `simbox mesh code`
 

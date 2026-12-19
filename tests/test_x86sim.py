@@ -3904,3 +3904,85 @@ def test_no_frame_hint_survives_unrelated_stderr(monkeypatch: pytest.MonkeyPatch
     with pytest.raises(SubprocessError) as error:
         client.start_device("phone", wait_home=True)
     assert "simbox native devices" in (error.value.hint or "")
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "success",
+        "refused",
+        "twice",
+        "changed",
+        "wrong_path",
+        "ambiguous",
+        "removed",
+        "mixed",
+        "fuse",
+        "timeout",
+        "stdout",
+        "held",
+        "expired",
+    ],
+)
+def test_home_delivery_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    folder = tmp_path / "device-a64-phone"
+    (folder / "data").mkdir(parents=True)
+    env = folder / "sim.env"
+    env.write_text("SIMULATOR_UDID=11111111-aaaa-4bbb-8ccc-111111111111\n")
+    exe = tmp_path / "x86sim.AppImage"
+    exe.touch(mode=0o755)
+    client = NativeSimulatorClient(binary_path=exe)
+    monkeypatch.delenv("APPIMAGE_EXTRACT_AND_RUN", raising=False)
+    monkeypatch.setattr("simbox.native.models.has_usable_fuse", lambda **_kw: True)
+    now = [10.0]
+    monkeypatch.setattr("simbox.native.client.time.monotonic", lambda: now[0])
+    monkeypatch.setattr(
+        "simbox.native.client.time.sleep", lambda delay: now.__setitem__(0, now[0] + delay)
+    )
+    presses: list[list[str]] = []
+    budgets: list[object] = []
+
+    def run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if argv[-3:] == ["device", "list", "--json"]:
+            device = dict(name="phone", id=folder.name, path=str(folder), state="running")
+            phones = [device, device] if case == "ambiguous" else [device]
+            if case == "removed" and presses:
+                phones = []
+            return subprocess.CompletedProcess(
+                argv, 0, json.dumps({"schema": 1, "phones": phones}), ""
+            )
+        presses.append(argv[2:])
+        budgets.append(kwargs["timeout"])
+        if case == "success" or (case == "refused" and len(presses) == 2):
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if case == "timeout":
+            raise subprocess.TimeoutExpired(argv, 1)
+        if case == "changed":
+            env.write_text("SIMULATOR_UDID=22222222-aaaa-4bbb-8ccc-111111111111\n")
+        if case == "expired":
+            now[0] += 5
+        path = tmp_path if case == "wrong_path" else folder
+        error = (
+            f"simtouch: cannot connect to {path}/data/simhid.sock "
+            "(is the device running?): Connection refused (os error 111)\n"
+        )
+        if case == "mixed":
+            error = "write failed\n" + error
+        if case == "fuse":
+            error = "cannot mount AppImage"
+        return subprocess.CompletedProcess(argv, 1, "sent" if case == "stdout" else "", error)
+
+    monkeypatch.setattr("simbox.native.models.run_bounded", run)
+    if case in ("success", "refused"):
+        assert client.button("phone", "home", timeout=5)["device"] == "phone"
+    else:
+        with pytest.raises(SubprocessError):
+            client.button("phone", "home", timeout=5, ms=100 if case == "held" else None)
+    if case == "ambiguous":
+        assert presses == [["--phone", "phone", "button", "home"]]
+    elif case == "held":
+        assert presses == [["--phone", "phone", "button", "home", "100"]]
+    else:
+        count = 2 if case in ("refused", "twice") else 1
+        assert presses == [["--phone", str(folder), "button", "home"]] * count
+        assert budgets == [5, 4.75][:count]
