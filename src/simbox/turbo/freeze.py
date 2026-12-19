@@ -25,7 +25,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from simbox.core.validate import has_control_chars, strict_json_loads
+from simbox.core.validate import has_control_chars, has_surrogates, strict_json_loads
 from simbox.errors import HostCheckError, IphoneBridgeError, SimboxError
 from simbox.native import validate_non_neg_int, validate_path
 
@@ -407,6 +407,7 @@ def _read_bounded_sysfs_text(
     max_bytes: int = 16384,
     raise_on_io_error: bool = False,
     raise_on_enoent: bool = False,
+    exact: bool = False,
 ) -> str | None:
     open_flags = (
         os.O_RDONLY
@@ -425,6 +426,10 @@ def _read_bounded_sysfs_text(
                 break
             chunks.append(chunk)
             total += len(chunk)
+        if exact:
+            if total == max_bytes:
+                return None
+            return b"".join(chunks).decode("utf-8", errors="surrogateescape")
         return b"".join(chunks).decode("utf-8", errors="replace").strip()
     except OSError as exc:
         if raise_on_enoent and exc.errno in {errno.ENOENT, errno.ESRCH}:
@@ -543,6 +548,8 @@ def _freeze_record_fingerprint(record: FrozenDeviceRecord) -> str:
             else None
         ),
     }
+    if record.pinned_cgroup:
+        canonical["pinned_cgroup"] = True
     encoded = json.dumps(canonical, sort_keys=True, separators=(",", ":"), allow_nan=False).encode(
         "utf-8"
     )
@@ -1003,6 +1010,7 @@ class FrozenDeviceRecord:
     cgroup_ino: int | None = None
     device_uuid: str | None = None
     thaw_recovery_needed: bool = False
+    pinned_cgroup: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -1017,6 +1025,8 @@ class FrozenDeviceRecord:
             payload["cgroup_ino"] = self.cgroup_ino
         if self.device_uuid is not None:
             payload["device_uuid"] = self.device_uuid
+        if self.pinned_cgroup:
+            payload["pinned_cgroup"] = True
         if self.thaw_recovery_needed:
             payload["thaw_recovery_needed"] = True
         return payload
@@ -1105,6 +1115,15 @@ class FrozenDeviceRecord:
             if not isinstance(raw_uuid, str) or not _CANONICAL_UUID_RE.match(raw_uuid):
                 return None
             device_uuid = raw_uuid.lower()
+        pinned = "pinned_cgroup" in doc
+        if pinned and (
+            doc["pinned_cgroup"] is not True
+            or method != "cgroup_v2"
+            or device_uuid is None
+            or not parsed_pids
+            or len(dict(parsed_pids)) != len(parsed_pids)
+        ):
+            return None
         raw_recovery = doc.get("thaw_recovery_needed", False)
         if not isinstance(raw_recovery, bool):
             return None
@@ -1118,6 +1137,7 @@ class FrozenDeviceRecord:
             cgroup_ino=cg_ino,
             device_uuid=device_uuid,
             thaw_recovery_needed=raw_recovery,
+            pinned_cgroup=pinned,
         )
 
 
@@ -1312,6 +1332,7 @@ def _read_proc_uid_state_and_starttime(
     *,
     proc_root: Path | None = None,
     raise_on_io_error: bool = False,
+    strict: bool = False,
 ) -> tuple[int, str, int] | None:
     """Return (real_uid, proc_state, starttime_ticks) for a live Linux PID, or None."""
     if isinstance(pid, bool) or not isinstance(pid, int) or not (1 < pid <= _MAX_LINUX_PID):
@@ -1321,17 +1342,24 @@ def _read_proc_uid_state_and_starttime(
         root / str(pid) / "status",
         max_bytes=8192,
         raise_on_io_error=raise_on_io_error,
+        exact=strict,
     )
     stat_txt = _read_bounded_sysfs_text(
         root / str(pid) / "stat",
         max_bytes=4096,
         raise_on_io_error=raise_on_io_error,
+        exact=strict,
     )
     if status_txt is None or stat_txt is None:
         return None
     if not status_txt or not stat_txt:
         if raise_on_io_error:
             raise OSError(errno.EIO, f"Empty procfs status or stat for PID {pid}")
+        return None
+    if strict and (
+        not stat_txt.startswith(f"{pid} (")
+        or sum(line.startswith("Uid:") for line in status_txt.splitlines()) != 1
+    ):
         return None
     uid_val: int | None = None
     for line in status_txt.splitlines():
@@ -1357,6 +1385,9 @@ def _read_proc_uid_state_and_starttime(
             raise OSError(errno.EIO, f"Truncated /proc/{pid}/stat for PID {pid}")
         return None
     state_char = after[0]
+    # Field 20 counts threads. A zombie leader can still have live siblings.
+    if strict and state_char == "Z" and after[17] != "1":
+        return None
     if len(state_char) != 1 or not state_char.isascii() or not state_char.isalpha():
         if raise_on_io_error:
             raise OSError(errno.EIO, f"Malformed state field in /proc/{pid}/stat")
@@ -1477,6 +1508,36 @@ def _probe_pid_liveness_independent(
     return "live"
 
 
+def pinned_thaw_members(
+    record: FrozenDeviceRecord,
+    freeze_file: Path,
+    *,
+    proc_root: Path | None,
+    cgroup_root: Path | None,
+) -> frozenset[int]:
+    """Only an unreaped zombie can be absent from the pinned leaf's process list."""
+    try:
+        root = (cgroup_root or _SYS_CGROUP_ROOT).resolve(strict=True)
+        expected = "/" + freeze_file.parent.relative_to(root).as_posix()
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise IphoneBridgeError("Dedicated cgroup path changed") from exc
+    live: set[int] = set()
+    for pid, start in record.pids:
+        before = _read_proc_uid_state_and_starttime(pid, proc_root=proc_root, strict=True)
+        if before is None or before[0] != os.geteuid() or before[2] != start:
+            raise IphoneBridgeError("Dedicated cgroup process identity changed")
+        if _read_proc_cgroup_v2_relpath(pid, proc_root=proc_root) != expected:
+            raise IphoneBridgeError("Dedicated cgroup process path changed")
+        after = _read_proc_uid_state_and_starttime(pid, proc_root=proc_root, strict=True)
+        if after != before or before[1] not in "RSDTtIZ":
+            raise IphoneBridgeError("Dedicated cgroup process state changed")
+        if before[1] != "Z":
+            live.add(pid)
+    if not live:
+        raise IphoneBridgeError("Dedicated cgroup has no verified live members")
+    return frozenset(live)
+
+
 def _read_proc_cgroup_v2_relpath(
     pid: int,
     *,
@@ -1490,15 +1551,36 @@ def _read_proc_cgroup_v2_relpath(
         root / str(pid) / "cgroup",
         max_bytes=4096,
         raise_on_io_error=raise_on_io_error,
+        exact=True,
     )
-    if not txt:
+    if not txt or has_surrogates(txt):
         return None
-    for line in txt.splitlines():
-        if line.startswith("0::"):
-            rel = line[3:].strip()
-            if rel.startswith("/") and ".." not in rel and not _has_control_chars(rel):
-                return rel
-    return None
+
+    # Hybrid hosts list v1 hierarchies alongside the single unified hierarchy.
+    # Validate every row before trusting the unified path, preserving its bytes.
+    unified = None
+    seen: set[str] = set()
+    v1_controllers: set[str] = set()
+    for line in txt.removesuffix("\n").split("\n"):
+        fields = line.split(":", 2)
+        if len(fields) != 3 or _has_control_chars(line):
+            return None
+        hierarchy, controllers, path = fields
+        if hierarchy in seen or not path.startswith("/") or ".." in path:
+            return None
+        if path != "/" and any(part in {"", "."} for part in path[1:].split("/")):
+            return None
+        seen.add(hierarchy)
+        if hierarchy == "0" and not controllers:
+            unified = path
+            continue
+        if not re.fullmatch(r"[1-9][0-9]*", hierarchy):
+            return None
+        for name in controllers.split(","):
+            if name in v1_controllers or not re.fullmatch(r"(?:name=)?[a-zA-Z0-9_.-]+", name):
+                return None
+            v1_controllers.add(name)
+    return unified
 
 
 def _build_device_marker_re(device_name: str) -> re.Pattern[str]:
@@ -2180,6 +2262,14 @@ class _CgroupFreezeUncertainError(IphoneBridgeError):
         self.cause = cause
 
 
+class _CgroupRefusal(IphoneBridgeError):
+    """Keep a fixed, safe diagnostic separate from host-specific details."""
+
+    def __init__(self, reason: str, message: str) -> None:
+        super().__init__(message)
+        self.reason = reason
+
+
 def _open_dedicated_cgroup_handles(
     freeze_file: Path,
     device_name: str,
@@ -2187,6 +2277,8 @@ def _open_dedicated_cgroup_handles(
     cgroup_root: Path | None = None,
     open_mode: int = os.O_WRONLY,
     allowed_pids: frozenset[int] | None = None,
+    exact_members: bool = False,
+    reject_duplicates: bool = False,
     expected_identity: tuple[int, int] | None = None,
 ) -> tuple[int, int, int, int]:
     """Validate and open ``(freeze_fd, cg_dir_fd, st_dev, st_ino)`` via zero-symlink traversal."""
@@ -2217,8 +2309,9 @@ def _open_dedicated_cgroup_handles(
         raise IphoneBridgeError(f"Refusing top-level cgroup.freeze path: {freeze_file}")
     leaf_dir_name = rel_parts[-2]
     if not _cgroup_leaf_matches_device(leaf_dir_name, device_name):
-        raise IphoneBridgeError(
-            f"Refusing shared/non-device cgroup leaf {leaf_dir_name!r} for device {device_name!r}"
+        raise _CgroupRefusal(
+            "leaf does not match device name",
+            f"Refusing shared/non-device cgroup leaf {leaf_dir_name!r} for device {device_name!r}",
         )
 
     dir_flags = (
@@ -2255,9 +2348,10 @@ def _open_dedicated_cgroup_handles(
             for child_name in os.listdir(cur_fd):
                 child_st = os.lstat(child_name, dir_fd=cur_fd)
                 if stat.S_ISDIR(child_st.st_mode):
-                    raise IphoneBridgeError(
+                    raise _CgroupRefusal(
+                        "child cgroup present",
                         f"Refusing to freeze cgroup {leaf_dir_name!r}: "
-                        f"contains child sub-cgroup {child_name!r}"
+                        f"contains child sub-cgroup {child_name!r}",
                     )
 
             procs_flags = (
@@ -2293,19 +2387,24 @@ def _open_dedicated_cgroup_handles(
                     with contextlib.suppress(OSError):
                         os.close(procs_fd)
             forbidden = {1, os.getpid(), os.getppid()}
-            seen_allowed = False
+            seen_members: set[int] = set()
             for line in raw_procs.splitlines():
                 tok = line.strip()
                 if not tok:
                     continue
                 cg_pid = _parse_bounded_ascii_int(tok, min_val=1, max_val=_MAX_LINUX_PID)
                 if cg_pid is None or cg_pid in forbidden or cg_pid not in allowed_pids:
-                    raise IphoneBridgeError(
+                    raise _CgroupRefusal(
+                        "unverified cgroup member",
                         f"Refusing to freeze cgroup {leaf_dir_name!r}: "
-                        f"contains non-device PID {tok!r}"
+                        f"contains non-device PID {tok!r}",
                     )
-                seen_allowed = True
-            if not seen_allowed:
+                if reject_duplicates and cg_pid in seen_members:
+                    raise IphoneBridgeError("Ambiguous dedicated cgroup membership")
+                seen_members.add(cg_pid)
+            if exact_members and seen_members != allowed_pids:
+                raise IphoneBridgeError("Dedicated cgroup membership changed")
+            if not seen_members:
                 raise IphoneBridgeError(
                     f"Refusing to freeze cgroup {leaf_dir_name!r}: cgroup.procs is empty"
                 )
@@ -2410,40 +2509,69 @@ def _find_dedicated_cgroup_freeze_file(
     *,
     proc_root: Path | None = None,
     cgroup_root: Path | None = None,
+    required: bool = False,
 ) -> Path | None:
-    """Return a validated, writable device-dedicated cgroup v2 `cgroup.freeze` file, or None."""
-    if not pids:
+    pin = find_dedicated_cgroup(
+        pids, device_name, proc_root=proc_root, cgroup_root=cgroup_root, required=required
+    )
+    return pin[0] if pin else None
+
+
+def find_dedicated_cgroup(
+    pids: Sequence[tuple[int, int]],
+    device_name: str,
+    *,
+    proc_root: Path | None = None,
+    cgroup_root: Path | None = None,
+    required: bool = False,
+) -> tuple[Path, int, int] | None:
+    """Return the validated writable control path and its opened directory identity.
+
+    When required, raise a redacted error on refusal.
+    """
+
+    def refuse(reason: str) -> tuple[Path, int, int] | None:
+        if required:
+            raise IphoneBridgeError(f"Dedicated cgroup required: {reason}") from None
         return None
+
+    if not pids:
+        return refuse("no selected processes")
     p_root = proc_root if proc_root is not None else _PROC_ROOT
     cg_root = cgroup_root if cgroup_root is not None else _SYS_CGROUP_ROOT
     rel_paths: set[str] = set()
     for pid, _ in pids:
         rel = _read_proc_cgroup_v2_relpath(pid, proc_root=p_root)
         if rel is None:
-            return None
+            return refuse("unreadable process cgroup")
         rel_paths.add(rel)
     if len(rel_paths) != 1:
-        return None
+        return refuse("multiple process cgroups")
     rel = next(iter(rel_paths))
     try:
         resolved_root = cg_root.resolve(strict=True)
     except (OSError, RuntimeError):
-        return None
+        return refuse("unavailable cgroup root")
     candidate = resolved_root / rel.lstrip("/") / "cgroup.freeze"
     allowed = frozenset(p for p, _ in pids)
-    fd = -1
+    fd = directory = -1
     try:
-        fd = _open_dedicated_cgroup_freeze_fd(
+        fd, directory, dev, ino = _open_dedicated_cgroup_handles(
             candidate,
             device_name,
             cgroup_root=resolved_root,
             open_mode=os.O_WRONLY,
             allowed_pids=allowed,
         )
-        return candidate
+        return candidate, dev, ino
+    except _CgroupRefusal as exc:
+        return refuse(exc.reason)
     except IphoneBridgeError:
-        return None
+        return refuse("membership or writable control validation failed")
     finally:
+        if directory >= 0:
+            with contextlib.suppress(OSError):
+                os.close(directory)
         if fd >= 0:
             with contextlib.suppress(OSError):
                 os.close(fd)
@@ -2455,6 +2583,7 @@ def _verify_cgroup_frozen_membership(
     *,
     allowed_pids: frozenset[int],
     post_pids: Sequence[tuple[int, int]],
+    exact_members: bool = False,
     expected_identity: tuple[int, int] | None = None,
     proc_root: Path | None = None,
     cgroup_root: Path | None = None,
@@ -2477,6 +2606,7 @@ def _verify_cgroup_frozen_membership(
             cgroup_root=cg_root,
             open_mode=os.O_RDONLY,
             allowed_pids=allowed_pids,
+            exact_members=exact_members,
             expected_identity=expected_identity,
         )
     except SimboxError as exc:
@@ -2864,6 +2994,8 @@ def _write_cgroup_freeze_value(
     cgroup_root: Path | None = None,
     allowed_pids: frozenset[int] | None = None,
     wait_frozen_timeout: float | None = None,
+    exact_members: bool = False,
+    recheck_members: Callable[[], frozenset[int]] | None = None,
     expected_identity: tuple[int, int] | None = None,
     out_identity: list[tuple[int, int]] | None = None,
 ) -> tuple[int, int]:
@@ -2915,10 +3047,14 @@ def _write_cgroup_freeze_value(
                 cgroup_root=cgroup_root,
                 open_mode=os.O_WRONLY,
                 allowed_pids=allowed_pids,
+                exact_members=exact_members,
+                reject_duplicates=recheck_members is not None,
                 expected_identity=expected_identity,
             )
             fd_slots[0] = cg_dir_fd
             fd_slots[1] = fd
+        if recheck_members is not None and recheck_members() != allowed_pids:
+            raise IphoneBridgeError("Dedicated cgroup membership changed")
         payload = f"{value}\n".encode("ascii")
         if value == "1" and out_identity is not None:
             out_identity.clear()
