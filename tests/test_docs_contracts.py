@@ -473,9 +473,18 @@ class TestDocsContracts:
         assert parsed_global_json.command == "mcp"
         assert parsed_global_json.json is True
 
+        parsed_both_json = parse_simbox_argv(["--json", "mcp", "--json"])
+        assert parsed_both_json.command == "mcp"
+        assert parsed_both_json.json is True
+
         parsed_json_help = parse_simbox_argv(["--json", "help"])
         assert parsed_json_help.command == "help"
         assert parsed_json_help.json is True
+
+        parsed_scoped_ipv6 = parse_simbox_argv(
+            ["chaos", "--upstream", "[::1%1]:9000", "--cmd", "true"]
+        )
+        assert parsed_scoped_ipv6.upstream == "[::1%1]:9000"
 
         parsed_neg_epoch = parse_simbox_argv(["snap", "dir", "--epoch-ms=-1"])
         assert parsed_neg_epoch.epoch_ms == -1
@@ -484,8 +493,8 @@ class TestDocsContracts:
             ["fork", "0" * 64],  # missing --label
             ["mcp", "--bogus-flag"],
             ["mcp", "--js"],  # abbreviated --json rejected (allow_abbrev=False)
-            ["mcp", "--json", "--json"],  # duplicate --json
-            ["--json", "mcp", "--json"],  # duplicate --json across root and subcommand
+            ["mcp", "--json", "--json"],  # duplicate --json in subcommand scope
+            ["--json", "--json", "mcp"],  # duplicate --json in root scope
             ["help", "--json"],  # help does not accept --json
             ["verify", "--world", "dir"],  # missing --spec
             ["snap", "dir", "--epoch", "1"],  # abbreviated long option
@@ -495,7 +504,8 @@ class TestDocsContracts:
             ["chaos", "--upstream", "invalid", "--cmd", "true"],  # invalid SocketAddr
             ["chaos", "--upstream", "127.0.0.1:0", "--cmd", "true"],  # zero port
             ["chaos", "--upstream", "192.0.2.1:8000", "--cmd", "true"],  # non-loopback
-            ["chaos", "--upstream", "[::1%eth0]:9000", "--cmd", "true"],  # IPv6 scope
+            ["chaos", "--upstream", "[::ffff:127.0.0.1]:9000", "--cmd", "true"],  # IPv4-mapped IPv6
+            ["chaos", "--upstream", "[::1%eth0]:9000", "--cmd", "true"],  # non-numeric IPv6 scope
             ["chaos", "--upstream", "127.0.0.1:9000", "--count", "0", "--cmd", "true"],
             [
                 "chaos",

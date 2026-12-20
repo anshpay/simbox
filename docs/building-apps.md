@@ -65,7 +65,15 @@ Stock Flutter uses the debug JIT engine on Linux and Mac simulators. Without `--
 
 ### Compile Dart ahead of time for x86Sim
 
-**Experimental.** Both `--simulator --release` and `--simulator --profile` require a custom Flutter engine. Even the [official release and profile
+**Experimental — requires a `main` source checkout (post-`0.2.2`).** The published `0.2.2` PyPI wheels only support Flutter debug JIT (`--simulator`); `--release`, `--profile`, and `--engine-dir` landed on `main` after `0.2.2`. Install from source first:
+
+```bash
+git clone https://github.com/anshpay/simbox.git
+cd simbox
+uv tool install --reinstall .
+```
+
+Both `--simulator --release` and `--simulator --profile` also require a custom Flutter engine. Even the [official release and profile
 archives](https://github.com/flutter/flutter/blob/stable/engine/src/flutter/ci/builders/mac_ios_engine.json)
 use a debug JIT engine for their simulator slices. If you have only a stock
 Flutter SDK, use the debug command above.
@@ -101,6 +109,8 @@ It requires compatible tools and has no live performance validation. Use a
 physical iPhone for representative performance measurements.
 
 ## Build and run a .NET MAUI app
+
+**Requires a `main` source checkout (post-`0.2.2`).** `simbox dev maui` is not included in the published `0.2.2` PyPI wheels. Install from source first (`git clone https://github.com/anshpay/simbox.git && cd simbox && uv tool install --reinstall .`).
 
 Run these commands from a trusted MAUI app folder with a single `.csproj`. You need a project with an explicit iOS target, such as `net10.0-ios`, and
 `<UseMaui>true</UseMaui>` in its project file. Install the build tools above

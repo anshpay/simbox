@@ -134,22 +134,31 @@ def _parse_socket_addr(raw: str) -> str:
     """Validate Rust loopback std::net::SocketAddr syntax with a nonzero port."""
     if raw.startswith("["):
         host_part, sep, port_str = raw[1:].partition("]:")
-        if not sep or "%" in host_part:
+        if not sep:
             raise argparse.ArgumentTypeError(f"invalid IPv6 SocketAddr: {raw!r}")
+        if "%" in host_part:
+            ip_part, _, scope_str = host_part.partition("%")
+            if not _UINT_RE.match(scope_str) or not (0 <= int(scope_str, 10) <= _U32_MAX):
+                raise argparse.ArgumentTypeError(f"invalid IPv6 scope ID: {raw!r}")
+        else:
+            ip_part = host_part
         try:
-            addr: ipaddress.IPv4Address | ipaddress.IPv6Address = ipaddress.IPv6Address(host_part)
+            ipv6 = ipaddress.IPv6Address(ip_part)
         except ValueError as exc:
             raise argparse.ArgumentTypeError(f"invalid IPv6 SocketAddr: {raw!r}") from exc
+        # Rust IpAddr::is_loopback() matches only ::1 for IPv6 (not ::ffff:127.0.0.1).
+        if ipv6 != ipaddress.IPv6Address("::1"):
+            raise argparse.ArgumentTypeError(f"upstream must be a loopback address: {raw!r}")
     else:
         host_part, sep, port_str = raw.rpartition(":")
         if not sep:
             raise argparse.ArgumentTypeError(f"invalid SocketAddr: {raw!r}")
         try:
-            addr = ipaddress.IPv4Address(host_part)
+            ipv4 = ipaddress.IPv4Address(host_part)
         except ValueError as exc:
             raise argparse.ArgumentTypeError(f"invalid IPv4 SocketAddr: {raw!r}") from exc
-    if not addr.is_loopback:
-        raise argparse.ArgumentTypeError(f"upstream must be a loopback address: {raw!r}")
+        if not ipv4.is_loopback:
+            raise argparse.ArgumentTypeError(f"upstream must be a loopback address: {raw!r}")
     if not _UINT_RE.match(port_str):
         raise argparse.ArgumentTypeError(f"invalid port in SocketAddr: {raw!r}")
     port = int(port_str, 10)
@@ -340,8 +349,6 @@ def parse_simbox_argv(
     if is_native_simbox_argv(argv):
         parser = build_native_parser() if native_parser is None else native_parser
         expanded = _expand_native_argv(argv)
-        if sum(1 for tok in expanded if tok == "--json") > 1:
-            parser.error("argument --json cannot be used multiple times")
         _reject_unquoted_hyphen_values(expanded, parser)
         parsed = parser.parse_args(expanded)
         if not hasattr(parsed, "json"):

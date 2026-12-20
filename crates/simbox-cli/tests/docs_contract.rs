@@ -426,3 +426,59 @@ fn documented_native_quickstart_executes_cleanly() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn native_cli_parser_edge_cases_match_documented_contract() -> TestResult {
+    // Passing controls: --json before and after subcommand, --json help.
+    let mut mcp = Command::new(BIN)
+        .args(["--json", "mcp", "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut input = mcp.stdin.take().ok_or("missing stdin")?;
+    writeln!(
+        input,
+        r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2025-11-25","capabilities":{{}},"clientInfo":{{"name":"docs-contract","version":"1"}}}}}}"#
+    )?;
+    writeln!(
+        input,
+        r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#
+    )?;
+    writeln!(input, r#"{{"jsonrpc":"2.0","id":2,"method":"tools/list"}}"#)?;
+    drop(input);
+    let mcp_out = mcp.wait_with_output()?;
+    assert!(mcp_out.status.success(), "--json mcp --json should exit 0");
+
+    let json_help = Command::new(BIN).args(["--json", "help"]).output()?;
+    assert!(json_help.status.success(), "--json help should exit 0");
+
+    // Failing controls: duplicate --json in one scope, help --json, unquoted negative value,
+    // and non-loopback / zero-port / IPv4-mapped / non-numeric-scoped upstream addresses.
+    let rejected: &[&[&str]] = &[
+        &["mcp", "--json", "--json"],
+        &["--json", "--json", "mcp"],
+        &["help", "--json"],
+        &["snap", "/does-not-exist", "--epoch-ms", "-1"],
+        &["chaos", "--upstream", "127.0.0.1:0", "--cmd", "true"],
+        &["chaos", "--upstream", "192.0.2.1:8000", "--cmd", "true"],
+        &[
+            "chaos",
+            "--upstream",
+            "[::ffff:127.0.0.1]:9000",
+            "--cmd",
+            "true",
+        ],
+        &["chaos", "--upstream", "[::1%eth0]:9000", "--cmd", "true"],
+    ];
+    for args in rejected {
+        let out = Command::new(BIN).args(*args).output()?;
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for `simbox {}`, got {:?}",
+            args.join(" "),
+            out.status.code()
+        );
+    }
+    Ok(())
+}

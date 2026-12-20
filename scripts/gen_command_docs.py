@@ -24,6 +24,10 @@ _HEADER = """\
 Every native `v0.2.2` verification, MCP, and Python mobile-orchestration command in `simbox`.
 New to Simbox? Start with [Getting started](getting-started.md) for the AI-agent setup prompt.
 
+This reference is generated from the current `main` checkout. Commands added after the `0.2.2`
+PyPI release (`simbox dev maui` and `simbox dev flutter` flags `--release`, `--profile`, and
+`--engine-dir`) require installing from a source checkout (`uv tool install --reinstall .`).
+
 Most commands accept `--json` for machine-readable output. For Python commands, global options
 such as `--verbose` and `--quiet` go before the subcommand: `simbox --verbose up`.
 
