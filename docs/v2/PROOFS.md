@@ -111,14 +111,16 @@ CARGO_BUILD_JOBS=2 cargo kani --version
 CARGO_BUILD_JOBS=2 cargo kani -p simbox-kernel --lib
 ```
 
-The [pre-rebase `protocols` job](https://github.com/anshpay/simbox/actions/runs/50597224150/job/156123886703)
-for `bb05f8a7e4c1867418856115341dc8fec3a4736e` ran
-`cargo kani -p simbox-kernel --lib` with Kani 0.68.0 and reported nine
-successful harnesses and zero failures. That job covered the same nine
-harness names, before the lease harness gained independent scan revisions
-and stopped restores. It supplies no CI result for the rebased sources.
+**All nine harnesses below passed locally and in CI** on the proof sources
+in `3ce614e6089f5b0f5ed4229261b588b4b6f77f85`. The
+[rebased `protocols` job](https://github.com/anshpay/simbox/actions/runs/50680099380/job/156383467344)
+ran `cargo kani -p simbox-kernel --lib` with Kani 0.68.0. Both runs reported
+`Complete - 9 successfully verified harnesses, 0 failures, 9 total.`
+The [pre-rebase job](https://github.com/anshpay/simbox/actions/runs/50597224150/job/156123886703)
+for `bb05f8a7e4c1867418856115341dc8fec3a4736e` also passed nine harnesses,
+before the lease harness gained independent scan revisions and stopped restores.
 
-**Local result on the rebased sources** — `Complete - 9 successfully verified harnesses, 0 failures, 9 total.`
+The individual check counts come from the local run.
 Kani warned about `caller_location` and a foreign function during compilation.
 Neither was reachable in these checks. The table reports unreachable checks
 separately.
