@@ -3,7 +3,7 @@
 mod common;
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::BTreeMap,
     fs::{self, File},
     io,
@@ -18,7 +18,7 @@ use std::{
 use rand::{SeedableRng, seq::SliceRandom};
 use rand_chacha::ChaCha8Rng;
 use rusqlite::Connection;
-use simbox_kernel::{MonotonicGen as Gen, SafeSegment};
+use simbox_kernel::{MonotonicGen as Gen, SafeSegment, Sha256Digest};
 use simbox_world::multi::{
     Cooperative, Cut, Driver, MultiWorld, Participant, Pause, Request, Snapshot,
 };
@@ -37,6 +37,13 @@ fn world(base: &Path) -> MultiWorld {
 
 fn cuts(base: &Path) -> PathBuf {
     base.join("home/expenses/cuts")
+}
+
+fn only_cut_entry(base: &Path) -> PathBuf {
+    let mut entries = fs::read_dir(cuts(base)).unwrap();
+    let path = entries.next().unwrap().unwrap().path();
+    assert!(entries.next().is_none());
+    path
 }
 
 fn request(expected: u64) -> Request {
@@ -185,8 +192,25 @@ fn worker() {
     let paths = roots(&base);
     let mut members = enrolled(&paths);
     let crash = Probe(|| -> io::Result<()> { process::exit(71) });
+    // Inject both interruption points into a real, verified stage on every
+    // OS. Exit while the coordinator still owns the fence and all pauses.
+    let checked = Cell::new(false);
+    let interrupt = Probe(|| {
+        if !checked.replace(true) {
+            return Ok(());
+        }
+        let stage = only_cut_entry(&base);
+        let digest = Sha256Digest::of(&fs::read(stage.join("manifest.json"))?);
+        fs::set_permissions(&stage, fs::Permissions::from_mode(0o200))?;
+        if mode == "post-rename" {
+            fs::rename(stage, cuts(&base).join(format!("{:020}-{digest}", 1)))?;
+        }
+        process::exit(73);
+    });
     if mode == "before" {
         members[1].driver = Some(&crash);
+    } else if matches!(mode.as_str(), "pre-rename" | "post-rename") {
+        members[2].driver = Some(&interrupt);
     }
     let _snapshot = committed(
         world(&base)
@@ -334,6 +358,116 @@ fn abrupt_coordinator_exit_before_and_after_commit_replays_the_same_cut() {
         }
         expected = Some(verified);
     }
+}
+
+#[test]
+fn interrupted_write_only_stage_is_reaped_before_pausing() {
+    let tmp = common::Fixture::new();
+    let base = tmp.path();
+    let paths = setup(base);
+    assert_eq!(Worker::spawn(base, "pre-rename").wait().code(), Some(73));
+    let scratch = only_cut_entry(base);
+    assert_eq!(scratch.metadata().unwrap().mode() & 0o7777, 0o200);
+    let store = world(base);
+    assert_eq!(store.generation(deadline()).unwrap(), Gen::ZERO);
+    let retry = committed(
+        store
+            .snapshot(request(0), &enrolled(&paths), deadline())
+            .unwrap(),
+    );
+    assert!(!scratch.exists());
+    assert_eq!(store.inspect(Gen::new(1), deadline()).unwrap(), retry);
+}
+
+#[test]
+fn interrupted_write_only_generation_needs_fence_and_full_verification() {
+    let tmp = common::Fixture::new();
+    let base = tmp.path();
+    let paths = setup(base);
+    assert_eq!(Worker::spawn(base, "post-rename").wait().code(), Some(73));
+    let dir = only_cut_entry(base);
+    let store = world(base);
+    let writer = File::open(base.join("home/expenses")).unwrap();
+    writer.try_lock().unwrap();
+    assert_eq!(
+        store.generation(deadline()).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert_eq!(dir.metadata().unwrap().mode() & 0o7777, 0o200);
+    drop(writer);
+    let first = store.inspect(Gen::new(1), deadline()).unwrap();
+    assert_eq!(first.manifest.request, request(0));
+    assert_eq!(dir.metadata().unwrap().mode() & 0o7777, 0o500);
+
+    // Corruption with intact header and modes must fail even on another
+    // restart during verification. Generation alone must not bless the cut.
+    let token = dir.join("data/ledger/state/token");
+    let replace = |value| {
+        fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&token, value).unwrap();
+        fs::set_permissions(&token, fs::Permissions::from_mode(0o400)).unwrap();
+    };
+    replace("x");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o200)).unwrap();
+    assert!(store.generation(deadline()).is_err());
+    assert_ne!(dir.metadata().unwrap().mode() & 0o7777, 0o500);
+    assert!(
+        world(base)
+            .snapshot(request(1), &enrolled(&paths), deadline())
+            .is_err()
+    );
+    replace("2");
+    let _next = committed(
+        store
+            .snapshot(request(1), &enrolled(&paths), deadline())
+            .unwrap(),
+    );
+    assert_eq!(store.inspect(Gen::new(1), deadline()).unwrap(), first);
+    assert_eq!(dir.metadata().unwrap().mode() & 0o7777, 0o500);
+}
+
+#[test]
+fn final_deadline_releases_pauses_and_defers_populated_stage() {
+    let tmp = common::Fixture::new();
+    let base = tmp.path();
+    let paths = setup(base);
+    let store = world(base);
+    let mut members = enrolled(&paths);
+    let until = Instant::now() + Duration::from_secs(3);
+    let checked = Cell::new(false);
+    let expire = Probe(|| {
+        if checked.replace(true) {
+            let stage = only_cut_entry(base);
+            assert!(stage.join("manifest.json").is_file());
+            assert!(File::open(&paths[0])?.try_lock_shared().is_err());
+            thread::sleep(until.saturating_duration_since(Instant::now()));
+        }
+        Ok(())
+    });
+    members[2].driver = Some(&expire);
+    assert_eq!(
+        store
+            .snapshot(request(0), &members, until)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::TimedOut
+    );
+    for path in &paths {
+        File::open(path).unwrap().try_lock_shared().unwrap();
+    }
+    // No recursive deletion on timeout. Assert the exact remaining work
+    // instead of relying on a timing threshold for slow filesystems.
+    let scratch = only_cut_entry(base);
+    for (path, id) in paths.iter().zip(IDS) {
+        assert_eq!(bytes(&scratch.join("data").join(id)), bytes(path));
+    }
+    assert_eq!(store.generation(deadline()).unwrap(), Gen::ZERO);
+    let _retry = committed(
+        store
+            .snapshot(request(0), &enrolled(&paths), deadline())
+            .unwrap(),
+    );
+    assert!(!scratch.exists());
 }
 
 #[test]

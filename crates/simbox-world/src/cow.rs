@@ -333,6 +333,47 @@ fn drain_files(dir: &File) -> io::Result<Option<OsString>> {
     }
 }
 
+// Reopen an unreadable directory without ever following a user-controlled
+// symlink. The caller holds the private parent's writer fence during recovery.
+pub(crate) fn restore_access(
+    parent: &File,
+    name: &OsStr,
+    before: &fs::Stat,
+    mode: Mode,
+) -> io::Result<File> {
+    if FileType::from_raw_mode(before.st_mode) != FileType::Directory {
+        return Err(invalid("expected an inaccessible directory"));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // O_PATH pins even a write-only directory. Follow only the kernel's
+        // link to that descriptor, never a link in the application tree.
+        use std::os::fd::AsRawFd;
+        let pinned = search(parent, name)?;
+        check_identity(&pinned, before)?;
+        let fds = crate::open_files::proc_fds()?;
+        fs::chmodat(&fds, pinned.as_raw_fd().to_string(), mode, AtFlags::empty())?;
+    }
+    #[cfg(not(target_os = "linux"))]
+    fs::chmodat(parent, name, mode, AtFlags::SYMLINK_NOFOLLOW)?;
+    checked_subdir(parent, name, before)
+}
+
+pub(crate) fn checked_subdir(parent: &File, name: &OsStr, before: &fs::Stat) -> io::Result<File> {
+    let child = subdir(parent, name)?;
+    check_identity(&child, before)?;
+    ensure_owned(parent, name, &child)?;
+    Ok(child)
+}
+
+fn check_identity(child: &File, before: &fs::Stat) -> io::Result<()> {
+    let opened = fs::fstat(child)?;
+    if opened.st_dev != before.st_dev || opened.st_ino != before.st_ino {
+        return Err(invalid("directory replaced during open"));
+    }
+    Ok(())
+}
+
 fn cleanup_child(
     parent: &File,
     name: &OsStr,
@@ -350,36 +391,11 @@ fn cleanup_child(
     }
     let child = match subdir(parent, name) {
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-            // O_PATH pins the directory without requiring read access. Only
-            // follow the kernel's link to our held descriptor, never a link
-            // in the application tree.
-            #[cfg(target_os = "linux")]
-            {
-                use std::os::fd::AsRawFd;
-                let pinned: File =
-                    fs::openat(parent, name, DIR | OFlags::PATH, Mode::empty())?.into();
-                let meta = pinned.metadata()?;
-                if meta.dev() != device || meta.ino() != before.st_ino as u64 {
-                    return Err(invalid("cleanup directory replaced"));
-                }
-                let fds = crate::open_files::proc_fds()?;
-                fs::chmodat(
-                    &fds,
-                    pinned.as_raw_fd().to_string(),
-                    Mode::RWXU,
-                    AtFlags::empty(),
-                )?;
-            }
-            #[cfg(not(target_os = "linux"))]
-            fs::chmodat(parent, name, Mode::RWXU, AtFlags::SYMLINK_NOFOLLOW)?;
-            subdir(parent, name)?
+            restore_access(parent, name, &before, Mode::RWXU)?
         }
         result => result?,
     };
-    let meta = child.metadata()?;
-    if meta.dev() != device || meta.ino() != before.st_ino as u64 {
-        return Err(invalid("cleanup directory replaced"));
-    }
+    check_identity(&child, &before)?;
     child.set_permissions(Permissions::from_mode(0o700))?;
     Ok(child)
 }
@@ -440,6 +456,14 @@ impl Stage {
         })
     }
 
+    // Coordinated cuts reclaim abandoned scratch under the writer fence,
+    // after releasing pauses. Drop must never walk the tree in that path.
+    pub(crate) fn coordinated(parent: &File) -> io::Result<Self> {
+        let mut stage = Self::new(parent)?;
+        stage.remove = false;
+        Ok(stage)
+    }
+
     fn rename(&mut self, name: &OsStr) -> io::Result<()> {
         ensure_owned(&self.parent, &self.name, &self.dir)?;
         publish(&self.parent, &self.name, &self.parent, name, true)?;
@@ -460,6 +484,35 @@ impl Stage {
         }
     }
 
+    // macOS 15 can require write access even within one parent. Deny both
+    // listing and traversal while granting that right on the pinned stage.
+    #[cfg(any(target_os = "macos", test))]
+    fn rename_write_only<E: From<io::Error>>(
+        &mut self,
+        name: &OsStr,
+        denied: io::Error,
+        verify: impl FnOnce(&File) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let mode = self.dir.metadata()?.permissions();
+        if mode.mode() & 0o200 != 0 {
+            return Err(denied.into());
+        }
+        let deferred = !self.remove;
+        ensure_owned(&self.parent, &self.name, &self.dir)?;
+        self.dir.set_permissions(Permissions::from_mode(0o200))?;
+        verify(&self.dir)?;
+        self.rename(name)?;
+        if let Err(e) = self.dir.set_permissions(mode) {
+            // A coordinated generation is committed by rename. Recovery
+            // will verify it and restore the seal under the writer lock.
+            if deferred {
+                return Err(unconfirmed(e).into());
+            }
+            return self.rollback(e).map_err(E::from);
+        }
+        Ok(())
+    }
+
     fn install<E: From<io::Error>>(
         &mut self,
         name: &OsStr,
@@ -473,20 +526,7 @@ impl Stage {
             Ok(()) => Ok(()),
             #[cfg(target_os = "macos")]
             Err(e) if e.raw_os_error() == Some(nix::libc::EACCES) => {
-                // macOS 15 can require write access to the directory being
-                // renamed, even within one parent. Deny both listing and
-                // traversal while granting that right on the pinned stage.
-                let mode = self.dir.metadata()?.permissions();
-                if mode.mode() & 0o200 != 0 {
-                    return Err(e.into());
-                }
-                ensure_owned(&self.parent, &self.name, &self.dir)?;
-                self.dir.set_permissions(Permissions::from_mode(0o200))?;
-                verify(&self.dir)?;
-                self.rename(name)?;
-                if let Err(e) = self.dir.set_permissions(mode) {
-                    return self.rollback(e).map_err(E::from);
-                }
+                self.rename_write_only(name, e, verify)?;
                 self.dir.sync_all()
             }
             Err(e) => return Err(e.into()),
@@ -834,6 +874,25 @@ mod tests {
             ensure_owned(&parent, name, &installed).unwrap();
             stage.cleanup().unwrap();
         }
+    }
+
+    #[test]
+    fn write_only_rename_fallback_restores_the_coordinated_seal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parent = directory(tmp.path(), false).unwrap();
+        let mut stage = Stage::coordinated(&parent).unwrap();
+        set_mode(&stage.dir, 0o500).unwrap();
+        let name = OsStr::new("generation");
+        stage
+            .rename_write_only::<io::Error>(
+                name,
+                io::ErrorKind::PermissionDenied.into(),
+                |_| Ok(()),
+            )
+            .unwrap();
+        ensure_owned(&parent, name, &stage.dir).unwrap();
+        assert_eq!(stage.dir.metadata().unwrap().mode() & 0o7777, 0o500);
+        stage.cleanup().unwrap();
     }
 
     #[test]
