@@ -1,5 +1,7 @@
 # Roadmap — Simbox: Open Execution Fabric for Mobile & Apple Compute
 
+> **Native release status** — [The v2 roadmap](docs/v2/ROADMAP.md) defines the Nightly and Production gates. Version 0.2.2 is released. The active milestone is 0.3.0 mobile world drivers, with [live sign-off pending](docs/PARITY.md). The sections below track the Python execution fabric.
+
 `simbox` is evolving from a single-machine Linux orchestrator into a **clean-room, MIT-licensed execution fabric and control plane** that unifies Linux zero-VM simulators ([`x86Sim`](https://github.com/x86sim/x86sim)), instant-wake Linux macOS VMs ([`reims-vgpu`](https://github.com/steelbrain/reims-vgpu) + QEMU), team-owned Macs (`mac-native`, `mac-tart-vm`, `physical-ios`), and Android hosts behind one declarative spec (`simbox.toml`) and policy/provenance router.
 
 > **Upstream-first philosophy:** `simbox` never forks or reimplements low-level engines like `x86Sim`, `reims-vgpu`, `xtool`, or `QEMU`. It orchestrates them out-of-process with pure-stdlib Python 3.12+ (zero third-party runtime dependencies), strict DAG boundaries, defensive host verification, and honest Apple licensing/provenance guardrails ([NOTICE.md](NOTICE.md#apple-licensing-risks)).

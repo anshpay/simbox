@@ -77,7 +77,9 @@ done
 "$bin/python" -I -m simbox completion bash | bash -n
 if [[ "$compat" == true ]]; then
   check_legacy "$version"
-  for verb in snap fork chaos diff equiv verify bisect mcp; do
+  "$bin/simbox" --help | grep -F 'Native verification'
+  "$bin/simbox" driver probe --help >/dev/null
+  for verb in snap fork chaos diff equiv verify bisect shrink init-spec mcp driver; do
     "$bin/simbox" "$verb" --help >/dev/null
   done
   for exe in "$out/simbox-$target" "$bin/simbox"; do

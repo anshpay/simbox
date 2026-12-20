@@ -2225,12 +2225,8 @@ fn lease_coordinator_cool_and_cool_released_and_teardown_safety() {
     let grant = coord
         .acquire_leased(&driver, &sel, owner, deadline())
         .unwrap();
-    let listed = coord
-        .run_leased(&driver, &grant, &sel, |d, bound_id| {
-            assert_eq!(bound_id, &device);
-            d.list_devices(deadline())
-        })
-        .unwrap();
+    assert_eq!(coord.binding().device, device);
+    let listed = driver.list_devices(deadline()).unwrap();
     assert_eq!(listed.len(), 1);
 
     let req = TeardownRequest {

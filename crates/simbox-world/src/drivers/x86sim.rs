@@ -1761,6 +1761,10 @@ impl WorldDriver for X86SimDriver {
         &self.cfg.node_id
     }
 
+    fn check_tools(&self, _deadline: Instant) -> DriverResult<()> {
+        self.require_binary().map(|_| ())
+    }
+
     fn probe(&self, deadline: Instant) -> CapabilityReport {
         if !self.is_supported_host() {
             let mut report = CapabilityReport::unavailable(

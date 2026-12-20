@@ -2901,6 +2901,17 @@ impl WorldDriver for AndroidDriver {
         &self.id
     }
 
+    fn check_tools(&self, _deadline: Instant) -> DriverResult<()> {
+        if !is_supported_host(&self.config.host_os, &self.config.host_arch) {
+            return Err(DriverError::new(
+                DriverErrorCode::UnsupportedHost,
+                "unsupported Android emulator host",
+            ));
+        }
+        self.require_adb()?;
+        self.require_emulator().map(|_| ())
+    }
+
     fn probe(&self, deadline: Instant) -> CapabilityReport {
         let host_os = self.config.host_os.clone();
         let host_arch = self.config.host_arch.clone();

@@ -861,6 +861,16 @@ impl MacNativeDriver {
     }
 }
 
+/// The data swap succeeded. Only the outstanding privacy actions need attention.
+#[derive(Debug, thiserror::Error, serde::Serialize)]
+#[error("container restored with incomplete privacy updates")]
+pub struct PartialRestore {
+    pub container_committed: bool,
+    pub identity: DeviceIdentity,
+    pub permissions: PermissionsReport,
+    pub warnings: Vec<String>,
+}
+
 impl WorldDriver for MacNativeDriver {
     fn backend(&self) -> BackendKind {
         BackendKind::MacNative
@@ -868,6 +878,16 @@ impl WorldDriver for MacNativeDriver {
 
     fn node_id(&self) -> &SafeSegment {
         &self.id
+    }
+
+    fn check_tools(&self, deadline: Instant) -> DriverResult<()> {
+        if self.host_os != "darwin" {
+            return Err(DriverError::new(
+                DriverErrorCode::UnsupportedHost,
+                "mac-native requires macOS",
+            ));
+        }
+        self.require_ready_xcrun(deadline).map(|_| ())
     }
 
     fn probe(&self, deadline: Instant) -> CapabilityReport {
@@ -1347,9 +1367,13 @@ impl WorldDriver for MacNativeDriver {
             if req.strict_permissions && !permissions.failed.is_empty() {
                 return Err(DriverError {
                     ownership_unconfirmed: true,
-                    hint: Some(
-                        "One or more simctl privacy updates failed after container restore.".into(),
-                    ),
+                    hint: Some("Container committed. Reconcile failed privacy actions without replaying the restore.".into()),
+                    source: Some(Box::new(PartialRestore {
+                        container_committed: true,
+                        identity: resolved.identity(&req.selector),
+                        permissions: permissions.clone(),
+                        warnings,
+                    })),
                     ..DriverError::new(
                         DriverErrorCode::CommandFailed,
                         format!(

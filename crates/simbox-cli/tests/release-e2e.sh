@@ -483,7 +483,10 @@ requests = [
     dict(request("tools/call", name="world_fork", arguments={"digest":snap["digest"],"label":"agent-fork"}), id=9),
 ]
 wire = "".join(json.dumps(r)+"\n" for r in requests)
-rpc = subprocess.run([binary,"mcp"],input=wire,text=True,capture_output=True,check=True,timeout=60)
+# Explicit discovery must remain usable without SDKs or access to the host inventory.
+offline = {"HOME":str(root), "SIMBOX_HOME":os.environ["SIMBOX_HOME"],
+           "PATH":str(root / "no-tools"), "LC_ALL":"C", "SIMBOX_FORCE_COPY":"1"}
+rpc = subprocess.run([binary,"mcp"],input=wire,text=True,capture_output=True,check=True,timeout=60,env=offline)
 answers = [json.loads(s) for s in rpc.stdout.splitlines()]
 assert [r["id"] for r in answers] == [0,1,"d",3,4,5,6,7,8,9], answers
 assert answers[0]["result"]["protocolVersion"] == "2025-06-18"
@@ -491,13 +494,15 @@ assert len(answers[1]["result"]["tools"]) >= 6
 results = [r["result"]["structuredContent"] for r in answers[2:]]
 assert results[0]["first_difference"] == d and results[1]["passed"] and results[2]["first_difference"] == d
 assert results[3]["verdict"] == "Exact" and "simbox_verify" in results[4]["tools"]
+assert len(results[4]["drivers"]) == 3 and not any(d["node"]["ready"] for d in results[4]["drivers"])
+assert results[7]["copy_strategy"] == "copy" and results[7]["copy_stats"]["reflink_files"] == 0
 assert results[5]["trace"] == small["trace"]
 assert results[6]["digest"] == results[7]["parent_digest"] == snap["digest"]
 assert cli("diff", start, results[7]["path"])["equivalent"]
 starter = cli("init-spec")
 assert cli("verify", "--world", starter["world"], "--spec", starter["spec"])["passed"]
 assert not cli("init-spec", status=2)["ok"]
-print("SQLite migration caught pending expense 42, fixed receipt verified, 12 → 3 steps, all 13 MCP tools passed")
+print("SQLite migration caught pending expense 42, fixed receipt verified, 12 → 3 steps, Tier 0 MCP checks passed")
 
 # Run the checked-in app from outside the checkout with the exact executable
 # under test. v2-smoke invokes us for both the standalone and the upgraded CLI.

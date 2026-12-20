@@ -68,6 +68,13 @@ _APPLE_NOTICE = (
 )
 
 _CLI_EPILOG = f"""\
+Native verification (v2 platform wheels or simbox-v2)
+  init-spec, snap, fork, chaos, diff, equiv, verify --world, shrink, bisect
+  mcp     Serve local tools over stdio.
+  driver  Probe, route, capture, restore and stop mobile devices (v0.3.0).
+Run 'simbox help' for native commands or 'simbox help verify' for .simspec flags.
+Python-only installs need the standalone simbox-v2 binary for these commands.
+
 Start offline with 'simbox fabric init' and 'simbox workflow run verify-pr'.
 Run 'simbox <command> --help' for details on any command.
 

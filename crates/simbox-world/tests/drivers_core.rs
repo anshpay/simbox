@@ -428,14 +428,30 @@ fn unlocked_scan_fences_regrant_and_stale_mutation() {
     let grant = acquire(&c, &driver, "a");
     let stale = acquire(&coordinator(&driver, "a"), &driver, "a");
     assert_ne!(stale.generation(), grant.generation());
+    let root = tempfile::tempdir().unwrap();
+    let store = WorldStore::open(root.path()).unwrap();
+    let mut request = RestoreRequest {
+        selector: selector("a"),
+        bundle_id: BUNDLE.into(),
+        snapshot_digest: simbox_kernel::Sha256Digest::of(b"missing"),
+        strict_permissions: true,
+        quiesce_timeout: TIMEOUT,
+        timeout: TIMEOUT,
+    };
     assert_eq!(
-        c.run_leased::<()>(&driver, &stale, &selector("a"), |_, _| unreachable!())
+        c.restore_leased(&driver, &stale, &store, &request)
             .unwrap_err()
             .code,
         DriverErrorCode::LeaseFenced
     );
-    c.run_leased(&driver, &grant, &selector("a"), |_, _| Ok(()))
-        .unwrap();
+    request.selector = selector("b");
+    assert_eq!(
+        c.restore_leased(&driver, &grant, &store, &request)
+            .unwrap_err()
+            .code,
+        DriverErrorCode::IdentityMismatch
+    );
+    c.release_leased(grant).unwrap();
 }
 
 #[test]
@@ -930,19 +946,19 @@ fn leased_capture_fork_restore_preserves_wal_and_escaped_names() {
     let store = WorldStore::open_with_copy_mode(root.join("store"), CopyMode::ForceCopy).unwrap();
     let sel = selector("a");
     let capture = c
-        .run_leased(driver, &grant, &sel, |d, _| {
-            d.capture(
-                &store,
-                &CaptureRequest {
-                    selector: sel.clone(),
-                    bundle_id: BUNDLE.into(),
-                    epoch_ms: 5,
-                    device_snapshot_tag: None,
-                    quiesce_timeout: TIMEOUT,
-                    timeout: TIMEOUT,
-                },
-            )
-        })
+        .capture_leased(
+            driver,
+            &grant,
+            &store,
+            &CaptureRequest {
+                selector: sel.clone(),
+                bundle_id: BUNDLE.into(),
+                epoch_ms: 5,
+                device_snapshot_tag: None,
+                quiesce_timeout: TIMEOUT,
+                timeout: TIMEOUT,
+            },
+        )
         .unwrap();
     assert_eq!(capture.excluded_paths, ["Documents/keychain-2.db-wal"]);
     let fork = store
@@ -958,19 +974,19 @@ fn leased_capture_fork_restore_preserves_wal_and_escaped_names() {
         .snap_fork_with_metadata(&fork, 5, capture.snapshot.unwrap().manifest.metadata)
         .unwrap();
     let restored = c
-        .run_leased(driver, &grant, &sel, |d, _| {
-            d.restore(
-                &store,
-                &RestoreRequest {
-                    selector: sel.clone(),
-                    bundle_id: BUNDLE.into(),
-                    snapshot_digest: child.digest.parse().unwrap(),
-                    strict_permissions: true,
-                    quiesce_timeout: TIMEOUT,
-                    timeout: TIMEOUT,
-                },
-            )
-        })
+        .restore_leased(
+            driver,
+            &grant,
+            &store,
+            &RestoreRequest {
+                selector: sel.clone(),
+                bundle_id: BUNDLE.into(),
+                snapshot_digest: child.digest.parse().unwrap(),
+                strict_permissions: true,
+                quiesce_timeout: TIMEOUT,
+                timeout: TIMEOUT,
+            },
+        )
         .unwrap();
     for stats in [capture.copy_stats, fork.copy_stats, restored.copy_stats] {
         assert_eq!(stats.strategy(), Some(CopyStrategy::Copy));

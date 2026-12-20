@@ -11,6 +11,13 @@ const VERSION: &str = "2025-11-25";
 fn tools() -> Value {
     let string = json!({"type":"string","minLength":1});
     let pin = json!({"type":"string","pattern":"^[0-9a-f]{64}$","description":"Trusted digest. Defaults to SPEC.sha256"});
+    let backend = json!({"type":"string","enum":["android","linux-x86sim","mac-native"]});
+    let step = json!({"type":"string","enum":["preflight","dev-run","build","test","xctest","kmp-link","xcode-asset","sign","archive","release","verify","sweep","boot"]});
+    let steps = json!({"type":"array","items":step});
+    let policy = json!({"type":"object","additionalProperties":false,
+        "properties":{"deny":steps,"require_apple_hardware_for":steps}});
+    let identity = json!({"type":"object","description":"Exact identity object from driver_devices, including transport_id on Android.",
+        "required":["kind"],"properties":{"kind":{"enum":["android","x86_sim","core_simulator"]}}});
     let argv = json!({"type":"array","items":{"type":"string"},"minItems":1});
     let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
         json!({
@@ -22,7 +29,7 @@ fn tools() -> Value {
     json!([
         tool(
             "simbox_discover",
-            "List available local capabilities and limits.",
+            "Probe local mobile drivers and list available tools and limits.",
             json!({}),
             &[]
         ),
@@ -100,6 +107,42 @@ fn tools() -> Value {
             "Verify an ordered history and recheck the boundary.",
             json!({"history":string,"spec":string,"spec_sha256":pin}),
             &["history", "spec"]
+        ),
+        tool(
+            "driver_route",
+            "Check step admission without execution. Optionally restrict the backend or tighten policy.",
+            json!({"step":step,"backend":backend,"policy":policy}),
+            &["step"]
+        ),
+        tool(
+            "driver_devices",
+            "List device identities for one admitted mobile driver.",
+            json!({"backend":backend}),
+            &["backend"]
+        ),
+        tool(
+            "driver_capture",
+            "Quiesce an app and capture its state or an Android Quick Boot checkpoint.",
+            json!({"identity":identity,"bundle_id":string,"epoch_ms":{"type":"integer"},"device_snapshot_tag":string,"policy":policy}),
+            &["identity", "bundle_id"]
+        ),
+        tool(
+            "driver_restore",
+            "Replace app data from a verified snapshot on the exact running device.",
+            json!({"identity":identity,"bundle_id":string,"snapshot_digest":{"type":"string","pattern":"^[0-9a-f]{64}$"},"strict_permissions":{"type":"boolean"},"policy":policy}),
+            &["identity", "bundle_id", "snapshot_digest"]
+        ),
+        tool(
+            "driver_teardown",
+            "Stop the exact running device without deleting it.",
+            json!({"identity":identity,"policy":policy}),
+            &["identity"]
+        ),
+        tool(
+            "driver_reconcile",
+            "Resolve a recovering device lease only after observing all effects cleared.",
+            json!({"identity":identity}),
+            &["identity"]
         )
     ])
 }
@@ -174,7 +217,7 @@ impl Client {
                 .map(|t| &t["name"])
                 .collect::<Vec<_>>();
             return Ok(content(
-                json!({"tools":names,"version":env!("CARGO_PKG_VERSION"),"max_request_bytes":MAX_LINE,"command_timeout_seconds":30,"execution":"trusted local argv"}),
+                json!({"tools":names,"drivers":simbox_verify::session::drivers::Drivers::local().probe(),"version":env!("CARGO_PKG_VERSION"),"max_request_bytes":MAX_LINE,"command_timeout_seconds":30,"execution":"trusted local argv"}),
                 false,
             ));
         }
@@ -218,6 +261,12 @@ impl Client {
             "fault_stop" if args == json!({}) => {
                 Ok(json!({"stopped":self.session.take().is_some()}))
             }
+            "driver_route" | "driver_devices" | "driver_capture" | "driver_restore"
+            | "driver_teardown" | "driver_reconcile" => {
+                let verb = name.trim_start_matches("driver_");
+                let command: super::driver::Driver = parse(json!({(verb):args}))?;
+                command.execute().map(|report| report.data)
+            }
             "world_snap" | "world_fork" | "simbox_verify" | "simbox_diff" | "simbox_equiv"
             | "simbox_shrink" | "simbox_bisect" => {
                 let verb = name.strip_prefix("simbox_").unwrap_or(name);
@@ -228,6 +277,7 @@ impl Client {
         };
         Ok(match outcome {
             Ok(data) => content(data, false),
+            Err(Error::Driver(e)) => content(super::driver::failure(&e).1, true),
             Err(e) => content(
                 json!({"ok":false,"type":"verification","error":e.to_string()}),
                 true,

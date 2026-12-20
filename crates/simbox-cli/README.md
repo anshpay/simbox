@@ -10,7 +10,7 @@ simbox-v2 verify --spec example.simspec --world example.simspec.world --json
 
 The starter writes a spec, a digest sidecar and a sample world. It refuses to replace existing paths. Edit `settings.json` in the sample world and rerun verification to see a failing JSON Pointer.
 
-Use `--json` for compact stdout. Human summaries go to stderr. Exit 0 means success, 1 means a semantic failure or uncertain bisect boundary, and 2 means invalid input or an execution error. The MCP server reserves stdout for JSON-RPC.
+Use `--json` for compact stdout. Human summaries go to stderr. Exit 0 means success, 1 means a semantic failure, uncertain bisect boundary or unresolved device lease, and 2 means invalid input or an execution error. The MCP server reserves stdout for JSON-RPC.
 
 In the mixed wheel, `simbox --help` and `simbox --version` use the installed Python CLI and accept its global flags. Use `simbox help` to list the native commands or `simbox diff --help` for an individual command. A closed pipe on help or version output exits 141 silently. Other failures writing that output exit 1 with a diagnostic. A failed stderr write leaves the verification exit code intact.
 
@@ -121,6 +121,19 @@ simbox-v2 bisect --history history.json --spec expense.simspec --json
 Interleave actions and faults in a single JSON array. Each replay gets a fresh scratch directory, the reduced array on stdin and its path in `SIMBOX_TRACE`. Exit 0 for pass, 1 with a JSON object containing a nonempty string `failure_id` for failure, or another code for infrastructure errors. Native failures include a SHA-256 over the semantic witness. Invariant failure IDs also bind the spec digest and the failed rule's index. Every trial of an accepted reduction must reproduce the same ID. The result is 1-minimal under that predicate. Removing any single remaining step failed to reproduce it consistently.
 
 A history is a JSON object with `checkpoint` (directory), `checkpoint_sha256`, `spec_sha256` and an ordered `revisions` array. Each entry has `revision`, `artifact_sha256` and optional `world` (output directory). Use `world_sha256` from verification as the artifact digest. Relative paths resolve beside the history. Bisect assumes a monotone good-to-bad transition and rechecks both boundary probes. An unavailable intermediate world, represented by an omitted field, can yield `Range`. Inconsistent endpoints yield `Inconclusive`. Only adjacent, reproduced boundaries yield `Exact`. Digest mismatches are errors.
+
+## Mobile drivers in the 0.3.0 checkout
+
+Use `simbox-v2 driver probe --json` or MCP `simbox_discover` to check prerequisites.
+`driver route` checks a step without executing it. `driver devices` returns the complete
+identity needed for capture, restore or an explicit stop. See the
+[command reference](../../docs/commands.md#simbox-driver) for JSON arguments and
+[parity matrix](../../docs/PARITY.md) for the outstanding live checks.
+
+The CLI and MCP share the world store and lease journals under `SIMBOX_HOME`.
+Keep the same home across calls. A missing acknowledgement can leave an effect
+unresolved. Preserve the journal, check the exact device and reconcile after
+the driver can confirm that all effects have cleared.
 
 ## Agents and limits
 

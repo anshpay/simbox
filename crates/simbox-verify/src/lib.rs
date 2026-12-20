@@ -18,6 +18,8 @@ pub use world::{file_sha256, read_json, world_sha256};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error(transparent)]
+    Driver(#[from] simbox_world::drivers::DriverError),
     #[error("{0}")]
     Invalid(String),
     #[error("I/O error: {0}")]

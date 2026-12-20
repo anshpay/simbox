@@ -45,6 +45,11 @@ Guardrails: Do not spend money, expose public ports, print secrets in chat, or
 download Xcode, Apple runtimes, or VM images without asking me first.
 ```
 
+The native build from this checkout adds six Tier 1 tools for the upcoming 0.3.0 release.
+Use `driver_route` to check eligibility and `driver_devices` to get an exact identity.
+`driver_capture`, `driver_restore` and `driver_teardown` act on that device.
+`driver_reconcile` checks recovery after an interruption. Live sign-off is pending.
+
 **Register MCP manually**
 
 Use the following examples if the platform wheel provides `simbox mcp`. For a Python-only wheel with a separate native binary, use the `simbox-v2` examples below.

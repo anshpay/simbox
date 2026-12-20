@@ -482,3 +482,39 @@ fn native_cli_parser_edge_cases_match_documented_contract() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn mobile_subcommands_and_flags_match_the_reference() -> TestResult {
+    let docs = fs::read_to_string(repo_root()?.join("docs/commands.md"))?;
+    let section = docs
+        .split_once("### simbox driver\n")
+        .ok_or("missing driver section")?
+        .1
+        .split_once("\n### ")
+        .ok_or("missing section boundary")?
+        .0;
+    let help = Command::new(BIN).args(["help", "driver"]).output()?;
+    assert!(help.status.success());
+    let commands = std::str::from_utf8(&help.stdout)?
+        .split_once("Commands:\n")
+        .ok_or("missing driver operations")?
+        .1;
+    for line in commands.lines().take_while(|line| !line.is_empty()) {
+        let operation = line.split_whitespace().next().ok_or("empty command")?;
+        if operation == "help" {
+            continue;
+        }
+        assert!(
+            section.contains(&format!("simbox driver {operation}")),
+            "missing {operation}"
+        );
+        let help = Command::new(BIN)
+            .args(["help", "driver", operation])
+            .output()?;
+        assert!(help.status.success());
+        for flag in parse_clap_long_flags(std::str::from_utf8(&help.stdout)?) {
+            assert!(section.contains(&flag), "missing {operation} option {flag}");
+        }
+    }
+    Ok(())
+}

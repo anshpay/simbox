@@ -8,16 +8,17 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use simbox_kernel::{
+pub use simbox_kernel::{
     MonotonicGen, RunId, SafeSegment, Sha256Digest,
+    lease::{Evidence, Observation},
+    provenance::{BackendKind, PolicyConfig, StepKind},
+};
+use simbox_kernel::{
     lease::{
-        Cooling, Evidence, Journal, LeaseError, LeaseFencingTable, LeaseGrant, LeaseOpError,
-        Observation, Released, SlotState,
+        Cooling, Journal, LeaseError, LeaseFencingTable, LeaseGrant, LeaseOpError, Released,
+        SlotState,
     },
-    provenance::{
-        BackendKind, HardwareProvenance, NodeCapabilities, PolicyConfig, RouteError, StepKind,
-        route_step,
-    },
+    provenance::{HardwareProvenance, NodeCapabilities, RouteError, route_step},
 };
 use thiserror::Error;
 
@@ -25,6 +26,7 @@ pub use crate::cow::{CopyMode, CopyStats, CopyStrategy};
 use crate::{WorldSnapshot, WorldStore};
 
 pub mod android;
+mod leased;
 pub mod mac_native;
 pub mod x86sim;
 
@@ -290,7 +292,7 @@ pub struct RestoreRequest {
     pub timeout: Duration,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PermissionsReport {
     pub requested: BTreeMap<String, String>,
@@ -352,6 +354,12 @@ pub struct TeardownOutcome {
 pub trait WorldDriver: Send + Sync {
     fn backend(&self) -> BackendKind;
     fn node_id(&self) -> &SafeSegment;
+
+    /// Explain missing prerequisites for a directly targeted device operation.
+    /// General step routing still reports MissingCapability for an empty inventory.
+    fn check_tools(&self, _deadline: Instant) -> DriverResult<()> {
+        Ok(())
+    }
 
     /// Lazy host & tool probe. Never panics; missing tools return `DriverReadiness::Offline`
     /// or `Unsupported` with `node.ready == false`.
@@ -465,6 +473,32 @@ impl DriverRegistry {
             }
         }
         Ok(Self { drivers })
+    }
+
+    /// Narrow the candidate set before probing. Never substitute another backend.
+    pub fn only(mut self, backend: BackendKind) -> Self {
+        self.drivers.retain(|driver| driver.backend() == backend);
+        self
+    }
+
+    pub fn route_device(
+        &self,
+        policy: &PolicyConfig,
+        deadline: Instant,
+    ) -> DriverResult<(&dyn WorldDriver, CapabilityReport)> {
+        let [driver] = self.drivers.as_slice() else {
+            return Err(DriverError::new(
+                DriverErrorCode::MissingCapability,
+                "device operations require one registered backend",
+            ));
+        };
+        match self.route(StepKind::Verify, policy, deadline) {
+            Err(e) if e.code == DriverErrorCode::MissingCapability => {
+                driver.check_tools(deadline)?;
+                Err(e)
+            }
+            result => result,
+        }
     }
 
     pub fn probe_all(&self, deadline: Instant) -> Vec<CapabilityReport> {
@@ -748,19 +782,19 @@ impl<J: Journal> LeaseCoordinator<J> {
     /// Scoped leased mutation dispatch: keeps `&LeaseGrant` borrowed across verification
     /// and execution, verifying slot↔(driver, device) binding AND `LeaseFencingTable::check`
     /// under the writer lock immediately before invoking `op`.
-    pub fn run_leased<T>(
+    fn run_leased<T>(
         &self,
         driver: &dyn WorldDriver,
         grant: &LeaseGrant,
         selector: &DeviceSelector,
-        op: impl FnOnce(&dyn WorldDriver, &DeviceIdentity) -> DriverResult<T>,
+        op: impl FnOnce(&dyn WorldDriver) -> DriverResult<T>,
     ) -> DriverResult<T> {
         self.verify_binding(driver, selector)?;
         {
             let guard = self.lock_table()?;
             guard.check(grant).map_err(|e| map_lease_err(&e))?;
         }
-        op(driver, &self.binding.device)
+        op(driver)
     }
 
     /// Verifies slot↔(driver, device) binding BEFORE transitioning `Active -> Released -> Cooling`.
@@ -1068,6 +1102,15 @@ fn map_lease_err(err: &LeaseError) -> DriverError {
 }
 
 impl DriverError {
+    /// A caller must resolve this boundary before attempting another mutation.
+    pub fn requires_reconciliation(&self) -> bool {
+        self.ownership_unconfirmed
+            || matches!(
+                self.code,
+                DriverErrorCode::UnconfirmedEffect | DriverErrorCode::LeaseFenced
+            )
+    }
+
     pub fn new(code: DriverErrorCode, message: impl Into<String>) -> Self {
         Self {
             code,

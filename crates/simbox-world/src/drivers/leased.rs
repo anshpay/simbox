@@ -1,0 +1,186 @@
+//! Persistent leases for already identified, operator-selected devices.
+use super::*;
+use crate::cow;
+use rustix::fs::{Mode, OFlags, openat};
+use simbox_kernel::lease::FileJournal;
+use std::{fs::File, io, os::unix::fs::MetadataExt};
+
+impl DeviceIdentity {
+    pub fn selector(&self) -> DeviceSelector {
+        let name = match self {
+            Self::Android { avd_name, .. } => avd_name,
+            Self::CoreSimulator { device_name, .. } | Self::X86Sim { device_name, .. } => {
+                device_name
+            }
+        };
+        DeviceSelector {
+            name: name.clone(),
+            expected_identity: Some(self.clone()),
+        }
+    }
+
+    pub fn backend(&self) -> BackendKind {
+        match self {
+            Self::Android { .. } => BackendKind::Android,
+            Self::CoreSimulator { .. } => BackendKind::MacNative,
+            Self::X86Sim { .. } => BackendKind::LinuxX86Sim,
+        }
+    }
+}
+
+impl LeaseCoordinator<FileJournal> {
+    /// Keep a single locked inode across processes. A rename cannot mint a
+    /// second lease for the same UUID. Replay also checks the full binding.
+    pub fn open_local(
+        root: &Path,
+        driver: &dyn WorldDriver,
+        device: &DeviceIdentity,
+    ) -> DriverResult<Self> {
+        if !device.valid_for(driver.backend()) {
+            return Err(DriverError::new(
+                DriverErrorCode::IdentityMismatch,
+                "invalid device identity",
+            ));
+        }
+        let stable_id = match device {
+            DeviceIdentity::CoreSimulator { udid, .. } => {
+                format!("core_simulator/{}", udid.to_ascii_uppercase())
+            }
+            DeviceIdentity::X86Sim { uuid, .. } => format!("x86_sim/{}", uuid.to_ascii_uppercase()),
+            DeviceIdentity::Android {
+                serial,
+                transport_id: Some(id),
+                ..
+            } => format!("android/{serial}/{id}"),
+            DeviceIdentity::Android { .. } => {
+                return Err(DriverError::new(
+                    DriverErrorCode::IdentityMismatch,
+                    "Android requires a transport_id",
+                ));
+            }
+        };
+        let key = |bytes: &[u8]| Sha256Digest::of(bytes).to_string();
+        let name = key(stable_id.as_bytes());
+        let binding = SlotBinding {
+            node_id: driver.node_id().clone(),
+            backend: driver.backend(),
+            device: device.clone(),
+        };
+        let bytes =
+            serde_json::to_vec(&(&binding.node_id, binding.backend, device)).map_err(|_| {
+                DriverError::new(
+                    DriverErrorCode::InvalidInput,
+                    "cannot encode device identity",
+                )
+            })?;
+        let slot =
+            SafeSegment::new(key(&bytes)).map_err(|_| map_lease_err(&LeaseError::InvalidLog))?;
+        let dir = cow::directory(root, true)?;
+        if dir.metadata()?.mode() & 0o077 != 0 {
+            return Err(DriverError::new(
+                DriverErrorCode::LeaseFenced,
+                "lease directory must be private",
+            ));
+        }
+        let file: File = openat(
+            &dir,
+            &name,
+            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(io::Error::from)?
+        .into();
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o077 != 0 {
+            return Err(DriverError::new(
+                DriverErrorCode::LeaseFenced,
+                "unsafe device journal",
+            ));
+        }
+        dir.sync_all()?;
+        let journal =
+            FileJournal::lock(file, MAX_SIMSTATE_JSON_BYTES).map_err(|e| map_lease_err(&e))?;
+        let table = LeaseFencingTable::open(slot, journal).map_err(|e| map_lease_err(&e))?;
+        Ok(Self::new(binding, table))
+    }
+}
+
+impl<J: Journal> LeaseCoordinator<J> {
+    fn confirm_outcome(&self, identity: &DeviceIdentity) -> DriverResult<()> {
+        if identity != &self.binding.device {
+            return Err(DriverError {
+                ownership_unconfirmed: true,
+                ..DriverError::new(
+                    DriverErrorCode::IdentityMismatch,
+                    "driver returned an identity outside the lease",
+                )
+            });
+        }
+        Ok(())
+    }
+
+    /// End a confirmed operation without stopping an operator's running device.
+    pub fn release_leased(&self, grant: LeaseGrant) -> DriverResult<()> {
+        self.lock_table()?
+            .release(grant)
+            .map(|_| ())
+            .map_err(|e| map_lease_err(e.error()))
+    }
+
+    pub fn boot_leased(
+        &self,
+        driver: &dyn WorldDriver,
+        grant: &LeaseGrant,
+        request: &BootRequest,
+    ) -> DriverResult<BootOutcome> {
+        self.run_leased(driver, grant, &request.selector, |bound| {
+            let outcome = bound.boot(request)?;
+            self.confirm_outcome(&outcome.identity)?;
+            Ok(outcome)
+        })
+    }
+
+    pub fn install_leased(
+        &self,
+        driver: &dyn WorldDriver,
+        grant: &LeaseGrant,
+        selector: &DeviceSelector,
+        artifact: &Path,
+        bundle: Option<&str>,
+        timeout: Duration,
+    ) -> DriverResult<DeviceIdentity> {
+        self.run_leased(driver, grant, selector, |bound| {
+            let outcome = bound.install_app(selector, artifact, bundle, timeout)?;
+            self.confirm_outcome(&outcome)?;
+            Ok(outcome)
+        })
+    }
+
+    pub fn capture_leased(
+        &self,
+        driver: &dyn WorldDriver,
+        grant: &LeaseGrant,
+        store: &WorldStore,
+        request: &CaptureRequest,
+    ) -> DriverResult<CaptureOutcome> {
+        self.run_leased(driver, grant, &request.selector, |bound| {
+            let outcome = bound.capture(store, request)?;
+            self.confirm_outcome(&outcome.identity)?;
+            Ok(outcome)
+        })
+    }
+
+    pub fn restore_leased(
+        &self,
+        driver: &dyn WorldDriver,
+        grant: &LeaseGrant,
+        store: &WorldStore,
+        request: &RestoreRequest,
+    ) -> DriverResult<RestoreOutcome> {
+        self.run_leased(driver, grant, &request.selector, |bound| {
+            let outcome = bound.restore(store, request)?;
+            self.confirm_outcome(&outcome.identity)?;
+            Ok(outcome)
+        })
+    }
+}

@@ -20,6 +20,7 @@ pub use clock::VirtualClock;
 pub use cow::{CopyMode, CopyStats, CopyStrategy};
 pub use crash::{CrashPlan, CrashPrefix};
 pub use fault_proxy::{Cassette, Event, Fault, FaultControl, FaultProxy, Fired, TimelineEvent};
+pub use simbox_kernel::{EvidenceTier, receipt::VerificationReceipt as EvidenceReceipt};
 pub use world::{WorldFork, WorldSnapshot, WorldStore};
 
 fn invalid(message: &'static str) -> std::io::Error {

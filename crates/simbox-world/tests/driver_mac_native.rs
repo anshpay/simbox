@@ -851,6 +851,16 @@ fn restore_applies_tcc_permissions_and_enforces_strict_mode() {
         )
         .unwrap_err();
     assert_eq!(err.code, DriverErrorCode::CommandFailed);
+    let partial = err
+        .source
+        .as_ref()
+        .unwrap()
+        .downcast_ref::<simbox_world::drivers::mac_native::PartialRestore>()
+        .unwrap();
+    assert!(partial.container_committed);
+    assert_eq!(partial.identity, res.identity);
+    assert_eq!(partial.permissions, res.permissions);
+    assert_eq!(partial.warnings, res.warnings);
     assert!(err.ownership_unconfirmed);
     assert_eq!(
         fs::read(container.join("Documents/a.txt")).unwrap(),
@@ -1043,15 +1053,17 @@ fn identity_safe_teardown_and_lease_coordinator_cooling_grant() {
 
     // Run leased operation (idempotent boot returns AlreadyRunning)
     let leased_boot = coordinator
-        .run_leased(&driver, &grant, &cloned_sel, |d, _| {
-            d.boot(&BootRequest {
+        .boot_leased(
+            &driver,
+            &grant,
+            &BootRequest {
                 selector: cloned_sel.clone(),
                 preset: None,
                 quick_boot: false,
                 gpu_mode: None,
                 timeout: TIMEOUT,
-            })
-        })
+            },
+        )
         .unwrap();
     assert_eq!(leased_boot.transition, LifecycleTransition::AlreadyRunning);
 

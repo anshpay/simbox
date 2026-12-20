@@ -1,11 +1,16 @@
 //! A persistent store for snapshots and a per-client HTTP proxy with logical time.
 //! No runtime or filesystem effects until a world operation is requested.
+pub mod drivers;
+
 use crate::{
     Error, Result, invalid, runner,
     world::{home, outside_world},
 };
 use serde::Serialize;
-use simbox_world::{Event, Fault, FaultProxy, Fired, TimelineEvent, VirtualClock, WorldStore};
+use simbox_world::{
+    CopyStats, CopyStrategy, Event, Fault, FaultProxy, Fired, TimelineEvent, VirtualClock,
+    WorldStore,
+};
 use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -27,6 +32,8 @@ pub struct Snapshot {
     pub digest: String,
     pub epoch_ms: i64,
     pub entries: usize,
+    pub copy_stats: CopyStats,
+    pub copy_strategy: Option<CopyStrategy>,
 }
 
 pub fn snap(world: &Path, epoch_ms: i64) -> Result<Snapshot> {
@@ -38,13 +45,15 @@ pub fn snap(world: &Path, epoch_ms: i64) -> Result<Snapshot> {
     if !input.is_dir() {
         return Err(invalid("select a directory outside the snapshot store"));
     }
-    let snapshot = open_store(&root)?
-        .snap_dir(world, epoch_ms)
+    let (snapshot, copy_stats) = open_store(&root)?
+        .snap_with_metadata_and_stats(world, epoch_ms, Default::default())
         .map_err(|e| Error::World("capture snapshot", e))?;
     Ok(Snapshot {
         digest: snapshot.digest,
         epoch_ms,
         entries: snapshot.manifest.entries.len(),
+        copy_stats,
+        copy_strategy: copy_stats.strategy(),
     })
 }
 
@@ -52,6 +61,8 @@ pub fn snap(world: &Path, epoch_ms: i64) -> Result<Snapshot> {
 pub struct Fork {
     pub path: PathBuf,
     pub parent_digest: String,
+    pub copy_stats: CopyStats,
+    pub copy_strategy: Option<CopyStrategy>,
     pub epoch_ms: i64,
 }
 
@@ -62,6 +73,8 @@ pub fn fork(digest: &str, label: &str) -> Result<Fork> {
     Ok(Fork {
         path: handle.path().into(),
         parent_digest: handle.parent_digest,
+        copy_stats: handle.copy_stats,
+        copy_strategy: handle.copy_stats.strategy(),
         epoch_ms: handle.epoch_ms,
     })
 }
@@ -206,5 +219,41 @@ pub fn chaos(rule: Rule, cmd: &[String]) -> Result<Chaos> {
         exit_code,
         drops,
         events,
+    })
+}
+
+/// Pin the deterministic snapshot evaluation, never the provenance of its inputs.
+#[derive(Serialize)]
+pub struct VerifiedSnapshot {
+    #[serde(flatten)]
+    pub receipt: crate::oracle::VerificationReceipt,
+    pub kernel_receipt: simbox_world::EvidenceReceipt,
+    pub kernel_pin: drivers::Sha256Digest,
+}
+
+pub fn verify(
+    spec: &crate::spec::PinnedSpec,
+    world: &Path,
+    before: Option<&Path>,
+) -> Result<VerifiedSnapshot> {
+    let receipt = crate::oracle::verify(spec, world, before)?;
+    let digest = |value: &str| value.parse().map_err(|_| invalid("invalid receipt digest"));
+    let kernel_receipt = simbox_world::EvidenceReceipt {
+        parent_world_sha256: digest(
+            receipt
+                .checkpoint_sha256
+                .as_deref()
+                .unwrap_or(&receipt.world_sha256),
+        )?,
+        spec_sha256: digest(&receipt.spec_sha256)?,
+        candidate_sha256: digest(&receipt.candidate_sha256)?,
+        seed_summary: drivers::Sha256Digest::of(&serde_json::to_vec(&receipt)?),
+        evidence_tier: simbox_world::EvidenceTier::DeterministicSim,
+    };
+    let kernel_pin = kernel_receipt.pin().map_err(|e| invalid(e.to_string()))?;
+    Ok(VerifiedSnapshot {
+        receipt,
+        kernel_receipt,
+        kernel_pin,
     })
 }

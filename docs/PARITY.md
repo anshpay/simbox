@@ -10,7 +10,13 @@ Every backend has different technical limits — and different Apple licensing r
 
 ---
 
-## Native verification in 0.2.0
+## Tier 0 (Native Rust World Engine)
+
+`EvidenceTier::DeterministicSim` describes the local snapshot evaluation. The oracle keeps
+its own `snapshot` or `local_command` label. In this checkout, `verify --world` adds a separate
+`kernel_receipt` and `kernel_pin`. A digest verifies integrity against an independently
+trusted pin. It cannot establish hardware provenance. `EvidenceTier::FormalProof` applies
+only to the documented bounded checks.
 
 Introduced in `0.2.0` and shipped in `0.2.2`, Simbox's Rust verification engine (`snap`, `fork`, `chaos`, `diff`, `equiv`, `verify --world`, `shrink`, `bisect`, and the 13-tool `simbox mcp` server) works locally with zero VMs or Apple downloads:
 
@@ -58,7 +64,29 @@ In `0.2.2`, Simbox ships the runnable [offline-expense demo](../examples/offline
 
 **Not yet shipped:** This suite covers trusted local commands, paused directories, and a single lost-reply schedule (not concurrent writers, process crashes, or remote devices). Native mobile world drivers (`0.3.0`) and multi-participant worlds, Verus/Anneal proofs, and QEMU `icount`/`rr` time travel (`0.4.0`) are tracked on the [v2 roadmap](v2/ROADMAP.md).
 
+## Tier 1 (v0.3.0 Mobile World Drivers)
+
+The current checkout exposes `simbox driver` and six mobile MCP tools. Use `driver probe`
+or `simbox_discover` to request host probes. Tier 0 commands and MCP startup need no SDK,
+KVM, elevated privileges or mobile device. Set `SIMBOX_FORCE_COPY=1` to disable cloning
+and inspect `copy_stats` and `copy_strategy` for actual transfers.
+
+| Native driver | Status | EvidenceTier | Limits |
+| --- | --- | --- | --- |
+| `android` | Implemented and mock-tested; live sign-off pending | `SyntheticMock` | App-container capture and restore require `android:debuggable="true"` and `run-as`. Quick Boot snapshots are host- and ABI-bound and non-portable. `android-host` supplies no Apple provenance. |
+| `linux-x86sim` | Implemented and mock-tested; live sign-off pending | `SyntheticMock` | Requires `x86_64` Linux. `linux-emulated` never qualifies for `sign`, `archive`, `release`, `kmp-link` or `xcode-asset`. TCC privacy permissions are unsupported. The [non-Apple hardware licensing notice](../NOTICE.md#apple-licensing-risks) applies. |
+| `mac-native` | Implemented and mock-tested; live sign-off pending | `SyntheticMock` | Requires genuine Apple hardware verified via `sysctl`. KVM, non-Apple VMs and inconclusive probes fail closed. `simctl privacy` updates are non-transactional and can fail after the container commits. No native `simctl` accessibility tree dump is available. |
+
+These commands target already running devices by complete identity. Teardown explicitly
+stops a device. It never deletes a simulator. No skipped hardware test counts toward
+`EvidenceTier::LiveHardware`. There are no qualifying live run IDs or candidate SHA yet.
+Each driver needs [live evidence on the exact release candidate](v2/DRIVERS_SPEC.md)
+before production sign-off.
+
 ## Backend Status Overview
+
+The following tables describe the Python execution fabric. Earlier host measurements
+do not qualify the Rust drivers for 0.3.0.
 
 | Backend ID | Engine or host toolchain | Verification evidence | Provenance class |
 | --- | --- | --- | --- |

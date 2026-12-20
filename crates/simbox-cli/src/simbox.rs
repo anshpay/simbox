@@ -26,6 +26,7 @@ mod compat {
                 | "equiv"
                 | "bisect"
                 | "shrink"
+                | "driver"
                 | "mcp"
                 | "init-spec"
                 | "help"

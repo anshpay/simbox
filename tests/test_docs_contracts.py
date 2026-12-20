@@ -341,8 +341,12 @@ class TestDocsContracts:
         assert rust_verbs == set(NATIVE_VERBS)
         assert rust_verify_flags == set(NATIVE_VERIFY_FLAGS)
 
+        native_help = build_parser().format_help().split("Native verification", 1)[1]
+        for verb in rust_verbs:
+            assert re.search(rf"\b{re.escape(verb)}\b", native_help)
+        assert "verify --world" in native_help
         mcp_tools = extract_mcp_tool_names_from_rust()
-        assert len(mcp_tools) == len(set(mcp_tools)) == 13
+        assert len(mcp_tools) == len(set(mcp_tools)) == 19
 
         commands_md = (REPO_ROOT / "docs" / "commands.md").read_text(encoding="utf-8")
         mcp_section = re.search(
