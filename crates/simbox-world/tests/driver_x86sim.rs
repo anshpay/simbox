@@ -4,11 +4,12 @@
 use std::{
     collections::{BTreeMap, VecDeque},
     fs, io,
-    os::unix::fs::symlink,
+    os::unix::fs::{MetadataExt, symlink},
+    panic::{AssertUnwindSafe, catch_unwind, panic_any},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -54,6 +55,7 @@ struct MockRunner {
     x86sim_bin: Option<PathBuf>,
     calls: Mutex<Vec<Vec<String>>>,
     handler: Handler,
+    interrupt_on_record: Option<PathBuf>,
 }
 
 impl MockRunner {
@@ -65,6 +67,7 @@ impl MockRunner {
             x86sim_bin,
             calls: Mutex::new(Vec::new()),
             handler: Box::new(handler),
+            interrupt_on_record: None,
         })
     }
 
@@ -76,6 +79,13 @@ impl MockRunner {
 impl ToolRunner for MockRunner {
     fn which(&self, name: &str) -> Option<PathBuf> {
         if name == "x86sim" {
+            if self
+                .interrupt_on_record
+                .as_ref()
+                .is_some_and(|path| path.exists())
+            {
+                panic_any("interrupted during cgroup membership check");
+            }
             self.x86sim_bin.clone()
         } else {
             None
@@ -120,6 +130,7 @@ struct MockSignaler {
     honor_stop: AtomicBool,
     fail_resume: AtomicBool,
     reuse_on_pin: AtomicBool,
+    interrupt_before_stop: AtomicU32,
 }
 
 impl MockSignaler {
@@ -130,6 +141,7 @@ impl MockSignaler {
             honor_stop: AtomicBool::new(honor_stop),
             fail_resume: AtomicBool::new(false),
             reuse_on_pin: AtomicBool::new(false),
+            interrupt_before_stop: AtomicU32::new(0),
         })
     }
 
@@ -155,6 +167,11 @@ struct MockPin<'a>(&'a MockSignaler, u32);
 impl PinnedProcess for MockPin<'_> {
     fn signal(&self, sig: ProcessSignal) -> io::Result<()> {
         let MockPin(signaler, pid) = *self;
+        if sig == ProcessSignal::Stop
+            && signaler.interrupt_before_stop.load(Ordering::SeqCst) == pid
+        {
+            panic_any(pid);
+        }
         signaler.recorded.lock().unwrap().push((pid, sig));
         let stat_path = signaler.proc_root.join(pid.to_string()).join("stat");
         if !stat_path.exists() {
@@ -1045,12 +1062,17 @@ fn cgroup_freeze_timeout_rolls_back_and_refuses_capture() {
                 bundle_id: BUNDLE_ID.into(),
                 epoch_ms: 1,
                 device_snapshot_tag: None,
-                quiesce_timeout: Duration::from_millis(30),
+                quiesce_timeout: Duration::from_millis(150),
                 timeout: TIMEOUT,
             },
         )
         .unwrap_err();
     assert_eq!(err.code, DriverErrorCode::QuiescenceFailed);
+    assert!(
+        !env.simbox_home
+            .join(format!("x86sim/freeze/{UUID_A}.json"))
+            .exists()
+    );
     // Rollback MUST write "0\n" back to cgroup.freeze.
     assert_eq!(
         fs::read_to_string(cg_dir.join("cgroup.freeze")).unwrap(),
@@ -1952,12 +1974,17 @@ fn sigstop_timeout_rolls_back_with_sigcont_and_refuses_capture() {
                 bundle_id: BUNDLE_ID.into(),
                 epoch_ms: 1,
                 device_snapshot_tag: None,
-                quiesce_timeout: Duration::from_millis(25),
+                quiesce_timeout: Duration::from_millis(150),
                 timeout: TIMEOUT,
             },
         )
         .unwrap_err();
     assert_eq!(err.code, DriverErrorCode::QuiescenceFailed);
+    assert!(
+        !env.simbox_home
+            .join(format!("x86sim/freeze/{UUID_A}.json"))
+            .exists()
+    );
     assert_eq!(
         signaler.recorded(),
         vec![
@@ -2180,14 +2207,145 @@ impl Fixture {
         }
     }
 
-    fn check_recovery(&self) {
-        let path = self
-            .env
+    fn record_path(&self) -> PathBuf {
+        self.env
             .simbox_home
-            .join(format!("x86sim/freeze/{UUID_A}.json"));
-        let record: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            .join(format!("x86sim/freeze/{UUID_A}.json"))
+    }
+
+    fn record(&self) -> serde_json::Value {
+        serde_json::from_slice(&fs::read(self.record_path()).unwrap()).unwrap()
+    }
+
+    fn check_pending_freeze(&self) {
+        let record = self.record();
+        assert_eq!(record["frozen"], false);
+        assert_eq!(record["ownership_unconfirmed"], true);
+        let evidence = self
+            .driver
+            .observe_lease_state(
+                &self.request.selector,
+                &seg("slot"),
+                MonotonicGen::ZERO,
+                deadline(),
+            )
+            .unwrap();
+        assert_eq!(evidence.observation, Observation::Unknown);
+        for err in [
+            self.driver.capture(&self.store, &self.request).unwrap_err(),
+            self.driver
+                .teardown(&self.teardown(TeardownMode::Freeze))
+                .unwrap_err(),
+        ] {
+            assert_eq!(err.code, DriverErrorCode::QuiescenceFailed);
+            assert!(err.ownership_unconfirmed);
+        }
+        assert_eq!(self.record(), record);
+    }
+
+    fn check_recovery(&self) {
+        let record = self.record();
         assert_eq!(record["ownership_unconfirmed"], true);
         assert_eq!(record["pids"][0]["pid"], 46001);
+    }
+}
+
+#[test]
+fn interrupted_cgroup_freeze_binds_members_before_request_and_cancels_pending_freeze() {
+    let f = Fixture::new("running");
+    f.add_process();
+    let group = setup_fake_cgroup(&f.env.cg_root, UUID_A, &[46001], false);
+    let control = group.join("cgroup.freeze");
+    let meta = group.metadata().unwrap();
+    // Resolve the binary through the mock during the last membership check.
+    // Unwinding here skips returned-error rollback while releasing the journal lock.
+    let mut runner = MockRunner::new(Some(f.env.proc_root.join("bin/x86sim")), |_| {
+        ok_json(json!({"schema":1,"phones":[{"name":"phone","uuid":UUID_A,"state":"running"}]}))
+    });
+    Arc::get_mut(&mut runner).unwrap().interrupt_on_record = Some(f.record_path());
+    let mut config = f.env.base_config(runner, f.signaler.clone(), true);
+    config.x86sim_binary = None;
+    let driver = X86SimDriver::with_config(config);
+    let interrupted = catch_unwind(AssertUnwindSafe(|| {
+        driver.teardown(&f.teardown(TeardownMode::Freeze))
+    }))
+    .unwrap_err();
+    assert_eq!(
+        interrupted.downcast_ref::<&str>(),
+        Some(&"interrupted during cgroup membership check")
+    );
+    assert_eq!(fs::read_to_string(&control).unwrap(), "0\n");
+    let record = f.record();
+    assert_eq!(record["mode"], "cgroup_v2");
+    assert_eq!(record["cgroup_id"], json!([meta.dev(), meta.ino()]));
+    assert_eq!(record["pids"], json!([{"pid":46001,"starttime_ticks":123}]));
+    f.check_pending_freeze();
+
+    // Same journal if interrupted after the write, before frozen 1 is acknowledged.
+    fs::write(&control, "1\n").unwrap();
+    fs::write(group.join("cgroup.procs"), "46001\n46002\n").unwrap();
+    assert!(f.driver.boot(&f.boot()).unwrap_err().ownership_unconfirmed);
+    assert_eq!(fs::read_to_string(&control).unwrap(), "1\n");
+    f.check_pending_freeze();
+    fs::write(group.join("cgroup.procs"), "46001\n").unwrap();
+    let recovered = f.driver.boot(&f.boot()).unwrap();
+    assert_eq!(recovered.transition, LifecycleTransition::Thawed);
+    assert!(!recovered.ownership_confirmed);
+    assert_eq!(fs::read_to_string(control).unwrap(), "0\n");
+    assert!(!f.record_path().exists());
+    assert!(!f.record_path().with_extension("thawing").exists());
+}
+
+#[test]
+fn interrupted_sigstop_journals_each_generation_before_signaling() {
+    for interrupt_at in [46001, 46002] {
+        let f = Fixture::new("running");
+        f.add_process();
+        write_fake_proc(
+            &f.env.proc_root,
+            46002,
+            'R',
+            456,
+            "x86sim",
+            &format!("X86SIM_DEVICE_UUID={UUID_A}"),
+        );
+        f.signaler
+            .interrupt_before_stop
+            .store(interrupt_at, Ordering::SeqCst);
+        let interrupted = catch_unwind(AssertUnwindSafe(|| {
+            f.driver.teardown(&f.teardown(TeardownMode::Freeze))
+        }))
+        .unwrap_err();
+        assert_eq!(interrupted.downcast_ref::<u32>(), Some(&interrupt_at));
+        let mut expected = vec![json!({"pid":46001,"starttime_ticks":123})];
+        if interrupt_at == 46002 {
+            expected.push(json!({"pid":46002,"starttime_ticks":456}));
+            assert_eq!(f.signaler.recorded(), [(46001, ProcessSignal::Stop)]);
+        } else {
+            assert!(f.signaler.recorded().is_empty());
+        }
+        assert_eq!(f.record()["pids"], json!(expected));
+        f.check_pending_freeze();
+        f.signaler.fail_resume.store(true, Ordering::SeqCst);
+        assert!(f.driver.boot(&f.boot()).unwrap_err().ownership_unconfirmed);
+        assert!(
+            f.driver
+                .teardown(&f.teardown(TeardownMode::Stop))
+                .unwrap_err()
+                .ownership_unconfirmed
+        );
+        f.check_pending_freeze();
+        f.signaler.fail_resume.store(false, Ordering::SeqCst);
+        let recovered = f.driver.boot(&f.boot()).unwrap();
+        assert_eq!(recovered.transition, LifecycleTransition::Thawed);
+        assert!(!recovered.ownership_confirmed);
+        assert!(
+            fs::read_to_string(f.env.proc_root.join("46001/stat"))
+                .unwrap()
+                .contains(") R ")
+        );
+        assert!(!f.record_path().exists());
+        assert!(!f.record_path().with_extension("thawing").exists());
     }
 }
 
@@ -2268,22 +2426,62 @@ fn capture_and_restore_surface_failed_temporary_thaw() {
 #[test]
 fn frozen_inventory_without_record_cannot_authorize_operations() {
     let f = Fixture::new("frozen");
-    let boot = BootRequest {
+    f.add_process();
+    let source = Fixture::new("stopped");
+    let snapshot = source
+        .driver
+        .capture(&source.store, &source.request)
+        .unwrap();
+    let restore = RestoreRequest {
         selector: f.request.selector.clone(),
-        preset: None,
-        quick_boot: false,
-        gpu_mode: None,
+        bundle_id: BUNDLE_ID.into(),
+        snapshot_digest: snapshot.snapshot_digest,
+        strict_permissions: false,
+        quiesce_timeout: f.request.quiesce_timeout,
         timeout: TIMEOUT,
     };
     for err in [
         f.driver.capture(&f.store, &f.request).unwrap_err(),
-        f.driver.boot(&boot).unwrap_err(),
+        f.driver.restore(&source.store, &restore).unwrap_err(),
+        f.driver.boot(&f.boot()).unwrap_err(),
         f.driver
             .teardown(&f.teardown(TeardownMode::Freeze))
             .unwrap_err(),
     ] {
         assert_eq!(err.code, DriverErrorCode::QuiescenceFailed);
         assert!(err.ownership_unconfirmed);
+    }
+    assert!(f.signaler.recorded().is_empty());
+    assert!(!f.record_path().exists());
+}
+
+#[test]
+fn verified_record_allows_frozen_inventory_to_reuse_quiescence() {
+    for cgroup in [false, true] {
+        let f = Fixture::new("running");
+        f.add_process();
+        if cgroup {
+            setup_fake_cgroup(&f.env.cg_root, UUID_A, &[46001], true);
+        }
+        let freeze = f.teardown(TeardownMode::Freeze);
+        let frozen = f.driver.teardown(&freeze).unwrap();
+        assert_eq!(frozen.transition, LifecycleTransition::Frozen);
+        assert_eq!(frozen.observation, Observation::Unknown);
+        let record = f.record();
+        assert_eq!(record["frozen"], true);
+        assert_eq!(record["ownership_unconfirmed"], false);
+        let runner = MockRunner::new(Some("/mock/x86sim".into()), |_| {
+            ok_json(json!({"schema":1,"phones":[{"name":"phone","uuid":UUID_A,"state":"frozen"}]}))
+        });
+        let driver = X86SimDriver::with_config(f.env.base_config(runner, f.signaler.clone(), true));
+        let signals = f.signaler.recorded();
+        let snapshot = driver.capture(&f.store, &f.request).unwrap();
+        assert_eq!(snapshot.files_captured, 1);
+        let repeated = driver.teardown(&freeze).unwrap();
+        assert_eq!(repeated.transition, LifecycleTransition::Noop);
+        assert_eq!(repeated.observation, Observation::Unknown);
+        assert_eq!(f.signaler.recorded(), signals);
+        assert_eq!(f.record(), record);
     }
 }
 
