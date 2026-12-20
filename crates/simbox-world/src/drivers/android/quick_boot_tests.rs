@@ -199,14 +199,18 @@ fn quick_boot_never_pins_without_acknowledged_stop_and_resumes_after_expiry() {
         });
         let deadline = Instant::now() + Duration::from_millis(500);
         let mut pinned = false;
+        let mut console = driver
+            .bind_console(Path::new("adb"), &dev, deadline)
+            .unwrap();
         let error = driver
-            .quiesced_quick_boot_pin(Path::new("adb"), &dev, deadline, || {
+            .quiesced_quick_boot_pin(&mut console, &dev, deadline, || {
                 pinned = true;
                 thread::sleep(deadline.saturating_duration_since(Instant::now()));
                 remaining_budget(deadline, Duration::MAX)?;
                 unreachable!()
             })
             .unwrap_err();
+        drop(console);
         server.join().unwrap();
         assert_eq!(pinned, stopped);
         assert_eq!(error.code, expected);

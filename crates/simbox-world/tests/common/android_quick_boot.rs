@@ -143,7 +143,7 @@ pub fn accept_console(listener: &TcpListener) -> (TcpStream, Lines<BufReader<Tcp
     (stream, commands)
 }
 
-/// Capture and rejected restores must resume and disconnect without loading.
+/// Rejected restores must resume and disconnect without loading.
 pub fn pin_console(listener: &TcpListener) -> thread::JoinHandle<()> {
     serve_console(listener.try_clone().unwrap(), None, || unreachable!())
 }

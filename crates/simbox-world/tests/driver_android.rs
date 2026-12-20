@@ -8,7 +8,7 @@ use std::{
     os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
@@ -36,6 +36,10 @@ use simbox_world::{
 #[path = "common/android_quick_boot.rs"]
 mod quick_boot;
 use quick_boot::*;
+
+// A fork in another test can inherit a journal lock until exec, even with
+// CLOEXEC. Keep subprocess launches outside immediate drop/reopen sequences.
+static JOURNAL_REOPEN: RwLock<()> = RwLock::new(());
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 const BUNDLE: &str = "com.example.demo";
@@ -363,6 +367,7 @@ struct FakeAndroidState {
     debuggable_pkgs: BTreeSet<String>,
     guest_data_dir: Option<PathBuf>,
     snapshots: BTreeSet<String>,
+    replace_after_force_stop: bool,
     avd_dir: Option<PathBuf>,
     recorded_cmds: Vec<Vec<String>>,
     /// Optional custom tar bytes to return from `exec-out run-as ... tar`
@@ -518,7 +523,17 @@ impl ToolRunner for FakeAndroidRunner {
                         err_out(1, "error: device not found")
                     }
                 }
-                ["-s", _, "shell", "am", "force-stop", _] => ok_out(""),
+                ["-s", serial, "shell", "am", "force-stop", _] => {
+                    if s.replace_after_force_stop {
+                        let dev = s
+                            .devices
+                            .iter_mut()
+                            .find(|dev| dev.serial == *serial)
+                            .unwrap();
+                        dev.transport_id = Some("99".into());
+                    }
+                    ok_out("")
+                }
                 ["-s", _, "shell", "run-as", pkg, "id"] => {
                     if s.debuggable_pkgs.contains(*pkg) {
                         ok_out("uid=10123(u0_a123) gid=10123(u0_a123)\n")
@@ -667,41 +682,6 @@ impl ToolRunner for FakeAndroidRunner {
                         fs::remove_file(&target).unwrap();
                     }
                     ok_out("")
-                }
-                ["-s", _, "emu", "avd", "snapshot", "list"] => {
-                    let mut out = String::from(
-                        "List of snapshots present on all disks:\nID  TAG  VM SIZE  DATE  VM CLOCK\n",
-                    );
-                    for (idx, tag) in s.snapshots.iter().enumerate() {
-                        out.push_str(&format!(
-                            "{} {} 10M 2026-12-20 12:00:00 00:01:00.000\n",
-                            idx + 1,
-                            tag
-                        ));
-                    }
-                    out.push_str("OK\n");
-                    ok_out(out)
-                }
-                ["-s", _, "emu", "avd", "snapshot", "save", tag] => {
-                    s.snapshots.insert((*tag).to_owned());
-                    if let Some(avd_dir) = &s.avd_dir {
-                        let snap_dir = avd_dir.join("snapshots").join(tag);
-                        fs::create_dir_all(&snap_dir).unwrap();
-                        if !snap_dir.join("snapshot.pb").exists() {
-                            let sdk = avd_dir
-                                .ancestors()
-                                .nth(2)
-                                .unwrap()
-                                .join("sdk")
-                                .join(IMAGE_DIR);
-                            let disk = snap_dir.join("userdata-qemu.img");
-                            fs::write(&disk, b"raw-disk-v1").unwrap();
-                            fs::write(snap_dir.join("snapshot.pb"), snapshot_metadata(&sdk, &disk))
-                                .unwrap();
-                            fs::write(snap_dir.join("ram.bin"), b"ram-payload-bytes-v1").unwrap();
-                        }
-                    }
-                    ok_out("OK\n")
                 }
                 ["-t", tid, "emu", "kill"] => {
                     s.kill_calls += 1;
@@ -1456,9 +1436,60 @@ fn mode_a_restore_reconciled_rollback_and_ambiguous_triad_preservation() {
     );
 }
 
+fn capture_console(
+    listener: &TcpListener,
+    state: &Arc<Mutex<FakeAndroidState>>,
+    tag: &str,
+) -> thread::JoinHandle<()> {
+    let listener = listener.try_clone().unwrap();
+    let state = state.clone();
+    let tag = tag.to_owned();
+    thread::spawn(move || {
+        let (mut stream, mut commands) = accept_console(&listener);
+        stream.write_all(b"OK\n").unwrap();
+        assert_eq!(commands.next().unwrap().unwrap(), "avd name");
+        stream.write_all(b"pixel9\nOK\n").unwrap();
+        assert_eq!(commands.next().unwrap().unwrap(), "avd snapshot list");
+        let existing = state.lock().unwrap().snapshots.clone();
+        for name in &existing {
+            writeln!(stream, "-- {name} 10M 2026-12-20 12:00:00 00:01:00.000").unwrap();
+        }
+        stream.write_all(b"OK\n").unwrap();
+        if existing.contains(&tag) {
+            assert!(commands.next().is_none());
+            return;
+        }
+        assert_eq!(
+            commands.next().unwrap().unwrap(),
+            format!("avd snapshot save {tag}")
+        );
+        let avd = {
+            let mut s = state.lock().unwrap();
+            assert!(s.snapshots.insert(tag.clone()));
+            s.avd_dir.clone().unwrap()
+        };
+        let snap = avd.join("snapshots").join(tag);
+        fs::create_dir_all(&snap).unwrap();
+        if !snap.join("snapshot.pb").exists() {
+            let sdk = avd.ancestors().nth(2).unwrap().join("sdk").join(IMAGE_DIR);
+            let disk = snap.join("userdata-qemu.img");
+            fs::write(&disk, b"raw-disk-v1").unwrap();
+            fs::write(snap.join("snapshot.pb"), snapshot_metadata(&sdk, &disk)).unwrap();
+            fs::write(snap.join("ram.bin"), b"ram-payload-bytes-v1").unwrap();
+        }
+        stream.write_all(b"OK\n").unwrap();
+        for command in ["avd stop", "avd start"] {
+            assert_eq!(commands.next().unwrap().unwrap(), command);
+            stream.write_all(b"OK\n").unwrap();
+        }
+        assert!(commands.next().is_none());
+    })
+}
+
 fn pin_capture(
     driver: &AndroidDriver,
     store: &WorldStore,
+    state: &Arc<Mutex<FakeAndroidState>>,
     listener: &TcpListener,
     tag: &str,
 ) -> DriverResult<CaptureOutcome> {
@@ -1467,7 +1498,7 @@ fn pin_capture(
         "emulator-{}",
         listener.local_addr().unwrap().port()
     ));
-    let server = pin_console(listener);
+    let server = capture_console(listener, state, tag);
     let result = driver.capture(store, &req);
     server.join().unwrap();
     result
@@ -1492,7 +1523,7 @@ fn mode_b_quick_boot_payload_pin_detects_tampered_ram_and_refuses_tag_reuse() {
     let (driver, state, store) = fixture(tmp.path());
     let (listener, selector) = bind_pixel(&state);
     let avd_dir = tmp.path().join("avds/pixel9.avd");
-    let cap = pin_capture(&driver, &store, &listener, "qb1").unwrap();
+    let cap = pin_capture(&driver, &store, &state, &listener, "qb1").unwrap();
     assert_eq!(
         cap.consistency,
         ConsistencyBoundary::QuiescentDeviceSnapshot
@@ -1509,7 +1540,9 @@ fn mode_b_quick_boot_payload_pin_detects_tampered_ram_and_refuses_tag_reuse() {
 
     let mut reuse = capture_request(Some("qb1"));
     reuse.selector = selector.clone();
+    let server = capture_console(&listener, &state, "qb1");
     let reuse_err = driver.capture(&store, &reuse).unwrap_err();
+    server.join().unwrap();
     assert_eq!(reuse_err.code, DriverErrorCode::InvalidInput);
 
     let mut restore = restore_request(cap.snapshot_digest);
@@ -1525,7 +1558,7 @@ fn mode_b_quick_boot_payload_pin_detects_tampered_ram_and_refuses_tag_reuse() {
     let snap_only_pb = avd_dir.join("snapshots/qb_no_ram");
     fs::create_dir_all(&snap_only_pb).unwrap();
     fs::write(snap_only_pb.join("snapshot.pb"), b"pb-only").unwrap();
-    let no_ram_err = pin_capture(&driver, &store, &listener, "qb_no_ram").unwrap_err();
+    let no_ram_err = pin_capture(&driver, &store, &state, &listener, "qb_no_ram").unwrap_err();
     assert_eq!(no_ram_err.code, DriverErrorCode::CapabilityUnsupported);
     assert!(!no_ram_err.requires_reconciliation());
 
@@ -1534,13 +1567,14 @@ fn mode_b_quick_boot_payload_pin_detects_tampered_ram_and_refuses_tag_reuse() {
     fs::write(snap_sym.join("snapshot.pb"), b"pb").unwrap();
     fs::write(snap_sym.join("ram.bin"), b"ram").unwrap();
     symlink(avd_dir.join("config.ini"), snap_sym.join("evil_link")).unwrap();
-    let sym_err = pin_capture(&driver, &store, &listener, "qb_symlink").unwrap_err();
+    let sym_err = pin_capture(&driver, &store, &state, &listener, "qb_symlink").unwrap_err();
     assert_eq!(sym_err.code, DriverErrorCode::ContainerViolation);
     assert!(!sym_err.requires_reconciliation());
 }
 
 #[test]
 fn quick_boot_fake_adb_hashes_only_between_authenticated_stop_and_start() {
+    let _launch = JOURNAL_REOPEN.write().unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     let mut config = pixel_config(&root);
@@ -1558,9 +1592,7 @@ fn quick_boot_fake_adb_hashes_only_between_authenticated_stop_and_start() {
 case "$*" in
     "devices -l") echo "{serial} device transport_id:9" ;;
     "-t 9 emu avd name") echo pixel9 ;;
-    "-t 9 emu avd snapshot list") echo OK ;;
-    "-t 9 shell am force-stop {BUNDLE}") exit 0 ;;
-    "-t 9 emu avd snapshot save paired") : > "$0.saved"; echo OK ;;
+    "-t 9 shell am force-stop {BUNDLE}") : > "$0.stopped" ;;
     "-t 9 shell getprop sys.boot_completed") echo 1 ;;
     *) exit 1 ;;
 esac
@@ -1582,14 +1614,24 @@ esac
     let server = thread::spawn(move || {
         for restore in [false, true] {
             let (mut stream, mut commands) = accept_console(&listener);
-            assert!(adb.with_extension("saved").exists());
             stream
                 .write_all(b"Android Console: Authentication required\nOK\n")
                 .unwrap();
             assert_eq!(commands.next().unwrap().unwrap(), "auth test-token");
-            stream.write_all(b"OK\n").unwrap();
+            stream.write_all(b"OK: authenticated\r\nOK\r\n").unwrap();
             assert_eq!(commands.next().unwrap().unwrap(), "avd name");
-            stream.write_all(b"pixel9\nOK\n").unwrap();
+            stream.write_all(b"pixel9\r\nOK: name\r\nOK\r\n").unwrap();
+            if !restore {
+                assert_eq!(commands.next().unwrap().unwrap(), "avd snapshot list");
+                assert!(!adb.with_extension("stopped").exists());
+                stream.write_all(b"OK\n").unwrap();
+                assert_eq!(
+                    commands.next().unwrap().unwrap(),
+                    "avd snapshot save paired"
+                );
+                assert!(adb.with_extension("stopped").exists());
+                stream.write_all(b"OK: saved\r\nOK\r\n").unwrap();
+            }
             assert_eq!(commands.next().unwrap().unwrap(), "avd stop");
             fs::write(&overlay, &saved).unwrap();
             stream.write_all(b"OK\n").unwrap();
@@ -1601,10 +1643,10 @@ esac
                     commands.next().unwrap().unwrap(),
                     "avd snapshot load paired"
                 );
-                stream.write_all(b"OK\n").unwrap();
+                stream.write_all(b"OK: loaded\r\nOK\r\n").unwrap();
                 for _ in 0..2 {
                     assert_eq!(commands.next().unwrap().unwrap(), "avd name");
-                    stream.write_all(b"pixel9\nOK\n").unwrap();
+                    stream.write_all(b"pixel9\r\nOK: name\r\nOK\r\n").unwrap();
                 }
             }
             assert!(commands.next().is_none());
@@ -1621,62 +1663,172 @@ esac
 }
 
 #[test]
-fn quick_boot_resume_failure_retains_lease_and_reports_pin_failure() {
-    for corrupt in [false, true] {
+fn quick_boot_rechecks_target_after_force_stop_before_console_save() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (driver, state, store) = fixture(tmp.path());
+    let (listener, selector) = bind_pixel(&state);
+    let other = TcpListener::bind("127.0.0.1:0").unwrap();
+    {
+        let mut adb = state.lock().unwrap();
+        adb.devices.push(FakeDevice {
+            avd: "other".into(),
+            transport_id: Some("10".into()),
+            ..pixel_device(&format!("emulator-{}", other.local_addr().unwrap().port()))
+        });
+        adb.replace_after_force_stop = true;
+    }
+    let mut request = capture_request(Some("drift"));
+    request.selector = selector;
+    let server = thread::spawn(move || {
+        let (mut stream, mut commands) = accept_console(&listener);
+        stream.write_all(b"OK\n").unwrap();
+        assert_eq!(commands.next().unwrap().unwrap(), "avd name");
+        stream.write_all(b"pixel9\nOK\n").unwrap();
+        assert_eq!(commands.next().unwrap().unwrap(), "avd snapshot list");
+        stream.write_all(b"OK\n").unwrap();
+        assert!(
+            commands.next().is_none(),
+            "save dispatched after replacement"
+        );
+        assert_no_console_connection(listener);
+    });
+    let error = driver.capture(&store, &request).unwrap_err();
+    server.join().unwrap();
+    assert_eq!(error.code, DriverErrorCode::IdentityMismatch);
+    assert!(!error.requires_reconciliation());
+    assert_no_console_connection(other);
+    let adb = state.lock().unwrap();
+    assert_eq!(adb.devices[0].transport_id.as_deref(), Some("99"));
+    assert!(
+        adb.recorded_cmds
+            .iter()
+            .any(|cmd| cmd == &["adb", "-t", "9", "shell", "am", "force-stop", BUNDLE])
+    );
+    assert!(
+        !adb.recorded_cmds
+            .iter()
+            .any(|cmd| cmd.iter().any(|arg| arg == "snapshot"))
+    );
+}
+
+#[test]
+fn quick_boot_save_refusal_or_missing_ack_never_pauses() {
+    for (reply, code, uncertain) in [
+        (Some("KO: refused\n"), DriverErrorCode::CommandFailed, false),
+        (None, DriverErrorCode::UnconfirmedEffect, true),
+        (Some("OK: saving\r\n"), DriverErrorCode::Timeout, true),
+    ] {
         let tmp = tempfile::tempdir().unwrap();
         let (driver, state, store) = fixture(tmp.path());
         let (listener, selector) = bind_pixel(&state);
-        let avd = paired_layout(tmp.path());
-        let cap = pin_capture(&driver, &store, &listener, "paired").unwrap();
-        if corrupt {
-            fs::write(avd.join("userdata-qemu.img.qcow2"), b"bad header").unwrap();
-        }
-        let mut request = restore_request(cap.snapshot_digest);
+        let mut request = capture_request(Some("missing"));
         request.selector = selector;
-        let root = tmp.path().join("leases");
-        let mut coord = LeaseCoordinator::open_local(&root, &driver, &cap.identity).unwrap();
-        let grant = coord
-            .acquire_leased(
-                &driver,
-                &request.selector,
-                RunId::new("resume").unwrap(),
-                deadline(),
-            )
-            .unwrap();
+        request.timeout = Duration::from_millis(750);
         let server = thread::spawn(move || {
             let (mut stream, mut commands) = accept_console(&listener);
             stream.write_all(b"OK\n").unwrap();
             assert_eq!(commands.next().unwrap().unwrap(), "avd name");
             stream.write_all(b"pixel9\nOK\n").unwrap();
-            assert_eq!(commands.next().unwrap().unwrap(), "avd stop");
-            stream.write_all(b"OK\n").unwrap();
-            assert_eq!(commands.next().unwrap().unwrap(), "avd start");
-            if corrupt {
-                stream.write_all(b"KO: cannot resume\n").unwrap();
+            assert_eq!(commands.next().unwrap().unwrap(), "avd snapshot list");
+            stream.write_all(b"OK: listing\r\nOK\r\n").unwrap();
+            assert_eq!(
+                commands.next().unwrap().unwrap(),
+                "avd snapshot save missing"
+            );
+            if let Some(reply) = reply {
+                stream.write_all(reply.as_bytes()).unwrap();
                 assert!(commands.next().is_none());
-            } // Otherwise drop the response.
+            }
         });
-        let error = coord
-            .restore_leased(&driver, &grant, &store, &request)
-            .unwrap_err();
+        let error = driver.capture(&store, &request).unwrap_err();
         server.join().unwrap();
-        assert_eq!(error.code, DriverErrorCode::UnconfirmedEffect);
-        assert!(error.ownership_unconfirmed);
-        assert!(error.message.contains("avd start"));
-        assert_eq!(error.message.contains("InvalidArtifact"), corrupt);
-        assert_eq!(error.message.contains("pinned snapshot disks"), corrupt);
-        assert_eq!(coord.binding().device, cap.identity);
-        assert!(matches!(
-            coord.snapshot().unwrap().state,
-            SlotState::Leased(_)
-        ));
-        drop(coord);
-        let reopened = LeaseCoordinator::open_local(&root, &driver, &cap.identity).unwrap();
-        assert!(matches!(
-            reopened.snapshot().unwrap().state,
-            SlotState::Recovering(_)
-        ));
+        assert_eq!(error.code, code);
+        assert_eq!(error.ownership_unconfirmed, uncertain);
+        assert!(error.message.contains("avd snapshot save"));
     }
+}
+
+#[test]
+fn quick_boot_resume_failure_retains_lease_and_reports_pin_failure() {
+    check_resume_failure(false, None, DriverErrorCode::UnconfirmedEffect);
+    check_resume_failure(
+        true,
+        Some("KO: cannot resume\n"),
+        DriverErrorCode::UnconfirmedEffect,
+    );
+}
+
+#[test]
+fn quick_boot_stalled_resume_times_out_and_fences_reopened_journal() {
+    // Informational output is not the final acknowledgement.
+    check_resume_failure(true, Some("OK: starting\r\n"), DriverErrorCode::Timeout);
+}
+
+fn check_resume_failure(corrupt: bool, reply: Option<&'static str>, expected: DriverErrorCode) {
+    let _reopen = JOURNAL_REOPEN.read().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let (driver, state, store) = fixture(tmp.path());
+    let driver = driver.with_quick_boot_resume_timeout(Duration::from_millis(300));
+    let (listener, selector) = bind_pixel(&state);
+    let avd = paired_layout(tmp.path());
+    let cap = pin_capture(&driver, &store, &state, &listener, "paired").unwrap();
+    if corrupt {
+        fs::write(avd.join("userdata-qemu.img.qcow2"), b"bad header").unwrap();
+    }
+    let mut request = restore_request(cap.snapshot_digest);
+    request.selector = selector;
+    let root = tmp.path().join("leases");
+    let mut coord = LeaseCoordinator::open_local(&root, &driver, &cap.identity).unwrap();
+    let grant = coord
+        .acquire_leased(
+            &driver,
+            &request.selector,
+            RunId::new("resume").unwrap(),
+            deadline(),
+        )
+        .unwrap();
+    let server = thread::spawn(move || {
+        let (mut stream, mut commands) = accept_console(&listener);
+        stream.write_all(b"OK\n").unwrap();
+        assert_eq!(commands.next().unwrap().unwrap(), "avd name");
+        stream.write_all(b"pixel9\nOK\n").unwrap();
+        assert_eq!(commands.next().unwrap().unwrap(), "avd stop");
+        stream.write_all(b"OK: stopping\r\nOK\r\n").unwrap();
+        assert_eq!(commands.next().unwrap().unwrap(), "avd start");
+        if let Some(reply) = reply {
+            stream.write_all(reply.as_bytes()).unwrap();
+            assert!(commands.next().is_none());
+        }
+    });
+    let error = coord
+        .restore_leased(&driver, &grant, &store, &request)
+        .unwrap_err();
+    server.join().unwrap();
+    assert_eq!(error.code, expected);
+    assert!(error.ownership_unconfirmed);
+    assert!(error.message.contains("avd start"));
+    assert_eq!(error.message.contains("InvalidArtifact"), corrupt);
+    assert_eq!(error.message.contains("pinned snapshot disks"), corrupt);
+    assert_eq!(coord.binding().device, cap.identity);
+    assert!(matches!(
+        coord.snapshot().unwrap().state,
+        SlotState::Leased(_)
+    ));
+    drop(coord);
+    let reopened = LeaseCoordinator::open_local(&root, &driver, &cap.identity).unwrap();
+    assert!(matches!(
+        reopened.snapshot().unwrap().state,
+        SlotState::Recovering(_)
+    ));
+    assert!(matches!(
+        reopened.reconcile_recovering(&driver, &request.selector, deadline()),
+        Err(error) if error.code == DriverErrorCode::LeaseFenced
+    ));
+    state.lock().unwrap().devices.clear();
+    reopened
+        .reconcile_recovering(&driver, &request.selector, deadline())
+        .unwrap();
+    assert_eq!(reopened.snapshot().unwrap().state, SlotState::Idle);
 }
 
 #[test]
@@ -1685,7 +1837,7 @@ fn quick_boot_refuses_identity_drift_and_stop_rejection_before_pinning() {
         let tmp = tempfile::tempdir().unwrap();
         let (driver, state, store) = fixture(tmp.path());
         let (listener, selector) = bind_pixel(&state);
-        let cap = pin_capture(&driver, &store, &listener, "verified").unwrap();
+        let cap = pin_capture(&driver, &store, &state, &listener, "verified").unwrap();
         let mut request = restore_request(cap.snapshot_digest);
         request.selector = selector;
         let root = tmp.path().join("leases");
@@ -1764,7 +1916,7 @@ fn quick_boot_rotation_refreshes_only_the_live_transport_for_the_same_grant() {
         .unwrap();
     let mut capture = capture_request(Some("first"));
     capture.selector = selector.clone();
-    let server = pin_console(&listener);
+    let server = capture_console(&listener, &state, "first");
     let cap = coord
         .capture_leased(&driver, &grant, &store, &capture)
         .unwrap();
@@ -1811,7 +1963,7 @@ fn quick_boot_rotation_refreshes_only_the_live_transport_for_the_same_grant() {
 
     capture.selector = outcome.identity.selector();
     capture.device_snapshot_tag = Some("second".into());
-    let server = pin_console(&listener);
+    let server = capture_console(&listener, &state, "second");
     assert_eq!(
         coord
             .capture_leased(&driver, &grant, &store, &capture)
@@ -1847,7 +1999,7 @@ fn quick_boot_rotation_refreshes_only_the_live_transport_for_the_same_grant() {
     assert!(
         adb.recorded_cmds
             .iter()
-            .any(|cmd| cmd == &["adb", "-t", "6", "emu", "avd", "snapshot", "save", "second"])
+            .any(|cmd| cmd == &["adb", "-t", "6", "shell", "am", "force-stop", BUNDLE])
     );
     assert!(
         adb.recorded_cmds
@@ -1861,7 +2013,7 @@ fn quick_boot_rotation_refuses_a_different_avd_on_the_same_serial() {
     let tmp = tempfile::tempdir().unwrap();
     let (driver, state, store) = fixture(tmp.path());
     let (listener, selector) = bind_pixel(&state);
-    let cap = pin_capture(&driver, &store, &listener, "replaced").unwrap();
+    let cap = pin_capture(&driver, &store, &state, &listener, "replaced").unwrap();
     let mut coord =
         LeaseCoordinator::open_local(&tmp.path().join("leases"), &driver, &cap.identity).unwrap();
     let grant = coord
@@ -1907,7 +2059,7 @@ fn refused_quick_boot_console_allows_clean_lease_release_before_load() {
     let tmp = tempfile::tempdir().unwrap();
     let (driver, state, store) = fixture(tmp.path());
     let (listener, _) = bind_pixel(&state);
-    let capture = pin_capture(&driver, &store, &listener, "qb-refused").unwrap();
+    let capture = pin_capture(&driver, &store, &state, &listener, "qb-refused").unwrap();
 
     let (_socket, serial) = refused_console();
     state.lock().unwrap().devices[0].serial = serial.clone();
@@ -1938,12 +2090,13 @@ fn refused_quick_boot_console_allows_clean_lease_release_before_load() {
 
 #[test]
 fn accepted_quick_boot_load_timeout_keeps_reopened_lease_in_recovery() {
+    let _reopen = JOURNAL_REOPEN.read().unwrap();
     let tmp = tempfile::tempdir().unwrap();
     let (driver, state, store) = fixture(tmp.path());
     fs::create_dir_all(tmp.path().join("guest/files")).unwrap();
     fs::write(tmp.path().join("guest/files/data"), b"original").unwrap();
     let (listener, selector) = bind_pixel(&state);
-    let capture = pin_capture(&driver, &store, &listener, "qb-recovery").unwrap();
+    let capture = pin_capture(&driver, &store, &state, &listener, "qb-recovery").unwrap();
     state.lock().unwrap().timeout_boot_query = true;
     let server = quick_boot_console(listener, "qb-recovery", || "pixel9");
     let identity = selector.expected_identity.clone().unwrap();
@@ -2181,6 +2334,7 @@ fn capture_rejects_symlinks_hardlinks_traversal_special_files_and_outside_roots(
 
 #[test]
 fn real_default_tool_runner_preserves_run_as_broken_pipe_diagnostics() {
+    let _launch = JOURNAL_REOPEN.write().unwrap();
     // Exercise Stage 1's real DefaultToolRunner with a fake `adb` shell script that
     // closes stdin immediately and exits non-zero during `exec-in` (triggering real EPIPE)
     // while streaming a large (>256 KiB) tar payload from a real WorldStore snapshot!
@@ -2542,6 +2696,7 @@ impl Journal for FlakyJournal {
 #[test]
 fn reconnect_cannot_bypass_an_unreconciled_android_lease() -> Result<(), Box<dyn std::error::Error>>
 {
+    let _reopen = JOURNAL_REOPEN.read().unwrap();
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().join("driver-leases");
     let serial = "emulator-5554";
@@ -2890,7 +3045,7 @@ fn quick_boot_pins_internal_snapshot_and_backing_but_excludes_live_writes() {
     let avd = paired_layout(tmp.path());
     let overlay = avd.join("userdata-qemu.img.qcow2");
     let (listener, selector) = bind_pixel(&state);
-    let cap = pin_capture(&driver, &store, &listener, "paired").unwrap();
+    let cap = pin_capture(&driver, &store, &state, &listener, "paired").unwrap();
     let mut req = restore_request(cap.snapshot_digest);
     req.selector = selector;
     let mut live = fs::read(&overlay).unwrap();
@@ -2925,7 +3080,7 @@ fn quick_boot_rejects_relocated_saved_l1_before_load() {
     let (driver, state, store) = fixture(tmp.path());
     let overlay = paired_layout(tmp.path()).join("userdata-qemu.img.qcow2");
     let (listener, selector) = bind_pixel(&state);
-    let cap = pin_capture(&driver, &store, &listener, "paired").unwrap();
+    let cap = pin_capture(&driver, &store, &state, &listener, "paired").unwrap();
     let mut bytes = fs::read(&overlay).unwrap();
     let new_l1 = bytes.len() as u64;
     bytes.extend_from_within(5 * CLUSTER..6 * CLUSTER);
@@ -2973,7 +3128,7 @@ fn quick_boot_handles_v2_and_explicit_standalone_userdata_base() {
         b[4 * CLUSTER + 64 + 56] = b'2';
         fs::write(&overlay, b).unwrap();
         let (listener, selector) = bind_pixel(&state);
-        let cap = pin_capture(&driver, &store, &listener, "paired").unwrap();
+        let cap = pin_capture(&driver, &store, &state, &listener, "paired").unwrap();
         let server = quick_boot_console(listener.try_clone().unwrap(), "paired", || "pixel9");
         let mut req = restore_request(cap.snapshot_digest);
         req.selector = selector;
@@ -3115,7 +3270,7 @@ fn quick_boot_rejects_ambiguous_or_unsafe_internal_snapshots() {
                 assert_no_console_connection(listener);
                 result
             }
-            _ => pin_capture(&driver, &store, &listener, "paired"),
+            _ => pin_capture(&driver, &store, &state, &listener, "paired"),
         };
         assert_eq!(
             result.unwrap_err().code,
@@ -3141,7 +3296,7 @@ fn quick_boot_rejects_incomplete_images_and_external_disk_state() {
     .unwrap();
     fs::write(bad.join("textures.bin"), b"textures").unwrap();
     assert_eq!(
-        pin_capture(&driver, &store, &listener, "textures")
+        pin_capture(&driver, &store, &state, &listener, "textures")
             .unwrap_err()
             .code,
         DriverErrorCode::CapabilityUnsupported
@@ -3157,13 +3312,13 @@ fn quick_boot_rejects_incomplete_images_and_external_disk_state() {
     fs::write(external.join("ram.bin"), b"ram").unwrap();
     fs::write(external.join("unrelated.img"), b"unrelated").unwrap();
     assert_eq!(
-        pin_capture(&driver, &store, &listener, "external")
+        pin_capture(&driver, &store, &state, &listener, "external")
             .unwrap_err()
             .code,
         DriverErrorCode::CapabilityUnsupported
     );
 
-    let cap = pin_capture(&driver, &store, &listener, "valid").unwrap();
+    let cap = pin_capture(&driver, &store, &state, &listener, "valid").unwrap();
     let mut req = restore_request(cap.snapshot_digest);
     req.selector = selector;
     let overlay = avd.join("userdata-qemu.img.qcow2");

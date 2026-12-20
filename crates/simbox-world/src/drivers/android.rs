@@ -55,6 +55,7 @@ const MAX_APK_CENTRAL_DIR_BYTES: usize = 8 * 1024 * 1024;
 const MAX_APK_XML_BYTES: usize = 4 * 1024 * 1024;
 const MAX_APK_INFLATE_RATIO: u64 = 200;
 const MAX_SCAN_ENTRIES: usize = 1024;
+const QUICK_BOOT_RESUME_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_CONSOLE_AUTH_TOKEN_BYTES: usize = 4096;
 const MAX_CONSOLE_RESPONSE_BYTES: usize = 64 * 1024;
 const MAX_PAX_HEADER_BYTES: usize = 64 * 1024;
@@ -140,6 +141,7 @@ pub struct AndroidDriver {
     id: SafeSegment,
     runner: Arc<dyn ToolRunner>,
     config: AndroidDriverConfig,
+    quick_boot_resume_timeout: Duration,
 }
 
 impl AndroidDriver {
@@ -148,11 +150,11 @@ impl AndroidDriver {
         let Ok(id) = SafeSegment::new("local-android") else {
             unreachable!("fixed ASCII node ID is a valid segment")
         };
-        Self {
+        Self::with_config(
             id,
-            runner: Arc::new(DefaultToolRunner),
-            config: AndroidDriverConfig::default(),
-        }
+            Arc::new(DefaultToolRunner),
+            AndroidDriverConfig::default(),
+        )
     }
 
     /// Construct with an injectable `ToolRunner` (defaults to runner-mediated
@@ -163,7 +165,7 @@ impl AndroidDriver {
             poll_interval: Duration::from_millis(1),
             ..AndroidDriverConfig::default()
         };
-        Self { id, runner, config }
+        Self::with_config(id, runner, config)
     }
 
     /// Construct with full explicit configuration and injectable `ToolRunner`.
@@ -173,7 +175,23 @@ impl AndroidDriver {
         mut config: AndroidDriverConfig,
     ) -> Self {
         config.host_os = canonical_host_os(&config.host_os);
-        Self { id, runner, config }
+        Self {
+            id,
+            runner,
+            config,
+            quick_boot_resume_timeout: QUICK_BOOT_RESUME_TIMEOUT,
+        }
+    }
+
+    /// Shorten the independent Quick Boot resume budget. Zero and values
+    /// above 15 seconds use the default so cleanup cannot be disabled.
+    pub fn with_quick_boot_resume_timeout(mut self, timeout: Duration) -> Self {
+        self.quick_boot_resume_timeout = if timeout.is_zero() {
+            QUICK_BOOT_RESUME_TIMEOUT
+        } else {
+            timeout.min(QUICK_BOOT_RESUME_TIMEOUT)
+        };
+        self
     }
 }
 
@@ -1837,19 +1855,29 @@ impl AndroidDriver {
         Self::verify_console_avd(&mut reader, target, deadline)?;
         // A replacement can have the same AVD name. Recheck the transport
         // while holding this exact socket, without opening a second console.
+        self.verify_console_transport(adb, target, deadline)?;
+        Ok(reader)
+    }
+
+    fn verify_console_transport(
+        &self,
+        adb: &Path,
+        target: &ResolvedEmulator,
+        deadline: Instant,
+    ) -> DriverResult<()> {
         let devices = self.adb_devices(adb, deadline)?;
         if !devices.iter().any(|d| {
-            d.serial == *serial
+            d.serial == target.serial
                 && d.adb_state == "device"
                 && d.transport_id.as_ref() == Some(&target.transport_id)
         }) {
             return Err(err(
                 DriverErrorCode::IdentityMismatch,
-                "emulator transport changed during console authentication",
+                "emulator transport changed while the console was bound",
                 None,
             ));
         }
-        Ok(reader)
+        Ok(())
     }
 
     fn verify_console_avd(
@@ -1860,7 +1888,7 @@ impl AndroidDriver {
         let serial = &target.serial;
         let expected_avd = &target.avd_name;
         send_console_line(reader.get_mut(), "avd name", deadline)?;
-        let (name_lines, name_status) = read_console_response(reader, deadline);
+        let (mut name_lines, name_status) = read_console_response(reader, deadline);
         if name_status != ConsoleStatus::Ok {
             return Err(unconfirmed_err(
                 DriverErrorCode::CommandFailed,
@@ -1868,6 +1896,7 @@ impl AndroidDriver {
                 None,
             ));
         }
+        name_lines.retain(|line| !line.starts_with("OK:"));
         let actual_avd = parse_avd_name_output(&name_lines.join("\n"));
         if actual_avd.as_ref() != Some(expected_avd) {
             return Err(err(
@@ -1891,7 +1920,8 @@ impl AndroidDriver {
         let serial = &target.serial;
         let mut reader = self.bind_console(adb, target, deadline)?;
         send_console_line(reader.get_mut(), "kill", deadline)?;
-        let (kill_lines, kill_status) = read_console_response(&mut reader, deadline);
+        let (kill_lines, kill_status) =
+            read_console_reply(&mut reader, deadline, ConsoleReply::Kill);
         if !matches!(kill_status, ConsoleStatus::Ok | ConsoleStatus::Eof) {
             return Err(unconfirmed_err(
                 DriverErrorCode::CommandFailed,
@@ -1938,63 +1968,75 @@ impl AndroidDriver {
         Ok((image, avd, bases))
     }
 
+    // Setup and snapshot listing are read-only. Both the flag and
+    // UnconfirmedEffect independently trigger lease recovery.
+    fn before_quick_boot_effect(mut error: DriverError) -> DriverError {
+        error.ownership_unconfirmed = false;
+        if error.code == DriverErrorCode::UnconfirmedEffect {
+            error.code = DriverErrorCode::IoError;
+        }
+        error
+    }
+
+    fn quick_boot_command(
+        console: &mut BufReader<TcpStream>,
+        dev: &ResolvedEmulator,
+        line: &str,
+        deadline: Instant,
+        refusal: DriverErrorCode,
+    ) -> DriverResult<Vec<String>> {
+        send_console_line(console.get_mut(), line, deadline).map_err(|mut error| {
+            if error.ownership_unconfirmed {
+                error.code = DriverErrorCode::UnconfirmedEffect;
+            }
+            error.message = format!("{line} failed for '{}': {}", dev.serial, error.message);
+            error
+        })?;
+        let (lines, status) = read_console_response(console, deadline);
+        if status == ConsoleStatus::Ok {
+            return Ok(lines);
+        }
+        let message = format!(
+            "bound console {line} failed for '{}' ({status:?})",
+            dev.serial
+        );
+        Err(match status {
+            ConsoleStatus::Ko => err(refusal, message, None),
+            ConsoleStatus::Timeout => unconfirmed_err(DriverErrorCode::Timeout, message, None),
+            _ => unconfirmed_err(DriverErrorCode::UnconfirmedEffect, message, None),
+        })
+    }
+
     /// Keep the verified socket through resume and any subsequent load. The
     /// guest can dirty active QCOW2 clusters even after a successful save.
     fn quiesced_quick_boot_pin(
         &self,
-        adb: &Path,
+        console: &mut BufReader<TcpStream>,
         dev: &ResolvedEmulator,
         deadline: Instant,
         pin: impl FnOnce() -> DriverResult<QuickBootPin>,
-    ) -> DriverResult<(QuickBootPin, BufReader<TcpStream>)> {
-        // No pause dispatched yet. Both the flag and UnconfirmedEffect
-        // independently trigger lease recovery.
-        let mut console = self.bind_console(adb, dev, deadline).map_err(|mut error| {
-            error.ownership_unconfirmed = false;
-            if error.code == DriverErrorCode::UnconfirmedEffect {
-                error.code = DriverErrorCode::IoError;
-            }
-            error
-        })?;
-        let mut command = |line: &str, until| {
-            send_console_line(console.get_mut(), line, until).map_err(|mut error| {
-                if error.ownership_unconfirmed {
-                    error.code = DriverErrorCode::UnconfirmedEffect;
-                }
-                error.message = format!("{line} failed for '{}': {}", dev.serial, error.message);
-                error
-            })?;
-            let (_, status) = read_console_response(&mut console, until);
-            let message = || {
-                format!(
-                    "bound console {line} failed for '{}' ({status:?})",
-                    dev.serial
-                )
-            };
-            match status {
-                ConsoleStatus::Ok => Ok(()),
-                ConsoleStatus::Ko => Err(err(DriverErrorCode::QuiescenceFailed, message(), None)),
-                ConsoleStatus::Timeout => {
-                    Err(unconfirmed_err(DriverErrorCode::Timeout, message(), None))
-                }
-                _ => Err(unconfirmed_err(
-                    DriverErrorCode::UnconfirmedEffect,
-                    message(),
-                    None,
-                )),
-            }
-        };
-        command("avd stop", deadline)?;
+    ) -> DriverResult<QuickBootPin> {
+        Self::quick_boot_command(
+            console,
+            dev,
+            "avd stop",
+            deadline,
+            DriverErrorCode::QuiescenceFailed,
+        )?;
 
         // Never propagate a pin error until we've attempted to resume. The
         // hash may have consumed the entire operation budget.
         let result = pin();
-        if let Err(mut error) = command("avd start", Instant::now() + Duration::from_secs(15)) {
+        let resume_deadline = Instant::now() + self.quick_boot_resume_timeout;
+        if let Err(mut error) = Self::quick_boot_command(
+            console,
+            dev,
+            "avd start",
+            resume_deadline,
+            DriverErrorCode::UnconfirmedEffect,
+        ) {
             // Even a clean refusal leaves the emulator potentially paused.
             error.ownership_unconfirmed = true;
-            if error.code != DriverErrorCode::Timeout {
-                error.code = DriverErrorCode::UnconfirmedEffect;
-            }
             if let Err(pin_error) = result {
                 error
                     .message
@@ -2005,7 +2047,7 @@ impl AndroidDriver {
         }
         let pin = result?;
         remaining_budget(deadline, Duration::MAX)?;
-        Ok((pin, console))
+        Ok(pin)
     }
 
     fn quick_boot_pin(
@@ -2328,26 +2370,20 @@ impl AndroidDriver {
         )?;
 
         self.checkpoint_image(&avd_dir)?;
-        let list_timeout = remaining_budget(deadline, Duration::from_secs(15))?;
-        let mut list_args = dev.args();
-        list_args.extend([
-            "emu".to_owned(),
-            "avd".to_owned(),
-            "snapshot".to_owned(),
-            "list".to_owned(),
-        ]);
-        let list_out = self.run_cmd(adb, list_args, None, 0, list_timeout, DEFAULT_STDIO_LIMIT)?;
-        if list_out.status_code != Some(0) || list_out.stdout_truncated {
-            return Err(err(
-                DriverErrorCode::CommandFailed,
-                format!(
-                    "adb emu avd snapshot list failed: {}",
-                    sanitize_single_line(&String::from_utf8_lossy(&list_out.stderr), 256)
-                ),
-                None,
-            ));
-        }
-        let existing = parse_snapshot_list_tags(&String::from_utf8_lossy(&list_out.stdout));
+        // adb emu can ignore -t and select a different emulator. Keep one
+        // authenticated connection for every console command in this capture.
+        let mut console = self
+            .bind_console(adb, dev, deadline)
+            .map_err(Self::before_quick_boot_effect)?;
+        let list = Self::quick_boot_command(
+            &mut console,
+            dev,
+            "avd snapshot list",
+            deadline.min(Instant::now() + Duration::from_secs(15)),
+            DriverErrorCode::CommandFailed,
+        )
+        .map_err(Self::before_quick_boot_effect)?;
+        let existing = parse_snapshot_list_tags(&list.join("\n"));
         if existing.contains(tag.as_str()) {
             return Err(err(
                 DriverErrorCode::InvalidInput,
@@ -2359,38 +2395,21 @@ impl AndroidDriver {
         let quiesce_deadline = Instant::now() + req.quiesce_timeout.min(req.timeout);
         self.force_stop_app(adb, dev, &req.bundle_id, quiesce_deadline.min(deadline))?;
 
-        let save_timeout = remaining_budget(deadline, Duration::from_secs(120))?;
-        let mut save_args = dev.args();
-        save_args.extend([
-            "emu".to_owned(),
-            "avd".to_owned(),
-            "snapshot".to_owned(),
-            "save".to_owned(),
-            tag.to_string(),
-        ]);
-        let save_out = self.run_cmd(adb, save_args, None, 0, save_timeout, DEFAULT_STDIO_LIMIT)?;
-        let save_stdout = String::from_utf8_lossy(&save_out.stdout);
-        if save_out.status_code != Some(0) || save_stdout.contains("KO:") {
-            return Err(err(
-                DriverErrorCode::CommandFailed,
-                format!(
-                    "adb emu avd snapshot save '{}' failed: {}",
-                    tag,
-                    sanitize_single_line(
-                        &format!(
-                            "{save_stdout} {}",
-                            String::from_utf8_lossy(&save_out.stderr)
-                        ),
-                        256
-                    )
-                ),
-                None,
-            ));
-        }
-
-        let (pin, _) = self.quiesced_quick_boot_pin(adb, dev, deadline, || {
+        // Recheck transport after the shell round trip, still holding the
+        // original socket. Never reconnect to a replacement on this port.
+        self.verify_console_transport(adb, dev, deadline)
+            .map_err(Self::before_quick_boot_effect)?;
+        Self::quick_boot_command(
+            &mut console,
+            dev,
+            &format!("avd snapshot save {tag}"),
+            deadline.min(Instant::now() + Duration::from_secs(120)),
+            DriverErrorCode::CommandFailed,
+        )?;
+        let pin = self.quiesced_quick_boot_pin(&mut console, dev, deadline, || {
             self.quick_boot_pin(&avd_dir, &tag, deadline)
         })?;
+        drop(console);
 
         let work = PrivateTempDir::create(&self.simbox_android_root().join("tmp"), "android-qb")?;
         let empty_src = work.path().join("empty");
@@ -2458,7 +2477,10 @@ impl AndroidDriver {
             deadline,
         )?;
 
-        let (actual, mut console) = self.quiesced_quick_boot_pin(adb, dev, deadline, || {
+        let mut console = self
+            .bind_console(adb, dev, deadline)
+            .map_err(Self::before_quick_boot_effect)?;
+        let actual = self.quiesced_quick_boot_pin(&mut console, dev, deadline, || {
             self.quick_boot_pin(&avd_dir, &pin.qb_tag, deadline)
                 .map_err(|mut e| {
                     if e.code != DriverErrorCode::Timeout {
@@ -2997,9 +3019,22 @@ fn send_console_line(stream: &mut TcpStream, line: &str, deadline: Instant) -> D
         })
 }
 
+enum ConsoleReply {
+    Reusable,
+    Kill,
+}
+
 fn read_console_response(
     reader: &mut BufReader<TcpStream>,
     deadline: Instant,
+) -> (Vec<String>, ConsoleStatus) {
+    read_console_reply(reader, deadline, ConsoleReply::Reusable)
+}
+
+fn read_console_reply(
+    reader: &mut BufReader<TcpStream>,
+    deadline: Instant,
+    reply: ConsoleReply,
 ) -> (Vec<String>, ConsoleStatus) {
     let mut lines = Vec::new();
     let mut total = 0usize;
@@ -3033,7 +3068,11 @@ fn read_console_response(
                     continue;
                 }
                 let decoded = String::from_utf8_lossy(&buf).trim().to_owned();
-                let is_ok = decoded == "OK" || decoded.starts_with("OK:");
+                // An informational OK: line can precede the actual OK. Leaving
+                // that terminator buffered would acknowledge the next command.
+                let is_ok = matches!(buf.as_slice(), b"OK\n" | b"OK\r\n")
+                    || (matches!(reply, ConsoleReply::Kill)
+                        && decoded.starts_with("OK: killing emulator"));
                 let is_ko = decoded.starts_with("KO:");
                 buf.clear();
                 lines.push(decoded);
