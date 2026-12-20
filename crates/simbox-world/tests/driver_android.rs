@@ -418,7 +418,18 @@ impl ToolRunner for FakeAndroidRunner {
         full.extend(spec.args.clone());
         s.recorded_cmds.push(full);
 
-        let args: Vec<&str> = spec.args.iter().map(String::as_str).collect();
+        let mut normalized = spec.args.clone();
+        if normalized.first().map(String::as_str) == Some("-t")
+            && let Some(transport_id) = normalized.get(1)
+            && let Some(device) = s
+                .devices
+                .iter()
+                .find(|device| device.transport_id.as_deref() == Some(transport_id))
+        {
+            normalized[0] = "-s".to_owned();
+            normalized[1] = device.serial.clone();
+        }
+        let args: Vec<&str> = normalized.iter().map(String::as_str).collect();
         match prog.as_str() {
             "emulator" => match args.as_slice() {
                 ["-accel-check"] => {
@@ -508,9 +519,7 @@ impl ToolRunner for FakeAndroidRunner {
                     "tar",
                     "-cf",
                     "-",
-                    "databases",
-                    "shared_prefs",
-                    "files",
+                    roots @ ..,
                 ] => {
                     if !s.debuggable_pkgs.contains(*pkg) {
                         return err_out(1, format!("run-as: package not debuggable: {pkg}\n"));
@@ -519,7 +528,7 @@ impl ToolRunner for FakeAndroidRunner {
                         return ok_out(custom.clone());
                     }
                     let root = s.guest_data_dir.as_ref().unwrap();
-                    let bytes = tar_dir_to_bytes(root, &["databases", "shared_prefs", "files"]);
+                    let bytes = tar_dir_to_bytes(root, roots);
                     ok_out(bytes)
                 }
                 ["-s", _, "shell", "run-as", pkg, "mkdir", "-m", "0700", dir] => {
@@ -595,7 +604,9 @@ impl ToolRunner for FakeAndroidRunner {
                     ok_out(lines.concat())
                 }
                 ["-s", _, "shell", "run-as", _, "test", "-e", path] => {
-                    let root = s.guest_data_dir.as_ref().unwrap();
+                    let Some(root) = s.guest_data_dir.as_ref() else {
+                        return err_out(1, "");
+                    };
                     if root.join(path).exists() {
                         ok_out("")
                     } else {
@@ -1121,6 +1132,14 @@ fn boot_cold_and_already_running_and_apk_install_verification() {
         .install_app(&sel, &apk_path, Some(BUNDLE), TIMEOUT)
         .unwrap();
     assert_eq!(installed_id, outcome.identity);
+    assert!(state.lock().unwrap().recorded_cmds.iter().any(|cmd| {
+        cmd.starts_with(&[
+            "adb".to_owned(),
+            "-t".to_owned(),
+            "7".to_owned(),
+            "install".to_owned(),
+        ])
+    }));
 
     // Mismatched expected_bundle_id refused before invoking adb install.
     let mismatch = driver
@@ -1272,6 +1291,55 @@ fn mode_a_capture_to_worldstore_and_restore_roundtrip_is_byte_exact() {
         .filter(|n| n.starts_with(".simbox-"))
         .collect();
     assert!(leftovers.is_empty(), "leftover temp dirs: {leftovers:?}");
+}
+
+#[test]
+fn mode_a_capture_skips_missing_enrolled_directory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let guest_root = tmp.path().join("guest_app_data");
+    fs::create_dir_all(guest_root.join("shared_prefs")).unwrap();
+    fs::create_dir_all(guest_root.join("files")).unwrap();
+    fs::write(guest_root.join("shared_prefs/prefs.xml"), b"prefs").unwrap();
+
+    let (runner, _state) = FakeAndroidRunner::new(FakeAndroidState {
+        has_adb: true,
+        has_emulator: true,
+        accel_ok: true,
+        devices: vec![FakeDevice {
+            serial: "emulator-5554".to_owned(),
+            avd: "pixel9".to_owned(),
+            transport_id: Some("31".to_owned()),
+            adb_state: "device".to_owned(),
+            boot_completed: true,
+        }],
+        debuggable_pkgs: BTreeSet::from([BUNDLE.to_owned()]),
+        guest_data_dir: Some(guest_root),
+        ..Default::default()
+    });
+    let driver = AndroidDriver::with_config(seg("local-android"), runner, test_config(tmp.path()));
+    let store = WorldStore::open(tmp.path().join("store")).unwrap();
+    let cap = driver
+        .capture(
+            &store,
+            &CaptureRequest {
+                selector: DeviceSelector {
+                    name: seg("pixel9"),
+                    expected_identity: Some(DeviceIdentity::Android {
+                        avd_name: seg("pixel9"),
+                        serial: "emulator-5554".to_owned(),
+                        transport_id: Some("31".to_owned()),
+                    }),
+                },
+                bundle_id: BUNDLE.to_owned(),
+                epoch_ms: 1_700_000_000_001,
+                device_snapshot_tag: None,
+                quiesce_timeout: TIMEOUT,
+                timeout: TIMEOUT,
+            },
+        )
+        .unwrap();
+    assert_eq!(cap.consistency, ConsistencyBoundary::QuiescentAppContainer);
+    assert_eq!(cap.files_captured, 1);
 }
 
 #[test]

@@ -363,6 +363,28 @@ struct ResolvedEmulator {
     state: String,
 }
 
+#[derive(Clone, Debug)]
+struct AdbTarget {
+    serial: String,
+    transport_id: Option<String>,
+}
+
+impl AdbTarget {
+    fn from_device(dev: &ResolvedEmulator) -> Self {
+        Self {
+            serial: dev.serial.clone(),
+            transport_id: dev.transport_id.clone(),
+        }
+    }
+
+    fn args(&self) -> Vec<String> {
+        match &self.transport_id {
+            Some(transport_id) => vec!["-t".to_owned(), transport_id.clone()],
+            None => vec!["-s".to_owned(), self.serial.clone()],
+        }
+    }
+}
+
 impl ResolvedEmulator {
     fn identity(&self) -> DeviceIdentity {
         DeviceIdentity::Android {
@@ -1412,36 +1434,71 @@ impl AndroidDriver {
         }
     }
 
+    fn wait_boot_completed_target(
+        &self,
+        adb: &Path,
+        target: &AdbTarget,
+        deadline: Instant,
+    ) -> DriverResult<()> {
+        loop {
+            let timeout = remaining_budget(deadline, Duration::from_secs(5))?;
+            let mut args = target.args();
+            args.extend([
+                "shell".to_owned(),
+                "getprop".to_owned(),
+                "sys.boot_completed".to_owned(),
+            ]);
+            let out = self.run_cmd(adb, args, None, 0, timeout, DEFAULT_STDIO_LIMIT)?;
+            if out.status_code == Some(0) && String::from_utf8_lossy(&out.stdout).trim() == "1" {
+                return Ok(());
+            }
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(err(
+                    DriverErrorCode::Timeout,
+                    format!(
+                        "timed out waiting for '{}' sys.boot_completed == 1",
+                        target.serial
+                    ),
+                    None,
+                ));
+            };
+            if rem.is_zero() {
+                return Err(err(
+                    DriverErrorCode::Timeout,
+                    format!(
+                        "timed out waiting for '{}' sys.boot_completed == 1",
+                        target.serial
+                    ),
+                    None,
+                ));
+            }
+            thread::sleep(self.config.poll_interval.min(rem));
+        }
+    }
+
     fn force_stop_app(
         &self,
         adb: &Path,
-        serial: &str,
+        target: &AdbTarget,
         pkg: &str,
         deadline: Instant,
     ) -> DriverResult<()> {
         let timeout = remaining_budget(deadline, Duration::from_secs(15))?;
-        let out = self.run_cmd(
-            adb,
-            vec![
-                "-s".to_owned(),
-                serial.to_owned(),
-                "shell".to_owned(),
-                "am".to_owned(),
-                "force-stop".to_owned(),
-                pkg.to_owned(),
-            ],
-            None,
-            0,
-            timeout,
-            DEFAULT_STDIO_LIMIT,
-        )?;
+        let mut args = target.args();
+        args.extend([
+            "shell".to_owned(),
+            "am".to_owned(),
+            "force-stop".to_owned(),
+            pkg.to_owned(),
+        ]);
+        let out = self.run_cmd(adb, args, None, 0, timeout, DEFAULT_STDIO_LIMIT)?;
         if out.status_code != Some(0) {
             return Err(err(
                 DriverErrorCode::QuiescenceFailed,
                 format!(
                     "failed to force-stop '{}' on '{}': {}",
                     pkg,
-                    serial,
+                    target.serial,
                     sanitize_single_line(&String::from_utf8_lossy(&out.stderr), 256)
                 ),
                 Some("Ensure the device is online and the package is installed."),
@@ -1453,26 +1510,19 @@ impl AndroidDriver {
     fn probe_run_as(
         &self,
         adb: &Path,
-        serial: &str,
+        target: &AdbTarget,
         pkg: &str,
         deadline: Instant,
     ) -> DriverResult<()> {
         let timeout = remaining_budget(deadline, Duration::from_secs(10))?;
-        let out = self.run_cmd(
-            adb,
-            vec![
-                "-s".to_owned(),
-                serial.to_owned(),
-                "shell".to_owned(),
-                "run-as".to_owned(),
-                pkg.to_owned(),
-                "id".to_owned(),
-            ],
-            None,
-            0,
-            timeout,
-            DEFAULT_STDIO_LIMIT,
-        )?;
+        let mut args = target.args();
+        args.extend([
+            "shell".to_owned(),
+            "run-as".to_owned(),
+            pkg.to_owned(),
+            "id".to_owned(),
+        ]);
+        let out = self.run_cmd(adb, args, None, 0, timeout, DEFAULT_STDIO_LIMIT)?;
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
         if out.status_code != Some(0) || is_run_as_refusal(&stderr, &stdout) {
@@ -1489,7 +1539,7 @@ impl AndroidDriver {
                 format!(
                     "run-as refused for package '{}' on '{}': {}",
                     pkg,
-                    serial,
+                    target.serial,
                     if detail.is_empty() {
                         "non-debuggable or inaccessible app container"
                     } else {
@@ -1505,15 +1555,14 @@ impl AndroidDriver {
     fn run_as_cmd(
         &self,
         adb: &Path,
-        serial: &str,
+        target: &AdbTarget,
         pkg: &str,
         subargs: &[&str],
         deadline: Instant,
     ) -> DriverResult<CommandOutput> {
         let timeout = remaining_budget(deadline, Duration::from_secs(30))?;
         let mut args = Vec::with_capacity(5 + subargs.len());
-        args.push("-s".to_owned());
-        args.push(serial.to_owned());
+        args.extend(target.args());
         args.push("shell".to_owned());
         args.push("run-as".to_owned());
         args.push(pkg.to_owned());
@@ -1526,12 +1575,12 @@ impl AndroidDriver {
     fn run_as_test_exists(
         &self,
         adb: &Path,
-        serial: &str,
+        target: &AdbTarget,
         pkg: &str,
         path: &str,
         deadline: Instant,
     ) -> DriverResult<bool> {
-        let out = self.run_as_cmd(adb, serial, pkg, &["test", "-e", path], deadline)?;
+        let out = self.run_as_cmd(adb, target, pkg, &["test", "-e", path], deadline)?;
         match out.status_code {
             Some(0) => Ok(true),
             Some(1) => Ok(false),
@@ -1551,12 +1600,12 @@ impl AndroidDriver {
     fn run_as_rm_rf(
         &self,
         adb: &Path,
-        serial: &str,
+        target: &AdbTarget,
         pkg: &str,
         path: &str,
         deadline: Instant,
     ) -> DriverResult<()> {
-        let out = self.run_as_cmd(adb, serial, pkg, &["rm", "-rf", path], deadline)?;
+        let out = self.run_as_cmd(adb, target, pkg, &["rm", "-rf", path], deadline)?;
         if out.status_code != Some(0) {
             return Err(err(
                 DriverErrorCode::CommandFailed,
@@ -1574,13 +1623,13 @@ impl AndroidDriver {
     fn run_as_mv(
         &self,
         adb: &Path,
-        serial: &str,
+        target: &AdbTarget,
         pkg: &str,
         src: &str,
         dst: &str,
         deadline: Instant,
     ) -> DriverResult<()> {
-        let out = self.run_as_cmd(adb, serial, pkg, &["mv", src, dst], deadline)?;
+        let out = self.run_as_cmd(adb, target, pkg, &["mv", src, dst], deadline)?;
         if out.status_code != Some(0) {
             return Err(err(
                 DriverErrorCode::CommandFailed,
@@ -1599,7 +1648,7 @@ impl AndroidDriver {
     fn cleanup_remote_staging(
         &self,
         adb: &Path,
-        serial: &str,
+        target: &AdbTarget,
         pkg: &str,
         stage_name: &str,
         bak_name: &str,
@@ -1607,7 +1656,7 @@ impl AndroidDriver {
     ) -> Vec<String> {
         let mut warnings = Vec::new();
         for dir in [stage_name, bak_name] {
-            if let Err(e) = self.run_as_rm_rf(adb, serial, pkg, dir, deadline) {
+            if let Err(e) = self.run_as_rm_rf(adb, target, pkg, dir, deadline) {
                 warnings.push(format!(
                     "leftover remote staging directory '{dir}' could not be removed: {}",
                     e.message
@@ -1988,36 +2037,36 @@ impl AndroidDriver {
         req: &CaptureRequest,
         deadline: Instant,
     ) -> DriverResult<CaptureOutcome> {
+        let target = AdbTarget::from_device(dev);
         let quiesce_deadline = Instant::now() + req.quiesce_timeout.min(req.timeout);
-        self.force_stop_app(
-            adb,
-            &dev.serial,
-            &req.bundle_id,
-            quiesce_deadline.min(deadline),
-        )?;
-        self.probe_run_as(adb, &dev.serial, &req.bundle_id, deadline)?;
+        self.force_stop_app(adb, &target, &req.bundle_id, quiesce_deadline.min(deadline))?;
+        self.probe_run_as(adb, &target, &req.bundle_id, deadline)?;
 
         let timeout = remaining_budget(deadline, Duration::from_secs(120))?;
-        let out = self.run_cmd(
-            adb,
-            vec![
-                "-s".to_owned(),
-                dev.serial.clone(),
-                "exec-out".to_owned(),
-                "run-as".to_owned(),
-                req.bundle_id.clone(),
-                "tar".to_owned(),
-                "-cf".to_owned(),
-                "-".to_owned(),
-                "databases".to_owned(),
-                "shared_prefs".to_owned(),
-                "files".to_owned(),
-            ],
-            None,
-            0,
-            timeout,
-            TAR_STREAM_LIMIT,
-        )?;
+        let mut enrolled_dirs = Vec::with_capacity(3);
+        for root in ["databases", "shared_prefs", "files"] {
+            if self.run_as_test_exists(adb, &target, &req.bundle_id, root, deadline)? {
+                enrolled_dirs.push(root);
+            }
+        }
+        if enrolled_dirs.is_empty() {
+            return Err(err(
+                DriverErrorCode::ContainerViolation,
+                "Android app container has none of the enrolled data directories",
+                None,
+            ));
+        }
+        let mut args = target.args();
+        args.extend([
+            "exec-out".to_owned(),
+            "run-as".to_owned(),
+            req.bundle_id.clone(),
+            "tar".to_owned(),
+            "-cf".to_owned(),
+            "-".to_owned(),
+        ]);
+        args.extend(enrolled_dirs.into_iter().map(str::to_owned));
+        let out = self.run_cmd(adb, args, None, 0, timeout, TAR_STREAM_LIMIT)?;
         if out.stdout_truncated {
             return Err(err(
                 DriverErrorCode::ContainerViolation,
@@ -2103,6 +2152,7 @@ impl AndroidDriver {
         req: &CaptureRequest,
         deadline: Instant,
     ) -> DriverResult<CaptureOutcome> {
+        let target = AdbTarget::from_device(dev);
         let tag = SafeSegment::new(raw_tag).map_err(|_| {
             err(
                 DriverErrorCode::InvalidInput,
@@ -2131,21 +2181,14 @@ impl AndroidDriver {
 
         self.checkpoint_image(&avd_dir)?;
         let list_timeout = remaining_budget(deadline, Duration::from_secs(15))?;
-        let list_out = self.run_cmd(
-            adb,
-            vec![
-                "-s".to_owned(),
-                dev.serial.clone(),
-                "emu".to_owned(),
-                "avd".to_owned(),
-                "snapshot".to_owned(),
-                "list".to_owned(),
-            ],
-            None,
-            0,
-            list_timeout,
-            DEFAULT_STDIO_LIMIT,
-        )?;
+        let mut list_args = target.args();
+        list_args.extend([
+            "emu".to_owned(),
+            "avd".to_owned(),
+            "snapshot".to_owned(),
+            "list".to_owned(),
+        ]);
+        let list_out = self.run_cmd(adb, list_args, None, 0, list_timeout, DEFAULT_STDIO_LIMIT)?;
         if list_out.status_code != Some(0) || list_out.stdout_truncated {
             return Err(err(
                 DriverErrorCode::CommandFailed,
@@ -2166,30 +2209,18 @@ impl AndroidDriver {
         }
 
         let quiesce_deadline = Instant::now() + req.quiesce_timeout.min(req.timeout);
-        self.force_stop_app(
-            adb,
-            &dev.serial,
-            &req.bundle_id,
-            quiesce_deadline.min(deadline),
-        )?;
+        self.force_stop_app(adb, &target, &req.bundle_id, quiesce_deadline.min(deadline))?;
 
         let save_timeout = remaining_budget(deadline, Duration::from_secs(120))?;
-        let save_out = self.run_cmd(
-            adb,
-            vec![
-                "-s".to_owned(),
-                dev.serial.clone(),
-                "emu".to_owned(),
-                "avd".to_owned(),
-                "snapshot".to_owned(),
-                "save".to_owned(),
-                tag.to_string(),
-            ],
-            None,
-            0,
-            save_timeout,
-            DEFAULT_STDIO_LIMIT,
-        )?;
+        let mut save_args = target.args();
+        save_args.extend([
+            "emu".to_owned(),
+            "avd".to_owned(),
+            "snapshot".to_owned(),
+            "save".to_owned(),
+            tag.to_string(),
+        ]);
+        let save_out = self.run_cmd(adb, save_args, None, 0, save_timeout, DEFAULT_STDIO_LIMIT)?;
         let save_stdout = String::from_utf8_lossy(&save_out.stdout);
         if save_out.status_code != Some(0) || save_stdout.contains("KO:") {
             return Err(err(
@@ -2261,6 +2292,7 @@ impl AndroidDriver {
         warnings: Vec<String>,
         deadline: Instant,
     ) -> DriverResult<RestoreOutcome> {
+        let target = AdbTarget::from_device(dev);
         let avd_dir = self.locate_avd_dir(&dev.avd_name).ok_or_else(|| {
             err(
                 DriverErrorCode::InvalidArtifact,
@@ -2304,22 +2336,15 @@ impl AndroidDriver {
         }
 
         let load_timeout = remaining_budget(deadline, Duration::from_secs(120))?;
-        let load_out = self.run_cmd(
-            adb,
-            vec![
-                "-s".to_owned(),
-                dev.serial.clone(),
-                "emu".to_owned(),
-                "avd".to_owned(),
-                "snapshot".to_owned(),
-                "load".to_owned(),
-                pin.qb_tag.to_string(),
-            ],
-            None,
-            0,
-            load_timeout,
-            DEFAULT_STDIO_LIMIT,
-        )?;
+        let mut load_args = target.args();
+        load_args.extend([
+            "emu".to_owned(),
+            "avd".to_owned(),
+            "snapshot".to_owned(),
+            "load".to_owned(),
+            pin.qb_tag.to_string(),
+        ]);
+        let load_out = self.run_cmd(adb, load_args, None, 0, load_timeout, DEFAULT_STDIO_LIMIT)?;
         let load_stdout = String::from_utf8_lossy(&load_out.stdout);
         if load_out.status_code != Some(0) || load_stdout.contains("KO:") {
             return Err(err(
@@ -2338,7 +2363,7 @@ impl AndroidDriver {
                 None,
             ));
         }
-        self.wait_boot_completed(adb, &dev.serial, deadline)?;
+        self.wait_boot_completed_target(adb, &target, deadline)?;
         Ok(RestoreOutcome {
             identity: dev.identity(),
             files_restored: 0,
@@ -2364,9 +2389,10 @@ impl AndroidDriver {
         deadline: Instant,
     ) -> DriverResult<RestoreOutcome> {
         let pkg = &req.bundle_id;
+        let target = AdbTarget::from_device(dev);
         let quiesce_deadline = Instant::now() + req.quiesce_timeout.min(req.timeout);
-        self.force_stop_app(adb, &dev.serial, pkg, quiesce_deadline.min(deadline))?;
-        self.probe_run_as(adb, &dev.serial, pkg, deadline)?;
+        self.force_stop_app(adb, &target, pkg, quiesce_deadline.min(deadline))?;
+        self.probe_run_as(adb, &target, pkg, deadline)?;
 
         let (tar_bytes, expected_digests) = build_android_restore_tar(unpacked_dir)?;
         if tar_bytes.len() > MAX_SIMSTATE_DATA_BYTES as usize {
@@ -2384,7 +2410,7 @@ impl AndroidDriver {
         for dir_name in [&stage_name, &bak_name] {
             let out = self.run_as_cmd(
                 adb,
-                &dev.serial,
+                &target,
                 pkg,
                 &["mkdir", "-m", "0700", dir_name],
                 deadline,
@@ -2392,7 +2418,7 @@ impl AndroidDriver {
             if out.status_code != Some(0) {
                 let _ = self.cleanup_remote_staging(
                     adb,
-                    &dev.serial,
+                    &target,
                     pkg,
                     &stage_name,
                     &bak_name,
@@ -2413,18 +2439,20 @@ impl AndroidDriver {
         let stream_timeout = remaining_budget(deadline, Duration::from_secs(120))?;
         let exec_in_res = self.run_cmd(
             adb,
-            vec![
-                "-s".to_owned(),
-                dev.serial.clone(),
-                "exec-in".to_owned(),
-                "run-as".to_owned(),
-                pkg.clone(),
-                "tar".to_owned(),
-                "-xf".to_owned(),
-                "-".to_owned(),
-                "-C".to_owned(),
-                stage_name.clone(),
-            ],
+            {
+                let mut args = target.args();
+                args.extend([
+                    "exec-in".to_owned(),
+                    "run-as".to_owned(),
+                    pkg.clone(),
+                    "tar".to_owned(),
+                    "-xf".to_owned(),
+                    "-".to_owned(),
+                    "-C".to_owned(),
+                    stage_name.clone(),
+                ]);
+                args
+            },
             Some(tar_bytes.clone()),
             MAX_SIMSTATE_DATA_BYTES as usize,
             stream_timeout,
@@ -2440,19 +2468,21 @@ impl AndroidDriver {
                 let retry_timeout = remaining_budget(deadline, Duration::from_secs(120))?;
                 self.run_cmd(
                     adb,
-                    vec![
-                        "-s".to_owned(),
-                        dev.serial.clone(),
-                        "shell".to_owned(),
-                        "-T".to_owned(),
-                        "run-as".to_owned(),
-                        pkg.clone(),
-                        "tar".to_owned(),
-                        "-xf".to_owned(),
-                        "-".to_owned(),
-                        "-C".to_owned(),
-                        stage_name.clone(),
-                    ],
+                    {
+                        let mut args = target.args();
+                        args.extend([
+                            "shell".to_owned(),
+                            "-T".to_owned(),
+                            "run-as".to_owned(),
+                            pkg.clone(),
+                            "tar".to_owned(),
+                            "-xf".to_owned(),
+                            "-".to_owned(),
+                            "-C".to_owned(),
+                            stage_name.clone(),
+                        ]);
+                        args
+                    },
                     Some(tar_bytes),
                     MAX_SIMSTATE_DATA_BYTES as usize,
                     retry_timeout,
@@ -2466,7 +2496,7 @@ impl AndroidDriver {
             Err(e) => {
                 let _ = self.cleanup_remote_staging(
                     adb,
-                    &dev.serial,
+                    &target,
                     pkg,
                     &stage_name,
                     &bak_name,
@@ -2476,14 +2506,8 @@ impl AndroidDriver {
             }
         };
         if stream_out.status_code != Some(0) {
-            let _ = self.cleanup_remote_staging(
-                adb,
-                &dev.serial,
-                pkg,
-                &stage_name,
-                &bak_name,
-                deadline,
-            );
+            let _ =
+                self.cleanup_remote_staging(adb, &target, pkg, &stage_name, &bak_name, deadline);
             let stderr = String::from_utf8_lossy(&stream_out.stderr);
             let stdout = String::from_utf8_lossy(&stream_out.stdout);
             if is_run_as_refusal(&stderr, &stdout) {
@@ -2509,36 +2533,25 @@ impl AndroidDriver {
         }
 
         // Verify exact staged file inventory & SHA-256 digests BEFORE touching live roots.
-        if let Err(e) = self.verify_remote_staging(
-            adb,
-            &dev.serial,
-            pkg,
-            &stage_name,
-            &expected_digests,
-            deadline,
-        ) {
-            let _ = self.cleanup_remote_staging(
-                adb,
-                &dev.serial,
-                pkg,
-                &stage_name,
-                &bak_name,
-                deadline,
-            );
+        if let Err(e) =
+            self.verify_remote_staging(adb, &target, pkg, &stage_name, &expected_digests, deadline)
+        {
+            let _ =
+                self.cleanup_remote_staging(adb, &target, pkg, &stage_name, &bak_name, deadline);
             return Err(e);
         }
 
         // Probe initial existence of every enrolled root before any swap.
         let mut initial_exists = BTreeMap::new();
         for root in ENROLLED_ROOTS {
-            match self.run_as_test_exists(adb, &dev.serial, pkg, root, deadline) {
+            match self.run_as_test_exists(adb, &target, pkg, root, deadline) {
                 Ok(exists) => {
                     initial_exists.insert(root, exists);
                 }
                 Err(e) => {
                     let _ = self.cleanup_remote_staging(
                         adb,
-                        &dev.serial,
+                        &target,
                         pkg,
                         &stage_name,
                         &bak_name,
@@ -2557,13 +2570,13 @@ impl AndroidDriver {
             dispatched_roots.push(root);
             if initial_exists.get(root).copied().unwrap_or(false) {
                 let bak_target = format!("{bak_name}/{root}");
-                if let Err(e) = self.run_as_mv(adb, &dev.serial, pkg, root, &bak_target, deadline) {
+                if let Err(e) = self.run_as_mv(adb, &target, pkg, root, &bak_target, deadline) {
                     swap_error = Some(e);
                     break;
                 }
             }
             let staged_src = format!("{stage_name}/{root}");
-            if let Err(e) = self.run_as_mv(adb, &dev.serial, pkg, &staged_src, root, deadline) {
+            if let Err(e) = self.run_as_mv(adb, &target, pkg, &staged_src, root, deadline) {
                 swap_error = Some(e);
                 break;
             }
@@ -2573,7 +2586,7 @@ impl AndroidDriver {
             let rollback_deadline = Instant::now() + Duration::from_secs(30);
             self.reconcile_restore_rollback(
                 adb,
-                &dev.serial,
+                &target,
                 pkg,
                 &dispatched_roots,
                 &initial_exists,
@@ -2583,7 +2596,7 @@ impl AndroidDriver {
             )?;
             let _ = self.cleanup_remote_staging(
                 adb,
-                &dev.serial,
+                &target,
                 pkg,
                 &stage_name,
                 &bak_name,
@@ -2594,7 +2607,7 @@ impl AndroidDriver {
 
         warnings.extend(self.cleanup_remote_staging(
             adb,
-            &dev.serial,
+            &target,
             pkg,
             &stage_name,
             &bak_name,
@@ -2615,7 +2628,7 @@ impl AndroidDriver {
     fn verify_remote_staging(
         &self,
         adb: &Path,
-        serial: &str,
+        target: &AdbTarget,
         pkg: &str,
         stage_name: &str,
         expected: &BTreeMap<String, String>,
@@ -2623,11 +2636,9 @@ impl AndroidDriver {
     ) -> DriverResult<()> {
         // adb shell joins argv. Only the generated stage name crosses that
         // boundary. Guest find passes filenames directly to sha256sum via exec.
-        let output = self.run_cmd(
-            adb,
+        let mut args = target.args();
+        args.extend(
             [
-                "-s",
-                serial,
                 "shell",
                 "run-as",
                 pkg,
@@ -2641,8 +2652,11 @@ impl AndroidDriver {
                 "+",
             ]
             .into_iter()
-            .map(str::to_owned)
-            .collect(),
+            .map(str::to_owned),
+        );
+        let output = self.run_cmd(
+            adb,
+            args,
             None,
             0,
             remaining_budget(deadline, Duration::from_secs(30))?,
@@ -2688,7 +2702,7 @@ impl AndroidDriver {
     fn reconcile_restore_rollback(
         &self,
         adb: &Path,
-        serial: &str,
+        target: &AdbTarget,
         pkg: &str,
         dispatched_roots: &[&str],
         initial_exists: &BTreeMap<&str, bool>,
@@ -2700,9 +2714,9 @@ impl AndroidDriver {
             let bak_path = format!("{bak_name}/{root}");
             let stage_path = format!("{stage_name}/{root}");
             let probe = (
-                self.run_as_test_exists(adb, serial, pkg, root, deadline),
-                self.run_as_test_exists(adb, serial, pkg, &bak_path, deadline),
-                self.run_as_test_exists(adb, serial, pkg, &stage_path, deadline),
+                self.run_as_test_exists(adb, target, pkg, root, deadline),
+                self.run_as_test_exists(adb, target, pkg, &bak_path, deadline),
+                self.run_as_test_exists(adb, target, pkg, &stage_path, deadline),
             );
             let (live, backup, staging) = match probe {
                 (Ok(l), Ok(b), Ok(s)) => (l, b, s),
@@ -2722,7 +2736,7 @@ impl AndroidDriver {
                 // Step A backed up live -> backup, Step B did not install live.
                 (_, false, true, _) => {
                     if self
-                        .run_as_mv(adb, serial, pkg, &bak_path, root, deadline)
+                        .run_as_mv(adb, target, pkg, &bak_path, root, deadline)
                         .is_err()
                     {
                         return Err(unconfirmed_err(
@@ -2736,9 +2750,9 @@ impl AndroidDriver {
                 }
                 // Step B installed staged -> live, original intact in backup.
                 (_, true, true, false) => {
-                    if self.run_as_rm_rf(adb, serial, pkg, root, deadline).is_err()
+                    if self.run_as_rm_rf(adb, target, pkg, root, deadline).is_err()
                         || self
-                            .run_as_mv(adb, serial, pkg, &bak_path, root, deadline)
+                            .run_as_mv(adb, target, pkg, &bak_path, root, deadline)
                             .is_err()
                     {
                         return Err(unconfirmed_err(
@@ -2752,7 +2766,7 @@ impl AndroidDriver {
                 }
                 // Initially-absent root was installed: remove live to return to absent.
                 (false, true, false, false) => {
-                    if self.run_as_rm_rf(adb, serial, pkg, root, deadline).is_err() {
+                    if self.run_as_rm_rf(adb, target, pkg, root, deadline).is_err() {
                         return Err(unconfirmed_err(
                             DriverErrorCode::UnconfirmedEffect,
                             format!(
@@ -3144,6 +3158,11 @@ impl WorldDriver for AndroidDriver {
         }
         let adb = self.require_adb()?;
         let emulator = self.require_emulator()?;
+        let _avd_lock = AvdLockGuard::acquire(
+            &self.simbox_android_root().join("locks"),
+            &req.selector.name,
+            deadline,
+        )?;
 
         // Pre-boot attachment snapshot.
         let pre_inv = self.scan_adb_inventory(&adb, deadline)?;
@@ -3427,20 +3446,17 @@ impl WorldDriver for AndroidDriver {
 
         let adb = self.require_adb()?;
         let dev = self.resolve_running_device(&adb, selector, deadline)?;
+        let target = AdbTarget::from_device(&dev);
 
         let install_dir = cow::directory(work.path(), false)?;
         cow::ensure_owned(&install_dir, OsStr::new("app.apk"), &staged)?;
         let install_timeout = remaining_budget(deadline, timeout)?;
         // Never pass `--` before `<abs_apk>`: `adb` forwards `--` to `pm` before `-S`.
+        let mut install_args = target.args();
+        install_args.extend(["install".to_owned(), "-r".to_owned(), apk_arg.to_owned()]);
         let out = self.run_cmd(
             &adb,
-            vec![
-                "-s".to_owned(),
-                dev.serial.clone(),
-                "install".to_owned(),
-                "-r".to_owned(),
-                apk_arg.to_owned(),
-            ],
+            install_args,
             None,
             0,
             install_timeout,
@@ -4016,7 +4032,7 @@ pub fn inspect_apk_package(file: &mut File) -> DriverResult<String> {
             ));
         }
         let zip64_off = read_u64_le(&loc, 8)?;
-        if zip64_off + 56 > file_len {
+        if zip64_off.checked_add(56).is_none_or(|end| end > file_len) {
             return Err(err(
                 DriverErrorCode::InvalidArtifact,
                 "ZIP64 EOCD record out of bounds",
@@ -4180,7 +4196,11 @@ pub fn inspect_apk_package(file: &mut File) -> DriverResult<String> {
         ));
     }
 
-    if entry.local_offset + 30 > file_len {
+    if entry
+        .local_offset
+        .checked_add(30)
+        .is_none_or(|end| end > file_len)
+    {
         return Err(err(
             DriverErrorCode::InvalidArtifact,
             "APK local file header out of bounds",
