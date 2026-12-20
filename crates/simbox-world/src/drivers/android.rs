@@ -5061,7 +5061,10 @@ mod tests {
 
     #[test]
     fn successful_launch_reaper_collects_exited_child() -> Result<(), Box<dyn std::error::Error>> {
-        let child = Command::new("/bin/true").process_group(0).spawn()?;
+        let child = Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .process_group(0)
+            .spawn()?;
         let pid = Pid::from_raw(child.id() as i32).ok_or("invalid child PID")?;
         reap_on_exit(child)?;
         let deadline = Instant::now() + Duration::from_secs(5);

@@ -322,40 +322,34 @@ fn all_backends_steps_and_policies_distinguish_absence_from_refusal() {
 }
 
 #[test]
-fn offline_stubs_have_no_steps_and_no_effects() {
-    let stubs: Vec<Box<dyn WorldDriver>> = vec![
-        Box::new(android::AndroidDriver::new_default()),
-        Box::new(x86sim::X86SimDriver::new_default()),
-    ];
-    for driver in &stubs {
-        assert_eq!(
-            driver.teardown(&teardown("a")).unwrap_err().code,
-            DriverErrorCode::CapabilityUnsupported
-        );
-    }
-    let registry = DriverRegistry::from_drivers(stubs).unwrap();
-    let reports = registry.probe_all(deadline());
-    assert_eq!(reports.len(), 2);
-    for r in reports {
-        if r.node.backend == Android {
-            assert!(r.licensing_notice.is_none());
-            continue;
-        }
-        assert!(!r.node.ready && r.node.supported_steps.is_empty());
-        assert!(matches!(
-            r.readiness,
-            DriverReadiness::Offline | DriverReadiness::Unsupported
-        ));
-        assert!(r.licensing_notice.is_some());
-    }
-    // The live Android driver may be ready on an SDK-equipped host.
-    let offline = DriverRegistry::from_drivers(vec![
-        Box::new(mac_native::MacNativeDriver::new_default()),
-        Box::new(x86sim::X86SimDriver::new_default()),
-    ])
-    .unwrap();
+fn android_rejects_teardown_for_x86sim_identity() {
+    let driver = android::AndroidDriver::new_default();
     assert_eq!(
-        route(&offline, Boot, &PolicyConfig::default()),
+        driver.teardown(&teardown("a")).unwrap_err().code,
+        DriverErrorCode::IdentityMismatch
+    );
+}
+
+#[test]
+fn x86sim_stub_has_no_steps_and_no_effects() {
+    let driver = x86sim::X86SimDriver::new_default();
+    assert_eq!(
+        driver.teardown(&teardown("a")).unwrap_err().code,
+        DriverErrorCode::CapabilityUnsupported
+    );
+    let registry = DriverRegistry::from_drivers(vec![Box::new(driver)]).unwrap();
+    let reports = registry.probe_all(deadline());
+    assert_eq!(reports.len(), 1);
+    let report = &reports[0];
+    assert_eq!(report.node.backend, LinuxX86Sim);
+    assert!(!report.node.ready && report.node.supported_steps.is_empty());
+    assert!(matches!(
+        report.readiness,
+        DriverReadiness::Offline | DriverReadiness::Unsupported
+    ));
+    assert!(report.licensing_notice.is_some());
+    assert_eq!(
+        route(&registry, Boot, &PolicyConfig::default()),
         Err(DriverErrorCode::MissingCapability)
     );
 }
