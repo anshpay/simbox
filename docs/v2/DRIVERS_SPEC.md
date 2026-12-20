@@ -19,10 +19,9 @@ simbox-kernel → simbox-world (drivers::{mod, android, x86sim, mac_native}) →
 - `simbox-kernel` remains 100% pure (zero filesystem, subprocess, wall clock, randomness, or transport). All routing, provenance, manifest, and lease-fencing decisions flow from `simbox-kernel`.
 - `simbox-world` keeps `#![forbid(unsafe_code)]`, `#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used, clippy::panic))]`, Rust Edition 2024, and zero Python dependency.
 - No driver module may import another driver module (`android`, `x86sim`, `mac_native` import only `crate::drivers::*`, `crate::{cow, world, clock}`, and `simbox_kernel::*`).
-- **Workspace dependency delta for `v0.3.0`:**
-  - Add `thiserror = "2"` to `crates/simbox-world/Cargo.toml` (already in workspace via `simbox-kernel` and `simbox-verify`).
+- **Workspace dependency delta for `v0.3.0` (owned exclusively by Stage 1):**
+  - Add `thiserror = "2"` and an audited inflate crate (`flate2`) for Android APK binary AXML inspection (`android.rs`, bounded to 8 MiB ZIP central directory, 4 MiB manifest, and 200× compression-ratio cap — matching `src/simbox/fabric/apk_manifest.py`) to `crates/simbox-world/Cargo.toml`, and commit the resulting `Cargo.lock` in Stage 1 so all parallel Stage 2A/2B/2C lanes build cleanly under `--locked`.
   - Keep subprocess execution on `std::process::Command` with bounded pipe readers and process-group teardown (no `shell=True`, no `sh -c`, no extra runtime crates).
-  - For Android APK binary AXML inspection (`android.rs`), use a single audited inflate crate (`flate2` or pure-Rust deflate) with strict ZIP central-directory (8 MiB), manifest (4 MiB), and compression-ratio (200×) caps — matching `src/simbox/fabric/apk_manifest.py`.
 
 ### 1.2 Exact File Layout & Zero-Overlap Parallelization Plan
 
@@ -30,13 +29,16 @@ Once `v0.2.0` is live, work executes in three stages so **three engineers implem
 
 | Stage | PR | Exact Files Touched | Owner / Parallelism |
 | --- | --- | --- | --- |
-| **Stage 1: Trait & Harness Foundation** | `v0.3.0-drivers-core` | `crates/simbox-world/Cargo.toml`, `crates/simbox-world/src/lib.rs`, `crates/simbox-world/src/drivers/mod.rs` (defines trait, types, shared container staging, bounded subprocess runner, `ToolRunner`, empty feature-gated or stub module declarations) | Single owner — merges first |
+| **Stage 1: Trait, Core Plumbing & Compiling Stubs** | `v0.3.0-drivers-core` | `Cargo.lock`, `crates/simbox-world/Cargo.toml`, `crates/simbox-world/src/lib.rs`, `crates/simbox-world/src/cow.rs`, `crates/simbox-world/src/world.rs`, `crates/simbox-world/src/drivers/mod.rs`, `crates/simbox-world/src/drivers/android.rs` (stub), `crates/simbox-world/src/drivers/x86sim.rs` (stub), `crates/simbox-world/src/drivers/mac_native.rs` (stub), `crates/simbox-world/tests/drivers_core.rs` | Single owner — merges first |
 | **Stage 2A: Android Driver** | `v0.3.0-driver-android` | `crates/simbox-world/src/drivers/android.rs`, `crates/simbox-world/tests/driver_android.rs` | Engineer A (parallel) |
 | **Stage 2B: Linux `x86sim` Driver** | `v0.3.0-driver-x86sim` | `crates/simbox-world/src/drivers/x86sim.rs`, `crates/simbox-world/tests/driver_x86sim.rs` | Engineer B (parallel) |
 | **Stage 2C: `mac-native` Driver** | `v0.3.0-driver-mac-native` | `crates/simbox-world/src/drivers/mac_native.rs`, `crates/simbox-world/tests/driver_mac_native.rs` | Engineer C (parallel) |
 | **Stage 3: Wiring, CLI/MCP & Parity** | `v0.3.0-drivers-wire` | `crates/simbox-verify/src/session.rs`, `crates/simbox-cli/src/{lib.rs,mcp.rs}`, `docs/PARITY.md` | Single owner — merges after 2A/2B/2C |
 
-> **Zero-overlap guarantee:** Stage 1 commits empty placeholder structs (`AndroidDriver`, `X86SimDriver`, `MacNativeDriver`) inside `android.rs`, `x86sim.rs`, and `mac_native.rs` (returning `DriverErrorCode::CapabilityUnsupported`) and wires `pub mod drivers;` in `crates/simbox-world/src/lib.rs` and `DriverRegistry::default_local()` in `drivers/mod.rs`. Stage 2A, 2B, and 2C each edit **only** their own driver `.rs` file and their own integration test file.
+> **Stage 1 Exit Gate (mandatory before splitting into Stage 2A/2B/2C):**
+> 1. Stage 1 commits ALL driver crate dependencies and `Cargo.lock`, plus compiling placeholder structs (`AndroidDriver`, `X86SimDriver`, `MacNativeDriver`) inside `drivers/{android,x86sim,mac_native}.rs` returning `DriverErrorCode::CapabilityUnsupported`. Stage 2A, 2B, and 2C NEVER edit `Cargo.toml`, `Cargo.lock`, `lib.rs`, or `drivers/mod.rs`.
+> 2. Stage 1 wires explicit `CopyMode` (`Auto` | `ForceCopy`) and observed `CopyStats` (`reflink_files`, `copy_files`) through `crates/simbox-world/src/cow.rs` and `crates/simbox-world/src/world.rs` (fixing `world.rs:454`, which on `origin/main` currently discards the `CloneMethod` tuple element and ignores `SIMBOX_FORCE_COPY`).
+> 3. `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and `cargo test --workspace --locked` MUST pass on Linux and macOS, including `crates/simbox-world/tests/drivers_core.rs` executing at least one full end-to-end mock-driver capture → `WorldStore::snap_with_metadata` → `WorldStore::fork_world` → restore round-trip (exercising `DriverRegistry`, `LeaseCoordinator`, the §2.4 container codec, and `CopyMode::ForceCopy`) before any Stage 2 lane branches.
 
 ---
 
@@ -49,15 +51,16 @@ Once `v0.2.0` is live, work executes in three stages so **three engineers implem
 #![forbid(unsafe_code)]
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
+    sync::Mutex,
     time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
 use simbox_kernel::{
-    SafeSegment, Sha256Digest,
-    lease::Observation,
+    MonotonicGen, RunId, SafeSegment, Sha256Digest,
+    lease::{Evidence, Journal, LeaseError, LeaseFencingTable, LeaseGrant, Observation},
     provenance::{
         BackendKind, HardwareProvenance, NodeCapabilities, PolicyConfig, RouteError, StepKind,
         route_step,
@@ -76,9 +79,15 @@ pub mod x86sim;
 #[serde(rename_all = "snake_case")]
 pub enum DriverErrorCode {
     MissingTool,
+    /// No ready driver in the registry provides the requested step (e.g. empty inventory,
+    /// missing SDK/toolchain, or degraded host) — distinct from `ProvenanceRefused`.
+    MissingCapability,
     UnsupportedHost,
+    /// A ready driver (or a non-genuine Darwin host) failed hardware provenance rules.
     ProvenanceRefused,
     PolicyDenied,
+    /// A specific driver structurally does not support the requested operation (e.g.,
+    /// `run-as` on a non-debuggable Android APK, or TCC permissions on `linux-x86sim`).
     CapabilityUnsupported,
     DeviceNotFound,
     IdentityMismatch,
@@ -118,19 +127,46 @@ pub enum DriverReadiness {
     Unsupported,
 }
 
-/// Serializable mirror of `crate::cow::CloneMethod` (keeps `cow.rs` untouched in Stage 1).
+/// Explicit copy policy threaded into `WorldStore::open_with_copy_mode` and `cow::clone_into`
+/// (Stage 1). CLI/test harnesses map `SIMBOX_FORCE_COPY=1` to `CopyMode::ForceCopy`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CopyMode {
+    #[default]
+    Auto,
+    ForceCopy,
+}
+
+/// Serializable observed copy strategy aggregated from `cow::clone_into` (`world.rs:454`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CopyStrategy {
     Reflink,
     Copy,
+    Mixed,
 }
 
-impl From<CloneMethod> for CopyStrategy {
-    fn from(value: CloneMethod) -> Self {
-        match value {
-            CloneMethod::Reflink => Self::Reflink,
-            CloneMethod::Copy => Self::Copy,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CopyStats {
+    pub reflink_files: usize,
+    pub copy_files: usize,
+}
+
+impl CopyStats {
+    pub fn record(&mut self, method: CloneMethod) {
+        match method {
+            CloneMethod::Reflink => self.reflink_files += 1,
+            CloneMethod::Copy => self.copy_files += 1,
+        }
+    }
+
+    pub fn strategy(&self) -> Option<CopyStrategy> {
+        match (self.reflink_files, self.copy_files) {
+            (0, 0) => None,
+            (_, 0) => Some(CopyStrategy::Reflink),
+            (0, _) => Some(CopyStrategy::Copy),
+            (_, _) => Some(CopyStrategy::Mixed),
         }
     }
 }
@@ -164,6 +200,9 @@ pub struct CapabilityReport {
     /// Exact kernel routing record passed to `simbox_kernel::provenance::route_step`.
     pub node: NodeCapabilities,
     pub readiness: DriverReadiness,
+    /// True iff hardware provenance passed verification (always `false` on a Darwin host
+    /// that failed `DarwinHardwareCheck`, distinguishing provenance failure from missing tools).
+    pub provenance_verified: bool,
     pub host_os: String,
     pub host_arch: String,
     pub gpu_available: bool,
@@ -278,6 +317,9 @@ pub struct CaptureOutcome {
     pub consistency: ConsistencyBoundary,
     pub files_captured: usize,
     pub total_bytes: u64,
+    /// Observed file copy breakdown reported by `WorldStore` (`world.rs:454`) + container staging.
+    pub copy_stats: CopyStats,
+    pub copy_strategy: Option<CopyStrategy>,
     pub excluded_paths: Vec<String>,
     pub limitations: Vec<String>,
     pub warnings: Vec<String>,
@@ -308,6 +350,7 @@ pub struct RestoreOutcome {
     pub identity: DeviceIdentity,
     pub files_restored: usize,
     pub total_bytes: u64,
+    pub copy_stats: CopyStats,
     pub copy_strategy: Option<CopyStrategy>,
     pub defaults_written: bool,
     pub permissions: PermissionsReport,
@@ -389,13 +432,17 @@ pub trait WorldDriver: Send + Sync {
     /// Identity-safe stop, freeze, or disposable destroy, returning kernel `Observation`.
     fn teardown(&self, req: &TeardownRequest) -> DriverResult<TeardownOutcome>;
 
-    /// Fresh inventory observation bound to a specific lease slot/revision for
-    /// `LeaseFencingTable::acquire`, `finish_cool`, and `reconcile`.
+    /// Fresh inventory observation bound to an exact `(slot, revision)` pinned BEFORE
+    /// probing by `LeaseCoordinator` (matching `simbox-kernel/src/lease.rs:142-156`).
+    /// The driver MUST stamp the returned `Evidence` with that exact `(slot, revision)`
+    /// without altering it; stale revisions are rejected by `LeaseFencingTable::confirm`.
     fn observe_lease_state(
         &self,
         selector: &DeviceSelector,
+        slot: &SafeSegment,
+        revision: MonotonicGen,
         deadline: Instant,
-    ) -> DriverResult<Observation>;
+    ) -> DriverResult<Evidence>;
 }
 
 /// Hermetic subprocess abstraction shared by all three drivers for deterministic
@@ -441,16 +488,31 @@ impl DriverRegistry {
         }
     }
 
-    pub fn from_drivers(drivers: Vec<Box<dyn WorldDriver>>) -> Self {
-        Self { drivers }
+    /// Rejects duplicate `driver.node_id()` at construction time so two drivers can
+    /// never collide on node identity.
+    pub fn from_drivers(drivers: Vec<Box<dyn WorldDriver>>) -> DriverResult<Self> {
+        let mut seen = BTreeSet::new();
+        for driver in &drivers {
+            if !seen.insert(driver.node_id().clone()) {
+                return Err(DriverError {
+                    code: DriverErrorCode::IdentityAmbiguous,
+                    message: format!("duplicate driver node_id '{}'", driver.node_id()),
+                    hint: Some("Assign a unique SafeSegment node_id to each registered driver.".into()),
+                    ownership_unconfirmed: false,
+                    source: None,
+                });
+            }
+        }
+        Ok(Self { drivers })
     }
 
     pub fn probe_all(&self, deadline: Instant) -> Vec<CapabilityReport> {
         self.drivers.iter().map(|d| d.probe(deadline)).collect()
     }
 
-    /// Probes registered drivers under `deadline` and delegates admission strictly
-    /// to `simbox_kernel::provenance::route_step`.
+    /// Probes registered drivers under `deadline`, verifies 1:1 driver/report identity
+    /// and unique node IDs, delegates admission strictly to `simbox_kernel::provenance::route_step`,
+    /// and retains the exact admitted slice index (NEVER re-looking-up by first matching ID).
     pub fn route(
         &self,
         step: StepKind,
@@ -458,18 +520,62 @@ impl DriverRegistry {
         deadline: Instant,
     ) -> DriverResult<(&dyn WorldDriver, CapabilityReport)> {
         let mut reports = self.probe_all(deadline);
-        let owned_nodes: Vec<NodeCapabilities> = reports
-            .iter()
-            .map(|r| NodeCapabilities {
-                id: r.node.id.clone(),
-                backend: r.node.backend,
-                provenance: r.node.provenance,
-                ready: r.node.ready,
-                supported_steps: r.node.supported_steps.clone(),
-            })
-            .collect();
-        let selected_id = match route_step(step, policy, &owned_nodes) {
-            Ok(node) => node.id.clone(),
+        if reports.len() != self.drivers.len() {
+            return Err(DriverError {
+                code: DriverErrorCode::IdentityMismatch,
+                message: "probed report count does not match registered drivers".into(),
+                hint: None,
+                ownership_unconfirmed: false,
+                source: None,
+            });
+        }
+        let mut seen_ids = BTreeSet::new();
+        let mut owned_nodes = Vec::with_capacity(reports.len());
+        for (driver, report) in self.drivers.iter().zip(reports.iter()) {
+            if report.node.id != *driver.node_id() || report.node.backend != driver.backend() {
+                return Err(DriverError {
+                    code: DriverErrorCode::IdentityMismatch,
+                    message: format!(
+                        "driver '{}' ({:?}) returned mismatched report '{}' ({:?})",
+                        driver.node_id(),
+                        driver.backend(),
+                        report.node.id,
+                        report.node.backend
+                    ),
+                    hint: Some("Each driver must report its own canonical node_id and backend.".into()),
+                    ownership_unconfirmed: false,
+                    source: None,
+                });
+            }
+            if !seen_ids.insert(report.node.id.clone()) {
+                return Err(DriverError {
+                    code: DriverErrorCode::IdentityAmbiguous,
+                    message: format!("duplicate probed node_id '{}'", report.node.id),
+                    hint: Some("Ensure every registered driver has a unique node_id.".into()),
+                    ownership_unconfirmed: false,
+                    source: None,
+                });
+            }
+            owned_nodes.push(NodeCapabilities {
+                id: report.node.id.clone(),
+                backend: report.node.backend,
+                provenance: report.node.provenance,
+                ready: report.node.ready,
+                supported_steps: report.node.supported_steps.clone(),
+            });
+        }
+
+        let selected_idx = match route_step(step, policy, &owned_nodes) {
+            Ok(admitted) => owned_nodes
+                .iter()
+                .position(|candidate| std::ptr::eq(candidate, admitted))
+                .ok_or_else(|| DriverError {
+                    code: DriverErrorCode::IdentityMismatch,
+                    message: "admitted node reference is not in candidate slice".into(),
+                    hint: None,
+                    ownership_unconfirmed: false,
+                    source: None,
+                })?,
             Err(RouteError::Denied) => {
                 return Err(DriverError {
                     code: DriverErrorCode::PolicyDenied,
@@ -480,40 +586,175 @@ impl DriverRegistry {
                 });
             }
             Err(RouteError::Unavailable) => {
-                let any_step_ready = owned_nodes
+                let restricted =
+                    step.requires_apple() || policy.require_apple_hardware_for.contains(&step);
+                let any_ready_for_step = owned_nodes
                     .iter()
                     .any(|n| n.ready && n.supported_steps.contains(&step));
-                let code = if any_step_ready
-                    || step.requires_apple()
-                    || policy.require_apple_hardware_for.contains(&step)
+                let any_apple_provenance_failed = reports.iter().any(|r| {
+                    r.node.backend == BackendKind::MacNative
+                        && r.host_os == "darwin"
+                        && !r.provenance_verified
+                });
+                let (code, message, hint) = if any_ready_for_step
+                    || (restricted && any_apple_provenance_failed)
                 {
-                    DriverErrorCode::ProvenanceRefused
+                    (
+                        DriverErrorCode::ProvenanceRefused,
+                        format!("ready or Darwin candidate refused by hardware provenance for {step:?}"),
+                        "Route restricted Apple steps to a verified genuine Apple hardware node.",
+                    )
                 } else {
-                    DriverErrorCode::CapabilityUnsupported
+                    (
+                        DriverErrorCode::MissingCapability,
+                        format!("no ready node is available with capability for {step:?}"),
+                        "Install the required host toolchain/runtime or enroll a node supporting this step.",
+                    )
                 };
                 return Err(DriverError {
                     code,
-                    message: format!("no ready node satisfies provenance and capability for {step:?}"),
-                    hint: Some(
-                        "Verify tool installation and genuine Apple hardware provenance for restricted steps."
-                            .into(),
-                    ),
+                    message,
+                    hint: Some(hint.into()),
                     ownership_unconfirmed: false,
                     source: None,
                 });
             }
         };
-        let idx = reports
-            .iter()
-            .position(|r| r.node.id == selected_id)
-            .ok_or_else(|| DriverError {
-                code: DriverErrorCode::CapabilityUnsupported,
-                message: "routed node disappeared from registry".into(),
-                hint: None,
-                ownership_unconfirmed: false,
-                source: None,
-            })?;
-        Ok((self.drivers[idx].as_ref(), reports.swap_remove(idx)))
+        Ok((
+            self.drivers[selected_idx].as_ref(),
+            reports.swap_remove(selected_idx),
+        ))
+    }
+}
+
+/// Single authoritative owner mediating `simbox_kernel::lease::LeaseFencingTable`
+/// (`crates/simbox-kernel/src/lease.rs:142-156, 266-303`) and `WorldDriver`.
+///
+/// Protocol invariants:
+/// 1. Pin `(slot, revision)` under the exclusive slot lock BEFORE any unlocked driver probe.
+/// 2. Pass that exact pinned `(slot, revision)` into `observe_lease_state` -> `Evidence`.
+/// 3. Commit `acquire` / `finish_cool` / `reconcile` under lock with that exact `Evidence`;
+///    any concurrent re-grant that advanced `revision` fails closed (`LeaseError::Unconfirmed`
+///    -> `DriverErrorCode::LeaseFenced`).
+/// 4. Immediately before any leased mutation (`boot`, `install_app`, `capture`, `restore`),
+///    call `table.check(grant)` under the exclusive writer lock (`lease.rs:294-304`).
+pub struct LeaseCoordinator<J: Journal> {
+    table: Mutex<LeaseFencingTable<J>>,
+}
+
+impl<J: Journal> LeaseCoordinator<J> {
+    pub fn new(table: LeaseFencingTable<J>) -> Self {
+        Self {
+            table: Mutex::new(table),
+        }
+    }
+
+    pub fn acquire_leased(
+        &self,
+        driver: &dyn WorldDriver,
+        selector: &DeviceSelector,
+        owner: RunId,
+        deadline: Instant,
+    ) -> DriverResult<LeaseGrant> {
+        let (slot, revision) = {
+            let guard = self.lock_table()?;
+            let snap = guard.snapshot().map_err(|e| map_lease_err(&e))?;
+            (snap.slot.clone(), snap.revision)
+        };
+        // Unlocked host probe pinned to the exact pre-probe (slot, revision).
+        let evidence = driver.observe_lease_state(selector, &slot, revision, deadline)?;
+        if evidence.slot != slot || evidence.revision != revision {
+            return Err(map_lease_err(&LeaseError::Unconfirmed));
+        }
+        let mut guard = self.lock_table()?;
+        guard
+            .acquire(owner, &evidence)
+            .map_err(|e| map_lease_err(&e))
+    }
+
+    /// Enforces `LeaseFencingTable::check(grant)` under the writer lock immediately
+    /// before dispatching any leased driver mutation.
+    pub fn check_before_mutation(&self, grant: &LeaseGrant) -> DriverResult<()> {
+        let guard = self.lock_table()?;
+        guard.check(grant).map_err(|e| map_lease_err(&e))
+    }
+
+    /// Transitions `Active -> Released -> Cooling`, pins the post-`BeginCool` `(slot, revision)`
+    /// BEFORE invoking `driver.teardown`, binds the returned `Observation` into `Evidence`,
+    /// and commits `finish_cool` under lock.
+    pub fn cool_and_teardown(
+        &self,
+        driver: &dyn WorldDriver,
+        grant: LeaseGrant,
+        req: &TeardownRequest,
+    ) -> DriverResult<TeardownOutcome> {
+        let (cooling_grant, slot, revision) = {
+            let mut guard = self.lock_table()?;
+            let released = guard
+                .release(grant)
+                .map_err(|e| map_lease_err(e.error()))?;
+            let cooling = guard
+                .begin_cool(released)
+                .map_err(|e| map_lease_err(e.error()))?;
+            let snap = guard.snapshot().map_err(|e| map_lease_err(&e))?;
+            (cooling, snap.slot.clone(), snap.revision)
+        };
+        let outcome = driver.teardown(req)?;
+        let evidence = Evidence {
+            slot,
+            revision,
+            observation: outcome.observation,
+        };
+        let mut guard = self.lock_table()?;
+        guard
+            .finish_cool(cooling_grant, &evidence)
+            .map_err(|e| map_lease_err(e.error()))?;
+        Ok(outcome)
+    }
+
+    /// Reconciles `SlotState::Recovering` by pinning `(slot, revision)` before scanning.
+    pub fn reconcile_recovering(
+        &self,
+        driver: &dyn WorldDriver,
+        selector: &DeviceSelector,
+        deadline: Instant,
+    ) -> DriverResult<()> {
+        let (slot, revision) = {
+            let guard = self.lock_table()?;
+            let snap = guard.snapshot().map_err(|e| map_lease_err(&e))?;
+            (snap.slot.clone(), snap.revision)
+        };
+        let evidence = driver.observe_lease_state(selector, &slot, revision, deadline)?;
+        if evidence.slot != slot || evidence.revision != revision {
+            return Err(map_lease_err(&LeaseError::Unconfirmed));
+        }
+        let mut guard = self.lock_table()?;
+        guard.reconcile(&evidence).map_err(|e| map_lease_err(&e))
+    }
+
+    fn lock_table(&self) -> DriverResult<std::sync::MutexGuard<'_, LeaseFencingTable<J>>> {
+        self.table.lock().map_err(|_| DriverError {
+            code: DriverErrorCode::LeaseFenced,
+            message: "lease coordinator mutex poisoned".into(),
+            hint: Some("Reopen the lease journal and reconcile before retrying.".into()),
+            ownership_unconfirmed: true,
+            source: None,
+        })
+    }
+}
+
+fn map_lease_err(err: &LeaseError) -> DriverError {
+    let ownership_unconfirmed = matches!(err, LeaseError::Uncertain);
+    DriverError {
+        code: if ownership_unconfirmed {
+            DriverErrorCode::UnconfirmedEffect
+        } else {
+            DriverErrorCode::LeaseFenced
+        },
+        message: err.to_string(),
+        hint: Some("Reload the lease journal and reconcile slot state before retrying.".into()),
+        ownership_unconfirmed,
+        source: None,
     }
 }
 ```
@@ -535,7 +776,19 @@ impl DriverRegistry {
 3. **Escaped filenames:** Any regular file inside an allowlisted root whose filename fails `SafeSegment` (e.g., spaces or leading `.`) is stored at `state/escaped/<sha256>.blob` with its exact validated relative path recorded in `driver_manifest.json` (`format = "simbox.driver-capture.v1"`). Paths containing `..`, NUL, control characters, symlinks, FIFOs, sockets, or devices are **always rejected** (`DriverErrorCode::ContainerViolation`).
 4. **Keychain exclusion:** `drivers/mod.rs` implements the exact `is_keychain_artifact()` filter from `src/simbox/fabric/protocol.py` (excluding `keychain`, `keychains`, `*.keychain`, `*.keychain-db`, `keychain*.db`, and their `-wal`/`-shm`/`-journal` sidecars) before staging so credentials never enter snapshots.
 5. **Hard caps:** Maximum `4,096` files, `64 MiB` total container payload, `4 MiB` preferences plist/JSON cap (matching `MAX_SIMSTATE_FILES`, `MAX_SIMSTATE_DATA_BYTES`, `MAX_SIMSTATE_JSON_BYTES`).
-6. **Tamper-evident manifest binding:** `driver_manifest.json` (recording `backend`, `provenance`, `bundle_id`, `consistency`, `defaults`, `escaped_files`, `excluded_paths`, `limitations`) is written into the staging root before `WorldStore::snap_with_metadata()`, binding it cryptographically into `simworld.v1`'s `manifest.json` digest.
+6. **Tamper-evident manifest & `WorldStore::snap_with_metadata` string-map encoding:**
+   `WorldStore::snap_with_metadata(&self, path, epoch_ms, metadata: BTreeMap<String, String>)` (`crates/simbox-world/src/world.rs:265-271`) accepts a flat `BTreeMap<String, String>` (capped at 1,024 entries / 1 MiB total key+value bytes). Drivers pass the following exact flat ASCII keys into `snap_with_metadata`, while writing the rich structured `DriverCaptureManifest` (including plist defaults, escaped path map, excluded paths, Quick Boot `snapshot_pb_sha256`, and limitations) as `driver_manifest.json` inside the staged root so both are cryptographically bound into `simworld.v1`'s `manifest.json` digest:
+   | `metadata` key (`BTreeMap<String, String>`) | Exact value encoding |
+   | --- | --- |
+   | `"simbox.driver.schema"` | `"simbox.driver-capture.v1"` |
+   | `"simbox.driver.backend"` | `"android"` \| `"linux-x86sim"` \| `"mac-native"` |
+   | `"simbox.driver.provenance"` | `"android-host"` \| `"linux-emulated"` \| `"apple-hardware"` |
+   | `"simbox.driver.bundle_id"` | Validated bundle/package identifier |
+   | `"simbox.driver.consistency"` | `"quiescent_app_container"` \| `"quiescent_device_snapshot"` |
+   | `"simbox.driver.identity_kind"` | `"android"` \| `"x86sim"` \| `"core_simulator"` |
+   | `"simbox.driver.manifest_path"` | `"driver_manifest.json"` |
+   | `"simbox.driver.android.qb_tag"` *(Mode B only)* | Immutable Quick Boot tag (`SafeSegment`) |
+   | `"simbox.driver.android.qb_pb_sha256"` *(Mode B only)* | Lowercase 64-hex SHA-256 of `snapshot.pb` |
 
 ---
 
@@ -554,21 +807,27 @@ Every driver's `CapabilityReport.node` populates `simbox_kernel::provenance::Nod
 ### 3.2 Explicit Provenance Refusal Rules (Fail-Closed)
 
 1. **Mandatory Apple-hardware floor (unweakened by config):** `StepKind::Sign`, `StepKind::Archive`, `StepKind::Release`, `StepKind::KmpLink`, and `StepKind::XcodeAsset` ALWAYS require `HardwareProvenance::AppleHardware | HardwareProvenance::PhysicalDevice`. Setting `PolicyConfig { require_apple_hardware_for: vec![], .. }` preserves all five mandatory steps (already Kani-verified in `simbox_kernel::provenance::proofs::overrides_preserve_provenance`).
-2. **Policy tightening & denial:** Operators may add extra steps to `PolicyConfig.require_apple_hardware_for` or forbid steps via `PolicyConfig.deny`. `route_step` returns `RouteError::Denied` -> `DriverErrorCode::PolicyDenied` and `RouteError::Unavailable` -> `DriverErrorCode::ProvenanceRefused` (when a candidate exists for the step but fails provenance) or `DriverErrorCode::CapabilityUnsupported`.
+2. **Policy tightening, denial & distinct missing-capability vs provenance refusal:** Operators may add extra steps to `PolicyConfig.require_apple_hardware_for` or forbid steps via `PolicyConfig.deny`. `DriverRegistry::route` validates 1:1 driver/report identity and rejects duplicate node IDs (`IdentityAmbiguous` / `IdentityMismatch`), retains the exact admitted candidate index via `std::ptr::eq`, and maps `route_step` failures distinctly:
+   - `RouteError::Denied` -> `DriverErrorCode::PolicyDenied`.
+   - `RouteError::Unavailable` with at least one ready node supporting `step` OR a Darwin `mac-native` host with `provenance_verified == false` on a restricted step -> `DriverErrorCode::ProvenanceRefused`.
+   - `RouteError::Unavailable` with an empty registry or zero ready nodes supporting `step` (missing tools/runtimes/degraded host) -> `DriverErrorCode::MissingCapability` (never collapsed into `ProvenanceRefused`).
+   - Direct driver invocation for an operation that driver structurally never implements -> `DriverErrorCode::CapabilityUnsupported`.
 3. **Darwin genuine-hardware verification (`mac_native.rs`):** Mirrors `src/simbox/fabric/darwin_host.py` verbatim using `sysctl -n` (`LC_ALL=C`, 5s timeout, 256 KiB cap):
-   - Non-Darwin OS: immediately returns `DriverReadiness::Unsupported`, `provenance = ExternalProvider`, `ready = false`, **zero subprocesses**.
-   - Missing `sysctl` or failure/truncation of any of `kern.hv_vmm_present`, `hw.model`, `machdep.cpu.brand_string`: fail closed (`ExternalProvider`, `ready = false`).
+   - Non-Darwin OS: immediately returns `DriverReadiness::Unsupported`, `provenance = ExternalProvider`, `provenance_verified = false`, `ready = false`, **zero subprocesses**.
+   - Missing `sysctl` or failure/truncation of any of `kern.hv_vmm_present`, `hw.model`, `machdep.cpu.brand_string`: fail closed (`ExternalProvider`, `provenance_verified = false`, `ready = false`).
    - Hypervisor/CPU denylist checked BEFORE accepting:
-     - `common kvm`, `qemu`, `kvm`, `bochs`, `reims` -> `provenance = LinuxKvm`, `ready = false`, `DriverErrorCode::ProvenanceRefused`.
-     - `vmware`, `virtualbox`, `vbox`, `parallels`, `\bxen`, `hyper-v`, `hyperv`, `bhyve`, and non-Apple CPU vendors (`amd`, `ryzen`, `epyc`, `athlon`, `threadripper`, `cyrix`, `\bvia\b`, `centaur`, `hygon`, `zhaoxin`, `virtual cpu`) -> `provenance = ExternalProvider`, `ready = false`, `DriverErrorCode::ProvenanceRefused`.
+     - `common kvm`, `qemu`, `kvm`, `bochs`, `reims` -> `provenance = LinuxKvm`, `provenance_verified = false`, `ready = false`, `DriverErrorCode::ProvenanceRefused`.
+     - `vmware`, `virtualbox`, `vbox`, `parallels`, `\bxen`, `hyper-v`, `hyperv`, `bhyve`, and non-Apple CPU vendors (`amd`, `ryzen`, `epyc`, `athlon`, `threadripper`, `cyrix`, `\bvia\b`, `centaur`, `hygon`, `zhaoxin`, `virtual cpu`) -> `provenance = ExternalProvider`, `provenance_verified = false`, `ready = false`, `DriverErrorCode::ProvenanceRefused`.
    - `kern.hv_vmm_present == "0"` (bare metal):
      - `hw.model` MUST match `^(?:Mac(?:Book(?:Air|Pro)?|mini|Pro|Studio)?|iMac(?:Pro)?|Xserve)(?:[0-9]+,[0-9]+)?$`.
      - `arm64`/`aarch64` requires `"apple"` in `cpu_brand` (and not `"intel"`).
      - `x86_64` requires `"intel"` in `cpu_brand` (and not `"apple"`).
    - `kern.hv_vmm_present == "1"` (virtualized):
      - Accepted ONLY if `hw.model` matches `^VirtualMac(?:[0-9]+,[0-9]+)?$`, arch is `arm64`/`aarch64`, and `"apple"` (not `"intel"`) is in `cpu_brand` (verified Apple Virtualization.framework / Tart Apple Silicon VM).
-   - Any other combination fails closed (`ExternalProvider`, `ready = false`, `supported_steps = []`). Because `route_step` also checks `node.provenance == node.backend.provenance()`, a spoofed or non-genuine `MacNative` node is **double-fenced** at both driver probe and kernel routing.
-4. **Provenance honesty in receipts:** `VerificationReceipt.evidence_tier` (`simbox_kernel::EvidenceTier`) records `LiveHardware` ONLY for real host driver runs, `SyntheticMock` for fake-binary/mock runs, and `DeterministicSim` for Turmoil/Tier 0 runs. Never upgrade mock or skipped-hardware runs to `LiveHardware`.
+   - Any other combination fails closed (`ExternalProvider`, `provenance_verified = false`, `ready = false`, `supported_steps = []`). Because `route_step` also checks `node.provenance == node.backend.provenance()`, a spoofed or non-genuine `MacNative` node is **double-fenced** at both driver probe and kernel routing.
+4. **Two distinct receipt contracts (never conflate):**
+   - **`simbox_verify::oracle::VerificationReceipt`** (`crates/simbox-verify/src/oracle.rs:16-26, 192-201`): evaluates a pinned `.simspec` against a snapshot or local command run and keeps its existing `evidence_tier: &'static str` strictly as `"snapshot"` or `"local_command"`.
+   - **`simbox_kernel::receipt::VerificationReceipt`** (`crates/simbox-kernel/src/receipt.rs:10-17`): separate tamper-evident attestation envelope carrying `evidence_tier: simbox_kernel::EvidenceTier` (`LiveHardware` ONLY for real host driver runs, `SyntheticMock` for fake-binary/mock tests, `DeterministicSim` for Turmoil/Tier 0 runs, `FormalProof` for bounded proofs) and verified via `pin()` / `verify(trusted_pin, required)`. Stage 3 emits the `oracle::VerificationReceipt` alongside the separate kernel evidence pin without overloading either schema. Never upgrade mock or skipped-hardware runs to `LiveHardware`.
 
 ### 3.3 MIT License & Apple Licensing / Trademark Boundaries
 
@@ -604,12 +863,25 @@ Every driver's `CapabilityReport.node` populates `simbox_kernel::provenance::Nod
 - **Mode A — Debuggable app-container capture (default when `device_snapshot_tag` is `None`):**
   1. Quiesce the app via `adb -s <serial> shell am force-stop <pkg>` (ensures SQLite WAL handles close cleanly inside the app process).
   2. Probe `adb -s <serial> shell run-as <pkg> id`. If `run-as` fails ("Package '...' is not debuggable" or permission denied), fail closed with `DriverErrorCode::CapabilityUnsupported` and hint: *"Rebuild with debuggable=true or use device_snapshot_tag for AVD Quick Boot snapshots."*
-  3. Stream `adb -s <serial> exec-out run-as <pkg> tar -cf - databases shared_prefs files` under `MAX_SIMSTATE_DATA_BYTES` (64 MiB) and `MAX_SIMSTATE_FILES` (4,096) caps, validating every tar header (rejecting `..`, absolute paths, symlinks, hardlinks, devices/FIFOs, and Keychain-like/unrelated paths) into the canonical `WorldStore` staging tree (`state/databases`, `state/shared_prefs`, `state/files`), then publish via `WorldStore::snap_with_metadata(..., ConsistencyBoundary::QuiescentAppContainer)`.
-  4. **Restore:** `am force-stop <pkg>`, read verified files from `WorldStore`, stream a clean tar into `adb -s <serial> shell run-as <pkg> sh -c '...'`? **NO shell interpolation:** stage verified tar via `adb -s <serial> push` to `/data/local/tmp/simbox-<hex>.tar` (`0o600`), invoke fixed argv `["adb", "-s", serial, "shell", "run-as", pkg, "tar", "-xf", remote_tmp]`, remove `remote_tmp` in cleanup, and verify exit status. (All `pkg` tokens strictly validated against `^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$`.)
-- **Mode B — AVD Quick Boot snapshot (`device_snapshot_tag: Some(tag)`):**
-  1. Validate `tag` as `SafeSegment`, `am force-stop <pkg>`, then run `adb -s <serial> emu avd snapshot save <tag>`.
-  2. Record snapshot metadata & tag digest in `WorldStore` (`ConsistencyBoundary::QuiescentDeviceSnapshot`) with explicit limitation: *"AVD Quick Boot snapshots are host/ABI/image-bound and non-portable."*
-  3. Restore via `adb -s <serial> emu avd snapshot load <tag>` and re-verify `sys.boot_completed == 1`.
+  3. Stream `adb -s <serial> exec-out run-as <pkg> tar -cf - databases shared_prefs files` under `MAX_SIMSTATE_DATA_BYTES` (64 MiB) and `MAX_SIMSTATE_FILES` (4,096) caps, validating every tar header (rejecting `..`, absolute paths, symlinks, hardlinks, devices/FIFOs, and Keychain-like/unrelated paths) into the canonical `WorldStore` staging tree (`state/databases`, `state/shared_prefs`, `state/files`), then publish via `WorldStore::snap_with_metadata(stage_dir, epoch_ms, metadata)` using the exact §2.4 string-map keys (`"simbox.driver.consistency" = "quiescent_app_container"`).
+  4. **Restore (app-owned streaming staging + atomic enrolled-root swap & rollback):**
+     - Validate `pkg` strictly against `^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$` (zero untrusted shell interpolation; never write a shell-owned `0600` file under `/data/local/tmp`, which the app UID running under `run-as` cannot read).
+     - Run `adb -s <serial> shell am force-stop <pkg>`.
+     - Create two private app-owned sibling directories inside the app's own data directory via fixed argv:
+       - `["adb", "-s", serial, "shell", "run-as", pkg, "mkdir", "-m", "0700", ".simbox-stage-<hex>"]`
+       - `["adb", "-s", serial, "shell", "run-as", pkg, "mkdir", "-m", "0700", ".simbox-bak-<hex>"]`
+     - Stream the verified tar archive (containing ONLY the enrolled roots `databases/`, `shared_prefs/`, `files/`, plus empty `0700` dirs for any enrolled root omitted by the snapshot) directly over binary stdin into app-owned staging via `["adb", "-s", serial, "exec-in", "run-as", pkg, "tar", "-xf", "-", "-C", ".simbox-stage-<hex>"]` (or `shell -T` with raw binary stdin when `exec-in` is unavailable; never allocate a PTY).
+     - **Verify integrity inside app-owned staging before touching live roots:** Run `run-as <pkg> sha256sum` over every staged file (and verify the exact file list matches the `WorldStore` snapshot manifest with zero unexpected entries). Abort and remove `.simbox-stage-<hex>` / `.simbox-bak-<hex>` on any mismatch.
+     - **Atomic enrolled-root replacement & rollback (eliminates stale `-wal`/`-shm`/extra files):** For each enrolled root `r` in `["databases", "shared_prefs", "files"]`:
+       1. If live `r` exists, move it via same-filesystem `run-as <pkg> mv r .simbox-bak-<hex>/r` (clears any stale `app.db-wal`, `app.db-shm`, or extra files not present in the snapshot).
+       2. Move `.simbox-stage-<hex>/r` into live `r` (`run-as <pkg> mv .simbox-stage-<hex>/r r`).
+       3. On ANY failure mid-swap, roll back every already-swapped root from `.simbox-bak-<hex>/` back to its live path (if rollback itself fails, preserve `.simbox-bak-<hex>` and return `ownership_unconfirmed = true`).
+       4. Only after all three enrolled roots commit cleanly, remove `.simbox-bak-<hex>` and `.simbox-stage-<hex>`.
+- **Mode B — AVD Quick Boot snapshot (`device_snapshot_tag: Some(tag)` — immutable checkpoint binding):**
+  1. **No tag reuse:** Validate `tag` as `SafeSegment` (or auto-generate `simbox-qb-<epoch_ms>-<16hex>`). Query `adb -s <serial> emu avd snapshot list` BEFORE saving; if `tag` already exists, **reject** with `DriverErrorCode::InvalidInput` so an existing Quick Boot tag can never be silently overwritten.
+  2. Quiesce via `am force-stop <pkg>`, then run `adb -s <serial> emu avd snapshot save <tag>`.
+  3. **Immutable host-side checkpoint pin:** Locate `~/.android/avd/<avd>.avd/snapshots/<tag>/snapshot.pb` (verified via `O_NOFOLLOW` under the resolved AVD directory), compute its SHA-256 (`snapshot_pb_sha256`) alongside the AVD system-image fingerprint, and record both in `driver_manifest.json` AND `WorldStore::snap_with_metadata` (`"simbox.driver.android.qb_tag"`, `"simbox.driver.android.qb_pb_sha256"`, `"simbox.driver.consistency" = "quiescent_device_snapshot"`), with explicit limitation: *"AVD Quick Boot snapshots are host/ABI/image-bound and non-portable."*
+  4. **Verified restore:** Before invoking `adb -s <serial> emu avd snapshot load <tag>`, re-hash `~/.android/avd/<avd>.avd/snapshots/<tag>/snapshot.pb` and verify it matches `snapshot_pb_sha256` from the requested `WorldStore` snapshot digest. If the checkpoint was deleted, overwritten, or modified on disk, **refuse** with `DriverErrorCode::InvalidArtifact` (an old snapshot digest can never load newer bytes). After `snapshot load`, re-verify `sys.boot_completed == 1`.
 
 #### Teardown & Identity-Safe Cleanup
 1. Resolve live `adb devices -l` -> `(serial, transport_id)`.
@@ -630,9 +902,10 @@ Every driver's `CapabilityReport.node` populates `simbox_kernel::provenance::Nod
 
 #### Rootless Darling, Cgroup v2 Freeze/Thaw & UUID Binding
 - **Lock ordering invariant (strict):** Whenever both locks are needed, acquire the **lease/pool lock first** and the **freeze-journal lock second** (never reversed; matches `ARCHITECTURE.md`).
-- **Rootless freeze strategy:**
-  1. Prefer delegated user **cgroup v2** (`<user_cgroup>/simbox-x86sim-<uuid>/cgroup.freeze`, writing `1` to freeze and `0` to thaw) when the current UID has write access under `/sys/fs/cgroup` — zero root required.
-  2. When delegated cgroup v2 is unavailable (e.g., restricted container), fall back to **`pidfd` + `(pid, starttime_ticks)` identity-verified `SIGSTOP` / `SIGCONT`** across the verified simulator process tree. Before sending any signal, re-verify `/proc/<pid>/stat` `starttime` and process UUID/device-dir metadata so PID reuse can never signal an unrelated process.
+- **Rootless freeze strategy (synchronous completion barrier):**
+  1. **Delegated user cgroup v2 (preferred, zero root):** Open `<user_cgroup>/simbox-x86sim-<uuid>` with `O_DIRECTORY | O_NOFOLLOW` (pinning the cgroup inode). Verify `cgroup.procs` contains the expected bound simulator PID(s) (each checked against `(pid, starttime_ticks)` and UUID/device-dir metadata). Write `"1\n"` to `cgroup.freeze` — note that Linux cgroup v2 freezing is **asynchronous**. Poll `cgroup.events` on the exact pinned directory descriptor (bounded by `req.quiesce_timeout`, 10 ms backoff) until an exact line `frozen 1` is observed, then re-verify `cgroup.procs` membership (confirming no tracked simulator process escaped). On thaw, write `"0\n"` and wait for `frozen 0`.
+  2. **`pidfd` + `(pid, starttime_ticks)` `SIGSTOP` / `SIGCONT` fallback (when delegated cgroup v2 is unavailable):** Discover and pin every PID in the bound simulator process tree via `(pid, starttime_ticks)` + UUID/device-dir metadata; send `SIGSTOP` to each pinned PID. Poll `/proc/<pid>/stat` (re-verifying `starttime_ticks` unchanged so PID reuse can never match an unrelated process) until EVERY bound PID reports stopped state `'T'` or `'t'`, and re-scan children until fixed point within `req.quiesce_timeout`.
+  3. **Fail-closed timeout & rollback:** If `frozen 1` (cgroup v2) or all-PIDs-stopped (`SIGSTOP` fallback) is NOT confirmed before `req.quiesce_timeout`, roll back any pause initiated by this call (`cgroup.freeze = 0` or `SIGCONT`) and refuse the operation with `DriverErrorCode::QuiescenceFailed` (reporting `ConsistencyBoundary::UnquiescedRefused`).
 - **Freeze & thaw intent journal:** Persist atomic `0o600` freeze records and `.thawing`/`.thawed` write-ahead intents under `SIMBOX_HOME/x86sim/freeze/` (locked with `flock`).
   - Before booting or thawing, check live inventory and freeze records under lock.
   - Refuse non-exclusive fallback start if a conflicting freeze record or refusal guard exists for a different UUID (`DriverErrorCode::IdentityMismatch`).
@@ -640,21 +913,20 @@ Every driver's `CapabilityReport.node` populates `simbox_kernel::provenance::Nod
 
 #### State Capture & Restore
 1. **Path containment:** Walk `<x86sim_data_dir>/devices/<device_name>/app-state/<bundle_id>` component-by-component with `O_NOFOLLOW | O_DIRECTORY`, rejecting symlinks, non-directories, or escapes outside `x86sim_data_dir`.
-2. **Quiescence:** Before reading container files, either freeze the running simulator (`cgroup.freeze = 1` or verified `SIGSTOP` on the bound UUID) or verify the device is stopped. Record `ConsistencyBoundary::QuiescentAppContainer`. If the simulator is running and cannot be quiesced/frozen, fail closed with `DriverErrorCode::QuiescenceFailed` (never silently copy live mutating SQLite WAL files).
+2. **Quiescence held through staging:** Before reading any container file, either execute the synchronous freeze barrier above (confirming `frozen 1` + `cgroup.procs` membership, or all bound PIDs in `'T'`/`'t'` state) or verify the device is stopped. **Hold the confirmed pause continuously across the entire container scan, plist parse, sibling staging, and `WorldStore::snap_with_metadata()` source recheck.** Only thaw in a drop guard AFTER `WorldStore` commits or errors (leaving already-frozen devices frozen). If quiescence times out or membership diverges, refuse capture with `DriverErrorCode::QuiescenceFailed` (`ConsistencyBoundary::UnquiescedRefused`) — never copy live mutating SQLite WAL files.
 3. **Preferences & files:**
    - Scan `Library/Preferences` case-insensitively for `<bundle_id>.plist`; fail closed on case-colliding duplicates (`DriverErrorCode::ContainerViolation`). Parse and losslessly encode `UserDefaults` into `driver_manifest.json` (preserving an explicit empty `{}` plist distinctly from an absent plist).
-   - Stage allowlisted subdirs (`Documents`, `Library/Application Support`, `Library/Preferences`) excluding Keychain artifacts through the §2.4 codec into a private sibling staging directory and commit into `WorldStore::snap_with_metadata()` (using `FICLONE` on btrfs/XFS or checked copy fallback).
-   - If the device was frozen solely for capture, thaw it back in `finally`/drop cleanup (or leave frozen if already frozen prior to capture).
+   - Stage allowlisted subdirs (`Documents`, `Library/Application Support`, `Library/Preferences`) excluding Keychain artifacts through the §2.4 codec into a private sibling staging directory and commit into `WorldStore::snap_with_metadata()` using the §2.4 string-map keys (using `FICLONE` on btrfs/XFS or `CopyMode::ForceCopy` / copy fallback, surfacing observed `CopyStats` / `CopyStrategy` on `CaptureOutcome`).
 4. **Restore:**
    - Pre-validate `WorldStore::image(snapshot_digest)` and serialize `Library/Preferences/<bundle_id>.plist` BEFORE touching the live container.
    - If `strict_permissions == true` and the snapshot/request specifies TCC permissions, fail closed BEFORE mutation with `DriverErrorCode::CapabilityUnsupported` (x86sim does not enforce Apple TCC databases). Otherwise record them in `PermissionsReport.unsupported` with a warning.
-   - Stage restored subdirs in a sibling temp dir inside `app-state/<bundle_id>.simbox-stage-<hex>` (using `FICLONE` when same filesystem, else copy), verify hashes, and atomically swap via Linux `renameat2(RENAME_EXCHANGE)` (falling back to backup-rename + rollback on failure, preserving backups on rollback error per `COMMON_ISSUES.md` §5).
+   - Stage restored subdirs in a sibling temp dir inside `app-state/<bundle_id>.simbox-stage-<hex>` (honoring `CopyMode`: `FICLONE` when `Auto` on same filesystem, else checked copy; recording `CopyStats`), verify hashes, and atomically swap via Linux `renameat2(RENAME_EXCHANGE)` (falling back to backup-rename + rollback on failure, preserving backups on rollback error per `COMMON_ISSUES.md` §5).
 
 #### Teardown & Identity-Safe Cleanup
 - Always resolve by canonical `uuid` when present; reject duplicate or conflicting sibling inventory claims with `DriverErrorCode::IdentityAmbiguous` and `Observation::Unknown`.
 - Never treat a mutable display name as a verified rollback selector when `require_confirmed_identity == true`.
 - If the device is frozen, clean up ONLY the verified UUID's cgroup/PIDs after verifying `(pid, starttime_ticks)` and UUID ownership, then verify absence in both live `x86sim` inventory AND a complete (non-truncated) scan of the freeze journal before returning `Observation::AllEffectsCleared`.
-- If a boot was interrupted without transition evidence, persist `ownership_unconfirmed = true` and return `Observation::Unknown` so `LeaseFencingTable` stays in `Recovering` until explicit reconciliation confirms all effects cleared.
+- For leased slots, `LeaseCoordinator` (§2.3) pins `(slot, revision)` BEFORE invoking `teardown` / `observe_lease_state` and stamps that exact pinned pair into `simbox_kernel::lease::Evidence`. If a boot was interrupted without transition evidence, persist `ownership_unconfirmed = true` and return `Observation::Unknown` so `LeaseFencingTable` stays in `Recovering` until `LeaseCoordinator::reconcile_recovering` confirms `Observation::AllEffectsCleared` at the current revision.
 
 ---
 
@@ -680,10 +952,10 @@ Every driver's `CapabilityReport.node` populates `simbox_kernel::provenance::Nod
 2. **Container resolution:** Run `xcrun simctl get_app_container <udid> <bundle_id> data`. Validate returned path (no NUL/control chars, rewrite `/var` -> `/private/var` and `/tmp` -> `/private/tmp` so `O_NOFOLLOW` traversal matches `crates/simbox-world/src/cow.rs`).
 3. **Capture with APFS clone:**
    - Read `Library/Preferences/<bundle_id>.plist` case-insensitively (failing closed on case-colliding duplicates) and encode `UserDefaults` into `driver_manifest.json`.
-   - Stage allowlisted subdirs (`Documents`, `Library/Application Support`, `Library/Preferences`) excluding Keychain artifacts through §2.4 into `SIMBOX_HOME`, then call `WorldStore::snap_with_metadata()`. On APFS (same volume), `crates/simbox-world/src/cow.rs` automatically uses `fclonefileat` (`CloneMethod::Reflink`) for near-instant, zero-extra-block capture; across volumes it falls back transparently to checked copy (`CloneMethod::Copy`).
+   - Stage allowlisted subdirs (`Documents`, `Library/Application Support`, `Library/Preferences`) excluding Keychain artifacts through §2.4 into `SIMBOX_HOME`, then call `WorldStore::snap_with_metadata()` with the §2.4 string-map keys. On APFS (same volume) with `CopyMode::Auto`, `crates/simbox-world/src/cow.rs` uses `fclonefileat` (`CloneMethod::Reflink`) and Stage 1's `CopyStats` plumbing surfaces `CopyStrategy::Reflink` on `CaptureOutcome`; with `CopyMode::ForceCopy` (`SIMBOX_FORCE_COPY=1`) or across volumes it executes checked copy and reports `CopyStrategy::Copy`.
 4. **Restore:**
    - Pre-validate `WorldStore::image(snapshot_digest)` and pre-serialize `Library/Preferences/<bundle_id>.plist` BEFORE invoking `simctl` or mutating the container.
-   - Terminate the app via `xcrun simctl terminate <udid> <bundle_id>`, resolve `get_app_container ... data`, stage restored subdirs on the container's filesystem (APFS `fclonefileat` where same volume, else checked copy), and atomically replace allowlisted subdirs with full rollback on error.
+   - Terminate the app via `xcrun simctl terminate <udid> <bundle_id>`, resolve `get_app_container ... data`, stage restored subdirs on the container's filesystem (honoring `CopyMode`: APFS `fclonefileat` when `Auto` on same volume, else checked copy; surfacing `CopyStats` / `CopyStrategy` on `RestoreOutcome`), and atomically replace allowlisted subdirs with full rollback on error.
    - Apply TCC permissions via `xcrun simctl privacy <udid> <grant|revoke|reset> <service> <bundle_id>` **after** container commit, reporting per-service outcomes in `PermissionsReport` (`applied` / `failed`). Explicitly document in `RestoreOutcome.warnings` that `simctl privacy` updates are non-transactional; return `Err(CommandFailed)` when `strict_permissions == true` and any service fails.
 5. **Optional full-simulator clone (disposable fork):** When full CoreSimulator isolation is requested, `xcrun simctl clone <udid> <disposable_name>` produces a new CoreSimulator UDID using APFS CoW internally. The newly returned UDID MUST be bound into `DeviceIdentity::CoreSimulator` and recorded in the lease journal before returning.
 
@@ -721,7 +993,7 @@ Every `DriverError` translates cleanly — never as a raw panic or Rust `io::Err
 - **CLI exit codes** (matching `crates/simbox-cli/src/lib.rs`):
   - `0`: success
   - `1`: verification difference or uncertain recovery boundary (`UnconfirmedEffect`, `LeaseFenced` requiring reconciliation)
-  - `2`: operational/config/policy/tool error (`MissingTool`, `UnsupportedHost`, `ProvenanceRefused`, `PolicyDenied`, `IdentityMismatch`, `Timeout`, etc.)
+  - `2`: operational/config/policy/tool error (`MissingTool`, `MissingCapability`, `UnsupportedHost`, `ProvenanceRefused`, `PolicyDenied`, `CapabilityUnsupported`, `IdentityMismatch`, `IdentityAmbiguous`, `QuiescenceFailed`, `InvalidArtifact`, `Timeout`, etc.)
 - **CLI `--json` error schema:**
   ```json
   {
@@ -743,23 +1015,23 @@ Every `DriverError` translates cleanly — never as a raw panic or Rust `io::Err
 
 | Layer | Where It Runs | Tooling / Isolation | Mandatory Assertions |
 | --- | --- | --- | --- |
-| **L1: Unit & Kernel Contract Tests** | Every PR (Linux + macOS) | Pure Rust (`cargo test -p simbox-kernel -p simbox-world`), zero external binaries | `route_step` provenance matrix (all 3 drivers × all 13 `StepKind`s + `PolicyConfig` empty/tightened/denied); `DarwinHardwareCheck` parser (bare-metal Apple Silicon, bare-metal Intel, `VirtualMac`, KVM/QEMU/reims/VMware/AMD/missing `sysctl`); binary AXML package parser (valid, malformed, zip-bomb, mismatched package); `SafeRelPath` container codec + Keychain exclusion; `DriverErrorCode` JSON round-trip; `LeaseFencingTable` transitions with `Observation::Unknown` vs `AllEffectsCleared`. |
-| **L2: Hermetic Fake-Binary Integration Tests** | Every PR (Linux + macOS + `cloud-compatibility`) | `tests/driver_{android,x86sim,mac_native}.rs` using `ToolRunner` + temp stub scripts in isolated `SIMBOX_HOME` (zero host `HOME`/`PATH`/`XDG_*` leakage per `COMMON_ISSUES.md` §10) | **Missing-tool fallback** (`adb`/`emulator`/`x86sim`/`xcrun` absent -> `Offline`/`Unsupported`, Tier 0 unaffected); **Provenance refusal** (`mac-native` on simulated KVM/Hackintosh -> `ProvenanceRefused`); **Capture → `WorldStore` → Fork → Restore** round-trip on real files (including `Library/Application Support`, SQLite + WAL, preferences plist, Keychain exclusion, symlink rejection, rollback on failure); **Identity-safe teardown** (serial/transport_id mismatch, console port rebinding, UUID conflict, UDID mismatch, interrupted boot -> `ownership_unconfirmed = true` + `Observation::Unknown`). |
-| **L3: `v0.3.0` Nightly Gate** | Every `main` push + daily Nightly (Ubuntu + macOS) | Full `v0.2.0`–`v0.2.2` Nightly suite **plus** driver Nightly checks | L1 + L2 across Linux `x86_64`, macOS `arm64`, macOS `x86_64`; Tier 0 end-to-end expense scenario re-run with **zero accelerators** (`SIMBOX_FORCE_COPY=1`, no KVM, no Android SDK, no `x86sim`, no Xcode tools on `PATH`); mixed wheel install + Python `0.1.7` upgrade/rollback smoke; `cloud-compatibility` CPU & GPU image boot checks. |
+| **L1: Unit & Kernel Contract Tests** | Every PR (Linux + macOS) | Pure Rust (`cargo test -p simbox-kernel -p simbox-world --locked`), zero external binaries | `route_step` provenance matrix (all 3 drivers × all 13 `StepKind`s + `PolicyConfig` empty/tightened/denied); **duplicate node-ID collision** (`Android` at index 0 + eligible `MacNative` at index 1 sharing an ID -> rejected with `IdentityAmbiguous`, never dispatches `Sign` to Android) + **driver/report `node_id`/`backend` mismatch** (`IdentityMismatch`); **empty inventory & missing-tool routing** on restricted steps (`MissingCapability` vs `ProvenanceRefused`); `DarwinHardwareCheck` parser (bare-metal Apple Silicon, bare-metal Intel, `VirtualMac`, KVM/QEMU/reims/VMware/AMD/missing `sysctl`); binary AXML package parser (valid, malformed, zip-bomb, mismatched package); `SafeRelPath` container codec, `BTreeMap<String, String>` metadata encoding & Keychain exclusion; `DriverErrorCode` JSON round-trip; **`LeaseCoordinator` re-grant race during unlocked scan** (pin `(slot, rev_0)`, advance to `rev_1` via competing acquire/release while unlocked scan runs -> `acquire`/`finish_cool`/`reconcile` fails closed with `LeaseError::Unconfirmed` / `DriverErrorCode::LeaseFenced`, and stale grant fails `table.check()` with `LeaseError::Fenced`). |
+| **L2: Hermetic Fake-Binary Integration Tests** | Every PR (Linux + macOS + `cloud-compatibility`) | `tests/drivers_core.rs` (Stage 1) + `tests/driver_{android,x86sim,mac_native}.rs` (Stage 2A–2C) using `ToolRunner` + temp stub scripts in isolated `SIMBOX_HOME` (zero host `HOME`/`PATH`/`XDG_*` leakage per `COMMON_ISSUES.md` §10) | **Stage 1 round-trip gate:** compiling stubs + mock capture → `WorldStore::snap_with_metadata` → `fork_world` → restore round-trip + `CopyMode::ForceCopy` asserting `CopyStrategy::Copy` (`reflink_files == 0 && copy_files > 0`); **Missing-tool fallback** (`adb`/`emulator`/`x86sim`/`xcrun` absent -> `Offline`/`Unsupported`/`MissingCapability`, Tier 0 unaffected); **Provenance refusal** (`mac-native` on simulated KVM/Hackintosh -> `ProvenanceRefused`); **Delayed `cgroup.freeze` with active SQLite WAL writer** (`x86sim`: fake cgroup delays `frozen 0 -> frozen 1` while WAL writer appends — verify capture waits for `frozen 1` + holds pause through staging, and refuses with `QuiescenceFailed` on timeout); **Android app-owned streaming restore & Quick Boot pin** (verify app-owned `run-as` staging swaps enrolled roots cleanly removing stale `app.db-wal`, rolls back on mid-swap failure, rejects Quick Boot tag reuse, and refuses modified `snapshot.pb` with `InvalidArtifact`); **Capture → `WorldStore` → Fork → Restore** round-trip on real files (`Library/Application Support`, SQLite + WAL, preferences plist, Keychain exclusion, symlink rejection, rollback); **Identity-safe teardown** (serial/`transport_id` mismatch, console port rebinding, UUID conflict, UDID mismatch, interrupted boot -> `ownership_unconfirmed = true` + `Observation::Unknown`). |
+| **L3: `v0.3.0` Nightly Gate** | Every `main` push + daily Nightly (Ubuntu + macOS) | Full `v0.2.0`–`v0.2.2` Nightly suite **plus** driver Nightly checks | L1 + L2 across Linux `x86_64`, macOS `arm64`, macOS `x86_64`; **observed copy-method assertions:** assert `CopyStrategy::Reflink` (`reflink_files > 0 && copy_files == 0`) on APFS / reflink Linux under `CopyMode::Auto`, AND re-run Tier 0 expense scenario + driver round-trip with **zero accelerators** (`SIMBOX_FORCE_COPY=1` / `CopyMode::ForceCopy`, asserting `CopyStrategy::Copy` with `reflink_files == 0 && copy_files > 0`, no KVM, no Android SDK, no `x86sim`, no Xcode tools on `PATH`); mixed wheel install + Python `0.1.7` upgrade/rollback smoke; `cloud-compatibility` CPU & GPU image boot checks. |
 | **L4: `v0.3.0` Production Gate (Live Host Evidence)** | Before tagging `v0.3.0` | Real hardware/hosts per advertised driver, pinned to the exact candidate `main` SHA | Complete L3 green on candidate SHA **plus** live evidence bundles for **every** advertised driver (see §6.2) **plus** independent reviewer sign-off per `docs/engineering/handoffs/README.md`. |
 
 ### 6.2 Live Host Evidence Protocol (Production Gate)
 
 **Non-negotiable rule ([ROADMAP.md](ROADMAP.md)):** *"A skipped hardware test cannot qualify a driver. A bounded check cannot justify an unbounded claim."*
 
-Each advertised `v0.3.0` driver requires a recorded live evidence bundle pinned to the candidate `main` commit SHA:
+Each advertised `v0.3.0` driver requires a recorded live evidence bundle pinned to the candidate `main` commit SHA containing **both** the `simbox_verify::oracle::VerificationReceipt` (`evidence_tier: "snapshot"` or `"local_command"`, `oracle.rs:192-201`) **and** the separate pinned `simbox_kernel::receipt::VerificationReceipt` (`evidence_tier: EvidenceTier::LiveHardware`, `receipt.rs:10-17`):
 
 | Driver | Required Live Host | Mandatory Live Sequence | Required Evidence Fields |
 | --- | --- | --- | --- |
-| **`android`** | Real Linux or macOS host with Android SDK, Emulator, ADB, and a debuggable test APK | 1. `probe()` -> `Ready` (`android-host`)<br>2. `boot()` -> verified `(serial, transport_id)`<br>3. `install_app()` with AXML package verification (plus negative mismatched-package refusal)<br>4. `capture()` (debuggable container + Quick Boot tag) into `WorldStore`<br>5. Mutate state -> `restore()` -> verify SQLite/prefs restored<br>6. `teardown()` via bound console kill -> verify `adb devices -l` clear (`AllEffectsCleared`) + negative serial-mismatch refusal | Commit SHA, OS/arch/FS, AVD image/API, `EvidenceTier::LiveHardware` receipt pin, capture/restore/teardown timings, non-debuggable refusal control, documented limits. |
-| **`linux-x86sim`** | Real `x86_64` Linux host with `x86sim` + downloaded Apple runtime | 1. `probe()` -> `Ready` (`linux-emulated`, licensing notice present)<br>2. `boot()` -> verified canonical UUID & `device_dir`<br>3. `freeze` -> `thaw` (cgroup v2 + `pidfd`/`SIGSTOP` fallback check)<br>4. `capture()` quiescent container -> `WorldStore` -> mutate -> `restore()` -> verify SQLite + plist defaults<br>5. Negative provenance refusal (`Sign`/`Release` -> `ProvenanceRefused`)<br>6. Identity-safe `teardown()` -> verify live inventory + freeze journal clear (`AllEffectsCleared`) | Commit SHA, kernel version, FS (`FICLONE` vs copy), GPU/lavapipe mode, `EvidenceTier::LiveHardware` receipt pin, freeze/thaw & capture/restore timings, documented limits (e.g., TCC unsupported). |
-| **`mac-native`** | Real bare-metal Apple Silicon or Intel Mac (or verified Apple Silicon `VirtualMac`) with Xcode + CoreSimulator runtime | 1. `probe()` -> `Ready` (`apple-hardware`, `DarwinHardwareCheck` passed)<br>2. `boot()` + `bootstatus -b` -> canonical UDID<br>3. `install_app()` (`.app`) -> `capture()` -> verify APFS `CloneMethod::Reflink` -> mutate -> `restore()` (including plist + `simctl privacy` report)<br>4. Disposable `simctl clone` fork + identity-safe `DestroyDisposable` teardown -> verify UDID absent (`AllEffectsCleared`) and pre-existing simulators untouched | Commit SHA, `hw.model`, macOS/Xcode versions, APFS `Reflink` vs forced `Copy` timings, `EvidenceTier::LiveHardware` receipt pin, non-transactional TCC note, pre-existing simulator preservation proof. |
-| **Tier 0 Control** | Restricted CPU-only Linux host/container (zero KVM, zero SDKs, zero `x86sim`, zero Xcode) | Run `simbox_discover`, `snap`, `fork`, `chaos`, `diff`, `equiv`, `verify`, `bisect` | Proves Tier 0 remains 100% functional without any Tier 1 tool or accelerator. |
+| **`android`** | Real Linux or macOS host with Android SDK, Emulator, ADB, and a debuggable test APK | 1. `probe()` -> `Ready` (`android-host`)<br>2. `boot()` -> verified `(serial, transport_id)`<br>3. `install_app()` with AXML package verification (plus negative mismatched-package refusal)<br>4. `capture()` (debuggable container + immutable Quick Boot tag pinned by `snapshot.pb` SHA-256) into `WorldStore`<br>5. Mutate state + plant stale `app.db-wal` -> `restore()` -> verify SQLite/prefs restored and stale WAL gone (plus negative modified `snapshot.pb` refusal)<br>6. `teardown()` via bound console kill -> verify `adb devices -l` clear (`AllEffectsCleared`) + negative serial-mismatch refusal | Commit SHA, OS/arch/FS, AVD image/API, `oracle::VerificationReceipt` (`"snapshot"`/`"local_command"`) + kernel `EvidenceTier::LiveHardware` receipt pin, capture/restore/teardown timings, non-debuggable refusal control, documented limits. |
+| **`linux-x86sim`** | Real `x86_64` Linux host with `x86sim` + downloaded Apple runtime | 1. `probe()` -> `Ready` (`linux-emulated`, licensing notice present)<br>2. `boot()` -> verified canonical UUID & `device_dir`<br>3. Synchronous `freeze` (`cgroup.events == frozen 1` + `cgroup.procs` check; plus `pidfd`/`SIGSTOP` fallback check) -> `thaw`<br>4. `capture()` quiescent container (pause held through staging) -> `WorldStore` -> mutate -> `restore()` -> verify SQLite + plist defaults<br>5. Negative provenance refusal (`Sign`/`Release` -> `ProvenanceRefused`)<br>6. Identity-safe `teardown()` via `LeaseCoordinator` -> verify live inventory + freeze journal clear (`AllEffectsCleared`) | Commit SHA, kernel version, FS + observed `CopyStrategy` (`Reflink` vs `ForceCopy` `Copy`), GPU/lavapipe mode, `oracle::VerificationReceipt` + kernel `EvidenceTier::LiveHardware` receipt pin, freeze/thaw & capture/restore timings, documented limits (e.g., TCC unsupported). |
+| **`mac-native`** | Real bare-metal Apple Silicon or Intel Mac (or verified Apple Silicon `VirtualMac`) with Xcode + CoreSimulator runtime | 1. `probe()` -> `Ready` (`apple-hardware`, `DarwinHardwareCheck` passed, `provenance_verified == true`)<br>2. `boot()` + `bootstatus -b` -> canonical UDID<br>3. `install_app()` (`.app`) -> `capture()` -> assert observed `CopyStrategy::Reflink` (`reflink_files > 0`) -> mutate -> `restore()` (including plist + `simctl privacy` report); repeat with `CopyMode::ForceCopy` asserting `CopyStrategy::Copy` (`reflink_files == 0`)<br>4. Disposable `simctl clone` fork + identity-safe `DestroyDisposable` teardown via `LeaseCoordinator` -> verify UDID absent (`AllEffectsCleared`) and pre-existing simulators untouched | Commit SHA, `hw.model`, macOS/Xcode versions, observed `CopyStrategy` & timings for APFS `Reflink` vs `ForceCopy` `Copy`, `oracle::VerificationReceipt` + kernel `EvidenceTier::LiveHardware` receipt pin, non-transactional TCC note, pre-existing simulator preservation proof. |
+| **Tier 0 Control** | Restricted CPU-only Linux host/container (zero KVM, zero SDKs, zero `x86sim`, zero Xcode) | Run `simbox_discover`, `snap`, `fork`, `chaos`, `diff`, `equiv`, `verify`, `bisect` with `SIMBOX_FORCE_COPY=1` asserting `CopyStrategy::Copy` | Proves Tier 0 remains 100% functional without any Tier 1 tool or accelerator and `ForceCopy` actually executes. |
 
 ### 6.3 Honest `docs/PARITY.md` Update Checklist (Before Tagging `v0.3.0`)
 
