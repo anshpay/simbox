@@ -10,7 +10,7 @@
 
 use std::{
     ffi::OsStr,
-    fs::File,
+    fs::{File, Metadata},
     io::{self, BufRead, BufReader, Read, Seek, Write},
     os::unix::{
         fs::{FileExt, MetadataExt, PermissionsExt},
@@ -31,7 +31,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use simbox_kernel::Sha256Digest;
 
-use crate::cow::{self, Stage};
+use crate::cow::{self, CloneMethod, CopyMode, CopyStrategy, Stage};
 
 const BOOT: &str = "boot.bin";
 const SNAPSHOT: &str = "disk.qcow2";
@@ -134,6 +134,8 @@ pub struct ReplayConfig {
     pub snapshot: Sha256Digest,
     pub rrfile: Sha256Digest,
     pub checkpoints: Vec<Checkpoint>,
+    #[serde(default)]
+    pub copy_strategy: Option<CopyStrategy>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -382,6 +384,10 @@ impl Drop for Process {
 fn command(binary: &Path) -> Command {
     let mut cmd = Command::new(binary);
     cmd.process_group(0)
+        .env_clear()
+        .env("HOME", ".")
+        .env("TMPDIR", ".")
+        .env("PATH", "/usr/bin:/bin")
         .env("LC_ALL", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -436,12 +442,12 @@ impl Read for Channel {
     }
 }
 
-fn capture(binary: &Path, args: &[&str], deadline: Deadline) -> Result<String> {
+fn capture(binary: &Path, args: &[&str], dir: &File, deadline: Deadline) -> Result<String> {
     deadline.remaining()?;
     let (stream, writer) = UnixStream::pair()?;
     let channel = Channel::new(stream, deadline)?;
     let process = Process(
-        command(binary)
+        staged(binary, dir)?
             .args(args)
             .stdout(std::os::fd::OwnedFd::from(writer))
             .spawn()?,
@@ -622,14 +628,136 @@ fn check_image(image: &File) -> Result<()> {
     Ok(())
 }
 
-fn snapshot_file(dir: &File) -> Result<File> {
+const QCOW_HEADER_LEN: usize = 104;
+const MAX_SNAPSHOTS: u32 = 65_536;
+
+fn be_u32(buf: &[u8], offset: usize) -> Result<u32> {
+    buf.get(offset..offset + 4)
+        .and_then(|bytes| bytes.try_into().ok())
+        .map(u32::from_be_bytes)
+        .ok_or(Error::InvalidImage)
+}
+
+fn be_u64(buf: &[u8], offset: usize) -> Result<u64> {
+    buf.get(offset..offset + 8)
+        .and_then(|bytes| bytes.try_into().ok())
+        .map(u64::from_be_bytes)
+        .ok_or(Error::InvalidImage)
+}
+
+fn aligned_range(offset: u64, size: u64, cluster: u64, file_len: u64) -> bool {
+    offset >= cluster
+        && offset.is_multiple_of(cluster)
+        && offset.checked_add(size).is_some_and(|end| end <= file_len)
+}
+
+fn snapshot_file(dir: &File, require_init: bool) -> Result<File> {
     let file = cow::regular(dir, SNAPSHOT.as_ref())?;
-    let mut header = [0; 80];
-    file.read_exact_at(&mut header, 0)?;
-    // Only standalone v3 qcow2 from qemu-img. Refuse backing paths and
-    // incompatible features (including external data files) before launch.
-    if &header[..8] != b"QFI\xfb\0\0\0\x03" || header[8..20] != [0; 12] || header[72..80] != [0; 8]
+    let file_len = file.metadata()?.len();
+    let mut header = [0; QCOW_HEADER_LEN];
+    file.read_exact_at(&mut header, 0)
+        .map_err(|_| Error::InvalidImage)?;
+    let version = be_u32(&header, 4)?;
+    let backing_offset = be_u64(&header, 8)?;
+    let backing_size = be_u32(&header, 16)? as u64;
+    let cluster_bits = be_u32(&header, 20)?;
+    let virtual_size = be_u64(&header, 24)?;
+    let crypt_method = be_u32(&header, 32)?;
+    let l1_size = be_u32(&header, 36)? as u64;
+    let l1_offset = be_u64(&header, 40)?;
+    let refcount_offset = be_u64(&header, 48)?;
+    let refcount_clusters = be_u32(&header, 56)? as u64;
+    let snapshot_count = be_u32(&header, 60)?;
+    let snapshot_offset = be_u64(&header, 64)?;
+    let cluster = 1u64.checked_shl(cluster_bits).ok_or(Error::InvalidImage)?;
+    let coverage = cluster
+        .checked_mul(cluster / 8)
+        .ok_or(Error::InvalidImage)?;
+    let expected_l1 = virtual_size.div_ceil(coverage);
+    if &header[..4] != b"QFI\xfb"
+        || !matches!(version, 2 | 3)
+        || !(9..=21).contains(&cluster_bits)
+        || !(512..=MAX_ARTIFACT).contains(&virtual_size)
+        || !virtual_size.is_multiple_of(512)
+        || crypt_method != 0
+        || l1_size != expected_l1
+        || l1_size > 1 << 24
+        || backing_offset != 0
+        || backing_size != 0
+        || refcount_clusters == 0
+        || refcount_clusters > 1 << 20
+        || snapshot_count > MAX_SNAPSHOTS
+        || file_len < cluster
+        || !aligned_range(
+            l1_offset,
+            l1_size.checked_mul(8).ok_or(Error::InvalidImage)?,
+            cluster,
+            file_len,
+        )
+        || !aligned_range(
+            refcount_offset,
+            refcount_clusters
+                .checked_mul(cluster)
+                .ok_or(Error::InvalidImage)?,
+            cluster,
+            file_len,
+        )
     {
+        return Err(Error::InvalidImage);
+    }
+    if version == 3 {
+        if header[72..96] != [0; 24] || be_u32(&header, 96)? != 4 || be_u32(&header, 100)? != 104 {
+            return Err(Error::InvalidImage);
+        }
+    } else if header[72..104] != [0; 32] {
+        return Err(Error::InvalidImage);
+    }
+    if snapshot_count == 0 {
+        if snapshot_offset != 0 || require_init {
+            return Err(Error::InvalidImage);
+        }
+        return Ok(file);
+    }
+    if !aligned_range(snapshot_offset, 1, 8, file_len) {
+        return Err(Error::InvalidImage);
+    }
+    let mut position = snapshot_offset;
+    let mut found_init = false;
+    for _ in 0..snapshot_count {
+        let mut record = [0; 40];
+        file.read_exact_at(&mut record, position)
+            .map_err(|_| Error::InvalidImage)?;
+        let id_len = u16::from_be_bytes([record[12], record[13]]) as u64;
+        let name_len = u16::from_be_bytes([record[14], record[15]]) as u64;
+        let vm_state_size = be_u32(&record, 32)? as u64;
+        let extra_size = be_u32(&record, 36)? as u64;
+        if id_len > 1024 || name_len > 1024 || extra_size > 1 << 20 {
+            return Err(Error::InvalidImage);
+        }
+        let payload = id_len
+            .checked_add(name_len)
+            .and_then(|value| value.checked_add(extra_size))
+            .ok_or(Error::InvalidImage)?;
+        let total = 40u64.checked_add(payload).ok_or(Error::InvalidImage)?;
+        let end = position.checked_add(total).ok_or(Error::InvalidImage)?;
+        if end > file_len {
+            return Err(Error::InvalidImage);
+        }
+        let mut names = vec![0; (id_len + name_len) as usize];
+        file.read_exact_at(&mut names, position + 40 + extra_size)
+            .map_err(|_| Error::InvalidImage)?;
+        let name_start = id_len as usize;
+        let name_end = name_start + name_len as usize;
+        if names[name_start..name_end] == *b"init" {
+            found_init = true;
+        }
+        position = end.next_multiple_of(8);
+        if position > file_len {
+            return Err(Error::InvalidImage);
+        }
+        let _ = vm_state_size;
+    }
+    if require_init && !found_init {
         return Err(Error::InvalidImage);
     }
     Ok(file)
@@ -651,6 +779,56 @@ fn artifact_size(file: &File, max: u64) -> Result<u64> {
         return Err(Error::InvalidImage);
     }
     Ok(size)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ArtifactState {
+    dev: u64,
+    ino: u64,
+    nlink: u64,
+    len: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+impl ArtifactState {
+    fn capture(file: &File) -> Result<Self> {
+        let meta = file.metadata()?;
+        let state = Self::from_metadata(&meta);
+        // Unnamed temporary files have no directory link. They remain stable
+        // file descriptors, while a link count above one permits replacement
+        // through an alternate pathname during the operation.
+        if state.nlink > 1 {
+            return Err(Error::InputChanged);
+        }
+        Ok(state)
+    }
+
+    fn from_metadata(meta: &Metadata) -> Self {
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            nlink: meta.nlink(),
+            len: meta.len(),
+            mtime: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    }
+
+    fn check(&self, file: &File) -> io::Result<()> {
+        if Self::from_metadata(&file.metadata()?) != *self {
+            return Err(crate::invalid("artifact changed during operation"));
+        }
+        Ok(())
+    }
+
+    fn verify(&self, file: &File) -> Result<()> {
+        self.check(file).map_err(|_| Error::InputChanged)
+    }
 }
 
 // Read exactly the preflighted extent, even if a source grows during the run.
@@ -682,23 +860,40 @@ fn clone_artifact(
     dir: &File,
     name: &str,
     max: u64,
-    accelerate: bool,
+    mode: CopyMode,
     mut check: impl FnMut() -> io::Result<()>,
-) -> Result<File> {
+) -> Result<(File, CloneMethod, ArtifactState)> {
+    let state = ArtifactState::capture(src)?;
     check()?;
     let size = artifact_size(src, max)?;
-    let (copy, _) =
-        cow::clone_into_with(src, dir, name.as_ref(), accelerate, |src, out, current| {
+    state.verify(src)?;
+    let (copy, method) = cow::clone_into_with(
+        src,
+        dir,
+        name.as_ref(),
+        mode == CopyMode::Auto,
+        |src, out, current| {
+            state.check(src)?;
             if current != size {
                 return Err(crate::invalid("artifact size changed before copy"));
             }
-            chunks(src, size, &mut check, |buf| out.write_all(buf))
-        })?;
+            chunks(
+                src,
+                size,
+                || {
+                    state.check(src)?;
+                    check()
+                },
+                |buf| out.write_all(buf),
+            )
+        },
+    )?;
+    state.verify(src)?;
     check()?;
     if copy.metadata()?.len() != size {
         return Err(Error::InputChanged);
     }
-    Ok(copy)
+    Ok((copy, method, state))
 }
 
 fn digest_file(mut file: &File, max: u64, deadline: Deadline) -> Result<Sha256Digest> {
@@ -729,6 +924,7 @@ pub struct Controller {
     home: File,
     binary: PathBuf,
     timeout: Duration,
+    copy_mode: CopyMode,
 }
 
 impl Controller {
@@ -736,6 +932,15 @@ impl Controller {
     /// The tool path is trusted host configuration, separate from bundle data.
     /// Each probe/operation shares one wall-clock budget across child processes.
     pub fn new(home: &Path, binary: &Path, timeout: Duration) -> Result<Self> {
+        Self::new_with_copy_mode(home, binary, timeout, CopyMode::from_env())
+    }
+
+    pub fn new_with_copy_mode(
+        home: &Path,
+        binary: &Path,
+        timeout: Duration,
+        copy_mode: CopyMode,
+    ) -> Result<Self> {
         if !home.is_absolute() || home == Path::new("/") {
             return Err(Error::UnsafePath);
         }
@@ -748,6 +953,7 @@ impl Controller {
             home,
             binary: binary.to_owned(),
             timeout,
+            copy_mode,
         })
     }
 
@@ -764,11 +970,11 @@ impl Controller {
     fn probe_until(&self, deadline: Deadline) -> Result<Capabilities> {
         private_directory(&self.home)?;
         executable(&self.binary, Error::MissingQemu)?;
-        let accels = capture(&self.binary, &["-accel", "help"], deadline)?;
+        let accels = capture(&self.binary, &["-accel", "help"], &self.home, deadline)?;
         if !accels.lines().any(|s| s.trim() == "tcg") {
             return Err(Error::NoTcg);
         }
-        let help = capture(&self.binary, &["-help"], deadline)?;
+        let help = capture(&self.binary, &["-help"], &self.home, deadline)?;
         if !help.lines().any(|s| {
             s.starts_with("-icount ")
                 && s.contains("rr=record|replay")
@@ -777,14 +983,14 @@ impl Controller {
         }) {
             return Err(Error::NoIcountReplay);
         }
-        let machines = capture(&self.binary, &["-machine", "help"], deadline)?;
+        let machines = capture(&self.binary, &["-machine", "help"], &self.home, deadline)?;
         if !machines
             .lines()
             .any(|line| line.split_whitespace().next() == Some("pc"))
         {
             return Err(Error::NoPcMachine);
         }
-        let version = capture(&self.binary, &["--version"], deadline)?;
+        let version = capture(&self.binary, &["--version"], &self.home, deadline)?;
         let version = version
             .lines()
             .next()
@@ -818,10 +1024,14 @@ impl Controller {
         executable(&img, Error::MissingQemuImg)?;
         let source = cow::regular(&self.home, segment(&config.firmware)?)
             .map_err(|_| Error::InvalidImage)?;
+        let source_state = ArtifactState::capture(&source)?;
         check_image(&source)?;
         let mut stage = stage(&self.home)?;
         let dir = &stage.dir;
-        let boot = clone_artifact(&source, dir, BOOT, MAX_BOOT, true, || deadline.check())?;
+        let (boot, boot_method, _) =
+            clone_artifact(&source, dir, BOOT, MAX_BOOT, self.copy_mode, || {
+                deadline.check()
+            })?;
         check_image(&boot)?;
         let firmware = seal(&boot, MAX_BOOT, deadline)?;
         deadline.remaining()?;
@@ -831,16 +1041,25 @@ impl Controller {
                 .spawn()?,
         )
         .wait(deadline)?;
-        snapshot_file(dir)?;
+        snapshot_file(dir, false)?;
         let checkpoints = self.run(dir, args, config.shift, config.checkpoints, None, deadline)?;
+        source_state.verify(&source)?;
+        if digest_file(&boot, MAX_BOOT, deadline)? != firmware {
+            return Err(Error::InputChanged);
+        }
+        snapshot_file(dir, true)?;
         let replay = ReplayConfig {
             bundle: config.bundle.clone(),
             capabilities,
             shift: config.shift,
             firmware,
-            snapshot: seal(&snapshot_file(dir)?, MAX_ARTIFACT, deadline)?,
+            snapshot: seal(&snapshot_file(dir, true)?, MAX_ARTIFACT, deadline)?,
             rrfile: seal(&cow::regular(dir, LOG.as_ref())?, MAX_ARTIFACT, deadline)?,
             checkpoints,
+            copy_strategy: Some(match boot_method {
+                CloneMethod::Reflink => CopyStrategy::Reflink,
+                CloneMethod::Copy => CopyStrategy::Copy,
+            }),
         };
         replay.validate()?;
         deadline.remaining()?;
@@ -868,13 +1087,15 @@ impl Controller {
             (LOG, config.rrfile, MAX_ARTIFACT),
         ] {
             let src = cow::regular(&bundle, name.as_ref())?;
-            let copy = clone_artifact(&src, &stage.dir, name, max, true, || deadline.check())?;
+            let (copy, _, _) = clone_artifact(&src, &stage.dir, name, max, self.copy_mode, || {
+                deadline.check()
+            })?;
             if digest_file(&copy, max, deadline)? != digest {
                 return Err(Error::InputChanged);
             }
         }
         check_image(&cow::regular(&stage.dir, BOOT.as_ref())?)?;
-        snapshot_file(&stage.dir)?;
+        snapshot_file(&stage.dir, true)?;
         let observed = self.run(
             &stage.dir,
             args,
@@ -996,7 +1217,7 @@ mod tests {
         let output = home.path().join(LOG);
         let expired = Deadline(Instant::now());
         // Expire exactly when the first chunk is on disk, independent of host speed.
-        let result = clone_artifact(&src, &dir, LOG, MAX_ARTIFACT, false, || {
+        let result = clone_artifact(&src, &dir, LOG, MAX_ARTIFACT, CopyMode::ForceCopy, || {
             if output.try_exists()? && output.metadata()?.len() != 0 {
                 expired.check()?;
             }
@@ -1005,7 +1226,15 @@ mod tests {
         assert!(matches!(result, Err(Error::Timeout)));
         assert_eq!(output.metadata().unwrap().len(), 65536);
         (&src).rewind().unwrap();
-        let copy = clone_artifact(&src, &dir, SNAPSHOT, MAX_ARTIFACT, false, || Ok(())).unwrap();
+        let (copy, _, _) = clone_artifact(
+            &src,
+            &dir,
+            SNAPSHOT,
+            MAX_ARTIFACT,
+            CopyMode::ForceCopy,
+            || Ok(()),
+        )
+        .unwrap();
         assert_eq!(copy.metadata().unwrap().len(), 3 * 65536);
     }
 }

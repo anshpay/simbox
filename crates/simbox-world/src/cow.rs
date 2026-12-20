@@ -557,8 +557,8 @@ pub(crate) fn clone_into(
     name: &OsStr,
     mode: CopyMode,
 ) -> io::Result<(File, CloneMethod)> {
-    clone_into_with(src, dest, name, mode == CopyMode::Auto, |src, out, _| {
-        copy_bytes(src, dest, out)
+    clone_into_with(src, dest, name, mode == CopyMode::Auto, |src, out, size| {
+        copy_bytes_known(src, size, out)
     })
 }
 
@@ -579,10 +579,7 @@ pub(crate) fn clone_into_with(
         return Ok((out, CloneMethod::Reflink));
     }
     let size = src.metadata()?.len();
-    let space = fs::fstatvfs(dest)?;
-    if size > space.f_bavail.saturating_mul(space.f_frsize) {
-        return Err(io::ErrorKind::StorageFull.into());
-    }
+    ensure_space(dest, size)?;
     out.set_len(0)?;
     copy(src, &mut out, size)?;
     if src.metadata()?.len() != size {
@@ -602,12 +599,22 @@ fn read_retry(reader: &mut impl Read, buf: &mut [u8]) -> io::Result<usize> {
 
 // A File-to-File io::copy can use copy_file_range, which can itself
 // reflink. Explicit reads and writes exercise the full allocation path.
-pub(crate) fn copy_bytes(src: &File, dest: &File, mut out: impl Write) -> io::Result<()> {
-    let size = src.metadata()?.len();
+fn ensure_space(dest: &File, size: u64) -> io::Result<()> {
     let space = fs::fstatvfs(dest)?;
     if size > space.f_bavail.saturating_mul(space.f_frsize) {
         return Err(io::ErrorKind::StorageFull.into());
     }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn copy_bytes(src: &File, dest: &File, out: impl Write) -> io::Result<()> {
+    let size = src.metadata()?.len();
+    ensure_space(dest, size)?;
+    copy_bytes_known(src, size, out)
+}
+
+pub(crate) fn copy_bytes_known(src: &File, size: u64, mut out: impl Write) -> io::Result<()> {
     let mut reader = src.take(size);
     let mut buf = [0; 64 * 1024];
     while reader.limit() > 0 {

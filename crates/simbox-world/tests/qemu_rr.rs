@@ -5,6 +5,7 @@ use std::{
     io::{self, Read},
     os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
+    process::Command,
     time::{Duration, Instant},
 };
 
@@ -12,6 +13,7 @@ use simbox_kernel::Sha256Digest;
 use simbox_world::qemu_rr::{
     Accelerator, Checkpoint, Controller, Error, Limit, Outcome, RecordConfig, ReplayConfig,
 };
+use simbox_world::{CopyMode, CopyStrategy};
 use tempfile::TempDir;
 
 fn config() -> RecordConfig {
@@ -37,6 +39,10 @@ fn controller(home: &Path, binary: &Path) -> Controller {
 // The optional live test below independently exercises the same Rust path.
 const MONITOR: &str = r#"
 test "$LC_ALL" = C
+test "$HOME" = .
+test "$TMPDIR" = .
+test "$PATH" = /usr/bin:/bin
+test -z "${XDG_DATA_HOME+x}"
 case "$1 ${2:-}" in
 "-accel help") echo tcg; exit ;;
 "-machine help") echo pc; exit ;;
@@ -79,25 +85,60 @@ done
 fn private_home() -> TempDir {
     tempfile::Builder::new()
         .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir()
+        .tempdir_in("/tmp")
         .unwrap()
 }
 
-fn fixture() -> (TempDir, Controller) {
+fn put_u32(bytes: &mut [u8], offset: usize, value: u32) {
+    bytes[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
+}
+
+fn put_u64(bytes: &mut [u8], offset: usize, value: u64) {
+    bytes[offset..offset + 8].copy_from_slice(&value.to_be_bytes());
+}
+
+fn qcow2(include_init: bool) -> Vec<u8> {
+    let cluster = 512u64;
+    let virtual_size = 2 * 1024 * 1024u64;
+    let l1_size = virtual_size / (cluster * (cluster / 8));
+    let mut bytes = vec![0; 4096];
+    bytes[..4].copy_from_slice(b"QFI\xfb");
+    put_u32(&mut bytes, 4, 3);
+    put_u32(&mut bytes, 20, 9);
+    put_u64(&mut bytes, 24, virtual_size);
+    put_u32(&mut bytes, 36, l1_size as u32);
+    put_u64(&mut bytes, 40, cluster);
+    put_u64(&mut bytes, 48, cluster * 2);
+    put_u32(&mut bytes, 56, 1);
+    put_u32(&mut bytes, 60, u32::from(include_init));
+    if include_init {
+        put_u64(&mut bytes, 64, cluster * 3);
+        let at = (cluster * 3) as usize;
+        put_u64(&mut bytes, at, cluster);
+        put_u32(&mut bytes, at + 8, l1_size as u32);
+        bytes[at + 12..at + 14].copy_from_slice(&(4u16).to_be_bytes());
+        bytes[at + 14..at + 16].copy_from_slice(&(4u16).to_be_bytes());
+        bytes[at + 40..at + 44].copy_from_slice(b"init");
+        bytes[at + 44..at + 48].copy_from_slice(b"init");
+    }
+    put_u32(&mut bytes, 96, 4);
+    put_u32(&mut bytes, 100, 104);
+    bytes
+}
+
+fn fixture_with_snapshot(include_init: bool) -> (TempDir, Controller) {
     let tmp = private_home();
     let home = tmp.path().canonicalize().unwrap();
     let binary = home.join("qemu-system-x86_64");
     script(&binary, MONITOR);
-    script(
-        &home.join("qemu-img"),
-        r#"
-        printf 'QFI\373\000\000\000\003' > disk.qcow2
-        i=0
-        while test "$i" -lt 72; do printf '\000' >> disk.qcow2; i=$((i+1)); done
-    "#,
-    );
+    fs::write(home.join("qemu-img.template"), qcow2(include_init)).unwrap();
+    script(&home.join("qemu-img"), r#"cp "$0.template" disk.qcow2"#);
     fs::write(home.join("tiny.bin"), vec![0; 65536]).unwrap();
     (tmp, controller(&home, &binary))
+}
+
+fn fixture() -> (TempDir, Controller) {
+    fixture_with_snapshot(true)
 }
 
 #[test]
@@ -133,6 +174,7 @@ fn fixed_argv_and_framed_qmp_record_seek_and_publish_once() {
     }
     assert_eq!(replay.checkpoints[1].icount, 14);
     assert_eq!(replay.checkpoints[1].instruction_ns, 112);
+    assert!(replay.copy_strategy.is_some());
     assert!(
         replay
             .capabilities
@@ -161,6 +203,104 @@ fn fixed_argv_and_framed_qmp_record_seek_and_publish_once() {
             .to_string_lossy()
             .starts_with(".simbox-")
     }));
+}
+
+#[test]
+fn force_copy_is_reported_through_public_record_api() {
+    let (tmp, _) = fixture();
+    let home = tmp.path().canonicalize().unwrap();
+    let vm = Controller::new_with_copy_mode(
+        &home,
+        &home.join("qemu-system-x86_64"),
+        Duration::from_secs(10),
+        CopyMode::ForceCopy,
+    )
+    .unwrap();
+    let replay = vm.record(&config()).unwrap();
+    assert_eq!(replay.copy_strategy, Some(CopyStrategy::Copy));
+}
+
+#[test]
+fn firmware_same_size_mutation_is_rejected_before_publication() {
+    let (tmp, vm) = fixture();
+    let tool = tmp.path().join("qemu-system-x86_64");
+    script(
+        &tool,
+        &MONITOR.replace(
+            "test -s boot.bin && test -s disk.qcow2",
+            "printf X | dd of=\"$(dirname \"$0\")/tiny.bin\" bs=1 seek=0 conv=notrunc 2>/dev/null\ntest -s boot.bin && test -s disk.qcow2",
+        ),
+    );
+    assert!(matches!(vm.record(&config()), Err(Error::InputChanged)));
+    assert!(!tmp.path().join("run-1").exists());
+    assert!(!fs::read_dir(tmp.path()).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".simbox-")
+    }));
+}
+
+#[test]
+fn qcow2_header_geometry_and_init_snapshot_are_required() {
+    let (tmp, vm) = fixture_with_snapshot(false);
+    assert!(matches!(vm.record(&config()), Err(Error::InvalidImage)));
+    assert!(!tmp.path().join("run-1").exists());
+
+    let (tmp, vm) = fixture();
+    let home = tmp.path().canonicalize().unwrap();
+    fs::write(home.join("qemu-img.template"), vec![0; 80]).unwrap();
+    assert!(matches!(vm.record(&config()), Err(Error::InvalidImage)));
+
+    let (tmp, vm) = fixture();
+    let home = tmp.path().canonicalize().unwrap();
+    let mut invalid = qcow2(true);
+    invalid[20..24].copy_from_slice(&8u32.to_be_bytes());
+    fs::write(home.join("qemu-img.template"), invalid).unwrap();
+    assert!(matches!(vm.record(&config()), Err(Error::InvalidImage)));
+}
+
+#[test]
+fn hard_linked_firmware_is_refused() {
+    let (tmp, vm) = fixture();
+    let home = tmp.path().canonicalize().unwrap();
+    fs::hard_link(home.join("tiny.bin"), home.join("hard.bin")).unwrap();
+    let mut record = config();
+    record.firmware = "hard.bin".into();
+    assert!(matches!(vm.record(&record), Err(Error::InputChanged)));
+}
+
+#[test]
+fn child_environment_is_controlled_even_when_host_values_are_poisoned() {
+    let (tmp, _) = fixture();
+    let home = tmp.path().canonicalize().unwrap();
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "child_environment_probe", "--nocapture"])
+        .env("SIMBOX_ENV_PROBE", "1")
+        .env("HOME", "/poisoned-home")
+        .env("TMPDIR", "/poisoned-tmp")
+        .env("PATH", "/poisoned-path")
+        .env("XDG_DATA_HOME", "/poisoned-xdg")
+        .env("SIMBOX_ENV_HOME", home)
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[test]
+fn child_environment_probe() {
+    if std::env::var_os("SIMBOX_ENV_PROBE").as_deref() != Some("1".as_ref()) {
+        return;
+    }
+    let home = PathBuf::from(std::env::var_os("SIMBOX_ENV_HOME").unwrap());
+    let vm = Controller::new(
+        &home,
+        &home.join("qemu-system-x86_64"),
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    vm.probe().unwrap();
 }
 
 #[test]
@@ -436,6 +576,63 @@ fn wrong_qmp_id_never_publishes_partial_recording() {
     );
     assert!(matches!(vm.record(&config()), Err(Error::Protocol)));
     assert!(!tmp.path().join("run-1").exists());
+}
+
+#[test]
+fn oversized_and_truncated_qmp_frames_are_rejected() {
+    let (tmp, vm) = fixture();
+    let tool = tmp.path().join("qemu-system-x86_64");
+    script(
+        &tool,
+        &MONITOR.replace(
+            r#"echo '{"QMP":{"version":{}}}'"#,
+            "dd if=/dev/zero bs=65537 count=1 2>/dev/null",
+        ),
+    );
+    assert!(matches!(vm.record(&config()), Err(Error::Protocol)));
+    assert!(!tmp.path().join("run-1").exists());
+
+    script(
+        &tool,
+        &MONITOR.replace(
+            r#"echo '{"QMP":{"version":{}}}'"#,
+            "printf '{\\\"QMP\\\":'; exit 0",
+        ),
+    );
+    assert!(matches!(vm.record(&config()), Err(Error::Protocol)));
+    assert!(!tmp.path().join("run-1").exists());
+}
+
+#[test]
+fn stalled_qmp_shutdown_times_out_and_reaps_the_process_group() {
+    let (tmp, vm) = fixture();
+    let plan = vm.record(&config()).unwrap();
+    let tool = tmp.path().join("qemu-system-x86_64");
+    script(
+        &tool,
+        &MONITOR.replace(
+            r#"*'"execute":"quit"'*) echo "{\"return\":{},\"id\":$id}"; exit ;;"#,
+            r#"*'"execute":"quit"'*) echo "$$" > "$0.pid"; sleep 30 ;;"#,
+        ),
+    );
+    let short = Controller::new(
+        &tmp.path().canonicalize().unwrap(),
+        &tool,
+        Duration::from_millis(250),
+    )
+    .unwrap();
+    assert!(matches!(short.replay(&plan), Err(Error::Timeout)));
+    let pid_path = tool.with_extension("pid");
+    let pid: u32 = fs::read_to_string(pid_path)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && Path::new(&format!("/proc/{pid}")).exists() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!Path::new(&format!("/proc/{pid}")).exists());
 }
 
 /// Set SIMBOX_QEMU to a real, absolute qemu-system-x86_64 with sibling qemu-img.
