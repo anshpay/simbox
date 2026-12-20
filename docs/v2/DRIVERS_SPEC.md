@@ -60,7 +60,10 @@ use std::{
 use serde::{Deserialize, Serialize};
 use simbox_kernel::{
     MonotonicGen, RunId, SafeSegment, Sha256Digest,
-    lease::{Evidence, Journal, LeaseError, LeaseFencingTable, LeaseGrant, Observation},
+    lease::{
+        Cooling, Evidence, Journal, LeaseError, LeaseFencingTable, LeaseGrant, LeaseOpError,
+        Observation, Released,
+    },
     provenance::{
         BackendKind, HardwareProvenance, NodeCapabilities, PolicyConfig, RouteError, StepKind,
         route_step,
@@ -663,6 +666,36 @@ pub struct LeaseCoordinator<J: Journal> {
     table: Mutex<LeaseFencingTable<J>>,
 }
 
+/// Mirrors `simbox_kernel::lease::LeaseOpError` (`crates/simbox-kernel/src/lease.rs:71-93`):
+/// retains ownership of the live move-only grant on known pre-commit refusals and recoverable
+/// errors so callers never strand a slot in `Leased` or `Cooling`. On `Uncertain`, no grant is
+/// returned and the caller must recover via `LeaseCoordinator::recover` -> `reconcile_recovering`.
+#[derive(Debug)]
+pub enum TeardownLeaseError {
+    /// Refused BEFORE committing `Release` (binding mismatch, invalid request, or
+    /// `LeaseOpError::Retained` on `release`). Caller keeps `LeaseGrant` and may retry directly.
+    RetainedActive {
+        grant: LeaseGrant,
+        error: DriverError,
+    },
+    /// Committed `Release` (`SlotState::Released`), then `begin_cool` returned `Retained`.
+    RetainedReleased {
+        grant: LeaseGrant<Released>,
+        error: DriverError,
+    },
+    /// Committed `BeginCool` (`SlotState::Cooling`), then `driver.teardown` or `finish_cool`
+    /// failed recoverably (`ownership_unconfirmed == false`). Caller keeps `LeaseGrant<Cooling>`
+    /// to retry `finish_cooling_teardown` without restarting.
+    RetainedCooling {
+        grant: LeaseGrant<Cooling>,
+        error: DriverError,
+    },
+    /// Uncertain journal append or unconfirmed external teardown side effect.
+    /// Caller MUST reopen via `LeaseCoordinator::recover` (`LeaseFencingTable::open` commits
+    /// `Event::Crash` -> `SlotState::Recovering`, `lease.rs:217-219`) and call `reconcile_recovering`.
+    Uncertain(DriverError),
+}
+
 impl<J: Journal> LeaseCoordinator<J> {
     pub fn new(binding: SlotBinding, table: LeaseFencingTable<J>) -> Self {
         Self {
@@ -752,59 +785,156 @@ impl<J: Journal> LeaseCoordinator<J> {
         op(driver, &self.binding.device)
     }
 
-    /// Verifies slot↔(driver, device) binding BEFORE transitioning `Active -> Released -> Cooling`,
-    /// pins post-`BeginCool` `(slot, revision)`, dispatches `driver.teardown(req)`, validates that
-    /// `outcome.identity` matches the bound device, and ONLY THEN commits `finish_cool`.
+    /// Verifies slot↔(driver, device) binding BEFORE transitioning `Active -> Released -> Cooling`.
+    /// Retains and returns the live move-only grant inside `TeardownLeaseError` on pre-commit
+    /// refusals (`RetainedActive`/`RetainedReleased`) and recoverable cooling failures
+    /// (`RetainedCooling`), matching `crates/simbox-kernel/src/lease.rs:71-93`.
+    /// On uncertain teardown/journal side effects, returns `TeardownLeaseError::Uncertain`;
+    /// the caller unsticks `Cooling` by calling `LeaseCoordinator::recover` -> `reconcile_recovering`.
     pub fn cool_and_teardown(
         &self,
         driver: &dyn WorldDriver,
         grant: LeaseGrant,
         req: &TeardownRequest,
-    ) -> DriverResult<TeardownOutcome> {
-        self.verify_binding(driver, &req.selector)?;
+    ) -> Result<TeardownOutcome, TeardownLeaseError> {
+        if let Err(error) = self.verify_binding(driver, &req.selector) {
+            return Err(TeardownLeaseError::RetainedActive { grant, error });
+        }
         if !req.require_confirmed_identity {
-            return Err(DriverError {
-                code: DriverErrorCode::InvalidInput,
-                message: "leased teardown requires require_confirmed_identity == true".into(),
-                hint: Some("Enable require_confirmed_identity before cooling a leased slot.".into()),
-                ownership_unconfirmed: false,
-                source: None,
+            return Err(TeardownLeaseError::RetainedActive {
+                grant,
+                error: DriverError {
+                    code: DriverErrorCode::InvalidInput,
+                    message: "leased teardown requires require_confirmed_identity == true".into(),
+                    hint: Some("Enable require_confirmed_identity before cooling a leased slot.".into()),
+                    ownership_unconfirmed: false,
+                    source: None,
+                },
             });
         }
-        let (cooling_grant, slot, revision) = {
-            let mut guard = self.lock_table()?;
-            let released = guard
-                .release(grant)
-                .map_err(|e| map_lease_err(e.error()))?;
-            let cooling = guard
-                .begin_cool(released)
-                .map_err(|e| map_lease_err(e.error()))?;
-            let snap = guard.snapshot().map_err(|e| map_lease_err(&e))?;
-            (cooling, snap.slot.clone(), snap.revision)
+        let cooling_grant = {
+            let mut guard = match self.lock_table() {
+                Ok(g) => g,
+                Err(error) => return Err(TeardownLeaseError::Uncertain(error)),
+            };
+            let released = match guard.release(grant) {
+                Ok(r) => r,
+                Err(LeaseOpError::Retained { grant, error }) => {
+                    return Err(TeardownLeaseError::RetainedActive {
+                        grant,
+                        error: map_lease_err(&error),
+                    });
+                }
+                Err(LeaseOpError::Uncertain(error)) => {
+                    return Err(TeardownLeaseError::Uncertain(map_lease_err(&error)));
+                }
+            };
+            match guard.begin_cool(released) {
+                Ok(c) => c,
+                Err(LeaseOpError::Retained { grant, error }) => {
+                    return Err(TeardownLeaseError::RetainedReleased {
+                        grant,
+                        error: map_lease_err(&error),
+                    });
+                }
+                Err(LeaseOpError::Uncertain(error)) => {
+                    return Err(TeardownLeaseError::Uncertain(map_lease_err(&error)));
+                }
+            }
         };
-        let outcome = driver.teardown(req)?;
+        self.finish_cooling_teardown(driver, cooling_grant, req)
+    }
+
+    /// Completes teardown for a retained `LeaseGrant<Cooling>`: pins the current `(slot, revision)`,
+    /// invokes `driver.teardown(req)`, verifies `outcome.identity == Some(&self.binding.device)`,
+    /// and commits `finish_cool` under lock. Retains `LeaseGrant<Cooling>` on recoverable failures.
+    pub fn finish_cooling_teardown(
+        &self,
+        driver: &dyn WorldDriver,
+        cooling_grant: LeaseGrant<Cooling>,
+        req: &TeardownRequest,
+    ) -> Result<TeardownOutcome, TeardownLeaseError> {
+        if let Err(error) = self.verify_binding(driver, &req.selector) {
+            return Err(TeardownLeaseError::RetainedCooling {
+                grant: cooling_grant,
+                error,
+            });
+        }
+        let (slot, revision) = {
+            let guard = match self.lock_table() {
+                Ok(g) => g,
+                Err(error) => return Err(TeardownLeaseError::Uncertain(error)),
+            };
+            match guard.snapshot() {
+                Ok(snap) => (snap.slot.clone(), snap.revision),
+                Err(error) => return Err(TeardownLeaseError::Uncertain(map_lease_err(&error))),
+            }
+        };
+        let outcome = match driver.teardown(req) {
+            Ok(outcome) => outcome,
+            Err(error) if error.ownership_unconfirmed => {
+                return Err(TeardownLeaseError::Uncertain(error));
+            }
+            Err(error) => {
+                return Err(TeardownLeaseError::RetainedCooling {
+                    grant: cooling_grant,
+                    error,
+                });
+            }
+        };
         if outcome.identity.as_ref() != Some(&self.binding.device) {
-            return Err(DriverError {
+            return Err(TeardownLeaseError::Uncertain(DriverError {
                 code: DriverErrorCode::IdentityMismatch,
                 message: "teardown outcome identity does not match leased slot binding".into(),
                 hint: Some(
-                    "Do not credit a foreign device teardown to this slot; reconcile slot state before retrying."
+                    "Do not credit a foreign device teardown to this slot; reopen via recover() and reconcile."
                         .into(),
                 ),
                 ownership_unconfirmed: true,
                 source: None,
-            });
+            }));
         }
         let evidence = Evidence {
             slot,
             revision,
             observation: outcome.observation,
         };
-        let mut guard = self.lock_table()?;
-        guard
-            .finish_cool(cooling_grant, &evidence)
-            .map_err(|e| map_lease_err(e.error()))?;
-        Ok(outcome)
+        let mut guard = match self.lock_table() {
+            Ok(g) => g,
+            Err(error) => return Err(TeardownLeaseError::Uncertain(error)),
+        };
+        match guard.finish_cool(cooling_grant, &evidence) {
+            Ok(()) => Ok(outcome),
+            Err(LeaseOpError::Retained { grant, error }) => {
+                Err(TeardownLeaseError::RetainedCooling {
+                    grant,
+                    error: map_lease_err(&error),
+                })
+            }
+            Err(LeaseOpError::Uncertain(error)) => {
+                Err(TeardownLeaseError::Uncertain(map_lease_err(&error)))
+            }
+        }
+    }
+
+    /// Reopens the underlying journal through `LeaseFencingTable::open(slot, journal)`
+    /// (`crates/simbox-kernel/src/lease.rs:200-221`), which records `Event::Crash` for any
+    /// `SlotState::Leased` or `SlotState::Cooling` slot and transitions it to `SlotState::Recovering`
+    /// so `reconcile_recovering` can confirm `Observation::AllEffectsCleared` and restore `Idle`.
+    pub fn recover(self, slot: SafeSegment) -> DriverResult<Self> {
+        let table = self.table.into_inner().map_err(|_| DriverError {
+            code: DriverErrorCode::UnconfirmedEffect,
+            message: "lease coordinator mutex poisoned during recovery".into(),
+            hint: Some("Reopen the lease journal directly with LeaseFencingTable::open.".into()),
+            ownership_unconfirmed: true,
+            source: None,
+        })?;
+        let journal = table.into_journal();
+        let reopened = LeaseFencingTable::open(slot, journal).map_err(|e| map_lease_err(&e))?;
+        Ok(Self {
+            binding: self.binding,
+            table: Mutex::new(reopened),
+        })
     }
 
     /// Reconciles `SlotState::Recovering` by verifying slot binding and pinning
@@ -970,15 +1100,20 @@ Every driver's `CapabilityReport.node` populates `simbox_kernel::provenance::Nod
        - `["adb", "-s", serial, "shell", "run-as", pkg, "mkdir", "-m", "0700", ".simbox-bak-<hex>"]`
      - Stream the verified tar archive (containing ONLY the enrolled roots `databases/`, `shared_prefs/`, `files/`, plus empty `0700` dirs for any enrolled root omitted by the snapshot) directly over `CommandSpec.stdin` (bounded by `max_stdin_bytes = MAX_SIMSTATE_DATA_BYTES`) via `["adb", "-s", serial, "exec-in", "run-as", pkg, "tar", "-xf", "-", "-C", ".simbox-stage-<hex>"]` (or `shell -T` with raw binary stdin when `exec-in` is unavailable; never allocate a PTY).
      - **Verify integrity inside app-owned staging before touching live roots:** Run `run-as <pkg> sha256sum` over every staged file (and verify the exact file list matches the `WorldStore` snapshot manifest with zero unexpected entries). Abort and remove `.simbox-stage-<hex>` / `.simbox-bak-<hex>` on any mismatch.
-     - **Per-step enrolled-root replacement & rollback (eliminates stale `-wal`/`-shm` and mid-swap missing roots):**
-       1. Probe initial presence `initial_exists[r]` for every enrolled root `r` in `["databases", "shared_prefs", "files"]` (`run-as <pkg> test -e r`), and maintain two append-only transaction lists: `backed_up: Vec<&str>` and `installed: Vec<&str>`.
+     - **Pre-dispatch intent & guest-state-reconciled rollback (handles ADB timeout/lost reply after `mv`):**
+       1. Probe initial presence `initial_exists[r]` for every enrolled root `r` in `["databases", "shared_prefs", "files"]` (`run-as <pkg> test -e r`), and maintain an ordered per-root intent list `dispatched_roots: Vec<&str>` recorded **BEFORE** issuing any `mv`.
        2. For each enrolled root `r`:
-          - **Step A (Backup):** If `initial_exists[r]`, move live `r` via same-filesystem `run-as <pkg> mv r .simbox-bak-<hex>/r` (clears any stale `app.db-wal`, `app.db-shm`, or extra files not in the snapshot) and **immediately push `r` to `backed_up`** *before* Step B runs.
-          - **Step B (Install):** Move `.simbox-stage-<hex>/r` into live `r` (`run-as <pkg> mv .simbox-stage-<hex>/r r`) and **immediately push `r` to `installed`**.
-       3. **Exact mid-swap rollback on failure at ANY step** (including failure *after* Step A backed up `r` and *before* Step B installed its replacement):
-          - For every root in `installed` (reverse order): remove the newly installed live root (`run-as <pkg> rm -rf r`) — restoring initially-absent roots (`initial_exists[r] == false`) back to absent.
-          - For every root in `backed_up` (reverse order — including any root whose Step B failed before install): move `.simbox-bak-<hex>/r` back to live `r` (`run-as <pkg> mv .simbox-bak-<hex>/r r`).
-          - If ANY rollback step fails, preserve `.simbox-bak-<hex>` and `.simbox-stage-<hex>` and return `DriverErrorCode::UnconfirmedEffect` with `ownership_unconfirmed = true`.
+          - **Record intent BEFORE dispatch:** Push `r` onto `dispatched_roots` *before* sending either `mv` over ADB.
+          - **Step A (Backup):** If `initial_exists[r]`, move live `r` via same-filesystem `run-as <pkg> mv r .simbox-bak-<hex>/r` (clears any stale `app.db-wal`, `app.db-shm`, or extra files not in the snapshot).
+          - **Step B (Install):** Move `.simbox-stage-<hex>/r` into live `r` (`run-as <pkg> mv .simbox-stage-<hex>/r r`).
+       3. **Reconciled rollback on ANY error or ADB timeout/dropped reply** (including when the guest completed `mv r .simbox-bak-<hex>/r` right before ADB timed out and never returned exit status):
+          - Never rely solely on in-memory completion flags. For every root `r` in `dispatched_roots` (reverse order), actively probe the actual guest filesystem across the triad `{live = r, backup = .simbox-bak-<hex>/r, staging = .simbox-stage-<hex>/r}` via `run-as <pkg> test -e`:
+            - **`live` absent, `backup` present** (e.g., Step A completed on guest before ADB timed out, or Step B failed): move `backup -> live` (`run-as <pkg> mv .simbox-bak-<hex>/r r`).
+            - **`live` present, `backup` present, `staging` absent** (Step B installed staged `r`, original bytes are intact in `backup`): remove `live` (`run-as <pkg> rm -rf r`) and move `backup -> live` (`run-as <pkg> mv .simbox-bak-<hex>/r r`).
+            - **`initial_exists[r] == false`, `live` present, `backup` absent, `staging` absent** (initially-absent root was installed): remove `live` (`run-as <pkg> rm -rf r`) to return to absent.
+            - **`initial_exists[r] == true`, `live` present, `backup` absent, `staging` present** (Step A never occurred on guest; `live` still holds original bytes): no move needed.
+            - **Ambiguous or inaccessible triad (fail closed — NEVER guess or delete):** If probing `{live, backup, staging}` fails/times out OR the observed triad cannot unambiguously prove where the original bytes live (e.g., `initial_exists[r] == true` with both `live` and `backup` absent, or all three `{live, backup, staging}` present simultaneously), **preserve all three paths intact** (do NOT delete `live`, `.simbox-bak-<hex>`, or `.simbox-stage-<hex>`) and return `DriverErrorCode::UnconfirmedEffect` with `ownership_unconfirmed = true`.
+          - Only if rollback succeeds cleanly across every dispatched root, remove `.simbox-bak-<hex>` and `.simbox-stage-<hex>`.
        4. Only after all three enrolled roots commit cleanly, remove `.simbox-bak-<hex>` and `.simbox-stage-<hex>`.
 - **Mode B — AVD Quick Boot snapshot (`device_snapshot_tag: Some(tag)` — end-to-end payload-verified checkpoint binding):**
   1. **No tag reuse & exclusive AVD checkpoint lock:** Validate `tag` as `SafeSegment` (or auto-generate `simbox-qb-<epoch_ms>-<16hex>`). Acquire an exclusive advisory lock (`SIMBOX_HOME/android/locks/<avd>.lock`) held across verification and save/load. Query `adb -s <serial> emu avd snapshot list` BEFORE saving; if `tag` already exists, **reject** with `DriverErrorCode::InvalidInput`.
@@ -1122,8 +1257,8 @@ Every `DriverError` translates cleanly — never as a raw panic or Rust `io::Err
 
 | Layer | Where It Runs | Tooling / Isolation | Mandatory Assertions |
 | --- | --- | --- | --- |
-| **L1: Unit & Kernel Contract Tests** | Every PR (Linux + macOS) | Pure Rust (`cargo test -p simbox-kernel -p simbox-world --locked`), zero external binaries | `route_step` provenance matrix (all 3 drivers × all 13 `StepKind`s + `PolicyConfig` empty/tightened/denied); **duplicate node-ID collision** (`Android` at index 0 + eligible `MacNative` at index 1 sharing an ID -> rejected with `IdentityAmbiguous`, never dispatches `Sign` to Android) + **driver/report `node_id`/`backend` mismatch** (`IdentityMismatch`); **empty inventory & missing-tool routing** on restricted steps (`Sign`/`Release` on `x86sim`-only Linux -> `MissingCapability`; advertised `Build` under Apple-hardware-only policy -> `ProvenanceRefused`); `DarwinHardwareCheck` parser (bare-metal Apple Silicon, bare-metal Intel, `VirtualMac`, KVM/QEMU/reims/VMware/AMD/missing `sysctl`); binary AXML package parser (valid, malformed, zip-bomb, mismatched package); `SafeRelPath` container codec, `BTreeMap<String, String>` metadata encoding & Keychain exclusion; `DriverErrorCode` JSON round-trip; **`LeaseCoordinator` re-grant race & cross-slot binding tests** (pin `(slot, rev_0)`, advance to `rev_1` via competing acquire/release while unlocked scan runs -> `LeaseFenced`; slot A's `LeaseGrant` paired with device B's `TeardownRequest` or foreign `outcome.identity` -> rejected with `IdentityMismatch` before dispatch/clearing slot A; stale grant fails `run_leased` with `LeaseFenced`). |
-| **L2: Hermetic Fake-Binary Integration Tests** | Every PR (Linux + macOS + `cloud-compatibility`) | `tests/drivers_core.rs` (Stage 1) + `tests/driver_{android,x86sim,mac_native}.rs` (Stage 2A–2C) using `ToolRunner` + temp stub scripts in isolated `SIMBOX_HOME` (zero host `HOME`/`PATH`/`XDG_*` leakage per `COMMON_ISSUES.md` §10) | **Stage 1 round-trip gate:** compiling stubs + mock capture → `WorldStore::snap_with_metadata` → `fork_world` → restore round-trip + `CopyMode::ForceCopy` asserting `CopyStrategy::Copy` (`reflink_files == 0 && copy_files > 0`) + bounded `CommandSpec.stdin` binary streaming & cap rejection; **Missing-tool fallback** (`adb`/`emulator`/`x86sim`/`xcrun` absent -> `Offline`/`Unsupported`/`MissingCapability`, Tier 0 unaffected); **Provenance refusal** (`mac-native` on simulated KVM/Hackintosh -> `ProvenanceRefused`; `x86sim` `Build` under Apple-hardware-only policy -> `ProvenanceRefused`); **Delayed `cgroup.freeze` with active SQLite WAL writer** (`x86sim`: fake cgroup delays `frozen 0 -> frozen 1` while WAL writer appends — verify capture waits for `frozen 1` + holds pause through staging, and refuses with `QuiescenceFailed` on timeout); **Android app-owned streaming restore & Quick Boot payload pin** (verify app-owned `run-as` staging via `CommandSpec.stdin` swaps enrolled roots cleanly removing stale `app.db-wal`; **mid-swap failure AFTER backing up `databases` and BEFORE installing replacement + initially-absent `files` root** restores `databases` from backup and leaves `files` absent; rejects Quick Boot tag reuse; **modified RAM or disk payload bytes with unchanged `snapshot.pb`** fails closed with `InvalidArtifact`); **Capture → `WorldStore` → Fork → Restore** round-trip on real files (`Library/Application Support`, SQLite + WAL, preferences plist, Keychain exclusion, symlink rejection, rollback); **Identity-safe teardown** (serial/`transport_id` mismatch, console port rebinding, UUID conflict, UDID mismatch, interrupted boot -> `ownership_unconfirmed = true` + `Observation::Unknown`). |
+| **L1: Unit & Kernel Contract Tests** | Every PR (Linux + macOS) | Pure Rust (`cargo test -p simbox-kernel -p simbox-world --locked`), zero external binaries | `route_step` provenance matrix (all 3 drivers × all 13 `StepKind`s + `PolicyConfig` empty/tightened/denied); **duplicate node-ID collision** (`Android` at index 0 + eligible `MacNative` at index 1 sharing an ID -> rejected with `IdentityAmbiguous`, never dispatches `Sign` to Android) + **driver/report `node_id`/`backend` mismatch** (`IdentityMismatch`); **empty inventory & missing-tool routing** on restricted steps (`Sign`/`Release` on `x86sim`-only Linux -> `MissingCapability`; advertised `Build` under Apple-hardware-only policy -> `ProvenanceRefused`); `DarwinHardwareCheck` parser (bare-metal Apple Silicon, bare-metal Intel, `VirtualMac`, KVM/QEMU/reims/VMware/AMD/missing `sysctl`); binary AXML package parser (valid, malformed, zip-bomb, mismatched package); `SafeRelPath` container codec, `BTreeMap<String, String>` metadata encoding & Keychain exclusion; `DriverErrorCode` JSON round-trip; **`LeaseCoordinator` re-grant race, retained-grant refusal & `Cooling` recovery tests** (pin `(slot, rev_0)`, advance to `rev_1` via competing acquire/release while unlocked scan runs -> `LeaseFenced`; slot A's `LeaseGrant` paired with device B's `TeardownRequest` returns `TeardownLeaseError::RetainedActive { grant, .. }` with `IdentityMismatch` BEFORE dispatch AND immediately calling `cool_and_teardown` on device A with that exact returned `grant` succeeds without restarting; recoverable `Cooling` failure returns `RetainedCooling` and succeeds on `finish_cooling_teardown`; uncertain teardown error returns `TeardownLeaseError::Uncertain` and `recover` (`LeaseFencingTable::open` `Event::Crash` -> `Recovering`) followed by `reconcile_recovering` clears the slot to `Idle`; stale grant fails `run_leased` with `LeaseFenced`). |
+| **L2: Hermetic Fake-Binary Integration Tests** | Every PR (Linux + macOS + `cloud-compatibility`) | `tests/drivers_core.rs` (Stage 1) + `tests/driver_{android,x86sim,mac_native}.rs` (Stage 2A–2C) using `ToolRunner` + temp stub scripts in isolated `SIMBOX_HOME` (zero host `HOME`/`PATH`/`XDG_*` leakage per `COMMON_ISSUES.md` §10) | **Stage 1 round-trip gate:** compiling stubs + mock capture → `WorldStore::snap_with_metadata` → `fork_world` → restore round-trip + `CopyMode::ForceCopy` asserting `CopyStrategy::Copy` (`reflink_files == 0 && copy_files > 0`) + bounded `CommandSpec.stdin` binary streaming & cap rejection; **Missing-tool fallback** (`adb`/`emulator`/`x86sim`/`xcrun` absent -> `Offline`/`Unsupported`/`MissingCapability`, Tier 0 unaffected); **Provenance refusal** (`mac-native` on simulated KVM/Hackintosh -> `ProvenanceRefused`; `x86sim` `Build` under Apple-hardware-only policy -> `ProvenanceRefused`); **Delayed `cgroup.freeze` with active SQLite WAL writer** (`x86sim`: fake cgroup delays `frozen 0 -> frozen 1` while WAL writer appends — verify capture waits for `frozen 1` + holds pause through staging, and refuses with `QuiescenceFailed` on timeout); **Android app-owned streaming restore & Quick Boot payload pin** (verify app-owned `run-as` staging via `CommandSpec.stdin` swaps enrolled roots cleanly removing stale `app.db-wal`; **fake ADB executes backup `mv databases .simbox-bak-<hex>/databases` and then drops/times out the reply** -> rollback reconciles `{live, backup, staging}` and restores `databases` from backup while leaving initially-absent `files` absent; **ambiguous/inaccessible `{live, backup, staging}` triad during rollback** preserves all three paths untouched and returns `UnconfirmedEffect` with `ownership_unconfirmed = true`; rejects Quick Boot tag reuse; **modified RAM or disk payload bytes with unchanged `snapshot.pb`** fails closed with `InvalidArtifact`); **Capture → `WorldStore` → Fork → Restore** round-trip on real files (`Library/Application Support`, SQLite + WAL, preferences plist, Keychain exclusion, symlink rejection, rollback); **Identity-safe teardown** (serial/`transport_id` mismatch, console port rebinding, UUID conflict, UDID mismatch, interrupted boot -> `ownership_unconfirmed = true` + `Observation::Unknown`). |
 | **L3: `v0.3.0` Nightly Gate** | Every `main` push + daily Nightly (Ubuntu + macOS) | Full `v0.2.0`–`v0.2.2` Nightly suite **plus** driver Nightly checks | L1 + L2 across Linux `x86_64`, macOS `arm64`, macOS `x86_64`; **observed copy-method assertions:** assert `CopyStrategy::Reflink` (`reflink_files > 0 && copy_files == 0`) on APFS / reflink Linux under `CopyMode::Auto`, AND re-run Tier 0 expense scenario + driver round-trip with **zero accelerators** (`SIMBOX_FORCE_COPY=1` / `CopyMode::ForceCopy`, asserting `CopyStrategy::Copy` with `reflink_files == 0 && copy_files > 0`, no KVM, no Android SDK, no `x86sim`, no Xcode tools on `PATH`); mixed wheel install + Python `0.1.7` upgrade/rollback smoke; `cloud-compatibility` CPU & GPU image boot checks. |
 | **L4: `v0.3.0` Production Gate (Live Host Evidence)** | Before tagging `v0.3.0` | Real hardware/hosts per advertised driver, pinned to the exact candidate `main` SHA | Complete L3 green on candidate SHA **plus** live evidence bundles for **every** advertised driver (see §6.2) **plus** independent reviewer sign-off per `docs/engineering/handoffs/README.md`. |
 
