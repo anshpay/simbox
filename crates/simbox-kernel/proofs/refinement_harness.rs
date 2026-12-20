@@ -33,8 +33,8 @@ fn admitted(q: Query) -> Result<bool, ValidationError> {
     Ok(route_step(q.step, &policy, &[node]).is_ok())
 }
 
-// policy_provenance.qnt::route, expressed as the permitted sources for each
-// step class. Keep this independent of requires_apple() and backend.provenance().
+// Single-candidate projection of policy_provenance.qnt::decide and accepts.
+// Keep this independent of requires_apple() and backend.provenance().
 fn check_policy(q: Query, actual: bool) {
     use BackendKind::*;
     use HardwareProvenance::*;

@@ -1,8 +1,14 @@
 # Verus obligations
 
-These files are standalone Verus modules. Each module names the Quint source it
-refines and contains the arithmetic and state-transition obligations that are
-stable across the Rust implementation and the protocol models.
+These standalone modules state obligations drawn from the [Quint models](../README.md).
+They do not call production Rust. The separate Rust and Kani harnesses compare
+lease transitions and routing decisions with model expectations.
+
+The world-fork key `2 * parent + bit + 1` is **abstract only** until a
+refinement check connects it to production world publication. Its arithmetic
+properties say nothing about stored bytes or filesystem durability. The
+fault-proxy ledger also models a cooperating service's commit decisions.
+See the [proof record](../../docs/v2/PROOFS.md) for the scope of each check.
 
 With a pinned Verus release and matching `vstd`, check them individually.
 
@@ -13,7 +19,4 @@ verus specs/verus/world_fork.rs
 verus specs/verus/fault_proxy.rs
 ```
 
-The repository snapshot used for the v0.4.0 work did not include Verus or a
-Rust toolchain configured with `vstd`, so these commands were recorded as
-unavailable in `docs/v2/PROOFS.md`. The modules remain source-checkable
-artifacts and do not claim a proof result until the pinned toolchain runs them.
+These commands have not been run for this record. No Verus result is claimed.
