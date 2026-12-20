@@ -518,3 +518,45 @@ fn mobile_subcommands_and_flags_match_the_reference() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn every_documented_driver_example_parses_with_clap() -> TestResult {
+    let docs = fs::read_to_string(repo_root()?.join("docs/commands.md"))?;
+    let identity =
+        r#"{"kind":"android","avd_name":"pixel9","serial":"emulator-5554","transport_id":"1"}"#;
+    let digest = "a".repeat(64);
+    let mut operations = BTreeSet::new();
+    // Inline code can span lines (notably the restore command).
+    for example in docs
+        .split('`')
+        .skip(1)
+        .step_by(2)
+        .filter(|s| s.starts_with("simbox driver "))
+    {
+        let args = example.split_whitespace().map(|token| match token {
+            r#""$identity""# => identity,
+            r#""$digest""# => &digest,
+            other => other,
+        });
+        let parsed = simbox_cli::command()
+            .try_get_matches_from(args)
+            .map_err(|e| format!("invalid example `{example}`: {e}"))?;
+        let operation = parsed
+            .subcommand_matches("driver")
+            .and_then(clap::ArgMatches::subcommand_name)
+            .ok_or("missing driver operation")?;
+        operations.insert(operation.to_owned());
+    }
+    let command = simbox_cli::command();
+    let driver = command
+        .find_subcommand("driver")
+        .ok_or("missing driver command")?;
+    for operation in driver.get_subcommands() {
+        assert!(
+            operations.contains(operation.get_name()),
+            "missing example for {}",
+            operation.get_name()
+        );
+    }
+    Ok(())
+}

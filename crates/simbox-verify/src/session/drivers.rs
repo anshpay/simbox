@@ -62,15 +62,40 @@ pub struct Inventory {
     pub devices: Vec<DeviceRecord>,
 }
 
-fn teardown_error(error: TeardownLeaseError) -> DriverError {
-    // A one-shot caller cannot retain a move-only grant. Leave the durable
-    // phase intact. The next open fences interrupted cooling for reconciliation.
-    match error {
-        TeardownLeaseError::RetainedActive { error, .. }
-        | TeardownLeaseError::RetainedReleased { error, .. }
-        | TeardownLeaseError::RetainedCooling { error, .. }
-        | TeardownLeaseError::Uncertain(error) => error,
+/// Both results survive a failed release, including a committed snapshot
+/// handle or the original operation error and its source chain.
+#[derive(Debug, thiserror::Error)]
+#[error("lease release failed: {release}")]
+pub struct ReleaseFailure {
+    pub operation: DriverResult<Outcome>,
+    #[source]
+    pub release: DriverError,
+}
+
+fn finish(
+    operation: DriverResult<Outcome>,
+    release: impl FnOnce() -> DriverResult<()>,
+) -> DriverResult<Outcome> {
+    if operation
+        .as_ref()
+        .is_err_and(DriverError::requires_reconciliation)
+    {
+        return operation;
     }
+    if let Err(release) = release() {
+        let message = match &operation {
+            Ok(_) => format!("device operation committed but lease release failed: {release}"),
+            Err(error) => format!("{error}, lease release also failed: {release}"),
+        };
+        return Err(DriverError {
+            code: release.code,
+            message,
+            hint: release.hint.clone(),
+            ownership_unconfirmed: release.ownership_unconfirmed,
+            source: Some(Box::new(ReleaseFailure { operation, release })),
+        });
+    }
+    operation
 }
 
 fn remaining(deadline: Instant) -> DriverResult<Duration> {
@@ -144,9 +169,8 @@ impl Drivers {
         let selector = identity.selector();
         let coordinator =
             LeaseCoordinator::open_local(&home.join("driver-leases"), driver, &identity)?;
-        let acquire = || {
-            // Match the exact inventory representation, including Android transport
-            // and canonical device directory. Never select by a display name.
+        let preflight = || {
+            // Match the complete live binding, including the current Android transport.
             let inventory = driver.list_devices(deadline)?;
             let mut matches = inventory.iter().filter(|row| row.identity == identity);
             let row = matches.next().ok_or_else(|| {
@@ -161,97 +185,89 @@ impl Drivers {
                     "device identity is ambiguous or unconfirmed",
                 ));
             }
-            let owner = RunId::new(format!("local-{}", std::process::id())).map_err(|_| {
-                DriverError::new(DriverErrorCode::InvalidInput, "invalid lease owner")
-            })?;
-            let grant = coordinator.acquire_leased(driver, &selector, owner, deadline)?;
-            let timeout = match remaining(deadline) {
-                Ok(timeout) => timeout,
-                Err(error) => {
-                    coordinator.release_leased(grant)?;
-                    return Err(error);
-                }
-            };
-            Ok((grant, timeout))
+            RunId::new(format!("local-{}", std::process::id()))
+                .map_err(|_| DriverError::new(DriverErrorCode::InvalidInput, "invalid lease owner"))
         };
-        let container = || {
-            let store = WorldStore::open_with_copy_mode(home.join("worlds"), self.copy_mode)?;
-            let (grant, timeout) = acquire()?;
-            Ok::<_, DriverError>((store, grant, timeout, timeout.min(Duration::from_secs(10))))
-        };
-
-        let (grant, outcome) = match op {
+        let container = || WorldStore::open_with_copy_mode(home.join("worlds"), self.copy_mode);
+        let outcome = match op {
             Operation::Reconcile => {
                 coordinator.reconcile_recovering(driver, &selector, deadline)?;
-                return Ok(DeviceResult {
-                    driver: report,
-                    outcome: Outcome::Reconcile(identity),
-                });
+                Ok(Outcome::Reconcile(identity))
             }
             Operation::Teardown => {
-                let (grant, timeout) = acquire()?;
-                let req = TeardownRequest {
-                    selector,
-                    mode: TeardownMode::Stop,
-                    require_confirmed_identity: true,
-                    timeout,
-                };
-                let stopped = coordinator
-                    .cool_and_teardown(driver, grant, &req)
-                    .map_err(teardown_error)?;
-                return Ok(DeviceResult {
-                    driver: report,
-                    outcome: Outcome::Teardown(stopped),
-                });
+                let grant =
+                    coordinator.acquire_leased(driver, &selector, preflight()?, deadline)?;
+                match remaining(deadline) {
+                    Err(error) => finish(Err(error), || coordinator.release_leased(grant)),
+                    Ok(timeout) => coordinator
+                        .cool_and_teardown(
+                            driver,
+                            grant,
+                            &TeardownRequest {
+                                selector,
+                                mode: TeardownMode::Stop,
+                                require_confirmed_identity: true,
+                                timeout,
+                            },
+                        )
+                        .map(Outcome::Teardown)
+                        .map_err(TeardownLeaseError::into_one_shot_error),
+                }
             }
             Operation::Capture {
                 bundle_id,
                 epoch_ms,
                 device_snapshot_tag,
             } => {
-                let (store, grant, timeout, quiesce_timeout) = container()?;
-                let req = CaptureRequest {
-                    selector,
-                    bundle_id,
-                    epoch_ms,
-                    device_snapshot_tag,
-                    quiesce_timeout,
-                    timeout,
-                };
-                let outcome = coordinator
-                    .capture_leased(driver, &grant, &store, &req)
-                    .map(Outcome::Capture);
-                (grant, outcome)
+                let store = container()?;
+                let grant =
+                    coordinator.acquire_leased(driver, &selector, preflight()?, deadline)?;
+                let result = remaining(deadline).and_then(|timeout| {
+                    coordinator.capture_leased(
+                        driver,
+                        &grant,
+                        &store,
+                        &CaptureRequest {
+                            selector,
+                            bundle_id,
+                            epoch_ms,
+                            device_snapshot_tag,
+                            quiesce_timeout: timeout.min(Duration::from_secs(10)),
+                            timeout,
+                        },
+                    )
+                });
+                finish(result.map(Outcome::Capture), || {
+                    coordinator.release_leased(grant)
+                })
             }
             Operation::Restore {
                 bundle_id,
                 snapshot_digest,
                 strict_permissions,
             } => {
-                let (store, grant, timeout, quiesce_timeout) = container()?;
-                let req = RestoreRequest {
-                    selector,
-                    bundle_id,
-                    snapshot_digest,
-                    strict_permissions,
-                    quiesce_timeout,
-                    timeout,
-                };
-                let outcome = coordinator
-                    .restore_leased(driver, &grant, &store, &req)
-                    .map(Outcome::Restore);
-                (grant, outcome)
+                let store = container()?;
+                let lease =
+                    coordinator.acquire_for_restore(driver, &selector, preflight()?, deadline)?;
+                let result = remaining(deadline).and_then(|timeout| {
+                    lease.restore(
+                        &store,
+                        &RestoreRequest {
+                            selector,
+                            bundle_id,
+                            snapshot_digest,
+                            strict_permissions,
+                            quiesce_timeout: timeout.min(Duration::from_secs(10)),
+                            timeout,
+                        },
+                    )
+                });
+                finish(result.map(Outcome::Restore), || lease.release())
             }
-        };
-        if !outcome
-            .as_ref()
-            .is_err_and(DriverError::requires_reconciliation)
-        {
-            coordinator.release_leased(grant)?;
-        }
+        }?;
         Ok(DeviceResult {
             driver: report,
-            outcome: outcome?,
+            outcome,
         })
     }
 }

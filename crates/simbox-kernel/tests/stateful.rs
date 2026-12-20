@@ -48,6 +48,44 @@ fn evidence(table: &Table, observation: Observation) -> Evidence {
 }
 
 #[test]
+fn stopped_restore_uses_the_same_revision_and_recovery_fence()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut table = Table::open(segment("d"), Log::default())?;
+    let cleared = evidence(&table, Observation::AllEffectsCleared);
+    assert!(matches!(
+        table.acquire(owner(true), &cleared),
+        Err(LeaseError::Unconfirmed)
+    ));
+    for observed in [Observation::Unknown, Observation::RunningAndUnfrozen] {
+        assert!(matches!(
+            table.acquire_stopped_restore(owner(true), &evidence(&table, observed)),
+            Err(LeaseError::Unconfirmed)
+        ));
+    }
+    let grant = table.acquire_stopped_restore(owner(true), &cleared)?;
+    table.check(&grant)?;
+    let mut table = Table::open(segment("d"), table.into_journal())?;
+    let fresh = evidence(&table, Observation::AllEffectsCleared);
+    assert!(matches!(
+        table.acquire_stopped_restore(owner(false), &fresh),
+        Err(LeaseError::Fenced)
+    ));
+    table.reconcile(&fresh)?;
+    assert!(matches!(
+        table.acquire_stopped_restore(owner(false), &fresh),
+        Err(LeaseError::Unconfirmed)
+    ));
+    let next = table.acquire_stopped_restore(
+        owner(false),
+        &evidence(&table, Observation::AllEffectsCleared),
+    )?;
+    assert!(next.generation() > grant.generation());
+    assert_eq!(table.check(&grant), Err(LeaseError::Fenced));
+    table.release(next).map_err(|_| "release")?;
+    Ok(())
+}
+
+#[test]
 fn ambiguous_ack_requires_replay_of_the_durable_prefix() {
     for committed in [false, true] {
         let journal = Log {

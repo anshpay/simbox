@@ -446,13 +446,18 @@ fn error(json_output: bool, kind: &str, msg: &str) -> ExitCode {
     ExitCode::from(2)
 }
 
+/// The native argument grammar, available without executing a command.
+pub fn command() -> clap::Command {
+    Cli::command()
+}
+
 pub fn run(name: &'static str) -> ExitCode {
     let mut args = env::args_os().collect::<Vec<_>>();
     if args.len() == 1 {
         args.push("--help".into());
     }
     let json = args.iter().any(|a| a == "--json");
-    let command = Cli::command().name(name);
+    let command = command().name(name);
     let args = argv(args, &command);
     let parsed = command
         .try_get_matches_from(args)

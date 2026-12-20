@@ -1186,3 +1186,65 @@ fn mismatched_or_malformed_selectors_never_acquire() {
         assert_eq!(c.snapshot().unwrap().state, SlotState::Idle);
     }
 }
+
+#[test]
+fn one_shot_teardown_reconciles_only_abandoned_active_and_cooling_grants()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut table = LeaseFencingTable::open(id("phone"), Log::default())?;
+    let owner = RunId::new("test")?;
+    let acquire = |table: &mut LeaseFencingTable<Log>| {
+        let snapshot = table.snapshot()?;
+        let evidence = Evidence {
+            slot: snapshot.slot.clone(),
+            revision: snapshot.revision,
+            observation: Observation::RunningAndUnfrozen,
+        };
+        table.acquire(owner.clone(), &evidence)
+    };
+    let refusal = || DriverError {
+        hint: Some("check identity".into()),
+        source: Some(Box::new(std::io::Error::other("inventory"))),
+        ..DriverError::new(DriverErrorCode::IdentityMismatch, "refused")
+    };
+    let check = |failure: TeardownLeaseError, expected| {
+        let error = failure.into_one_shot_error();
+        assert_eq!(error.requires_reconciliation(), expected);
+        assert!(!error.ownership_unconfirmed);
+        assert_eq!(error.code, DriverErrorCode::IdentityMismatch);
+        assert_eq!(error.message, "refused");
+        assert_eq!(error.hint.as_deref(), Some("check identity"));
+        let mut cause = error.source.as_deref().map(|e| e as &dyn std::error::Error);
+        while let Some(next) = cause.and_then(|e| e.source()) {
+            cause = Some(next);
+        }
+        assert_eq!(cause.map(ToString::to_string).as_deref(), Some("inventory"));
+    };
+    check(
+        TeardownLeaseError::RetainedActive {
+            grant: acquire(&mut table)?,
+            error: refusal(),
+        },
+        true,
+    );
+    let mut table = LeaseFencingTable::open(id("phone"), Log::default())?;
+    let grant = acquire(&mut table)?;
+    let released = table.release(grant).map_err(|_| "release")?;
+    check(
+        TeardownLeaseError::RetainedReleased {
+            grant: released,
+            error: refusal(),
+        },
+        false,
+    );
+    let grant = acquire(&mut table)?;
+    let released = table.release(grant).map_err(|_| "release")?;
+    let cooling = table.begin_cool(released).map_err(|_| "cool")?;
+    check(
+        TeardownLeaseError::RetainedCooling {
+            grant: cooling,
+            error: refusal(),
+        },
+        true,
+    );
+    Ok(())
+}

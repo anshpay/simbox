@@ -27,6 +27,7 @@ use crate::{WorldSnapshot, WorldStore};
 
 pub mod android;
 mod leased;
+pub use leased::RestoreLease;
 pub mod mac_native;
 pub mod x86sim;
 
@@ -691,6 +692,29 @@ pub enum TeardownLeaseError {
     Uncertain(DriverError),
 }
 
+/// A one-shot caller discarded a live grant. Keep this journal condition
+/// separate from uncertainty about external effects and retain the cause.
+#[derive(Debug, Error)]
+#[error("lease left active or cooling, reopen and reconcile before retrying")]
+struct AbandonedLease {
+    #[source]
+    cause: Option<Box<dyn std::error::Error + Send + Sync>>,
+}
+
+impl TeardownLeaseError {
+    pub fn into_one_shot_error(self) -> DriverError {
+        match self {
+            Self::RetainedActive { mut error, .. } | Self::RetainedCooling { mut error, .. } => {
+                error.source = Some(Box::new(AbandonedLease {
+                    cause: error.source.take(),
+                }));
+                error
+            }
+            Self::RetainedReleased { error, .. } | Self::Uncertain(error) => error,
+        }
+    }
+}
+
 impl<J: Journal> LeaseCoordinator<J> {
     pub fn new(binding: SlotBinding, table: LeaseFencingTable<J>) -> Self {
         Self {
@@ -762,6 +786,18 @@ impl<J: Journal> LeaseCoordinator<J> {
         owner: RunId,
         deadline: Instant,
     ) -> DriverResult<LeaseGrant> {
+        let evidence = self.lease_evidence(driver, selector, deadline)?;
+        self.lock_table()?
+            .acquire(owner, &evidence)
+            .map_err(|e| map_lease_err(&e))
+    }
+
+    fn lease_evidence(
+        &self,
+        driver: &dyn WorldDriver,
+        selector: &DeviceSelector,
+        deadline: Instant,
+    ) -> DriverResult<Evidence> {
         self.verify_binding(driver, selector)?;
         let (slot, revision) = {
             let guard = self.lock_table()?;
@@ -773,10 +809,7 @@ impl<J: Journal> LeaseCoordinator<J> {
         if evidence.slot != slot || evidence.revision != revision {
             return Err(map_lease_err(&LeaseError::Unconfirmed));
         }
-        let mut guard = self.lock_table()?;
-        guard
-            .acquire(owner, &evidence)
-            .map_err(|e| map_lease_err(&e))
+        Ok(evidence)
     }
 
     /// Scoped leased mutation dispatch: keeps `&LeaseGrant` borrowed across verification
@@ -1061,16 +1094,7 @@ impl<J: Journal> LeaseCoordinator<J> {
         selector: &DeviceSelector,
         deadline: Instant,
     ) -> DriverResult<()> {
-        self.verify_binding(driver, selector)?;
-        let (slot, revision) = {
-            let guard = self.lock_table()?;
-            let snap = guard.snapshot().map_err(|e| map_lease_err(&e))?;
-            (snap.slot.clone(), snap.revision)
-        };
-        let evidence = driver.observe_lease_state(selector, &slot, revision, deadline)?;
-        if evidence.slot != slot || evidence.revision != revision {
-            return Err(map_lease_err(&LeaseError::Unconfirmed));
-        }
+        let evidence = self.lease_evidence(driver, selector, deadline)?;
         let mut guard = self.lock_table()?;
         guard.reconcile(&evidence).map_err(|e| map_lease_err(&e))
     }
@@ -1105,6 +1129,10 @@ impl DriverError {
     /// A caller must resolve this boundary before attempting another mutation.
     pub fn requires_reconciliation(&self) -> bool {
         self.ownership_unconfirmed
+            || self
+                .source
+                .as_deref()
+                .is_some_and(|cause| cause.is::<AbandonedLease>())
             || matches!(
                 self.code,
                 DriverErrorCode::UnconfirmedEffect | DriverErrorCode::LeaseFenced

@@ -4,6 +4,9 @@ module lease_fencing {
   type Slot = { phase: str, owner: str, gen: int, rev: int }
   type Request = { op: str, actor: str, gen: int, fresh: bool }
   pure val initial = { phase: "idle", owner: "", gen: 0, rev: 0 }
+  // Fresh means running and unfrozen for acquire, all effects cleared for
+  // stoppedRestore. Both requests compete for the same generation.
+  pure val acquisitions = Set("acquire", "stoppedRestore")
   pure val owners = Set("a", "b")
   var slot: Slot
   var before: Slot
@@ -21,7 +24,7 @@ module lease_fencing {
   pure def transition(s: Slot, r: Request): Slot = {
     val matches = r.actor == s.owner and r.gen == s.gen
     val updated = { ...s, rev: s.rev + 1 }
-    if (r.op == "acquire" and r.fresh and r.gen == s.gen and
+    if (acquisitions.contains(r.op) and r.fresh and r.gen == s.gen and
         Set("idle", "released").contains(s.phase))
       { ...updated, phase: "leased", owner: r.actor, gen: s.gen + 1 }
     else if (r.op == "crash" and Set("leased", "cooling").contains(s.phase))
@@ -46,7 +49,7 @@ module lease_fencing {
     val prior = Set((slot.owner, slot.gen))
     all {
       last' = r, before' = slot, slot' = nextSlot,
-      holders' = if (changed and op == "acquire") holders.union(Set((actor, gen + 1)))
+      holders' = if (changed and acquisitions.contains(op)) holders.union(Set((actor, gen + 1)))
         else if (changed and Set("release", "crash").contains(op)) holders.exclude(prior)
         else holders,
       recovery' = if (changed and op == "crash") recovery.union(prior)
@@ -56,14 +59,14 @@ module lease_fencing {
   }
 
   action step = {
-    nondet op = Set("acquire", "release", "cool", "finish", "crash", "resolve").oneOf()
+    nondet op = Set("acquire", "stoppedRestore", "release", "cool", "finish", "crash", "resolve").oneOf()
     nondet actor = owners.oneOf()
     nondet gen = Set(slot.gen, 0, slot.gen + 1).oneOf()
     nondet fresh = Bool.oneOf()
     // Favor valid requests while still exploring wrong-owner and stale retries.
     any {
       attempt(op, actor, gen, fresh),
-      attempt(op, if (op == "acquire") actor else slot.owner, slot.gen, true),
+      attempt(op, if (acquisitions.contains(op)) actor else slot.owner, slot.gen, true),
     }
   }
 
@@ -71,12 +74,12 @@ module lease_fencing {
     slot.gen >= before.gen,
     (slot != before) implies slot.rev == before.rev + 1,
     (slot.gen != before.gen) implies
-      (last.op == "acquire" and slot.gen == before.gen + 1 and slot.phase == "leased"),
+      (acquisitions.contains(last.op) and slot.gen == before.gen + 1 and slot.phase == "leased"),
     holders.size() <= 1,
     holders == (if (slot.phase == "leased") Set((slot.owner, slot.gen)) else Set()),
     recovery == (if (slot.phase == "recovering") Set((slot.owner, slot.gen)) else Set()),
     (last.op != "crash" and last.gen != before.gen) implies slot == before,
-    (last.op != "crash" and last.op != "acquire" and last.actor != before.owner) implies slot == before,
+    (last.op != "crash" and not(acquisitions.contains(last.op)) and last.actor != before.owner) implies slot == before,
     (last.op == "cool" and before.phase == "leased") implies slot == before,
     (before.phase == "recovering" and (last.op != "resolve" or not(last.fresh))) implies slot == before,
     (last.op == "crash" and Set("leased", "cooling").contains(before.phase)) implies
@@ -90,6 +93,19 @@ module lease_fencing {
     .then(attempt("cool", "a", 1, true))
     .then(attempt("release", "a", 1, true))
     .expect(slot.gen == 2 and slot.phase == "leased" and inv)
+
+  run stoppedRestoreTest = init
+    .then(attempt("stoppedRestore", "a", 0, false))
+    .expect(slot == initial and inv)
+    .then(attempt("stoppedRestore", "a", 0, true))
+    .then(attempt("acquire", "b", 1, true))
+    .expect(slot.owner == "a" and slot.phase == "leased" and inv)
+    .then(attempt("crash", "a", 1, true))
+    .then(attempt("stoppedRestore", "b", 1, true))
+    .expect(slot.phase == "recovering" and inv)
+    .then(attempt("resolve", "a", 1, true))
+    .then(attempt("stoppedRestore", "b", 1, true))
+    .expect(slot.gen == 2 and slot.owner == "b" and inv)
 
   run recoveryTest = init
     .then(attempt("acquire", "a", 0, true))

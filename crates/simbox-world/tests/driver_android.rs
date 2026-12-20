@@ -2179,6 +2179,71 @@ impl Journal for FlakyJournal {
 }
 
 #[test]
+fn reconnect_cannot_bypass_an_unreconciled_android_lease() -> Result<(), Box<dyn std::error::Error>>
+{
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("driver-leases");
+    let serial = "emulator-5554";
+    let (runner, state) = FakeAndroidRunner::new(FakeAndroidState {
+        has_adb: true,
+        devices: vec![FakeDevice {
+            transport_id: Some("1".into()),
+            ..pixel_device(serial)
+        }],
+        ..Default::default()
+    });
+    let driver = AndroidDriver::with_config(seg("local-android"), runner, test_config(tmp.path()));
+    let identity = |transport: &str| DeviceIdentity::Android {
+        avd_name: seg("pixel9"),
+        serial: serial.into(),
+        transport_id: Some(transport.into()),
+    };
+    let old = identity("1");
+    let new = identity("2");
+    let owner = RunId::new("test")?;
+    let inventory = || state.lock().map_err(|_| "fake inventory lock poisoned");
+    let first = LeaseCoordinator::open_local(&root, &driver, &old)?;
+    let grant = first.acquire_leased(&driver, &old.selector(), owner.clone(), deadline())?;
+    inventory()?.devices[0].transport_id = Some("2".into());
+    assert!(LeaseCoordinator::open_local(&root, &driver, &new).is_err());
+    // An operation lost its acknowledgement. Drop the writer without Release.
+    drop(first);
+    let second = LeaseCoordinator::open_local(&root, &driver, &new)?;
+    assert!(matches!(second.snapshot()?.state, SlotState::Recovering(_)));
+    assert!(matches!(
+        second.acquire_leased(&driver, &new.selector(), owner.clone(), deadline()),
+        Err(error) if error.code == DriverErrorCode::LeaseFenced
+    ));
+    assert!(
+        second
+            .reconcile_recovering(&driver, &new.selector(), deadline())
+            .is_err()
+    );
+    drop(second);
+
+    let original = LeaseCoordinator::open_local(&root, &driver, &old)?;
+    assert!(
+        original
+            .reconcile_recovering(&driver, &old.selector(), deadline())
+            .is_err()
+    );
+    let current = inventory()?.devices.remove(0);
+    original.reconcile_recovering(&driver, &old.selector(), deadline())?;
+    drop(original);
+    inventory()?.devices.push(current);
+    let reopened = LeaseCoordinator::open_local(&root, &driver, &new)?;
+    assert!(matches!(
+        reopened.acquire_leased(&driver, &old.selector(), owner.clone(), deadline()),
+        Err(error) if error.code == DriverErrorCode::IdentityMismatch
+    ));
+    let next = reopened.acquire_leased(&driver, &new.selector(), owner, deadline())?;
+    assert!(next.generation() > grant.generation());
+    assert!(reopened.release_leased(grant).is_err());
+    reopened.release_leased(next)?;
+    Ok(())
+}
+
+#[test]
 fn lease_coordinator_cool_and_cool_released_and_teardown_safety() {
     let tmp = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

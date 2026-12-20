@@ -80,10 +80,14 @@ Apple hardware for additional steps, e.g. `{"require_apple_hardware_for":["build
 3. To replace enrolled app data, run `simbox driver restore --identity "$identity" --bundle-id
    com.example.app --snapshot-digest "$digest"`. Optional `--strict-permissions` treats partial
    privacy updates as errors. Inspect `details` before retrying any failed services.
+   Stop a Linux x86sim device before restoring its container.
 4. Only when you intend to stop the device, use `simbox driver teardown --identity "$identity"`.
    Capture, restore and teardown accept `--policy` and require admission for `verify`.
 
 Exit 1 signals an uncertain effect or fenced lease. Inspect the device before retrying.
+If release fails, `details.release_error` accompanies the committed `details.capture` or
+`details.restore`, or the original `details.operation_error`. A new Android transport ID
+for the same emulator serial still shares the lease.
 After clearing outstanding effects, use `simbox driver reconcile --identity "$identity"`
 with the original identity. This only resolves a recovering lease with fresh driver evidence.
 MCP takes identity and policy as JSON objects. Both interfaces return the same driver errors.

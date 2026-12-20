@@ -27,7 +27,7 @@ lost acknowledgements, cross-language JSON pins and compile-time grant reuse.
 | Kani harness | Domain |
 | --- | --- |
 | `overrides_preserve_provenance` | Two ordered nodes with distinct IDs. Each has an arbitrary backend, provenance, readiness and one advertised step. For every requested step and both policy membership bits, check the exact first eligible node or the specific refusal (`Denied` or `Unavailable`). Loop unwind bound 5. |
-| `fenced_transition` | Every phase and event, matching or different slot and owner, and all `u64` revisions and generations. Checks the accepted transition relation and the resulting state. |
+| `fenced_transition` | Every phase and event, matching or different slot and owner, and all `u64` revisions and generations. Checks the accepted transition relation and the resulting state. Loop unwind bound 4. |
 | `exact_capability_only` | Arbitrary 32-byte digests, roles, times, revocation, project match and target match. Assumes the SHA-256 primitive. |
 | `accepted_paths_stay_relative` | All zero-to-eight-byte inputs, member kinds and `u64` sizes. Checks the production member predicate, including rejection of all links. |
 | `byte_budget_never_wraps` | All `u64` totals, sizes and limits checked against a widened sum. |
@@ -50,7 +50,10 @@ internals, whole archive parsing and the correctness of external adapters.
   writing. Access controls must prevent rollback or forgery.
 - Take the slot revision before an inventory probe, then pass that revision
   and the same identity with the result. Unknown, frozen or conflicting
-  observations cannot establish readiness. Hold the grant through the effect,
+  observations cannot establish readiness. Ordinary acquisitions require
+  `RunningAndUnfrozen`. Offline restore requires an identified stopped device
+  and `AllEffectsCleared` at the pinned revision. Both use the same generation
+  and recovery fence. Hold the grant through the effect,
   check it before dispatch, and consume it on release. Reserve cooldown with
   the released handle before touching the device. On interruption, reopen the
   journal. Resolve only after clearing every retained effect. A capacity

@@ -1,8 +1,8 @@
 #![cfg(test)]
 
-//! Exercise the real Mac adapter and its store, with no host tools or devices.
+//! Exercise real driver adapters and their stores, with no host tools or devices.
 use serde_json::json;
-use simbox_verify::session::drivers::{Drivers, Operation, Outcome};
+use simbox_verify::session::drivers::{Drivers, Operation, Outcome, ReleaseFailure};
 use simbox_world::{
     CopyMode, CopyStrategy, WorldStore,
     drivers::{mac_native::MacNativeDriver, *},
@@ -25,6 +25,7 @@ struct Host {
     missing: bool,
     stopped: AtomicBool,
     lose_ack: AtomicBool,
+    fail_release: AtomicBool,
 }
 
 impl Host {
@@ -35,6 +36,7 @@ impl Host {
             missing: false,
             stopped: AtomicBool::new(false),
             lose_ack: AtomicBool::new(false),
+            fail_release: AtomicBool::new(false),
         }
     }
 
@@ -77,7 +79,17 @@ impl ToolRunner for Host {
                 json!({"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-27-2":[{"name":"Phone","udid":UDID,"state":state,"isAvailable":true}]}}).to_string()
             }
             ["simctl","terminate",UDID,BUNDLE] => String::new(),
-            ["simctl","get_app_container",UDID,BUNDLE,"data"] => self.root.path().join("app").display().to_string(),
+            ["simctl","get_app_container",UDID,BUNDLE,"data"] => {
+                if self.fail_release.load(Ordering::SeqCst) {
+                    // Simulate a torn write after acquisition. The next append
+                    // observes the unexpected file length and refuses release.
+                    use std::io::Write;
+                    let journal = fs::read_dir(self.root.path().join("driver-leases"))?
+                        .next().ok_or_else(|| std::io::Error::other("missing journal"))??;
+                    fs::OpenOptions::new().append(true).open(journal.path())?.write_all(b"!")?;
+                }
+                self.root.path().join("app").display().to_string()
+            },
             ["simctl","shutdown",UDID] => {
                 assert!(!self.stopped.swap(true, Ordering::SeqCst), "repeated shutdown");
                 if self.lose_ack.load(Ordering::SeqCst) {
@@ -221,6 +233,67 @@ fn capture_restore_and_explicit_stop_reopen_the_same_lease() {
 }
 
 #[test]
+fn failed_release_keeps_the_committed_capture_restore_or_original_error()
+-> Result<(), Box<dyn std::error::Error>> {
+    for case in ["capture", "restore", "missing container"] {
+        let host = Arc::new(Host::new());
+        let id = host.identity();
+        let run = |op| host.session().run(id.clone(), &PolicyConfig::default(), op);
+        let capture = || Operation::Capture {
+            bundle_id: BUNDLE.into(),
+            epoch_ms: 7,
+            device_snapshot_tag: None,
+        };
+        let data = host.root.path().join("app/Documents/data");
+        if case != "missing container" {
+            fs::create_dir_all(host.root.path().join("app/Documents"))?;
+            fs::create_dir_all(host.root.path().join("app/Library/Preferences"))?;
+            fs::write(&data, "saved")?;
+        }
+        let operation = if case == "restore" {
+            let Outcome::Capture(saved) = run(capture())?.outcome else {
+                return Err("expected capture".into());
+            };
+            fs::write(&data, "changed")?;
+            Operation::Restore {
+                bundle_id: BUNDLE.into(),
+                snapshot_digest: saved.snapshot_digest,
+                strict_permissions: true,
+            }
+        } else {
+            capture()
+        };
+        host.fail_release.store(true, Ordering::SeqCst);
+        let error = run(operation).err().ok_or("expected release failure")?;
+        assert!(error.requires_reconciliation());
+        let failure = error
+            .source
+            .as_deref()
+            .and_then(|e| e.downcast_ref::<ReleaseFailure>())
+            .ok_or("missing release failure")?;
+        assert_eq!(failure.release.code, DriverErrorCode::UnconfirmedEffect);
+        match (case, &failure.operation) {
+            ("capture", Ok(Outcome::Capture(saved))) => {
+                let snapshot = saved.snapshot.as_ref().ok_or("missing snapshot handle")?;
+                assert_eq!(snapshot.digest, saved.snapshot_digest.to_string());
+                assert_eq!(saved.files_captured, 1);
+            }
+            ("restore", Ok(Outcome::Restore(restored))) => {
+                assert_eq!(restored.identity, id);
+                assert_eq!(fs::read_to_string(data)?, "saved");
+            }
+            ("missing container", Err(original)) => {
+                assert_eq!(original.code, DriverErrorCode::ContainerViolation);
+                assert!(error.message.contains(&original.message));
+                assert!(original.source.is_some());
+            }
+            _ => return Err(format!("unexpected {case} result: {failure:?}").into()),
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn lost_shutdown_ack_fences_new_mutations_until_reconciled() {
     let host = Arc::new(Host::new());
     let id = host.identity();
@@ -292,4 +365,113 @@ fn a_snapshot_pin_cannot_attest_to_hardware() {
             .verify(result.kernel_pin, EvidenceTier::LiveHardware)
             .is_err()
     );
+}
+
+#[test]
+fn leased_x86sim_restore_requires_a_stopped_device_and_releases_the_slot()
+-> Result<(), Box<dyn std::error::Error>> {
+    use x86sim::{X86SimConfig, X86SimDriver};
+    struct Inventory {
+        path: PathBuf,
+        stopped: AtomicBool,
+    }
+    impl ToolRunner for Inventory {
+        fn which(&self, _: &str) -> Option<PathBuf> {
+            None
+        }
+
+        fn run(&self, spec: &CommandSpec) -> DriverResult<CommandOutput> {
+            let args: Vec<_> = spec.args.iter().map(String::as_str).collect();
+            let response = match args.as_slice() {
+                ["check", "--no-aot", "--json"] => json!({"schema":1,"ready":true,"checks":[]}),
+                ["runtime", "list", "--json"] => json!({"schema":1,"runtimes":[
+                    {"name":"iOS 27.2","build":"24A","platform":"ios","downloaded":true}
+                ]}),
+                ["gpu", ..] => json!({}),
+                ["device", "list", "--json"] => {
+                    let state = if self.stopped.load(Ordering::SeqCst) {
+                        "stopped"
+                    } else {
+                        "running"
+                    };
+                    json!({"schema":1,"phones":[{"name":"phone","uuid":UDID,"path":self.path,"state":state}]})
+                }
+                _ => {
+                    return Err(DriverError::new(
+                        DriverErrorCode::CommandFailed,
+                        "unexpected x86sim command",
+                    ));
+                }
+            };
+            Ok(CommandOutput {
+                status_code: Some(0),
+                stdout: response.to_string().into_bytes(),
+                stderr: vec![],
+                stdout_truncated: false,
+                stderr_truncated: false,
+            })
+        }
+    }
+
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().canonicalize()?;
+    let host = Arc::new(Inventory {
+        path: root.join("devices/phone"),
+        stopped: AtomicBool::new(false),
+    });
+    let app = host.path.join("app-state").join(BUNDLE);
+    fs::create_dir_all(app.join("Documents"))?;
+    let file = app.join("Documents/data");
+    fs::write(&file, "snapshot")?;
+    let mut manifest = DriverCaptureManifest::new(BackendKind::LinuxX86Sim, BUNDLE);
+    let stage = root.join("stage");
+    stage_container(&app, &stage, &mut manifest, CopyMode::ForceCopy)?;
+    let store = WorldStore::open_with_copy_mode(root.join("worlds"), CopyMode::ForceCopy)?;
+    let snapshot = store.snap_with_metadata(&stage, 0, manifest.metadata()?)?;
+    let snapshot_digest = snapshot.digest.parse()?;
+    fs::write(&file, "live")?;
+    fs::create_dir(root.join("proc"))?;
+    fs::write(root.join("x86sim-bin"), "fixture")?;
+    let session = || -> DriverResult<Drivers> {
+        let driver = X86SimDriver::with_config(X86SimConfig {
+            runner: host.clone(),
+            simbox_home: root.clone(),
+            x86sim_data_dir: root.clone(),
+            proc_root: root.join("proc"),
+            x86sim_binary: Some(root.join("x86sim-bin")),
+            host_os: "linux".into(),
+            host_arch: "x86_64".into(),
+            ..X86SimConfig::default_host()
+        });
+        Ok(Drivers::new(
+            DriverRegistry::from_drivers(vec![Box::new(driver)])?,
+            Some(root.clone()),
+            CopyMode::ForceCopy,
+        ))
+    };
+    let id = session()?
+        .devices(BackendKind::LinuxX86Sim)?
+        .devices
+        .remove(0)
+        .identity;
+    let restore = || {
+        session()?.run(
+            id.clone(),
+            &PolicyConfig::default(),
+            Operation::Restore {
+                bundle_id: BUNDLE.into(),
+                snapshot_digest,
+                strict_permissions: false,
+            },
+        )
+    };
+    assert!(matches!(restore(), Err(e) if e.code == DriverErrorCode::QuiescenceFailed));
+    assert_eq!(fs::read_to_string(&file)?, "live");
+    host.stopped.store(true, Ordering::SeqCst);
+    for _ in 0..2 {
+        fs::write(&file, "changed")?;
+        assert!(matches!(restore()?.outcome, Outcome::Restore(r) if r.identity == id));
+        assert_eq!(fs::read_to_string(&file)?, "snapshot");
+    }
+    Ok(())
 }

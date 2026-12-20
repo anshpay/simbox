@@ -6,7 +6,7 @@ use simbox_verify::{
     Result, parse_json,
     session::drivers::{
         BackendKind, DeviceIdentity, DriverError, DriverErrorCode, Drivers, Operation,
-        PartialRestore, PolicyConfig, Sha256Digest, StepKind,
+        PartialRestore, PolicyConfig, ReleaseFailure, Sha256Digest, StepKind,
     },
 };
 
@@ -191,9 +191,21 @@ pub(super) fn failure(error: &DriverError) -> (u8, Value) {
     };
     let mut payload = json!({
         "ok":false, "type":"driver", "code":error.code, "error":error.message,
-        "hint":error.hint, "ownership_unconfirmed":error.ownership_unconfirmed
+        "hint":error.hint, "ownership_unconfirmed":error.ownership_unconfirmed,
+        "requires_reconciliation":error.requires_reconciliation()
     });
-    if let Some(partial) = error
+    if let Some(failed) = error
+        .source
+        .as_deref()
+        .and_then(|e| e.downcast_ref::<ReleaseFailure>())
+    {
+        let mut details = match &failed.operation {
+            Ok(committed) => json!(committed),
+            Err(operation) => json!({"operation_error": failure(operation).1}),
+        };
+        details["release_error"] = failure(&failed.release).1;
+        payload["details"] = details;
+    } else if let Some(partial) = error
         .source
         .as_deref()
         .and_then(|e| e.downcast_ref::<PartialRestore>())
@@ -206,6 +218,47 @@ pub(super) fn failure(error: &DriverError) -> (u8, Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_failure_payload_keeps_the_restore_or_both_errors() -> Result<()> {
+        use simbox_verify::session::drivers::Outcome;
+
+        let restored = Outcome::Restore(serde_json::from_value(json!({
+            "identity":{"kind":"android","avd_name":"pixel","serial":"emulator-5554","transport_id":"1"},
+            "files_restored":3,"total_bytes":10,"copy_stats":{"reflink_files":0,"copy_files":3},
+            "copy_strategy":"copy","defaults_written":false,
+            "permissions":{"requested":{},"applied":{},"unsupported":{},"failed":{}},
+            "warnings":[]
+        }))?);
+        let response = |operation| {
+            let mut error = DriverError::new(DriverErrorCode::LeaseFenced, "release failed");
+            error.source = Some(Box::new(ReleaseFailure {
+                operation,
+                release: DriverError::new(DriverErrorCode::LeaseFenced, "journal full"),
+            }));
+            let (status, payload) = failure(&error);
+            assert_eq!(status, 1);
+            assert_eq!(payload["requires_reconciliation"], true);
+            assert_eq!(payload["ownership_unconfirmed"], false);
+            assert_eq!(payload["details"]["release_error"]["error"], "journal full");
+            payload
+        };
+        let committed = response(Ok(restored));
+        assert_eq!(committed["details"]["restore"]["files_restored"], 3);
+        let failed = response(Err(DriverError::new(
+            DriverErrorCode::InvalidArtifact,
+            "bad snapshot",
+        )));
+        assert_eq!(
+            failed["details"]["operation_error"]["code"],
+            "invalid_artifact"
+        );
+        assert_eq!(
+            failed["details"]["operation_error"]["error"],
+            "bad snapshot"
+        );
+        Ok(())
+    }
 
     #[test]
     fn unconfirmed_privacy_failure_preserves_the_committed_services() -> Result<()> {

@@ -276,6 +276,21 @@ impl<J: Journal> LeaseFencingTable<J> {
 
     pub fn acquire(&mut self, owner: RunId, evidence: &Evidence) -> Result<LeaseGrant, LeaseError> {
         self.confirm(evidence, Observation::RunningAndUnfrozen)?;
+        self.issue(owner)
+    }
+
+    /// Reserve a previously identified, stopped target for offline restore.
+    /// This uses the same slot, generation and crash recovery as a running lease.
+    pub fn acquire_stopped_restore(
+        &mut self,
+        owner: RunId,
+        evidence: &Evidence,
+    ) -> Result<LeaseGrant, LeaseError> {
+        self.confirm(evidence, Observation::AllEffectsCleared)?;
+        self.issue(owner)
+    }
+
+    fn issue(&mut self, owner: RunId) -> Result<LeaseGrant, LeaseError> {
         let generation = self
             .snapshot
             .generation

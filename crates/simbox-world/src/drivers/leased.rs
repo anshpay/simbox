@@ -30,7 +30,8 @@ impl DeviceIdentity {
 
 impl LeaseCoordinator<FileJournal> {
     /// Keep a single locked inode across processes. A rename cannot mint a
-    /// second lease for the same UUID. Replay also checks the full binding.
+    /// second lease for the same UUID. An Android transport is a live
+    /// execution binding, never a new durable slot for the same serial.
     pub fn open_local(
         root: &Path,
         driver: &dyn WorldDriver,
@@ -49,9 +50,9 @@ impl LeaseCoordinator<FileJournal> {
             DeviceIdentity::X86Sim { uuid, .. } => format!("x86_sim/{}", uuid.to_ascii_uppercase()),
             DeviceIdentity::Android {
                 serial,
-                transport_id: Some(id),
+                transport_id: Some(_),
                 ..
-            } => format!("android/{serial}/{id}"),
+            } => format!("android/{serial}"),
             DeviceIdentity::Android { .. } => {
                 return Err(DriverError::new(
                     DriverErrorCode::IdentityMismatch,
@@ -66,13 +67,18 @@ impl LeaseCoordinator<FileJournal> {
             backend: driver.backend(),
             device: device.clone(),
         };
-        let bytes =
-            serde_json::to_vec(&(&binding.node_id, binding.backend, device)).map_err(|_| {
-                DriverError::new(
-                    DriverErrorCode::InvalidInput,
-                    "cannot encode device identity",
-                )
-            })?;
+        let bytes = match device {
+            DeviceIdentity::Android { serial, .. } => {
+                serde_json::to_vec(&(&binding.node_id, binding.backend, serial))
+            }
+            _ => serde_json::to_vec(&(&binding.node_id, binding.backend, device)),
+        }
+        .map_err(|_| {
+            DriverError::new(
+                DriverErrorCode::InvalidInput,
+                "cannot encode device identity",
+            )
+        })?;
         let slot =
             SafeSegment::new(key(&bytes)).map_err(|_| map_lease_err(&LeaseError::InvalidLog))?;
         let dir = cow::directory(root, true)?;
@@ -105,7 +111,64 @@ impl LeaseCoordinator<FileJournal> {
     }
 }
 
+/// A stopped-device grant must never be used for boot, capture or teardown.
+pub struct RestoreLease<'a, J: Journal> {
+    coordinator: &'a LeaseCoordinator<J>,
+    driver: &'a dyn WorldDriver,
+    grant: LeaseGrant,
+}
+
+impl<J: Journal> RestoreLease<'_, J> {
+    pub fn restore(
+        &self,
+        store: &WorldStore,
+        request: &RestoreRequest,
+    ) -> DriverResult<RestoreOutcome> {
+        self.coordinator
+            .restore_leased(self.driver, &self.grant, store, request)
+    }
+
+    pub fn release(self) -> DriverResult<()> {
+        self.coordinator.release_leased(self.grant)
+    }
+}
+
 impl<J: Journal> LeaseCoordinator<J> {
+    pub fn acquire_for_restore<'a>(
+        &'a self,
+        driver: &'a dyn WorldDriver,
+        selector: &DeviceSelector,
+        owner: RunId,
+        deadline: Instant,
+    ) -> DriverResult<RestoreLease<'a, J>> {
+        let grant = if self.binding.backend == BackendKind::LinuxX86Sim {
+            let evidence = self.lease_evidence(driver, selector, deadline)?;
+            // A recovering slot still needs reconciliation even if the host
+            // has since restarted the device.
+            if evidence.observation == Observation::RunningAndUnfrozen
+                && matches!(
+                    self.snapshot()?.state,
+                    SlotState::Idle | SlotState::Released(_)
+                )
+            {
+                return Err(DriverError::new(
+                    DriverErrorCode::QuiescenceFailed,
+                    "stop the x86sim device before restore",
+                ));
+            }
+            self.lock_table()?
+                .acquire_stopped_restore(owner, &evidence)
+                .map_err(|e| map_lease_err(&e))?
+        } else {
+            self.acquire_leased(driver, selector, owner, deadline)?
+        };
+        Ok(RestoreLease {
+            coordinator: self,
+            driver,
+            grant,
+        })
+    }
+
     fn confirm_outcome(&self, identity: &DeviceIdentity) -> DriverResult<()> {
         if identity != &self.binding.device {
             return Err(DriverError {
