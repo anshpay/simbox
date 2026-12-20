@@ -1,0 +1,2039 @@
+#![cfg(test)]
+
+use std::{
+    collections::{BTreeMap, VecDeque},
+    fs, io,
+    os::unix::fs::symlink,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use serde_json::json;
+use simbox_kernel::{
+    MonotonicGen, RunId, SafeSegment,
+    lease::{Journal, LeaseError, LeaseFencingTable, Observation, SlotState, Transition},
+    provenance::{BackendKind, HardwareProvenance, PolicyConfig, StepKind::*},
+};
+use simbox_world::{
+    CopyMode, CopyStrategy, WorldStore,
+    drivers::{
+        BootRequest, CaptureRequest, CommandOutput, CommandSpec, ConsistencyBoundary,
+        DeviceIdentity, DeviceSelector, DriverCaptureManifest, DriverErrorCode, DriverReadiness,
+        DriverRegistry, LeaseCoordinator, LifecycleTransition, RestoreRequest, SlotBinding,
+        TeardownMode, TeardownRequest, ToolRunner, WorldDriver,
+        x86sim::{ProcessSignal, ProcessSignaler, X86SimConfig, X86SimDriver},
+    },
+};
+
+const UUID_A: &str = "11111111-2222-4333-8444-555555555555";
+const UUID_B: &str = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+const BUNDLE_ID: &str = "com.example.demo";
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+fn seg(name: &str) -> SafeSegment {
+    SafeSegment::new(name).unwrap()
+}
+
+fn deadline() -> Instant {
+    Instant::now() + TIMEOUT
+}
+
+// ---------------------------------------------------------------------------
+// Scripted mock ToolRunner & ProcessSignaler (zero host leakage)
+// ---------------------------------------------------------------------------
+
+type Handler = Box<dyn Fn(&CommandSpec) -> Result<CommandOutput, DriverErrorCode> + Send + Sync>;
+
+struct MockRunner {
+    x86sim_bin: Option<PathBuf>,
+    calls: Mutex<Vec<Vec<String>>>,
+    handler: Handler,
+}
+
+impl MockRunner {
+    fn new(
+        x86sim_bin: Option<PathBuf>,
+        handler: impl Fn(&CommandSpec) -> Result<CommandOutput, DriverErrorCode> + Send + Sync + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            x86sim_bin,
+            calls: Mutex::new(Vec::new()),
+            handler: Box::new(handler),
+        })
+    }
+
+    fn calls(&self) -> Vec<Vec<String>> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl ToolRunner for MockRunner {
+    fn which(&self, name: &str) -> Option<PathBuf> {
+        if name == "x86sim" {
+            self.x86sim_bin.clone()
+        } else {
+            None
+        }
+    }
+
+    fn run(&self, spec: &CommandSpec) -> simbox_world::drivers::DriverResult<CommandOutput> {
+        assert_eq!(
+            spec.env_overrides.get("LC_ALL").map(String::as_str),
+            Some("C"),
+            "every x86sim subprocess must enforce LC_ALL=C"
+        );
+        self.calls.lock().unwrap().push(spec.args.clone());
+        (self.handler)(spec)
+            .map_err(|code| simbox_world::drivers::DriverError::new(code, "mock runner error"))
+    }
+}
+
+fn ok_json(value: serde_json::Value) -> Result<CommandOutput, DriverErrorCode> {
+    Ok(CommandOutput {
+        status_code: Some(0),
+        stdout: serde_json::to_vec(&value).unwrap(),
+        stderr: Vec::new(),
+        stdout_truncated: false,
+        stderr_truncated: false,
+    })
+}
+
+fn ok_text(text: &str) -> Result<CommandOutput, DriverErrorCode> {
+    Ok(CommandOutput {
+        status_code: Some(0),
+        stdout: text.as_bytes().to_vec(),
+        stderr: Vec::new(),
+        stdout_truncated: false,
+        stderr_truncated: false,
+    })
+}
+
+struct MockSignaler {
+    proc_root: PathBuf,
+    recorded: Mutex<Vec<(u32, ProcessSignal)>>,
+    honor_stop: AtomicBool,
+}
+
+impl MockSignaler {
+    fn new(proc_root: PathBuf, honor_stop: bool) -> Arc<Self> {
+        Arc::new(Self {
+            proc_root,
+            recorded: Mutex::new(Vec::new()),
+            honor_stop: AtomicBool::new(honor_stop),
+        })
+    }
+
+    fn recorded(&self) -> Vec<(u32, ProcessSignal)> {
+        self.recorded.lock().unwrap().clone()
+    }
+}
+
+impl ProcessSignaler for MockSignaler {
+    fn signal(&self, pid: u32, sig: ProcessSignal) -> io::Result<()> {
+        self.recorded.lock().unwrap().push((pid, sig));
+        let stat_path = self.proc_root.join(pid.to_string()).join("stat");
+        if !stat_path.exists() {
+            return Ok(());
+        }
+        match sig {
+            ProcessSignal::Stop if self.honor_stop.load(Ordering::SeqCst) => {
+                let raw = fs::read_to_string(&stat_path)?;
+                let updated = replace_proc_stat_state(&raw, 'T');
+                fs::write(&stat_path, updated)?;
+            }
+            ProcessSignal::Cont => {
+                let raw = fs::read_to_string(&stat_path)?;
+                let updated = replace_proc_stat_state(&raw, 'R');
+                fs::write(&stat_path, updated)?;
+            }
+            ProcessSignal::Term | ProcessSignal::Kill => {
+                let _ = fs::remove_dir_all(self.proc_root.join(pid.to_string()));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+fn replace_proc_stat_state(raw: &str, new_state: char) -> String {
+    let rparen = raw.rfind(')').unwrap();
+    let prefix = &raw[..=rparen];
+    let rest = raw[rparen + 1..].trim_start();
+    let mut chars = rest.chars();
+    let _old = chars.next().unwrap();
+    format!("{prefix} {new_state}{}", chars.as_str())
+}
+
+fn write_fake_proc(
+    proc_root: &Path,
+    pid: u32,
+    state: char,
+    starttime_ticks: u64,
+    cmdline: &str,
+    environ: &str,
+) {
+    let dir = proc_root.join(pid.to_string());
+    fs::create_dir_all(&dir).unwrap();
+    // Fields 3..=22 after "(x86sim)": state + 18 numeric fields + starttime_ticks
+    let stat_line = format!(
+        "{pid} (x86sim) {state} 1 1 1 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 {starttime_ticks} 0 0\n"
+    );
+    fs::write(dir.join("stat"), stat_line).unwrap();
+    fs::write(dir.join("cmdline"), cmdline.as_bytes()).unwrap();
+    fs::write(dir.join("environ"), environ.as_bytes()).unwrap();
+}
+
+fn setup_fake_cgroup(cg_root: &Path, uuid: &str, pids: &[u32], frozen: bool) -> PathBuf {
+    let cg_dir = cg_root.join(format!("simbox-x86sim-{uuid}"));
+    fs::create_dir_all(&cg_dir).unwrap();
+    let procs = pids
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(cg_dir.join("cgroup.procs"), format!("{procs}\n")).unwrap();
+    fs::write(
+        cg_dir.join("cgroup.freeze"),
+        if frozen { "1\n" } else { "0\n" },
+    )
+    .unwrap();
+    fs::write(
+        cg_dir.join("cgroup.events"),
+        if frozen {
+            "populated 1\nfrozen 1\n"
+        } else {
+            "populated 1\nfrozen 0\n"
+        },
+    )
+    .unwrap();
+    cg_dir
+}
+
+/// Spawns a deterministic fake kernel cgroup v2 controller that mirrors
+/// `cgroup.freeze` transitions into `cgroup.events` after `delay`.
+struct FakeCgroupController {
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+    freeze_observed_count: Arc<AtomicUsize>,
+}
+
+impl FakeCgroupController {
+    fn spawn(cg_dir: PathBuf, delay: Duration) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_clone = Arc::clone(&stop);
+        let freeze_observed_count = Arc::new(AtomicUsize::new(0));
+        let freeze_count_clone = Arc::clone(&freeze_observed_count);
+        let handle = thread::spawn(move || {
+            let mut last = String::from("0");
+            while !stop_clone.load(Ordering::SeqCst) {
+                if let Ok(val) = fs::read_to_string(cg_dir.join("cgroup.freeze")) {
+                    let trimmed = val.trim().to_owned();
+                    if trimmed != last && matches!(trimmed.as_str(), "0" | "1") {
+                        if !delay.is_zero() {
+                            thread::sleep(delay);
+                        }
+                        if trimmed == "1" {
+                            freeze_count_clone.fetch_add(1, Ordering::SeqCst);
+                            let _ =
+                                fs::write(cg_dir.join("cgroup.events"), "populated 1\nfrozen 1\n");
+                        } else {
+                            let _ =
+                                fs::write(cg_dir.join("cgroup.events"), "populated 1\nfrozen 0\n");
+                        }
+                        last = trimmed;
+                    }
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+        });
+        Self {
+            stop,
+            handle: Some(handle),
+            freeze_observed_count,
+        }
+    }
+}
+
+impl Drop for FakeCgroupController {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+struct TestEnv {
+    _tmp: tempfile::TempDir,
+    simbox_home: PathBuf,
+    x86sim_data_dir: PathBuf,
+    cg_root: PathBuf,
+    proc_root: PathBuf,
+    store_dir: PathBuf,
+}
+
+impl TestEnv {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let simbox_home = root.join("simbox_home");
+        let x86sim_data_dir = root.join("x86sim_data");
+        let cg_root = root.join("cgroup");
+        let proc_root = root.join("proc");
+        let store_dir = root.join("store");
+        fs::create_dir_all(&simbox_home).unwrap();
+        fs::create_dir_all(x86sim_data_dir.join("devices")).unwrap();
+        fs::create_dir_all(&cg_root).unwrap();
+        fs::create_dir_all(&proc_root).unwrap();
+        Self {
+            _tmp: tmp,
+            simbox_home,
+            x86sim_data_dir,
+            cg_root,
+            proc_root,
+            store_dir,
+        }
+    }
+
+    fn device_dir(&self, name: &str) -> PathBuf {
+        let dir = self.x86sim_data_dir.join("devices").join(name);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn base_config(
+        &self,
+        runner: Arc<dyn ToolRunner>,
+        signaler: Arc<dyn ProcessSignaler>,
+        with_cgroup: bool,
+    ) -> X86SimConfig {
+        X86SimConfig {
+            node_id: seg("local-x86sim"),
+            runner,
+            signaler,
+            host_os: "linux".into(),
+            host_arch: "x86_64".into(),
+            simbox_home: self.simbox_home.clone(),
+            x86sim_data_dir: self.x86sim_data_dir.clone(),
+            x86sim_binary: None,
+            cgroup_user_root: with_cgroup.then(|| self.cg_root.clone()),
+            proc_root: self.proc_root.clone(),
+            freeze_poll_interval: Duration::from_millis(5),
+            env_overrides: BTreeMap::new(),
+        }
+    }
+}
+
+fn ready_check_json(rootless_darling: bool, blockers: &[&str]) -> serde_json::Value {
+    json!({
+        "schema": 1,
+        "ready": blockers.is_empty(),
+        "version": "0.9.4",
+        "checks": [
+            {
+                "name": "Darling",
+                "level": "ok",
+                "detail": if rootless_darling { "running without root (user namespace)" } else { "setuid mode" }
+            },
+            {
+                "name": "GPU for phones",
+                "level": "ok",
+                "detail": "Vulkan available"
+            }
+        ],
+        "limits": {
+            "can_boot": blockers.is_empty(),
+            "reasons": blockers
+        }
+    })
+}
+
+fn ready_runtimes_json() -> serde_json::Value {
+    json!({
+        "schema": 1,
+        "runtimes": [
+            {
+                "build": "24A5264l",
+                "name": "iOS 27.2",
+                "version": "27.2",
+                "platform": "ios",
+                "gb": 6.4,
+                "downloaded": true
+            },
+            {
+                "build": "24W100",
+                "name": "watchOS 14.0",
+                "version": "14.0",
+                "platform": "watchos",
+                "gb": 3.1,
+                "downloaded": false
+            }
+        ]
+    })
+}
+
+fn hw_gpu_json() -> serde_json::Value {
+    json!({
+        "schema": 1,
+        "gpus": [
+            {
+                "index": 0,
+                "type": "discrete",
+                "name": "AMD Radeon RX 7900 XT (RADV)",
+                "usable": true
+            }
+        ]
+    })
+}
+
+fn lavapipe_gpu_json() -> serde_json::Value {
+    json!({
+        "schema": 1,
+        "gpus": [
+            {
+                "index": 0,
+                "type": "cpu",
+                "name": "llvmpipe (LLVM 19.1, 256 bits)",
+                "usable": true
+            }
+        ]
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 1. Missing-tool fallback, non-Linux/non-x86_64 host & cgroup/GPU degradation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn unsupported_host_emits_zero_subprocesses_and_refuses_mutations() {
+    let env = TestEnv::new();
+    for (os, arch) in [("darwin", "aarch64"), ("linux", "aarch64")] {
+        let runner = MockRunner::new(Some(PathBuf::from("/mock/x86sim")), |_| {
+            panic!("unsupported host must never invoke subprocesses")
+        });
+        let signaler = MockSignaler::new(env.proc_root.clone(), true);
+        let mut cfg = env.base_config(runner.clone(), signaler, true);
+        cfg.host_os = os.into();
+        cfg.host_arch = arch.into();
+        let driver = X86SimDriver::with_config(cfg);
+
+        let report = driver.probe(deadline());
+        assert_eq!(report.readiness, DriverReadiness::Unsupported);
+        assert!(!report.node.ready);
+        assert!(report.node.supported_steps.is_empty());
+        assert_eq!(report.node.provenance, HardwareProvenance::LinuxEmulated);
+        assert!(!report.provenance_verified);
+        assert_eq!(
+            report
+                .licensing_notice
+                .as_ref()
+                .map(|n| n.notice_id.as_str()),
+            Some("apple-non-apple-hardware")
+        );
+        assert!(runner.calls().is_empty());
+
+        let sel = DeviceSelector {
+            name: seg("phone1"),
+            expected_identity: None,
+        };
+        assert_eq!(
+            driver.list_devices(deadline()).unwrap_err().code,
+            DriverErrorCode::UnsupportedHost
+        );
+        assert_eq!(
+            driver
+                .teardown(&TeardownRequest {
+                    selector: sel,
+                    mode: TeardownMode::Stop,
+                    require_confirmed_identity: true,
+                    timeout: TIMEOUT,
+                })
+                .unwrap_err()
+                .code,
+            DriverErrorCode::UnsupportedHost
+        );
+        assert!(runner.calls().is_empty());
+    }
+}
+
+#[test]
+fn missing_x86sim_binary_degrades_cleanly_without_affecting_tier0() {
+    let env = TestEnv::new();
+    let runner = MockRunner::new(None, |_| panic!("missing binary must not be executed"));
+    let signaler = MockSignaler::new(env.proc_root.clone(), true);
+    let driver = X86SimDriver::with_config(env.base_config(runner.clone(), signaler, false));
+
+    let report = driver.probe(deadline());
+    assert_eq!(report.readiness, DriverReadiness::Offline);
+    assert!(!report.node.ready);
+    assert!(report.node.supported_steps.is_empty());
+    assert_eq!(
+        report
+            .licensing_notice
+            .as_ref()
+            .map(|n| n.notice_id.as_str()),
+        Some("apple-non-apple-hardware")
+    );
+    assert!(
+        report
+            .limitations
+            .iter()
+            .any(|l| l.contains("x86sim binary not found"))
+    );
+
+    assert_eq!(
+        driver.list_devices(deadline()).unwrap_err().code,
+        DriverErrorCode::MissingTool
+    );
+    assert_eq!(
+        driver
+            .boot(&BootRequest {
+                selector: DeviceSelector {
+                    name: seg("phone1"),
+                    expected_identity: None,
+                },
+                preset: None,
+                quick_boot: false,
+                gpu_mode: None,
+                timeout: TIMEOUT,
+            })
+            .unwrap_err()
+            .code,
+        DriverErrorCode::MissingTool
+    );
+
+    // Tier 0 WorldStore works completely unaffected without x86sim or cgroups.
+    let store = WorldStore::open_with_copy_mode(&env.store_dir, CopyMode::ForceCopy).unwrap();
+    let tier0_src = env.simbox_home.join("tier0-src");
+    fs::create_dir_all(&tier0_src).unwrap();
+    fs::write(tier0_src.join("hello.txt"), b"tier0-ok").unwrap();
+    let snap = store.snap_dir(&tier0_src, 1000).unwrap();
+    assert!(!snap.digest.is_empty());
+}
+
+#[test]
+fn probe_reports_missing_cgroup_and_lavapipe_explicitly_without_failing() {
+    let env = TestEnv::new();
+    let runner = MockRunner::new(Some(PathBuf::from("/mock/x86sim")), |spec| {
+        match spec.args.first().map(String::as_str) {
+            Some("check") => ok_json(ready_check_json(true, &[])),
+            Some("runtime") => ok_json(ready_runtimes_json()),
+            Some("gpu") => ok_json(lavapipe_gpu_json()),
+            _ => Err(DriverErrorCode::CommandFailed),
+        }
+    });
+    let signaler = MockSignaler::new(env.proc_root.clone(), true);
+    // cgroup_user_root = None -> delegated cgroup v2 absent
+    let driver = X86SimDriver::with_config(env.base_config(runner, signaler, false));
+
+    let report = driver.probe(deadline());
+    assert_eq!(report.readiness, DriverReadiness::Degraded);
+    assert!(report.node.ready);
+    assert!(!report.gpu_available);
+    assert!(
+        report
+            .limitations
+            .iter()
+            .any(|l| l.contains("delegated cgroup v2 freezer unavailable"))
+    );
+    assert!(
+        report
+            .limitations
+            .iter()
+            .any(|l| l.contains("TCC privacy permissions"))
+    );
+    assert!(report.warnings.iter().any(|w| w.contains("lavapipe")));
+    assert_eq!(report.supported_runtimes, vec!["iOS 27.2 (24A5264l)"]);
+    assert!(report.supported_platforms.contains(&"ios".to_owned()));
+    assert!(report.supported_platforms.contains(&"ipados".to_owned()));
+}
+
+#[test]
+fn probe_refuses_readiness_when_boot_blockers_or_no_runtimes() {
+    let env = TestEnv::new();
+    let runner = MockRunner::new(Some(PathBuf::from("/mock/x86sim")), |spec| {
+        match spec.args.first().map(String::as_str) {
+            Some("check") => ok_json(ready_check_json(true, &["low memory (< 2 GiB)"])),
+            Some("runtime") => ok_json(json!({ "schema": 1, "runtimes": [] })),
+            Some("gpu") => ok_json(hw_gpu_json()),
+            _ => Err(DriverErrorCode::CommandFailed),
+        }
+    });
+    let signaler = MockSignaler::new(env.proc_root.clone(), true);
+    let driver = X86SimDriver::with_config(env.base_config(runner, signaler, true));
+
+    let report = driver.probe(deadline());
+    assert_eq!(report.readiness, DriverReadiness::Offline);
+    assert!(!report.node.ready);
+    assert!(report.node.supported_steps.is_empty());
+    assert!(report.limitations.iter().any(|l| l.contains("low memory")));
+}
+
+// ---------------------------------------------------------------------------
+// 2. Provenance refusal (Apple-hardware-only steps fail-closed)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn provenance_refuses_apple_only_steps_and_honors_policy() {
+    let env = TestEnv::new();
+    let runner = MockRunner::new(Some(PathBuf::from("/mock/x86sim")), |spec| {
+        match spec.args.first().map(String::as_str) {
+            Some("check") => ok_json(ready_check_json(true, &[])),
+            Some("runtime") => ok_json(ready_runtimes_json()),
+            Some("gpu") => ok_json(hw_gpu_json()),
+            _ => Err(DriverErrorCode::CommandFailed),
+        }
+    });
+    let signaler = MockSignaler::new(env.proc_root.clone(), true);
+    let driver = X86SimDriver::with_config(env.base_config(runner, signaler, true));
+
+    // Direct provenance gate MUST fail closed on all 5 Apple-only steps.
+    for apple_step in [Sign, Archive, Release, KmpLink, XcodeAsset] {
+        assert_eq!(
+            X86SimDriver::check_step_provenance(apple_step)
+                .unwrap_err()
+                .code,
+            DriverErrorCode::ProvenanceRefused
+        );
+    }
+    for linux_step in [Preflight, Boot, DevRun, Build, Test, XcTest, Verify, Sweep] {
+        X86SimDriver::check_step_provenance(linux_step).unwrap();
+    }
+
+    let report = driver.probe(deadline());
+    assert_eq!(report.readiness, DriverReadiness::Ready);
+    assert!(report.node.ready);
+    assert_eq!(report.node.provenance, HardwareProvenance::LinuxEmulated);
+    for apple_step in [Sign, Archive, Release, KmpLink, XcodeAsset] {
+        assert!(!report.node.supported_steps.contains(&apple_step));
+    }
+
+    // Through DriverRegistry::route:
+    let registry = DriverRegistry::from_drivers(vec![Box::new(driver)]).unwrap();
+    let (routed, _) = registry
+        .route(Build, &PolicyConfig::default(), deadline())
+        .unwrap();
+    assert_eq!(routed.backend(), BackendKind::LinuxX86Sim);
+
+    // Unadvertised Apple-only step on x86sim-only host -> MissingCapability (never admitted!).
+    for apple_step in [Sign, Archive, Release, KmpLink, XcodeAsset] {
+        assert_eq!(
+            registry
+                .route(apple_step, &PolicyConfig::default(), deadline())
+                .map(|(d, _)| d.backend())
+                .unwrap_err()
+                .code,
+            DriverErrorCode::MissingCapability
+        );
+    }
+
+    // Tightened policy requiring Apple hardware for Build -> ProvenanceRefused!
+    let strict_policy = PolicyConfig {
+        require_apple_hardware_for: vec![Build],
+        deny: vec![],
+    };
+    assert_eq!(
+        registry
+            .route(Build, &strict_policy, deadline())
+            .map(|(d, _)| d.backend())
+            .unwrap_err()
+            .code,
+        DriverErrorCode::ProvenanceRefused
+    );
+
+    // Denied policy -> PolicyDenied.
+    let deny_policy = PolicyConfig {
+        require_apple_hardware_for: vec![],
+        deny: vec![Boot],
+    };
+    assert_eq!(
+        registry
+            .route(Boot, &deny_policy, deadline())
+            .map(|(d, _)| d.backend())
+            .unwrap_err()
+            .code,
+        DriverErrorCode::PolicyDenied
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 3. Boot, install_app, delayed cgroup freeze -> capture -> thaw -> restore
+// ---------------------------------------------------------------------------
+
+#[test]
+fn boot_install_freeze_capture_thaw_restore_roundtrip_and_keychain_exclusion() {
+    let env = TestEnv::new();
+    let dev_dir = env.device_dir("iphone18");
+    let state = Arc::new(Mutex::new(String::from("stopped")));
+    let state_clone = Arc::clone(&state);
+    let dev_dir_clone = dev_dir.clone();
+
+    let runner = MockRunner::new(Some(PathBuf::from("/mock/x86sim")), move |spec| match spec
+        .args
+        .first()
+        .map(String::as_str)
+    {
+        Some("device") if spec.args.get(1).map(String::as_str) == Some("list") => {
+            let st = state_clone.lock().unwrap().clone();
+            ok_json(json!({
+                "schema": 1,
+                "phones": [{
+                    "name": "iphone18",
+                    "id": UUID_A,
+                    "uuid": UUID_A,
+                    "path": dev_dir_clone.to_string_lossy(),
+                    "state": st,
+                    "os": "iOS 27.2"
+                }]
+            }))
+        }
+        Some("start") => {
+            *state_clone.lock().unwrap() = "running".into();
+            ok_text("started iphone18\n")
+        }
+        Some("--phone") if spec.args.get(2).map(String::as_str) == Some("install") => {
+            ok_text("installed\n")
+        }
+        _ => Err(DriverErrorCode::CommandFailed),
+    });
+    let signaler = MockSignaler::new(env.proc_root.clone(), true);
+    let driver = X86SimDriver::with_config(env.base_config(runner.clone(), signaler, true));
+
+    // 1. Boot stopped device -> affirmatively confirmed UUID + device_dir.
+    let boot = driver
+        .boot(&BootRequest {
+            selector: DeviceSelector {
+                name: seg("iphone18"),
+                expected_identity: None,
+            },
+            preset: None,
+            quick_boot: false,
+            gpu_mode: None,
+            timeout: TIMEOUT,
+        })
+        .unwrap();
+    assert_eq!(boot.transition, LifecycleTransition::Booted);
+    assert!(boot.ownership_confirmed);
+    assert_eq!(
+        boot.identity,
+        DeviceIdentity::X86Sim {
+            device_name: seg("iphone18"),
+            uuid: UUID_A.into(),
+            device_dir: dev_dir.clone(),
+        }
+    );
+
+    // Booting an already-running device returns AlreadyRunning + ownership_confirmed == false.
+    let boot2 = driver
+        .boot(&BootRequest {
+            selector: DeviceSelector {
+                name: seg("iphone18"),
+                expected_identity: Some(boot.identity.clone()),
+            },
+            preset: None,
+            quick_boot: false,
+            gpu_mode: None,
+            timeout: TIMEOUT,
+        })
+        .unwrap();
+    assert_eq!(boot2.transition, LifecycleTransition::AlreadyRunning);
+    assert!(!boot2.ownership_confirmed);
+
+    // 2. Install .app artifact validation (positive + negative .ipa + mismatched bundle_id).
+    let good_app = env.simbox_home.join("Demo.app");
+    fs::create_dir_all(&good_app).unwrap();
+    fs::write(
+        good_app.join("Info.plist"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>com.example.demo</string>
+</dict>
+</plist>"#,
+    )
+    .unwrap();
+    let sel = DeviceSelector {
+        name: seg("iphone18"),
+        expected_identity: Some(boot.identity.clone()),
+    };
+    let installed_id = driver
+        .install_app(&sel, &good_app, Some(BUNDLE_ID), TIMEOUT)
+        .unwrap();
+    assert_eq!(installed_id, boot.identity);
+
+    // Negative: mismatched CFBundleIdentifier -> InvalidArtifact BEFORE invoking x86sim.
+    assert_eq!(
+        driver
+            .install_app(&sel, &good_app, Some("com.example.other"), TIMEOUT)
+            .unwrap_err()
+            .code,
+        DriverErrorCode::InvalidArtifact
+    );
+    // Negative: raw .ipa -> InvalidArtifact.
+    let raw_ipa = env.simbox_home.join("Demo.ipa");
+    fs::write(&raw_ipa, b"zip").unwrap();
+    assert_eq!(
+        driver
+            .install_app(&sel, &raw_ipa, Some(BUNDLE_ID), TIMEOUT)
+            .unwrap_err()
+            .code,
+        DriverErrorCode::InvalidArtifact
+    );
+
+    // 3. Seed app container with SQLite + WAL + escaped filename + XML plist + Keychain files.
+    let container = dev_dir.join("app-state").join(BUNDLE_ID);
+    fs::create_dir_all(container.join("Documents")).unwrap();
+    fs::create_dir_all(container.join("Library/Application Support")).unwrap();
+    fs::create_dir_all(container.join("Library/Preferences")).unwrap();
+
+    let db_bytes = b"SQLite format 3\0payload-v1";
+    let wal_bytes = b"WAL-header-v1-quiescent";
+    let escaped_bytes = b"spaced file content & unicode \xE2\x9C\x93";
+    let app_support_bytes = br#"{"theme":"dark","count":42}"#;
+    let plist_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>enabled</key>
+  <true/>
+  <key>retries</key>
+  <integer>7</integer>
+  <key>title</key>
+  <string>Hello &amp; Welcome &lt;v1&gt;</string>
+</dict>
+</plist>
+"#;
+
+    fs::write(container.join("Documents/app.sqlite"), db_bytes).unwrap();
+    fs::write(container.join("Documents/app.sqlite-wal"), wal_bytes).unwrap();
+    fs::write(container.join("Documents/my notes.txt"), escaped_bytes).unwrap();
+    fs::write(
+        container.join("Library/Application Support/state.json"),
+        app_support_bytes,
+    )
+    .unwrap();
+    fs::write(
+        container.join(format!("Library/Preferences/{BUNDLE_ID}.plist")),
+        plist_xml,
+    )
+    .unwrap();
+    // Keychain artifacts that MUST be excluded from capture.
+    fs::write(
+        container.join("Documents/login.keychain-db"),
+        b"SECRET-KEYCHAIN-1",
+    )
+    .unwrap();
+    fs::write(
+        container.join("Documents/keychain-2.db-wal"),
+        b"SECRET-KEYCHAIN-2",
+    )
+    .unwrap();
+    fs::write(
+        container.join("Library/Preferences/keychain"),
+        b"SECRET-KEYCHAIN-3",
+    )
+    .unwrap();
+
+    // Wire up fake procfs + delayed cgroup v2 controller (delays frozen 0 -> frozen 1 by 25ms).
+    let sim_pid = 42424;
+    write_fake_proc(
+        &env.proc_root,
+        sim_pid,
+        'R',
+        987_654,
+        &format!("x86sim\0--uuid\0{UUID_A}\0--dir\0{}", dev_dir.display()),
+        &format!("X86SIM_DEVICE_UUID={UUID_A}\0"),
+    );
+    let cg_dir = setup_fake_cgroup(&env.cg_root, UUID_A, &[sim_pid], false);
+    let controller = FakeCgroupController::spawn(cg_dir.clone(), Duration::from_millis(25));
+
+    // 4. Capture into WorldStore (ForceCopy asserts CopyStrategy::Copy).
+    let store = WorldStore::open_with_copy_mode(&env.store_dir, CopyMode::ForceCopy).unwrap();
+    let capture = driver
+        .capture(
+            &store,
+            &CaptureRequest {
+                selector: sel.clone(),
+                bundle_id: BUNDLE_ID.into(),
+                epoch_ms: 1_700_000_000_000,
+                device_snapshot_tag: None,
+                quiesce_timeout: Duration::from_secs(2),
+                timeout: TIMEOUT,
+            },
+        )
+        .unwrap();
+
+    assert_eq!(
+        capture.consistency,
+        ConsistencyBoundary::QuiescentAppContainer
+    );
+    assert_eq!(capture.identity, boot.identity);
+    assert_eq!(capture.files_captured, 5); // sqlite, wal, my notes.txt, state.json, plist
+    assert_eq!(capture.copy_strategy, Some(CopyStrategy::Copy));
+    assert_eq!(capture.copy_stats.reflink_files, 0);
+    assert!(capture.copy_stats.copy_files >= 5);
+    assert!(controller.freeze_observed_count.load(Ordering::SeqCst) >= 1);
+    // Verify capture thawed the cgroup cleanly afterward.
+    let cg_events_after = fs::read_to_string(cg_dir.join("cgroup.events")).unwrap();
+    assert!(cg_events_after.contains("frozen 0"));
+
+    // Verify all 3 Keychain artifacts were excluded.
+    assert_eq!(capture.excluded_paths.len(), 3);
+    assert!(
+        capture
+            .excluded_paths
+            .iter()
+            .any(|p| p.ends_with("login.keychain-db"))
+    );
+    assert!(
+        capture
+            .excluded_paths
+            .iter()
+            .any(|p| p.ends_with("keychain-2.db-wal"))
+    );
+    assert!(
+        capture
+            .excluded_paths
+            .iter()
+            .any(|p| p.ends_with("Preferences/keychain"))
+    );
+
+    // 5. Mutate live container & plant stale WAL.
+    fs::write(container.join("Documents/app.sqlite"), b"CORRUPTED-V2").unwrap();
+    fs::write(container.join("Documents/stale.sqlite-wal"), b"STALE-WAL").unwrap();
+    fs::remove_file(container.join("Library/Application Support/state.json")).unwrap();
+    fs::write(
+        container.join(format!("Library/Preferences/{BUNDLE_ID}.plist")),
+        "<plist version=\"1.0\"><dict><key>retries</key><integer>999</integer></dict></plist>",
+    )
+    .unwrap();
+
+    // 6. Restore snapshot -> verify byte-exact restoration, stale WAL gone, Keychain absent.
+    let restore = driver
+        .restore(
+            &store,
+            &RestoreRequest {
+                selector: sel,
+                bundle_id: BUNDLE_ID.into(),
+                snapshot_digest: capture.snapshot_digest,
+                strict_permissions: false,
+                quiesce_timeout: Duration::from_secs(2),
+                timeout: TIMEOUT,
+            },
+        )
+        .unwrap();
+
+    assert_eq!(restore.identity, boot.identity);
+    assert!(restore.defaults_written);
+    assert_eq!(restore.files_restored, 5);
+    assert_eq!(restore.copy_strategy, Some(CopyStrategy::Copy));
+
+    assert_eq!(
+        fs::read(container.join("Documents/app.sqlite")).unwrap(),
+        db_bytes
+    );
+    assert_eq!(
+        fs::read(container.join("Documents/app.sqlite-wal")).unwrap(),
+        wal_bytes
+    );
+    assert_eq!(
+        fs::read(container.join("Documents/my notes.txt")).unwrap(),
+        escaped_bytes
+    );
+    assert_eq!(
+        fs::read(container.join("Library/Application Support/state.json")).unwrap(),
+        app_support_bytes
+    );
+    assert!(!container.join("Documents/stale.sqlite-wal").exists());
+    assert!(!container.join("Documents/login.keychain-db").exists());
+    assert!(!container.join("Documents/keychain-2.db-wal").exists());
+    assert!(!container.join("Library/Preferences/keychain").exists());
+
+    let restored_plist =
+        fs::read_to_string(container.join(format!("Library/Preferences/{BUNDLE_ID}.plist")))
+            .unwrap();
+    assert!(restored_plist.contains("<key>title</key>"));
+    assert!(restored_plist.contains("<string>Hello &amp; Welcome &lt;v1&gt;</string>"));
+    assert!(restored_plist.contains("<integer>7</integer>"));
+    assert!(restored_plist.contains("<true/>"));
+
+    drop(controller);
+}
+
+#[test]
+fn cgroup_freeze_timeout_rolls_back_and_refuses_capture() {
+    let env = TestEnv::new();
+    let dev_dir = env.device_dir("iphone18");
+    let container = dev_dir.join("app-state").join(BUNDLE_ID);
+    fs::create_dir_all(container.join("Documents")).unwrap();
+    fs::write(container.join("Documents/live.db"), b"mutating").unwrap();
+
+    let sim_pid = 42501;
+    write_fake_proc(
+        &env.proc_root,
+        sim_pid,
+        'R',
+        111_222,
+        &format!("x86sim\0{UUID_A}"),
+        "",
+    );
+    // No FakeCgroupController -> cgroup.events stays `frozen 0` forever!
+    let cg_dir = setup_fake_cgroup(&env.cg_root, UUID_A, &[sim_pid], false);
+
+    let dev_dir_clone = dev_dir.clone();
+    let runner = MockRunner::new(Some(PathBuf::from("/mock/x86sim")), move |_| {
+        ok_json(json!({
+            "schema": 1,
+            "phones": [{
+                "name": "iphone18",
+                "uuid": UUID_A,
+                "path": dev_dir_clone.to_string_lossy(),
+                "state": "running"
+            }]
+        }))
+    });
+    let signaler = MockSignaler::new(env.proc_root.clone(), true);
+    let driver = X86SimDriver::with_config(env.base_config(runner, signaler, true));
+    let store = WorldStore::open_with_copy_mode(&env.store_dir, CopyMode::ForceCopy).unwrap();
+
+    let err = driver
+        .capture(
+            &store,
+            &CaptureRequest {
+                selector: DeviceSelector {
+                    name: seg("iphone18"),
+                    expected_identity: Some(DeviceIdentity::X86Sim {
+                        device_name: seg("iphone18"),
+                        uuid: UUID_A.into(),
+                        device_dir: dev_dir,
+                    }),
+                },
+                bundle_id: BUNDLE_ID.into(),
+                epoch_ms: 1,
+                device_snapshot_tag: None,
+                quiesce_timeout: Duration::from_millis(30),
+                timeout: TIMEOUT,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code, DriverErrorCode::QuiescenceFailed);
+    // Rollback MUST write "0\n" back to cgroup.freeze.
+    assert_eq!(
+        fs::read_to_string(cg_dir.join("cgroup.freeze")).unwrap(),
+        "0\n"
+    );
+}
+
+#[test]
+fn cgroup_with_foreign_host_pid_is_refused_without_freezing() {
+    let env = TestEnv::new();
+    let dev_dir = env.device_dir("iphone18");
+    let container = dev_dir.join("app-state").join(BUNDLE_ID);
+    fs::create_dir_all(container.join("Documents")).unwrap();
+    fs::write(container.join("Documents/a.txt"), b"ok").unwrap();
+
+    let sim_pid = 43001;
+    let foreign_pid = 43002;
+    write_fake_proc(
+        &env.proc_root,
+        sim_pid,
+        'R',
+        10_000,
+        &format!("x86sim\0{UUID_A}"),
+        "",
+    );
+    // Foreign host process sharing the same cgroup!
+    write_fake_proc(
+        &env.proc_root,
+        foreign_pid,
+        'S',
+        20_000,
+        "systemd-journald\0--host",
+        "HOST=true\0",
+    );
+    let cg_dir = setup_fake_cgroup(&env.cg_root, UUID_A, &[sim_pid, foreign_pid], false);
+
+    let dev_dir_clone = dev_dir.clone();
+    let runner = MockRunner::new(Some(PathBuf::from("/mock/x86sim")), move |_| {
+        ok_json(json!({
+            "schema": 1,
+            "phones": [{
+                "name": "iphone18",
+                "uuid": UUID_A,
+                "path": dev_dir_clone.to_string_lossy(),
+                "state": "running"
+            }]
+        }))
+    });
+    let signaler = MockSignaler::new(env.proc_root.clone(), true);
+    let driver = X86SimDriver::with_config(env.base_config(runner, signaler, true));
+    let store = WorldStore::open_with_copy_mode(&env.store_dir, CopyMode::ForceCopy).unwrap();
+
+    let err = driver
+        .capture(
+            &store,
+            &CaptureRequest {
+                selector: DeviceSelector {
+                    name: seg("iphone18"),
+                    expected_identity: Some(DeviceIdentity::X86Sim {
+                        device_name: seg("iphone18"),
+                        uuid: UUID_A.into(),
+                        device_dir: dev_dir,
+                    }),
+                },
+                bundle_id: BUNDLE_ID.into(),
+                epoch_ms: 1,
+                device_snapshot_tag: None,
+                quiesce_timeout: Duration::from_secs(1),
+                timeout: TIMEOUT,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code, DriverErrorCode::QuiescenceFailed);
+    // Must NEVER have written "1\n" to cgroup.freeze!
+    assert_eq!(
+        fs::read_to_string(cg_dir.join("cgroup.freeze")).unwrap(),
+        "0\n"
+    );
+}
+
+#[test]
+fn sigstop_fallback_pauses_only_bound_pids_and_leaves_host_pids_untouched() {
+    let env = TestEnv::new();
+    let dev_dir = env.device_dir("iphone18");
+    let container = dev_dir.join("app-state").join(BUNDLE_ID);
+    fs::create_dir_all(container.join("Documents")).unwrap();
+    fs::write(container.join("Documents/file.bin"), b"sigstop-roundtrip").unwrap();
+
+    let sim_pid = 44001;
+    let host_pid = 44002;
+    let other_sim_pid = 44003;
+    write_fake_proc(
+        &env.proc_root,
+        sim_pid,
+        'R',
+        55_555,
+        &format!("x86sim\0--uuid\0{UUID_A}"),
+        "",
+    );
+    write_fake_proc(&env.proc_root, host_pid, 'S', 66_666, "sshd\0-D", "");
+    write_fake_proc(
+        &env.proc_root,
+        other_sim_pid,
+        'R',
+        77_777,
+        &format!("x86sim\0--uuid\0{UUID_B}"),
+        "",
+    );
+
+    let dev_dir_clone = dev_dir.clone();
+    let runner = MockRunner::new(Some(PathBuf::from("/mock/x86sim")), move |_| {
+        ok_json(json!({
+            "schema": 1,
+            "phones": [{
+                "name": "iphone18",
+                "uuid": UUID_A,
+                "path": dev_dir_clone.to_string_lossy(),
+                "state": "running"
+            }]
+        }))
+    });
+    let signaler = MockSignaler::new(env.proc_root.clone(), true);
+    // with_cgroup = false forces SIGSTOP/SIGCONT fallback.
+    let driver = X86SimDriver::with_config(env.base_config(runner, signaler.clone(), false));
+    let store = WorldStore::open_with_copy_mode(&env.store_dir, CopyMode::ForceCopy).unwrap();
+
+    let capture = driver
+        .capture(
+            &store,
+            &CaptureRequest {
+                selector: DeviceSelector {
+                    name: seg("iphone18"),
+                    expected_identity: Some(DeviceIdentity::X86Sim {
+                        device_name: seg("iphone18"),
+                        uuid: UUID_A.into(),
+                        device_dir: dev_dir,
+                    }),
+                },
+                bundle_id: BUNDLE_ID.into(),
+                epoch_ms: 42,
+                device_snapshot_tag: None,
+                quiesce_timeout: Duration::from_secs(1),
+                timeout: TIMEOUT,
+            },
+        )
+        .unwrap();
+
+    assert_eq!(capture.files_captured, 1);
+    assert!(
+        capture
+            .limitations
+            .iter()
+            .any(|l| l.contains("SIGSTOP fallback"))
+    );
+    let signals = signaler.recorded();
+    assert_eq!(
+        signals,
+        vec![
+            (sim_pid, ProcessSignal::Stop),
+            (sim_pid, ProcessSignal::Cont)
+        ]
+    );
+    // Confirm neither host_pid nor other_sim_pid was ever signaled!
+    assert!(
+        !signals
+            .iter()
+            .any(|(p, _)| *p == host_pid || *p == other_sim_pid)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 4. Symlink, hard-link, traversal, case-collision, TCC & UUID-mismatch refusals
+// ---------------------------------------------------------------------------
+
+#[test]
+fn symlink_hardlink_traversal_and_case_colliding_plist_are_refused() {
+    let env = TestEnv::new();
+    let dev_dir = env.device_dir("iphone18");
+    let dev_dir_clone = dev_dir.clone();
+    let runner = MockRunner::new(Some(PathBuf::from("/mock/x86sim")), move |_| {
+        ok_json(json!({
+            "schema": 1,
+            "phones": [{
+                "name": "iphone18",
+                "uuid": UUID_A,
+                "path": dev_dir_clone.to_string_lossy(),
+                "state": "stopped"
+            }]
+        }))
+    });
+    let signaler = MockSignaler::new(env.proc_root.clone(), true);
+    let driver = X86SimDriver::with_config(env.base_config(runner, signaler, true));
+    let store = WorldStore::open_with_copy_mode(&env.store_dir, CopyMode::ForceCopy).unwrap();
+
+    let sel = DeviceSelector {
+        name: seg("iphone18"),
+        expected_identity: Some(DeviceIdentity::X86Sim {
+            device_name: seg("iphone18"),
+            uuid: UUID_A.into(),
+            device_dir: dev_dir.clone(),
+        }),
+    };
+
+    // Case A: Path traversal in expected_identity.device_dir
+    let traversal_sel = DeviceSelector {
+        name: seg("iphone18"),
+        expected_identity: Some(DeviceIdentity::X86Sim {
+            device_name: seg("iphone18"),
+            uuid: UUID_A.into(),
+            device_dir: dev_dir.join("..").join("iphone18"),
+        }),
+    };
+    let err = driver
+        .capture(
+            &store,
+            &CaptureRequest {
+                selector: traversal_sel,
+                bundle_id: BUNDLE_ID.into(),
+                epoch_ms: 1,
+                device_snapshot_tag: None,
+                quiesce_timeout: Duration::from_secs(1),
+                timeout: TIMEOUT,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code, DriverErrorCode::ContainerViolation);
+
+    // Case B: Escaping device_dir outside x86sim_data_dir/devices
+    let outside_sel = DeviceSelector {
+        name: seg("iphone18"),
+        expected_identity: Some(DeviceIdentity::X86Sim {
+            device_name: seg("iphone18"),
+            uuid: UUID_A.into(),
+            device_dir: env.simbox_home.join("escape"),
+        }),
+    };
+    let err = driver
+        .capture(
+            &store,
+            &CaptureRequest {
+                selector: outside_sel,
+                bundle_id: BUNDLE_ID.into(),
+                epoch_ms: 1,
+                device_snapshot_tag: None,
+                quiesce_timeout: Duration::from_secs(1),
+                timeout: TIMEOUT,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code, DriverErrorCode::IdentityMismatch);
+
+    // Case C: Mismatched UUID in expected_identity
+    let wrong_uuid_sel = DeviceSelector {
+        name: seg("iphone18"),
+        expected_identity: Some(DeviceIdentity::X86Sim {
+            device_name: seg("iphone18"),
+            uuid: UUID_B.into(),
+            device_dir: dev_dir.clone(),
+        }),
+    };
+    let err = driver
+        .capture(
+            &store,
+            &CaptureRequest {
+                selector: wrong_uuid_sel,
+                bundle_id: BUNDLE_ID.into(),
+                epoch_ms: 1,
+                device_snapshot_tag: None,
+                quiesce_timeout: Duration::from_secs(1),
+                timeout: TIMEOUT,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code, DriverErrorCode::IdentityMismatch);
+
+    // Case D: Symlink inside Documents/
+    let container = dev_dir.join("app-state").join(BUNDLE_ID);
+    fs::create_dir_all(container.join("Documents")).unwrap();
+    let outside_secret = env.simbox_home.join("secret.txt");
+    fs::write(&outside_secret, b"top-secret").unwrap();
+    symlink(&outside_secret, container.join("Documents/leak.txt")).unwrap();
+    let err = driver
+        .capture(
+            &store,
+            &CaptureRequest {
+                selector: sel.clone(),
+                bundle_id: BUNDLE_ID.into(),
+                epoch_ms: 1,
+                device_snapshot_tag: None,
+                quiesce_timeout: Duration::from_secs(1),
+                timeout: TIMEOUT,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code, DriverErrorCode::ContainerViolation);
+    fs::remove_file(container.join("Documents/leak.txt")).unwrap();
+
+    // Case E: Hard link inside Documents/ (nlink == 2)
+    fs::hard_link(&outside_secret, container.join("Documents/hard.txt")).unwrap();
+    let err = driver
+        .capture(
+            &store,
+            &CaptureRequest {
+                selector: sel.clone(),
+                bundle_id: BUNDLE_ID.into(),
+                epoch_ms: 1,
+                device_snapshot_tag: None,
+                quiesce_timeout: Duration::from_secs(1),
+                timeout: TIMEOUT,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code, DriverErrorCode::ContainerViolation);
+    fs::remove_file(container.join("Documents/hard.txt")).unwrap();
+
+    // Case F: Case-colliding preferences plists
+    fs::create_dir_all(container.join("Library/Preferences")).unwrap();
+    fs::write(
+        container.join(format!("Library/Preferences/{BUNDLE_ID}.plist")),
+        "<plist version=\"1.0\"><dict/></plist>",
+    )
+    .unwrap();
+    fs::write(
+        container.join("Library/Preferences/Com.Example.Demo.plist"),
+        "<plist version=\"1.0\"><dict/></plist>",
+    )
+    .unwrap();
+    let err = driver
+        .capture(
+            &store,
+            &CaptureRequest {
+                selector: sel.clone(),
+                bundle_id: BUNDLE_ID.into(),
+                epoch_ms: 1,
+                device_snapshot_tag: None,
+                quiesce_timeout: Duration::from_secs(1),
+                timeout: TIMEOUT,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code, DriverErrorCode::ContainerViolation);
+    fs::remove_file(container.join("Library/Preferences/Com.Example.Demo.plist")).unwrap();
+    fs::remove_file(container.join(format!("Library/Preferences/{BUNDLE_ID}.plist"))).unwrap();
+
+    // Case G: Symlinked app-state/<bundle_id> container root
+    fs::remove_dir_all(&container).unwrap();
+    symlink(&env.simbox_home, &container).unwrap();
+    let err = driver
+        .capture(
+            &store,
+            &CaptureRequest {
+                selector: sel,
+                bundle_id: BUNDLE_ID.into(),
+                epoch_ms: 1,
+                device_snapshot_tag: None,
+                quiesce_timeout: Duration::from_secs(1),
+                timeout: TIMEOUT,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code, DriverErrorCode::ContainerViolation);
+}
+
+#[test]
+fn restore_enforces_strict_permissions_refusal_before_mutating_live_container() {
+    let env = TestEnv::new();
+    let dev_dir = env.device_dir("iphone18");
+    let container = dev_dir.join("app-state").join(BUNDLE_ID);
+    fs::create_dir_all(container.join("Documents")).unwrap();
+    fs::write(
+        container.join("Documents/original.txt"),
+        b"must-stay-untouched",
+    )
+    .unwrap();
+
+    // Build a valid snapshot whose DriverCaptureManifest requests a TCC permission.
+    let store = WorldStore::open_with_copy_mode(&env.store_dir, CopyMode::ForceCopy).unwrap();
+    let src_dir = env.simbox_home.join("tcc-src");
+    fs::create_dir_all(src_dir.join("Documents")).unwrap();
+    fs::write(src_dir.join("Documents/new.txt"), b"from-snapshot").unwrap();
+    let stage_dir = env.simbox_home.join("tcc-stage");
+    let mut manifest = DriverCaptureManifest::new(BackendKind::LinuxX86Sim, BUNDLE_ID);
+    manifest.permissions.insert("camera".into(), "grant".into());
+    simbox_world::drivers::stage_container(
+        &src_dir,
+        &stage_dir,
+        &mut manifest,
+        CopyMode::ForceCopy,
+    )
+    .unwrap();
+    let snap = store
+        .snap_with_metadata(&stage_dir, 99, manifest.metadata().unwrap())
+        .unwrap();
+    let digest = snap.digest.parse().unwrap();
+
+    let dev_dir_clone = dev_dir.clone();
+    let runner = MockRunner::new(Some(PathBuf::from("/mock/x86sim")), move |_| {
+        ok_json(json!({
+            "schema": 1,
+            "phones": [{
+                "name": "iphone18",
+                "uuid": UUID_A,
+                "path": dev_dir_clone.to_string_lossy(),
+                "state": "stopped"
+            }]
+        }))
+    });
+    let signaler = MockSignaler::new(env.proc_root.clone(), true);
+    let driver = X86SimDriver::with_config(env.base_config(runner, signaler, true));
+    let sel = DeviceSelector {
+        name: seg("iphone18"),
+        expected_identity: Some(DeviceIdentity::X86Sim {
+            device_name: seg("iphone18"),
+            uuid: UUID_A.into(),
+            device_dir: dev_dir,
+        }),
+    };
+
+    // strict_permissions = true -> CapabilityUnsupported BEFORE live container mutation.
+    let err = driver
+        .restore(
+            &store,
+            &RestoreRequest {
+                selector: sel.clone(),
+                bundle_id: BUNDLE_ID.into(),
+                snapshot_digest: digest,
+                strict_permissions: true,
+                quiesce_timeout: Duration::from_secs(1),
+                timeout: TIMEOUT,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code, DriverErrorCode::CapabilityUnsupported);
+    assert_eq!(
+        fs::read(container.join("Documents/original.txt")).unwrap(),
+        b"must-stay-untouched"
+    );
+
+    // strict_permissions = false -> succeeds and reports TCC under permissions.unsupported.
+    let outcome = driver
+        .restore(
+            &store,
+            &RestoreRequest {
+                selector: sel,
+                bundle_id: BUNDLE_ID.into(),
+                snapshot_digest: digest,
+                strict_permissions: false,
+                quiesce_timeout: Duration::from_secs(1),
+                timeout: TIMEOUT,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        outcome
+            .permissions
+            .unsupported
+            .get("camera")
+            .map(String::as_str),
+        Some("grant")
+    );
+    assert!(!outcome.warnings.is_empty());
+    assert_eq!(
+        fs::read(container.join("Documents/new.txt")).unwrap(),
+        b"from-snapshot"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 5. Identity-safe teardown, frozen-cgroup reap & LeaseCoordinator integration
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct MemoryJournal(Vec<Transition>);
+
+impl Journal for MemoryJournal {
+    fn load(&self) -> Result<Vec<Transition>, LeaseError> {
+        Ok(self.0.clone())
+    }
+
+    fn append(&mut self, entry: &Transition) -> Result<(), LeaseError> {
+        self.0.push(entry.clone());
+        Ok(())
+    }
+}
+
+#[test]
+fn teardown_refuses_unconfirmed_or_mismatched_identity_and_succeeds_with_lease_cooling_grant() {
+    let env = TestEnv::new();
+    let dev_dir = env.device_dir("iphone18");
+    let sim_pid = 45001;
+    write_fake_proc(
+        &env.proc_root,
+        sim_pid,
+        'R',
+        888_888,
+        &format!("x86sim\0{UUID_A}"),
+        "",
+    );
+    let cg_dir = setup_fake_cgroup(&env.cg_root, UUID_A, &[sim_pid], false);
+    let controller = FakeCgroupController::spawn(cg_dir.clone(), Duration::from_millis(5));
+
+    let state = Arc::new(Mutex::new(String::from("running")));
+    let state_clone = Arc::clone(&state);
+    let dev_dir_clone = dev_dir.clone();
+    let proc_root_clone = env.proc_root.clone();
+
+    let runner = MockRunner::new(Some(PathBuf::from("/mock/x86sim")), move |spec| match spec
+        .args
+        .first()
+        .map(String::as_str)
+    {
+        Some("device") if spec.args.get(1).map(String::as_str) == Some("list") => {
+            let st = state_clone.lock().unwrap().clone();
+            if st == "deleted" {
+                ok_json(json!({ "schema": 1, "phones": [] }))
+            } else {
+                ok_json(json!({
+                    "schema": 1,
+                    "phones": [{
+                        "name": "iphone18",
+                        "uuid": UUID_A,
+                        "path": dev_dir_clone.to_string_lossy(),
+                        "state": st
+                    }]
+                }))
+            }
+        }
+        Some("stop") => {
+            *state_clone.lock().unwrap() = "stopped".into();
+            let _ = fs::remove_dir_all(proc_root_clone.join(sim_pid.to_string()));
+            ok_text("stopped\n")
+        }
+        Some("device") if spec.args.get(1).map(String::as_str) == Some("delete") => {
+            *state_clone.lock().unwrap() = "deleted".into();
+            let _ = fs::remove_dir_all(proc_root_clone.join(sim_pid.to_string()));
+            ok_json(json!({ "deleted": true }))
+        }
+        _ => Err(DriverErrorCode::CommandFailed),
+    });
+    let signaler = MockSignaler::new(env.proc_root.clone(), true);
+    let driver = X86SimDriver::with_config(env.base_config(runner.clone(), signaler, true));
+
+    // A. Refuse teardown with require_confirmed_identity == true and no expected_identity.
+    let err = driver
+        .teardown(&TeardownRequest {
+            selector: DeviceSelector {
+                name: seg("iphone18"),
+                expected_identity: None,
+            },
+            mode: TeardownMode::Stop,
+            require_confirmed_identity: true,
+            timeout: TIMEOUT,
+        })
+        .unwrap_err();
+    assert_eq!(err.code, DriverErrorCode::IdentityMismatch);
+    assert!(runner.calls().is_empty());
+
+    // B. Refuse teardown with mismatched UUID (replacement simulator protection).
+    let err = driver
+        .teardown(&TeardownRequest {
+            selector: DeviceSelector {
+                name: seg("iphone18"),
+                expected_identity: Some(DeviceIdentity::X86Sim {
+                    device_name: seg("iphone18"),
+                    uuid: UUID_B.into(),
+                    device_dir: dev_dir.clone(),
+                }),
+            },
+            mode: TeardownMode::Stop,
+            require_confirmed_identity: true,
+            timeout: TIMEOUT,
+        })
+        .unwrap_err();
+    assert_eq!(err.code, DriverErrorCode::IdentityMismatch);
+    assert!(
+        !runner
+            .calls()
+            .iter()
+            .any(|args| args.first().map(String::as_str) == Some("stop"))
+    );
+
+    // C. Full LeaseCoordinator flow: acquire -> freeze -> observe Unknown -> stop -> Idle!
+    let bound_identity = DeviceIdentity::X86Sim {
+        device_name: seg("iphone18"),
+        uuid: UUID_A.into(),
+        device_dir: dev_dir.clone(),
+    };
+    let bound_selector = DeviceSelector {
+        name: seg("iphone18"),
+        expected_identity: Some(bound_identity.clone()),
+    };
+    let table = LeaseFencingTable::open(seg("slot-a"), MemoryJournal::default()).unwrap();
+    let coordinator = LeaseCoordinator::new(
+        SlotBinding {
+            node_id: driver.node_id().clone(),
+            backend: BackendKind::LinuxX86Sim,
+            device: bound_identity.clone(),
+        },
+        table,
+    );
+
+    // Acquire lease: observe_lease_state reports RunningAndUnfrozen.
+    let grant = coordinator
+        .acquire_leased(
+            &driver,
+            &bound_selector,
+            RunId::new("run-1").unwrap(),
+            deadline(),
+        )
+        .unwrap();
+    assert!(matches!(
+        coordinator.snapshot().unwrap().state,
+        SlotState::Leased(_)
+    ));
+
+    // Freeze device while leased, then verify observe_lease_state reports Unknown (surviving freeze record).
+    let freeze_out = driver
+        .teardown(&TeardownRequest {
+            selector: bound_selector.clone(),
+            mode: TeardownMode::Freeze,
+            require_confirmed_identity: true,
+            timeout: TIMEOUT,
+        })
+        .unwrap();
+    assert_eq!(freeze_out.transition, LifecycleTransition::Frozen);
+    assert!(
+        fs::read_to_string(cg_dir.join("cgroup.events"))
+            .unwrap()
+            .contains("frozen 1")
+    );
+    let freeze_ev = driver
+        .observe_lease_state(
+            &bound_selector,
+            &seg("slot-a"),
+            MonotonicGen::ZERO,
+            deadline(),
+        )
+        .unwrap();
+    assert_eq!(freeze_ev.observation, Observation::Unknown);
+
+    // Complete leased cooling teardown (Stop): MUST thaw frozen cgroup first, stop x86sim,
+    // clear freeze journal, confirm AllEffectsCleared, and return slot to Idle.
+    let teardown_out = coordinator
+        .cool_and_teardown(
+            &driver,
+            grant,
+            &TeardownRequest {
+                selector: bound_selector.clone(),
+                mode: TeardownMode::Stop,
+                require_confirmed_identity: true,
+                timeout: TIMEOUT,
+            },
+        )
+        .unwrap();
+    assert_eq!(teardown_out.transition, LifecycleTransition::Stopped);
+    assert_eq!(teardown_out.identity, Some(bound_identity.clone()));
+    assert_eq!(teardown_out.observation, Observation::AllEffectsCleared);
+    assert!(!teardown_out.ownership_unconfirmed);
+    assert_eq!(coordinator.snapshot().unwrap().state, SlotState::Idle);
+    assert!(
+        fs::read_to_string(cg_dir.join("cgroup.events"))
+            .unwrap()
+            .contains("frozen 0")
+    );
+    assert!(
+        !env.simbox_home
+            .join(format!("x86sim/freeze/{UUID_A}.json"))
+            .exists()
+    );
+
+    // D. DestroyDisposable with confirmed identity removes simulator cleanly.
+    let destroy_out = driver
+        .teardown(&TeardownRequest {
+            selector: bound_selector,
+            mode: TeardownMode::DestroyDisposable,
+            require_confirmed_identity: true,
+            timeout: TIMEOUT,
+        })
+        .unwrap();
+    assert_eq!(destroy_out.transition, LifecycleTransition::Deleted);
+    assert_eq!(destroy_out.observation, Observation::AllEffectsCleared);
+
+    drop(controller);
+}
+
+#[test]
+fn duplicate_uuid_claims_in_inventory_fail_closed_with_identity_ambiguous() {
+    let env = TestEnv::new();
+    let d1 = env.device_dir("dev1");
+    let d2 = env.device_dir("dev2");
+    let runner = MockRunner::new(Some(PathBuf::from("/mock/x86sim")), move |_| {
+        ok_json(json!({
+            "schema": 1,
+            "phones": [
+                { "name": "dev1", "uuid": UUID_A, "path": d1.to_string_lossy(), "state": "running" },
+                { "name": "dev2", "uuid": UUID_A, "path": d2.to_string_lossy(), "state": "running" }
+            ]
+        }))
+    });
+    let signaler = MockSignaler::new(env.proc_root.clone(), true);
+    let driver = X86SimDriver::with_config(env.base_config(runner, signaler, true));
+
+    let err = driver
+        .teardown(&TeardownRequest {
+            selector: DeviceSelector {
+                name: seg("dev1"),
+                expected_identity: Some(DeviceIdentity::X86Sim {
+                    device_name: seg("dev1"),
+                    uuid: UUID_A.into(),
+                    device_dir: env.device_dir("dev1"),
+                }),
+            },
+            mode: TeardownMode::Stop,
+            require_confirmed_identity: true,
+            timeout: TIMEOUT,
+        })
+        .unwrap_err();
+    assert_eq!(err.code, DriverErrorCode::IdentityAmbiguous);
+}
+
+#[test]
+fn boot_thaws_frozen_simulator_and_clears_freeze_record() {
+    let env = TestEnv::new();
+    let dev_dir = env.device_dir("iphone18");
+    let sim_pid = 46001;
+    write_fake_proc(
+        &env.proc_root,
+        sim_pid,
+        'R',
+        333_333,
+        &format!("x86sim\0{UUID_A}"),
+        "",
+    );
+    let cg_dir = setup_fake_cgroup(&env.cg_root, UUID_A, &[sim_pid], false);
+    let controller = FakeCgroupController::spawn(cg_dir.clone(), Duration::from_millis(5));
+
+    let dev_dir_clone = dev_dir.clone();
+    let responses = Arc::new(Mutex::new(VecDeque::from(["running", "running"])));
+    let runner = MockRunner::new(Some(PathBuf::from("/mock/x86sim")), move |_| {
+        let st = responses.lock().unwrap().pop_front().unwrap_or("running");
+        ok_json(json!({
+            "schema": 1,
+            "phones": [{
+                "name": "iphone18",
+                "uuid": UUID_A,
+                "path": dev_dir_clone.to_string_lossy(),
+                "state": st
+            }]
+        }))
+    });
+    let signaler = MockSignaler::new(env.proc_root.clone(), true);
+    let driver = X86SimDriver::with_config(env.base_config(runner, signaler, true));
+    let sel = DeviceSelector {
+        name: seg("iphone18"),
+        expected_identity: Some(DeviceIdentity::X86Sim {
+            device_name: seg("iphone18"),
+            uuid: UUID_A.into(),
+            device_dir: dev_dir.clone(),
+        }),
+    };
+
+    // Freeze via teardown(Freeze).
+    let frozen = driver
+        .teardown(&TeardownRequest {
+            selector: sel.clone(),
+            mode: TeardownMode::Freeze,
+            require_confirmed_identity: true,
+            timeout: TIMEOUT,
+        })
+        .unwrap();
+    assert_eq!(frozen.transition, LifecycleTransition::Frozen);
+    assert!(
+        env.simbox_home
+            .join(format!("x86sim/freeze/{UUID_A}.json"))
+            .exists()
+    );
+
+    // Booting with a conflicting UUID while a freeze record exists for this name MUST fail closed.
+    let conflict = driver
+        .boot(&BootRequest {
+            selector: DeviceSelector {
+                name: seg("iphone18"),
+                expected_identity: Some(DeviceIdentity::X86Sim {
+                    device_name: seg("iphone18"),
+                    uuid: UUID_B.into(),
+                    device_dir: dev_dir,
+                }),
+            },
+            preset: None,
+            quick_boot: false,
+            gpu_mode: None,
+            timeout: TIMEOUT,
+        })
+        .unwrap_err();
+    assert_eq!(conflict.code, DriverErrorCode::IdentityMismatch);
+
+    // Booting with the bound UUID thaws cleanly and removes the freeze record.
+    let thawed = driver
+        .boot(&BootRequest {
+            selector: sel,
+            preset: None,
+            quick_boot: false,
+            gpu_mode: None,
+            timeout: TIMEOUT,
+        })
+        .unwrap();
+    assert_eq!(thawed.transition, LifecycleTransition::Thawed);
+    assert!(thawed.ownership_confirmed);
+    assert!(
+        !env.simbox_home
+            .join(format!("x86sim/freeze/{UUID_A}.json"))
+            .exists()
+    );
+    assert!(
+        fs::read_to_string(cg_dir.join("cgroup.events"))
+            .unwrap()
+            .contains("frozen 0")
+    );
+
+    drop(controller);
+}
+
+#[test]
+fn sigstop_timeout_rolls_back_with_sigcont_and_refuses_capture() {
+    let env = TestEnv::new();
+    let dev_dir = env.device_dir("iphone18");
+    let container = dev_dir.join("app-state").join(BUNDLE_ID);
+    fs::create_dir_all(container.join("Documents")).unwrap();
+    fs::write(container.join("Documents/a.db"), b"live").unwrap();
+
+    let sim_pid = 47001;
+    write_fake_proc(
+        &env.proc_root,
+        sim_pid,
+        'R',
+        444_444,
+        &format!("x86sim\0{UUID_A}"),
+        "",
+    );
+    let dev_dir_clone = dev_dir.clone();
+    let runner = MockRunner::new(Some(PathBuf::from("/mock/x86sim")), move |_| {
+        ok_json(json!({
+            "schema": 1,
+            "phones": [{
+                "name": "iphone18",
+                "uuid": UUID_A,
+                "path": dev_dir_clone.to_string_lossy(),
+                "state": "running"
+            }]
+        }))
+    });
+    // honor_stop = false -> process stays 'R' until quiesce_timeout expires!
+    let signaler = MockSignaler::new(env.proc_root.clone(), false);
+    let driver = X86SimDriver::with_config(env.base_config(runner, signaler.clone(), false));
+    let store = WorldStore::open_with_copy_mode(&env.store_dir, CopyMode::ForceCopy).unwrap();
+
+    let err = driver
+        .capture(
+            &store,
+            &CaptureRequest {
+                selector: DeviceSelector {
+                    name: seg("iphone18"),
+                    expected_identity: Some(DeviceIdentity::X86Sim {
+                        device_name: seg("iphone18"),
+                        uuid: UUID_A.into(),
+                        device_dir: dev_dir,
+                    }),
+                },
+                bundle_id: BUNDLE_ID.into(),
+                epoch_ms: 1,
+                device_snapshot_tag: None,
+                quiesce_timeout: Duration::from_millis(25),
+                timeout: TIMEOUT,
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code, DriverErrorCode::QuiescenceFailed);
+    assert_eq!(
+        signaler.recorded(),
+        vec![
+            (sim_pid, ProcessSignal::Stop),
+            (sim_pid, ProcessSignal::Cont)
+        ]
+    );
+}
+
+#[test]
+fn empty_plist_dict_is_preserved_distinctly_from_absent_plist() {
+    let env = TestEnv::new();
+    let dev_dir = env.device_dir("iphone18");
+    let container = dev_dir.join("app-state").join(BUNDLE_ID);
+    fs::create_dir_all(container.join("Library/Preferences")).unwrap();
+    fs::write(
+        container.join(format!("Library/Preferences/{BUNDLE_ID}.plist")),
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict/></plist>",
+    )
+    .unwrap();
+
+    let dev_dir_clone = dev_dir.clone();
+    let runner = MockRunner::new(Some(PathBuf::from("/mock/x86sim")), move |_| {
+        ok_json(json!({
+            "schema": 1,
+            "phones": [{
+                "name": "iphone18",
+                "uuid": UUID_A,
+                "path": dev_dir_clone.to_string_lossy(),
+                "state": "stopped"
+            }]
+        }))
+    });
+    let signaler = MockSignaler::new(env.proc_root.clone(), true);
+    let driver = X86SimDriver::with_config(env.base_config(runner, signaler, true));
+    let store = WorldStore::open_with_copy_mode(&env.store_dir, CopyMode::ForceCopy).unwrap();
+    let sel = DeviceSelector {
+        name: seg("iphone18"),
+        expected_identity: Some(DeviceIdentity::X86Sim {
+            device_name: seg("iphone18"),
+            uuid: UUID_A.into(),
+            device_dir: dev_dir,
+        }),
+    };
+
+    // Capture explicit empty <dict/> -> restore writes plist (`defaults_written == true`).
+    let cap_empty = driver
+        .capture(
+            &store,
+            &CaptureRequest {
+                selector: sel.clone(),
+                bundle_id: BUNDLE_ID.into(),
+                epoch_ms: 10,
+                device_snapshot_tag: None,
+                quiesce_timeout: Duration::from_secs(1),
+                timeout: TIMEOUT,
+            },
+        )
+        .unwrap();
+    let res_empty = driver
+        .restore(
+            &store,
+            &RestoreRequest {
+                selector: sel.clone(),
+                bundle_id: BUNDLE_ID.into(),
+                snapshot_digest: cap_empty.snapshot_digest,
+                strict_permissions: false,
+                quiesce_timeout: Duration::from_secs(1),
+                timeout: TIMEOUT,
+            },
+        )
+        .unwrap();
+    assert!(res_empty.defaults_written);
+
+    // Remove plist, add a Documents file -> capture has `defaults == None` -> `defaults_written == false`.
+    fs::remove_file(container.join(format!("Library/Preferences/{BUNDLE_ID}.plist"))).unwrap();
+    fs::create_dir_all(container.join("Documents")).unwrap();
+    fs::write(container.join("Documents/only.txt"), b"no-plist").unwrap();
+    let cap_absent = driver
+        .capture(
+            &store,
+            &CaptureRequest {
+                selector: sel.clone(),
+                bundle_id: BUNDLE_ID.into(),
+                epoch_ms: 11,
+                device_snapshot_tag: None,
+                quiesce_timeout: Duration::from_secs(1),
+                timeout: TIMEOUT,
+            },
+        )
+        .unwrap();
+    let res_absent = driver
+        .restore(
+            &store,
+            &RestoreRequest {
+                selector: sel,
+                bundle_id: BUNDLE_ID.into(),
+                snapshot_digest: cap_absent.snapshot_digest,
+                strict_permissions: false,
+                quiesce_timeout: Duration::from_secs(1),
+                timeout: TIMEOUT,
+            },
+        )
+        .unwrap();
+    assert!(!res_absent.defaults_written);
+}
+
+#[test]
+fn probe_marks_offline_when_rootless_darling_check_fails() {
+    let env = TestEnv::new();
+    let runner = MockRunner::new(Some(PathBuf::from("/mock/x86sim")), |spec| {
+        match spec.args.first().map(String::as_str) {
+            Some("check") => ok_json(json!({
+                "schema": 1,
+                "ready": true,
+                "checks": [
+                    { "name": "Darling", "level": "fail", "detail": "user namespaces disabled" }
+                ]
+            })),
+            Some("runtime") => ok_json(ready_runtimes_json()),
+            Some("gpu") => ok_json(hw_gpu_json()),
+            _ => Err(DriverErrorCode::CommandFailed),
+        }
+    });
+    let signaler = MockSignaler::new(env.proc_root.clone(), true);
+    let driver = X86SimDriver::with_config(env.base_config(runner, signaler, true));
+
+    let report = driver.probe(deadline());
+    assert_eq!(report.readiness, DriverReadiness::Offline);
+    assert!(!report.node.ready);
+    assert!(
+        report
+            .limitations
+            .iter()
+            .any(|l| l.contains("Darling check failed"))
+    );
+}
