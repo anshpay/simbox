@@ -130,6 +130,7 @@ struct MockSignaler {
     honor_stop: AtomicBool,
     fail_resume: AtomicBool,
     reuse_on_pin: AtomicBool,
+    exit_before_stop: AtomicU32,
     interrupt_before_stop: AtomicU32,
 }
 
@@ -141,6 +142,7 @@ impl MockSignaler {
             honor_stop: AtomicBool::new(honor_stop),
             fail_resume: AtomicBool::new(false),
             reuse_on_pin: AtomicBool::new(false),
+            exit_before_stop: AtomicU32::new(0),
             interrupt_before_stop: AtomicU32::new(0),
         })
     }
@@ -153,6 +155,9 @@ impl MockSignaler {
 impl ProcessSignaler for MockSignaler {
     fn pin(&self, root: &Path, pid: u32) -> io::Result<Box<dyn PinnedProcess + '_>> {
         assert_eq!(root, self.proc_root);
+        if !root.join(pid.to_string()).exists() {
+            return Err(io::ErrorKind::NotFound.into());
+        }
         if self.reuse_on_pin.swap(false, Ordering::SeqCst) {
             let stat = root.join(pid.to_string()).join("stat");
             let raw = fs::read_to_string(&stat)?;
@@ -171,6 +176,10 @@ impl PinnedProcess for MockPin<'_> {
             && signaler.interrupt_before_stop.load(Ordering::SeqCst) == pid
         {
             panic_any(pid);
+        }
+        if sig == ProcessSignal::Stop && signaler.exit_before_stop.load(Ordering::SeqCst) == pid {
+            fs::remove_dir_all(signaler.proc_root.join(pid.to_string()))?;
+            return Err(io::ErrorKind::NotFound.into());
         }
         signaler.recorded.lock().unwrap().push((pid, sig));
         let stat_path = signaler.proc_root.join(pid.to_string()).join("stat");
@@ -2877,4 +2886,230 @@ fn stop_tracks_a_worker_after_the_simulator_root_exits() {
     let outcome = driver.teardown(&f.teardown(TeardownMode::Stop)).unwrap();
     assert_eq!(f.signaler.recorded(), vec![(46002, ProcessSignal::Term)]);
     assert_eq!(outcome.observation, Observation::AllEffectsCleared);
+}
+
+#[test]
+fn teardown_recovers_only_a_matching_completed_cgroup_thaw() {
+    for mode in [TeardownMode::Stop, TeardownMode::DestroyDisposable] {
+        let f = Fixture::new("running");
+        f.add_process();
+        let group = setup_fake_cgroup(&f.env.cg_root, UUID_A, &[46001], true);
+        f.driver
+            .teardown(&f.teardown(TeardownMode::Freeze))
+            .unwrap();
+        fs::write(group.join("cgroup.events"), "frozen 0\n").unwrap();
+        // No second write is needed for a completed thaw.
+        fs::remove_file(group.join("cgroup.freeze")).unwrap();
+        let intent = f.record_path().with_extension("thawing");
+        let request = f.teardown(mode);
+        assert!(
+            f.driver
+                .teardown(&request)
+                .unwrap_err()
+                .ownership_unconfirmed
+        );
+        assert!(
+            !intent.exists(),
+            "a rejected thaw must not authorize a retry"
+        );
+        assert!(f.record_path().exists());
+        fs::write(
+            &intent,
+            json!({"schema":1,"uuid":UUID_B,"state":"thawing"}).to_string(),
+        )
+        .unwrap();
+        assert!(
+            f.driver
+                .teardown(&request)
+                .unwrap_err()
+                .ownership_unconfirmed
+        );
+        fs::write(
+            &intent,
+            json!({"schema":1,"uuid":UUID_A,"state":"thawing"}).to_string(),
+        )
+        .unwrap();
+        fs::write(group.join("cgroup.procs"), "46001\n46002\n").unwrap();
+        assert!(
+            f.driver
+                .teardown(&request)
+                .unwrap_err()
+                .ownership_unconfirmed
+        );
+        assert!(f.signaler.recorded().is_empty());
+        fs::write(group.join("cgroup.procs"), "46001\n").unwrap();
+        f.driver.teardown(&request).unwrap();
+        assert_eq!(f.signaler.recorded(), [(46001, ProcessSignal::Term)]);
+        assert!(!f.record_path().exists() && !intent.exists());
+    }
+}
+
+#[test]
+fn rollback_resumes_stopped_survivor_when_second_pid_exits_before_stop() {
+    let f = Fixture::new("running");
+    f.add_process();
+    write_fake_proc(
+        &f.env.proc_root,
+        46002,
+        'R',
+        456,
+        "x86sim",
+        &format!("X86SIM_DEVICE_UUID={UUID_A}"),
+    );
+    f.signaler.exit_before_stop.store(46002, Ordering::SeqCst);
+    let err = f
+        .driver
+        .teardown(&f.teardown(TeardownMode::Freeze))
+        .unwrap_err();
+    assert_eq!(err.code, DriverErrorCode::QuiescenceFailed);
+    assert_eq!(
+        f.signaler.recorded(),
+        [(46001, ProcessSignal::Stop), (46001, ProcessSignal::Cont)]
+    );
+    assert!(
+        fs::read_to_string(f.env.proc_root.join("46001/stat"))
+            .unwrap()
+            .contains(") R ")
+    );
+    assert!(!err.ownership_unconfirmed && !f.record_path().exists());
+}
+
+#[test]
+fn resume_continues_past_an_exited_or_reused_pid() {
+    for reused in [false, true] {
+        let f = Fixture::new("running");
+        f.add_process();
+        write_fake_proc(
+            &f.env.proc_root,
+            46002,
+            'R',
+            456,
+            "x86sim",
+            &format!("X86SIM_DEVICE_UUID={UUID_A}"),
+        );
+        f.driver
+            .teardown(&f.teardown(TeardownMode::Freeze))
+            .unwrap();
+        if reused {
+            f.signaler.reuse_on_pin.store(true, Ordering::SeqCst);
+        } else {
+            fs::remove_dir_all(f.env.proc_root.join("46001")).unwrap();
+        }
+        let result = f.driver.boot(&f.boot());
+        assert_eq!(&f.signaler.recorded()[2..], [(46002, ProcessSignal::Cont)]);
+        if reused {
+            assert!(result.unwrap_err().ownership_unconfirmed);
+            assert!(f.record_path().exists());
+            // The next attempt can rule out the old generation before pinning.
+            f.driver.boot(&f.boot()).unwrap();
+            assert!(
+                !f.signaler
+                    .recorded()
+                    .contains(&(46001, ProcessSignal::Cont))
+            );
+            assert!(!f.record_path().exists());
+        } else {
+            assert_eq!(result.unwrap().transition, LifecycleTransition::Thawed);
+            assert!(!f.record_path().exists());
+        }
+    }
+}
+
+#[test]
+fn interrupted_teardown_blocks_clearance_until_reparented_worker_exits() {
+    for mode in [TeardownMode::Stop, TeardownMode::DestroyDisposable] {
+        let f = Fixture::new("running");
+        f.add_process();
+        let proc = f.env.proc_root.clone();
+        write_fake_proc(&proc, 46002, 'R', 456, "worker", "");
+        let path = proc.join("46002/stat");
+        let stat = fs::read_to_string(&path).unwrap();
+        fs::write(&path, stat.replace(") R 1 ", ") R 46001 ")).unwrap();
+        let runner = MockRunner::new(Some("/mock/x86sim".into()), move |spec| {
+            if spec.args.get(1).map(String::as_str) != Some("list") {
+                fs::remove_dir_all(proc.join("46001")).unwrap();
+                fs::write(&path, &stat).unwrap();
+                panic_any("interrupted after root exit");
+            }
+            if proc.join("46001").exists() {
+                ok_json(
+                    json!({"schema":1,"phones":[{"name":"phone","uuid":UUID_A,"state":"running"}]}),
+                )
+            } else if mode == TeardownMode::Stop {
+                ok_json(
+                    json!({"schema":1,"phones":[{"name":"phone","uuid":UUID_A,"state":"stopped"}]}),
+                )
+            } else {
+                ok_json(json!({"schema":1,"phones":[]}))
+            }
+        });
+        let new_driver = || {
+            X86SimDriver::with_config(f.env.base_config(runner.clone(), f.signaler.clone(), false))
+        };
+        let req = f.teardown(mode);
+        let interrupted =
+            catch_unwind(AssertUnwindSafe(|| new_driver().teardown(&req))).unwrap_err();
+        assert_eq!(
+            interrupted.downcast_ref::<&str>(),
+            Some(&"interrupted after root exit")
+        );
+        let journal = f.record_path().with_extension("stopping");
+        assert_eq!(journal.metadata().unwrap().mode() & 0o777, 0o600);
+        let record: serde_json::Value =
+            serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+        assert_eq!(record["uuid"], UUID_A);
+        assert_eq!(record["device_dir"], json!(f.env.device_dir("phone")));
+        assert_eq!(
+            record["pids"],
+            json!([
+                {"pid":46001,"starttime_ticks":123}, {"pid":46002,"starttime_ticks":456}
+            ])
+        );
+        let driver = new_driver();
+        let observe = || {
+            driver
+                .observe_lease_state(&req.selector, &seg("slot"), MonotonicGen::ZERO, deadline())
+                .unwrap()
+                .observation
+        };
+        assert_eq!(observe(), Observation::Unknown);
+        let retry = driver.teardown(&req).unwrap();
+        assert_eq!(retry.observation, Observation::Unknown);
+        assert!(retry.ownership_unconfirmed);
+        assert_eq!(observe(), Observation::Unknown);
+        // The recorded generation exited. A replacement must never be signaled.
+        fs::remove_dir_all(f.env.proc_root.join("46002")).unwrap();
+        write_fake_proc(&f.env.proc_root, 46002, 'R', 789, "worker", "");
+        assert_eq!(
+            driver.teardown(&req).unwrap().observation,
+            Observation::AllEffectsCleared
+        );
+        assert_eq!(observe(), Observation::AllEffectsCleared);
+        assert!(!journal.exists());
+        assert!(f.signaler.recorded().is_empty());
+    }
+}
+
+#[test]
+fn damaged_or_misbound_teardown_record_cannot_authorize_clearance() {
+    let f = Fixture::new("stopped");
+    let journal = f.record_path().with_extension("stopping");
+    fs::create_dir_all(journal.parent().unwrap()).unwrap();
+    let request = f.teardown(TeardownMode::Stop);
+    let wrong_dir = json!({
+        "schema": 1, "uuid": UUID_A, "device_name": "phone",
+        "device_dir": f.env.device_dir("other"),
+        "pids": [{"pid":46001,"starttime_ticks":123}]
+    });
+    for contents in ["{".to_owned(), wrong_dir.to_string()] {
+        fs::write(&journal, &contents).unwrap();
+        let err = f.driver.teardown(&request).unwrap_err();
+        assert!(err.ownership_unconfirmed);
+        assert_eq!(fs::read_to_string(&journal).unwrap(), contents);
+    }
+    fs::remove_file(&journal).unwrap();
+    assert_eq!(
+        f.driver.teardown(&request).unwrap().observation,
+        Observation::AllEffectsCleared
+    );
 }

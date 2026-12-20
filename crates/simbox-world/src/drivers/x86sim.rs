@@ -454,6 +454,31 @@ impl X86SimDriver {
         selector: &DeviceSelector,
         freeze_scan: &FreezeJournalScan,
     ) -> DriverResult<ResolvedDevice> {
+        // Only teardown may reconcile an interrupted stop. In particular, a
+        // stopped or absent inventory row cannot authorize lease clearance.
+        let device = self.resolve_inventory_device(rows, selector, freeze_scan);
+        if freeze_scan
+            .teardowns
+            .values()
+            .any(|r| r.device_name == selector.name.as_str())
+            || device
+                .as_ref()
+                .is_ok_and(|d| freeze_scan.teardowns.contains_key(&d.uuid))
+        {
+            return Err(unconfirmed(DriverError::new(
+                DriverErrorCode::UnconfirmedEffect,
+                "previous x86sim teardown requires reconciliation",
+            )));
+        }
+        device
+    }
+
+    fn resolve_inventory_device(
+        &self,
+        rows: &[InventoryRow],
+        selector: &DeviceSelector,
+        freeze_scan: &FreezeJournalScan,
+    ) -> DriverResult<ResolvedDevice> {
         let expected = self.validate_expected_identity(selector)?;
         if freeze_scan.incomplete {
             return Err(DriverError {
@@ -1070,48 +1095,83 @@ impl X86SimDriver {
         }
     }
 
-    fn thaw_record(&self, record: &FreezeRecord, timeout: Duration) -> DriverResult<()> {
-        self.resume_record(record, Instant::now() + timeout)
+    fn recover_thaw(
+        &self,
+        record: &FreezeRecord,
+        scan: &FreezeJournalScan,
+        deadline: Instant,
+    ) -> DriverResult<LifecycleTransition> {
+        self.resume_record(record, deadline, Some(scan))
             .map_err(unconfirmed)
     }
 
-    fn resume_record(&self, record: &FreezeRecord, deadline: Instant) -> DriverResult<()> {
+    fn thaw_record(&self, record: &FreezeRecord, timeout: Duration) -> DriverResult<()> {
+        self.resume_record(record, Instant::now() + timeout, None)
+            .map(|_| ())
+            .map_err(unconfirmed)
+    }
+
+    fn resume_record(
+        &self,
+        record: &FreezeRecord,
+        deadline: Instant,
+        recovery: Option<&FreezeJournalScan>,
+    ) -> DriverResult<LifecycleTransition> {
         if record.pids.is_empty() {
             return Err(DriverError::new(
                 DriverErrorCode::QuiescenceFailed,
                 "freeze record has no bound processes",
             ));
         }
+        // Rollback and temporary freezes manage their own journal. For a
+        // recovery, only an intent from a previous attempt can explain frozen 0.
+        let prior_intent = recovery.is_some_and(|scan| scan.has_intent_for(&record.uuid));
+        let needs_intent = recovery.is_some() && !prior_intent;
+        let prepare = || -> DriverResult<()> {
+            if needs_intent {
+                write_thaw_intent(&self.freeze_dir(), &record.uuid)?;
+            }
+            if recovery.is_some() {
+                Self::remaining(deadline)?;
+            }
+            Ok(())
+        };
         match record.mode {
             FreezeBackend::CgroupV2 => {
-                let cg_dir = self.open_recorded_group(record)?;
-                // For an interrupted request, frozen 0 can mean the kernel
-                // hasn't completed the freeze yet. Explicitly cancel it.
-                if record.frozen && read_cgroup_frozen(&cg_dir)? != Some(true) {
-                    return Err(DriverError::new(
-                        DriverErrorCode::QuiescenceFailed,
-                        "recorded cgroup is not frozen",
-                    ));
+                let group = self.open_recorded_group(record);
+                // Never turn an unexplained thaw into a matching intent on retry.
+                // Pending freezes still need an explicit cancellation at frozen 0.
+                if record.frozen
+                    && let Ok(dir) = &group
+                {
+                    match read_cgroup_frozen(dir)? {
+                        Some(true) => {}
+                        Some(false) if prior_intent => {
+                            return Ok(LifecycleTransition::AlreadyRunning);
+                        }
+                        _ => {
+                            return Err(DriverError::new(
+                                DriverErrorCode::QuiescenceFailed,
+                                "recorded cgroup is not frozen",
+                            ));
+                        }
+                    }
+                }
+                // Retain the request on failed group verification, but never
+                // issue a control write until the group has been verified.
+                prepare()?;
+                let cg_dir = group?;
+                if needs_intent {
+                    self.verify_recorded_group(&cg_dir, record)?;
                 }
                 write_cgroup_freeze(&cg_dir, false)?;
                 self.wait_for_cgroup(&cg_dir, false, deadline)?;
-                self.verify_recorded_group(&cg_dir, record)
+                self.verify_recorded_group(&cg_dir, record)?;
+                Ok(LifecycleTransition::Thawed)
             }
             FreezeBackend::PidSignal => {
-                let pinned = self.pin_bound_pids(&record.pids, &record.uuid, &record.device_dir)?;
-                let mut failure = None;
-                for task in pinned {
-                    if let Err(err) = task.handle.signal(ProcessSignal::Cont) {
-                        failure = Some(DriverError::new(
-                            DriverErrorCode::QuiescenceFailed,
-                            format!("failed to resume bound PID {}: {err}", task.identity.pid),
-                        ));
-                    }
-                }
-                if let Some(mut err) = failure {
-                    err.ownership_unconfirmed = true;
-                    return Err(err);
-                }
+                prepare()?;
+                self.resume_bound_pids(record)?;
                 loop {
                     let mut any_stopped = false;
                     for bp in &record.pids {
@@ -1123,7 +1183,7 @@ impl X86SimDriver {
                         }
                     }
                     if !any_stopped {
-                        return Ok(());
+                        return Ok(LifecycleTransition::Thawed);
                     }
                     if Instant::now() >= deadline {
                         return Err(DriverError {
@@ -1220,6 +1280,79 @@ impl X86SimDriver {
         Ok(found.into_iter().collect())
     }
 
+    fn pin_task(&self, identity: BoundPid) -> DriverResult<PinnedTask<'_>> {
+        let handle = self
+            .cfg
+            .signaler
+            .pin(&self.cfg.proc_root, identity.pid)
+            .map_err(|err| DriverError {
+                source: Some(Box::new(err)),
+                ..DriverError::new(
+                    DriverErrorCode::QuiescenceFailed,
+                    format!(
+                        "cannot pin simulator PID {} for safe signaling",
+                        identity.pid
+                    ),
+                )
+            })?;
+        Ok(PinnedTask { identity, handle })
+    }
+
+    fn resume_bound_pids(&self, record: &FreezeRecord) -> DriverResult<()> {
+        // Keep each pin result separate. A failed pin or a lost generation must
+        // not strand other tasks that we can still authenticate after pinning.
+        let mut failure = None;
+        let mut pins = Vec::new();
+        for bp in &record.pids {
+            match self.generation_alive(bp) {
+                Ok(true) => pins.push((bp, self.pin_task(*bp))),
+                Ok(false) => continue,
+                Err(err) => {
+                    failure.get_or_insert(err);
+                }
+            }
+        }
+        let current = self.discover_bound_pids(&record.uuid, &record.device_dir)?;
+        for (bp, pin) in pins {
+            if let Err(err) = self.resume_bound_pid(bp, pin, &current) {
+                failure.get_or_insert(err);
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
+    fn resume_bound_pid(
+        &self,
+        bp: &BoundPid,
+        pin: DriverResult<PinnedTask<'_>>,
+        current: &[BoundPid],
+    ) -> DriverResult<()> {
+        let Some(stat) = self.read_proc_stat(bp.pid)? else {
+            return Ok(());
+        };
+        if matches!(stat.state, 'Z' | 'X') {
+            return Ok(());
+        }
+        if stat.starttime_ticks != bp.starttime_ticks || current.binary_search(bp).is_err() {
+            return Err(DriverError::new(
+                DriverErrorCode::QuiescenceFailed,
+                format!(
+                    "simulator PID {} identity or starttime changed after pinning",
+                    bp.pid
+                ),
+            ));
+        }
+        if let Err(err) = pin?.handle.signal(ProcessSignal::Cont)
+            && self.generation_alive(bp)?
+        {
+            return Err(DriverError::new(
+                DriverErrorCode::QuiescenceFailed,
+                format!("failed to resume bound PID {}: {err}", bp.pid),
+            ));
+        }
+        Ok(())
+    }
+
     // Pin the whole cohort before rechecking the tree. A parent may exit on TERM,
     // so keep the same handles for its descendants through escalation.
     fn pin_bound_pids(
@@ -1233,23 +1366,7 @@ impl X86SimDriver {
         }
         let handles = pids
             .iter()
-            .map(|&identity| {
-                let handle = self
-                    .cfg
-                    .signaler
-                    .pin(&self.cfg.proc_root, identity.pid)
-                    .map_err(|err| DriverError {
-                        source: Some(Box::new(err)),
-                        ..DriverError::new(
-                            DriverErrorCode::QuiescenceFailed,
-                            format!(
-                                "cannot pin simulator PID {} for safe signaling",
-                                identity.pid
-                            ),
-                        )
-                    })?;
-                Ok(PinnedTask { identity, handle })
-            })
+            .map(|&bp| self.pin_task(bp))
             .collect::<DriverResult<Vec<_>>>()?;
         let current = self.discover_bound_pids(uuid, device_dir)?;
         if pids.iter().any(|bp| current.binary_search(bp).is_err()) {
@@ -1381,15 +1498,77 @@ impl X86SimDriver {
         }
     }
 
-    fn pin_for_teardown(&self, device: &ResolvedDevice) -> DriverResult<Vec<PinnedTask<'_>>> {
-        let pids = self.discover_bound_pids(&device.uuid, &device.device_dir)?;
-        self.pin_bound_pids(&pids, &device.uuid, &device.device_dir)
+    // A durable record can veto clearance, but never authorizes signaling a
+    // PID. Only replace it if each surviving generation was freshly pinned.
+    fn reconcile_teardown(
+        &self,
+        scan: &FreezeJournalScan,
+        uuid: &str,
+        device_name: &SafeSegment,
+        device_dir: &Path,
+        pinned: &[BoundPid],
+    ) -> DriverResult<bool> {
+        let Some(record) = scan.teardowns.get(uuid) else {
+            return Ok(true);
+        };
+        if record.device_name != device_name.as_str() || record.device_dir != device_dir {
+            return Err(unconfirmed(DriverError::new(
+                DriverErrorCode::IdentityMismatch,
+                "teardown record does not match device identity",
+            )));
+        }
+        for bp in &record.pids {
+            if pinned.binary_search(bp).is_err()
+                && self.generation_alive(bp).map_err(unconfirmed)?
+            {
+                return Ok(false);
+            }
+        }
+        if pinned.is_empty() {
+            clear_journal_files(&self.freeze_dir(), uuid, &[".stopping"]).map_err(unconfirmed)?;
+        }
+        Ok(true)
     }
 
-    fn task_alive(&self, task: &PinnedTask<'_>) -> DriverResult<bool> {
-        Ok(self.read_proc_stat(task.identity.pid)?.is_some_and(|stat| {
-            stat.starttime_ticks == task.identity.starttime_ticks
-                && !matches!(stat.state, 'Z' | 'X')
+    fn pin_for_teardown(
+        &self,
+        device: &ResolvedDevice,
+        scan: &FreezeJournalScan,
+    ) -> DriverResult<Vec<PinnedTask<'_>>> {
+        let pids = self.discover_bound_pids(&device.uuid, &device.device_dir)?;
+        let pinned = self.pin_bound_pids(&pids, &device.uuid, &device.device_dir)?;
+        if !self.reconcile_teardown(
+            scan,
+            &device.uuid,
+            &device.device_name,
+            &device.device_dir,
+            &pids,
+        )? {
+            return Err(unconfirmed(DriverError::new(
+                DriverErrorCode::UnconfirmedEffect,
+                "surviving simulator process could not be authenticated after interrupted teardown",
+            )));
+        }
+        if !pids.is_empty() {
+            let record = TeardownRecord {
+                schema: 1,
+                uuid: device.uuid.clone(),
+                device_name: device.device_name.as_str().to_owned(),
+                device_dir: device.device_dir.clone(),
+                pids,
+            };
+            write_journal_record(
+                &self.freeze_dir(),
+                &format!("{}.stopping", device.uuid),
+                &record,
+            )?;
+        }
+        Ok(pinned)
+    }
+
+    fn generation_alive(&self, identity: &BoundPid) -> DriverResult<bool> {
+        Ok(self.read_proc_stat(identity.pid)?.is_some_and(|stat| {
+            stat.starttime_ticks == identity.starttime_ticks && !matches!(stat.state, 'Z' | 'X')
         }))
     }
 
@@ -1400,14 +1579,14 @@ impl X86SimDriver {
     ) -> DriverResult<()> {
         for sig in [ProcessSignal::Term, ProcessSignal::Kill] {
             for task in pinned {
-                if self.task_alive(task)? {
+                if self.generation_alive(&task.identity)? {
                     Self::remaining(deadline)?;
                     task.handle.signal(sig)?;
                 }
             }
             let until = deadline.min(Instant::now() + STOP_GRACE_PERIOD);
             for task in pinned {
-                while self.task_alive(task)? {
+                while self.generation_alive(&task.identity)? {
                     if Instant::now() >= until {
                         break;
                     }
@@ -1420,7 +1599,7 @@ impl X86SimDriver {
             }
         }
         for task in pinned {
-            if self.task_alive(task)? {
+            if self.generation_alive(&task.identity)? {
                 return Err(DriverError::new(
                     DriverErrorCode::UnconfirmedEffect,
                     "cannot confirm exit of a pinned simulator process",
@@ -1642,6 +1821,7 @@ impl WorldDriver for X86SimDriver {
                     .records
                     .get(&uuid)
                     .is_some_and(|r| r.ownership_unconfirmed)
+                || freeze_scan.teardowns.contains_key(&uuid)
                 || freeze_scan.incomplete;
             records.push(DeviceRecord {
                 identity: DeviceIdentity::X86Sim {
@@ -1720,18 +1900,7 @@ impl WorldDriver for X86SimDriver {
             Ok(resolved) => {
                 if resolved.state == "frozen" {
                     let rec = resolved.require_freeze_record()?;
-                    // Recovery may have already resumed this exact group and lost
-                    // the inventory acknowledgement. Do not claim a second thaw.
-                    let already_resumed = rec.frozen
-                        && rec.mode == FreezeBackend::CgroupV2
-                        && freeze_scan.has_intent_for(&rec.uuid)
-                        && read_cgroup_frozen(&self.open_recorded_group(rec).map_err(unconfirmed)?)
-                            .map_err(unconfirmed)?
-                            == Some(false);
-                    if !already_resumed {
-                        write_thaw_intent(&freeze_dir, &rec.uuid)?;
-                        self.thaw_record(rec, Self::remaining(deadline).map_err(unconfirmed)?)?;
-                    }
+                    let transition = self.recover_thaw(rec, &freeze_scan, deadline)?;
                     // The surviving journal masks inventory state as frozen. Check the raw
                     // inventory against the original binding before removing recovery evidence.
                     let post = self
@@ -1769,15 +1938,11 @@ impl WorldDriver for X86SimDriver {
                         )));
                     }
                     clear_freeze_and_intent(&freeze_dir, &rec.uuid).map_err(unconfirmed)?;
-                    let ownership_confirmed = rec.frozen && !already_resumed;
                     return Ok(BootOutcome {
+                        ownership_confirmed: rec.frozen
+                            && transition == LifecycleTransition::Thawed,
                         identity: resolved.identity,
-                        transition: if already_resumed {
-                            LifecycleTransition::AlreadyRunning
-                        } else {
-                            LifecycleTransition::Thawed
-                        },
-                        ownership_confirmed,
+                        transition,
                         duration_ms: elapsed_ms(started),
                         warnings,
                     });
@@ -2274,21 +2439,34 @@ impl WorldDriver for X86SimDriver {
         let rows = self.query_inventory(&binary, Self::remaining(deadline)?)?;
         let mut warnings = Vec::new();
 
-        let resolved = match self.resolve_target_device(&rows, &req.selector, &freeze_scan) {
+        let resolved = match self.resolve_inventory_device(&rows, &req.selector, &freeze_scan) {
             Ok(res) => res,
             Err(e) if e.code == DriverErrorCode::DeviceNotFound => {
                 // Device is already absent from live inventory. If we have an expected
                 // identity, clean up any stale freeze record strictly matching that UUID.
                 if let Some(exp) = &expected {
+                    let cohort_cleared = self.reconcile_teardown(
+                        &freeze_scan,
+                        &exp.uuid,
+                        &exp.device_name,
+                        &exp.device_dir,
+                        &[],
+                    )?;
                     if let Some(rec) = freeze_scan.records.get(&exp.uuid) {
-                        write_thaw_intent(&freeze_dir, &rec.uuid)?;
-                        self.thaw_record(rec, Self::remaining(deadline)?)?;
-                        clear_freeze_and_intent(&freeze_dir, &rec.uuid)?;
+                        if rec.device_name != exp.device_name.as_str()
+                            || rec.device_dir != exp.device_dir
+                        {
+                            return Err(unconfirmed(DriverError::new(
+                                DriverErrorCode::IdentityMismatch,
+                                "freeze record does not match absent device identity",
+                            )));
+                        }
+                        self.recover_thaw(rec, &freeze_scan, deadline)?;
+                        clear_freeze_and_intent(&freeze_dir, &rec.uuid).map_err(unconfirmed)?;
                     }
                     let post_scan = scan_freeze_journal_unlocked(&freeze_dir)?;
-                    let cleared = !post_scan.incomplete
-                        && !post_scan.records.contains_key(&exp.uuid)
-                        && !post_scan.has_intent_for(&exp.uuid)
+                    let cleared = cohort_cleared
+                        && !post_scan.has_pending_effects(&exp.uuid)
                         && self
                             .discover_bound_pids(&exp.uuid, &exp.device_dir)?
                             .is_empty();
@@ -2308,6 +2486,25 @@ impl WorldDriver for X86SimDriver {
             }
             Err(e) => return Err(e),
         };
+
+        if (req.mode == TeardownMode::Freeze
+            || (req.mode == TeardownMode::Stop && resolved.state == "stopped"))
+            && !self.reconcile_teardown(
+                &freeze_scan,
+                &resolved.uuid,
+                &resolved.device_name,
+                &resolved.device_dir,
+                &[],
+            )?
+        {
+            return Ok(TeardownOutcome {
+                transition: LifecycleTransition::Noop,
+                identity: Some(resolved.identity),
+                observation: Observation::Unknown,
+                ownership_unconfirmed: true,
+                warnings,
+            });
+        }
 
         match req.mode {
             TeardownMode::Freeze => {
@@ -2353,127 +2550,70 @@ impl WorldDriver for X86SimDriver {
                     warnings,
                 })
             }
-            TeardownMode::Stop => {
+            TeardownMode::Stop | TeardownMode::DestroyDisposable => {
+                let delete = req.mode == TeardownMode::DestroyDisposable;
                 let was_stopped = resolved.state == "stopped" && resolved.frozen_record.is_none();
                 if let Some(rec) = &resolved.frozen_record {
-                    // Thaw ONLY the verified UUID's cgroup/PIDs so processes can exit cleanly
-                    // without leaving unreapable frozen zombies.
-                    write_thaw_intent(&freeze_dir, &rec.uuid)?;
-                    self.thaw_record(rec, Self::remaining(deadline)?)?;
-                    clear_freeze_and_intent(&freeze_dir, &rec.uuid)?;
+                    self.recover_thaw(rec, &freeze_scan, deadline)?;
+                    clear_freeze_and_intent(&freeze_dir, &rec.uuid).map_err(unconfirmed)?;
                 }
-                if !was_stopped {
-                    let pinned = self.pin_for_teardown(&resolved)?;
+                if delete || !was_stopped {
+                    let pinned = self.pin_for_teardown(&resolved, &freeze_scan)?;
+                    let name = resolved.device_name.as_str().to_owned();
+                    let (command, args) = if delete {
+                        (
+                            "device delete",
+                            vec![
+                                "device".into(),
+                                "delete".into(),
+                                "--stop".into(),
+                                name,
+                                "--json".into(),
+                            ],
+                        )
+                    } else {
+                        ("stop", vec!["stop".into(), name])
+                    };
                     let out = self
                         .run_x86sim(
                             &binary,
-                            vec!["stop".into(), resolved.device_name.as_str().to_owned()],
-                            Self::remaining(deadline)?,
+                            args,
+                            Self::remaining(deadline).map_err(unconfirmed)?,
                         )
-                        .map_err(|mut e| {
-                            e.ownership_unconfirmed = true;
-                            e
-                        })?;
+                        .map_err(unconfirmed)?;
                     if out.status_code != Some(0) {
-                        return Err(DriverError {
-                            code: DriverErrorCode::CommandFailed,
-                            message: format!(
-                                "x86sim stop failed: {}",
-                                truncate_stderr(&out.stderr)
-                            ),
-                            hint: Some("Check x86sim state and reconcile.".into()),
-                            ownership_unconfirmed: true,
-                            source: None,
-                        });
+                        return Err(unconfirmed(DriverError::new(
+                            DriverErrorCode::CommandFailed,
+                            format!("x86sim {command} failed: {}", truncate_stderr(&out.stderr)),
+                        )));
                     }
                     self.reap_remaining_bound_pids(&pinned, deadline)
                         .map_err(unconfirmed)?;
+                    if !pinned.is_empty() {
+                        clear_journal_files(&freeze_dir, &resolved.uuid, &[".stopping"])
+                            .map_err(unconfirmed)?;
+                    }
                 }
 
-                // Post-teardown verification: BOTH live inventory AND complete freeze journal scan.
                 let post_rows = self
                     .query_inventory(&binary, Self::remaining(deadline).map_err(unconfirmed)?)
                     .map_err(unconfirmed)?;
                 let post_scan = scan_freeze_journal_unlocked(&freeze_dir).map_err(unconfirmed)?;
-                let still_active_in_inv =
-                    !self.teardown_inventory_cleared(&post_rows, &resolved, false);
-                let still_in_journal = post_scan.incomplete
-                    || post_scan.records.contains_key(&resolved.uuid)
-                    || post_scan.has_intent_for(&resolved.uuid);
                 let live_pids = self
                     .discover_bound_pids(&resolved.uuid, &resolved.device_dir)
                     .map_err(unconfirmed)?;
-                let cleared = !still_active_in_inv && !still_in_journal && live_pids.is_empty();
+                let cleared = self.teardown_inventory_cleared(&post_rows, &resolved, delete)
+                    && !post_scan.has_pending_effects(&resolved.uuid)
+                    && live_pids.is_empty();
 
                 Ok(TeardownOutcome {
-                    transition: if was_stopped {
+                    transition: if delete {
+                        LifecycleTransition::Deleted
+                    } else if was_stopped {
                         LifecycleTransition::AlreadyStopped
                     } else {
                         LifecycleTransition::Stopped
                     },
-                    identity: Some(resolved.identity),
-                    observation: if cleared {
-                        Observation::AllEffectsCleared
-                    } else {
-                        Observation::Unknown
-                    },
-                    ownership_unconfirmed: !cleared,
-                    warnings,
-                })
-            }
-            TeardownMode::DestroyDisposable => {
-                if let Some(rec) = &resolved.frozen_record {
-                    write_thaw_intent(&freeze_dir, &rec.uuid)?;
-                    self.thaw_record(rec, Self::remaining(deadline)?)?;
-                    clear_freeze_and_intent(&freeze_dir, &rec.uuid)?;
-                }
-                let pinned = self.pin_for_teardown(&resolved)?;
-                let out = self
-                    .run_x86sim(
-                        &binary,
-                        vec![
-                            "device".into(),
-                            "delete".into(),
-                            "--stop".into(),
-                            resolved.device_name.as_str().to_owned(),
-                            "--json".into(),
-                        ],
-                        Self::remaining(deadline)?,
-                    )
-                    .map_err(|mut e| {
-                        e.ownership_unconfirmed = true;
-                        e
-                    })?;
-                if out.status_code != Some(0) {
-                    return Err(DriverError {
-                        code: DriverErrorCode::CommandFailed,
-                        message: format!(
-                            "x86sim device delete failed: {}",
-                            truncate_stderr(&out.stderr)
-                        ),
-                        hint: None,
-                        ownership_unconfirmed: true,
-                        source: None,
-                    });
-                }
-                self.reap_remaining_bound_pids(&pinned, deadline)
-                    .map_err(unconfirmed)?;
-
-                let post_rows = self
-                    .query_inventory(&binary, Self::remaining(deadline).map_err(unconfirmed)?)
-                    .map_err(unconfirmed)?;
-                let post_scan = scan_freeze_journal_unlocked(&freeze_dir).map_err(unconfirmed)?;
-                let still_present = !self.teardown_inventory_cleared(&post_rows, &resolved, true);
-                let still_in_journal = post_scan.incomplete
-                    || post_scan.records.contains_key(&resolved.uuid)
-                    || post_scan.has_intent_for(&resolved.uuid);
-                let live_pids = self
-                    .discover_bound_pids(&resolved.uuid, &resolved.device_dir)
-                    .map_err(unconfirmed)?;
-                let cleared = !still_present && !still_in_journal && live_pids.is_empty();
-
-                Ok(TeardownOutcome {
-                    transition: LifecycleTransition::Deleted,
                     identity: Some(resolved.identity),
                     observation: if cleared {
                         Observation::AllEffectsCleared
@@ -2497,7 +2637,10 @@ impl WorldDriver for X86SimDriver {
         let binary = self.require_binary()?;
         Self::remaining(deadline)?;
         let expected = self.validate_expected_identity(selector)?;
-        let freeze_scan = scan_freeze_journal_locked(&self.freeze_dir(), deadline)?;
+        // A stop must not run between reading its journal and observing inventory.
+        let freeze_dir = self.freeze_dir();
+        let _freeze_lock = FreezeDirLock::acquire(&freeze_dir, deadline)?;
+        let freeze_scan = scan_freeze_journal_unlocked(&freeze_dir)?;
         if freeze_scan.incomplete {
             return Ok(Evidence {
                 slot: slot.clone(),
@@ -2528,13 +2671,13 @@ impl WorldDriver for X86SimDriver {
                 }
             }
             Err(e) if e.code == DriverErrorCode::DeviceNotFound => {
-                let has_surviving = expected.as_ref().is_some_and(|exp| {
-                    freeze_scan.records.contains_key(&exp.uuid)
-                        || freeze_scan.has_intent_for(&exp.uuid)
-                }) || freeze_scan
-                    .records
-                    .values()
-                    .any(|r| r.device_name == selector.name.as_str());
+                let has_surviving = expected
+                    .as_ref()
+                    .is_some_and(|exp| freeze_scan.has_pending_effects(&exp.uuid))
+                    || freeze_scan
+                        .records
+                        .values()
+                        .any(|r| r.device_name == selector.name.as_str());
                 let no_live_pids = match &expected {
                     Some(exp) => self
                         .discover_bound_pids(&exp.uuid, &exp.device_dir)?
@@ -2721,14 +2864,32 @@ struct FreezeRecord {
     ownership_unconfirmed: bool,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TeardownRecord {
+    schema: u32,
+    device_name: String,
+    uuid: String,
+    device_dir: PathBuf,
+    pids: Vec<BoundPid>,
+}
+
 #[derive(Default)]
 struct FreezeJournalScan {
+    teardowns: BTreeMap<String, TeardownRecord>,
     records: BTreeMap<String, FreezeRecord>,
     intents: BTreeSet<String>,
     incomplete: bool,
 }
 
 impl FreezeJournalScan {
+    fn has_pending_effects(&self, uuid: &str) -> bool {
+        self.incomplete
+            || self.records.contains_key(uuid)
+            || self.has_intent_for(uuid)
+            || self.teardowns.contains_key(uuid)
+    }
+
     fn has_intent_for(&self, uuid: &str) -> bool {
         self.intents.contains(uuid)
     }
@@ -3614,9 +3775,30 @@ fn scan_freeze_journal_unlocked(freeze_dir: &Path) -> DriverResult<FreezeJournal
         if s == ".freeze.lock" || s.starts_with(".tmp-") {
             continue;
         }
+        if let Some(stem) = s.strip_suffix(".stopping") {
+            let record = read_anchored_file(&dir, &name, MAX_FREEZE_RECORD_BYTES)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<TeardownRecord>(&bytes).ok());
+            if let Some(rec) = record
+                && rec.schema == 1
+                && rec.uuid == stem
+                && parse_canonical_uuid(stem).as_deref() == Some(stem)
+                && !rec.pids.is_empty()
+            {
+                scan.teardowns.insert(rec.uuid.clone(), rec);
+            } else {
+                scan.incomplete = true;
+            }
+            continue;
+        }
         if let Some(stem) = s.strip_suffix(".thawing") {
-            if let Some(u) = parse_canonical_uuid(stem) {
-                scan.intents.insert(u);
+            let intent = read_anchored_file(&dir, &name, MAX_FREEZE_RECORD_BYTES)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+            if parse_canonical_uuid(stem).as_deref() == Some(stem)
+                && intent == Some(serde_json::json!({"schema":1, "uuid":stem, "state":"thawing"}))
+            {
+                scan.intents.insert(stem.to_owned());
             } else {
                 scan.incomplete = true;
             }
@@ -3669,20 +3851,28 @@ fn atomic_write_private(dir: &File, filename: &str, data: &[u8]) -> DriverResult
 }
 
 fn write_freeze_record(freeze_dir: &Path, record: &FreezeRecord) -> DriverResult<()> {
+    write_journal_record(freeze_dir, &format!("{}.json", record.uuid), record)
+}
+
+fn write_journal_record(
+    freeze_dir: &Path,
+    filename: &str,
+    record: &impl Serialize,
+) -> DriverResult<()> {
     let dir = cow::directory(freeze_dir, true)?;
     let bytes = serde_json::to_vec(record).map_err(|_| {
         DriverError::new(
             DriverErrorCode::IoError,
-            "failed to serialize freeze record",
+            "failed to serialize x86sim journal record",
         )
     })?;
     if bytes.len() as u64 > MAX_FREEZE_RECORD_BYTES {
         return Err(DriverError::new(
             DriverErrorCode::QuiescenceFailed,
-            "freeze record exceeds the journal read limit",
+            "x86sim record exceeds the journal read limit",
         ));
     }
-    atomic_write_private(&dir, &format!("{}.json", record.uuid), &bytes)
+    atomic_write_private(&dir, filename, &bytes)
 }
 
 fn write_thaw_intent(freeze_dir: &Path, uuid: &str) -> DriverResult<()> {
@@ -3692,12 +3882,16 @@ fn write_thaw_intent(freeze_dir: &Path, uuid: &str) -> DriverResult<()> {
 }
 
 fn clear_freeze_and_intent(freeze_dir: &Path, uuid: &str) -> DriverResult<()> {
+    clear_journal_files(freeze_dir, uuid, &[".json", ".thawing"])
+}
+
+fn clear_journal_files(freeze_dir: &Path, uuid: &str, suffixes: &[&str]) -> DriverResult<()> {
     let dir = match cow::directory(freeze_dir, false) {
         Ok(d) => d,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e.into()),
     };
-    for suffix in [".json", ".thawing"] {
+    for suffix in suffixes {
         let fname = format!("{uuid}{suffix}");
         match rfs::unlinkat(&dir, fname.as_str(), AtFlags::empty()) {
             Ok(()) => {}
