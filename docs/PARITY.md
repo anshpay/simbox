@@ -145,7 +145,7 @@ do not qualify the Rust drivers for 0.3.0.
 | `mac-native` | macOS with Xcode, simctl and xcodebuild | Implemented and unit-tested with mocks, live Mac sign-off pending | `apple-hardware` |
 | `mac-tart-vm` | Tart on bare-metal Apple Silicon | Implemented and unit-tested with mocks, live Mac sign-off pending | `apple-hardware` |
 | `physical-ios` | Paired iOS device with Mac devicectl or the separate Linux USB controller | Implemented and unit-tested with mocks, live device sign-off pending | `physical-device` |
-| `android` | Android SDK, Emulator and ADB | Implemented and unit-tested with mocks, live emulator sign-off pending | `android-host` |
+| `android` | Android SDK, Emulator and ADB | The Python fabric adapter has mock unit tests and awaits live sign-off. The [Tier 1 Rust driver](#android-lifecycle-and-state) is live-verified on v0.3.0 for emulator lifecycle and state. | `android-host` |
 | `external-interop` | simlock, agent-device, Maestro and xtool | Adapter tests only. Check the installed peer tool separately. | `external-provider` |
 
 Live measurements cover the specific host and operation tested — they do not guarantee end-to-end mesh or warm-pool latency across every commit.
