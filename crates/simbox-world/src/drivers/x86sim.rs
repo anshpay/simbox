@@ -4,6 +4,10 @@
 //! freeze/thaw (with `(pid, starttime_ticks)` `SIGSTOP`/`SIGCONT` fallback),
 //! atomic `0o600` freeze/thaw intent journaling, canonical `WorldStore` container
 //! staging with Keychain exclusion, and fail-closed `linux-emulated` provenance.
+//!
+//! Restore requires a stopped device and leaves it stopped. A frozen app can
+//! retain open files in the old container, so stop the device before restore
+//! and explicitly boot it afterwards to reopen files in the restored tree.
 
 #![forbid(unsafe_code)]
 
@@ -179,19 +183,26 @@ impl X86SimConfig {
 /// Linux `x86_64` zero-VM Apple Simulator `WorldDriver`.
 pub struct X86SimDriver {
     cfg: X86SimConfig,
+    container_io: Arc<dyn ContainerIo>,
 }
 
 impl X86SimDriver {
     /// O(1) lazy default constructor used by `DriverRegistry::default_local()`.
     /// Performs zero subprocesses and zero filesystem mutations.
     pub fn new_default() -> Self {
-        Self {
-            cfg: X86SimConfig::default_host(),
-        }
+        Self::with_config(X86SimConfig::default_host())
     }
 
     pub fn with_config(cfg: X86SimConfig) -> Self {
-        Self { cfg }
+        Self {
+            cfg,
+            container_io: Arc::new(OsContainerIo),
+        }
+    }
+
+    pub fn with_container_io(mut self, container_io: Arc<dyn ContainerIo>) -> Self {
+        self.container_io = container_io;
+        self
     }
 
     /// Explicit provenance gate for callers inspecting step admission directly.
@@ -643,10 +654,7 @@ impl X86SimDriver {
         device: &ResolvedDevice,
         deleted: bool,
     ) -> bool {
-        let bound = DeviceSelector {
-            name: device.device_name.clone(),
-            expected_identity: Some(device.identity.clone()),
-        };
+        let bound = device.bound_selector();
         match self.resolve_target_device(rows, &bound, &FreezeJournalScan::default()) {
             Ok(found) => !deleted && found.state == "stopped",
             Err(err) => err.code == DriverErrorCode::DeviceNotFound,
@@ -717,18 +725,7 @@ impl X86SimDriver {
         quiesce_timeout: Duration,
     ) -> DriverResult<(FreezeRecord, Vec<String>)> {
         let mut warnings = Vec::new();
-        let mut record = FreezeRecord {
-            schema: 1,
-            device_name: device_name.as_str().to_owned(),
-            uuid: uuid.to_owned(),
-            device_dir: device_dir.to_path_buf(),
-            mode: FreezeBackend::PidSignal,
-            cgroup_rel: None,
-            cgroup_id: None,
-            pids: Vec::new(),
-            frozen: false,
-            ownership_unconfirmed: true,
-        };
+        let mut record = FreezeRecord::pending(device_name, uuid, device_dir);
         let deadline = Instant::now() + quiesce_timeout;
         if let Some(cg_root) = self.resolve_cgroup_user_root() {
             let cg_rel = format!("simbox-x86sim-{uuid}");
@@ -768,16 +765,25 @@ impl X86SimDriver {
             );
         }
 
-        let result = self.freeze_via_sigstop(&mut record, deadline);
-        if let Err(err) = result.and_then(|()| self.finalize_freeze(&mut record)) {
+        self.freeze_signals_locked(&mut record, deadline)?;
+        Ok((record, warnings))
+    }
+
+    fn freeze_signals_locked(
+        &self,
+        record: &mut FreezeRecord,
+        deadline: Instant,
+    ) -> DriverResult<()> {
+        let result = self.freeze_via_sigstop(record, deadline);
+        if let Err(err) = result.and_then(|()| self.finalize_freeze(record)) {
             if record.pids.is_empty() {
                 return Err(err);
             }
             let rollback =
-                self.thaw_record(&record, deadline.saturating_duration_since(Instant::now()));
-            return Err(self.after_rollback(&mut record, err, rollback));
+                self.thaw_record(record, deadline.saturating_duration_since(Instant::now()));
+            return Err(self.after_rollback(record, err, rollback));
         }
-        Ok((record, warnings))
+        Ok(())
     }
 
     fn finalize_freeze(&self, record: &mut FreezeRecord) -> DriverResult<()> {
@@ -950,12 +956,20 @@ impl X86SimDriver {
         Ok(verified)
     }
 
-    fn verify_recorded_group(&self, dir: &File, record: &FreezeRecord) -> DriverResult<()> {
+    fn verify_group_identity(dir: &File, record: &FreezeRecord) -> DriverResult<()> {
         let meta = dir.metadata()?;
-        if record.cgroup_id != Some((meta.dev(), meta.ino()))
-            || record.pids.is_empty()
-            || self.verify_cgroup_procs(dir, &record.uuid, &record.device_dir)? != record.pids
-        {
+        if record.cgroup_id != Some((meta.dev(), meta.ino())) || record.pids.is_empty() {
+            return Err(DriverError::new(
+                DriverErrorCode::QuiescenceFailed,
+                "device cgroup identity changed since freeze",
+            ));
+        }
+        Ok(())
+    }
+
+    fn verify_recorded_group(&self, dir: &File, record: &FreezeRecord) -> DriverResult<()> {
+        Self::verify_group_identity(dir, record)?;
+        if self.verify_cgroup_procs(dir, &record.uuid, &record.device_dir)? != record.pids {
             return Err(DriverError::new(
                 DriverErrorCode::QuiescenceFailed,
                 "device cgroup identity or membership changed since freeze",
@@ -987,7 +1001,7 @@ impl X86SimDriver {
                 )
             }
         })?;
-        self.verify_recorded_group(&dir, record)?;
+        Self::verify_group_identity(&dir, record)?;
         Ok(dir)
     }
 
@@ -1140,33 +1154,37 @@ impl X86SimDriver {
             FreezeBackend::CgroupV2 => {
                 let group = self.open_recorded_group(record);
                 // Never turn an unexplained thaw into a matching intent on retry.
-                // Pending freezes still need an explicit cancellation at frozen 0.
-                if record.frozen
-                    && let Ok(dir) = &group
+                if let Ok(dir) = &group
+                    && (record.frozen || prior_intent)
                 {
-                    match read_cgroup_frozen(dir)? {
-                        Some(true) => {}
-                        Some(false) if prior_intent => {
+                    let frozen = read_cgroup_frozen(dir)?;
+                    if frozen == Some(false) && prior_intent {
+                        // A pending freeze can still be taking effect at frozen 0.
+                        // Require evidence that its request was actually cancelled.
+                        if record.frozen
+                            || read_anchored_file(dir, OsStr::new("cgroup.freeze"), 16)?
+                                .trim_ascii()
+                                == b"0"
+                        {
+                            self.verify_cgroup_procs(dir, &record.uuid, &record.device_dir)?;
                             return Ok(LifecycleTransition::AlreadyRunning);
                         }
-                        _ => {
-                            return Err(DriverError::new(
-                                DriverErrorCode::QuiescenceFailed,
-                                "recorded cgroup is not frozen",
-                            ));
-                        }
+                    }
+                    if record.frozen && frozen != Some(true) {
+                        return Err(DriverError::new(
+                            DriverErrorCode::QuiescenceFailed,
+                            "recorded cgroup is not frozen",
+                        ));
                     }
                 }
                 // Retain the request on failed group verification, but never
                 // issue a control write until the group has been verified.
                 prepare()?;
                 let cg_dir = group?;
-                if needs_intent {
-                    self.verify_recorded_group(&cg_dir, record)?;
-                }
+                self.verify_recorded_group(&cg_dir, record)?;
                 write_cgroup_freeze(&cg_dir, false)?;
                 self.wait_for_cgroup(&cg_dir, false, deadline)?;
-                self.verify_recorded_group(&cg_dir, record)?;
+                self.verify_cgroup_procs(&cg_dir, &record.uuid, &record.device_dir)?;
                 Ok(LifecycleTransition::Thawed)
             }
             FreezeBackend::PidSignal => {
@@ -1204,6 +1222,52 @@ impl X86SimDriver {
                 }
             }
         }
+    }
+
+    // A cgroup can turn over its entire cohort after thaw. Reopen and
+    // authenticate the current tree after the inventory call. Only a surviving
+    // recorded generation provides affirmative ownership evidence.
+    fn confirm_running_after_thaw(
+        &self,
+        record: &FreezeRecord,
+        device: &ResolvedDevice,
+    ) -> DriverResult<bool> {
+        let live = match record.mode {
+            FreezeBackend::CgroupV2 => {
+                let dir = self.open_recorded_group(record)?;
+                if read_cgroup_frozen(&dir)? != Some(false) {
+                    return Err(DriverError::new(
+                        DriverErrorCode::QuiescenceFailed,
+                        "device cgroup did not remain thawed",
+                    ));
+                }
+                self.verify_cgroup_procs(&dir, &record.uuid, &record.device_dir)?
+            }
+            FreezeBackend::PidSignal => {
+                self.discover_bound_pids(&record.uuid, &record.device_dir)?
+            }
+        };
+        let mut running = false;
+        if device.state == "running" {
+            for task in live {
+                if self.read_proc_stat(task.pid)?.is_some_and(|stat| {
+                    stat.starttime_ticks == task.starttime_ticks
+                        && !matches!(stat.state, 'Z' | 'X' | 'T' | 't')
+                }) {
+                    if record.pids.binary_search(&task).is_ok() {
+                        return Ok(true);
+                    }
+                    running = true;
+                }
+            }
+        }
+        if running && record.mode == FreezeBackend::CgroupV2 {
+            return Ok(false);
+        }
+        Err(DriverError::new(
+            DriverErrorCode::UnconfirmedEffect,
+            "cannot confirm a running bound simulator after thaw",
+        ))
     }
 
     fn discover_bound_pids(&self, uuid: &str, device_dir: &Path) -> DriverResult<Vec<BoundPid>> {
@@ -1467,6 +1531,7 @@ impl X86SimDriver {
         match record.mode {
             FreezeBackend::CgroupV2 => {
                 let cg_dir = self.open_recorded_group(record)?;
+                self.verify_recorded_group(&cg_dir, record)?;
                 if read_cgroup_frozen(&cg_dir)? != Some(true) {
                     return Err(DriverError::new(
                         DriverErrorCode::QuiescenceFailed,
@@ -1534,35 +1599,60 @@ impl X86SimDriver {
         &self,
         device: &ResolvedDevice,
         scan: &FreezeJournalScan,
+        deadline: Instant,
     ) -> DriverResult<Vec<PinnedTask<'_>>> {
-        let pids = self.discover_bound_pids(&device.uuid, &device.device_dir)?;
-        let pinned = self.pin_bound_pids(&pids, &device.uuid, &device.device_dir)?;
-        if !self.reconcile_teardown(
-            scan,
-            &device.uuid,
-            &device.device_name,
-            &device.device_dir,
-            &pids,
-        )? {
-            return Err(unconfirmed(DriverError::new(
-                DriverErrorCode::UnconfirmedEffect,
-                "surviving simulator process could not be authenticated after interrupted teardown",
-            )));
+        if device.state == "stopped" {
+            // Only delete can reach here for a stopped device. Reconciliation
+            // already checked the journal, now rule out a stale inventory row.
+            self.acquire_quiescence(device, Self::remaining(deadline)?)?;
+            return Ok(Vec::new());
         }
-        if !pids.is_empty() {
+
+        // SIGSTOP survives cgroup removal by device delete. Stop to a fixed
+        // point before binding the final cohort, and never SIGCONT it between
+        // the durable handoff to .stopping and reaping the last generation.
+        let mut freeze =
+            FreezeRecord::pending(&device.device_name, &device.uuid, &device.device_dir);
+        self.freeze_signals_locked(&mut freeze, deadline)?;
+        let bind = || {
+            let pinned = self.pin_bound_pids(&freeze.pids, &device.uuid, &device.device_dir)?;
+            self.confirm_still_frozen(&freeze)?;
+            if !self.reconcile_teardown(
+                scan,
+                &device.uuid,
+                &device.device_name,
+                &device.device_dir,
+                &freeze.pids,
+            )? {
+                return Err(unconfirmed(DriverError::new(
+                    DriverErrorCode::UnconfirmedEffect,
+                    "surviving simulator process could not be authenticated after interrupted teardown",
+                )));
+            }
             let record = TeardownRecord {
                 schema: 1,
                 uuid: device.uuid.clone(),
                 device_name: device.device_name.as_str().to_owned(),
                 device_dir: device.device_dir.clone(),
-                pids,
+                pids: freeze.pids.clone(),
             };
+            Self::remaining(deadline)?;
             write_journal_record(
                 &self.freeze_dir(),
                 &format!("{}.stopping", device.uuid),
                 &record,
             )?;
-        }
+            Ok(pinned)
+        };
+        let pinned = match bind() {
+            Ok(pinned) => pinned,
+            Err(err) => {
+                let rollback =
+                    self.thaw_record(&freeze, deadline.saturating_duration_since(Instant::now()));
+                return Err(self.after_rollback(&mut freeze, err, rollback));
+            }
+        };
+        clear_freeze_and_intent(&self.freeze_dir(), &device.uuid).map_err(unconfirmed)?;
         Ok(pinned)
     }
 
@@ -1896,7 +1986,7 @@ impl WorldDriver for X86SimDriver {
         let rows = self.query_inventory(&binary, Self::remaining(deadline)?)?;
         let mut warnings = Vec::new();
 
-        match self.resolve_target_device(&rows, &req.selector, &freeze_scan) {
+        let bound = match self.resolve_target_device(&rows, &req.selector, &freeze_scan) {
             Ok(resolved) => {
                 if resolved.state == "frozen" {
                     let rec = resolved.require_freeze_record()?;
@@ -1906,40 +1996,17 @@ impl WorldDriver for X86SimDriver {
                     let post = self
                         .query_inventory(&binary, Self::remaining(deadline).map_err(unconfirmed)?)
                         .map_err(unconfirmed)?;
-                    let bound = DeviceSelector {
-                        name: resolved.device_name.clone(),
-                        expected_identity: Some(resolved.identity.clone()),
-                    };
+                    let bound = resolved.bound_selector();
                     let confirmed = self
                         .resolve_target_device(&post, &bound, &FreezeJournalScan::default())
                         .map_err(unconfirmed)?;
-                    let live = self
-                        .discover_bound_pids(&rec.uuid, &rec.device_dir)
+                    let original_running = self
+                        .confirm_running_after_thaw(rec, &confirmed)
                         .map_err(unconfirmed)?;
-                    let mut running = false;
-                    for task in &rec.pids {
-                        if live.binary_search(task).is_ok()
-                            && self
-                                .read_proc_stat(task.pid)
-                                .map_err(unconfirmed)?
-                                .is_some_and(|stat| {
-                                    stat.starttime_ticks == task.starttime_ticks
-                                        && !matches!(stat.state, 'Z' | 'X' | 'T' | 't')
-                                })
-                        {
-                            running = true;
-                            break;
-                        }
-                    }
-                    if confirmed.state != "running" || !running {
-                        return Err(unconfirmed(DriverError::new(
-                            DriverErrorCode::UnconfirmedEffect,
-                            "cannot confirm a running bound simulator after thaw",
-                        )));
-                    }
                     clear_freeze_and_intent(&freeze_dir, &rec.uuid).map_err(unconfirmed)?;
                     return Ok(BootOutcome {
                         ownership_confirmed: rec.frozen
+                            && original_running
                             && transition == LifecycleTransition::Thawed,
                         identity: resolved.identity,
                         transition,
@@ -1973,6 +2040,7 @@ impl WorldDriver for X86SimDriver {
                         ));
                     }
                 }
+                resolved.bound_selector()
             }
             Err(e) if e.code == DriverErrorCode::DeviceNotFound => {
                 if expected.is_some() {
@@ -2015,9 +2083,10 @@ impl WorldDriver for X86SimDriver {
                         ),
                     ));
                 }
+                req.selector.clone()
             }
             Err(e) => return Err(e),
-        }
+        };
 
         if let Some(gpu_mode) = &req.gpu_mode {
             let out = self.run_x86sim(
@@ -2045,10 +2114,7 @@ impl WorldDriver for X86SimDriver {
                 vec!["start".into(), req.selector.name.as_str().to_owned()],
                 Self::remaining(deadline)?,
             )
-            .map_err(|mut e| {
-                e.ownership_unconfirmed = true;
-                e
-            })?;
+            .map_err(unconfirmed)?;
         if start_out.status_code != Some(0) {
             return Err(DriverError {
                 code: DriverErrorCode::CommandFailed,
@@ -2064,18 +2130,12 @@ impl WorldDriver for X86SimDriver {
 
         // Affirmatively confirm canonical UUID, device_dir, and running state.
         let post_rows = self
-            .query_inventory(&binary, Self::remaining(deadline)?)
-            .map_err(|mut e| {
-                e.ownership_unconfirmed = true;
-                e
-            })?;
-        let post_scan = scan_freeze_journal_unlocked(&freeze_dir)?;
+            .query_inventory(&binary, Self::remaining(deadline).map_err(unconfirmed)?)
+            .map_err(unconfirmed)?;
+        let post_scan = scan_freeze_journal_unlocked(&freeze_dir).map_err(unconfirmed)?;
         let confirmed = self
-            .resolve_target_device(&post_rows, &req.selector, &post_scan)
-            .map_err(|mut e| {
-                e.ownership_unconfirmed = true;
-                e
-            })?;
+            .resolve_target_device(&post_rows, &bound, &post_scan)
+            .map_err(unconfirmed)?;
         if confirmed.state != "running" {
             return Err(DriverError {
                 code: DriverErrorCode::UnconfirmedEffect,
@@ -2367,18 +2427,57 @@ impl WorldDriver for X86SimDriver {
             defaults_written = true;
         }
 
-        // Quiesce simulator across the atomic container swap.
+        // x86sim has no standalone app termination command. Recheck the bound
+        // device after staging and refuse to resume stale file descriptors.
+        let rows = self.query_inventory(&binary, Self::remaining(deadline)?)?;
+        let current =
+            self.resolve_target_device(&rows, &resolved.bound_selector(), &freeze_scan)?;
+        if current.state != "stopped" {
+            return Err(DriverError::new(
+                DriverErrorCode::QuiescenceFailed,
+                "stop the x86sim device before restore so the app releases its open files",
+            ));
+        }
         let quiesce_budget = req.quiesce_timeout.min(Self::remaining(deadline)?);
-        let (quiesce_guard, q_warnings) = self.acquire_quiescence(&resolved, quiesce_budget)?;
+        let (quiesce_guard, q_warnings) = self.acquire_quiescence(&current, quiesce_budget)?;
         warnings.extend(q_warnings);
 
         quiesce_guard.run(|| {
             // Atomically swap staged sibling into `<device_dir>/app-state/<bundle_id>`.
-            let swap_warnings =
-                atomic_swap_container(&app_state_fd, &app_state_path, &stage_name, &req.bundle_id)?;
-            warnings.extend(swap_warnings);
-            // Swap committed and cleaned up (or reported warning); disarm temp cleanup.
+            let previous = atomic_swap_container(
+                self.container_io.as_ref(),
+                &app_state_fd,
+                &app_state_path,
+                &stage_name,
+                &req.bundle_id,
+            )?;
+            // After exchange the stage name holds the old tree. Keep it until
+            // the replacement is durable, just like a fallback backup.
             stage_cleanup.disarmed = true;
+            self.container_io
+                .sync_parent(&app_state_fd)
+                .map_err(|err| {
+                    let mut failure = unconfirmed(DriverError::from(err));
+                    failure.message = format!(
+                        "restored container published but directory sync failed: {}",
+                        failure.message
+                    );
+                    if let Some(name) = &previous {
+                        failure.hint = Some(format!(
+                            "Previous container preserved at '{}'.",
+                            app_state_path.join(name).display()
+                        ));
+                    }
+                    failure
+                })?;
+            if let Some(name) = previous
+                && let Err(err) = remove_dir_tree_anchored(&app_state_fd, name.as_ref())
+            {
+                warnings.push(format!(
+                    "restored container committed, but cleanup of previous tree '{}' failed: {err}",
+                    app_state_path.join(name).display()
+                ));
+            }
 
             Ok(RestoreOutcome {
                 identity: resolved.identity,
@@ -2487,8 +2586,7 @@ impl WorldDriver for X86SimDriver {
             Err(e) => return Err(e),
         };
 
-        if (req.mode == TeardownMode::Freeze
-            || (req.mode == TeardownMode::Stop && resolved.state == "stopped"))
+        if (req.mode == TeardownMode::Freeze || resolved.state == "stopped")
             && !self.reconcile_teardown(
                 &freeze_scan,
                 &resolved.uuid,
@@ -2558,7 +2656,7 @@ impl WorldDriver for X86SimDriver {
                     clear_freeze_and_intent(&freeze_dir, &rec.uuid).map_err(unconfirmed)?;
                 }
                 if delete || !was_stopped {
-                    let pinned = self.pin_for_teardown(&resolved, &freeze_scan)?;
+                    let pinned = self.pin_for_teardown(&resolved, &freeze_scan, deadline)?;
                     let name = resolved.device_name.as_str().to_owned();
                     let (command, args) = if delete {
                         (
@@ -2803,6 +2901,13 @@ struct ResolvedDevice {
 }
 
 impl ResolvedDevice {
+    fn bound_selector(&self) -> DeviceSelector {
+        DeviceSelector {
+            name: self.device_name.clone(),
+            expected_identity: Some(self.identity.clone()),
+        }
+    }
+
     fn require_freeze_record(&self) -> DriverResult<&FreezeRecord> {
         self.frozen_record
             .as_ref()
@@ -2862,6 +2967,23 @@ struct FreezeRecord {
     // recovery evidence only, even if all recorded tasks appear stopped.
     frozen: bool,
     ownership_unconfirmed: bool,
+}
+
+impl FreezeRecord {
+    fn pending(device_name: &SafeSegment, uuid: &str, device_dir: &Path) -> Self {
+        Self {
+            schema: 1,
+            device_name: device_name.as_str().to_owned(),
+            uuid: uuid.to_owned(),
+            device_dir: device_dir.to_path_buf(),
+            mode: FreezeBackend::PidSignal,
+            cgroup_rel: None,
+            cgroup_id: None,
+            pids: Vec::new(),
+            frozen: false,
+            ownership_unconfirmed: true,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -3963,13 +4085,23 @@ fn validate_app_bundle_tree(app_dir: &File, expected_bundle_id: Option<&str>) ->
         }
     }
 
-    if let (Some(expected_bid), Some(bytes)) = (expected_bundle_id, info_plist_bytes)
-        && !bytes.starts_with(b"bplist00")
-    {
+    if let Some(expected_bid) = expected_bundle_id {
+        let bytes = info_plist_bytes.ok_or_else(|| {
+            DriverError::new(
+                DriverErrorCode::InvalidArtifact,
+                "expected_bundle_id requires a readable Info.plist",
+            )
+        })?;
+        if bytes.starts_with(b"bplist") {
+            return Err(DriverError::new(
+                DriverErrorCode::InvalidArtifact,
+                "cannot verify expected_bundle_id in a binary Info.plist",
+            ));
+        }
         let text = std::str::from_utf8(&bytes).map_err(|_| {
             DriverError::new(
                 DriverErrorCode::InvalidArtifact,
-                "Info.plist is neither binary plist nor valid UTF-8 XML",
+                "Info.plist is not valid UTF-8 XML",
             )
         })?;
         let (map, _) = parse_xml_plist(text).map_err(|_| {
@@ -3978,11 +4110,16 @@ fn validate_app_bundle_tree(app_dir: &File, expected_bundle_id: Option<&str>) ->
                 "malformed XML Info.plist in .app bundle",
             )
         })?;
-        if let Some(actual_bid) = map
+        let actual_bid = map
             .get("CFBundleIdentifier")
             .and_then(serde_json::Value::as_str)
-            && actual_bid != expected_bid
-        {
+            .ok_or_else(|| {
+                DriverError::new(
+                    DriverErrorCode::InvalidArtifact,
+                    "Info.plist requires a string CFBundleIdentifier",
+                )
+            })?;
+        if actual_bid != expected_bid {
             return Err(DriverError {
                 code: DriverErrorCode::InvalidArtifact,
                 message: format!(
@@ -4069,13 +4206,45 @@ fn bounded_sibling_name(bundle_id: &str, kind: &str) -> String {
     }
 }
 
+/// Host operations whose availability and durability depend on the restore filesystem.
+pub trait ContainerIo: Send + Sync {
+    /// Return false only if exchange is unsupported and neither name changed.
+    fn try_exchange(&self, parent: &File, staged: &str, live: &str) -> io::Result<bool>;
+    fn sync_parent(&self, parent: &File) -> io::Result<()>;
+}
+
+struct OsContainerIo;
+
+impl ContainerIo for OsContainerIo {
+    #[cfg(target_os = "linux")]
+    fn try_exchange(&self, parent: &File, staged: &str, live: &str) -> io::Result<bool> {
+        match rfs::renameat_with(parent, staged, parent, live, rfs::RenameFlags::EXCHANGE) {
+            Ok(()) => Ok(true),
+            Err(
+                rustix::io::Errno::NOSYS | rustix::io::Errno::INVAL | rustix::io::Errno::OPNOTSUPP,
+            ) => Ok(false),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn try_exchange(&self, _: &File, _: &str, _: &str) -> io::Result<bool> {
+        Ok(false)
+    }
+
+    fn sync_parent(&self, parent: &File) -> io::Result<()> {
+        parent.sync_all()
+    }
+}
+
+// Returns the previous tree to remove only after syncing the parent directory.
 fn atomic_swap_container(
+    container_io: &dyn ContainerIo,
     app_state_fd: &File,
     app_state_path: &Path,
     staged_name: &str,
     bundle_id: &str,
-) -> DriverResult<Vec<String>> {
-    let mut warnings = Vec::new();
+) -> DriverResult<Option<String>> {
     match cow::kind(app_state_fd, bundle_id.as_ref()) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -4100,8 +4269,7 @@ fn atomic_swap_container(
             #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             rfs::renameat(app_state_fd, staged_name, app_state_fd, bundle_id)
                 .map_err(io::Error::from)?;
-            app_state_fd.sync_all()?;
-            return Ok(warnings);
+            return Ok(None);
         }
         Ok(FileType::Directory) => {}
         Ok(_) => {
@@ -4113,31 +4281,8 @@ fn atomic_swap_container(
         Err(e) => return Err(e.into()),
     }
 
-    // Prefer Linux `renameat2(RENAME_EXCHANGE)` for a zero-downtime atomic swap.
-    #[cfg(target_os = "linux")]
-    match rfs::renameat_with(
-        app_state_fd,
-        staged_name,
-        app_state_fd,
-        bundle_id,
-        rfs::RenameFlags::EXCHANGE,
-    ) {
-        Ok(()) => {
-            app_state_fd.sync_all().map_err(|e| DriverError {
-                ownership_unconfirmed: true,
-                ..e.into()
-            })?;
-            if let Err(err) = remove_dir_tree_anchored(app_state_fd, staged_name.as_ref()) {
-                warnings.push(format!(
-                    "restored container committed, but cleanup of previous tree '{}' failed: {err}",
-                    app_state_path.join(staged_name).display()
-                ));
-            }
-            return Ok(warnings);
-        }
-        Err(rustix::io::Errno::NOSYS | rustix::io::Errno::INVAL | rustix::io::Errno::OPNOTSUPP) => {
-        }
-        Err(e) => return Err(io::Error::from(e).into()),
+    if container_io.try_exchange(app_state_fd, staged_name, bundle_id)? {
+        return Ok(Some(staged_name.to_owned()));
     }
 
     // Fallback: backup-rename + replacement + rollback (preserving backup on rollback failure).
@@ -4170,14 +4315,7 @@ fn atomic_swap_container(
             source: Some(Box::new(install_io)),
         });
     }
-    app_state_fd.sync_all()?;
-    if let Err(err) = remove_dir_tree_anchored(app_state_fd, backup_name.as_ref()) {
-        warnings.push(format!(
-            "restored container committed, but backup cleanup '{}' failed: {err}",
-            app_state_path.join(&backup_name).display()
-        ));
-    }
-    Ok(warnings)
+    Ok(Some(backup_name))
 }
 
 // ---------------------------------------------------------------------------
@@ -4571,8 +4709,16 @@ impl<'a> XmlCursor<'a> {
                 }
                 Ok(serde_json::Value::Bool(false))
             }
-            "string" | "date" | "data" => {
-                self.requires_raw |= tag != "string";
+            "date" | "data" => {
+                // These types require raw preservation for preferences and
+                // must never authenticate as strings in an Info.plist.
+                self.requires_raw = true;
+                if !is_self_closing {
+                    self.read_text_until_close(tag)?;
+                }
+                Ok(serde_json::Value::Null)
+            }
+            "string" => {
                 if is_self_closing {
                     Ok(serde_json::Value::String(String::new()))
                 } else {
@@ -4693,7 +4839,12 @@ impl<'a> XmlCursor<'a> {
                 self.read_text_until_close("key")?
             };
             let value = self.parse_value(depth + 1)?;
-            map.insert(key, value);
+            if map.insert(key, value).is_some() {
+                return Err(DriverError::new(
+                    DriverErrorCode::ContainerViolation,
+                    "duplicate dictionary key in XML plist",
+                ));
+            }
         }
     }
 }

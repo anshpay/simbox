@@ -28,7 +28,9 @@ use simbox_world::{
         DeviceIdentity, DeviceSelector, DriverCaptureManifest, DriverErrorCode, DriverReadiness,
         DriverRegistry, LeaseCoordinator, LifecycleTransition, RestoreRequest, SlotBinding,
         TeardownMode, TeardownRequest, ToolRunner, WorldDriver,
-        x86sim::{PinnedProcess, ProcessSignal, ProcessSignaler, X86SimConfig, X86SimDriver},
+        x86sim::{
+            ContainerIo, PinnedProcess, ProcessSignal, ProcessSignaler, X86SimConfig, X86SimDriver,
+        },
     },
 };
 
@@ -130,6 +132,7 @@ struct MockSignaler {
     honor_stop: AtomicBool,
     fail_resume: AtomicBool,
     reuse_on_pin: AtomicBool,
+    fork_before_stop: AtomicBool,
     exit_before_stop: AtomicU32,
     interrupt_before_stop: AtomicU32,
 }
@@ -142,6 +145,7 @@ impl MockSignaler {
             honor_stop: AtomicBool::new(honor_stop),
             fail_resume: AtomicBool::new(false),
             reuse_on_pin: AtomicBool::new(false),
+            fork_before_stop: AtomicBool::new(false),
             exit_before_stop: AtomicU32::new(0),
             interrupt_before_stop: AtomicU32::new(0),
         })
@@ -189,6 +193,9 @@ impl PinnedProcess for MockPin<'_> {
         match sig {
             ProcessSignal::Stop if signaler.honor_stop.load(Ordering::SeqCst) => {
                 let raw = fs::read_to_string(&stat_path)?;
+                if signaler.fork_before_stop.swap(false, Ordering::SeqCst) {
+                    add_worker(&signaler.proc_root, pid, 46002);
+                }
                 let updated = replace_proc_stat_state(&raw, 'T');
                 fs::write(&stat_path, updated)?;
             }
@@ -237,6 +244,13 @@ fn write_fake_proc(
     fs::write(dir.join("stat"), stat_line).unwrap();
     fs::write(dir.join("cmdline"), cmdline.as_bytes()).unwrap();
     fs::write(dir.join("environ"), environ.as_bytes()).unwrap();
+}
+
+fn add_worker(root: &Path, parent: u32, pid: u32) {
+    write_fake_proc(root, pid, 'R', 456, "worker", "");
+    let path = root.join(pid.to_string()).join("stat");
+    let stat = fs::read_to_string(&path).unwrap();
+    fs::write(path, stat.replace(") R 1 ", &format!(") R {parent} "))).unwrap();
 }
 
 fn setup_fake_cgroup(cg_root: &Path, uuid: &str, pids: &[u32], frozen: bool) -> PathBuf {
@@ -746,6 +760,10 @@ fn boot_install_freeze_capture_thaw_restore_roundtrip_and_keychain_exclusion() {
                 }]
             }))
         }
+        Some("stop") => {
+            *state_clone.lock().unwrap() = "stopped".into();
+            ok_text("stopped")
+        }
         Some("start") => {
             *state_clone.lock().unwrap() = "running".into();
             ok_text("started iphone18\n")
@@ -968,7 +986,16 @@ fn boot_install_freeze_capture_thaw_restore_roundtrip_and_keychain_exclusion() {
     )
     .unwrap();
 
-    // 6. Restore snapshot -> verify byte-exact restoration, stale WAL gone, Keychain absent.
+    // 6. Stop to release app handles, then restore the snapshot.
+    let stopped = driver
+        .teardown(&TeardownRequest {
+            selector: sel.clone(),
+            mode: TeardownMode::Stop,
+            require_confirmed_identity: true,
+            timeout: TIMEOUT,
+        })
+        .unwrap();
+    assert_eq!(stopped.observation, Observation::AllEffectsCleared);
     let restore = driver
         .restore(
             &store,
@@ -2216,6 +2243,18 @@ impl Fixture {
         }
     }
 
+    fn restore_request(&self) -> RestoreRequest {
+        let snap = self.driver.capture(&self.store, &self.request).unwrap();
+        RestoreRequest {
+            selector: self.request.selector.clone(),
+            bundle_id: BUNDLE_ID.into(),
+            snapshot_digest: snap.snapshot_digest,
+            strict_permissions: false,
+            quiesce_timeout: self.request.quiesce_timeout,
+            timeout: TIMEOUT,
+        }
+    }
+
     fn record_path(&self) -> PathBuf {
         self.env
             .simbox_home
@@ -2385,51 +2424,18 @@ fn failed_resume_after_stop_timeout_keeps_recovery_record() {
 }
 
 #[test]
-fn capture_and_restore_surface_failed_temporary_thaw() {
-    for restore in [false, true] {
-        let f = Fixture::new("running");
-        f.add_process();
-        let snap = f.driver.capture(&f.store, &f.request).unwrap();
-        f.signaler.fail_resume.store(true, Ordering::SeqCst);
-        let err = if restore {
-            f.driver
-                .restore(
-                    &f.store,
-                    &RestoreRequest {
-                        selector: f.request.selector.clone(),
-                        bundle_id: BUNDLE_ID.into(),
-                        snapshot_digest: snap.snapshot_digest,
-                        strict_permissions: false,
-                        quiesce_timeout: f.request.quiesce_timeout,
-                        timeout: TIMEOUT,
-                    },
-                )
-                .unwrap_err()
-        } else {
-            f.driver.capture(&f.store, &f.request).unwrap_err()
-        };
-        assert_eq!(err.code, DriverErrorCode::QuiescenceFailed);
-        assert!(err.ownership_unconfirmed);
-        f.check_recovery();
-        f.signaler.fail_resume.store(false, Ordering::SeqCst);
-        let boot = f
-            .driver
-            .boot(&BootRequest {
-                selector: f.request.selector.clone(),
-                preset: None,
-                quick_boot: false,
-                gpu_mode: None,
-                timeout: TIMEOUT,
-            })
-            .unwrap();
-        assert_eq!(boot.transition, LifecycleTransition::Thawed);
-        assert!(
-            !f.env
-                .simbox_home
-                .join(format!("x86sim/freeze/{UUID_A}.json"))
-                .exists()
-        );
-    }
+fn capture_surfaces_failed_temporary_thaw() {
+    let f = Fixture::new("running");
+    f.add_process();
+    f.signaler.fail_resume.store(true, Ordering::SeqCst);
+    let err = f.driver.capture(&f.store, &f.request).unwrap_err();
+    assert_eq!(err.code, DriverErrorCode::QuiescenceFailed);
+    assert!(err.ownership_unconfirmed);
+    f.check_recovery();
+    f.signaler.fail_resume.store(false, Ordering::SeqCst);
+    let boot = f.driver.boot(&f.boot()).unwrap();
+    assert_eq!(boot.transition, LifecycleTransition::Thawed);
+    assert!(!f.record_path().exists());
 }
 
 #[test]
@@ -2645,6 +2651,7 @@ fn only_verified_roots_and_unmarked_descendants_receive_signals() {
     let expected: Vec<_> = [
         ProcessSignal::Stop,
         ProcessSignal::Cont,
+        ProcessSignal::Stop,
         ProcessSignal::Term,
     ]
     .into_iter()
@@ -2808,6 +2815,7 @@ fn conflicting_sibling_claims_block_selection_and_teardown_confirmation() {
             };
             ok_json(json!({"schema":1,"phones":[row]}))
         });
+        f.add_process();
         let post_driver =
             X86SimDriver::with_config(f.env.base_config(runner, f.signaler.clone(), true));
         let outcome = post_driver.teardown(&f.teardown(mode)).unwrap();
@@ -2818,46 +2826,32 @@ fn conflicting_sibling_claims_block_selection_and_teardown_confirmation() {
 }
 
 #[test]
-fn capture_staging_and_restore_swap_errors_preserve_failed_thaw() {
-    for restore in [false, true] {
-        let f = Fixture::new("running");
-        f.add_process();
-        let snap = f.driver.capture(&f.store, &f.request).unwrap();
-        let container = f.env.device_dir("phone").join("app-state").join(BUNDLE_ID);
-        f.signaler.fail_resume.store(true, Ordering::SeqCst);
-        let err = if restore {
-            fs::remove_dir_all(&container).unwrap();
-            fs::write(&container, "not a directory").unwrap();
-            f.driver
-                .restore(
-                    &f.store,
-                    &RestoreRequest {
-                        selector: f.request.selector.clone(),
-                        bundle_id: BUNDLE_ID.into(),
-                        snapshot_digest: snap.snapshot_digest,
-                        strict_permissions: false,
-                        quiesce_timeout: f.request.quiesce_timeout,
-                        timeout: TIMEOUT,
-                    },
-                )
-                .unwrap_err()
-        } else {
-            symlink("test", container.join("Documents/link")).unwrap();
-            f.driver.capture(&f.store, &f.request).unwrap_err()
-        };
-        assert_eq!(err.code, DriverErrorCode::ContainerViolation);
-        assert!(
-            err.message.contains(if restore {
-                "live app container"
-            } else {
-                "symlink or special file"
-            }),
-            "{err}"
-        );
-        assert!(err.message.contains("temporary thaw failed"), "{err}");
-        assert!(err.ownership_unconfirmed);
-        f.check_recovery();
-    }
+fn capture_staging_error_preserves_failed_thaw() {
+    let f = Fixture::new("running");
+    f.add_process();
+    let container = f.env.device_dir("phone").join("app-state").join(BUNDLE_ID);
+    f.signaler.fail_resume.store(true, Ordering::SeqCst);
+    symlink("test", container.join("Documents/link")).unwrap();
+    let err = f.driver.capture(&f.store, &f.request).unwrap_err();
+    assert_eq!(err.code, DriverErrorCode::ContainerViolation);
+    assert!(err.message.contains("symlink or special file"), "{err}");
+    assert!(err.message.contains("temporary thaw failed"), "{err}");
+    assert!(err.ownership_unconfirmed);
+    f.check_recovery();
+}
+
+#[test]
+fn restore_refuses_non_directory_before_publication() {
+    let f = Fixture::new("stopped");
+    let req = f.restore_request();
+    let container = f.env.device_dir("phone").join("app-state").join(BUNDLE_ID);
+    fs::remove_dir_all(&container).unwrap();
+    fs::write(&container, "not a directory").unwrap();
+    let err = f.driver.restore(&f.store, &req).unwrap_err();
+    assert_eq!(err.code, DriverErrorCode::ContainerViolation);
+    assert!(err.message.contains("live app container"));
+    assert!(!err.ownership_unconfirmed);
+    assert_eq!(fs::read_to_string(container).unwrap(), "not a directory");
 }
 
 #[test]
@@ -2884,7 +2878,14 @@ fn stop_tracks_a_worker_after_the_simulator_root_exits() {
     });
     let driver = X86SimDriver::with_config(f.env.base_config(runner, f.signaler.clone(), false));
     let outcome = driver.teardown(&f.teardown(TeardownMode::Stop)).unwrap();
-    assert_eq!(f.signaler.recorded(), vec![(46002, ProcessSignal::Term)]);
+    assert_eq!(
+        f.signaler.recorded(),
+        [
+            (46001, ProcessSignal::Stop),
+            (46002, ProcessSignal::Stop),
+            (46002, ProcessSignal::Term),
+        ]
+    );
     assert_eq!(outcome.observation, Observation::AllEffectsCleared);
 }
 
@@ -2939,7 +2940,10 @@ fn teardown_recovers_only_a_matching_completed_cgroup_thaw() {
         assert!(f.signaler.recorded().is_empty());
         fs::write(group.join("cgroup.procs"), "46001\n").unwrap();
         f.driver.teardown(&request).unwrap();
-        assert_eq!(f.signaler.recorded(), [(46001, ProcessSignal::Term)]);
+        assert_eq!(
+            f.signaler.recorded(),
+            [(46001, ProcessSignal::Stop), (46001, ProcessSignal::Term)]
+        );
         assert!(!f.record_path().exists() && !intent.exists());
     }
 }
@@ -3086,7 +3090,10 @@ fn interrupted_teardown_blocks_clearance_until_reparented_worker_exits() {
         );
         assert_eq!(observe(), Observation::AllEffectsCleared);
         assert!(!journal.exists());
-        assert!(f.signaler.recorded().is_empty());
+        assert_eq!(
+            f.signaler.recorded(),
+            [(46001, ProcessSignal::Stop), (46002, ProcessSignal::Stop)]
+        );
     }
 }
 
@@ -3112,4 +3119,356 @@ fn damaged_or_misbound_teardown_record_cannot_authorize_clearance() {
         f.driver.teardown(&request).unwrap().observation,
         Observation::AllEffectsCleared
     );
+}
+
+#[test]
+fn thaw_accepts_a_worker_fork_and_matching_retry_after_exit() {
+    let f = Fixture::new("running");
+    f.add_process();
+    let group = setup_fake_cgroup(&f.env.cg_root, UUID_A, &[46001], true);
+    f.driver
+        .teardown(&f.teardown(TeardownMode::Freeze))
+        .unwrap();
+
+    // Acknowledge the thaw only after the new worker is visible to both
+    // procfs and cgroup.procs. Keep the acknowledgement on disk for retry.
+    let proc = f.env.proc_root.clone();
+    let cg = group.clone();
+    let controller = thread::spawn(move || {
+        let until = deadline();
+        while fs::read_to_string(cg.join("cgroup.freeze")).unwrap().trim() != "0" {
+            assert!(Instant::now() < until);
+            thread::sleep(Duration::from_millis(1));
+        }
+        add_worker(&proc, 46001, 46002);
+        fs::write(cg.join("cgroup.procs"), "46001\n46002\n").unwrap();
+        fs::write(cg.join("cgroup.events"), "frozen 0\n").unwrap();
+    });
+    let boot = f.driver.boot(&f.boot()).unwrap();
+    controller.join().unwrap();
+    assert_eq!(boot.transition, LifecycleTransition::Thawed);
+    assert!(boot.ownership_confirmed);
+    assert!(!f.record_path().exists());
+
+    // Simulate a crash after the kernel completed a second thaw. The worker
+    // has since exited and replaying the control write is impossible.
+    setup_fake_cgroup(&f.env.cg_root, UUID_A, &[46001, 46002], true);
+    f.driver
+        .teardown(&f.teardown(TeardownMode::Freeze))
+        .unwrap();
+    fs::remove_dir_all(f.env.proc_root.join("46002")).unwrap();
+    fs::write(group.join("cgroup.procs"), "46001\n").unwrap();
+    fs::write(group.join("cgroup.events"), "frozen 0\n").unwrap();
+    fs::remove_file(group.join("cgroup.freeze")).unwrap();
+    let intent = f.record_path().with_extension("thawing");
+    fs::write(
+        &intent,
+        json!({"schema":1,"uuid":UUID_A,"state":"thawing"}).to_string(),
+    )
+    .unwrap();
+    let retry = f.driver.boot(&f.boot()).unwrap();
+    assert_eq!(retry.transition, LifecycleTransition::AlreadyRunning);
+    assert!(!retry.ownership_confirmed);
+    assert!(!f.record_path().exists() && !intent.exists());
+}
+
+#[test]
+fn teardown_stops_a_late_fork_before_journaling_and_dispatch() {
+    for mode in [TeardownMode::Stop, TeardownMode::DestroyDisposable] {
+        let f = Fixture::new("running");
+        f.add_process();
+        f.signaler.fork_before_stop.store(true, Ordering::SeqCst);
+        let proc = f.env.proc_root.clone();
+        let journal = f.record_path().with_extension("stopping");
+        let runner = MockRunner::new(Some("/mock/x86sim".into()), move |spec| {
+            if spec.args[1] != "list" {
+                for pid in [46001, 46002] {
+                    assert!(
+                        fs::read_to_string(proc.join(format!("{pid}/stat")))
+                            .unwrap()
+                            .contains(") T ")
+                    );
+                }
+                let record: serde_json::Value =
+                    serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+                assert_eq!(record["pids"][1]["pid"], 46002);
+                fs::remove_dir_all(proc.join("46001")).unwrap();
+                let child = proc.join("46002/stat");
+                let stat = fs::read_to_string(&child).unwrap();
+                fs::write(child, stat.replace(") T 46001 ", ") T 1 ")).unwrap();
+                return ok_text("stopped");
+            }
+            if !proc.join("46001").exists() {
+                return ok_json(json!({"schema":1, "phones":[]}));
+            }
+            ok_json(json!({"schema":1,"phones":[{"name":"phone","uuid":UUID_A,"state":"running"}]}))
+        });
+        let driver =
+            X86SimDriver::with_config(f.env.base_config(runner, f.signaler.clone(), false));
+        let outcome = driver.teardown(&f.teardown(mode)).unwrap();
+        assert_eq!(outcome.observation, Observation::AllEffectsCleared);
+        assert!(!f.env.proc_root.join("46002").exists());
+        assert!(!f.record_path().exists() && !f.record_path().with_extension("stopping").exists());
+        assert!(
+            !f.signaler
+                .recorded()
+                .iter()
+                .any(|(_, sig)| *sig == ProcessSignal::Cont)
+        );
+    }
+}
+
+#[test]
+fn boot_without_expected_identity_rejects_replacement_after_start() {
+    let f = Fixture::new("stopped");
+    let started = AtomicBool::new(false);
+    let runner = MockRunner::new(Some("/mock/x86sim".into()), move |spec| {
+        if spec.args[0] == "start" {
+            started.store(true, Ordering::SeqCst);
+            return ok_text("started");
+        }
+        let (uuid, state) = if started.load(Ordering::SeqCst) {
+            (UUID_B, "running")
+        } else {
+            (UUID_A, "stopped")
+        };
+        ok_json(json!({"schema":1,"phones":[{"name":"phone","uuid":uuid,"state":state}]}))
+    });
+    let driver = X86SimDriver::with_config(f.env.base_config(runner, f.signaler.clone(), false));
+    let mut req = f.boot();
+    req.selector.expected_identity = None;
+    let err = driver.boot(&req).unwrap_err();
+    assert_eq!(err.code, DriverErrorCode::IdentityMismatch);
+    assert!(err.ownership_unconfirmed);
+}
+
+#[test]
+fn boot_marks_expired_deadline_and_failed_journal_scan_after_start_unconfirmed() {
+    for expire in [true, false] {
+        let f = Fixture::new("stopped");
+        let dir = f.env.simbox_home.join("x86sim/freeze");
+        let runner = MockRunner::new(Some("/mock/x86sim".into()), move |spec| {
+            if spec.args[0] == "start" {
+                if expire {
+                    thread::sleep(spec.timeout);
+                } else {
+                    fs::rename(&dir, dir.with_extension("old")).unwrap();
+                    fs::write(&dir, "unreadable as a directory").unwrap();
+                }
+                return ok_text("started");
+            }
+            let state = if dir.is_dir() { "stopped" } else { "running" };
+            ok_json(json!({"schema":1,"phones":[{"name":"phone","uuid":UUID_A,"state":state}]}))
+        });
+        let driver =
+            X86SimDriver::with_config(f.env.base_config(runner.clone(), f.signaler.clone(), false));
+        let mut req = f.boot();
+        if expire {
+            req.timeout = Duration::from_millis(200);
+        }
+        let err = driver.boot(&req).unwrap_err();
+        assert_eq!(runner.calls()[1][0], "start");
+        assert_eq!(
+            err.code,
+            if expire {
+                DriverErrorCode::Timeout
+            } else {
+                DriverErrorCode::IoError
+            }
+        );
+        assert!(err.ownership_unconfirmed);
+    }
+}
+
+#[test]
+fn restore_sync_failure_after_first_or_fallback_publication_is_unconfirmed() {
+    struct FailedSync;
+    impl ContainerIo for FailedSync {
+        fn try_exchange(&self, _: &fs::File, _: &str, _: &str) -> io::Result<bool> {
+            Ok(false)
+        }
+
+        fn sync_parent(&self, _: &fs::File) -> io::Result<()> {
+            Err(io::Error::other("injected directory sync failure"))
+        }
+    }
+    for first in [true, false] {
+        let f = Fixture::new("stopped");
+        let req = f.restore_request();
+        let parent = f.env.device_dir("phone").join("app-state");
+        let container = parent.join(BUNDLE_ID);
+        if first {
+            fs::remove_dir_all(&container).unwrap();
+        } else {
+            fs::write(container.join("Documents/test"), "old").unwrap();
+        }
+        let driver = f.driver.with_container_io(Arc::new(FailedSync));
+        let err = driver.restore(&f.store, &req).unwrap_err();
+        assert_eq!(err.code, DriverErrorCode::IoError);
+        assert!(err.ownership_unconfirmed);
+        assert_eq!(
+            fs::read_to_string(container.join("Documents/test")).unwrap(),
+            "fixture"
+        );
+        if !first {
+            let backup = fs::read_dir(&parent)
+                .unwrap()
+                .flatten()
+                .find(|entry| entry.file_name().to_string_lossy().contains(".simbox-bak-"))
+                .unwrap();
+            assert_eq!(
+                fs::read_to_string(backup.path().join("Documents/test")).unwrap(),
+                "old"
+            );
+        }
+    }
+}
+
+#[test]
+fn expected_bundle_id_requires_a_verifiable_string_before_install() {
+    let f = Fixture::new("stopped");
+    let app = f.env.simbox_home.join("Demo.app");
+    fs::create_dir(&app).unwrap();
+    let runner = MockRunner::new(Some("/mock/x86sim".into()), |spec| {
+        if spec.args[0] == "--phone" {
+            return ok_text("installed");
+        }
+        ok_json(json!({"schema":1,"phones":[{"name":"phone","uuid":UUID_A,"state":"stopped"}]}))
+    });
+    let driver =
+        X86SimDriver::with_config(f.env.base_config(runner.clone(), f.signaler.clone(), false));
+    for plist in [
+        None,
+        Some("bplist00\0binary"),
+        Some("<plist><dict/></plist>"),
+        Some("<plist><dict><key>CFBundleIdentifier</key><integer>7</integer></dict></plist>"),
+        Some(
+            "<plist><dict><key>CFBundleIdentifier</key><data>com.example.demo</data></dict></plist>",
+        ),
+        Some(
+            "<plist><dict><key>CFBundleIdentifier</key><date>com.example.demo</date></dict></plist>",
+        ),
+        Some(
+            "<plist><dict><key>CFBundleIdentifier</key><string>other</string><key>CFBundleIdentifier</key><string>com.example.demo</string></dict></plist>",
+        ),
+    ] {
+        if let Some(bytes) = plist {
+            fs::write(app.join("Info.plist"), bytes).unwrap();
+        }
+        let err = driver
+            .install_app(&f.request.selector, &app, Some(BUNDLE_ID), TIMEOUT)
+            .unwrap_err();
+        assert_eq!(err.code, DriverErrorCode::InvalidArtifact);
+        assert!(runner.calls().is_empty());
+    }
+    fs::write(app.join("Info.plist"), "bplist00\0binary").unwrap();
+    driver
+        .install_app(&f.request.selector, &app, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(runner.calls()[1][2], "install");
+}
+
+#[test]
+fn restore_requires_a_stopped_device_with_no_live_handles() {
+    for state in ["running", "frozen", "stopped"] {
+        let f = Fixture::new(if state == "frozen" { "running" } else { state });
+        if state != "stopped" {
+            f.add_process();
+        }
+        let req = f.restore_request();
+        if state == "frozen" {
+            f.driver
+                .teardown(&f.teardown(TeardownMode::Freeze))
+                .unwrap();
+        } else if state == "stopped" {
+            f.add_process();
+        }
+        let path = f
+            .env
+            .device_dir("phone")
+            .join("app-state")
+            .join(BUNDLE_ID)
+            .join("Documents/test");
+        fs::write(&path, "still live").unwrap();
+        let original = fs::File::open(&path).unwrap();
+        let before = f.signaler.recorded();
+        let err = f.driver.restore(&f.store, &req).unwrap_err();
+        assert_eq!(err.code, DriverErrorCode::QuiescenceFailed);
+        assert_eq!(
+            fs::metadata(&path).unwrap().ino(),
+            original.metadata().unwrap().ino()
+        );
+        assert_eq!(fs::read_to_string(path).unwrap(), "still live");
+        assert_eq!(f.signaler.recorded(), before);
+        assert_eq!(f.record_path().exists(), state == "frozen");
+    }
+}
+
+#[test]
+fn matching_thaw_intent_accepts_a_new_verified_tree_without_claiming_ownership() {
+    for pending in [false, true] {
+        let f = Fixture::new("running");
+        f.add_process();
+        let group = setup_fake_cgroup(&f.env.cg_root, UUID_A, &[46001], true);
+        f.driver
+            .teardown(&f.teardown(TeardownMode::Freeze))
+            .unwrap();
+        if pending {
+            let mut record = f.record();
+            record["frozen"] = json!(false);
+            record["ownership_unconfirmed"] = json!(true);
+            fs::write(f.record_path(), record.to_string()).unwrap();
+        }
+        let intent = f.record_path().with_extension("thawing");
+        fs::write(
+            &intent,
+            json!({"schema":1,"uuid":UUID_A,"state":"thawing"}).to_string(),
+        )
+        .unwrap();
+        fs::remove_dir_all(f.env.proc_root.join("46001")).unwrap();
+        write_fake_proc(
+            &f.env.proc_root,
+            46003,
+            'R',
+            999,
+            "x86sim",
+            &format!("X86SIM_DEVICE_UUID={UUID_A}"),
+        );
+        fs::write(group.join("cgroup.events"), "frozen 0\n").unwrap();
+        fs::write(group.join("cgroup.procs"), "46003\n").unwrap();
+        if pending {
+            // A pending request with control still set must not use the retry shortcut.
+            assert!(f.driver.boot(&f.boot()).unwrap_err().ownership_unconfirmed);
+            assert_eq!(
+                fs::read_to_string(group.join("cgroup.freeze")).unwrap(),
+                "1\n"
+            );
+        }
+        fs::write(group.join("cgroup.freeze"), "0\n").unwrap();
+        let recovered = f.driver.boot(&f.boot()).unwrap();
+        assert_eq!(recovered.transition, LifecycleTransition::AlreadyRunning);
+        assert!(!recovered.ownership_confirmed);
+        assert!(!intent.exists() && !f.record_path().exists());
+    }
+}
+
+#[test]
+fn teardown_does_not_dispatch_when_workers_cannot_be_stopped() {
+    let f = Fixture::new("running");
+    f.add_process();
+    f.signaler.honor_stop.store(false, Ordering::SeqCst);
+    let runner = MockRunner::new(Some("/mock/x86sim".into()), |spec| {
+        assert_eq!(spec.args[1], "list");
+        ok_json(json!({"schema":1,"phones":[{"name":"phone","uuid":UUID_A,"state":"running"}]}))
+    });
+    let driver = X86SimDriver::with_config(f.env.base_config(runner, f.signaler.clone(), false));
+    let mut req = f.teardown(TeardownMode::Stop);
+    req.timeout = Duration::from_millis(200);
+    let err = driver.teardown(&req).unwrap_err();
+    assert_eq!(err.code, DriverErrorCode::QuiescenceFailed);
+    assert_eq!(
+        f.signaler.recorded(),
+        [(46001, ProcessSignal::Stop), (46001, ProcessSignal::Cont)]
+    );
+    assert!(!f.record_path().exists() && !f.record_path().with_extension("stopping").exists());
 }
